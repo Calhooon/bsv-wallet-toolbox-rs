@@ -1636,25 +1636,31 @@ fn token_source(beef: &Beef, output: &WalletOutput, count: usize) -> Option<Push
     valid.then_some(decoded)
 }
 
-/// `ProtoWallet::list_outputs`' refusal (bsv-rs 0.9.0-beta.6
-/// `proto_wallet/interface.rs:210-212`): the underlying keeps no outputs.
-const PROTO_WALLET_LIST_REFUSAL: &str =
-    "listOutputs requires a full wallet implementation with UTXO management";
+/// The tail of `ProtoWallet`'s refusal of a call that needs outputs, after
+/// the call's name (bsv-rs `proto_wallet/interface.rs`): the underlying keeps no outputs.
+const PROTO_WALLET_REFUSAL_TAIL: &str =
+    " requires a full wallet implementation with UTXO management";
 
-/// Whether a list failure is an underlying that cannot list, which holds no
-/// token, rather than a fault. Since bsv-rs 0.9.0 `ProtoWallet`'s unserved
-/// calls answer `WalletRefusal { class: NotImplemented }`, the words
-/// unchanged (MIGRATION-0.9 table 4, #843); a host's wallet that still
-/// answers the plain `WalletError` with those words reads the same.
-fn cannot_list(error: &bsv_rs::Error) -> bool {
-    match error {
-        bsv_rs::Error::WalletRefusal { class, message } => {
-            *class == bsv_rs::WalletRefusalClass::NotImplemented
-                && message == PROTO_WALLET_LIST_REFUSAL
+/// Whether a failure of `call` is `ProtoWallet`'s refusal of it: an
+/// underlying that keeps no outputs, so holds no token, rather than a fault.
+/// Since bsv-rs 0.9.0 the refusal is `WalletRefusal { class: NotImplemented }`,
+/// the words unchanged (MIGRATION-0.9 table 4, #843); a host's wallet that
+/// still answers the plain `WalletError` with those words reads the same.
+fn proto_wallet_refuses(error: &bsv_rs::Error, call: &str) -> bool {
+    let message = match error {
+        bsv_rs::Error::WalletRefusal {
+            class: bsv_rs::WalletRefusalClass::NotImplemented,
+            message,
         }
-        bsv_rs::Error::WalletError(message) => message == PROTO_WALLET_LIST_REFUSAL,
-        _ => false,
-    }
+        | bsv_rs::Error::WalletError(message) => message,
+        _ => return false,
+    };
+    message.strip_suffix(PROTO_WALLET_REFUSAL_TAIL) == Some(call)
+}
+
+/// Whether a list failure is an underlying that cannot list.
+fn cannot_list(error: &bsv_rs::Error) -> bool {
+    proto_wallet_refuses(error, "listOutputs")
 }
 
 /// A stored token's standing for a request.
@@ -2409,7 +2415,9 @@ mod tests {
         ) -> bsv_rs::Result<ListOutputsResult> {
             // The stored-token lookup's read (#751): a `ProtoWallet`'s
             // refusal, no token held.
-            Err(bsv_rs::Error::WalletError(PROTO_WALLET_LIST_REFUSAL.into()))
+            Err(bsv_rs::Error::WalletError(format!(
+                "listOutputs{PROTO_WALLET_REFUSAL_TAIL}"
+            )))
         }
         async fn relinquish_output(
             &self,
