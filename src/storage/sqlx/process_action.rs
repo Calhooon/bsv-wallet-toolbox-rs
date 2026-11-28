@@ -1434,6 +1434,17 @@ pub(super) async fn reconcile_tx_status_via_services(
     }
 }
 
+/// Did the post accept with no entry naming `txid` (a success or a word
+/// short of one, no accepting entry for `txid`, an instance's success that
+/// names nothing of it)? Its own status is then read once.
+fn unnamed_acceptance(outcome: &BroadcastOutcome, words: &[PostBeefResult], txid: &str) -> bool {
+    matches!(
+        outcome,
+        BroadcastOutcome::Success | BroadcastOutcome::ServiceError { .. }
+    ) && super::internalize_answer::accepting_instances(words, txid).is_empty()
+        && super::internalize_answer::unnamed_success(words, txid)
+}
+
 /// Update transaction status after a broadcast attempt.
 ///
 /// This function is called by the wallet layer after the immediate post of
@@ -1485,20 +1496,13 @@ pub(crate) async fn update_transaction_status_after_post_words(
     // status is read once, as after a refusal. With no words (a host's own
     // call) the outcome given stands.
     let derived;
-    let unnamed = matches!(
-        outcome,
-        BroadcastOutcome::Success | BroadcastOutcome::ServiceError { .. }
-    ) && super::internalize_answer::accepting_instances(words, txid).is_empty()
-        && super::internalize_answer::unnamed_success(words, txid);
+    let unnamed = unnamed_acceptance(outcome, words, txid);
     let outcome = if unnamed {
         derived = crate::storage::broadcast::classify_for_txid(words, txid);
         &derived
     } else {
         outcome
     };
-    // Before starting a DB transaction, read the status sources for a
-    // refusal, an orphan hold or an acceptance that named nothing of this
-    // transaction: a transaction they hold is promoted.
     let ask = unnamed
         || matches!(
             outcome,
