@@ -69,6 +69,7 @@ pub mod error;
 pub mod lock_utils;
 pub mod managers;
 pub mod monitor;
+mod proof_leaf;
 mod rng;
 mod seeded;
 pub mod services;

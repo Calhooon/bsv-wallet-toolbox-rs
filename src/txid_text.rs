@@ -47,7 +47,6 @@ pub(crate) fn path_contains(path: &MerklePath, txid: &str) -> bool {
 
 /// The root `path` computes for the txid `text` names, as its text; `None`
 /// for a text that is no txid or a path that does not compute.
-#[cfg(feature = "sqlite")]
 pub(crate) fn root_text(path: &MerklePath, text: &str) -> Option<String> {
     let root = path.compute_root(Some(txid_of(text)?)).ok()?;
     Some(root.to_string())
