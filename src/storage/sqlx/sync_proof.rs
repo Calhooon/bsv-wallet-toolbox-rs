@@ -47,6 +47,9 @@ pub(super) struct ProofDecisions {
     pub insert_only: HashSet<String>,
     /// A held row differs and the incoming row was validated: replace.
     pub replacement_authorized: HashMap<String, Authorized>,
+    /// The txids whose proof rows the chunk carried and the preflight left
+    /// out: transactions of exactly 64 bytes, which no path proves.
+    pub unprovable: HashSet<String>,
 }
 
 /// A validated replacement: the block hash of the active header its
@@ -346,16 +349,38 @@ async fn validate_rows(
 }
 
 /// The preflight over the chunk's proof rows, on the reader pool and the
-/// network, before any write: canonicalize every row, then validate every
+/// network, before any write: leave out every row of a transaction of
+/// exactly 64 bytes, canonicalize every row, then validate every
 /// row that would replace a held row that differs and every new row,
 /// unless the chunk comes through a manager's drain whose reader is local
 /// (`crate::storage::sync_scope`). A validated new row without a block hash
 /// takes the active header's.
 pub(super) async fn preflight(
     storage: &StorageSqlx,
-    proofs: &mut [TableProvenTx],
+    proofs: &mut Vec<TableProvenTx>,
 ) -> Result<ProofDecisions> {
-    let mut decisions = ProofDecisions::default();
+    // A peer's proof row for a transaction of exactly 64 bytes is not
+    // stored (BRC-237, `crate::proof_leaf`): no path proves such a
+    // transaction. It is left out of the chunk before any check, so the
+    // chunk's rows that name it are applied as rows whose proof this store
+    // does not hold (their link stored empty).
+    let mut unprovable = HashSet::new();
+    proofs.retain(|p| {
+        let provable = crate::proof_leaf::path_can_prove(&p.raw_tx);
+        if !provable {
+            unprovable.insert(p.txid.to_ascii_lowercase());
+            tracing::warn!(
+                txid = %p.txid,
+                marker = "sync_proof_path_proves_nothing",
+                "sync: a peer's proof row for a transaction of exactly 64 bytes is not stored"
+            );
+        }
+        provable
+    });
+    let mut decisions = ProofDecisions {
+        unprovable,
+        ..Default::default()
+    };
     for p in proofs.iter_mut() {
         canonicalize(p)?;
     }

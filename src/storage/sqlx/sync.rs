@@ -425,10 +425,35 @@ pub async fn process_sync_chunk_internal(
     // The chunk's proof rows are decided before the writer is taken: every
     // tracker and header read happens here (super::sync_proof).
     let mut chunk = chunk;
-    let decisions = match chunk.proven_txs.as_mut() {
+    let decisions: super::sync_proof::ProofDecisions = match chunk.proven_txs.as_mut() {
         Some(proofs) => super::sync_proof::preflight(storage, proofs).await?,
         None => Default::default(),
     };
+    // The rows of a transaction whose proof row the preflight left out (64
+    // bytes, which no path proves: BRC-237, `crate::proof_leaf`) are rows
+    // whose proof this store does not hold: a transaction the chunk calls
+    // `completed` is stored `unproven`, a request `completed` is stored
+    // `unmined` (the proof task's, which asks no path for it and notes
+    // why), and their links are stored empty as any unresolved link is.
+    if !decisions.unprovable.is_empty() {
+        let named = |txid: &Option<String>| {
+            txid.as_deref()
+                .is_some_and(|t| decisions.unprovable.contains(&t.to_ascii_lowercase()))
+        };
+        for t in chunk.transactions.iter_mut().flatten() {
+            if named(&t.txid) && t.status == crate::storage::entities::TransactionStatus::Completed
+            {
+                t.status = crate::storage::entities::TransactionStatus::Unproven;
+            }
+        }
+        for r in chunk.proven_tx_reqs.iter_mut().flatten() {
+            if decisions.unprovable.contains(&r.txid.to_ascii_lowercase())
+                && r.status == crate::storage::entities::ProvenTxReqStatus::Completed
+            {
+                r.status = crate::storage::entities::ProvenTxReqStatus::Unmined;
+            }
+        }
+    }
     let saved_map = sync_map.clone();
     let mut db_tx = storage.write_tx().await?;
     match apply_chunk(
