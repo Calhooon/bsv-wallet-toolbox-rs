@@ -241,6 +241,22 @@ type SpenderAnswer = (UtxoVerdict, Option<BoundSpender>);
 
 /// A deterministic header at `height` whose `hash` is the hash of its
 /// bytes, as a real header service serves it.
+/// An accepting entry naming `txid`.
+fn named_success(txid: &str) -> PostTxResultForTxid {
+    PostTxResultForTxid {
+        txid: txid.to_string(),
+        status: "success".to_string(),
+        double_spend: false,
+        orphan_mempool: false,
+        competing_txs: None,
+        data: None,
+        service_error: false,
+        block_hash: None,
+        block_height: None,
+        notes: vec![],
+    }
+}
+
 fn synthetic_header(height: u32) -> BlockHeader {
     let mut header = BlockHeader {
         version: 1,
@@ -789,7 +805,16 @@ impl WalletServices for MockWalletServices {
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
         let call_index = self.get_call_index("post_beef");
         let response = self.post_beef_response.lock().unwrap();
-        let result = response.resolve(call_index);
+        // A configured success that names no transaction answers for each
+        // posted txid by name, as the crate's broadcasters do.
+        let result = response.resolve(call_index).map(|mut words| {
+            for word in words.iter_mut() {
+                if word.is_success() && word.txid_results.is_empty() {
+                    word.txid_results = txids.iter().map(|t| named_success(t)).collect();
+                }
+            }
+            words
+        });
         let args = vec![
             format!("beef_len={}", beef.len()),
             format!("txids={:?}", txids),

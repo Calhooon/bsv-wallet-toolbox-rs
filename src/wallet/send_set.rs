@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use bsv_rs::transaction::Beef;
 
 use crate::services::{PostBeefResult, WalletServices};
-use crate::storage::broadcast::{classify_broadcast_results, classify_for_txid, BroadcastOutcome};
+use crate::storage::broadcast::{classify_for_txid, BroadcastOutcome};
 use crate::storage::{FindProvenTxReqsArgs, SendWithResult, WalletStorageProvider};
 
 /// The named transactions the process step moved to `sending` in this call:
@@ -187,7 +187,7 @@ pub(super) async fn post_action_with_named<S, V>(
             Err(e) => (Vec::new(), Some(e.to_string())),
         };
     for posted in &txids {
-        let outcome = outcome_of(posted, txids.len(), &words, fault.as_deref());
+        let outcome = outcome_of(posted, &words, fault.as_deref());
         super::wallet::record_post(
             storage,
             posted,
@@ -199,19 +199,14 @@ pub(super) async fn post_action_with_named<S, V>(
     }
 }
 
-/// One posted txid's outcome: the fault when no broadcaster answered, the
-/// whole word for a post naming one txid, else the word selected for it.
-fn outcome_of(
-    posted: &str,
-    named: usize,
-    words: &[PostBeefResult],
-    fault: Option<&str>,
-) -> BroadcastOutcome {
+/// One posted txid's outcome: the fault when no broadcaster answered, else
+/// the word selected for it (`classify_for_txid`: a success only where an
+/// entry names the txid with an accepting word), however many it names.
+fn outcome_of(posted: &str, words: &[PostBeefResult], fault: Option<&str>) -> BroadcastOutcome {
     let outcome = match fault {
         Some(fault) => BroadcastOutcome::ServiceError {
             details: vec![fault.to_string()],
         },
-        None if named == 1 => classify_broadcast_results(words),
         None => classify_for_txid(words, posted),
     };
     if matches!(outcome, BroadcastOutcome::Success) {

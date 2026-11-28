@@ -212,8 +212,10 @@ pub fn classify_broadcast_results(results: &[PostBeefResult]) -> BroadcastOutcom
 
 /// One txid's outcome from a post naming several: each broadcaster's
 /// per-txid results kept for `txid` alone, the broadcaster's word read from
-/// them, then [`classify_broadcast_results`]. A word carrying no per-txid
-/// result is its own word for every txid it was asked about.
+/// them, then [`classify_broadcast_results`]; a success is `txid`'s only
+/// where an entry names `txid` with an accepting word. A bundle's overall
+/// success, or an entry about another transaction of it, is no word about
+/// `txid` (`ServiceError`): its status is read and it is re-asked.
 pub(crate) fn classify_for_txid(results: &[PostBeefResult], txid: &str) -> BroadcastOutcome {
     let selected: Vec<_> = results
         .iter()
@@ -234,7 +236,17 @@ pub(crate) fn classify_for_txid(results: &[PostBeefResult], txid: &str) -> Broad
             word
         })
         .collect();
-    classify_broadcast_results(&selected)
+    let outcome = classify_broadcast_results(&selected);
+    let named = selected
+        .iter()
+        .flat_map(|r| r.txid_results.iter())
+        .any(|r| r.txid == txid && r.is_success());
+    if matches!(outcome, BroadcastOutcome::Success) && !named {
+        return BroadcastOutcome::ServiceError {
+            details: vec![format!("no accepting entry names {txid}")],
+        };
+    }
+    outcome
 }
 
 // =============================================================================

@@ -111,11 +111,12 @@ pub(crate) fn status_word(status: ReviewActionResultStatus) -> &'static str {
     }
 }
 
-/// The instances whose word in `words` accepted `txid`: an acceptance with
-/// no per-txid result, or one whose result for `txid` is a success. The one
-/// reader of a take in an instance's answer: the door, the wallet's own
-/// post (`process_action`), the send-waiting task and [`instance_word`]
-/// read it.
+/// The instances whose word in `words` accepted `txid`: a result entry that
+/// names `txid` and carries an accepting word. A bundle's overall success,
+/// or an entry about another transaction of the bundle, takes nothing of
+/// `txid`. The one reader of a take in an instance's answer: the door, the
+/// wallet's own post (`process_action`), the send-waiting task and
+/// [`instance_word`] read it.
 pub(crate) fn accepting_instances<'a>(words: &'a [PostBeefResult], txid: &str) -> Vec<&'a str> {
     words
         .iter()
@@ -126,12 +127,19 @@ pub(crate) fn accepting_instances<'a>(words: &'a [PostBeefResult], txid: &str) -
 
 /// Did `result` take `txid` ([`accepting_instances`]'s rule)?
 fn takes(result: &PostBeefResult, txid: &str) -> bool {
-    result.is_success()
-        && (result.txid_results.is_empty()
-            || result
-                .txid_results
-                .iter()
-                .any(|r| r.txid == txid && r.is_success()))
+    result
+        .txid_results
+        .iter()
+        .any(|r| r.txid == txid && r.is_success())
+}
+
+/// Did an instance answer success overall while carrying no entry for
+/// `txid` (a bundle accepted with no word about this transaction)? The
+/// caller then reads `txid`'s own status once.
+pub(crate) fn unnamed_success(words: &[PostBeefResult], txid: &str) -> bool {
+    words
+        .iter()
+        .any(|w| w.is_success() && !w.txid_results.iter().any(|r| r.txid == txid))
 }
 
 /// One instance's word on `txid`.

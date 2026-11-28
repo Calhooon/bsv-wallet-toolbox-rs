@@ -442,6 +442,15 @@ async fn post_note(wallet: &TestWallet, txid: &str) -> Result<Value> {
         .with_context(|| format!("no post note on {txid}: {history}"))?;
     assert!(note["when"].is_string(), "the note says when: {note}");
     note.as_object_mut().context("note")?.remove("when");
+    // Each instance's entries name the posted txid, which differs between
+    // two posts: the note is compared with the txid it names as `<txid>`.
+    for word in note["words"].as_array_mut().into_iter().flatten() {
+        for entry in word["txid_results"].as_array_mut().into_iter().flatten() {
+            if entry["txid"] == txid {
+                entry["txid"] = Value::from("<txid>");
+            }
+        }
+    }
     Ok(note)
 }
 

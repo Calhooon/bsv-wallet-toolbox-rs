@@ -1657,7 +1657,10 @@ async fn broadcast_new_internalized_req(
     if !success {
         // A refusal: the payer may have already broadcast this tx; a status
         // source that holds it makes it a success.
-        let alive = internalize_answer::any_refusal(&results_vec, txid)
+        // An acceptance that carries no entry for this transaction (a
+        // bundle accepted with no word about it) is read the same way.
+        let alive = (internalize_answer::any_refusal(&results_vec, txid)
+            || internalize_answer::unnamed_success(&results_vec, txid))
             && super::process_action::reconcile_tx_status_via_services(&*services, txid).await;
 
         if !alive {

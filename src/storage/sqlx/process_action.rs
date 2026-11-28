@@ -1433,10 +1433,37 @@ pub(crate) async fn update_transaction_status_after_post_words(
     outcome: &BroadcastOutcome,
     words: &[PostBeefResult],
 ) -> Result<()> {
+    // A take is lifted only on an entry naming `txid` with an accepting
+    // word: with the per-instance words in hand, a success none of whose
+    // entries names `txid` (a bundle accepted with no word about it) is no
+    // word about `txid` (`broadcast::classify_for_txid`), and its own
+    // status is read once, as after a refusal. With no words (a host's own
+    // call) the outcome given stands.
+    let derived;
+    let unnamed = matches!(
+        outcome,
+        BroadcastOutcome::Success | BroadcastOutcome::ServiceError { .. }
+    ) && super::internalize_answer::accepting_instances(words, txid).is_empty()
+        && super::internalize_answer::unnamed_success(words, txid);
+    let outcome = if unnamed {
+        derived = crate::storage::broadcast::classify_for_txid(words, txid);
+        &derived
+    } else {
+        outcome
+    };
     // Before starting a DB transaction, read the status sources for a
-    // refusal or an orphan hold: a transaction they hold is promoted.
+    // refusal, an orphan hold or an acceptance that named nothing of this
+    // transaction: a transaction they hold is promoted.
     let mut reconciled = false;
     let effective_outcome = match outcome {
+        BroadcastOutcome::ServiceError { .. } if unnamed => {
+            if reconcile_tx_status(storage, txid).await {
+                reconciled = true;
+                &BroadcastOutcome::Success
+            } else {
+                outcome
+            }
+        }
         BroadcastOutcome::DoubleSpend { .. }
         | BroadcastOutcome::InvalidTx { .. }
         | BroadcastOutcome::OrphanMempool { .. } => {

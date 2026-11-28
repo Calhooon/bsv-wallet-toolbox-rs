@@ -572,6 +572,23 @@ impl StorageSqlx {
                             });
                             continue;
                         } else {
+                            // An acceptance that carries no entry for this
+                            // transaction (a bundle accepted with no word
+                            // about it): its own status is read once, and
+                            // only a status source that holds it promotes it.
+                            if super::super::internalize_answer::unnamed_success(
+                                &results_vec,
+                                &req.txid,
+                            ) && self
+                                .promote_if_alive(&*services, &req.txid, req.proven_tx_req_id, now)
+                                .await?
+                            {
+                                send_with_results.push(SendWithResult {
+                                    txid: req.txid.clone(),
+                                    status: "unproven".to_string(),
+                                });
+                                continue;
+                            }
                             // A transient word (a 5xx, a 429, ARC's 400 for a
                             // request it could not read): a hint. Recorded, the
                             // re-ask scheduled, and nothing else moves however
