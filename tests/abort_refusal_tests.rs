@@ -308,7 +308,9 @@ async fn retire_undeliverable_with_an_accepting_word_is_refused_without_writes_o
 
 #[tokio::test]
 async fn abort_sending_refuses_each_accepting_memory_word_despite_another_refusal() {
-    for status in ["accepted", "seen", "mined"] {
+    // `handed` is no take, and the abort reads it as it reads an
+    // acceptance: the bytes went to a broadcaster.
+    for status in ["accepted", "handed", "seen", "mined"] {
         let s = Seeded::new("sending").await;
         s.storage
             .record_broadcast_status(TXID, "instance-a", status)
