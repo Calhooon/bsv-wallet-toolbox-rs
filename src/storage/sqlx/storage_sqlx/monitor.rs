@@ -190,8 +190,18 @@ impl MonitorStorage for StorageSqlx {
         .await?;
         if held > 0 && rows == 0 && reqs == 0 {
             // The store holds the txid and nothing of it is left to lift (a
-            // replayed frame): no write. A txid the store holds nothing of
-            // has its take recorded, so a later presentation reads it.
+            // replayed frame, a txid another take lifted): the provider's
+            // take is recorded unless a competitor stands or waits beside it,
+            // and nothing else is written.
+            if check.standing.is_none() && check.undecided.is_none() {
+                super::super::held_receipts::record_take_on(
+                    &mut tx,
+                    txid,
+                    provider,
+                    BROADCAST_STATUS_SEEN,
+                )
+                .await?;
+            }
             super::commit(tx).await?;
             return Ok(false);
         }

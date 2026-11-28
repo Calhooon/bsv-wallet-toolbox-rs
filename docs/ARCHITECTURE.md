@@ -405,7 +405,7 @@ two stores whose writers meet in SQLite's busy handler and two reservation sets.
 | Arcade status updates and their hint commit once per callback | `storage.md section 2 S9` | `status_delivery_commits_statuses_and_hint_once` |
 | cancellation during an Arcade status write leaves both statuses and the hint unchanged | `storage.md section 2 S9`; `wallet.md section 6` R8 | `cancelled_status_delivery_rolls_back_statuses_and_hint` |
 | an Arcade transaction-status failure rolls back its request status too | `storage.md section 2 S9` | `seen_status_updates_roll_back_together` |
-| an optional Arcade hint-write failure keeps the status updates | `broadcaster.md section 1 B1`; toolbox #201 | `non_busy_broadcast_memory_error_keeps_status_updates` |
+| a failure of the seen frame's take record rolls the lift back with it | `broadcaster.md section 1 B1`; toolbox #201 | `a_take_record_error_rolls_the_lift_back` |
 | an Arcade MINED or IMMUTABLE proof-ingest busy keeps its type and skips the fetch fallback (#44, #201) | `storage.md section 2 S9`; `wallet.md section 6` R8 | `replayed_mined_inline_proof_keeps_store_busy_without_fetch`, `mined_inline_proof_busy_after_sending_status_commit_retries_idempotently` |
 | a unique violation is not `StoreBusy` | `storage.md section 2 S9` | `a_unique_violation_is_not_store_busy` (`--test store_write_lock_tests`) |
 | both pools keep their pragmas | `storage.md section 2 S9` | `both_pools_keep_the_pragmas` (`--test store_write_lock_tests`) |
