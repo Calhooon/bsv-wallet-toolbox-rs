@@ -262,18 +262,7 @@ async fn a_take_asks_the_tracker_of_a_proof_row_with_no_record() {
 async fn a_take_beside_a_checked_competitor_waits_for_the_tracker() {
     let c = seed("sending").await;
     assert!(write_word(&c, Writer::Retire).await);
-    z_spends_c(&c.s, "unproven").await;
-    let r = txid_of(&r_raw());
-    c.s.ingest_merkle_proof(
-        &r,
-        &single_leaf_bump(HEIGHT, &r),
-        HEIGHT,
-        &"0".repeat(64),
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(checked(&c, &r).await);
+    let r = r_checked(&c).await;
 
     c.s.set_chain_tracker(Arc::new(ErringTracker)).await;
     assert_eq!(take(&c).await, TakeApplied::Withheld);
@@ -292,6 +281,23 @@ async fn a_take_beside_a_checked_competitor_waits_for_the_tracker() {
     assert_eq!(read(&c).await.y_row, "sending");
 
     applied_once_refuted(&c).await;
+}
+
+/// Z's R stored with a proof this store checked (its root recorded).
+pub(super) async fn r_checked(c: &Cell) -> String {
+    z_spends_c(&c.s, "unproven").await;
+    let r = txid_of(&r_raw());
+    c.s.ingest_merkle_proof(
+        &r,
+        &single_leaf_bump(HEIGHT, &r),
+        HEIGHT,
+        &"0".repeat(64),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(checked(c, &r).await);
+    r
 }
 
 /// P retired as undelivered, its coin marked by the locked-input re-check

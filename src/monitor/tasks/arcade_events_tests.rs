@@ -631,23 +631,29 @@ async fn assert_no_broadcast_memory(scene: &Scene) {
         .is_empty());
 }
 
-#[tokio::test]
-async fn seen_status_updates_roll_back_together() {
-    let scene = status_fault_scene(
-        "CREATE TRIGGER refuse_seen_status BEFORE UPDATE OF status ON transactions \
-         BEGIN SELECT RAISE(ABORT, 'test status fault'); END",
-    )
-    .await;
+/// A seen frame over a write `trigger` refuses: the error answered, the
+/// words and the memory as they were.
+async fn seen_rolls_back(trigger: &str) {
+    let scene = status_fault_scene(trigger).await;
     let storage = &scene.storage;
-    let trigger = AtomicBool::new(false);
+    let fetch = AtomicBool::new(false);
 
     let result =
-        ArcadeEventsTask::apply_event(storage, &scene.event("SEEN_ON_NETWORK"), &trigger).await;
+        ArcadeEventsTask::apply_event(storage, &scene.event("SEEN_ON_NETWORK"), &fetch).await;
 
     assert!(matches!(result, Err(Error::SqlxError(_))), "{result:?}");
     assert_eq!(status_words(storage).await, ["sending", "sending"]);
     assert_no_broadcast_memory(&scene).await;
-    assert!(!trigger.load(Ordering::SeqCst));
+    assert!(!fetch.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn seen_status_updates_roll_back_together() {
+    seen_rolls_back(
+        "CREATE TRIGGER refuse_seen_status BEFORE UPDATE OF status ON transactions \
+         BEGIN SELECT RAISE(ABORT, 'test status fault'); END",
+    )
+    .await;
 }
 
 /// The frame's take records its provider in the write that lifts the
@@ -655,21 +661,11 @@ async fn seen_status_updates_roll_back_together() {
 /// answers the error (a redelivery asks again).
 #[tokio::test]
 async fn a_take_record_error_rolls_the_lift_back() {
-    let scene = status_fault_scene(
+    seen_rolls_back(
         "CREATE TRIGGER refuse_seen_memory BEFORE INSERT ON broadcast_seen \
          BEGIN SELECT RAISE(ABORT, 'test memory fault'); END",
     )
     .await;
-    let storage = &scene.storage;
-    let trigger = AtomicBool::new(false);
-
-    let result =
-        ArcadeEventsTask::apply_event(storage, &scene.event("SEEN_ON_NETWORK"), &trigger).await;
-
-    assert!(matches!(result, Err(Error::SqlxError(_))), "{result:?}");
-    assert_eq!(status_words(storage).await, ["sending", "sending"]);
-    assert_no_broadcast_memory(&scene).await;
-    assert!(!trigger.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

@@ -1499,27 +1499,18 @@ pub(crate) async fn update_transaction_status_after_post_words(
     // Before starting a DB transaction, read the status sources for a
     // refusal, an orphan hold or an acceptance that named nothing of this
     // transaction: a transaction they hold is promoted.
-    let mut reconciled = false;
-    let effective_outcome = match outcome {
-        BroadcastOutcome::ServiceError { .. } if unnamed => {
-            if reconcile_tx_status(storage, txid).await.is_alive() {
-                reconciled = true;
-                &BroadcastOutcome::Success
-            } else {
-                outcome
-            }
-        }
-        BroadcastOutcome::DoubleSpend { .. }
-        | BroadcastOutcome::InvalidTx { .. }
-        | BroadcastOutcome::OrphanMempool { .. } => {
-            if reconcile_tx_status(storage, txid).await.is_alive() {
-                reconciled = true;
-                &BroadcastOutcome::Success
-            } else {
-                outcome
-            }
-        }
-        _ => outcome,
+    let ask = unnamed
+        || matches!(
+            outcome,
+            BroadcastOutcome::DoubleSpend { .. }
+                | BroadcastOutcome::InvalidTx { .. }
+                | BroadcastOutcome::OrphanMempool { .. }
+        );
+    let reconciled = ask && reconcile_tx_status(storage, txid).await.is_alive();
+    let effective_outcome = if reconciled {
+        &BroadcastOutcome::Success
+    } else {
+        outcome
     };
 
     let (word, details, competitors): (&str, &[String], &[String]) = match effective_outcome {
