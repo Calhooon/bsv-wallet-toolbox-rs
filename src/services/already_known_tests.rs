@@ -4,24 +4,11 @@
 //! entry under the txid. A conflict, a double-spend word and a script or
 //! policy failure stay what they are.
 
-use bsv_rs::script::{LockingScript, UnlockingScript};
-use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
+use bsv_rs::transaction::{Beef, MerklePath};
 
+use super::provider_entry_tests::spending;
 use super::providers::arcade::Arcade;
 use super::{Arc, Bitails, Chain, WhatsOnChain};
-
-fn spending(parent: &str, satoshis: u64) -> Transaction {
-    let mut input = TransactionInput::new(parent.to_string(), 0);
-    input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
-    let mut tx = Transaction::new();
-    tx.inputs_mut().push(input);
-    tx.outputs_mut().push(TransactionOutput {
-        satoshis: Some(satoshis),
-        locking_script: LockingScript::from_hex(&format!("14{}757551", "00".repeat(20))).unwrap(),
-        change: false,
-    });
-    tx
-}
 
 /// A proven parent and an unproven T spending it: the BEEF, T's txid and
 /// T's bytes.
@@ -35,7 +22,7 @@ fn one() -> (Vec<u8>, String, Vec<u8>) {
     (beef.to_binary().unwrap(), t.id(), t.to_binary())
 }
 
-/// WhatsOnChain relays its node's refusal as text under a non-2xx code:
+/// `WhatsOnChain` relays its node's refusal as text under a non-2xx code:
 /// "already in the mempool", the node's `txn-already-known` and "already
 /// in block chain" are takes, under either outer code; a conflict stays a
 /// double spend and a script failure is no take.

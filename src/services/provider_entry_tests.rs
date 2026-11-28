@@ -4,7 +4,7 @@
 //!
 //! Arcade's `POST /tx` answers for the one txid it names and its `/txs`
 //! summary for none; classic ARC's submit answers for one txid and every
-//! other posted txid has its own status read; WhatsOnChain and Bitails
+//! other posted txid has its own status read; `WhatsOnChain` and Bitails
 //! broadcast each transaction alone, so an entry is that transaction's
 //! own answer.
 
@@ -22,7 +22,8 @@ fn input(txid: &str, vout: u32) -> TransactionInput {
     input
 }
 
-fn spending(parent: &str, satoshis: u64) -> Transaction {
+/// A transaction spending `parent`'s output 0 to one output.
+pub(super) fn spending(parent: &str, satoshis: u64) -> Transaction {
     let mut tx = Transaction::new();
     tx.inputs_mut().push(input(parent, 0));
     tx.outputs_mut().push(TransactionOutput {
@@ -249,7 +250,7 @@ async fn arc_reads_the_status_of_every_posted_txid_the_submit_did_not_answer() {
     }
 }
 
-/// WhatsOnChain broadcasts each transaction alone: A accepted and T
+/// `WhatsOnChain` broadcasts each transaction alone: A accepted and T
 /// refused are each that transaction's own answer.
 #[tokio::test]
 async fn whatsonchain_entry_is_each_transactions_own_answer() {
