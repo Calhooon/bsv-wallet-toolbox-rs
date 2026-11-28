@@ -551,25 +551,21 @@ impl WhatsOnChain {
                     let tx_hex = hex::encode(&tx_bytes);
                     match self.post_raw_tx(&tx_hex).await {
                         Ok(broadcast_result) => broadcast_result,
-                        Err(e) => {
-                            let err_msg = e.to_string();
-                            let is_double_spend = err_msg.contains("txn-mempool-conflict")
-                                || err_msg.contains("already in the mempool")
-                                || err_msg.contains("already known");
-                            PostTxResultForTxid {
-                                txid: txid.clone(),
-                                status: if is_double_spend { "success" } else { "error" }
-                                    .to_string(),
-                                double_spend: is_double_spend,
-                                orphan_mempool: false,
-                                competing_txs: None,
-                                data: Some(err_msg),
-                                service_error: !is_double_spend,
-                                block_hash: None,
-                                block_height: None,
-                                notes: vec![make_note("broadcastError")],
-                            }
-                        }
+                        // `post_raw_tx` answers every HTTP outcome as `Ok`
+                        // (its words are read there); an `Err` is no
+                        // broadcaster's word, only a fault.
+                        Err(e) => PostTxResultForTxid {
+                            txid: txid.clone(),
+                            status: "error".to_string(),
+                            double_spend: false,
+                            orphan_mempool: false,
+                            competing_txs: None,
+                            data: Some(e.to_string()),
+                            service_error: true,
+                            block_hash: None,
+                            block_height: None,
+                            notes: vec![make_note("broadcastError")],
+                        },
                     }
                 }
                 None => PostTxResultForTxid {

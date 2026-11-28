@@ -484,7 +484,13 @@ mod arcade_submit {
             .await
             .unwrap();
         assert_eq!(result.status, "success");
-        assert!(result.txid_results.iter().any(|r| r.txid == txid));
+        // No broadcaster answered: no entry under the requested txid (the
+        // caller's own proof road decides).
+        assert!(result.txid_results.is_empty(), "{:?}", result.txid_results);
+        assert!(result
+            .notes
+            .iter()
+            .any(|n| n.get("what").and_then(|v| v.as_str()) == Some("postBeefAllProven")));
     }
 }
 

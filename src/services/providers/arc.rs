@@ -623,9 +623,9 @@ impl Arc {
     /// error objects (`status` >= 400, `title`, `detail`, `txid`); the
     /// OpenAPI wrapper `{"transactions": [...]}` is accepted too.
     ///
-    /// Returns one classified result per item (by the item's txid, or by
-    /// position when an item carries none). A non-2xx answer is classified
-    /// for the subject alone.
+    /// Returns one classified result per item that names its txid; an
+    /// item that names none is no transaction's entry (`unnamed`). A
+    /// non-2xx answer is classified for the subject alone.
     async fn post_ef_batch(&self, entries: &[EfBatchEntry], subject: &str) -> ArcBatchPost {
         let url = format!("{}/v1/txs", self.url);
         let body: Vec<serde_json::Value> = entries
@@ -649,6 +649,7 @@ impl Arc {
                     Ok(v) => v,
                     Err(e) => {
                         return ArcBatchPost {
+                            unnamed: Vec::new(),
                             http_code: Some(code),
                             items: vec![self.service_error_result(
                                 subject.to_string(),
@@ -674,28 +675,28 @@ impl Arc {
                 };
 
                 let mut items = Vec::with_capacity(items_json.len());
-                for (i, item) in items_json.into_iter().enumerate() {
+                let mut unnamed = Vec::new();
+                for item in items_json {
                     let parsed: ArcBatchItem = match serde_json::from_value(item) {
                         Ok(p) => p,
                         Err(e) => {
-                            let txid = entries
-                                .get(i)
-                                .map(|e| e.txid.clone())
-                                .unwrap_or_else(|| "unknown".to_string());
-                            items.push(self.service_error_result(
-                                txid,
+                            unnamed.push(self.service_error_result(
+                                String::new(),
                                 format!("Unparseable ARC batch item: {}", e),
                                 "postBeefBatchItemError",
                             ));
                             continue;
                         }
                     };
-                    let txid = parsed
+                    // An item is a word about the txid it names; one that
+                    // names none is not attributed to a posted transaction
+                    // by its position.
+                    let named = parsed
                         .txid
                         .clone()
-                        .filter(|t| !t.is_empty())
-                        .or_else(|| entries.get(i).map(|e| e.txid.clone()))
-                        .unwrap_or_else(|| "unknown".to_string());
+                        .map(|t| t.to_ascii_lowercase())
+                        .filter(|t| !t.is_empty());
+                    let txid = named.clone().unwrap_or_default();
                     tracing::debug!(
                         name = %self.name,
                         txid = %txid,
@@ -728,11 +729,16 @@ impl Arc {
                             ),
                         },
                     };
-                    items.push(result);
+                    if named.is_some() {
+                        items.push(result);
+                    } else {
+                        unnamed.push(result);
+                    }
                 }
                 ArcBatchPost {
                     http_code: Some(code),
                     items,
+                    unnamed,
                 }
             }
             Ok(resp) => {
@@ -741,9 +747,11 @@ impl Arc {
                 ArcBatchPost {
                     http_code: Some(code),
                     items: vec![self.classify_arc_http_error(subject.to_string(), code, &body)],
+                    unnamed: Vec::new(),
                 }
             }
             Err(e) => ArcBatchPost {
+                unnamed: Vec::new(),
                 http_code: None,
                 items: vec![self.request_failed(
                     subject.to_string(),
@@ -1247,7 +1255,8 @@ impl Arc {
                             && (missing_parent_hint(r.data.as_deref().unwrap_or(""))
                                 || (r.txid != subject
                                     && crate::storage::broadcast::is_definitive_rejection(r)))
-                    });
+                    })
+                    || unnamed_missing_parent(&post.unnamed);
                 let accepted: Vec<String> = if subject_result.is_success() {
                     post.items
                         .iter()
@@ -1425,11 +1434,24 @@ struct ArcBatchItem {
     competing_txs: Option<Vec<String>>,
 }
 
+/// Whether a batch item that names no transaction reads as a missing
+/// parent: a word about the batch, never a posted transaction's entry.
+fn unnamed_missing_parent(unnamed: &[PostTxResultForTxid]) -> bool {
+    unnamed.iter().any(|r| {
+        r.orphan_mempool
+            || (!r.is_success() && missing_parent_hint(r.data.as_deref().unwrap_or("")))
+    })
+}
+
 /// Outcome of one `POST /v1/txs` call: the HTTP code (`None` when the
 /// request never got an answer) and one classified result per item.
 struct ArcBatchPost {
     http_code: Option<u16>,
     items: Vec<PostTxResultForTxid>,
+    /// The items that name no transaction (no `txid`, or unparseable):
+    /// never an entry under a posted txid; read only as a word about the
+    /// batch (a missing parent sends the full BEEF once).
+    unnamed: Vec<PostTxResultForTxid>,
 }
 
 /// ARC transaction info response.

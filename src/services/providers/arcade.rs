@@ -445,24 +445,12 @@ impl Arcade {
         };
 
         if batch.entries.is_empty() {
-            // Every transaction in the BEEF is already proven — nothing to broadcast.
+            // Every transaction in the BEEF carries a proof: nothing is
+            // submitted, so no broadcaster answers and no entry is written
+            // under a requested txid. The caller's own proof road decides.
             result
                 .notes
                 .push(make_note(&self.name, "postBeefAllProven"));
-            for txid in txids {
-                result.txid_results.push(PostTxResultForTxid {
-                    txid: txid.clone(),
-                    status: "success".to_string(),
-                    double_spend: false,
-                    orphan_mempool: false,
-                    competing_txs: None,
-                    data: Some("already proven; nothing to submit".to_string()),
-                    service_error: false,
-                    block_hash: None,
-                    block_height: None,
-                    notes: vec![make_note(&self.name, "postBeefAllProven")],
-                });
-            }
             return Ok((result, delivery));
         }
 
