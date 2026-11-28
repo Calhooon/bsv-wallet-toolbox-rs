@@ -200,9 +200,15 @@ async fn internalize_verifier_uses_standard_version_one_signature_words() {
     );
 }
 
+/// The lock opens with an `OP_NOP` so the proven parent serializes to 65
+/// bytes: a 64-byte transaction is never taken as proven by its merkle path
+/// (bsv-rs 0.9.0-beta.11, GHSA-jjhc-7hvh-c3hm), and with `8b5287` alone the
+/// parent was 64 bytes and the door answered `InputNamesNoElement` ahead of
+/// the number word this test pins.
 #[tokio::test]
 async fn internalize_verifier_uses_standard_nonminimal_number_words() {
-    let (parent, mut child) = payment("8b5287");
+    let (parent, mut child) = payment("618b5287");
+    assert_eq!(parent.to_binary().len(), 65);
     child.inputs_mut()[0].unlocking_script = Some(UnlockingScript::from_hex("020100").unwrap());
     script_words(
         verify(parent, child).await,
