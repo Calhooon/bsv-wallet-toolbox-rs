@@ -78,6 +78,10 @@ pub(crate) struct CompetitorCheck {
     pub(crate) standing: Option<StandingCompetitor>,
     /// A stored checked competitor whose root no tracker answered for.
     pub(crate) undecided: Option<String>,
+    /// The lookup ran on the write and asked no tracker
+    /// ([`recorded_check_on`]): `undecided` is a stored proof with no
+    /// root-check record, not one a tracker failed to answer for.
+    unasked: bool,
 }
 
 /// What the tracker answers of a stored proof's root now.
@@ -262,6 +266,45 @@ fn spends(competitor: &str, competitor_raw: &[u8], outpoint: &(String, u32)) -> 
         && outpoints_of(competitor, competitor_raw).contains(outpoint)
 }
 
+/// THE LOOKUP ON THE WRITE, for a road that awaits nothing ahead of its
+/// writer (a status frame's lift, `mark_transaction_seen_on_network_by`):
+/// the stored competitors of `txid` read on the writer's own connection,
+/// no tracker asked. One whose proof row has its root-check record stands
+/// on the record; one with no record leaves the check undecided, and the
+/// take beside it waits (`takeNotCounted`, why `storedProofNotChecked`)
+/// for a take that asks the tracker ([`StorageSqlx::competitor_check`],
+/// the send-waiting pass's).
+pub(crate) async fn recorded_check_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<CompetitorCheck> {
+    let outpoints = super::abort_recovery::held_transaction_on(conn, txid)
+        .await?
+        .map(|tx| inputs_of(&tx))
+        .unwrap_or_default();
+    let found = stored_competitors(conn, txid, &outpoints).await?;
+    let read = found.iter().map(|((t, ..), _)| t.clone()).collect();
+    let mut check = CompetitorCheck {
+        txid: txid.to_string(),
+        outpoints,
+        read,
+        unasked: true,
+        ..Default::default()
+    };
+    for (competitor, height, _, recorded) in spending_of(found) {
+        if recorded {
+            check.standing = Some(StandingCompetitor {
+                txid: competitor,
+                height,
+                unrecorded_root: None,
+            });
+            break;
+        }
+        check.undecided.get_or_insert(competitor);
+    }
+    Ok(check)
+}
+
 impl CompetitorCheck {
     /// The txid the check was asked for.
     pub(crate) fn txid(&self) -> &str {
@@ -297,6 +340,7 @@ impl StorageSqlx {
             read,
             standing: None,
             undecided: None,
+            unasked: false,
         };
         for (competitor, height, path, recorded) in found {
             match self.root_answer(&competitor, height, &path).await {
@@ -490,6 +534,7 @@ async fn standing_refusal_on(
         .map(|((t, ..), _)| t)
         .find(|t| !check.read.contains(t));
     let waiting = match (&check.undecided, late) {
+        (Some(undecided), _) if check.unasked => Some((undecided.clone(), "storedProofNotChecked")),
         (Some(undecided), _) => Some((undecided.clone(), "trackerNotAnswered")),
         (None, Some(late)) => Some((late, "storedAfterLookup")),
         (None, None) => None,
@@ -504,7 +549,7 @@ async fn standing_refusal_on(
             competitor = %competitor,
             why,
             marker = "take_waits_competitor_root",
-            "a take beside a stored competitor proof whose root no tracker answered for: nothing raised, asked again"
+            "a take beside a stored competitor proof whose root is not answered for: nothing raised, asked again"
         );
         return Ok(Some(TakeApplied::Withheld));
     };
