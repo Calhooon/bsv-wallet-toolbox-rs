@@ -3285,6 +3285,10 @@ async fn fetch_and_store_merkle_path(storage: Option<&StorageSqlx>, txid: &str) 
             tracing::debug!(txid = %txid, "beef walk: no raw bytes in storage for the proof; not stored");
             return None;
         }
+        StoreProofOutcome::ProvesNothing => {
+            tracing::debug!(txid = %txid, "beef walk: a transaction of exactly 64 bytes is proven by no path; not stored");
+            return None;
+        }
     };
     let now = Utc::now();
 

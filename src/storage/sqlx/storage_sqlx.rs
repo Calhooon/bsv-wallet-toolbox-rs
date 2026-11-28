@@ -3364,6 +3364,12 @@ impl StorageSqlx {
                     txid
                 )));
             }
+            StoreProofOutcome::ProvesNothing => {
+                tx.rollback().await?;
+                return Ok(ProofIngestOutcome::InvalidProof(format!(
+                    "proof for {txid} not stored: {PATH_PROVES_NOTHING}"
+                )));
+            }
             StoreProofOutcome::Stored { proven_tx_id, .. }
             | StoreProofOutcome::Unchanged { proven_tx_id } => proven_tx_id,
         };
@@ -4332,6 +4338,48 @@ impl StorageSqlx {
     /// `MonitorStorage::synchronize_transaction_statuses` for the requests
     /// of this wallet's own transactions: the triage, the attempt count and
     /// the proof fetch.
+    /// The requests the proof pass asks for, less those whose transaction
+    /// no merkle path proves (exactly 64 bytes, BRC-237,
+    /// `crate::proof_leaf::path_can_prove`). Such a request is asked of no
+    /// source and counted no attempt: a path for it would prove nothing, so
+    /// the pass neither asks without end nor writes a word. The request
+    /// keeps its status and its transaction stays as an unproven row stays;
+    /// the request's history says why, once, under stable keys (`what`
+    /// [`NOTE_PATH_PROVES_NOTHING`], `why` [`WHY_SIXTY_FOUR_BYTES`]).
+    async fn without_unprovable(
+        &self,
+        reqs: Vec<TableProvenTxReq>,
+    ) -> Result<Vec<TableProvenTxReq>> {
+        let mut asked = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            if req
+                .raw_tx
+                .as_deref()
+                .is_none_or(crate::proof_leaf::path_can_prove)
+            {
+                asked.push(req);
+                continue;
+            }
+            if !req.history.contains(NOTE_PATH_PROVES_NOTHING) {
+                self.note_on_req_history(
+                    &req.txid,
+                    serde_json::json!({
+                        "what": NOTE_PATH_PROVES_NOTHING,
+                        "why": WHY_SIXTY_FOUR_BYTES,
+                        "when": chrono::Utc::now().to_rfc3339(),
+                    }),
+                )
+                .await?;
+                tracing::warn!(
+                    txid = %req.txid,
+                    marker = "proof_request_path_proves_nothing",
+                    "synchronize_transaction_statuses: a transaction of exactly 64 bytes is proven by no merkle path; its request is asked no proof and keeps its status"
+                );
+            }
+        }
+        Ok(asked)
+    }
+
     async fn synchronize_own_reqs(&self) -> Result<Vec<TxSynchronizedStatus>> {
         // Receive-proof gap (2026-08-29): a proof-less transaction with NO
         // req is invisible to the walk below. Repair first (bounded,
@@ -4371,6 +4419,7 @@ impl StorageSqlx {
         };
 
         let reqs = self.find_proven_tx_reqs(args).await?;
+        let reqs = self.without_unprovable(reqs).await?;
 
         if reqs.is_empty() {
             return Ok(Vec::new());
@@ -5002,6 +5051,44 @@ pub(crate) enum StoreProofOutcome {
     },
     /// The transaction's raw bytes are nowhere in storage: nothing written.
     NoRawTx,
+    /// The bytes the row would hold are exactly 64 long: a merkle path
+    /// proves nothing for such a transaction (BRC-237,
+    /// [`crate::proof_leaf::path_can_prove`]). Nothing written; the
+    /// transaction stays as an unproven one stays.
+    ProvesNothing,
+}
+
+/// The text of the ingest's answer for a transaction no path proves.
+pub(crate) const PATH_PROVES_NOTHING: &str =
+    "a merkle path proves nothing for a transaction of exactly 64 bytes";
+
+/// The note the proof pass leaves on a request it asks no proof for.
+pub(crate) const NOTE_PATH_PROVES_NOTHING: &str = "pathProvesNothing";
+/// Why: the request's transaction serializes to exactly 64 bytes.
+pub(crate) const WHY_SIXTY_FOUR_BYTES: &str = "sixtyFourByteTransaction";
+
+/// The length of the bytes a proof row of `p.txid` holds or would take, on
+/// the funnel's connection: the stored row's own when one is held with
+/// bytes (the replace and the unchanged arms keep them), else the insert's
+/// (the caller's, else a transaction row's, else the request's). `None`:
+/// no bytes anywhere.
+async fn proof_row_bytes_len_on(
+    conn: &mut sqlx::SqliteConnection,
+    p: &ValidatedProofRow<'_>,
+) -> Result<Option<i64>> {
+    let len: Option<i64> = sqlx::query_scalar(
+        "SELECT COALESCE(
+            (SELECT length(raw_tx) FROM proven_txs WHERE txid = ?1 AND raw_tx IS NOT NULL LIMIT 1),
+            ?2,
+            (SELECT length(raw_tx) FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL LIMIT 1),
+            (SELECT length(raw_tx) FROM proven_tx_reqs WHERE txid = ?1 AND raw_tx IS NOT NULL LIMIT 1)
+        )",
+    )
+    .bind(p.txid)
+    .bind(p.raw_tx.map(|raw| raw.len() as i64))
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(len)
 }
 
 /// THE proof-store funnel, on an open connection (inside the caller's
@@ -5025,6 +5112,21 @@ pub(crate) async fn store_validated_proof_on(
             block_height: p.block_height,
             processed_height: gate,
         });
+    }
+    // THE RULE OF PROOF (BRC-237, `crate::proof_leaf`): no proof row is
+    // stored, replaced or re-anchored for a transaction whose bytes are
+    // exactly 64 long. One read of the length of the bytes the row holds
+    // or the insert below would take.
+    if proof_row_bytes_len_on(&mut *conn, p).await?
+        == Some(crate::proof_leaf::UNPROVABLE_TX_LEN as i64)
+    {
+        tracing::warn!(
+            txid = %p.txid,
+            block_height = p.block_height,
+            marker = "proof_path_proves_nothing",
+            "store_validated_proof: a transaction of exactly 64 bytes is proven by no merkle path; no proof row written, it stays unproven"
+        );
+        return Ok(StoreProofOutcome::ProvesNothing);
     }
     let now = chrono::Utc::now();
     let existing: Option<(i64, String, i64, String)> = sqlx::query_as(

@@ -1384,7 +1384,7 @@ async fn insert_proven_tx_from_bump(
             );
             Ok(None)
         }
-        StoreProofOutcome::NoRawTx => {
+        StoreProofOutcome::NoRawTx | StoreProofOutcome::ProvesNothing => {
             tracing::warn!(
                 txid = %txid,
                 "internalize: the proof row could not be written; the transaction is tracked as unproven"
