@@ -223,9 +223,10 @@ struct Pass<'a> {
 }
 
 /// Runs every input of every transaction of `bytes` that the BEEF does not
-/// prove (no BUMP of its own, its txid in no BUMP) against the output it
-/// spends, under its word: the subject and every unproven ancestor. A
-/// transaction the BEEF proves is not run.
+/// prove (no BUMP of its own, its txid in no BUMP, or exactly 64 bytes
+/// long: BRC-237, `crate::proof_leaf`) against the output it spends, under
+/// its word: the subject and every unproven ancestor. A transaction the
+/// BEEF proves is not run.
 pub(crate) fn verify_unproven_inputs(
     bytes: &[u8],
     network: &str,
@@ -235,6 +236,7 @@ pub(crate) fn verify_unproven_inputs(
     // transaction's inputs name.
     let mut heights: HashMap<Hash32, u64> = HashMap::new();
     let mut unproven: Vec<(Hash32, Vec<(Hash32, u32)>)> = Vec::new();
+    let mut unprovable: HashSet<Hash32> = HashSet::new();
     for element in BeefStream::new(bytes) {
         match element.map_err(|_| stream_fault())? {
             Element::Bump(bump) => {
@@ -242,15 +244,26 @@ pub(crate) fn verify_unproven_inputs(
                     heights.entry(*txid).or_insert(bump.block_height);
                 }
             }
+            // An entry of exactly 64 bytes carries no path whatever the
+            // BEEF says (BRC-237, `crate::proof_leaf`): it is unproven, its
+            // inputs are run as an unproven entry's are.
             Element::Tx {
                 txid,
-                bump_index: None,
+                bump_index,
                 body,
                 ..
-            } => unproven.push((txid, body.inputs.iter().map(|i| (i.prev, i.vout)).collect())),
+            } if bump_index.is_none() || !crate::proof_leaf::path_can_prove(&body.raw) => {
+                if !crate::proof_leaf::path_can_prove(&body.raw) {
+                    unprovable.insert(txid);
+                }
+                unproven.push((txid, body.inputs.iter().map(|i| (i.prev, i.vout)).collect()))
+            }
             _ => {}
         }
     }
+    // Nor does a BUMP leaf naming a 64-byte entry's txid prove it, nor give
+    // its coins a height.
+    heights.retain(|txid, _| !unprovable.contains(txid));
     let wanted = unproven
         .into_iter()
         .filter(|(txid, _)| !heights.contains_key(txid))
@@ -312,7 +325,8 @@ impl Pass<'_> {
                 bump_index,
                 body,
             } => {
-                let proven = bump_index.is_some() || self.heights.contains_key(&txid);
+                let proven = crate::proof_leaf::path_can_prove(&body.raw)
+                    && (bump_index.is_some() || self.heights.contains_key(&txid));
                 if !proven {
                     let missing: HashSet<Hash32> = body
                         .inputs

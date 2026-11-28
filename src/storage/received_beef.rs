@@ -8,6 +8,10 @@
 //!    `Invalid BEEF at byte <n>: <kind>`);
 //! 2. the parse (`Failed to parse AtomicBEEF: ...`) and the subject
 //!    (`BEEF is not AtomicBEEF (missing atomic_txid)`);
+//!    and a subject of exactly 64 bytes ([`SIXTY_FOUR_BYTE_SUBJECT`]:
+//!    BRC-237, no merkle path is ever taken as its proof, so the receipt
+//!    could never complete; an ancestor of that length is not refused, it
+//!    is read as unproven);
 //! 3. the structure, with its roots (`BEEF structure is invalid`);
 //! 4. the caller resolves its chain tracker ([`NO_CHAIN_TRACKER_REFUSAL`]
 //!    when it has none);
@@ -94,6 +98,12 @@ pub fn refuse_invalid_beef_bytes(bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// The refusal of a received AtomicBEEF whose subject serializes to exactly
+/// 64 bytes (BRC-237: a transaction of that length is never taken as
+/// proven by a merkle path, so its receipt could never complete).
+pub(crate) const SIXTY_FOUR_BYTE_SUBJECT: &str =
+    "a transaction of exactly 64 bytes cannot be received: a merkle path can never complete it";
+
 /// A received AtomicBEEF whose bytes, subject and structure are checked
 /// (steps 1 to 3), with the roots its structure proves.
 pub(crate) struct ReceivedBeef {
@@ -113,6 +123,19 @@ pub(crate) fn read_received_beef(bytes: &[u8]) -> Result<ReceivedBeef> {
     let txid = beef.atomic_txid.clone().ok_or_else(|| {
         Error::ValidationError("BEEF is not AtomicBEEF (missing atomic_txid)".to_string())
     })?;
+    // A 64-byte subject is refused by name before any verdict, row,
+    // reservation or post (BRC-237, `crate::proof_leaf`).
+    if beef
+        .find_txid(&txid)
+        .is_some_and(|entry| match entry.raw_tx() {
+            Some(raw) => !crate::proof_leaf::path_can_prove(raw),
+            None => entry
+                .tx()
+                .is_some_and(|tx| !crate::proof_leaf::path_can_prove(&tx.to_binary())),
+        })
+    {
+        return Err(Error::ValidationError(SIXTY_FOUR_BYTE_SUBJECT.to_string()));
+    }
     // bsv-rs's `verify_valid` (since 0.8.11) reads the structure alone
     // (its flag decides nothing): a txid-only entry no BUMP
     // proves is refused here, one a BUMP proves passes to step 5.

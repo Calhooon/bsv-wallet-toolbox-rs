@@ -222,7 +222,7 @@ pub async fn internalize_action_internal(
     //
     // Done here, synchronously, because `Beef` holds `RefCell`-bearing
     // transactions and must not be borrowed across an await point.
-    let bump_claim = extract_bump_claim(&beef, &txid);
+    let bump_claim = extract_bump_claim(&beef, &txid, &raw_tx);
 
     // Step 1d: VALIDATE that claimed proof against the wallet's ChainTracker.
     // `Some` means the proof is safe to store as a `proven_txs` row; `None`
@@ -388,7 +388,10 @@ pub async fn internalize_action_internal(
     // 'completed' from `has_proof` alone while never writing `proven_tx_id`
     // and never creating a req, so the tx was unreachable by every
     // proof-linking path forever (Calgooon/bsv-wallet-toolbox-rs#8).
-    let has_proof = beef.find_bump(&txid).is_some();
+    // A 64-byte transaction carries no path whatever the BEEF says
+    // (BRC-237, `crate::proof_leaf`); the door refused such a subject
+    // already (`received_beef::SIXTY_FOUR_BYTE_SUBJECT`).
+    let has_proof = crate::proof_leaf::path_can_prove(&raw_tx) && beef.find_bump(&txid).is_some();
     // Whether a `proven_txs` row was actually WRITTEN for this transaction
     // (a validated proof the LAG gate defers writes none): the status and
     // the request below follow the row, never the claim.
@@ -1231,13 +1234,15 @@ async fn block_hash_at_height(storage: &StorageSqlx, height: u32) -> String {
 /// Synchronous by design: `Beef` owns `RefCell`-bearing transactions and must
 /// not be held across an await point, so every field is copied out here.
 /// Returns `None` when there is no BUMP for `txid`, when the root cannot be
-/// computed from it, or when `txid` is absent from the BUMP's level-0 leaves.
-fn extract_bump_claim(beef: &Beef, txid: &str) -> Option<BumpClaim> {
+/// computed from it, when `txid` is absent from the BUMP's level-0 leaves,
+/// or when `raw_tx` (the subject's bytes) is exactly 64 bytes long: no path
+/// proves such a transaction (BRC-237, `crate::proof_leaf::proven_by`).
+fn extract_bump_claim(beef: &Beef, txid: &str, raw_tx: &[u8]) -> Option<BumpClaim> {
     let bump = beef.find_bump(txid)?;
 
     // compute_root(Some(txid)) fails unless txid is actually in the path, so a
     // malformed or unrelated BUMP is rejected right here.
-    let computed_root = bump.compute_root(Some(txid)).ok()?;
+    let computed_root = crate::proof_leaf::proven_by(raw_tx, txid, bump)?;
 
     // TS parity: internalizeAction.ts:465-472 — the leaf index comes from the
     // level-0 entry whose hash IS the txid; TS throws when it is missing.
@@ -3413,7 +3418,8 @@ mod tests {
     fn test_extract_bump_claim() {
         let (beef_bytes, txid, _satoshis, bump, _tracker) = create_proven_atomic_beef();
         let beef = Beef::from_binary(&beef_bytes).unwrap();
-        let claim = extract_bump_claim(&beef, &txid).expect("BUMP present");
+        let raw = beef.find_txid(&txid).unwrap().tx().unwrap().to_binary();
+        let claim = extract_bump_claim(&beef, &txid, &raw).expect("BUMP present");
         assert_eq!(claim.height, PROVEN_HEIGHT);
         assert_eq!(claim.idx, 0);
         assert_eq!(claim.computed_root, bump.compute_root(Some(&txid)).unwrap());
@@ -3431,7 +3437,13 @@ mod tests {
                 .to_binary(),
             None,
         );
-        assert!(extract_bump_claim(&plain, &plain_txid).is_none());
+        let plain_raw = plain
+            .find_txid(&plain_txid)
+            .unwrap()
+            .tx()
+            .unwrap()
+            .to_binary();
+        assert!(extract_bump_claim(&plain, &plain_txid, &plain_raw).is_none());
     }
 
     /// A BUMP that does not actually contain the target txid yields no claim —
@@ -3440,13 +3452,33 @@ mod tests {
     fn test_extract_bump_claim_rejects_unrelated_bump() {
         let (beef_bytes, txid, ..) = create_proven_atomic_beef();
         let mut beef = Beef::from_binary(&beef_bytes).unwrap();
+        let raw = beef.find_txid(&txid).unwrap().tx().unwrap().to_binary();
         // Replace the BUMP with one proving a DIFFERENT txid at the same height.
         let other = MerklePath::from_coinbase_txid(&"7c".repeat(32), PROVEN_HEIGHT);
         beef.bumps = vec![other];
         assert!(
-            extract_bump_claim(&beef, &txid).is_none(),
+            extract_bump_claim(&beef, &txid, &raw).is_none(),
             "a BUMP that does not contain the txid must not be usable as its proof"
         );
+    }
+
+    /// A 64-byte transaction's BUMP yields no claim even where it carries
+    /// the txid (BRC-237); its 65-byte twin's yields one.
+    #[test]
+    fn extract_bump_claim_reads_no_path_for_a_64_byte_transaction() {
+        for (len, claimed) in [(64, false), (65, true)] {
+            let raw = crate::proof_leaf::tx_of_len(len, 0x64);
+            let txid = crate::proof_leaf::txid_of(&raw);
+            let (path, _) = crate::proof_leaf::honest_path(&txid, PROVEN_HEIGHT);
+            let mut beef = Beef::new();
+            let bump = beef.merge_bump(path);
+            beef.merge_raw_tx(raw.clone(), Some(bump));
+            assert_eq!(
+                extract_bump_claim(&beef, &txid, &raw).is_some(),
+                claimed,
+                "{len} bytes"
+            );
+        }
     }
 
     // =========================================================================
