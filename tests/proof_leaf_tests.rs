@@ -13,7 +13,7 @@ mod sixty_four;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::TxStatusDetail;
 use bsv_wallet_toolbox_rs::{
-    BlockHeader, GetMerklePathResult, GetStatusForTxidsResult, MonitorStorage,
+    BlockHeader, GetMerklePathResult, GetStatusForTxidsResult, MonitorStorage, StorageSqlx,
 };
 
 use sixty_four::*;
@@ -312,5 +312,252 @@ async fn a_completed_word_and_proof_row_a_store_holds_for_a_64_byte_transaction_
         if len == 64 {
             assert_eq!(checks, 0, "the read check writes no record for it");
         }
+    }
+}
+
+/// One row of the txid of `raw` holding `bytes` (empty: a row stored with
+/// no bytes): a transaction row of user `user`, or with `None` the request.
+async fn row_holding(s: &StorageSqlx, raw: &[u8], user: Option<i64>, bytes: &[u8]) {
+    let txid = txid_of(raw);
+    let held = hex::encode(bytes);
+    let sql = match user {
+        Some(user) => format!(
+            "INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) \
+             VALUES ({user},'unproven','ref-{user}-{txid}',1,-1000,1,0,'a witness','{txid}',X'{held}',datetime('now'),datetime('now'))"
+        ),
+        None => format!(
+            "INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,created_at,updated_at) \
+             VALUES ('{txid}','unmined',0,'{{}}',0,'{{}}',X'{held}',datetime('now'),datetime('now'))"
+        ),
+    };
+    exec(s, &sql).await;
+}
+
+/// The funnel reached with no bytes in hand (`ingest_merkle_proof`: an
+/// inline path, the walk's fetch) for a transaction of `len` bytes, under
+/// a confirming tracker, in a store whose rows of that txid are, in the
+/// order written: `empty_beside_another_users` a transaction row with an
+/// empty blob then another user's with the bytes; `empty_request` a
+/// request with empty bytes then a transaction row with the bytes;
+/// `empty_row_beside_request` a transaction row with an empty blob then
+/// the request with the bytes. What the answer says and the proof rows.
+async fn ingested_beside_an_empty_row(len: usize, cell: &str) -> (String, i64) {
+    let raw = tx_of_len(len, 0x36);
+    let txid = txid_of(&raw);
+    let s = store(std::sync::Arc::new(MockWalletServices::new())).await;
+    bsv_wallet_toolbox_rs::WalletStorageWriter::find_or_insert_user(&*s, &"03".repeat(33))
+        .await
+        .unwrap();
+    match cell {
+        "empty_beside_another_users" => {
+            row_holding(&s, &raw, Some(1), &[]).await;
+            row_holding(&s, &raw, Some(2), &raw).await;
+        }
+        "empty_request" => {
+            row_holding(&s, &raw, None, &[]).await;
+            row_holding(&s, &raw, Some(1), &raw).await;
+        }
+        "empty_row_beside_request" => {
+            row_holding(&s, &raw, Some(1), &[]).await;
+            row_holding(&s, &raw, None, &raw).await;
+        }
+        other => panic!("no such cell: {other}"),
+    }
+    let (path, _) = path_of(&txid);
+    let answer = s
+        .ingest_merkle_proof(&txid, &path.to_binary(), HEIGHT, &"c".repeat(64), None)
+        .await
+        .unwrap();
+    let answer = format!("{answer:?}");
+    let (proofs, checks, _, req, _) = held(&s, &txid).await;
+    let row_len: Option<i64> =
+        sqlx::query_scalar("SELECT length(raw_tx) FROM proven_txs WHERE txid = ?")
+            .bind(&txid)
+            .fetch_optional(s.writer())
+            .await
+            .unwrap();
+    let words: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ? ORDER BY user_id")
+            .bind(&txid)
+            .fetch_all(s.writer())
+            .await
+            .unwrap();
+    println!(
+        "ingested, {len} bytes, {cell}: proof rows {proofs} (bytes held {row_len:?}) records {checks} transactions {words:?} request {req:?}: {answer}"
+    );
+    (answer, proofs)
+}
+
+/// The funnel reads a 64-byte transaction's length from a row that holds
+/// its bytes: a row of the same txid stored with no bytes (a transaction
+/// row or a request) does not answer for it, and no proof row is stored.
+#[tokio::test]
+async fn the_funnel_stores_no_proof_row_for_a_64_byte_transaction_beside_a_row_with_no_bytes() {
+    let mut cells = Vec::new();
+    for cell in [
+        "empty_beside_another_users",
+        "empty_request",
+        "empty_row_beside_request",
+    ] {
+        cells.push((cell, ingested_beside_an_empty_row(64, cell).await));
+    }
+    for (cell, (answer, proofs)) in cells {
+        assert_eq!(proofs, 0, "{cell}: {answer}");
+        assert!(answer.contains("proves nothing"), "{cell}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn the_funnel_stores_the_65_byte_twin_beside_a_row_with_no_bytes_as_today() {
+    for cell in [
+        "empty_beside_another_users",
+        "empty_request",
+        "empty_row_beside_request",
+    ] {
+        let (answer, proofs) = ingested_beside_an_empty_row(65, cell).await;
+        assert_eq!(proofs, 1, "{cell}: {answer}");
+    }
+}
+
+/// The funnel reached for a transaction of `len` bytes, under a confirming
+/// tracker, in a store that holds its bytes in one row and, under the same
+/// txid, a second row whose bytes are another transaction's (they do not
+/// hash to the txid), 64 long beside a transaction of another length and 65
+/// beside one of 64. The rows, in the order written: `beside_another_users`
+/// a transaction row with the bytes then another user's with the other
+/// bytes; `beside_request` a transaction row with the bytes then the
+/// request with the other bytes; `request_beside_row` a transaction row
+/// with the other bytes then the request with the bytes. Reached with no
+/// bytes in hand (`ingest_merkle_proof`) or, `in_hand`, with the
+/// transaction's own (`internalize_action` of a third user, the bundle's
+/// path carrying the txid). What the answer says, the proof rows and the
+/// length of the bytes the proof row holds.
+async fn reached_beside_bytes_of_another(
+    len: usize,
+    cell: &str,
+    in_hand: bool,
+) -> (String, i64, Option<i64>) {
+    let raw = tx_of_len(len, 0x37);
+    let txid = txid_of(&raw);
+    let other = tx_of_len(if len == 64 { 65 } else { 64 }, 0x38);
+    assert_ne!(txid_of(&other), txid);
+    let s = store(std::sync::Arc::new(MockWalletServices::new())).await;
+    for key in ["03", "04"] {
+        bsv_wallet_toolbox_rs::WalletStorageWriter::find_or_insert_user(&*s, &key.repeat(33))
+            .await
+            .unwrap();
+    }
+    match cell {
+        "beside_another_users" => {
+            row_holding(&s, &raw, Some(1), &raw).await;
+            row_holding(&s, &raw, Some(2), &other).await;
+        }
+        "beside_request" => {
+            row_holding(&s, &raw, Some(1), &raw).await;
+            row_holding(&s, &raw, None, &other).await;
+        }
+        "request_beside_row" => {
+            row_holding(&s, &raw, Some(1), &other).await;
+            row_holding(&s, &raw, None, &raw).await;
+        }
+        other => panic!("no such cell: {other}"),
+    }
+    let (path, _) = path_of(&txid);
+    let answer = if in_hand {
+        let mut beef = bsv_rs::transaction::Beef::new();
+        let bump = beef.merge_bump(path);
+        beef.merge_raw_tx(raw.clone(), Some(bump));
+        let mut tx = vec![0x01, 0x01, 0x01, 0x01];
+        let mut id = hex::decode(&txid).unwrap();
+        id.reverse();
+        tx.extend_from_slice(&id);
+        tx.extend_from_slice(&beef.to_binary());
+        let args = bsv_rs::wallet::InternalizeActionArgs {
+            tx,
+            outputs: vec![bsv_rs::wallet::InternalizeOutput {
+                output_index: 0,
+                protocol: "basket insertion".to_string(),
+                payment_remittance: None,
+                insertion_remittance: Some(bsv_rs::wallet::BasketInsertion {
+                    basket: "received".to_string(),
+                    custom_instructions: None,
+                    tags: None,
+                }),
+            }],
+            description: "a received transaction".to_string(),
+            labels: None,
+            seek_permission: None,
+        };
+        let auth = bsv_wallet_toolbox_rs::AuthId::with_user_id("04".repeat(33), 3);
+        let answer =
+            bsv_wallet_toolbox_rs::WalletStorageWriter::internalize_action(&*s, &auth, args).await;
+        match answer {
+            Ok(r) => format!("accepted {}", r.base.accepted),
+            Err(e) => format!("refused: {e}"),
+        }
+    } else {
+        let answer = s
+            .ingest_merkle_proof(&txid, &path.to_binary(), HEIGHT, &"c".repeat(64), None)
+            .await
+            .unwrap();
+        format!("{answer:?}")
+    };
+    let (proofs, checks, _, req, _) = held(&s, &txid).await;
+    let row_len: Option<i64> =
+        sqlx::query_scalar("SELECT length(raw_tx) FROM proven_txs WHERE txid = ?")
+            .bind(&txid)
+            .fetch_optional(s.writer())
+            .await
+            .unwrap();
+    let words: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ? ORDER BY user_id")
+            .bind(&txid)
+            .fetch_all(s.writer())
+            .await
+            .unwrap();
+    println!(
+        "reached, {len} bytes, {cell}, bytes in hand {in_hand}: proof rows {proofs} (bytes held {row_len:?}) records {checks} transactions {words:?} request {req:?}: {answer}"
+    );
+    (answer, proofs, row_len)
+}
+
+const CELLS_BESIDE_ANOTHER: [&str; 3] = [
+    "beside_another_users",
+    "beside_request",
+    "request_beside_row",
+];
+
+/// The funnel judges a transaction to be exactly 64 bytes long only by a
+/// copy whose bytes hash to its txid: 64 bytes of another transaction held
+/// under the txid of a 65-byte transaction do not answer for its length,
+/// and its proof row is stored, with no bytes in hand and with its own.
+#[tokio::test]
+async fn the_funnel_stores_the_65_byte_twin_beside_64_bytes_of_another_transaction() {
+    let mut cells = Vec::new();
+    for in_hand in [false, true] {
+        for cell in CELLS_BESIDE_ANOTHER {
+            let seen = reached_beside_bytes_of_another(65, cell, in_hand).await;
+            cells.push((cell, in_hand, seen));
+        }
+    }
+    for (cell, in_hand, (answer, proofs, row_len)) in cells {
+        assert_eq!(proofs, 1, "{cell}, bytes in hand {in_hand}: {answer}");
+        if in_hand {
+            assert_eq!(row_len, Some(65), "{cell}: the row holds the bytes in hand");
+        }
+    }
+}
+
+/// The mirror: a 64-byte transaction whose bytes a row holds stays without
+/// a proof row beside 65 bytes of another transaction under its txid.
+#[tokio::test]
+async fn the_funnel_stores_no_proof_row_for_a_64_byte_transaction_beside_bytes_of_another() {
+    let mut cells = Vec::new();
+    for cell in CELLS_BESIDE_ANOTHER {
+        cells.push((cell, reached_beside_bytes_of_another(64, cell, false).await));
+    }
+    for (cell, (answer, proofs, _)) in cells {
+        assert_eq!(proofs, 0, "{cell}: {answer}");
+        assert!(answer.contains("proves nothing"), "{cell}: {answer}");
     }
 }
