@@ -170,6 +170,11 @@ pub(super) async fn output(
     .unwrap()
 }
 
+/// The seed's status source, handed to a retire by its caller.
+pub(super) fn status_source() -> Arc<dyn WalletServices> {
+    services(&r_raw(), &txid_of(&r_raw()))
+}
+
 fn services(raw: &[u8], proof_of: &str) -> Arc<dyn WalletServices> {
     Arc::new(
         serving(raw, Some(single_leaf_bump(HEIGHT, proof_of)))
