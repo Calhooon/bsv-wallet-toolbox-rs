@@ -666,6 +666,45 @@ mod arc_reduced {
         assert!(delivery.fallback_full);
     }
 
+    /// A batch answer whose items name no txid, in another order than the
+    /// post's: no item is attributed to a posted transaction by its
+    /// position, so the subject has no accepting entry (the answer did not
+    /// include it) and nothing is recorded accepted.
+    #[tokio::test]
+    async fn batch_items_naming_no_txid_write_no_entry() {
+        let c = build_chain();
+        let seen = set(&[&c.a]);
+
+        let mut server = mockito::Server::new_async().await;
+        let batch_mock = server
+            .mock("POST", "/v1/txs")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"[{"txStatus":"SEEN_ON_NETWORK"},{"txStatus":"RECEIVED"}]"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let single_mock = server.mock("POST", "/v1/tx").expect(0).create_async().await;
+
+        let (result, delivery) = arc(&server)
+            .post_beef_seen(&c.beef, std::slice::from_ref(&c.subject), &seen)
+            .await
+            .unwrap();
+        batch_mock.assert_async().await;
+        single_mock.assert_async().await;
+        assert!(
+            result.txid_results.iter().all(|r| !r.is_success()),
+            "{:?}",
+            result.txid_results
+        );
+        assert!(result
+            .txid_results
+            .iter()
+            .all(|r| r.txid == c.subject && r.service_error));
+        assert!(!delivery.fallback_full);
+        assert!(delivery.accepted_txids.is_empty());
+    }
+
     #[tokio::test]
     async fn batch_endpoint_not_served_falls_back_to_the_full_beef() {
         let c = build_chain();
