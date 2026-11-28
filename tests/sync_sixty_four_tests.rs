@@ -137,3 +137,98 @@ async fn the_65_byte_twins_proof_row_is_stored_as_today() {
     assert_eq!(tx_status, "completed");
     assert!(tx_link.is_some());
 }
+
+/// What the store holds of `txid`: the transaction's status and whether it
+/// is linked, the request's status and whether it is linked, proof rows.
+async fn held_rows(s: &StorageSqlx, txid: &str) -> (String, bool, String, bool, i64) {
+    let (tx_status, tx_link): (String, Option<i64>) =
+        ::sqlx::query_as("SELECT status, proven_tx_id FROM transactions WHERE txid = ?")
+            .bind(txid)
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+    let (req_status, req_link): (String, Option<i64>) =
+        ::sqlx::query_as("SELECT status, proven_tx_id FROM proven_tx_reqs WHERE txid = ?")
+            .bind(txid)
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+    let proofs = count(
+        s,
+        &format!("SELECT COUNT(*) FROM proven_txs WHERE txid = '{txid}'"),
+    )
+    .await;
+    (
+        tx_status,
+        tx_link.is_some(),
+        req_status,
+        req_link.is_some(),
+        proofs,
+    )
+}
+
+/// The peer's proof row of a transaction of `len` bytes in one chunk and
+/// the rows that name it (Alice's `completed` transaction row and its
+/// `completed` request, each carrying the transaction's own bytes) in
+/// another, applied in the order `proof_ahead` says.
+async fn sync_in_two_chunks(len: usize, proof_ahead: bool) -> (String, bool, String, bool, i64) {
+    let (p, header) = mined(len);
+    let services = MockWalletServices::builder().roots_valid(true).build();
+    services.set_header_for_height(header);
+    let s = store(DST).await;
+    s.set_services(Arc::new(services));
+    s.find_or_insert_user(ALICE).await.unwrap();
+    let mut t = transaction(1, "ref-1", Some(&p.txid));
+    t.status = TransactionStatus::Completed;
+    t.proof_txid = Some(p.txid.clone());
+    t.raw_tx = Some(p.raw_tx.clone());
+    let mut r = request(1, &p.txid, Some(1));
+    r.status = ProvenTxReqStatus::Completed;
+    r.raw_tx = Some(p.raw_tx.clone());
+    let mut proofs = chunk_for(ALICE);
+    proofs.proven_txs = Some(vec![p.clone()]);
+    let mut rows = chunk_for(ALICE);
+    rows.transactions = Some(vec![t]);
+    rows.proven_tx_reqs = Some(vec![r]);
+    let order = if proof_ahead {
+        [proofs, rows]
+    } else {
+        [rows, proofs]
+    };
+    for chunk in order {
+        s.process_sync_chunk(args_for(ALICE), chunk).await.unwrap();
+    }
+    let seen = held_rows(&s, &p.txid).await;
+    println!("sync in two chunks, proof row ahead {proof_ahead}, {len} bytes: {seen:?}");
+    seen
+}
+
+#[tokio::test]
+async fn a_64_byte_transactions_rows_are_never_stored_completed_whichever_chunk_brings_its_proof_row(
+) {
+    let ahead = sync_in_two_chunks(64, true).await;
+    let behind = sync_in_two_chunks(64, false).await;
+    for (seen, order) in [(ahead, "proof row ahead"), (behind, "proof row behind")] {
+        assert_eq!(
+            seen,
+            ("unproven".into(), false, "unmined".into(), false, 0),
+            "{order}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_65_byte_twins_rows_in_two_chunks_are_stored_as_before() {
+    // The proof row ahead: stored, and the rows linked to it `completed`.
+    assert_eq!(
+        sync_in_two_chunks(65, true).await,
+        ("completed".into(), true, "completed".into(), true, 1)
+    );
+    // The rows ahead of their proof row: inserted as the peer wrote them,
+    // no proof held to link (this line's documented limit), then the proof
+    // row stored.
+    assert_eq!(
+        sync_in_two_chunks(65, false).await,
+        ("completed".into(), false, "completed".into(), false, 1)
+    );
+}

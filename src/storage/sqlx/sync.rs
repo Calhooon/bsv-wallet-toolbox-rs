@@ -1942,7 +1942,19 @@ async fn upsert_proven_tx_req(
             Some(ids) => (notify_with_ids(&req.notify, &ids, false), req.notified),
             None => (req.notify.clone(), req.notified),
         };
-        let status = req_status_word(&req.status)?;
+        let mut status = req_status_word(&req.status)?;
+        // A request whose own bytes are exactly 64 long is never stored
+        // `completed` by this door (BRC-237, `crate::proof_leaf`: no path
+        // proves such a transaction), whichever chunk brings its proof row:
+        // it is stored `unmined`, the proof task's word.
+        if status == "completed"
+            && req
+                .raw_tx
+                .as_deref()
+                .is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw))
+        {
+            status = "unmined".to_string();
+        }
         let result = sqlx::query(
             r#"
             INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, input_beef, proven_tx_id, batch, created_at, updated_at)
@@ -2291,7 +2303,19 @@ async fn upsert_transaction(
             is_new: false,
         })
     } else {
-        // Insert new
+        // Insert new. A row whose own bytes are exactly 64 long is never
+        // stored `completed` by this door (BRC-237, `crate::proof_leaf`),
+        // whichever chunk brings its proof row: it is stored `unproven`.
+        let status_str = if status_str == "completed"
+            && tx
+                .raw_tx
+                .as_deref()
+                .is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw))
+        {
+            "unproven"
+        } else {
+            status_str
+        };
         let result = sqlx::query(
             r#"
             INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, version, lock_time, raw_tx, input_beef, is_outgoing, proven_tx_id, created_at, updated_at)
