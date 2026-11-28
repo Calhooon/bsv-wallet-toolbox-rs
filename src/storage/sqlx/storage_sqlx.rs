@@ -5091,24 +5091,65 @@ pub(crate) const NOTE_PATH_PROVES_NOTHING: &str = "pathProvesNothing";
 pub(crate) const WHY_SIXTY_FOUR_BYTES: &str = "sixtyFourByteTransaction";
 
 /// The length of the bytes a proof row of `p.txid` holds or would take, on
-/// the funnel's connection: the stored row's own when one is held with
-/// bytes (the replace and the unchanged arms keep them), else the insert's
-/// (the caller's, else a transaction row's, else the request's). `None`:
-/// no bytes anywhere.
+/// the funnel's connection, read for one question: is the transaction
+/// exactly 64 bytes long? A txid has one transaction, and the funnel judges
+/// it to be that long only by a copy whose bytes hash to the txid (double
+/// SHA-256): the caller's, or a row's in `proven_txs`, `transactions` or
+/// `proven_tx_reqs`. Where one such copy is held, 64, whatever the other
+/// rows of the txid hold and in whatever order the store returns them.
+///
+/// Otherwise the length a proof row holds or the insert would take: the
+/// stored row's own when one is held with bytes (the replace and the
+/// unchanged arms keep them), else the caller's, else a transaction row's,
+/// else the request's. A row of the txid stored with no bytes (NULL or an
+/// empty blob) answers for no length, and neither does a copy of exactly
+/// 64 bytes that does not hash to the txid: those bytes are not this
+/// transaction's. `None`: no bytes anywhere that answer.
+///
+/// Each statement is a seek on `txid` in each table; only copies of
+/// exactly 64 bytes are read and hashed.
 async fn proof_row_bytes_len_on(
     conn: &mut sqlx::SqliteConnection,
     p: &ValidatedProofRow<'_>,
 ) -> Result<Option<i64>> {
+    let unprovable = crate::proof_leaf::UNPROVABLE_TX_LEN as i64;
+    let held: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT raw_tx FROM proven_txs WHERE txid = ?1 AND length(raw_tx) = ?2
+         UNION ALL
+         SELECT raw_tx FROM transactions WHERE txid = ?1 AND length(raw_tx) = ?2
+         UNION ALL
+         SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?1 AND length(raw_tx) = ?2",
+    )
+    .bind(p.txid)
+    .bind(unprovable)
+    .fetch_all(&mut *conn)
+    .await?;
+    let in_hand = p
+        .raw_tx
+        .filter(|raw| raw.len() == crate::proof_leaf::UNPROVABLE_TX_LEN);
+    let is_the_transaction = |raw: &[u8]| {
+        let mut hash = bsv_rs::primitives::sha256d(raw);
+        hash.reverse();
+        bsv_rs::primitives::to_hex(&hash).eq_ignore_ascii_case(p.txid)
+    };
+    if in_hand
+        .into_iter()
+        .chain(held.iter().map(Vec::as_slice))
+        .any(is_the_transaction)
+    {
+        return Ok(Some(unprovable));
+    }
     let len: Option<i64> = sqlx::query_scalar(
         "SELECT COALESCE(
-            (SELECT length(raw_tx) FROM proven_txs WHERE txid = ?1 AND raw_tx IS NOT NULL LIMIT 1),
-            ?2,
-            (SELECT length(raw_tx) FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL LIMIT 1),
-            (SELECT length(raw_tx) FROM proven_tx_reqs WHERE txid = ?1 AND raw_tx IS NOT NULL LIMIT 1)
+            (SELECT length(raw_tx) FROM proven_txs WHERE txid = ?1 AND length(raw_tx) > 0 AND length(raw_tx) != ?3 LIMIT 1),
+            NULLIF(NULLIF(?2, 0), ?3),
+            (SELECT length(raw_tx) FROM transactions WHERE txid = ?1 AND length(raw_tx) > 0 AND length(raw_tx) != ?3 LIMIT 1),
+            (SELECT length(raw_tx) FROM proven_tx_reqs WHERE txid = ?1 AND length(raw_tx) > 0 AND length(raw_tx) != ?3 LIMIT 1)
         )",
     )
     .bind(p.txid)
     .bind(p.raw_tx.map(|raw| raw.len() as i64))
+    .bind(unprovable)
     .fetch_one(&mut *conn)
     .await?;
     Ok(len)
