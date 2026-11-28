@@ -68,6 +68,7 @@ mod insertion_basket;
 pub mod lock_utils;
 pub mod managers;
 pub mod monitor;
+pub(crate) mod proof_leaf;
 pub mod services;
 pub mod storage;
 pub mod tsc_proof;
