@@ -3,6 +3,8 @@
 //! transient ARC 469. All synthetic: mockito servers, no network, no real
 //! keys.
 
+mod held_bytes;
+
 use std::collections::HashSet;
 use std::sync::Arc as StdArc;
 
@@ -1367,7 +1369,7 @@ mod storage_wiring {
     #[tokio::test]
     async fn a_mined_proof_is_remembered_for_every_provider() {
         let storage = setup_storage().await;
-        let txid = "a".repeat(64);
+        let txid = crate::held_bytes::txid(0xa3);
         let height = 850_000u32;
 
         // A req row so the proof has raw bytes to attach to.
@@ -1385,6 +1387,7 @@ mod storage_wiring {
         .await
         .expect("insert proven_tx_req");
 
+        crate::held_bytes::hold_txid(&storage, &txid).await;
         let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
         let root = bump
             .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))

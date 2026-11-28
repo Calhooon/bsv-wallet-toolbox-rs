@@ -275,7 +275,15 @@ mod push {
             .await;
     }
 
+    /// The transaction the store holds: its bytes hash to its txid, as the
+    /// proof funnel requires of the bytes a proof row is stored for.
+    fn held_tx() -> Transaction {
+        synthetic_tx(None, 0, 1_000)
+    }
+
     async fn seed(storage: &StorageSqlx, txid: &str, req: &str, tx: &str) {
+        let raw = held_tx().to_binary();
+        assert_eq!(held_tx().id(), txid);
         let (user, _) = storage
             .find_or_insert_user(&("02".to_string() + &"cd".repeat(32)))
             .await
@@ -283,10 +291,11 @@ mod push {
         let now = chrono::Utc::now();
         sqlx::query(
             "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, created_at, updated_at) \
-             VALUES (?, ?, 0, '{}', 0, '{}', X'01000000', ?, ?)",
+             VALUES (?, ?, 0, '{}', 0, '{}', ?, ?, ?)",
         )
         .bind(txid)
         .bind(req)
+        .bind(&raw)
         .bind(now)
         .bind(now)
         .execute(storage.writer())
@@ -295,12 +304,13 @@ mod push {
         sqlx::query(
             "INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, \
              version, lock_time, raw_tx, is_outgoing, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, 'arcade vector tx', -500, 1, 0, X'01000000', 1, ?, ?)",
+             VALUES (?, ?, ?, ?, 'arcade vector tx', -500, 1, 0, ?, 1, ?, ?)",
         )
         .bind(user.user_id)
         .bind(txid)
         .bind(tx)
         .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&raw)
         .bind(now)
         .bind(now)
         .execute(storage.writer())
@@ -339,7 +349,7 @@ mod push {
             let Some(expect) = case["expect"]["toolbox_push"].as_str() else {
                 continue;
             };
-            let txid = "ab".repeat(32);
+            let txid = held_tx().id();
             let storage = storage_with_tracker(&[(&txid, HEIGHT)], HEIGHT + 1).await;
             seed(&storage, &txid, "sending", "sending").await;
             let trigger = AtomicBool::new(false);
@@ -376,7 +386,7 @@ mod push {
     async fn mined_then_reorg_unmined_then_mined_again_re_anchors_and_never_latches() {
         let v: Value = serde_json::from_str(VECTOR).unwrap();
         let steps = v["sequences"][0]["steps"].as_array().unwrap().clone();
-        let txid = "ab".repeat(32);
+        let txid = held_tx().id();
         let a1 = HEIGHT;
         let b3 = HEIGHT + 2;
         let fill = |step: &Value| {

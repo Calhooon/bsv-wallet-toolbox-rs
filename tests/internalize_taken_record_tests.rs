@@ -490,15 +490,28 @@ async fn a_proof_row_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
     let user_a = PrivateKey::random().public_key().to_hex();
     let (sync_args, mut chunk) = chunk_for(&user_a);
     let now = chrono::Utc::now();
+    // A row the sync door stores: its path proves its own bytes with its
+    // root. No tracker of this store checked that root.
+    let raw_tx = bsv_rs::transaction::Beef::from_binary(&beef)
+        .unwrap()
+        .find_txid(bsv_rs::Txid::from_hex(&txid).unwrap())
+        .unwrap()
+        .tx()
+        .unwrap()
+        .to_binary();
+    let path = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&txid).unwrap(),
+        900_002,
+    );
     chunk.proven_txs = Some(vec![TableProvenTx {
         proven_tx_id: 3,
         txid: txid.clone(),
         height: 900_002,
         index: 0,
         block_hash: "ab".repeat(32),
-        merkle_root: "cd".repeat(32),
-        merkle_path: vec![1, 2, 3],
-        raw_tx: vec![1],
+        merkle_root: path.compute_root(None).unwrap().to_string(),
+        merkle_path: path.to_binary().unwrap(),
+        raw_tx,
         created_at: now,
         updated_at: now,
     }]);
