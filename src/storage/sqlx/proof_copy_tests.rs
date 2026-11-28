@@ -72,6 +72,20 @@ async fn a_proof_row_whose_bytes_do_not_hash_takes_the_copy_that_does() {
         .await
         .unwrap();
     assert_eq!(height, i64::from(HEIGHT), "re-anchored by the new proof");
+    // The funnel words the root it stores, with no header's root given, as
+    // the path computes it: lower-case hex in display order, the word the
+    // sync door of another store compares as bytes.
+    let worded: String = sqlx::query_scalar("SELECT merkle_root FROM proven_txs WHERE txid = ?")
+        .bind(&txid)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        worded,
+        path.compute_root(Some(crate::tid(&txid)))
+            .unwrap()
+            .to_string()
+    );
 }
 
 /// A request of `txid` holding `req_raw` beside a transaction row holding
