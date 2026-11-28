@@ -737,7 +737,7 @@ Use `get_services_call_history(reset)` to retrieve and optionally reset counters
 ## Broadcast Acceptance Memory (broadcast_memory.rs, 0.3.56)
 
 `BroadcastMemory` (persisted by `StorageSqlx`, `InMemoryBroadcastMemory` for tests) remembers per
-postBeef provider which txids it already accepted / saw / mined. `Services::post_beef` consults it
+postBeef provider which txids it was handed / accepted / saw / mined. `Services::post_beef` consults it
 when one is attached (`WalletServices::set_broadcast_memory`; the `Wallet`, the `Monitor` and
 `StorageSqlx::set_services` attach the storage's memory automatically):
 
@@ -748,7 +748,18 @@ when one is attached (`WalletServices::set_broadcast_memory`; the `Wallet`, the 
   ONCE with the full BEEF. `469` bodies saying the verification timed out are transient.
 - Arcade (`arcade.rs`, `beef_to_ef_batch_skipping`): seen unproven txs stay out of the EF batch
   (the subject is always sent); a missing-parent refusal / `REJECTED` retries once with the full batch.
-- On success the accepting provider's txids are recorded (`accepted`) and it becomes the sticky
-  provider (`broadcast_prefs.last_accepted_provider`). SSE/webhook seen reports record `seen` for
+- On success the accepting provider becomes the sticky provider
+  (`broadcast_prefs.last_accepted_provider`) and its delivery is recorded per transaction
+  (`remember_acceptance`, `accepted_and_handed`): `accepted` for a txid only from an accepting entry
+  of the answer that names it, `handed` (`BROADCAST_STATUS_HANDED`) for every other transaction of
+  the delivery (the delivery's own list, else the requested txids). `accepted` is a word about that
+  transaction. `handed` records that the bytes went to that provider and nothing more: it is not a
+  rung of the ladder (`BroadcastStatus::parse` answers `None`), it is written only where the pair
+  has no row (a `handed` row refreshes), every ladder word replaces it, and it is neither a take
+  nor network evidence, so the seen set (`seen_set_from_records`: `seen` and `mined` alone, as
+  before) leaves no bytes out on it, as it leaves none out on `accepted`. Arcade's accepted `/txs`
+  batch names no transaction, so each member is `handed`; a classic ARC package records the subject
+  its answer names `accepted` and the package's other transactions `handed`. Witnesses:
+  `tests/memory_word_tests.rs`, `tests/broadcast_memory_tests.rs`. SSE/webhook seen reports record `seen` for
   the reporting plane; proofs record `mined` for `network` (counts for every provider).
 - No memory attached = full package, static order: nothing changes for existing callers.
