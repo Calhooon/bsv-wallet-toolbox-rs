@@ -295,12 +295,20 @@ Broadcasts transactions waiting to be sent.
 #### ArcadeEventsTask
 
 `apply_event` serves the SSE and webhook paths. The SEEN, IN_BLOCK
-(`STUMP_PROCESSING`) and MINED arms all call the existing
-`mark_transaction_seen_on_network_by`. Its SQLx implementation uses one
-`BEGIN IMMEDIATE` transaction for the request's `unmined` status, the
-transaction's `unproven` status, and the provider's broadcast hint (#205).
-Cancellation or a status-write error before commit rolls back the group.
-The hint is optional: a hint-write error is logged without being returned.
+(`STUMP_PROCESSING`) and MINED arms all call
+`mark_transaction_seen_on_network_by`. A frame that says the network has
+seen or mined a transaction is a take: the SQLx implementation asks the
+competitor lookup before the writer (`competitor_check`), then applies it
+through the one take write (`competitor_proof::apply_take_on`) in one
+`BEGIN IMMEDIATE` transaction: refused beside a competitor's checked proof
+(`takeNotCounted`), waiting beside a stored competitor proof whose root no
+tracker answered (`trackerNotAnswered`), else the request `unmined`, every
+row of the txid neither `failed` nor `completed` `unproven` (each user's,
+as the door's take lifts them) and the provider's `seen` recorded. A
+replayed frame on a txid with nothing left to lift writes nothing.
+Cancellation or a write error before commit rolls back the group, the take's
+record included (witnesses `src/storage/sqlx/stream_take_tests.rs`). A MINED
+frame's own proof goes the proof road, unchanged.
 
 Under a held writer, each status path waits one `busy_timeout` and returns
 typed `StoreBusy` with nothing written and no proof-fetch flag (#44).
