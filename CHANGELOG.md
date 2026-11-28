@@ -31,10 +31,23 @@
   answered for <txid>: nothing retired, ask again") with nothing written
   when no status source answered for the transaction or the status call
   erred; the host asks again.
-- An event-stream seen frame that the take refuses (a competitor's checked
-  proof standing) or that waits (a stored competitor proof whose root no
-  tracker answered) lifts no row and answers `false`; a failure of the
+- An event-stream seen frame (`mark_transaction_seen_on_network_by`, the
+  callback's status write) is one store write with nothing awaited ahead of
+  it: no service, no tracker and no reader-pool read comes before the
+  writer, so a held store answers `StoreBusy` after the writer's one wait.
+  A frame the take refuses (a stored competitor proof with its root-check
+  record) or that waits (a stored competitor proof with no record: the
+  note `takeNotCounted`, why `storedProofNotChecked`) lifts no row and
+  answers `false`; the send-waiting pass applies or refuses a waiting lift
+  once the tracker has answered for the stored proof. A failure of the
   take's record rolls the lift back and the frame answers the error.
+- A `PostBeefResult` entry under a txid is the broadcaster's answer for
+  that txid. Arcade's accepted `/txs` batch carries no entry (its summary
+  is in the result's notes and its `status` is `success`), so each
+  transaction of the batch has its status read; its `/tx` answer is an
+  entry under the txid it names; a refused `/txs` batch is one fault entry
+  for the subject (`service_error`), not a rejection. Classic ARC reads
+  the status of every posted txid its submit did not answer.
 
 - The bounds: a 10 s connect time on every door; explorers 64 MiB (one transaction of 32 MiB as hex), ARC and Arcade REST 8 MiB, the block header service, Chaintracks and the header fallback 4 MiB, the fiat rates 256 KiB, the unauthenticated storage door 16 MiB (the authenticated door's own application bound) with a 30 s total time per call (`StorageClient::set_timeout`; it had none), the Arcade event stream 1 MiB a line and 1 MiB a frame's data, where each data line counts its value and one for the line itself (a frame of many short or empty data lines meets the cap as a frame of long ones does). The existing total times stand (30 s for the providers by default, 15 s for the header fallback, 10 s for the fiat rates). When an answer meets a bound the host sees `Network error: ... the answer passed this door's bound of <n> bytes; the read stopped there` for that call (an explorer ladder asks its next rung), and on the event stream `SSE stream: a line passed the stream's bound of 1048576 bytes; the connection ends there` in the task's log before it reconnects.
 
@@ -53,13 +66,19 @@
   transaction, through the one take write. An event-stream frame that says
   the network has seen or mined a transaction lifts its rows through
   `apply_take_on`, as every other take does: refused beside a competitor's
-  checked proof, the tracker asked of an unchecked stored one, the request
+  checked proof, waiting beside an unchecked stored one, the request
   `unmined` and every row of the txid neither `failed` nor `completed`
   `unproven`, the provider's take recorded in the same write. At every post
   of a bundle a row is lifted only on a result entry that names its txid
   with an accepting word (the receive door, the wallet's own post, the
   stored post, the send-waiting pass); an overall success or an entry about
   another transaction of the bundle lifts nothing of it.
+- A broadcaster's own answer that it already holds the transaction is a
+  take. Bitails' error code is read as a JSON number or a string, so its
+  `-27` (already in the mempool) is the accepting entry and its `-25`
+  the double spend or orphan it names; WhatsOnChain's `txn-already-known`
+  and `already in block chain` bodies are accepting entries beside
+  `already in the mempool`.
 - A question that could not be asked is not an answer: the alive check
   answers alive, not alive (a status source that answered does not know
   the transaction) or could not look (no source answered, or the call
