@@ -10,6 +10,8 @@
 //!   push-status storage transitions (`mark_transaction_seen_on_network`,
 //!   `mark_transaction_rejected`)
 
+mod held_bytes;
+
 use bsv_rs::script::{LockingScript, UnlockingScript};
 use bsv_rs::transaction::{
     Beef, MerklePath, Transaction, TransactionInput, TransactionOutput, BEEF_V1,
@@ -676,6 +678,7 @@ mod proof_ingestion {
         .execute(storage.writer())
         .await
         .expect("insert transaction");
+        crate::held_bytes::hold_txid(storage, txid).await;
     }
 
     async fn req_status(storage: &StorageSqlx, txid: &str) -> String {
@@ -699,7 +702,7 @@ mod proof_ingestion {
     #[tokio::test]
     async fn ingest_happy_path_validates_and_completes() {
         let storage = setup_storage().await;
-        let txid = "a".repeat(64);
+        let txid = crate::held_bytes::txid(0xa1);
         let height = 850_000u32;
         seed_tx(&storage, &txid, "unmined", "unproven").await;
 
@@ -807,7 +810,7 @@ mod proof_ingestion {
     #[tokio::test]
     async fn ingest_stores_header_root_when_provided() {
         let storage = setup_storage().await;
-        let txid = "d".repeat(64);
+        let txid = crate::held_bytes::txid(0xd1);
         let height = 850_000u32;
         seed_tx(&storage, &txid, "unmined", "unproven").await;
 
@@ -1294,6 +1297,7 @@ mod triage_inline_proofs {
         .execute(storage.writer())
         .await
         .expect("insert transaction");
+        crate::held_bytes::hold_txid(storage, txid).await;
     }
 
     async fn req_status(storage: &StorageSqlx, txid: &str) -> String {
@@ -1344,8 +1348,8 @@ mod triage_inline_proofs {
     #[tokio::test]
     async fn two_of_three_mined_with_proofs_complete_without_a_second_lookup() {
         let storage = setup_storage().await;
-        let mined_a = "a".repeat(64);
-        let mined_b = "b".repeat(64);
+        let mined_a = crate::held_bytes::txid(0xa2);
+        let mined_b = crate::held_bytes::txid(0xb2);
         let mempool = "c".repeat(64);
         let (height_a, height_b) = (860_000u32, 860_001u32);
 
@@ -1405,8 +1409,8 @@ mod triage_inline_proofs {
     #[tokio::test]
     async fn one_unanswerable_txid_does_not_skip_the_batch() {
         let storage = setup_storage().await;
-        let mined_a = "1".repeat(64);
-        let mined_b = "2".repeat(64);
+        let mined_a = crate::held_bytes::txid(0x11);
+        let mined_b = crate::held_bytes::txid(0x12);
         // Arcade's per-txid call failed for this one: reported unknown,
         // never a hard error for the whole batch.
         let unanswered = "3".repeat(64);
@@ -1457,7 +1461,7 @@ mod triage_inline_proofs {
     #[tokio::test]
     async fn an_invalid_inline_proof_falls_back_to_the_fetch() {
         let storage = setup_storage().await;
-        let txid = "4".repeat(64);
+        let txid = crate::held_bytes::txid(0x14);
         let other = "5".repeat(64); // the BUMP the status answer lies with
         let height = 862_000u32;
 

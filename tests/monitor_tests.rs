@@ -7,6 +7,8 @@
 //! - Custom task configuration
 //! - Callback invocation
 
+mod held_bytes;
+
 #[cfg(feature = "sqlite")]
 mod monitor_integration {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -278,7 +280,7 @@ mod monitor_integration {
         use bsv_wallet_toolbox_rs::services::TxStatusDetail;
         use bsv_wallet_toolbox_rs::{GetMerklePathResult, GetStatusForTxidsResult};
 
-        let txid = "a".repeat(64);
+        let txid = crate::held_bytes::txid(0xa4);
         let height = 850000u32;
 
         // Build a valid BUMP (coinbase-style single-tx merkle path) and hex-encode it.
@@ -341,6 +343,7 @@ mod monitor_integration {
         .await
         .expect("insert proven_tx_req");
 
+        crate::held_bytes::hold_txid(&storage, &txid).await;
         // Only enable check_for_proofs.
         let mut opts = all_tasks_disabled();
         opts.tasks.check_for_proofs.enabled = true;
@@ -386,7 +389,7 @@ mod monitor_integration {
         use bsv_wallet_toolbox_rs::services::TxStatusDetail;
         use bsv_wallet_toolbox_rs::{GetMerklePathResult, GetStatusForTxidsResult};
 
-        let txid = "c".repeat(64);
+        let txid = crate::held_bytes::txid(0xc4);
         let height = 851_234u32;
 
         let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
@@ -480,6 +483,7 @@ mod monitor_integration {
         .await
         .expect("insert proven_tx_req");
 
+        crate::held_bytes::hold_txid(&storage, &txid).await;
         // Precondition: the consumer oracle reads "not confirmed".
         let before: Option<i64> =
             sqlx::query_scalar("SELECT proven_tx_id FROM transactions WHERE txid = ?")
@@ -828,6 +832,7 @@ mod monitor_integration {
         .execute(storage.writer())
         .await
         .expect("insert transaction");
+        crate::held_bytes::hold_txid(storage, txid).await;
     }
 
     async fn req_rows(storage: &StorageSqlx, txid: &str) -> Vec<(String, Option<i64>)> {
@@ -853,7 +858,7 @@ mod monitor_integration {
     /// the walk below never saw the row and it stayed proof-less forever.
     #[tokio::test]
     async fn run_once_adopts_a_proofless_completed_tx_with_no_req() {
-        let txid = "f".repeat(64);
+        let txid = crate::held_bytes::txid(0xf4);
         let (mock, merkle_root) = mined_with_bump(&txid, 852_001);
         let (storage, services) = setup_storage_and_services(mock).await;
         wire_tracker(&storage, 852_001, &merkle_root).await;
@@ -902,7 +907,7 @@ mod monitor_integration {
     /// covered by the same adoption — the net is status-agnostic on purpose.
     #[tokio::test]
     async fn run_once_adopts_an_orphan_unproven_tx_too() {
-        let txid = "e".repeat(64);
+        let txid = crate::held_bytes::txid(0xe4);
         let (mock, merkle_root) = mined_with_bump(&txid, 852_002);
         let (storage, services) = setup_storage_and_services(mock).await;
         wire_tracker(&storage, 852_002, &merkle_root).await;

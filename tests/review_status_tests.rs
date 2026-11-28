@@ -5,6 +5,8 @@
 //! 2. (REMOVED) Blind release of outputs from failed txs — replaced by UTXO-verified rollback
 //! 3. Mark transactions completed when proof exists (proven_tx_req completed with proven_tx_id)
 
+mod held_bytes;
+
 #[cfg(feature = "sqlite")]
 mod review_status {
     use std::sync::Arc;
@@ -504,7 +506,7 @@ mod review_status {
     async fn test_review_status_syncs_completed_proof() {
         let (storage, auth) = setup_storage().await;
         let user_id = auth.user_id.unwrap();
-        let txid = "dd".repeat(32);
+        let txid = crate::held_bytes::txid(0xdd);
 
         // Insert a transaction with status 'unproven'
         insert_transaction(&storage, user_id, &txid, "unproven").await;
@@ -542,6 +544,7 @@ mod review_status {
         // (simulating that a proof was found and stored)
         insert_proven_tx_req(&storage, &txid, "completed", Some(proven_tx_id)).await;
 
+        crate::held_bytes::hold_txid(&storage, &txid).await;
         // Verify initial state
         let row: (String,) = sqlx::query_as("SELECT status FROM transactions WHERE txid = ?")
             .bind(&txid)

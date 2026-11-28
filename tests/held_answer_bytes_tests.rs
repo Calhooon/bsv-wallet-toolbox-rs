@@ -135,10 +135,12 @@ async fn a_take_reads_no_outpoint_from_bytes_that_do_not_hash() {
     assert!(notes.contains("takeNotRecovered") && notes.contains("noHeldBytesHashToTxid"));
 }
 
-/// A checked proof's completion over the `failed` row: the rows completed,
-/// no input marked from the bytes, the note says so.
+/// A proof beside held bytes that do not hash to the txid: the proof
+/// funnel stores a proof row only for a transaction it holds bytes of
+/// that hash to the txid, so nothing is stored and nothing completed; the
+/// `failed` row stays as it is.
 #[tokio::test]
-async fn a_proofs_completion_marks_nothing_from_bytes_that_do_not_hash() {
+async fn a_proof_stores_nothing_beside_bytes_that_do_not_hash() {
     let (f, _parts, other) = aborted().await;
     let z = coin_two(&f, None).await;
     hold(&f, &other).await;
@@ -166,8 +168,15 @@ async fn a_proofs_completion_marks_nothing_from_bytes_that_do_not_hash() {
         coin(&f, z).await
     );
     assert_eq!(coin(&f, z).await, (true, None), "the other coin untouched");
-    assert_eq!(got.row.as_deref(), Some("completed"));
-    assert!(notes.contains("\"inputsMarked\":false"), "{notes}");
+    assert!(
+        matches!(
+            outcome,
+            bsv_wallet_toolbox_rs::ProofIngestOutcome::InvalidProof(_)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(got.row.as_deref(), Some("failed"));
+    assert!(!notes.contains("provenOverFailed"), "{notes}");
 }
 
 /// A checked proof's completion queues no loser named by bytes that do not
