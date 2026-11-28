@@ -392,6 +392,12 @@ pub async fn verify_beef_merkle_proofs(
 /// * `Ok(true)` - Transaction has a valid merkle proof
 /// * `Ok(false)` - Transaction has no merkle proof in BEEF
 /// * `Err(_)` - Verification failed
+///
+/// It proves a TXID alone: it reads no transaction bytes. Whether a path
+/// proves a transaction is `crate::proof_leaf`'s question (BRC-237: never
+/// one of exactly 64 bytes); the bytes are bound where a proof row is
+/// stored (`store_validated_proof_on`) or read
+/// (`check_unchecked_stored_proof_on`).
 pub async fn verify_txid_merkle_proof(
     beef: &Beef,
     txid: &str,
