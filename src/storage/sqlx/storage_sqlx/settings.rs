@@ -101,6 +101,9 @@ impl StorageSqlx {
             super::proof_root_checks::ensure_proof_root_checks_schema(self.writer()).await?;
             // Held receipts written `unproven` before 006 move to `sending`.
             crate::storage::sqlx::held_receipts::move_held_receipts(self.writer()).await?;
+            // The memory's `accepted` rows held before 009 read `handed`,
+            // once a store (its marker read ahead of any write).
+            crate::storage::sqlx::handed_pass::run_handed_pass(self.writer()).await?;
             self.cache_settings(&settings)?;
             Ok(settings)
         } else {
@@ -253,7 +256,7 @@ mod tests {
             .migrate("test-storage", "0".repeat(64).as_str())
             .await
             .unwrap();
-        assert_eq!(version, "006_held_receipts");
+        assert_eq!(version, "009_broadcast_memory_handed");
 
         // Make available
         let settings = storage.make_available().await.unwrap();
