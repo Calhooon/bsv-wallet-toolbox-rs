@@ -517,11 +517,11 @@ pub async fn process_sync_chunk_internal(
     // Process proven txs
     if let Some(proven_txs) = &chunk.proven_txs {
         for ptx in proven_txs {
-            let upsert_result = upsert_proven_tx(storage, ptx).await?;
-            if upsert_result.is_new {
-                result.inserts += 1;
-            } else {
-                result.updates += 1;
+            match upsert_proven_tx(storage, ptx).await? {
+                Some(upsert_result) if upsert_result.is_new => result.inserts += 1,
+                Some(_) => result.updates += 1,
+                // Not a proof of its own bytes: not stored, not counted.
+                None => {}
             }
             update_max_updated_at(&mut result.max_updated_at, ptx.updated_at);
         }
@@ -1506,7 +1506,35 @@ async fn upsert_basket(
     }
 }
 
-async fn upsert_proven_tx(storage: &StorageSqlx, ptx: &TableProvenTx) -> Result<UpsertResult> {
+/// Does a proof row prove its own transaction? The root its path computes
+/// for its txid by its own bytes ([`crate::proof_leaf::proven_by`]: bytes
+/// that hash to the txid and are not 64 long, BRC-237) is the row's root.
+fn row_proves_its_bytes(ptx: &TableProvenTx) -> bool {
+    bsv_rs::transaction::MerklePath::from_binary(&ptx.merkle_path)
+        .ok()
+        .and_then(|path| crate::proof_leaf::proven_by(&ptx.raw_tx, &ptx.txid, &path))
+        .is_some_and(|root| root.eq_ignore_ascii_case(&ptx.merkle_root))
+}
+
+/// A synced proof row is stored only when it proves its own bytes
+/// ([`row_proves_its_bytes`]); `None` when it does not, nothing written.
+/// The chain's answer for the root is not asked here: a row stored by sync
+/// carries no root-check record and is checked by the stored-proof read
+/// check when it is used (`proof_root_checks`).
+async fn upsert_proven_tx(
+    storage: &StorageSqlx,
+    ptx: &TableProvenTx,
+) -> Result<Option<UpsertResult>> {
+    if !row_proves_its_bytes(ptx) {
+        tracing::warn!(
+            txid = %ptx.txid,
+            height = ptx.height,
+            raw_tx_len = ptx.raw_tx.len(),
+            marker = "sync_proof_row_proves_nothing",
+            "sync: a proof row whose path does not prove its own bytes is not stored"
+        );
+        return Ok(None);
+    }
     // Check if exists by txid
     let existing = sqlx::query(
         r#"
@@ -1543,10 +1571,10 @@ async fn upsert_proven_tx(storage: &StorageSqlx, ptx: &TableProvenTx) -> Result<
             .await?;
         }
 
-        Ok(UpsertResult {
+        Ok(Some(UpsertResult {
             local_id,
             is_new: false,
-        })
+        }))
     } else {
         // Insert new
         let result = sqlx::query(
@@ -1567,10 +1595,10 @@ async fn upsert_proven_tx(storage: &StorageSqlx, ptx: &TableProvenTx) -> Result<
         .execute(&mut *storage.writer_conn().await?)
         .await?;
 
-        Ok(UpsertResult {
+        Ok(Some(UpsertResult {
             local_id: result.last_insert_rowid(),
             is_new: true,
-        })
+        }))
     }
 }
 
