@@ -63,6 +63,12 @@ impl StorageSqlx {
     /// "accepted" is not the network's word). `ask_proof`: a merkle path,
     /// which `Services` serves only after the chain tracker accepted its
     /// root. A source that cannot answer is no evidence either way.
+    ///
+    /// The path read here speaks of a TXID alone and makes nothing proven:
+    /// it lifts a failed row to `unproven` (a take), no proof row is
+    /// written. A proof row comes only through the funnel
+    /// (`store_validated_proof_on`), which binds the bytes
+    /// (`crate::proof_leaf`).
     pub(super) async fn network_holds(
         services: &dyn WalletServices,
         txid: &str,
