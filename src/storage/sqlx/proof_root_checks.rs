@@ -79,14 +79,33 @@ pub(crate) async fn forget_root_check_on(conn: &mut SqliteConnection, txid: &str
     Ok(())
 }
 
+/// The root `merkle_path` proves for the stored proof row of `txid`, by
+/// the row's own bytes ([`crate::proof_leaf::proven_by`], BRC-237): `None`
+/// where the row's bytes are exactly 64 long or do not hash to `txid`,
+/// where no row is held, or where the path computes no root for it.
+pub(crate) async fn stored_row_root_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    merkle_path: &MerklePath,
+) -> Result<Option<String>> {
+    let raw: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ? AND raw_tx IS NOT NULL")
+            .bind(txid)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(raw.and_then(|raw| crate::proof_leaf::proven_by(&raw, txid, merkle_path)))
+}
+
 /// Is the stored proof `merkle_path` for `txid` a checked one? A path whose
-/// root cannot be computed is never checked.
+/// root cannot be computed is never checked, and neither is a row whose
+/// own bytes the path does not prove ([`stored_row_root_on`]): a stored row
+/// of a 64-byte transaction is not a checked proof whatever record stands.
 pub(crate) async fn stored_proof_checked_on(
     conn: &mut SqliteConnection,
     txid: &str,
     merkle_path: &MerklePath,
 ) -> Result<bool> {
-    let Some(root) = crate::txid_text::root_text(merkle_path, txid) else {
+    let Some(root) = stored_row_root_on(&mut *conn, txid, merkle_path).await? else {
         return Ok(false);
     };
     root_checked_on(conn, txid, merkle_path.block_height, &root).await
@@ -104,9 +123,24 @@ pub(crate) enum ReadCheck {
     /// No tracker, a tracker fault, or a root that does not compute: the
     /// row is left as it was, unchecked, for the next read.
     Undecided,
+    /// The path proves nothing for the row's own bytes (exactly 64 long,
+    /// or not the txid's; BRC-237, `proof_leaf`): no tracker asked, no
+    /// record written, the row left as it is. The reader goes the way it
+    /// goes for a transaction with no path.
+    ProvesNothing,
 }
 
 impl ReadCheck {
+    /// The verdict where the path proves nothing for the row's own bytes:
+    /// `Undecided` when it computes no root for `txid` at all (as before
+    /// the bytes were read), else `ProvesNothing`.
+    fn unproven(merkle_path: &MerklePath, txid: &str) -> Self {
+        match crate::txid_text::root_text(merkle_path, txid) {
+            Some(_) => ReadCheck::ProvesNothing,
+            None => ReadCheck::Undecided,
+        }
+    }
+
     /// May a store (compaction writing a proof into a BEEF it keeps or
     /// sends) attach this proof? Only a root a tracker confirmed, now or
     /// before: the ingest's own rule, which refuses with no tracker
@@ -140,10 +174,10 @@ pub(crate) async fn check_unchecked_stored_proof_on(
     if stored_proof_checked_on(&mut *conn, txid, merkle_path).await? {
         return Ok(ReadCheck::AlreadyChecked);
     }
-    let Some(tracker) = tracker else {
-        return Ok(ReadCheck::Undecided);
+    let Some(root) = stored_row_root_on(&mut *conn, txid, merkle_path).await? else {
+        return Ok(ReadCheck::unproven(merkle_path, txid));
     };
-    let Some(root) = crate::txid_text::root_text(merkle_path, txid) else {
+    let Some(tracker) = tracker else {
         return Ok(ReadCheck::Undecided);
     };
     match tracker

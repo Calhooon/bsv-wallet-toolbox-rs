@@ -1,7 +1,7 @@
 //! Is this transaction proven by this merkle path?
 //!
-//! THE RULE (BRC-237's condition; the published bsv-rs 0.8.15 applies it
-//! inside its own verifier): a transaction that serializes to exactly 64
+//! THE RULE (BRC-237's condition; the bsv-rs applies it inside its own
+//! readers and verifier): a transaction that serializes to exactly 64
 //! bytes is never taken as proven by a merkle path. An inner node of a
 //! merkle tree is the hash of 64 bytes (two 32-byte hashes), so a path that
 //! ends at the hash of 64 bytes does not say whether those bytes are a
@@ -57,7 +57,7 @@ pub(crate) fn proven_by(raw_tx: &[u8], txid: &str, path: &MerklePath) -> Option<
     if !path_can_prove(raw_tx) || !hashes_to(raw_tx, txid) {
         return None;
     }
-    path.compute_root(Some(txid)).ok()
+    crate::txid_text::root_text(path, txid)
 }
 
 /// A transaction that parses, of exactly `len` bytes for `len` from 60 up:
@@ -101,12 +101,12 @@ pub(crate) fn honest_path(txid: &str, height: u32) -> (MerklePath, String) {
     let path = MerklePath::new(
         height,
         vec![vec![
-            MerklePathLeaf::new_txid(0, txid.to_string()),
+            MerklePathLeaf::new_txid(0, crate::tid(txid)),
             MerklePathLeaf::new(1, sibling),
         ]],
     )
     .expect("an honest path");
-    let root = path.compute_root(Some(txid)).expect("its root");
+    let root = crate::txid_text::root_text(&path, txid).expect("its root");
     (path, root)
 }
 

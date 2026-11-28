@@ -177,9 +177,17 @@ where
             }
             Element::Tx {
                 bump_index: None,
+                txid,
                 body,
                 ..
             } => {
+                // The library's reader answers no BUMP index for an entry
+                // of exactly 64 bytes (BRC-237), but a BUMP still names its
+                // txid: it keeps no height, so a child's coin era is read
+                // as an unproven parent's.
+                if !crate::proof_leaf::path_can_prove(&body.raw) {
+                    pass.heights.remove(txid);
+                }
                 pass.wanted
                     .extend(body.inputs.iter().map(|i| (i.prev, i.vout)));
             }

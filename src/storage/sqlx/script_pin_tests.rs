@@ -737,6 +737,7 @@ mod network_words;
 mod pubkey_encoding_660;
 mod reader_witnesses;
 mod scriptcode_654;
+mod sixty_four;
 
 /// A BEEF V2 written row by row in the order given, duplicates kept: since
 /// bsv-rs 0.9 a `Beef`'s rows change only through its doors, which merge and

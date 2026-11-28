@@ -94,6 +94,21 @@ pub async fn internalize_action_internal(
     } else {
         (read_incoming_payment(&args.tx)?, None)
     };
+    // A 64-byte SUBJECT is refused by name, before any verdict, row,
+    // reservation or post (BRC-237, `proof_leaf`): no merkle path is ever
+    // taken as its proof, so the receipt could never complete. An ANCESTOR
+    // of that length is not refused: the word pass reads it as unproven.
+    let subject_raw = match (&incoming.body, &read) {
+        (Some(body), _) => Some(body.raw.as_slice()),
+        (None, Some((read, Some(at)))) => match read.elements.get(*at) {
+            Some(Element::Tx { body, .. }) => Some(body.raw.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if subject_raw.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
+        return Err(Error::ValidationError(SIXTY_FOUR_BYTE_SUBJECT.into()));
+    }
     let configured_tracker = storage.get_chain_tracker().await;
     let services = storage.get_services().ok();
     // The incoming BEEF's proofs need headers (T2, #509): with no header
@@ -128,7 +143,15 @@ pub async fn internalize_action_internal(
     let raw_tx = body.raw;
     // The spend verifier already checked this root. Only obtain the optional
     // block-hash metadata for storage; never ask the root question again.
-    let validated_bump = match incoming.bump_claim {
+    // The subject's path is its proof only by the subject's own bytes
+    // (`proof_leaf::proven_by`); otherwise the receipt is an unproven one.
+    let bump_claim = incoming.bump_claim.filter(|claim| {
+        MerklePath::from_binary(&claim.merkle_path)
+            .ok()
+            .and_then(|path| crate::proof_leaf::proven_by(&raw_tx, &txid, &path))
+            .is_some()
+    });
+    let validated_bump = match bump_claim {
         Some(claim) => Some(ValidatedBump {
             block_hash: block_hash_at_height(storage, claim.height).await,
             height: claim.height,
@@ -1132,6 +1155,11 @@ fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
     incoming_payment(bytes, subject, &bumps, roots, body, subject_bump)
 }
 
+/// The receive door's refusal of a subject that serializes to exactly 64
+/// bytes.
+pub(crate) const SIXTY_FOUR_BYTE_SUBJECT: &str =
+    "a transaction of exactly 64 bytes cannot be received: a merkle path can never complete it";
+
 /// The subject's txid, its BUMP's claim and the roots, from the scan of
 /// `bytes`: the BUMPs' offsets and lengths, the subject's body and BUMP index.
 fn incoming_payment(
@@ -1320,7 +1348,7 @@ async fn insert_proven_tx_from_bump(
             );
             Ok(None)
         }
-        StoreProofOutcome::NoRawTx => {
+        StoreProofOutcome::NoRawTx | StoreProofOutcome::ProvesNothing => {
             tracing::warn!(
                 txid = %txid,
                 "internalize: the proof row could not be written; the transaction is tracked as unproven"
@@ -4492,3 +4520,7 @@ pub(super) mod a8_differential;
 #[cfg(test)]
 #[path = "a8_beef_bytes_tests.rs"]
 pub(super) mod a8_beef_bytes_tests;
+
+#[cfg(test)]
+#[path = "internalize_sixty_four_tests.rs"]
+mod sixty_four_tests;
