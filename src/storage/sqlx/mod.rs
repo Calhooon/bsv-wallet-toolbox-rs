@@ -51,6 +51,8 @@ mod checked_spender_tests;
 mod checked_walk_tests;
 #[cfg(test)]
 mod checked_word_ask_tests;
+#[cfg(test)]
+mod checked_word_route_tests;
 mod competitor_proof;
 mod create_action;
 #[cfg(test)]
