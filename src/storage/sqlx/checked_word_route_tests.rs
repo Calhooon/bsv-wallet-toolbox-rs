@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use super::checked_evidence_tests::{checked, z_r_proven_unrecorded, ErringTracker};
+use super::checked_word_ask_tests::notes;
 use super::held_receipt_scope_tests::{read, seed, Cell, HEIGHT};
 use super::word_scope::ENDED_BESIDE_UNCHECKED_PROOF;
 use crate::storage::traits::WalletStorageReader;
@@ -29,22 +30,6 @@ enum Tracker {
     Confirms,
     Errs,
     None,
-}
-
-async fn notes(c: &Cell, what: &str) -> Vec<serde_json::Value> {
-    let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
-        .bind(&c.p)
-        .fetch_one(c.s.pool())
-        .await
-        .unwrap();
-    let history: serde_json::Value = serde_json::from_str(&history).unwrap();
-    history["notes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|n| n["what"] == what)
-        .collect()
 }
 
 async fn write(c: &Cell, route: Route) {

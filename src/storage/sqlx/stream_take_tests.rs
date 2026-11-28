@@ -10,12 +10,11 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use super::checked_evidence_tests::{checked, take, z_r_proven_unrecorded, ErringTracker};
-use super::competitor_proof::TakeApplied;
-use super::held_receipt_scope_tests::{
-    r_raw, read, seed, write_word, z_spends_c, Cell, Writer, HEIGHT,
+use super::checked_evidence_tests::{
+    checked, r_checked, take, z_r_proven_unrecorded, ErringTracker,
 };
-use super::reorg_tests::{single_leaf_bump, txid_of};
+use super::competitor_proof::TakeApplied;
+use super::held_receipt_scope_tests::{read, seed, write_word, Cell, Writer, HEIGHT};
 use super::StorageSqlx;
 use crate::monitor::ArcadeEventsTask;
 
@@ -59,23 +58,6 @@ async fn seen_by(c: &Cell) -> Vec<String> {
         .filter(|(_, status)| status == "seen")
         .map(|(provider, _)| provider)
         .collect()
-}
-
-/// R stored with a proof this store checked (its root recorded).
-async fn r_checked(c: &Cell) -> String {
-    z_spends_c(&c.s, "unproven").await;
-    let r = txid_of(&r_raw());
-    c.s.ingest_merkle_proof(
-        &r,
-        &single_leaf_bump(HEIGHT, &r),
-        HEIGHT,
-        &"0".repeat(64),
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(checked(c, &r).await);
-    r
 }
 
 /// Beside a competitor's checked proof the frame lifts no row and moves

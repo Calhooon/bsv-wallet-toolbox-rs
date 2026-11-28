@@ -57,7 +57,7 @@ async fn taken_then_competitor(c: &Cell, asked: Asked) -> String {
 }
 
 /// The notes on P's request whose `what` is `what`.
-async fn notes(c: &Cell, what: &str) -> Vec<serde_json::Value> {
+pub(super) async fn notes(c: &Cell, what: &str) -> Vec<serde_json::Value> {
     let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
         .bind(&c.p)
         .fetch_one(c.s.pool())

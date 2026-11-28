@@ -493,16 +493,8 @@ impl MockWalletServicesBuilder {
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             txid_results: vec![PostTxResultForTxid {
-                txid: txid.to_string(),
-                status: "success".to_string(),
-                double_spend: false,
-                orphan_mempool: false,
-                competing_txs: None,
                 data: Some("Already known".to_string()),
-                service_error: false,
-                block_hash: None,
-                block_height: None,
-                notes: vec![],
+                ..named_success(txid)
             }],
             error: None,
             notes: vec![],
