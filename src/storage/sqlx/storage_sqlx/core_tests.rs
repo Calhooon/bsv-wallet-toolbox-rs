@@ -11,12 +11,8 @@ mod tests {
     fn every_migration_statement_is_if_not_exists_or_guarded() {
         use crate::storage::sqlx::broadcast_seen::{data_statement_guard, migration_statements};
         for (name, sql) in MIGRATIONS {
-            if *name
-                == crate::storage::sqlx::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME
-            {
-                // 009 runs as one write behind the read of its marker
-                // (`run_handed_pass`), each statement under the marker's
-                // absence (`handed_pass` tests).
+            // 009 runs as one write behind its marker's read (`handed_pass`).
+            if *name == crate::storage::sqlx::handed_pass::MIGRATION_009_NAME {
                 continue;
             }
             for statement in migration_statements(sql) {

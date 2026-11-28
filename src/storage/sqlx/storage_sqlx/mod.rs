@@ -100,37 +100,7 @@ use super::create_action::{
     beef_bfs_walk, parse_input_txids, prune_beef_to_roots, rebuild_beef_for_broadcast,
 };
 
-/// Every schema migration, in order. Each schema statement is `IF NOT
-/// EXISTS`, 006's one data statement finds nothing to move a second time,
-/// and 009 runs once a store behind its marker (`handed_pass`), so the
-/// whole list is idempotent on a database at any earlier schema.
-const MIGRATIONS: &[(&str, &str)] = &[
-    ("001_initial", include_str!("../migrations/001_initial.sql")),
-    (
-        super::broadcast_seen::MIGRATION_002_BROADCAST_SEEN_NAME,
-        super::broadcast_seen::MIGRATION_002_BROADCAST_SEEN_SQL,
-    ),
-    (
-        super::locked_inputs::MIGRATION_003_LOCKED_INPUT_CHECKS_NAME,
-        super::locked_inputs::MIGRATION_003_LOCKED_INPUT_CHECKS_SQL,
-    ),
-    (
-        super::monitor_state::MIGRATION_004_MONITOR_STATE_NAME,
-        super::monitor_state::MIGRATION_004_MONITOR_STATE_SQL,
-    ),
-    (
-        super::proof_root_checks::MIGRATION_005_PROOF_ROOT_CHECKS_NAME,
-        super::proof_root_checks::MIGRATION_005_PROOF_ROOT_CHECKS_SQL,
-    ),
-    (
-        super::held_receipts::MIGRATION_006_HELD_RECEIPTS_NAME,
-        super::held_receipts::MIGRATION_006_HELD_RECEIPTS_SQL,
-    ),
-    (
-        super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME,
-        super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_SQL,
-    ),
-];
+use super::migration_list::MIGRATIONS;
 
 /// Connections in the reader pool (sqlx's default pool size).
 const READER_POOL_SIZE: u32 = 10;
@@ -726,12 +696,7 @@ impl StorageSqlx {
     /// Run every migration, in order (see [`MIGRATIONS`]). Idempotent.
     async fn run_migrations(&self) -> Result<()> {
         for (name, sql) in MIGRATIONS {
-            if *name == super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME {
-                // One write behind its marker, not statement by statement.
-                super::handed_pass::run_handed_pass(&self.writer).await?;
-            } else {
-                super::broadcast_seen::apply_migration_sql(&self.writer, name, sql).await?;
-            }
+            super::migration_list::apply(&self.writer, name, sql).await?;
         }
         Ok(())
     }

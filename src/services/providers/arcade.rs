@@ -513,14 +513,7 @@ impl Arcade {
                         notes: vec![make_note(&self.name, &note)],
                     });
                 } else {
-                    for member in &delivered.entries {
-                        if let Some(entry) = self.member_entry(&member.txid).await {
-                            if !entry.is_success() {
-                                result.status = "error".to_string();
-                            }
-                            result.txid_results.push(entry);
-                        }
-                    }
+                    self.read_members(&delivered, &mut result).await;
                 }
             }
             Ok(SubmitOutcome::Fatal {
@@ -639,6 +632,20 @@ impl Arcade {
         }
 
         Ok((result, delivery))
+    }
+
+    /// Each posted member's entry after an accepted `/txs` batch
+    /// ([`Self::member_entry`]); a member's refusal makes the result an
+    /// error.
+    async fn read_members(&self, delivered: &EfBatch, result: &mut PostBeefResult) {
+        for member in &delivered.entries {
+            if let Some(entry) = self.member_entry(&member.txid).await {
+                if !entry.is_success() {
+                    result.status = "error".to_string();
+                }
+                result.txid_results.push(entry);
+            }
+        }
     }
 
     /// The entry for one member of an accepted `/txs` batch, from this
