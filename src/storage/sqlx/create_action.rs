@@ -2976,15 +2976,21 @@ pub(super) fn merge_proof_for(
 /// arrives with that transaction unproven and its parent demanded. Every
 /// level-0 hash of a merkle path is a transaction of that block, so the link
 /// claims nothing the path does not prove; the roots are still checked.
+///
+/// A transaction of exactly 64 bytes is never linked (BRC-237,
+/// `crate::proof_leaf`): any link it holds is taken off
+/// ([`unlink_unprovable`]), so it rides as an unproven entry and its parents
+/// are kept as an unproven entry's are.
 pub(super) fn link_txids_carried_by_bumps(beef: &mut Beef) {
+    let mut linked = unlink_unprovable(beef);
     let unlinked: Vec<(usize, String)> = beef
         .txs
         .iter()
         .enumerate()
         .filter(|(_, tx)| tx.bump_index().is_none())
+        .filter(|(_, tx)| tx.raw_tx().is_none_or(crate::proof_leaf::path_can_prove))
         .map(|(i, tx)| (i, tx.txid()))
         .collect();
-    let mut linked = false;
     for (i, txid) in unlinked {
         if let Some(bump_idx) = beef.bumps.iter().position(|b| b.contains(&txid)) {
             flag_txid_leaf(&mut beef.bumps[bump_idx], &txid);
@@ -2996,6 +3002,26 @@ pub(super) fn link_txids_carried_by_bumps(beef: &mut Beef) {
         // A transaction that became proven moves ahead of its children.
         beef.sort_txs();
     }
+}
+
+/// Take the path link off every entry of `beef` whose bytes are exactly 64
+/// long (BRC-237, `crate::proof_leaf`: no path proves such a transaction).
+/// The library's merge links an entry to any BUMP that flags its txid,
+/// whatever its length; a bundle this crate builds carries such an entry
+/// as an unproven one. True when a link was taken off.
+pub(super) fn unlink_unprovable(beef: &mut Beef) -> bool {
+    let mut unlinked = false;
+    for tx in beef.txs.iter_mut() {
+        if tx.bump_index().is_some()
+            && tx
+                .raw_tx()
+                .is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw))
+        {
+            tx.set_bump_index(None);
+            unlinked = true;
+        }
+    }
+    unlinked
 }
 
 /// `merge_beef`, then the reference's link of carried txids.
@@ -3420,23 +3446,29 @@ pub(super) async fn beef_bfs_walk(
         // parent, the parent was never walked, and the whole BEEF is refused:
         // LOW seat p25, five roots, two of them siblings in block 964422,
         // "missing inputs [2617c486…]" (2026-09-04).
+        //
+        // Not for a transaction of exactly 64 bytes (BRC-237,
+        // `crate::proof_leaf`): no path proves it, so it is never linked
+        // here and takes the legs below, as an unproven one does.
         if let Some(bump_idx) = beef.bumps.iter().position(|b| b.contains(&txid)) {
-            flag_txid_leaf(&mut beef.bumps[bump_idx], &txid);
             // Decide from a copy: no borrow of `beef` may live across the await.
             let existing = beef
                 .find_txid(&txid)
                 .map(|e| (e.bump_index().is_some(), e.raw_tx().map(<[u8]>::to_vec)));
+            let linked_already = existing.as_ref().is_some_and(|(linked, _)| *linked);
             let raw = match existing {
-                Some((true, _)) => None,
-                Some((false, raw)) => raw,
+                Some((_, raw)) => raw,
                 None => get_tx_with_proof(&mut *conn, &txid)
                     .await?
                     .map(|data| data.raw_tx),
             };
-            if let Some(raw) = raw {
-                beef.merge_raw_tx(raw, Some(bump_idx));
+            if raw.as_deref().is_none_or(crate::proof_leaf::path_can_prove) {
+                flag_txid_leaf(&mut beef.bumps[bump_idx], &txid);
+                if let (false, Some(raw)) = (linked_already, raw) {
+                    beef.merge_raw_tx(raw, Some(bump_idx));
+                }
+                continue;
             }
-            continue;
         }
 
         // Check if already in BEEF (from user inputBEEF or previously merged)
@@ -3647,6 +3679,10 @@ pub(super) async fn beef_bfs_walk(
         }
     }
 
+    // The library's merge links an entry to any BUMP that flags its txid; a
+    // transaction of exactly 64 bytes leaves the walk unlinked, its parents
+    // walked above as an unproven one's are (BRC-237).
+    unlink_unprovable(beef);
     Ok(())
 }
 
