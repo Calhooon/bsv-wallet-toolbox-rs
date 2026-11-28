@@ -72,6 +72,26 @@ impl WhatsOnChainConfig {
     }
 }
 
+/// The word a refused broadcast's body gives for a transaction the node
+/// already holds: `already-in-mempool` for "already in the mempool" (the
+/// reference's `postRawTxSuccessAlreadyInMempool` body), `already-known`
+/// for the node's `txn-already-known` reject reason and for "already in
+/// block chain". `None` for every other body.
+fn already_known_word(body: &str) -> Option<&'static str> {
+    ALREADY_KNOWN_BODIES
+        .iter()
+        .find(|(text, _)| body.contains(text))
+        .map(|(_, word)| *word)
+}
+
+/// The texts of [`already_known_word`], each with the word it gives.
+const ALREADY_KNOWN_BODIES: [(&str, &str); 4] = [
+    ("already-in-mempool", "already-in-mempool"),
+    ("already in the mempool", "already-in-mempool"),
+    ("txn-already-known", "already-known"),
+    ("already in block chain", "already-known"),
+];
+
 /// WhatsOnChain service provider.
 pub struct WhatsOnChain {
     client: Client,
@@ -441,16 +461,18 @@ impl WhatsOnChain {
                         block_height: None,
                         notes: vec![make_note("postRawTxOrphanMempool")],
                     });
-                } else if body.contains("already-in-mempool")
-                    || body.contains("already in the mempool")
-                {
+                } else if let Some(known) = already_known_word(&body) {
+                    // The node already holds the transaction (in its
+                    // mempool, known to it, or in a block): its own answer
+                    // that it has it, a take. Read after the conflict and
+                    // missing-inputs words, which stay what they are.
                     return Ok(PostTxResultForTxid {
                         txid: txid.clone(),
                         status: "success".to_string(),
                         double_spend: false,
                         orphan_mempool: false,
                         competing_txs: None,
-                        data: Some("already-in-mempool".to_string()),
+                        data: Some(known.to_string()),
                         service_error: false,
                         block_hash: None,
                         block_height: None,
