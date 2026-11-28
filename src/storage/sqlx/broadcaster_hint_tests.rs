@@ -455,3 +455,57 @@ async fn an_arcade_double_spend_or_rejected_event_is_a_hint() {
         assert_eq!(queued(&s, &a.txid).await, expected, "{status}");
     }
 }
+
+/// A competitor spending `parent_txid`:0 of exactly `len` bytes (61 plus
+/// its output script).
+fn competitor_of_len(parent_txid: &str, len: usize) -> Vec<u8> {
+    let mut prev = hex::decode(parent_txid).unwrap();
+    prev.reverse();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&prev);
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.push(1);
+    raw.push(0x00);
+    raw.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&777u64.to_le_bytes());
+    raw.push((len - 61) as u8);
+    raw.extend(std::iter::repeat_n(0x51, len - 61));
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(raw.len(), len);
+    raw
+}
+
+/// ITEM 6: a competitor of exactly 64 bytes is never a proven competitor
+/// (BRC-237, `crate::proof_leaf`), whatever path it is served with and
+/// whatever root our header holds: no word is written and our action is
+/// kept. Its 65-byte twin writes the double-spend word as today.
+#[tokio::test]
+async fn a_64_byte_competitor_is_never_proven() {
+    for (len, proven) in [(64, false), (65, true)] {
+        let s = storage().await;
+        let a = seed_announced(&s).await;
+        let competitor = competitor_of_len(COINBASE_TXID, len);
+        let c = txid_of(&competitor);
+        set(&s, posting(word(&a.txid, "465", false, Some(&c))));
+        s.send_waiting_transactions(std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        let mut tracker = MockChainTracker::new(1000);
+        tracker.add_root(900, c.clone());
+        s.set_chain_tracker(Arc::new(tracker)).await;
+        open_gate(&s, 1000).await;
+        set(&s, serving(&competitor, Some(single_leaf_bump(900, &c))));
+        let out = s.synchronize_transaction_statuses().await.unwrap();
+        if proven {
+            assert_eq!(out.len(), 1, "{len} bytes: {out:?}");
+            let (t, r, _) = words_of(&s, &a).await;
+            assert_eq!((t.as_str(), r.as_str()), ("failed", "doubleSpend"));
+        } else {
+            assert!(out.is_empty(), "{len} bytes: {out:?}");
+            assert_kept(&s, &a, "a 64-byte competitor").await;
+        }
+    }
+}

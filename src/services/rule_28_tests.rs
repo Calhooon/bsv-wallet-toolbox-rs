@@ -1156,6 +1156,12 @@ async fn a_raw_tx_both_explorers_lack_is_not_found() {
 /// A transaction with one input, spending `source_txid:source_vout`: its
 /// txid and its bytes in hex.
 pub(super) fn a_spender_of(source_txid: &str, source_vout: u32) -> (String, String) {
+    a_spender_of_len(source_txid, source_vout, 1)
+}
+
+/// `a_spender_of` with an output script of `script_len` bytes `51` (one
+/// byte: 62 bytes in all; three: 64; four: 65).
+fn a_spender_of_len(source_txid: &str, source_vout: u32, script_len: usize) -> (String, String) {
     use bsv_rs::script::{LockingScript, UnlockingScript};
     use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
     let mut tx = Transaction::new();
@@ -1166,7 +1172,7 @@ pub(super) fn a_spender_of(source_txid: &str, source_vout: u32) -> (String, Stri
     tx.inputs.push(input);
     tx.outputs.push(TransactionOutput {
         satoshis: Some(900),
-        locking_script: LockingScript::from_hex("51").unwrap(),
+        locking_script: LockingScript::from_hex(&"51".repeat(script_len)).unwrap(),
         change: false,
     });
     (tx.id(), tx.to_hex())
@@ -1206,6 +1212,12 @@ struct SpendFixtures {
 }
 
 async fn spend_scene(scene: SpendScene) -> SpendFixtures {
+    spend_scene_of(scene, 1).await
+}
+
+/// `spend_scene` with a named spender whose output script is
+/// `script_len` bytes long.
+async fn spend_scene_of(scene: SpendScene, script_len: usize) -> SpendFixtures {
     let mut woc = crate::services::mock_server().await;
     let mut bitails = crate::services::mock_server().await;
     let mut ct = crate::services::mock_server().await;
@@ -1225,7 +1237,7 @@ async fn spend_scene(scene: SpendScene) -> SpendFixtures {
     };
     let spent_route = match scene.spender_spends {
         Some((source_txid, source_vout)) => {
-            let (spender, spender_hex) = a_spender_of(source_txid, source_vout);
+            let (spender, spender_hex) = a_spender_of_len(source_txid, source_vout, script_len);
             mocks.push(
                 woc.mock("GET", format!("/tx/{}/hex", spender).as_str())
                     .with_status(200)
@@ -1483,6 +1495,45 @@ async fn a_proven_spend_answers_its_spender_confirmed() {
         })
     );
     f.spent_route.assert_async().await;
+}
+
+/// ITEM 6: a spender of exactly 64 bytes is never a proven spender
+/// (BRC-237, `crate::proof_leaf`), whatever path a courier serves and the
+/// header service holds: bound, not confirmed, and no path is asked. Its
+/// 65-byte twin is proven as today.
+#[tokio::test]
+async fn a_64_byte_spender_is_bound_never_proven() {
+    for (script_len, len, verdict, confirmed) in [
+        (3, 64, UtxoVerdict::SpentHint, false),
+        (4, 65, UtxoVerdict::Spent, true),
+    ] {
+        let f = spend_scene_of(
+            SpendScene {
+                woc_unspent: Says::Fault,
+                bitails_unspent: Says::Fault,
+                spender_spends: Some((UTXO_TXID, 0)),
+                proven: true,
+                header_service: true,
+            },
+            script_len,
+        )
+        .await;
+        let (spender, hex_tx) = a_spender_of_len(UTXO_TXID, 0, script_len);
+        assert_eq!(hex_tx.len() / 2, len);
+        let (got, bound) = f
+            .services
+            .is_utxo_with_spender(UTXO_TXID, 0, UTXO_SCRIPT)
+            .await;
+        assert_eq!(got, verdict, "{len} bytes");
+        assert_eq!(
+            bound,
+            Some(BoundSpender {
+                txid: spender,
+                confirmed,
+            }),
+            "{len} bytes"
+        );
+    }
 }
 
 /// A bound spender with no proof held names its spender, not confirmed:
@@ -1872,6 +1923,85 @@ async fn is_utxo_is_the_spender_verdict_in_the_scenes_of_96() {
             named_spender_pass(scene, false).await,
             (verdict, None),
             "{scene:?}"
+        );
+    }
+}
+
+/// ITEM 6: the services' bundle of a transaction of exactly 64 bytes
+/// carries no path (BRC-237, `crate::proof_leaf`), whatever path a courier
+/// serves; its 65-byte twin's carries the path as today.
+#[tokio::test]
+async fn the_services_bundle_of_a_64_byte_transaction_carries_no_path() {
+    for (script_len, len, proven) in [(3, 64, false), (4, 65, true)] {
+        let mut woc = crate::services::mock_server().await;
+        let bitails = crate::services::mock_server().await;
+        let (txid, hex_tx) = a_spender_of_len(UTXO_TXID, 0, script_len);
+        assert_eq!(hex_tx.len() / 2, len);
+        let _raw = woc
+            .mock("GET", format!("/tx/{}/hex", txid).as_str())
+            .with_status(200)
+            .with_body(hex_tx)
+            .create_async()
+            .await;
+        let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(&txid, SPEND_HEIGHT);
+        let root = bump.compute_root(Some(&txid)).unwrap();
+        let mut ct = crate::services::mock_server().await;
+        let _header = ct
+            .mock(
+                "GET",
+                format!("/findHeaderHexForHeight?height={}", SPEND_HEIGHT).as_str(),
+            )
+            .with_status(200)
+            .with_body(
+                serde_json::json!({
+                    "status": "success",
+                    "value": {
+                        "version": 1,
+                        "previousHash": "0".repeat(64),
+                        "merkleRoot": root,
+                        "time": 1700000000u32,
+                        "bits": 486604799u32,
+                        "nonce": 12345u32,
+                        "height": SPEND_HEIGHT,
+                        "hash": "b".repeat(64),
+                    }
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let mut services = services_with_explorers(
+            ServicesOptions::mainnet().with_chaintracks_url(ct.url()),
+            &woc.url(),
+            &bitails.url(),
+        );
+        let mut couriers = ServiceCollection::new("getMerklePath");
+        let courier: MerklePathProvider = StdArc::new(FixedProof(GetMerklePathResult {
+            name: Some("courier".to_string()),
+            merkle_path: Some(bump.to_hex()),
+            header: Some(BlockHeader {
+                version: 1,
+                previous_hash: "0".repeat(64),
+                merkle_root: root.clone(),
+                time: 1700000000,
+                bits: 486604799,
+                nonce: 12345,
+                hash: "b".repeat(64),
+                height: SPEND_HEIGHT,
+            }),
+            error: None,
+            notes: vec![],
+        }));
+        couriers.add("courier", courier);
+        services.get_merkle_path_services = RwLock::new(couriers);
+        let got = services.get_beef(&txid, &[]).await.unwrap();
+        assert_eq!(got.has_proof, proven, "{len} bytes");
+        let beef = bsv_rs::transaction::Beef::from_binary(&got.beef.unwrap()).unwrap();
+        assert_eq!(beef.bumps.is_empty(), !proven, "{len} bytes");
+        assert_eq!(
+            beef.find_txid(&txid).and_then(|t| t.bump_index()).is_some(),
+            proven,
+            "{len} bytes"
         );
     }
 }

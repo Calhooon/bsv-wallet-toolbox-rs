@@ -4196,7 +4196,9 @@ impl StorageSqlx {
     /// `ingest_merkle_proof` (the root at the proof's height, from our
     /// tracker), bound as Rule 28's `is_utxo` binds a named spender: the
     /// name is the broadcaster's word, the bytes and the proof the evidence.
-    /// No spender is looked up. No tracker, no check, and nothing asked.
+    /// No spender is looked up. No tracker, no check, and nothing asked. A
+    /// competitor whose bytes are exactly 64 long is never proven
+    /// (BRC-237, `crate::proof_leaf`): `None`, and no path is asked.
     async fn competitor_is_proven(
         &self,
         services: &dyn WalletServices,
@@ -4217,6 +4219,16 @@ impl StorageSqlx {
             tracing::warn!(
                 competitor = %competitor,
                 "competitor proof ask: the bytes served are not the competitor's; dropped"
+            );
+            return None;
+        }
+        // A competitor of exactly 64 bytes is never proven by a path
+        // (BRC-237, `crate::proof_leaf`): no evidence, nothing written.
+        if !crate::proof_leaf::path_can_prove(&raw) {
+            tracing::warn!(
+                competitor = %competitor,
+                marker = "competitor_path_proves_nothing",
+                "competitor proof ask: a transaction of exactly 64 bytes is proven by no merkle path; no evidence"
             );
             return None;
         }
@@ -6602,6 +6614,15 @@ impl MonitorStorage for StorageSqlx {
                 let mut conn = self.pool().acquire().await?;
                 let tracker = self.get_chain_tracker().await;
                 for (txid, merkle_path_bytes) in &proof_rows {
+                    // An entry of exactly 64 bytes takes no path (BRC-237,
+                    // `crate::proof_leaf`), whatever the store holds for it.
+                    if beef
+                        .find_txid(txid)
+                        .and_then(|tx| tx.raw_tx())
+                        .is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw))
+                    {
+                        continue;
+                    }
                     if let Ok(merkle_path) = MerklePath::from_binary(merkle_path_bytes) {
                         // P0-1: a stored proof that was never checked is
                         // checked here, once; a refuted one is demoted. The
