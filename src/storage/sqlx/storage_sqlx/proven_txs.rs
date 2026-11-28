@@ -65,8 +65,53 @@ pub(crate) enum StoreProofOutcome {
         block_height: u32,
         processed_height: u32,
     },
-    /// The transaction's raw bytes are nowhere in storage: nothing written.
+    /// No bytes that hash to the txid are held (none in storage, or none
+    /// of the held copies is this transaction): nothing written.
     NoRawTx,
+    /// The transaction's bytes are exactly 64 long: the path proves nothing
+    /// for it (BRC-237, [`crate::proof_leaf::proven_by`]). Nothing written;
+    /// the transaction stays as an unproven one stays.
+    ProvesNothing,
+}
+
+/// The text of the ingest's answer for a transaction no path proves; the
+/// proof pass reads it to end its asks (`proof_requests.rs`).
+pub(crate) const PATH_PROVES_NOTHING: &str =
+    "a merkle path proves nothing for a transaction of exactly 64 bytes";
+
+/// The bytes a proof of `p.txid` must prove, on the funnel's connection:
+/// the stored proof row's own when one is held (the replace and the
+/// unchanged arms keep them), else the caller's, else this store's copies
+/// in the insert's order (a transaction row's, then the request's); of
+/// those, the copy that hashes to the txid. `None`: no such copy.
+async fn proof_bytes_on(
+    conn: &mut sqlx::SqliteConnection,
+    p: &ValidatedProofRow<'_>,
+) -> Result<Option<Vec<u8>>> {
+    let stored: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?1 AND raw_tx IS NOT NULL")
+            .bind(p.txid)
+            .fetch_all(&mut *conn)
+            .await?;
+    let copies: Vec<Vec<u8>> = if stored.is_empty() {
+        let held: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT raw_tx FROM (SELECT raw_tx, 0 AS o FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL \
+             UNION ALL SELECT raw_tx, 1 AS o FROM proven_tx_reqs WHERE txid = ?1 AND raw_tx IS NOT NULL) ORDER BY o",
+        )
+        .bind(p.txid)
+        .fetch_all(&mut *conn)
+        .await?;
+        p.raw_tx
+            .map(<[u8]>::to_vec)
+            .into_iter()
+            .chain(held)
+            .collect()
+    } else {
+        stored
+    };
+    Ok(copies
+        .into_iter()
+        .find(|raw| crate::proof_leaf::hashes_to(raw, p.txid)))
 }
 
 /// THE proof-store funnel, on an open connection (inside the caller's
@@ -90,6 +135,26 @@ pub(crate) async fn store_validated_proof_on(
             block_height: p.block_height,
             processed_height: gate,
         });
+    }
+    // THE RULE OF PROOF (BRC-237, `proof_leaf`): a proof row is stored,
+    // replaced or re-anchored only for a transaction whose bytes hash to
+    // the txid and are not 64 long. The bytes read here are the ones the
+    // insert below writes into the row.
+    let Some(raw_tx) = proof_bytes_on(&mut *conn, p).await? else {
+        return Ok(StoreProofOutcome::NoRawTx);
+    };
+    let proven = MerklePath::from_binary(p.merkle_path)
+        .ok()
+        .and_then(|path| crate::proof_leaf::proven_by(&raw_tx, p.txid, &path));
+    if proven.is_none() {
+        tracing::warn!(
+            txid = %p.txid,
+            block_height = p.block_height,
+            raw_tx_len = raw_tx.len(),
+            marker = "proof_path_proves_nothing",
+            "store_validated_proof: the path proves nothing for these bytes; no proof row written, the transaction stays unproven"
+        );
+        return Ok(StoreProofOutcome::ProvesNothing);
     }
     let now = chrono::Utc::now();
     let existing: Option<(i64, String, i64, String)> = sqlx::query_as(
@@ -167,13 +232,7 @@ pub(crate) async fn store_validated_proof_on(
             sqlx::query(
                 r#"
                 INSERT OR IGNORE INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?,
-                    COALESCE(
-                        ?,
-                        (SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1),
-                        (SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1)
-                    ),
-                    ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(p.txid)
@@ -182,9 +241,7 @@ pub(crate) async fn store_validated_proof_on(
             .bind(p.block_hash)
             .bind(p.merkle_root)
             .bind(p.merkle_path)
-            .bind(p.raw_tx)
-            .bind(p.txid)
-            .bind(p.txid)
+            .bind(&raw_tx)
             .bind(now)
             .bind(now)
             .execute(&mut *conn)
@@ -401,6 +458,12 @@ impl StorageSqlx {
                 return Ok(ProofIngestOutcome::InvalidProof(format!(
                     "proof for {} not stored: no raw transaction bytes in storage",
                     txid
+                )));
+            }
+            StoreProofOutcome::ProvesNothing => {
+                tx.rollback().await?;
+                return Ok(ProofIngestOutcome::InvalidProof(format!(
+                    "proof for {txid} not stored: {PATH_PROVES_NOTHING}"
                 )));
             }
             StoreProofOutcome::Stored { proven_tx_id, .. }

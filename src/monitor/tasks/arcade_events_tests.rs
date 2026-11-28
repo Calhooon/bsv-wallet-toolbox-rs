@@ -51,22 +51,27 @@ impl Scene {
         .await
         .unwrap();
 
-        let txid = "ab".repeat(32);
+        // Bytes that hash to the txid: the proof funnel stores a proof row
+        // only for a transaction it holds such bytes of.
+        let raw = crate::proof_leaf::tx_of_len(100, 0xab);
+        let txid = crate::proof_leaf::txid_of(&raw);
         let (user, _) = storage.find_or_insert_user(&"03".repeat(33)).await.unwrap();
         sqlx::query(
             "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, created_at, updated_at) \
-             VALUES (?, 'unmined', 0, '{}', 0, '{}', X'01000000', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+             VALUES (?, 'unmined', 0, '{}', 0, '{}', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
         )
         .bind(&txid)
+        .bind(&raw)
         .execute(storage.writer())
         .await
         .unwrap();
         sqlx::query(
             "INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, version, lock_time, raw_tx, is_outgoing, created_at, updated_at) \
-             VALUES (?, ?, 'unproven', 'event-test', 'event test', 0, 1, 0, X'01000000', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+             VALUES (?, ?, 'unproven', 'event-test', 'event test', 0, 1, 0, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
         )
         .bind(user.user_id)
         .bind(&txid)
+        .bind(&raw)
         .execute(storage.writer())
         .await
         .unwrap();

@@ -168,7 +168,7 @@ pub(super) async fn fetch_and_store_merkle_path(
             );
             return None;
         }
-        StoreProofOutcome::NoRawTx => {
+        StoreProofOutcome::NoRawTx | StoreProofOutcome::ProvesNothing => {
             tracing::debug!(txid = %txid, "beef walk: no raw bytes in storage for the proof; not stored");
             return None;
         }

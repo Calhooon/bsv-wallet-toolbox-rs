@@ -265,7 +265,10 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
                         // verification decides); the stale row is demoted by
                         // the reorg or review task on the local header read.
                         use super::proof_root_checks::ReadCheck;
-                        if read_check == ReadCheck::Demoted {
+                        if matches!(read_check, ReadCheck::Demoted | ReadCheck::ProvesNothing) {
+                            // Demoted, or a path that proves nothing for
+                            // the row's own bytes (a 64-byte transaction,
+                            // BRC-237): the raw leg, as with no path.
                             None
                         } else if read_check != ReadCheck::Confirmed
                             && stored_bump_refuted(read_check_tracker, &merkle_path, &txid).await

@@ -7,7 +7,54 @@ use super::{PROOF_ATTEMPTS_LIMIT_MAIN, PROOF_ATTEMPTS_LIMIT_TEST};
 /// The proof pass over this wallet's own requests.
 /// Private helpers for the attempt backstop of
 /// `MonitorStorage::synchronize_transaction_statuses`.
+/// The note the proof pass leaves on a request it asks no proof for.
+pub(crate) const NOTE_PATH_PROVES_NOTHING: &str = "pathProvesNothing";
+/// Why: the request's transaction serializes to exactly 64 bytes.
+pub(crate) const WHY_SIXTY_FOUR_BYTES: &str = "sixtyFourByteTransaction";
+
 impl StorageSqlx {
+    /// The requests the proof pass asks for, less those whose transaction
+    /// no merkle path proves (exactly 64 bytes, BRC-237,
+    /// `proof_leaf::path_can_prove`). Such a request is asked of no source
+    /// and counted no attempt: a path for it would prove nothing, so the
+    /// pass neither asks without end nor writes a word. Its request keeps
+    /// its status and its transaction stays as an unproven row stays; the
+    /// request's history says why, once, under stable keys (`what`
+    /// [`NOTE_PATH_PROVES_NOTHING`], `why` [`WHY_SIXTY_FOUR_BYTES`]).
+    async fn without_unprovable(
+        &self,
+        reqs: Vec<crate::storage::entities::TableProvenTxReq>,
+    ) -> Result<Vec<crate::storage::entities::TableProvenTxReq>> {
+        let mut asked = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let provable = req
+                .raw_tx
+                .as_deref()
+                .is_none_or(crate::proof_leaf::path_can_prove);
+            if provable {
+                asked.push(req);
+                continue;
+            }
+            if !req.history.contains(NOTE_PATH_PROVES_NOTHING) {
+                self.note_on_req_history(
+                    &req.txid,
+                    serde_json::json!({
+                        "what": NOTE_PATH_PROVES_NOTHING,
+                        "why": WHY_SIXTY_FOUR_BYTES,
+                        "when": chrono::Utc::now().to_rfc3339(),
+                    }),
+                )
+                .await?;
+                tracing::warn!(
+                    txid = %req.txid,
+                    marker = "proof_request_path_proves_nothing",
+                    "synchronize_transaction_statuses: a transaction of exactly 64 bytes is proven by no merkle path; its request is asked no proof and keeps its status"
+                );
+            }
+        }
+        Ok(asked)
+    }
+
     /// `MonitorStorage::synchronize_transaction_statuses` for the requests
     /// of this wallet's own transactions: the triage, the attempt count and
     /// the proof fetch.
@@ -50,6 +97,7 @@ impl StorageSqlx {
         };
 
         let reqs = self.find_proven_tx_reqs(args).await?;
+        let reqs = self.without_unprovable(reqs).await?;
 
         if reqs.is_empty() {
             return Ok(Vec::new());
