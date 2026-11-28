@@ -1,0 +1,133 @@
+//! ONE READ of "the copy that hashes" (`proven_txs::hashing_copy_on`) for
+//! the proof-row funnel and the proof pass: a held proof row whose own copy
+//! is not its transaction's takes the copy that is when a proof is stored,
+//! and the proof pass leaves a request out only where that same read's
+//! copy is 64 bytes long, never by the request's own copy alone.
+
+use std::sync::Arc;
+
+use bsv_rs::transaction::MockChainTracker;
+use chrono::Utc;
+
+use super::reorg_tests::{
+    insert_proven, insert_req, open_gate, seed_completed_tx, seed_user, storage,
+};
+use super::StorageSqlx;
+use crate::proof_leaf::{honest_path, tx_of_len, txid_of};
+use crate::services::mock::MockWalletServices;
+use crate::storage::{MonitorStorage, ProofIngestOutcome, WalletStorageProvider};
+
+const HEIGHT: u32 = 900;
+
+async fn proof_row_bytes(s: &StorageSqlx, txid: &str) -> Vec<u8> {
+    sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(s.pool())
+        .await
+        .unwrap()
+}
+
+/// A proof row of `txid` holding another transaction's bytes, beside a
+/// transaction row holding its own: a new proof at another block is
+/// stored, and the row's bytes are the transaction's.
+#[tokio::test]
+async fn a_proof_row_whose_bytes_do_not_hash_takes_the_copy_that_does() {
+    let s = storage().await;
+    let raw = tx_of_len(65, 0x42);
+    let txid = txid_of(&raw);
+    let (old_path, _) = honest_path(&txid, HEIGHT - 1);
+    let (path, root) = honest_path(&txid, HEIGHT);
+    let (user_id, _) = seed_user(&s).await;
+    let wrong = tx_of_len(65, 0x43);
+    let proven = insert_proven(
+        &s,
+        &txid,
+        HEIGHT - 1,
+        &"d".repeat(64),
+        &wrong,
+        &old_path.to_binary().unwrap(),
+    )
+    .await;
+    seed_completed_tx(&s, user_id, &txid, Some(proven), Some(&raw)).await;
+    open_gate(&s, HEIGHT).await;
+    let mut tracker = MockChainTracker::new(HEIGHT + 6);
+    tracker.add_root(HEIGHT, root);
+    s.set_chain_tracker(Arc::new(tracker)).await;
+    let out = s
+        .ingest_merkle_proof(
+            &txid,
+            &path.to_binary().unwrap(),
+            HEIGHT,
+            &"c".repeat(64),
+            None,
+        )
+        .await
+        .unwrap();
+    println!("CELL heal: outcome {out:?}");
+    assert!(matches!(out, ProofIngestOutcome::Ingested(_)), "{out:?}");
+    assert_eq!(proof_row_bytes(&s, &txid).await, raw, "the row healed");
+    let height: i64 = sqlx::query_scalar("SELECT height FROM proven_txs WHERE txid = ?")
+        .bind(&txid)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(height, i64::from(HEIGHT), "re-anchored by the new proof");
+}
+
+/// A request of `txid` holding `req_raw` beside a transaction row holding
+/// `tx_raw`, an unproven row: how many times the proof pass asks a source
+/// about it in one pass (the triage ask ahead of a path), and whether it
+/// left the note.
+async fn asked(req_raw: &[u8], tx_raw: &[u8], txid: &str) -> (usize, bool) {
+    let s = storage().await;
+    let (user_id, _) = seed_user(&s).await;
+    insert_req(&s, txid, req_raw, "unmined", 0, None, Utc::now()).await;
+    let row = seed_completed_tx(&s, user_id, txid, None, Some(tx_raw)).await;
+    sqlx::query("UPDATE transactions SET status = 'unproven' WHERE transaction_id = ?")
+        .bind(row)
+        .execute(s.writer())
+        .await
+        .unwrap();
+    open_gate(&s, HEIGHT).await;
+    s.set_chain_tracker(Arc::new(MockChainTracker::new(HEIGHT + 6)))
+        .await;
+    let services = Arc::new(MockWalletServices::new());
+    s.set_services(services.clone());
+    s.synchronize_transaction_statuses().await.unwrap();
+    let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    (
+        services.call_count("get_status_for_txids"),
+        history.contains("pathProvesNothing"),
+    )
+}
+
+#[tokio::test]
+async fn a_request_whose_own_copy_is_64_bytes_of_filler_is_asked() {
+    let raw = tx_of_len(65, 0x42);
+    let txid = txid_of(&raw);
+    let answer = asked(&[0xab; 64], &raw, &txid).await;
+    println!("CELL request filler, transaction real: {answer:?}");
+    assert_eq!(answer, (1, false));
+}
+
+#[tokio::test]
+async fn a_request_whose_transaction_row_is_filler_is_asked() {
+    let raw = tx_of_len(65, 0x42);
+    let txid = txid_of(&raw);
+    let answer = asked(&raw, &[0xab; 64], &txid).await;
+    println!("CELL request real, transaction filler: {answer:?}");
+    assert_eq!(answer, (1, false));
+}
+
+#[tokio::test]
+async fn a_real_64_byte_transaction_in_both_copies_is_left_out_with_the_note() {
+    let raw = tx_of_len(64, 0x42);
+    let txid = txid_of(&raw);
+    let answer = asked(&raw, &raw, &txid).await;
+    println!("CELL both real 64: {answer:?}");
+    assert_eq!(answer, (0, true));
+}
