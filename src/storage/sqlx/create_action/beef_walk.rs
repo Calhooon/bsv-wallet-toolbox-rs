@@ -246,6 +246,7 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
                             read_check_tracker,
                             &txid,
                             &merkle_path,
+                            Some(&tx_data.raw_tx),
                         )
                         .await?;
                         // The stack's ruling 7c (2026-10-20): a stored bump
@@ -352,3 +353,6 @@ mod beef_walk_stored;
 #[cfg(test)]
 #[path = "tests/beef_walk_ancestry.rs"]
 mod beef_walk_ancestry;
+#[cfg(test)]
+#[path = "tests/beef_walk_held_path.rs"]
+mod beef_walk_held_path;

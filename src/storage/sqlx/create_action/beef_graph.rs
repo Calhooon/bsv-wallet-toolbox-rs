@@ -353,6 +353,7 @@ pub(in crate::storage::sqlx) async fn compact_stored_beef(
                     chain_tracker,
                     &txid,
                     &merkle_path,
+                    None,
                 )
                 .await?
                 .may_store()

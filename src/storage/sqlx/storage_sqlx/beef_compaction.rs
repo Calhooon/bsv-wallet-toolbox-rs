@@ -88,6 +88,7 @@ impl StorageSqlx {
                             tracker.as_deref(),
                             txid,
                             &merkle_path,
+                            None,
                         )
                         .await?
                         .may_store()

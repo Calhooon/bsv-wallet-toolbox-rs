@@ -79,6 +79,17 @@ pub(crate) async fn forget_root_check_on(conn: &mut SqliteConnection, txid: &str
     Ok(())
 }
 
+/// The bytes of the stored proof row of `txid`; `None` where no row is
+/// held.
+async fn stored_row_bytes_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Vec<u8>>> {
+    Ok(
+        sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ? AND raw_tx IS NOT NULL")
+            .bind(txid)
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
+}
+
 /// The root `merkle_path` proves for the stored proof row of `txid`, by
 /// the row's own bytes ([`crate::proof_leaf::proven_by`], BRC-237): `None`
 /// where the row's bytes are exactly 64 long or do not hash to `txid`,
@@ -88,11 +99,7 @@ pub(crate) async fn stored_row_root_on(
     txid: &str,
     merkle_path: &MerklePath,
 ) -> Result<Option<String>> {
-    let raw: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ? AND raw_tx IS NOT NULL")
-            .bind(txid)
-            .fetch_optional(&mut *conn)
-            .await?;
+    let raw = stored_row_bytes_on(&mut *conn, txid).await?;
     Ok(raw.and_then(|raw| crate::proof_leaf::proven_by(&raw, txid, merkle_path)))
 }
 
@@ -164,17 +171,28 @@ impl ReadCheck {
 /// must not hold the writer. With no `writer` (the caller holds the write
 /// lock and its tracker answers from what it checked before taking it) the
 /// verdict is returned and nothing is written.
+///
+/// The bytes the path must prove: the stored proof row's own where one is
+/// held; where none is (a path the reader found inside a stored bundle,
+/// the transaction's own proof row not stored yet), `held_raw`, the bytes
+/// the reader holds beside the path. With neither, the path proves
+/// nothing here.
 pub(crate) async fn check_unchecked_stored_proof_on(
     conn: &mut SqliteConnection,
     writer: Option<&Pool<Sqlite>>,
     tracker: Option<&dyn ChainTracker>,
     txid: &str,
     merkle_path: &MerklePath,
+    held_raw: Option<&[u8]>,
 ) -> Result<ReadCheck> {
     if stored_proof_checked_on(&mut *conn, txid, merkle_path).await? {
         return Ok(ReadCheck::AlreadyChecked);
     }
-    let Some(root) = stored_row_root_on(&mut *conn, txid, merkle_path).await? else {
+    let proved = match stored_row_bytes_on(&mut *conn, txid).await? {
+        Some(raw) => crate::proof_leaf::proven_by(&raw, txid, merkle_path),
+        None => held_raw.and_then(|raw| crate::proof_leaf::proven_by(raw, txid, merkle_path)),
+    };
+    let Some(root) = proved else {
         return Ok(ReadCheck::unproven(merkle_path, txid));
     };
     let Some(tracker) = tracker else {
