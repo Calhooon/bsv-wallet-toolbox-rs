@@ -101,8 +101,9 @@ use super::create_action::{
 };
 
 /// Every schema migration, in order. Each schema statement is `IF NOT
-/// EXISTS` and 006's one data statement finds nothing to move a second time,
-/// so the whole list is idempotent on a database at any earlier schema.
+/// EXISTS`, 006's one data statement finds nothing to move a second time,
+/// and 009 runs once a store behind its marker (`handed_pass`), so the
+/// whole list is idempotent on a database at any earlier schema.
 const MIGRATIONS: &[(&str, &str)] = &[
     ("001_initial", include_str!("../migrations/001_initial.sql")),
     (
@@ -124,6 +125,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         super::held_receipts::MIGRATION_006_HELD_RECEIPTS_NAME,
         super::held_receipts::MIGRATION_006_HELD_RECEIPTS_SQL,
+    ),
+    (
+        super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME,
+        super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_SQL,
     ),
 ];
 
@@ -721,7 +726,12 @@ impl StorageSqlx {
     /// Run every migration, in order (see [`MIGRATIONS`]). Idempotent.
     async fn run_migrations(&self) -> Result<()> {
         for (name, sql) in MIGRATIONS {
-            super::broadcast_seen::apply_migration_sql(&self.writer, name, sql).await?;
+            if *name == super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME {
+                // One write behind its marker, not statement by statement.
+                super::handed_pass::run_handed_pass(&self.writer).await?;
+            } else {
+                super::broadcast_seen::apply_migration_sql(&self.writer, name, sql).await?;
+            }
         }
         Ok(())
     }

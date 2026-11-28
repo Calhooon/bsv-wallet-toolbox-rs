@@ -154,7 +154,7 @@ fn where_condition(statement: &str) -> Option<&str> {
 /// A migration statement's failure: SQLite's busy is the store's busy
 /// answer (`StoreBusy`, as at every door), anything else `MigrationError`
 /// with the migration's name, the error and the statement.
-fn migration_error(name: &str, err: &sqlx::Error, statement: &str) -> Error {
+pub(crate) fn migration_error(name: &str, err: &sqlx::Error, statement: &str) -> Error {
     match crate::error::sqlite_busy_code(err) {
         Some(code) => Error::StoreBusy {
             reason: crate::error::StoreBusyReason::SqliteBusy { code },
@@ -611,7 +611,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 version,
-                super::super::held_receipts::MIGRATION_006_HELD_RECEIPTS_NAME
+                super::super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME
             );
             sqlx::query("DROP TABLE broadcast_seen")
                 .execute(storage.writer())
@@ -653,7 +653,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             version,
-            super::super::held_receipts::MIGRATION_006_HELD_RECEIPTS_NAME
+            super::super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME
         );
         storage.pool().close().await;
     }
