@@ -212,3 +212,56 @@ async fn the_review_completes_the_65_byte_twin_as_today() {
     let (_, _, tx, _, _) = review(65, true).await;
     assert_eq!(tx.as_deref(), Some("completed"));
 }
+
+/// The proof task over a request that holds no bytes of its own (a row a
+/// sync stored with none) beside a transaction row of `len` bytes, run
+/// twice: what the store then holds and how many paths were asked.
+async fn proof_task_request_without_bytes(
+    len: usize,
+) -> ((i64, i64, Option<String>, Option<String>, String), usize) {
+    let raw = tx_of_len(len, 0x32);
+    let txid = txid_of(&raw);
+    let services = std::sync::Arc::new(chain_holds(&txid));
+    let s = store(services.clone()).await;
+    transaction_row(&s, &raw, "unproven").await;
+    exec(
+        &s,
+        &format!(
+            "INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,created_at,updated_at) \
+             VALUES ('{txid}','unmined',0,'{{}}',0,'{{}}',X'',datetime('now'),datetime('now'))"
+        ),
+    )
+    .await;
+    s.synchronize_transaction_statuses().await.unwrap();
+    s.synchronize_transaction_statuses().await.unwrap();
+    let held = held(&s, &txid).await;
+    let asks = services.call_count("get_merkle_path");
+    println!("proof task, request without bytes, {len} bytes: {held:?}, paths asked {asks}");
+    (held, asks)
+}
+
+/// The proof task reads the bytes the proof-row funnel reads (the
+/// request's, else the transaction row's): a request without bytes of its
+/// own beside a 64-byte transaction row is asked no path, over two passes;
+/// its 65-byte twin is asked and proven as before.
+#[tokio::test]
+async fn a_request_without_bytes_beside_a_64_byte_transaction_is_asked_no_path() {
+    let twin = proof_task_request_without_bytes(65).await;
+    let sixty_four = proof_task_request_without_bytes(64).await;
+    let ((proofs, _, tx, req, _), asks) = twin;
+    assert_eq!(
+        (proofs, tx.as_deref(), req.as_deref()),
+        (1, Some("completed"), Some("completed"))
+    );
+    assert!(asks >= 1);
+    let ((proofs, checks, tx, req, history), asks) = sixty_four;
+    assert_eq!(asks, 0, "no path asked over two passes");
+    assert_eq!((proofs, checks), (0, 0));
+    assert_eq!(tx.as_deref(), Some("unproven"));
+    assert_eq!(
+        req.as_deref(),
+        Some("unmined"),
+        "the request keeps its word"
+    );
+    assert_eq!(history.matches("pathProvesNothing").count(), 1, "{history}");
+}

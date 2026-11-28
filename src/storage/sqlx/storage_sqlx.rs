@@ -4364,11 +4364,22 @@ impl StorageSqlx {
     ) -> Result<Vec<TableProvenTxReq>> {
         let mut asked = Vec::with_capacity(reqs.len());
         for req in reqs {
-            if req
-                .raw_tx
-                .as_deref()
-                .is_none_or(crate::proof_leaf::path_can_prove)
-            {
+            // The bytes the proof-row funnel reads: the request's own, else
+            // the transaction row's (a request a sync stored holds none).
+            let len = match req.raw_tx.as_deref().filter(|raw| !raw.is_empty()) {
+                Some(raw) => Some(raw.len()),
+                None => {
+                    let held: Option<i64> = sqlx::query_scalar(
+                        "SELECT length(raw_tx) FROM transactions \
+                         WHERE txid = ? AND raw_tx IS NOT NULL AND length(raw_tx) > 0 LIMIT 1",
+                    )
+                    .bind(&req.txid)
+                    .fetch_optional(&self.reader)
+                    .await?;
+                    held.map(|l| l as usize)
+                }
+            };
+            if len != Some(crate::proof_leaf::UNPROVABLE_TX_LEN) {
                 asked.push(req);
                 continue;
             }
