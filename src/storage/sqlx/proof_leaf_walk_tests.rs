@@ -116,3 +116,32 @@ async fn compaction_attaches_no_path_for_a_64_byte_transaction() {
         assert_eq!(entry.bump_index().is_some(), proven, "{len} bytes");
     }
 }
+
+/// The prune keeps the parents of a transaction of exactly 64 bytes that a
+/// bundle (a stored one, read as it was written) carries linked to a path:
+/// no path proves it, so it is walked into as an unproven entry is, and it
+/// leaves the prune unlinked. Its 65-byte twin's parent is pruned as today.
+#[test]
+fn the_prune_keeps_the_parent_of_a_64_byte_entry_a_bundle_carries_linked() {
+    for (len, proven) in [(64, false), (65, true)] {
+        let parent = tx_of_len(100, 0x42);
+        let parent_txid = txid_of(&parent);
+        let child = child_of_len(&parent_txid, len);
+        let child_txid = txid_of(&child);
+        let mut beef = Beef::new();
+        let p = beef.merge_bump(MerklePath::from_coinbase_txid(&parent_txid, HEIGHT));
+        let c = beef.merge_bump(MerklePath::from_coinbase_txid(&child_txid, HEIGHT + 1));
+        beef.merge_raw_tx(parent, Some(p));
+        beef.merge_raw_tx(child, Some(c));
+        // A third entry no root reaches, so the prune rebuilds.
+        beef.merge_raw_tx(tx_of_len(100, 0x43), None);
+        super::create_action::prune_beef_to_roots(&mut beef, std::slice::from_ref(&child_txid));
+        let entry = beef.find_txid(&child_txid).expect("the root rides");
+        assert_eq!(entry.bump_index().is_some(), proven, "{len} bytes");
+        assert_eq!(
+            beef.find_txid(&parent_txid).is_some(),
+            !proven,
+            "{len} bytes"
+        );
+    }
+}
