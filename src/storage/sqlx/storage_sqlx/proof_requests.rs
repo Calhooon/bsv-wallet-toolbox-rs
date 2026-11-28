@@ -4,18 +4,22 @@ use super::{
 };
 use super::{PROOF_ATTEMPTS_LIMIT_MAIN, PROOF_ATTEMPTS_LIMIT_TEST};
 
-/// The proof pass over this wallet's own requests.
-/// Private helpers for the attempt backstop of
-/// `MonitorStorage::synchronize_transaction_statuses`.
 /// The note the proof pass leaves on a request it asks no proof for.
 pub(crate) const NOTE_PATH_PROVES_NOTHING: &str = "pathProvesNothing";
 /// Why: the request's transaction serializes to exactly 64 bytes.
 pub(crate) const WHY_SIXTY_FOUR_BYTES: &str = "sixtyFourByteTransaction";
 
+/// The proof pass over this wallet's own requests.
+/// Private helpers for the attempt backstop of
+/// `MonitorStorage::synchronize_transaction_statuses`.
 impl StorageSqlx {
     /// The requests the proof pass asks for, less those whose transaction
     /// no merkle path proves (exactly 64 bytes, BRC-237,
-    /// `proof_leaf::path_can_prove`). Such a request is asked of no source
+    /// `proof_leaf::path_can_prove`), read by the funnel's own read of the
+    /// copy that hashes (`proven_txs::hashing_copy_on`), never by the
+    /// request's own copy alone: a request whose copy is not its
+    /// transaction's is judged by the copy that is, and with no copy that
+    /// hashes it is asked as any is. Such a request is asked of no source
     /// and counted no attempt: a path for it would prove nothing, so the
     /// pass neither asks without end nor writes a word. Its request keeps
     /// its status and its transaction stays as an unproven row stays; the
@@ -26,11 +30,11 @@ impl StorageSqlx {
         reqs: Vec<crate::storage::entities::TableProvenTxReq>,
     ) -> Result<Vec<crate::storage::entities::TableProvenTxReq>> {
         let mut asked = Vec::with_capacity(reqs.len());
+        let mut conn = self.pool().acquire().await?;
         for req in reqs {
-            let provable = req
-                .raw_tx
-                .as_deref()
-                .is_none_or(crate::proof_leaf::path_can_prove);
+            let provable = super::proven_txs::hashing_copy_on(&mut conn, &req.txid, None)
+                .await?
+                .is_none_or(|copy| crate::proof_leaf::path_can_prove(&copy.raw_tx));
             if provable {
                 asked.push(req);
                 continue;
