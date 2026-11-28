@@ -576,7 +576,14 @@ impl StorageSqlx {
 
         // The alive check: the status service knowing the root promotes it
         // (mempool or chain) and ends the retire.
-        if super::process_action::reconcile_tx_status_via_services(services, root_txid).await {
+        let answer =
+            super::process_action::reconcile_tx_status_via_services(services, root_txid).await;
+        if answer == super::process_action::AliveCheck::CouldNotLook {
+            // A question that could not be asked is not an answer: nothing
+            // of the chain is retired; the caller asks again.
+            return Err(super::process_action::could_not_look(root_txid));
+        }
+        if answer.is_alive() {
             // The status service knows it: chain evidence, so no reconciler
             // re-examines the same root every pass.
             self.record_broadcast_status_quiet(

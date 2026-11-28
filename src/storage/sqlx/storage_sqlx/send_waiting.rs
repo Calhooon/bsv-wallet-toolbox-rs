@@ -456,8 +456,11 @@ impl StorageSqlx {
                                 super::process_action::reconcile_tx_status_via_services(
                                     &*services, &req.txid,
                                 )
-                                .await;
+                                .await
+                                .is_alive();
 
+                            // Not alive or could not look: the hint below, re-asked
+                            // on the cadence.
                             if reconciled {
                                 // Tx is actually alive on chain: treat as
                                 // success, the status source's word recorded.
@@ -535,6 +538,7 @@ impl StorageSqlx {
                             if self
                                 .promote_if_alive(&*services, &req.txid, req.proven_tx_req_id, now)
                                 .await?
+                                .is_alive()
                             {
                                 tracing::info!(
                                     "send_waiting: tx {} drew a definitive word but a status source holds it: treating as success",
@@ -582,6 +586,7 @@ impl StorageSqlx {
                             ) && self
                                 .promote_if_alive(&*services, &req.txid, req.proven_tx_req_id, now)
                                 .await?
+                                .is_alive()
                             {
                                 send_with_results.push(SendWithResult {
                                     txid: req.txid.clone(),
