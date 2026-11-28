@@ -42,12 +42,27 @@
   once the tracker has answered for the stored proof. A failure of the
   take's record rolls the lift back and the frame answers the error.
 - A `PostBeefResult` entry under a txid is the broadcaster's answer for
-  that txid. Arcade's accepted `/txs` batch carries no entry (its summary
-  is in the result's notes and its `status` is `success`), so each
-  transaction of the batch has its status read; its `/tx` answer is an
-  entry under the txid it names; a refused `/txs` batch is one fault entry
-  for the subject (`service_error`), not a rejection. Classic ARC reads
-  the status of every posted txid its submit did not answer.
+  that txid. Right after an accepted Arcade `/txs` batch (its summary is
+  in the result's notes), the provider reads each posted member's own
+  status from Arcade (`GET /tx/{txid}`: one read a member, no retry, n
+  reads for a batch of n) and writes an entry under that txid from that
+  word: accepting, `rejected` (the result's `status` is then `error`), or
+  a fault for a word Arcade does not define; a member whose read fails or
+  that Arcade does not hold has no entry, and its status is read as
+  before. Its `/tx` answer is an entry under the txid it names; a refused
+  `/txs` batch is one fault entry for the subject (`service_error`), not a
+  rejection; a BEEF whose every transaction carries a proof submits
+  nothing and carries no entry (the note `postBeefAllProven`). Classic ARC
+  reads the status of every posted txid its submit did not answer, and an
+  item of its `/v1/txs` answer that names no txid is no entry.
+- At its next open a store turns every broadcast-memory row that reads
+  `accepted` into `handed`, once: migration `009_broadcast_memory_handed`,
+  behind the `monitor_state` row `broadcast_memory_handed_pass`, written in
+  the same write (`migrate()` now reports `009_broadcast_memory_handed`).
+  A store another process holds answers busy at that one open; every
+  later open writes nothing. An old receipt presented again whose only
+  record is such a row is not read as taken: the door posts it and holds
+  it until a word names it.
 
 - The bounds: a 10 s connect time on every door; explorers 64 MiB (one transaction of 32 MiB as hex), ARC and Arcade REST 8 MiB, the block header service, Chaintracks and the header fallback 4 MiB, the fiat rates 256 KiB, the unauthenticated storage door 16 MiB (the authenticated door's own application bound) with a 30 s total time per call (`StorageClient::set_timeout`; it had none), the Arcade event stream 1 MiB a line and 1 MiB a frame's data, where each data line counts its value and one for the line itself (a frame of many short or empty data lines meets the cap as a frame of long ones does). The existing total times stand (30 s for the providers by default, 15 s for the header fallback, 10 s for the fiat rates). When an answer meets a bound the host sees `Network error: ... the answer passed this door's bound of <n> bytes; the read stopped there` for that call (an explorer ladder asks its next rung), and on the event stream `SSE stream: a line passed the stream's bound of 1048576 bytes; the connection ends there` in the task's log before it reconnects.
 
@@ -79,6 +94,19 @@
   took as `handed` (`BROADCAST_STATUS_HANDED`), a word that is neither a
   take nor network evidence, that no ladder word yields to and that the
   abort guard reads as it reads an acceptance.
+- A batch whose answer names no transaction no longer leaves its members
+  waiting for a status pass: right after an accepted Arcade batch each
+  posted member's own word is read from Arcade, so a child posted with an
+  unproven parent is counted in the call when Arcade's word for it
+  accepts, and its change funds the next action at once.
+- No entry is written that no broadcaster gave: an ARC batch item that
+  names no txid is not attributed to a posted transaction by its
+  position, and Arcade's arm for a BEEF whose every transaction carries a
+  proof writes no entry under the requested txids.
+- Rows written by earlier versions for the members of a batch hold
+  `accepted` for every member; the pass above turns them `handed` once a
+  store, so no reader takes them as a word about that transaction. A row
+  written `accepted` after the pass is never touched.
 - A broadcaster's own answer that it already holds the transaction is a
   take. Bitails' error code is read as a JSON number or a string, so its
   `-27` (already in the mempool) is the accepting entry and its `-25`
