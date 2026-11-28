@@ -650,8 +650,11 @@ async fn seen_status_updates_roll_back_together() {
     assert!(!trigger.load(Ordering::SeqCst));
 }
 
+/// The frame's take records its provider in the write that lifts the
+/// rows: a record that fails rolls the lift back with it, and the frame
+/// answers the error (a redelivery asks again).
 #[tokio::test]
-async fn non_busy_broadcast_memory_error_keeps_status_updates() {
+async fn a_take_record_error_rolls_the_lift_back() {
     let scene = status_fault_scene(
         "CREATE TRIGGER refuse_seen_memory BEFORE INSERT ON broadcast_seen \
          BEGIN SELECT RAISE(ABORT, 'test memory fault'); END",
@@ -660,13 +663,11 @@ async fn non_busy_broadcast_memory_error_keeps_status_updates() {
     let storage = &scene.storage;
     let trigger = AtomicBool::new(false);
 
-    assert!(
-        ArcadeEventsTask::apply_event(storage, &scene.event("SEEN_ON_NETWORK"), &trigger)
-            .await
-            .unwrap()
-    );
+    let result =
+        ArcadeEventsTask::apply_event(storage, &scene.event("SEEN_ON_NETWORK"), &trigger).await;
 
-    assert_eq!(status_words(storage).await, ["unmined", "unproven"]);
+    assert!(matches!(result, Err(Error::SqlxError(_))), "{result:?}");
+    assert_eq!(status_words(storage).await, ["sending", "sending"]);
     assert_no_broadcast_memory(&scene).await;
     assert!(!trigger.load(Ordering::SeqCst));
 }
