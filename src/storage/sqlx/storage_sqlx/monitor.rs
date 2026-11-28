@@ -165,16 +165,22 @@ impl MonitorStorage for StorageSqlx {
         provider: &str,
     ) -> Result<bool> {
         // A frame that says the network has seen or mined the transaction is
-        // a take: it goes through the one write that applies a take
-        // (`competitor_proof::apply_take_on`), as every other road's does.
-        // The competitor lookup asks the tracker before the writer is held;
-        // the write then lifts the request to `unmined` and every row of the
-        // txid neither `failed` nor `completed` to `unproven`, and records
-        // the provider's `seen` beside them, unless a competitor's checked
-        // proof stands (refused, `takeNotCounted`) or one stored beside the
-        // transaction has a root no tracker answered for (the take waits).
-        let check = self.competitor_check(txid, None).await?;
+        // a take, through the one write that applies a take
+        // (`competitor_proof::apply_take_on`), and the frame's lift is ONE
+        // store write with nothing awaited ahead of it: no service, no
+        // tracker and no read from the reader pool comes before the writer,
+        // so a held store answers after the writer's one wait. The stored
+        // competitors are read on the writer's own connection
+        // (`recorded_check_on`): one with its root-check record refuses the
+        // lift (`takeNotCounted`); a stored proof with no record makes it
+        // wait (`takeNotCounted`, why `storedProofNotChecked`), nothing
+        // raised, and the send-waiting pass, which asks the tracker before
+        // its own take, applies or refuses it; with none the write lifts
+        // the request to `unmined` and every row of the txid neither
+        // `failed` nor `completed` to `unproven`, and records the
+        // provider's `seen` beside them.
         let mut tx = self.write_tx().await?;
+        let check = super::super::competitor_proof::recorded_check_on(&mut tx, txid).await?;
         let now = chrono::Utc::now();
         let (rows, reqs, held) = seen_counts_on(&mut tx, txid).await?;
         if held > 0 && rows == 0 && reqs == 0 {

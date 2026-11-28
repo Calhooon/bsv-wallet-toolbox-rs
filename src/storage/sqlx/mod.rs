@@ -61,6 +61,8 @@ mod held_receipts;
 mod internalize_action;
 mod internalize_answer;
 #[cfg(test)]
+mod stream_frame_writer_tests;
+#[cfg(test)]
 mod stream_take_tests;
 use crate::wallet::label;
 #[cfg(test)]
