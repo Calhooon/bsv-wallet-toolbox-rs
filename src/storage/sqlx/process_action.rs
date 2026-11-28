@@ -1004,6 +1004,10 @@ pub(crate) async fn record_stored_post_words(
     super::storage_sqlx::commit(tx).await
 }
 
+/// The refusal of a signed transaction that serializes to exactly 64 bytes.
+pub(crate) const SIXTY_FOUR_BYTE_ACTION: &str =
+    "a transaction of exactly 64 bytes cannot be created: a merkle path can never complete it";
+
 /// processAction's writes on `conn`, a connection inside a write transaction
 /// the caller opened and commits: `process_action_internal`'s own, or
 /// `createAction`'s one transaction when it signs and processes in the same
@@ -1034,6 +1038,12 @@ pub(super) async fn process_action_writes(
         let raw_tx = args.raw_tx.as_ref().unwrap();
 
         validate_txid_matches_raw_tx(txid, raw_tx)?;
+        // The wallet never makes a transaction no merkle path can complete
+        // (BRC-237, `proof_leaf`): refused by name before any row of it is
+        // written, on the one write `createAction` and `signAction` share.
+        if !crate::proof_leaf::path_can_prove(raw_tx) {
+            return Err(Error::ValidationError(SIXTY_FOUR_BYTE_ACTION.into()));
+        }
         let script_offsets = parse_tx_script_offsets(raw_tx)?;
 
         let found_tx = find_transaction_by_reference(&mut *tx, user_id, reference).await?;
@@ -3714,6 +3724,45 @@ mod tests {
             msg.contains("test"),
             "Error message should contain the detail text: got '{}'",
             msg
+        );
+    }
+
+    /// The wallet never makes a transaction no merkle path can complete
+    /// (BRC-237): a signed transaction of exactly 64 bytes is refused by
+    /// name on the write `createAction` and `signAction` share, before any
+    /// row of it is read or written. One byte longer goes on to the
+    /// write's own checks.
+    #[tokio::test]
+    async fn a_signed_transaction_of_exactly_64_bytes_is_refused_by_name() {
+        let storage = StorageSqlx::in_memory().await.unwrap();
+        storage
+            .migrate("sixty-four", &"0".repeat(64))
+            .await
+            .unwrap();
+        storage.make_available().await.unwrap();
+        let (user, _) = storage.find_or_insert_user(&"02".repeat(33)).await.unwrap();
+        let answer = |len: usize| {
+            let raw = crate::proof_leaf::tx_of_len(len, 0x67);
+            let args = StorageProcessActionArgs {
+                is_new_tx: true,
+                is_send_with: false,
+                is_no_send: false,
+                is_delayed: false,
+                reference: Some("no-such-action".to_string()),
+                txid: Some(crate::proof_leaf::txid_of(&raw)),
+                raw_tx: Some(raw),
+                send_with: vec![],
+            };
+            let storage = storage.clone();
+            async move { process_action_internal(&storage, user.user_id, args).await }
+        };
+        match answer(64).await {
+            Err(Error::ValidationError(text)) => assert_eq!(text, SIXTY_FOUR_BYTE_ACTION),
+            other => panic!("expected the refusal by name, got {other:?}"),
+        }
+        assert!(
+            matches!(answer(65).await, Err(Error::NotFound { .. })),
+            "65 bytes reaches the write's own checks"
         );
     }
 }
