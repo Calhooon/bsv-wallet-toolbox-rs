@@ -33,6 +33,11 @@ const AT: &str = "2026-11-03T00:00:00Z";
 /// One row of each synced table, the parents' source ids the children name.
 fn seed_chunk(identity_key: &str) -> SyncChunk {
     let txid = "d".repeat(64);
+    // A proof row that proves its own bytes: the sync door stores no other.
+    let proven_raw = crate::proof_leaf::tx_of_len(100, 0xee);
+    let proven_txid = crate::proof_leaf::txid_of(&proven_raw);
+    let (proven_path, proven_root) = crate::proof_leaf::honest_path(&proven_txid, 1);
+    let proven_path = proven_path.to_binary().unwrap();
     serde_json::from_value(serde_json::json!({
         "fromStorageIdentityKey": "c".repeat(66),
         "toStorageIdentityKey": "a".repeat(66),
@@ -40,9 +45,9 @@ fn seed_chunk(identity_key: &str) -> SyncChunk {
         "outputBaskets": [{"basketId": 7, "userId": 1, "name": "payments",
             "numberOfDesiredUtxos": 5, "minimumDesiredUtxoValue": 1000,
             "createdAt": AT, "updatedAt": AT}],
-        "provenTxs": [{"provenTxId": 7, "txid": "e".repeat(64), "height": 1, "index": 0,
-            "blockHash": "f".repeat(64), "merkleRoot": "f".repeat(64),
-            "merklePath": [0], "rawTx": [0], "createdAt": AT, "updatedAt": AT}],
+        "provenTxs": [{"provenTxId": 7, "txid": proven_txid, "height": 1, "index": 0,
+            "blockHash": "f".repeat(64), "merkleRoot": proven_root,
+            "merklePath": proven_path, "rawTx": proven_raw, "createdAt": AT, "updatedAt": AT}],
         "provenTxReqs": [{"provenTxReqId": 7, "txid": txid, "status": "unsent",
             "history": "{}", "notify": "{}", "rawTx": [0], "createdAt": AT, "updatedAt": AT}],
         "txLabels": [{"labelId": 7, "userId": 1, "label": "bounds",
@@ -188,4 +193,59 @@ fn chunk_lengths_saturate_at_u32_max() {
         state.add_items(len_u32(len), 1);
         assert!(!state.can_add());
     }
+}
+
+/// One proof row of a parsing transaction of `len` bytes with its honest
+/// path, its root as the path computes it or `root`.
+fn proof_chunk(identity_key: &str, len: usize, root: Option<&str>) -> (SyncChunk, String) {
+    let raw = crate::proof_leaf::tx_of_len(len, 0x5c);
+    let txid = crate::proof_leaf::txid_of(&raw);
+    let (path, computed) = crate::proof_leaf::honest_path(&txid, 1);
+    let chunk = serde_json::from_value(serde_json::json!({
+        "fromStorageIdentityKey": "c".repeat(66),
+        "toStorageIdentityKey": "a".repeat(66),
+        "userIdentityKey": identity_key,
+        "provenTxs": [{"provenTxId": 7, "txid": txid, "height": 1, "index": 0,
+            "blockHash": "f".repeat(64), "merkleRoot": root.unwrap_or(&computed),
+            "merklePath": path.to_binary().unwrap(), "rawTx": raw,
+            "createdAt": AT, "updatedAt": AT}],
+    }))
+    .unwrap();
+    (chunk, txid)
+}
+
+async fn synced_proof_rows(len: usize, root: Option<&str>) -> i64 {
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("bounds", &"a".repeat(66)).await.unwrap();
+    storage.make_available().await.unwrap();
+    let identity_key = "b".repeat(66);
+    let mut seed = args(&identity_key, 0);
+    (seed.from_storage_identity_key, seed.to_storage_identity_key) =
+        (seed.to_storage_identity_key, seed.from_storage_identity_key);
+    let (chunk, txid) = proof_chunk(&identity_key, len, root);
+    process_sync_chunk_internal(&storage, seed, chunk, &mut Default::default())
+        .await
+        .unwrap();
+    sqlx::query_scalar("SELECT COUNT(*) FROM proven_txs WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(storage.pool())
+        .await
+        .unwrap()
+}
+
+// The sync door stores a proof row only when its path proves its own bytes
+// (BRC-237, `proof_leaf`) with the row's root.
+#[tokio::test]
+async fn the_sync_door_stores_no_proof_row_of_a_64_byte_transaction() {
+    assert_eq!(synced_proof_rows(64, None).await, 0);
+}
+
+#[tokio::test]
+async fn the_sync_door_stores_the_proof_row_of_a_65_byte_transaction() {
+    assert_eq!(synced_proof_rows(65, None).await, 1);
+}
+
+#[tokio::test]
+async fn the_sync_door_stores_no_proof_row_whose_root_is_not_its_paths() {
+    assert_eq!(synced_proof_rows(65, Some(&"f".repeat(64))).await, 0);
 }
