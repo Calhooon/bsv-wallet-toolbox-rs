@@ -1737,6 +1737,10 @@ impl Services {
                 })
             })
             .unwrap_or(false);
+        // The bytes are bound to the spender's txid by their hash: the path
+        // below is a proof of that txid alone.
+        let names_the_outpoint =
+            names_the_outpoint && crate::proof_leaf::hashes_to(&raw_tx, spender);
         if !names_the_outpoint {
             tracing::warn!(
                 txid = %txid,
@@ -1747,8 +1751,30 @@ impl Services {
             return SpendEvidence::Unreadable(spender.to_string());
         }
         match self.get_merkle_path(spender, false).await {
-            Ok(found) if found.merkle_path.is_some() => SpendEvidence::Proven(spender.to_string()),
+            // A path proves the spender only by the spender's own bytes
+            // (BRC-237, `proof_leaf`): a 64-byte spender is bound, never
+            // proven.
+            Ok(found) if served_path_proves(&raw_tx, spender, found.merkle_path.as_deref()) => {
+                SpendEvidence::Proven(spender.to_string())
+            }
             _ => SpendEvidence::Bound(spender.to_string()),
+        }
+    }
+}
+
+/// Does a path as `get_merkle_path` served it prove the transaction of
+/// `raw_tx`? `get_merkle_path` proves a txid alone; this binds the bytes
+/// ([`crate::proof_leaf::proven_by`], BRC-237): they hash to `txid` and are
+/// not 64 long. A path served in a form other than BUMP hex is judged by
+/// the same two conditions on the bytes.
+fn served_path_proves(raw_tx: &[u8], txid: &str, served: Option<&str>) -> bool {
+    let Some(served) = served else {
+        return false;
+    };
+    match bsv_rs::transaction::MerklePath::from_hex(served) {
+        Ok(path) => crate::proof_leaf::proven_by(raw_tx, txid, &path).is_some(),
+        Err(_) => {
+            crate::proof_leaf::path_can_prove(raw_tx) && crate::proof_leaf::hashes_to(raw_tx, txid)
         }
     }
 }
@@ -3100,8 +3126,16 @@ impl WalletServices for Services {
         };
 
         // Get merkle path for this transaction
+        // The path is a proof of the txid alone; it is attached only to
+        // bytes it proves (BRC-237, `proof_leaf`): bytes that hash to the
+        // txid and are not 64 long. Otherwise the bundle carries the
+        // transaction with no path.
         let merkle_result = self.get_merkle_path(txid, false).await?;
-        let has_proof = merkle_result.merkle_path.is_some();
+        let offered = merkle_result
+            .merkle_path
+            .as_ref()
+            .filter(|path| served_path_proves(&raw_tx, txid, Some(path.as_str())));
+        let has_proof = offered.is_some();
 
         // Create BEEF
         let mut beef = Beef::new();
@@ -3109,7 +3143,7 @@ impl WalletServices for Services {
         // If we have a merkle path, parse and add it.
         // Providers may return BRC-74 hex or JSON-serialized TSC proof strings.
         // Try hex first (backwards compatible), then fall back to JSON TSC proof parsing.
-        let bump_index = if let Some(merkle_path_str) = &merkle_result.merkle_path {
+        let bump_index = if let Some(merkle_path_str) = offered {
             if let Ok(merkle_path) = MerklePath::from_hex(merkle_path_str) {
                 Some(beef.merge_bump(merkle_path))
             } else {
@@ -4690,3 +4724,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "served_path_tests.rs"]
+mod served_path_tests;

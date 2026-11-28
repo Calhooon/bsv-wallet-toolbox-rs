@@ -39,21 +39,22 @@ pub(crate) struct CheckedCompetitorProof {
     pub(crate) idx: i64,
 }
 
-/// Is `competitor`'s proof, as `get_merkle_path` served it, for the root our
-/// header names at its height? A proof for a block the header gate has not
+/// Is `competitor`'s proof, as `get_merkle_path` served it, a proof of its
+/// bytes `competitor_raw` for the root our header names at its height? A proof for a block the header gate has not
 /// let through yet is not checked (as `ingest_merkle_proof` defers it).
 /// `Some` with the path's bytes, height, root and leaf offset when it is.
 async fn competitor_proof_meets_our_header(
     tracker: &dyn bsv_rs::transaction::ChainTracker,
     competitor: &str,
+    competitor_raw: &[u8],
     merkle_path_hex: &str,
     gate: u32,
 ) -> Option<(Vec<u8>, u32, String, i64)> {
     let bytes = hex::decode(merkle_path_hex).ok()?;
     let bump = MerklePath::from_binary(&bytes).ok()?;
-    let root = bsv_rs::Txid::from_hex(competitor)
-        .and_then(|t| bump.compute_root(Some(t)))
-        .ok()?;
+    // The competitor's own bytes are what the path must prove (BRC-237,
+    // `proof_leaf`): a 64-byte competitor is no evidence against ours.
+    let root = crate::proof_leaf::proven_by(competitor_raw, competitor, &bump)?;
     let checked = bump.block_height <= gate
         && matches!(
             tracker
@@ -205,7 +206,8 @@ impl StorageSqlx {
             Err(_) => return None,
         };
         let (merkle_path, height, root, idx) =
-            competitor_proof_meets_our_header(&*tracker, competitor, &merkle_path, gate).await?;
+            competitor_proof_meets_our_header(&*tracker, competitor, &raw, &merkle_path, gate)
+                .await?;
         Some((
             lost,
             CheckedCompetitorProof {
@@ -310,5 +312,35 @@ impl StorageSqlx {
             }
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod proof_leaf_witnesses {
+    use super::competitor_proof_meets_our_header;
+    use crate::proof_leaf::{honest_path, tx_of_len, txid_of};
+    use bsv_rs::transaction::MockChainTracker;
+
+    /// The competitor ask's check with an honest path and a tracker that
+    /// confirms its root.
+    async fn asked(len: usize) -> bool {
+        let raw = tx_of_len(len, 0x6d);
+        let txid = txid_of(&raw);
+        let (path, root) = honest_path(&txid, 900);
+        let mut tracker = MockChainTracker::new(906);
+        tracker.add_root(900, root);
+        competitor_proof_meets_our_header(&tracker, &txid, &raw, &path.to_hex().unwrap(), 900)
+            .await
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_64_byte_competitor_is_no_evidence_against_ours() {
+        assert!(!asked(64).await);
+    }
+
+    #[tokio::test]
+    async fn a_65_byte_competitor_is_proven_by_its_checked_path() {
+        assert!(asked(65).await);
     }
 }

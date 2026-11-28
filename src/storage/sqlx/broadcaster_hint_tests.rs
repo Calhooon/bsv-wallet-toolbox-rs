@@ -329,6 +329,32 @@ async fn a_465_naming_a_competitor_whose_proof_meets_our_header_writes_the_doubl
     assert_eq!(output_state(&s, a.change).await, (false, None));
 }
 
+/// The scene above for a competitor of exactly 64 bytes (a four-byte output
+/// script): its bytes spend our input and its path meets our header, and a
+/// path proves no transaction of that length (BRC-237), so no word is
+/// written and the action is kept.
+#[tokio::test]
+async fn a_64_byte_competitor_whose_path_meets_our_header_writes_no_word() {
+    let s = storage().await;
+    let a = seed_announced(&s).await;
+    let mut competitor = competitor_spending(COINBASE_TXID);
+    let script_at = competitor.len() - 5;
+    competitor.splice(script_at..=script_at, [4, 0x51, 0x61, 0x61, 0x61]);
+    assert_eq!(competitor.len(), 64);
+    let c = txid_of(&competitor);
+    set(&s, posting(word(&a.txid, "465", false, Some(&c))));
+    s.send_waiting_transactions(std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    let mut tracker = MockChainTracker::new(1000);
+    tracker.add_root(900, c.clone());
+    s.set_chain_tracker(Arc::new(tracker)).await;
+    open_gate(&s, 1000).await;
+    set(&s, serving(&competitor, Some(single_leaf_bump(900, &c))));
+    s.synchronize_transaction_statuses().await.unwrap();
+    assert_kept(&s, &a, "a 64-byte competitor").await;
+}
+
 /// A competitor's proof that does not meet our header, and a named
 /// competitor whose bytes spend none of our inputs: no word either way.
 #[tokio::test]
