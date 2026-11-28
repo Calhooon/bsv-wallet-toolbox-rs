@@ -140,69 +140,17 @@ impl StorageSqlx {
         // status it was read in.
         let mut fixed = 0usize;
         for (tx_id, txid, tx_status, req_status, proven_tx_id) in &mismatches {
-            if !(tx_status == "unproven" && req_status == "completed"
-                || tx_status == "sending" && (req_status == "completed" || req_status == "unmined"))
+            if let Some(line) = self
+                .fix_mismatch(*tx_id, txid, tx_status, req_status, *proven_tx_id)
+                .await?
             {
-                continue;
-            }
-            let mut wtx = self.write_tx().await?;
-            // A request's `completed` word proves a txid alone. The row is
-            // completed only beside a proof this store checked for the
-            // transaction's own bytes (`CheckedProof::read_on`, the rule of
-            // `proof_leaf`, BRC-237); otherwise it stays as it is.
-            let checked = match proven_tx_id {
-                Some(id) => {
-                    super::super::proof_completion::CheckedProof::read_on(&mut wtx, txid, *id)
-                        .await?
-                        .is_some()
-                }
-                None => false,
-            };
-            let (new_status, link) = if tx_status == "unproven" {
-                if !checked {
-                    continue;
-                }
-                ("completed", *proven_tx_id)
-            } else if req_status == "completed" && checked {
-                ("completed", *proven_tx_id)
-            } else {
-                (
-                    "unproven",
-                    proven_tx_id.filter(|_| checked || req_status != "completed"),
-                )
-            };
-            let moved = sqlx::query(
-                "UPDATE transactions SET status = ?, proven_tx_id = ?, updated_at = ? \
-                 WHERE transaction_id = ? AND status = ?",
-            )
-            .bind(new_status)
-            .bind(link)
-            .bind(chrono::Utc::now())
-            .bind(tx_id)
-            .bind(tx_status)
-            .execute(&mut *wtx)
-            .await?
-            .rows_affected();
-            commit(wtx).await?;
-            if moved == 0 {
-                continue;
-            }
-            fixed += 1;
-            if tx_status == "unproven" {
-                log.push_str(&format!(
-                    "Fixed tx {}: unproven -> completed (proof exists).\n",
-                    txid
-                ));
-            } else {
-                log.push_str(&format!(
-                    "Fixed tx {}: sending -> {} (req={}).\n",
-                    txid, new_status, req_status
-                ));
+                fixed += 1;
+                log.push_str(&line);
             }
         }
 
         if fixed > 0 {
-            log.push_str(&format!("Fixed {} status mismatches.\n", fixed));
+            let _ = writeln!(log, "Fixed {fixed} status mismatches.");
         }
 
         if log.is_empty() {
@@ -210,6 +158,68 @@ impl StorageSqlx {
         }
 
         Ok(ReviewStatusResult { log })
+    }
+
+    /// One mismatch of the per-user review, in one write transaction: the
+    /// checked proof read inside it, on the write that completes
+    /// (`CheckedProof::read_on`), and the row moved only from the status it
+    /// was read in. The log's line, or `None` where the row did not move.
+    async fn fix_mismatch(
+        &self,
+        tx_id: i64,
+        txid: &str,
+        tx_status: &str,
+        req_status: &str,
+        proven_tx_id: Option<i64>,
+    ) -> Result<Option<String>> {
+        let sending = tx_status == "sending" && matches!(req_status, "completed" | "unmined");
+        if !(sending || tx_status == "unproven" && req_status == "completed") {
+            return Ok(None);
+        }
+        let mut wtx = self.write_tx().await?;
+        // A request's `completed` word proves a txid alone. The row is
+        // completed only beside a proof this store checked for the
+        // transaction's own bytes (`CheckedProof::read_on`, the rule of
+        // `proof_leaf`, BRC-237); otherwise it stays as it is.
+        let checked = match proven_tx_id {
+            Some(id) => super::super::proof_completion::CheckedProof::read_on(&mut wtx, txid, id)
+                .await?
+                .is_some(),
+            None => false,
+        };
+        let (new_status, link) = if !sending {
+            if !checked {
+                return Ok(None);
+            }
+            ("completed", proven_tx_id)
+        } else if req_status == "completed" && checked {
+            ("completed", proven_tx_id)
+        } else {
+            (
+                "unproven",
+                proven_tx_id.filter(|_| checked || req_status != "completed"),
+            )
+        };
+        let moved = sqlx::query(
+            "UPDATE transactions SET status = ?, proven_tx_id = ?, updated_at = ? \
+             WHERE transaction_id = ? AND status = ?",
+        )
+        .bind(new_status)
+        .bind(link)
+        .bind(chrono::Utc::now())
+        .bind(tx_id)
+        .bind(tx_status)
+        .execute(&mut *wtx)
+        .await?
+        .rows_affected();
+        commit(wtx).await?;
+        Ok((moved > 0).then(|| {
+            if sending {
+                format!("Fixed tx {txid}: sending -> {new_status} (req={req_status}).\n")
+            } else {
+                format!("Fixed tx {txid}: unproven -> completed (proof exists).\n")
+            }
+        }))
     }
 
     pub(super) async fn purge_data_for_user(
