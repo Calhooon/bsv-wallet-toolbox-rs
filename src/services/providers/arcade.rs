@@ -508,8 +508,9 @@ impl Arcade {
                     delivered.entries.iter().map(|e| e.txid.clone()).collect();
                 result.notes.push(make_note(&self.name, &note));
                 // An entry is written under a txid only from a status the
-                // answer gives for that txid: `/tx` names one, a `/txs`
-                // summary none (the caller then reads each status itself).
+                // answer gives for that txid: `/tx` names one; a `/txs`
+                // summary names none, so each posted member's own status
+                // is read from this broadcaster right after the batch.
                 if let Some(txid) = named {
                     result.txid_results.push(PostTxResultForTxid {
                         txid,
@@ -523,6 +524,15 @@ impl Arcade {
                         block_height: None,
                         notes: vec![make_note(&self.name, &note)],
                     });
+                } else {
+                    for member in &delivered.entries {
+                        if let Some(entry) = self.member_entry(&member.txid).await {
+                            if !entry.is_success() {
+                                result.status = "error".to_string();
+                            }
+                            result.txid_results.push(entry);
+                        }
+                    }
                 }
             }
             Ok(SubmitOutcome::Fatal {
@@ -641,6 +651,60 @@ impl Arcade {
         }
 
         Ok((result, delivery))
+    }
+
+    /// The entry for one member of an accepted `/txs` batch, from this
+    /// broadcaster's own status document for that txid (one read, no
+    /// retry), judged by the word table of a submit answer
+    /// ([`submit_outcome_for_word`]): accepting, refusing or a fault. A
+    /// read that fails, a document Arcade does not hold, or one naming
+    /// another txid gives no entry.
+    async fn member_entry(&self, txid: &str) -> Option<PostTxResultForTxid> {
+        let info = match self.get_tx_status(txid).await {
+            Ok(Some(info)) => info,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::debug!(name = %self.name, txid = %txid, error = %e, "Arcade batch member status read failed");
+                return None;
+            }
+        };
+        if !info.txid.eq_ignore_ascii_case(txid) {
+            return None;
+        }
+        let entry = |status: &str, what: &str, double_spend, orphan_mempool, service_error| {
+            PostTxResultForTxid {
+                txid: txid.to_string(),
+                status: status.to_string(),
+                double_spend,
+                orphan_mempool,
+                competing_txs: None,
+                data: Some(info.tx_status.clone()),
+                service_error,
+                block_hash: None,
+                block_height: None,
+                notes: vec![make_note(&self.name, what)],
+            }
+        };
+        Some(
+            match submit_outcome_for_word(info.tx_status.clone(), Some(txid.to_string())) {
+                SubmitOutcome::Accepted { .. } => {
+                    entry("success", "postBeefMemberStatus", false, false, false)
+                }
+                SubmitOutcome::Fatal { double_spend, .. } => entry(
+                    crate::storage::broadcast::STATUS_REJECTED,
+                    "postBeefMemberFatalStatus",
+                    double_spend,
+                    false,
+                    false,
+                ),
+                SubmitOutcome::Orphan { .. } => {
+                    entry("error", "postBeefMemberOrphan", false, true, false)
+                }
+                SubmitOutcome::Rejected { .. } | SubmitOutcome::ServiceError { .. } => {
+                    entry("error", "postBeefMemberInvalidStatus", false, false, true)
+                }
+            },
+        )
     }
 
     /// Submit one EF batch: a single EF to `POST /tx`, several as a binary

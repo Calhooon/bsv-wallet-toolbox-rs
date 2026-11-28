@@ -1156,7 +1156,8 @@ mod arcade_stale_probe {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(tx_info(&c.a, "REJECTED"))
-            .expect(1)
+            // The probe, then the member read after the accepted batch.
+            .expect(2)
             .create_async()
             .await;
         let single = arcade.mock("POST", "/tx").expect(0).create_async().await;
@@ -1179,7 +1180,15 @@ mod arcade_stale_probe {
         probe.assert_async().await;
         single.assert_async().await;
         batch.assert_async().await;
-        assert!(results[0].is_success());
+        // A's own word, read after the batch, refuses it: the batch's
+        // summary does not stand for A.
+        let a_entry = results[0]
+            .txid_results
+            .iter()
+            .find(|r| r.txid == c.a)
+            .expect("A's entry from its own read");
+        assert_eq!(a_entry.status, BROADCAST_STATUS_REJECTED);
+        assert!(!results[0].is_success());
         // The rejected ancestor is remembered as such, and the batch's
         // acceptance does not launder it.
         assert_eq!(
@@ -1203,7 +1212,8 @@ mod arcade_stale_probe {
             .with_status(404)
             .with_header("content-type", "application/json")
             .with_body(r#"{"error":"transaction not found"}"#)
-            .expect(1)
+            // The probe, then the member read after the accepted batch.
+            .expect(2)
             .create_async()
             .await;
         let batch = arcade
@@ -1230,11 +1240,13 @@ mod arcade_stale_probe {
             Some(BROADCAST_STATUS_UNKNOWN)
         );
         // The next broadcast keeps `a` in the package (unknown never
-        // qualifies, so it is not even re-probed), while `b`, stale too, is
-        // re-checked and stays skipped.
+        // qualifies, so it is not even re-probed: its one read is the
+        // member read after the batch), while `b`, stale too, is re-checked
+        // and stays skipped.
         let probe_a = arcade
             .mock("GET", format!("/tx/{}", c.a).as_str())
-            .expect(0)
+            .with_status(404)
+            .expect(1)
             .create_async()
             .await;
         let probe_b = arcade
@@ -1283,7 +1295,8 @@ mod arcade_stale_probe {
         let probe = arcade
             .mock("GET", format!("/tx/{}", c.a).as_str())
             .with_status(503)
-            .expect(1)
+            // The probe, then the member read after the accepted batch.
+            .expect(2)
             .create_async()
             .await;
         let batch = arcade
