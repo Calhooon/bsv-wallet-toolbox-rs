@@ -176,18 +176,7 @@ impl MonitorStorage for StorageSqlx {
         let check = self.competitor_check(txid, None).await?;
         let mut tx = self.write_tx().await?;
         let now = chrono::Utc::now();
-        let (rows, reqs, held): (i64, i64, i64) = sqlx::query_as(
-            "SELECT \
-               (SELECT COUNT(*) FROM transactions WHERE txid = ?1 \
-                  AND status NOT IN ('failed', 'completed', 'unproven')), \
-               (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1 \
-                  AND status NOT IN ('completed', 'unmined')), \
-               (SELECT COUNT(*) FROM transactions WHERE txid = ?1) \
-                 + (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1)",
-        )
-        .bind(txid)
-        .fetch_one(&mut *tx)
-        .await?;
+        let (rows, reqs, held) = seen_counts_on(&mut tx, txid).await?;
         if held > 0 && rows == 0 && reqs == 0 {
             // The store holds the txid and nothing of it is left to lift (a
             // replayed frame, a txid another take lifted): the provider's
@@ -284,6 +273,23 @@ impl MonitorStorage for StorageSqlx {
             .await
     }
 }
+/// Of `txid`: its rows a take would lift, its requests a take would raise,
+/// and every row and request the store holds of it.
+async fn seen_counts_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<(i64, i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM transactions WHERE txid = ?1 \
+              AND status NOT IN ('failed', 'completed', 'unproven')), \
+           (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1 \
+              AND status NOT IN ('completed', 'unmined')), \
+           (SELECT COUNT(*) FROM transactions WHERE txid = ?1) \
+             + (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1)",
+    )
+    .bind(txid)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Duration, MonitorStorage, StorageSqlx};
