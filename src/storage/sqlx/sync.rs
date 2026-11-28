@@ -22,6 +22,9 @@ mod output_tests;
 #[cfg(test)]
 #[path = "sync_bounds_tests.rs"]
 mod bounds_tests;
+#[cfg(test)]
+#[path = "sync_refused_proof_tests.rs"]
+mod sync_refused_proof_tests;
 
 // =============================================================================
 // Entity Names (for offsets)
@@ -501,29 +504,43 @@ pub async fn process_sync_chunk_internal(
         }
     }
 
+    // Process proven txs ahead of the rows that name them.
+    if let Some(proven_txs) = &chunk.proven_txs {
+        for ptx in proven_txs {
+            // Not a proof of its own bytes: not stored, not counted.
+            if let Some(upsert_result) = upsert_proven_tx(storage, ptx).await? {
+                if upsert_result.is_new {
+                    result.inserts += 1;
+                } else {
+                    result.updates += 1;
+                }
+            }
+            update_max_updated_at(&mut result.max_updated_at, ptx.updated_at);
+        }
+    }
+
     // Process proven tx reqs
     if let Some(reqs) = &chunk.proven_tx_reqs {
         for req in reqs {
-            let upsert_result = upsert_proven_tx_req(storage, req).await?;
+            let mut req = req.clone();
+            let raw = req.raw_tx.as_deref();
+            let named = req.proven_tx_id.is_some();
+            match held_proof_link(storage, named, Some(&req.txid), raw).await? {
+                ProofLink::Held(id) => req.proven_tx_id = id,
+                ProofLink::NotHeld => {
+                    req.proven_tx_id = None;
+                    if req.status == ProvenTxReqStatus::Completed {
+                        req.status = ProvenTxReqStatus::Unmined;
+                    }
+                }
+            }
+            let upsert_result = upsert_proven_tx_req(storage, &req).await?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
                 result.updates += 1;
             }
             update_max_updated_at(&mut result.max_updated_at, req.updated_at);
-        }
-    }
-
-    // Process proven txs
-    if let Some(proven_txs) = &chunk.proven_txs {
-        for ptx in proven_txs {
-            match upsert_proven_tx(storage, ptx).await? {
-                Some(upsert_result) if upsert_result.is_new => result.inserts += 1,
-                Some(_) => result.updates += 1,
-                // Not a proof of its own bytes: not stored, not counted.
-                None => {}
-            }
-            update_max_updated_at(&mut result.max_updated_at, ptx.updated_at);
         }
     }
 
@@ -558,6 +575,19 @@ pub async fn process_sync_chunk_internal(
     // Process transactions
     if let Some(transactions) = &chunk.transactions {
         for tx in transactions {
+            let mut tx = tx.clone();
+            let raw = tx.raw_tx.as_deref();
+            let named = tx.proof_txid.is_some();
+            match held_proof_link(storage, named, tx.txid.as_deref(), raw).await? {
+                ProofLink::Held(id) => tx.proof_txid = id.map(|id| id.to_string()),
+                ProofLink::NotHeld => {
+                    tx.proof_txid = None;
+                    if tx.status == TransactionStatus::Completed {
+                        tx.status = TransactionStatus::Unproven;
+                    }
+                }
+            }
+            let tx = &tx;
             let upsert_result = upsert_transaction(storage, user_id, tx).await?;
             transaction_id_map.insert(tx.transaction_id, upsert_result.local_id);
             if upsert_result.is_new {
@@ -1513,7 +1543,57 @@ fn row_proves_its_bytes(ptx: &TableProvenTx) -> bool {
     bsv_rs::transaction::MerklePath::from_binary(&ptx.merkle_path)
         .ok()
         .and_then(|path| crate::proof_leaf::proven_by(&ptx.raw_tx, &ptx.txid, &path))
-        .is_some_and(|root| root.eq_ignore_ascii_case(&ptx.merkle_root))
+        .is_some_and(|root| same_root_bytes(&root, &ptx.merkle_root))
+}
+
+/// Are two worded roots the same 32 bytes? Compared as bytes, so the case
+/// of the hex does not part them; a word that is not 32 bytes of hex is no
+/// root.
+fn same_root_bytes(computed: &str, worded: &str) -> bool {
+    match (hex::decode(computed), hex::decode(worded)) {
+        (Ok(a), Ok(b)) => a.len() == 32 && a == b,
+        _ => false,
+    }
+}
+
+/// What a synced row's link to a proof row becomes here.
+enum ProofLink {
+    /// The link to write: the local id of the proof row of the row's txid
+    /// this store holds, or none where the row named none.
+    Held(Option<i64>),
+    /// No proof this store can hold for the row: it names a proof row and
+    /// none of its txid is held (the door refused it, or it was never sent),
+    /// or its own bytes are exactly 64 long, which no path proves (BRC-237,
+    /// `crate::proof_leaf`). The row is written without a link and without
+    /// a word that says completed.
+    NotHeld,
+}
+
+/// The link a synced transaction or request of `txid` and bytes `raw_tx`
+/// takes here, `named` when the peer's row names a proof row. The peer's id
+/// is its own store's; the row is found here by its txid, whichever chunk or
+/// session brought it.
+async fn held_proof_link(
+    storage: &StorageSqlx,
+    named: bool,
+    txid: Option<&str>,
+    raw_tx: Option<&[u8]>,
+) -> Result<ProofLink> {
+    if raw_tx.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
+        return Ok(ProofLink::NotHeld);
+    }
+    if !named {
+        return Ok(ProofLink::Held(None));
+    }
+    let held: Option<i64> =
+        sqlx::query_scalar("SELECT proven_tx_id FROM proven_txs WHERE txid = ?")
+            .bind(txid)
+            .fetch_optional(storage.pool())
+            .await?;
+    Ok(match held {
+        Some(id) => ProofLink::Held(Some(id)),
+        None => ProofLink::NotHeld,
+    })
 }
 
 /// A synced proof row is stored only when it proves its own bytes
