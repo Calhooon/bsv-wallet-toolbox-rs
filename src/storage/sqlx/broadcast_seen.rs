@@ -14,7 +14,8 @@ use tokio::sync::OnceCell;
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{
     ladder_step, BroadcastMemory, BroadcastSeenRecord, BroadcastStatus, LadderStep,
-    BROADCAST_PROVIDER_CHAIN, BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_REJECTED,
+    BROADCAST_PROVIDER_CHAIN, BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_HANDED,
+    BROADCAST_STATUS_REJECTED,
 };
 
 use super::storage_sqlx::StorageSqlx;
@@ -170,6 +171,21 @@ pub(crate) async fn record_broadcast_status_on(
     provider: &str,
     status: &str,
 ) -> Result<()> {
+    if status == BROADCAST_STATUS_HANDED {
+        // Off the ladder: a row of its own where there is none, a refresh
+        // of a `handed` row, every other row left as it is.
+        sqlx::query(
+            "INSERT INTO broadcast_seen (txid, provider, status, seen_at) \
+             VALUES (?, ?, 'handed', CURRENT_TIMESTAMP) \
+             ON CONFLICT(txid, provider) DO UPDATE SET \
+             seen_at = CURRENT_TIMESTAMP WHERE broadcast_seen.status = 'handed'",
+        )
+        .bind(txid)
+        .bind(provider)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(());
+    }
     let incoming = BroadcastStatus::parse(status)
         .ok_or_else(|| Error::InvalidArgument(format!("unknown broadcast status '{}'", status)))?;
     let existing: Option<(String,)> =
@@ -701,6 +717,57 @@ mod tests {
             .record_broadcast_status(&txid, PROVIDER_TAAL_ARC, "bogus")
             .await
             .is_err());
+    }
+
+    /// `handed` is off the ladder: a row of its own where the pair has
+    /// none, never over a ladder word, replaced by every ladder word, and
+    /// not a take.
+    #[tokio::test]
+    async fn a_handed_row_never_replaces_a_ladder_word_and_is_not_a_take() {
+        let storage = migrated_in_memory().await;
+        let taken = |txid: String| {
+            let storage = storage.clone();
+            async move {
+                let mut conn = storage.pool().acquire().await.unwrap();
+                super::super::held_receipts::was_taken(&mut conn, &txid)
+                    .await
+                    .unwrap()
+            }
+        };
+        for (word, over_handed) in [
+            (BROADCAST_STATUS_UNKNOWN, false),
+            (BROADCAST_STATUS_REJECTED, false),
+            (BROADCAST_STATUS_ACCEPTED, true),
+            (BROADCAST_STATUS_SEEN, true),
+            (BROADCAST_STATUS_MINED, true),
+        ] {
+            // Handed where there is no row: recorded, and no take.
+            let txid = format!("{:064x}", word.len() * 7 + word.as_bytes()[0] as usize);
+            storage
+                .record_broadcast_status(&txid, PROVIDER_ARCADE_V2, BROADCAST_STATUS_HANDED)
+                .await
+                .unwrap();
+            let (status, _) = row_of(&storage, &txid, PROVIDER_ARCADE_V2).await;
+            assert_eq!(status, BROADCAST_STATUS_HANDED);
+            assert!(!taken(txid.clone()).await, "a handed row is not a take");
+            assert!(storage
+                .broadcast_seen_for(PROVIDER_ARCADE_V2, std::slice::from_ref(&txid))
+                .await
+                .unwrap()
+                .is_empty());
+            // Every ladder word replaces it; handed never replaces that word.
+            storage
+                .record_broadcast_status(&txid, PROVIDER_ARCADE_V2, word)
+                .await
+                .unwrap();
+            storage
+                .record_broadcast_status(&txid, PROVIDER_ARCADE_V2, BROADCAST_STATUS_HANDED)
+                .await
+                .unwrap();
+            let (status, _) = row_of(&storage, &txid, PROVIDER_ARCADE_V2).await;
+            assert_eq!(status, word, "{word} over handed, handed not over {word}");
+            assert_eq!(taken(txid).await, over_handed, "{word}");
+        }
     }
 
     #[tokio::test]

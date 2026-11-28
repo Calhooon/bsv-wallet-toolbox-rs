@@ -12,9 +12,10 @@ use crate::lock_utils::{lock_read, lock_write};
 #[cfg(test)]
 use crate::services::arcade_test_options;
 use crate::services::broadcast_memory::{
-    apply_sticky_provider_order, unproven_ancestors_in_beef, BroadcastMemory, BroadcastStatus,
-    BROADCAST_STATUS_ACCEPTED, PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_ARCADE_V2, PROVIDER_BITAILS,
-    PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC, PROVIDER_WHATSONCHAIN,
+    accepted_and_handed, apply_sticky_provider_order, unproven_ancestors_in_beef, BroadcastMemory,
+    BroadcastStatus, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_HANDED,
+    PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC,
+    PROVIDER_TAAL_ARC, PROVIDER_WHATSONCHAIN,
 };
 use crate::services::providers::http_client::AnswerRead;
 #[cfg(feature = "break-glass-script-history")]
@@ -946,8 +947,10 @@ impl Services {
         self
     }
 
-    /// Record what `provider_name` just accepted and make it the sticky
-    /// provider for the next broadcast. Memory faults are logged, never
+    /// Record what `provider_name` just took and make it the sticky
+    /// provider for the next broadcast: `accepted` for a txid only from an
+    /// accepting entry of `result` that names it, `handed` for every other
+    /// transaction of the delivery. Memory faults are logged, never
     /// surfaced: the memory is an optimization and the broadcast already
     /// succeeded.
     async fn remember_acceptance(
@@ -955,23 +958,34 @@ impl Services {
         memory: &dyn BroadcastMemory,
         provider_name: &str,
         txids: &[String],
+        result: &PostBeefResult,
         delivery: &PostBeefDelivery,
         sticky: Option<&str>,
     ) {
-        let accepted: Vec<String> = if delivery.accepted_txids.is_empty() {
-            txids.to_vec()
+        let delivered: &[String] = if delivery.accepted_txids.is_empty() {
+            txids
         } else {
-            delivery.accepted_txids.clone()
+            &delivery.accepted_txids
         };
-        if let Err(e) = memory
-            .record_broadcast_seen_many(provider_name, BROADCAST_STATUS_ACCEPTED, &accepted)
-            .await
-        {
-            tracing::warn!(
-                name = %provider_name,
-                error = %e,
-                "broadcast memory: could not record the acceptance"
-            );
+        let (accepted, handed) = accepted_and_handed(result, delivered);
+        for (status, txids) in [
+            (BROADCAST_STATUS_ACCEPTED, &accepted),
+            (BROADCAST_STATUS_HANDED, &handed),
+        ] {
+            if txids.is_empty() {
+                continue;
+            }
+            if let Err(e) = memory
+                .record_broadcast_seen_many(provider_name, status, txids)
+                .await
+            {
+                tracing::warn!(
+                    name = %provider_name,
+                    status,
+                    error = %e,
+                    "broadcast memory: could not record the delivery"
+                );
+            }
         }
         if sticky != Some(provider_name) {
             if let Err(e) = memory
@@ -2484,6 +2498,7 @@ impl WalletServices for Services {
                                         memory.as_ref(),
                                         &provider_name,
                                         txids,
+                                        &result,
                                         &delivery,
                                         sticky.as_deref(),
                                     )
@@ -2545,6 +2560,7 @@ impl WalletServices for Services {
                                         memory.as_ref(),
                                         provider_name,
                                         txids,
+                                        &r,
                                         &delivery,
                                         sticky.as_deref(),
                                     )

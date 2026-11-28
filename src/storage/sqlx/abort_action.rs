@@ -392,11 +392,14 @@ async fn request_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
     Ok(None)
 }
 
-/// A broadcaster's memory row that accepted, saw or mined the transaction.
+/// A broadcaster's memory row that accepted, saw or mined the transaction,
+/// or that records it handed to a broadcaster in a post the broadcaster
+/// took: the bytes left the wallet, so the abort is refused as it is for
+/// an acceptance. The row is read here as "may have left", never as a take.
 async fn memory_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
     let memory: Option<(String, String)> = sqlx::query_as(
         "SELECT provider, status FROM broadcast_seen \
-         WHERE txid = ? AND status IN ('accepted', 'seen', 'mined') LIMIT 1",
+         WHERE txid = ? AND status IN ('accepted', 'handed', 'seen', 'mined') LIMIT 1",
     )
     .bind(txid)
     .fetch_optional(&mut *conn)

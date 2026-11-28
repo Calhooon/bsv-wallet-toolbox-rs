@@ -62,11 +62,22 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> Error {
     Error::Internal("broadcast memory mutex poisoned".to_string())
 }
 
-/// `broadcast_seen.status`: the provider accepted the txid on a submit
-/// (any non-error ARC `txStatus`, an Arcade `202`, an Arcade `/txs`
-/// duplicate). Remembered for diagnostics and the sticky order; NEVER a
-/// reason to skip an ancestor.
+/// `broadcast_seen.status`: the provider's answer carried an accepting entry
+/// that names the txid (any non-error ARC `txStatus`, an Arcade `/tx` 2xx
+/// naming it, an explorer's own answer for it). A word about that
+/// transaction; a member of a bundle the answer does not name is
+/// [`BROADCAST_STATUS_HANDED`]. NEVER a reason to skip an ancestor.
 pub const BROADCAST_STATUS_ACCEPTED: &str = "accepted";
+
+/// `broadcast_seen.status`: the transaction was among those handed to the
+/// provider in a post the provider took, and the answer carried no accepting
+/// entry that names it (a batch summary, an entry about another transaction
+/// of the bundle). A record that the bytes went to that provider, nothing
+/// more: not a take, not network evidence, and not a rung of the ladder
+/// ([`BroadcastStatus::parse`] answers `None` for it). It is written only
+/// where the pair has no row (a `handed` row refreshes its `seen_at`), it
+/// never replaces a ladder word, and every ladder word replaces it.
+pub const BROADCAST_STATUS_HANDED: &str = "handed";
 
 /// `broadcast_seen.status`: a push channel (SSE / webhook), a status probe or
 /// a presence probe reported the txid `SEEN_ON_NETWORK` (or further along).
@@ -87,6 +98,22 @@ pub const BROADCAST_STATUS_REJECTED: &str = "rejected";
 /// back into the package. `seen_at` of an `unknown` row is the FIRST time
 /// the absence was observed (the absence clock a reconciler reads).
 pub const BROADCAST_STATUS_UNKNOWN: &str = "unknown";
+
+/// `delivered` (the transactions a provider was handed in a post it took)
+/// split by `result`'s entries: those an accepting entry names
+/// ([`BROADCAST_STATUS_ACCEPTED`]) and the rest
+/// ([`BROADCAST_STATUS_HANDED`]), each in `delivered`'s order.
+pub(crate) fn accepted_and_handed(
+    result: &crate::services::PostBeefResult,
+    delivered: &[String],
+) -> (Vec<String>, Vec<String>) {
+    delivered.iter().cloned().partition(|txid| {
+        result
+            .txid_results
+            .iter()
+            .any(|r| r.txid == *txid && r.is_success())
+    })
+}
 
 /// A `seen` record older than this (seconds) is re-checked against the
 /// provider before an ancestor is skipped on its strength.
@@ -531,11 +558,24 @@ impl InMemoryBroadcastMemory {
         status: &str,
         at: DateTime<Utc>,
     ) -> Result<()> {
+        let key = (txid.to_string(), provider.to_string());
+        if status == BROADCAST_STATUS_HANDED {
+            // Off the ladder: a row of its own where there is none, a
+            // refresh of a `handed` row, every other row left as it is.
+            let mut seen = self.seen.lock().map_err(poisoned)?;
+            match seen.get_mut(&key) {
+                Some(entry) if entry.0 == BROADCAST_STATUS_HANDED => entry.1 = at,
+                Some(_) => {}
+                None => {
+                    seen.insert(key, (BROADCAST_STATUS_HANDED.to_string(), at));
+                }
+            }
+            return Ok(());
+        }
         let incoming = BroadcastStatus::parse(status).ok_or_else(|| {
             Error::InvalidArgument(format!("unknown broadcast status '{}'", status))
         })?;
         let mut seen = self.seen.lock().map_err(poisoned)?;
-        let key = (txid.to_string(), provider.to_string());
         let existing = seen.get(&key).and_then(|(s, _)| BroadcastStatus::parse(s));
         match ladder_step(existing, incoming) {
             LadderStep::Keep => {}
