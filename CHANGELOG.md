@@ -73,6 +73,12 @@
   with an accepting word (the receive door, the wallet's own post, the
   stored post, the send-waiting pass); an overall success or an entry about
   another transaction of the bundle lifts nothing of it.
+  The broadcast memory's `accepted` is a word about that transaction:
+  `Services` records it for a txid only from an accepting entry that names
+  the txid, and records every other transaction of a delivery a provider
+  took as `handed` (`BROADCAST_STATUS_HANDED`), a word that is neither a
+  take nor network evidence, that no ladder word yields to and that the
+  abort guard reads as it reads an acceptance.
 - A broadcaster's own answer that it already holds the transaction is a
   take. Bitails' error code is read as a JSON number or a string, so its
   `-27` (already in the mempool) is the accepting entry and its `-25`
