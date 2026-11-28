@@ -123,7 +123,7 @@ impl StorageSqlx {
             return Ok(Some((read, ReadCheck::Undecided, None)));
         };
         let verdict =
-            check_unchecked_stored_proof_on(&mut conn, None, tracker, txid, &path).await?;
+            check_unchecked_stored_proof_on(&mut conn, None, tracker, txid, &path, None).await?;
         let root = bsv_rs::Txid::from_hex(txid)
             .and_then(|t| path.compute_root(Some(t)))
             .ok()

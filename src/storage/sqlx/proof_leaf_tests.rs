@@ -175,10 +175,16 @@ async fn read_check(len: usize) -> (StorageSqlx, String, String, i64, ReadCheck)
         .unwrap();
     let path = MerklePath::from_binary(&path).unwrap();
     let mut conn = s.pool().acquire().await.unwrap();
-    let verdict =
-        check_unchecked_stored_proof_on(&mut conn, Some(s.writer()), Some(&tracker), &txid, &path)
-            .await
-            .unwrap();
+    let verdict = check_unchecked_stored_proof_on(
+        &mut conn,
+        Some(s.writer()),
+        Some(&tracker),
+        &txid,
+        &path,
+        None,
+    )
+    .await
+    .unwrap();
     drop(conn);
     (s, txid, root, id, verdict)
 }
@@ -232,10 +238,16 @@ async fn the_read_check_confirms_no_stored_row_whose_bytes_are_anothers() {
     .await;
     let path = MerklePath::from_binary(&path).unwrap();
     let mut conn = s.pool().acquire().await.unwrap();
-    let verdict =
-        check_unchecked_stored_proof_on(&mut conn, Some(s.writer()), Some(&tracker), &txid, &path)
-            .await
-            .unwrap();
+    let verdict = check_unchecked_stored_proof_on(
+        &mut conn,
+        Some(s.writer()),
+        Some(&tracker),
+        &txid,
+        &path,
+        None,
+    )
+    .await
+    .unwrap();
     drop(conn);
     assert_eq!(verdict, ReadCheck::ProvesNothing);
     assert!(!recorded(&s, &txid, &root).await);
