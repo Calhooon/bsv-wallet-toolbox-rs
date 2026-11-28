@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+#[cfg(feature = "sqlite")]
 use bsv_wallet_toolbox_rs::storage::StorageSqlx;
 
 /// A parsing transaction of 100 bytes, one a `tag`: one input with an
@@ -36,6 +37,7 @@ pub fn txid(tag: u8) -> String {
 /// Write [`raw`]`(tag)` into every row the store holds of its txid (the
 /// request's, the transaction rows', a proof row's), after a fixture
 /// seeded them with a placeholder.
+#[cfg(feature = "sqlite")]
 pub async fn hold(storage: &StorageSqlx, tag: u8) {
     let (raw, txid) = (raw(tag), txid(tag));
     for table in ["proven_tx_reqs", "transactions", "proven_txs"] {
@@ -52,6 +54,7 @@ pub async fn hold(storage: &StorageSqlx, tag: u8) {
 
 /// [`hold`] for the tag whose txid `of` is; a txid of no tag is left as
 /// seeded.
+#[cfg(feature = "sqlite")]
 pub async fn hold_txid(storage: &StorageSqlx, of: &str) {
     if let Some(tag) = (0..=u8::MAX).find(|tag| txid(*tag) == of) {
         hold(storage, tag).await;
