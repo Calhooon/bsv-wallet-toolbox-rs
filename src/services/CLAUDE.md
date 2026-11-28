@@ -134,7 +134,7 @@ pub struct Services {
 
 **Key Methods:**
 - `get_raw_tx(txid, use_next)` - Retrieve raw transaction bytes
-- `get_merkle_path(txid, use_next)` - Get merkle proof for SPV verification
+- `get_merkle_path(txid, use_next)` - Get merkle proof for SPV verification; it proves a txid alone. Where the services hold the transaction's bytes (`bind_spender`, `get_beef`) the served path is bound to them by `served_path_proves` (`crate::proof_leaf`, BRC-237): bytes that hash to the txid and are not 64 long, else the spender is bound, not proven, and the bundle carries no path
 - `get_beef(txid, known_txids)` - Build BEEF from raw tx and merkle path
 - `post_beef(beef, txids)` - Broadcast BEEF-format transaction
 - `get_utxo_status(output, format, outpoint, use_next)` - Check if output is unspent
