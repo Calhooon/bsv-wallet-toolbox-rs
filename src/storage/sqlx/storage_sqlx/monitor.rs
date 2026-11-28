@@ -164,51 +164,51 @@ impl MonitorStorage for StorageSqlx {
         txid: &str,
         provider: &str,
     ) -> Result<bool> {
-        // One writer acquisition and busy wait for both statuses and the hint.
-        // A status error or cancellation before commit rolls back both rows.
+        // A frame that says the network has seen or mined the transaction is
+        // a take: it goes through the one write that applies a take
+        // (`competitor_proof::apply_take_on`), as every other road's does.
+        // The competitor lookup asks the tracker before the writer is held;
+        // the write then lifts the request to `unmined` and every row of the
+        // txid neither `failed` nor `completed` to `unproven`, and records
+        // the provider's `seen` beside them, unless a competitor's checked
+        // proof stands (refused, `takeNotCounted`) or one stored beside the
+        // transaction has a root no tracker answered for (the take waits).
+        let check = self.competitor_check(txid, None).await?;
         let mut tx = self.write_tx().await?;
         let now = chrono::Utc::now();
-
-        // Same transition a successful post_beef broadcast performs in
-        // send_waiting_transactions: req → 'unmined' (awaiting proof),
-        // tx → 'unproven' (spendable). Only lift pre-broadcast statuses;
-        // never demote 'completed'.
-        let req_result = sqlx::query(
-            "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
-             WHERE txid = ? AND status IN ('unsent', 'sending', 'unknown', 'callback', 'unconfirmed')",
+        let (rows, reqs, held): (i64, i64, i64) = sqlx::query_as(
+            "SELECT \
+               (SELECT COUNT(*) FROM transactions WHERE txid = ?1 \
+                  AND status NOT IN ('failed', 'completed', 'unproven')), \
+               (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1 \
+                  AND status NOT IN ('completed', 'unmined')), \
+               (SELECT COUNT(*) FROM transactions WHERE txid = ?1) \
+                 + (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1)",
         )
-        .bind(now)
         .bind(txid)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-
-        let tx_result = sqlx::query(
-            "UPDATE transactions SET status = 'unproven', updated_at = ? \
-             WHERE txid = ? AND status = 'sending'",
-        )
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *tx)
-        .await?;
-
-        // Keep the optional memory's logged, never returned errors (#201).
-        if let Err(e) = super::broadcast_seen::record_broadcast_status_on(
-            &mut tx,
-            txid,
-            provider,
-            BROADCAST_STATUS_SEEN,
-        )
-        .await
-        {
-            tracing::warn!(
-                txid = %txid, provider = %provider, status = %BROADCAST_STATUS_SEEN,
-                error = %e, "broadcast_seen: record failed"
-            );
+        if held > 0 && rows == 0 && reqs == 0 {
+            // The store holds the txid and nothing of it is left to lift (a
+            // replayed frame): no write. A txid the store holds nothing of
+            // has its take recorded, so a later presentation reads it.
+            super::commit(tx).await?;
+            return Ok(false);
         }
+        let applied = super::super::competitor_proof::apply_take_on(
+            &mut tx,
+            &check,
+            &[(provider, BROADCAST_STATUS_SEEN)],
+            super::super::competitor_proof::TakeRows::Held,
+            now,
+        )
+        .await?;
         super::commit(tx).await?;
-        let updated = req_result.rows_affected() > 0 || tx_result.rows_affected() > 0;
+        let updated = applied.applied() && (rows > 0 || reqs > 0);
         if updated {
-            tracing::info!(txid = %txid, "marked seen-on-network: proven_tx_req → unmined, transaction → unproven");
+            tracing::info!(txid = %txid, provider = %provider, "seen on the network: the take applied");
+        } else if !applied.applied() {
+            tracing::info!(txid = %txid, provider = %provider, applied = ?applied, "seen on the network: the take raised nothing");
         }
         Ok(updated)
     }

@@ -56,6 +56,8 @@ mod held_receipt_scope_tests;
 mod held_receipts;
 mod internalize_action;
 mod internalize_answer;
+#[cfg(test)]
+mod stream_take_tests;
 use crate::wallet::label;
 #[cfg(test)]
 mod beef_site_bytes_tests;
