@@ -524,3 +524,61 @@ async fn definitive_rejection_is_a_hint_that_keeps_the_action_sending() {
         .unwrap();
     assert_eq!(req_status, "unsent", "left for the monitor's re-ask");
 }
+
+/// ITEM 7: the wallet never makes a transaction no merkle path can
+/// complete (BRC-237: one of exactly 64 bytes is never taken as proven by
+/// a path). A caller-complete action of one input (a one-byte unlocking
+/// script) and one output whose script is three bytes long assembles to 64
+/// bytes on the verbatim path: refused by name, nothing posted, nothing of
+/// it stored. Its 65-byte twin (a four-byte script) is made and posted as
+/// today.
+#[tokio::test]
+async fn a_64_byte_action_is_refused_by_name_and_its_65_byte_twin_is_made() {
+    for (script, len) in [(vec![0x51u8; 3], 64usize), (vec![0x51u8; 4], 65)] {
+        let seeded = seed(5_000).await;
+        let wallet = Wallet::new(
+            Some(seeded.root.clone()),
+            seeded.storage,
+            MockWalletServices::new(),
+        )
+        .await
+        .expect("wallet");
+        let args = CreateActionArgs {
+            description: "a short settle".to_string(),
+            input_beef: None,
+            inputs: Some(vec![covenant_input(&seeded.parent_txid, vec![0x00])]),
+            outputs: Some(vec![output(script, 4_990, "the only output")]),
+            lock_time: None,
+            version: None,
+            labels: None,
+            options: None,
+        };
+        let answer = wallet.create_action(args, "test.local").await;
+        let actions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM transactions WHERE reference != 'parent-ref' AND status NOT IN ('unsigned', 'failed')",
+        )
+        .fetch_one(wallet.storage().pool())
+        .await
+        .unwrap();
+        let posts = wallet.services().call_count("post_beef");
+        println!(
+            "action of {len} bytes: {:?}; signed rows {actions}; posts {posts}",
+            answer
+                .as_ref()
+                .map(|r| r.tx.as_ref().map(|t| t.len()))
+                .map_err(|e| e.to_string())
+        );
+        if len == 64 {
+            let text = answer.map(|_| ()).unwrap_err().to_string();
+            assert!(
+                text.contains("exactly 64 bytes cannot be created"),
+                "{text}"
+            );
+            assert_eq!((actions, posts), (0, 0), "nothing stored or posted");
+        } else {
+            let made = answer.expect("the 65-byte twin is made");
+            assert_eq!(made.tx.as_ref().unwrap().len(), 65);
+            assert_eq!(posts, 1);
+        }
+    }
+}
