@@ -33,6 +33,8 @@
 
 mod abort_action;
 mod abort_recovery;
+#[cfg(test)]
+mod alive_check_tests;
 mod beef_verification;
 mod broadcast_seen;
 #[cfg(test)]

@@ -22,7 +22,7 @@ use super::void_lineage_tests::{apply_rejected_naming, serving};
 use super::StorageSqlx;
 use crate::services::mock::{MockResponse, MockWalletServicesBuilder};
 use crate::services::traits::GetStatusForTxidsResult;
-use crate::services::{TxStatusDetail, WalletServices};
+use crate::services::WalletServices;
 use crate::storage::traits::WalletStorageProvider;
 use crate::storage::MonitorStorage;
 
@@ -157,11 +157,8 @@ pub(super) fn status_unknown(b: MockWalletServicesBuilder) -> MockWalletServices
         name: "status".to_string(),
         status: "success".to_string(),
         error: None,
-        results: vec![TxStatusDetail {
-            txid: "00".repeat(32),
-            status: "unknown".to_string(),
-            ..Default::default()
-        }],
+        // The mock answers each asked txid `unknown` by name.
+        results: vec![],
     }))
 }
 

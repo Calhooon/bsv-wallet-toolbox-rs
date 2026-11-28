@@ -855,7 +855,22 @@ impl WalletServices for MockWalletServices {
     ) -> Result<GetStatusForTxidsResult> {
         let call_index = self.get_call_index("get_status_for_txids");
         let response = self.get_status_for_txids_response.lock().unwrap();
-        let result = response.resolve(call_index);
+        // A configured success answers `unknown` by name for each asked
+        // txid it names nothing of (an answered absence).
+        let result = response.resolve(call_index).map(|mut answer| {
+            if answer.status == "success" {
+                for t in txids {
+                    if !answer.results.iter().any(|d| &d.txid == t) {
+                        answer.results.push(crate::services::TxStatusDetail::new(
+                            t.clone(),
+                            "unknown",
+                            None,
+                        ));
+                    }
+                }
+            }
+            answer
+        });
         let args = vec![format!("{:?}", txids)];
         match &result {
             Ok(_) => self.record_call("get_status_for_txids", args, true),

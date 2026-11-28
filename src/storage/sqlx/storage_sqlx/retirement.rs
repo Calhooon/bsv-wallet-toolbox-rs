@@ -2,6 +2,8 @@ use super::{
     Result, Row, StorageSqlx, WalletServices, LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN,
 };
 
+use super::super::process_action::{could_not_look, AliveCheck};
+
 /// Outcome of `StorageSqlx::retire_undeliverable_tx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetireOutcome {
@@ -121,11 +123,16 @@ impl StorageSqlx {
     ) -> Result<RetireOutcome> {
         match basis {
             RetireBasis::Undelivered => {
-                if self
+                match self
                     .promote_if_alive(services, txid, proven_tx_req_id, now)
                     .await?
                 {
-                    return Ok(RetireOutcome::Alive);
+                    AliveCheck::Alive => return Ok(RetireOutcome::Alive),
+                    AliveCheck::NotAlive => {}
+                    // A question that could not be asked is not an answer:
+                    // nothing retired, failed or released; the caller asks
+                    // again.
+                    AliveCheck::CouldNotLook => return Err(could_not_look(txid)),
                 }
             }
             RetireBasis::CompetitorProven { competitor, .. } => {
@@ -286,29 +293,38 @@ impl StorageSqlx {
     }
 
     /// If a status source holds `txid` (known or mined), promote it: the
-    /// request `unmined`, the transaction `unproven`. Returns whether it did.
+    /// request `unmined`, the transaction `unproven`. Returns the alive
+    /// check's answer, [`AliveCheck::Alive`] only where the take was applied
+    /// (a competitor's checked proof standing raises nothing: not alive).
     pub(super) async fn promote_if_alive(
         &self,
         services: &dyn WalletServices,
         txid: &str,
         proven_tx_req_id: i64,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool> {
-        if !super::process_action::reconcile_tx_status_via_services(services, txid).await {
-            return Ok(false);
+    ) -> Result<AliveCheck> {
+        let answer = super::process_action::reconcile_tx_status_via_services(services, txid).await;
+        if answer != AliveCheck::Alive {
+            return Ok(answer);
         }
         let _ = proven_tx_req_id;
         // The status source's word, through the one write that applies a
         // take: nothing raised while a competitor's checked proof stands.
-        self.apply_take(
-            txid,
-            &[(
-                crate::services::broadcast_memory::BROADCAST_PROVIDER_CHAIN,
-                crate::services::broadcast_memory::BROADCAST_STATUS_SEEN,
-            )],
-            now,
-        )
-        .await
+        let applied = self
+            .apply_take(
+                txid,
+                &[(
+                    crate::services::broadcast_memory::BROADCAST_PROVIDER_CHAIN,
+                    crate::services::broadcast_memory::BROADCAST_STATUS_SEEN,
+                )],
+                now,
+            )
+            .await?;
+        Ok(if applied {
+            AliveCheck::Alive
+        } else {
+            AliveCheck::NotAlive
+        })
     }
 
     /// A take observed by the send-waiting task, through the one write that

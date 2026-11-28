@@ -1329,10 +1329,38 @@ fn named_txid_not_sent(word: Option<&str>) -> &'static str {
 // Post-Broadcast Status Update
 // =============================================================================
 
+/// What the status sources answered of one transaction (the alive check).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AliveCheck {
+    /// A source that answered says the network holds it or it is mined.
+    Alive,
+    /// A source that answered says it does not know it (the absence the
+    /// status ladder lets stand).
+    NotAlive,
+    /// No source answered for it, or the call erred: no answer. Nothing is
+    /// retired, failed or released on it; the next pass asks again.
+    CouldNotLook,
+}
+
+/// The refusal of a retire whose alive check could not look (no status
+/// source answered, or the call erred): nothing was retired.
+pub(crate) fn could_not_look(txid: &str) -> crate::Error {
+    crate::Error::ServiceError(format!(
+        "no status source answered for {txid}: nothing retired, ask again"
+    ))
+}
+
+impl AliveCheck {
+    /// Whether a source holds it.
+    pub(crate) fn is_alive(self) -> bool {
+        self == Self::Alive
+    }
+}
+
 /// After a refusal or an orphan hold on the immediate post, read the status
-/// sources: does a miner's mempool or a block hold the tx?
-/// Returns true if found alive, false otherwise (on any error too).
-async fn reconcile_tx_status(storage: &StorageSqlx, txid: &str) -> bool {
+/// sources: does a miner's mempool or a block hold the tx? No services is
+/// [`AliveCheck::CouldNotLook`].
+async fn reconcile_tx_status(storage: &StorageSqlx, txid: &str) -> AliveCheck {
     use crate::storage::traits::WalletStorageReader;
 
     let services = match storage.get_services() {
@@ -1343,48 +1371,65 @@ async fn reconcile_tx_status(storage: &StorageSqlx, txid: &str) -> bool {
                 error = %e,
                 "Reconciliation skipped: services unavailable"
             );
-            return false;
+            return AliveCheck::CouldNotLook;
         }
     };
 
     reconcile_tx_status_via_services(&*services, txid).await
 }
 
-/// Check whether a transaction is alive in the mempool or mined, using the
-/// provided services directly. This is the shared implementation used by both
-/// the immediate broadcast path and `send_waiting_transactions`.
-///
-/// Returns `true` if the tx is found alive, `false` otherwise.
+/// The alive check: what the status sources answer of `txid`, three ways
+/// ([`AliveCheck`]). A detail for `txid` reading `known` or `mined` is alive;
+/// one reading `unknown` (an answered absence) is not alive; no detail for
+/// it, any other word, or an error is could-not-look. The shared
+/// implementation of the immediate broadcast path, the internalize door,
+/// `send_waiting_transactions`, the retire path and the poisoned-chain
+/// retire.
 pub(super) async fn reconcile_tx_status_via_services(
     services: &dyn crate::services::WalletServices,
     txid: &str,
-) -> bool {
+) -> AliveCheck {
     let txids = vec![txid.to_string()];
     match services.get_status_for_txids(&txids, false).await {
         Ok(result) => {
-            for detail in &result.results {
-                if detail.txid == txid && (detail.status == "known" || detail.status == "mined") {
+            let word = result
+                .results
+                .iter()
+                .find(|detail| detail.txid == txid)
+                .map(|detail| detail.status.as_str());
+            match word {
+                Some("known" | "mined") => {
                     tracing::info!(
                         txid = %txid,
-                        status = %detail.status,
+                        status = ?word,
                         "Reconciliation: tx found alive despite broadcast failure — treating as success"
                     );
-                    return true;
+                    AliveCheck::Alive
+                }
+                Some("unknown") => {
+                    tracing::debug!(
+                        txid = %txid,
+                        "Reconciliation: tx not found in mempool or chain"
+                    );
+                    AliveCheck::NotAlive
+                }
+                _ => {
+                    tracing::warn!(
+                        txid = %txid,
+                        status = ?word,
+                        "Reconciliation: no status source answered for the tx: could not look"
+                    );
+                    AliveCheck::CouldNotLook
                 }
             }
-            tracing::debug!(
-                txid = %txid,
-                "Reconciliation: tx not found in mempool or chain"
-            );
-            false
         }
         Err(e) => {
             tracing::warn!(
                 txid = %txid,
                 error = %e,
-                "Reconciliation: status check failed"
+                "Reconciliation: status check failed: could not look"
             );
-            false
+            AliveCheck::CouldNotLook
         }
     }
 }
@@ -1457,7 +1502,7 @@ pub(crate) async fn update_transaction_status_after_post_words(
     let mut reconciled = false;
     let effective_outcome = match outcome {
         BroadcastOutcome::ServiceError { .. } if unnamed => {
-            if reconcile_tx_status(storage, txid).await {
+            if reconcile_tx_status(storage, txid).await.is_alive() {
                 reconciled = true;
                 &BroadcastOutcome::Success
             } else {
@@ -1467,7 +1512,7 @@ pub(crate) async fn update_transaction_status_after_post_words(
         BroadcastOutcome::DoubleSpend { .. }
         | BroadcastOutcome::InvalidTx { .. }
         | BroadcastOutcome::OrphanMempool { .. } => {
-            if reconcile_tx_status(storage, txid).await {
+            if reconcile_tx_status(storage, txid).await.is_alive() {
                 reconciled = true;
                 &BroadcastOutcome::Success
             } else {

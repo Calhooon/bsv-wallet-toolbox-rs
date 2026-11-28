@@ -1661,7 +1661,9 @@ async fn broadcast_new_internalized_req(
         // bundle accepted with no word about it) is read the same way.
         let alive = (internalize_answer::any_refusal(&results_vec, txid)
             || internalize_answer::unnamed_success(&results_vec, txid))
-            && super::process_action::reconcile_tx_status_via_services(&*services, txid).await;
+            && super::process_action::reconcile_tx_status_via_services(&*services, txid)
+                .await
+                .is_alive();
 
         if !alive {
             let status = internalize_answer::held_status(&results_vec, txid);
