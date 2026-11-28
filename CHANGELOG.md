@@ -16,6 +16,26 @@
 - Nothing is pinned exactly: a host of this line builds against `bsv-rs` 0.10.x from the registry, and `cargo update -p bsv-rs` takes the library's patches. A host built on this crate's published prerelease moves its own `bsv-rs` requirement to `"0.10"`: a host still asking `=0.9.0-beta.10`, any other 0.9.0 prerelease or `"0.9"` does not share this crate's `bsv-rs`. The key library's types this crate hands out changed with it: `Outpoint::txid` and the action and output txids are `Txid`, `ListOutputsResult::total_outputs` is a `u64`, `ReviewActionResult::txid` is an `Option<Txid>`, and the certificate field maps are `SeededIndexMap`. The library's `docs/MIGRATION-0.9.md`, then its `docs/MIGRATION-0.10.md`, is the guide to each and to a host's own call sites; two of its answers a host of this crate may meet: the default BEEF link bound takes a plain single-parent sweep of 616 outputs (587 was refused at `=0.9.0-beta.10`), and `Transaction::from_ef` holds each input's spent output aside (`input.spent_output()`) rather than linking a source transaction.
 - The storage client reads a remote store's double-spend review whose result names no txid (the empty text, the reference's `''`, as this crate's own create door now writes it) as the review, `ReviewActions` (`WalletReviewActions` at the boundary), in the reference's bounded case: one `doubleSpend` result with its competing txids and competing BEEF, no send results and no transaction beside it. It answered the generic storage error. A result of 64 zeros, as a store on the 0.9.0 prereleases writes it, still reads as the review, its txid 32 zero bytes; a txid neither empty nor 64 hex digits, or the empty text outside that case, is refused as before.
 - A command that opens a store another process holds no longer answers a migration error: it opens, and its next write answers busy. A store that still holds a row a migration must move answers busy at the open itself, and the next open moves the row.
+- A transaction posted in a bundle whose answer accepts the bundle with no
+  entry naming that transaction stays `sending` until its own word: its
+  status is read once, it moves to `unproven` only when a status source
+  holds it, and otherwise the send-waiting pass asks again. The create
+  door's `sendWithResults` answers `sending` for it. A host's own
+  `WalletServices` whose acceptance names no txid is read the same way;
+  `MockWalletServices`' configured success that names no transaction now
+  answers for each posted txid by name, and its configured status success
+  answers `unknown` by name for each asked txid it names nothing of.
+- A pass that could not look ends nothing: the host's undelivered retire
+  (`retire_undeliverable_txid`) and the poisoned-chain retire
+  (`retire_poisoned_chain`) answer `ServiceError` ("no status source
+  answered for <txid>: nothing retired, ask again") with nothing written
+  when no status source answered for the transaction or the status call
+  erred; the host asks again.
+- An event-stream seen frame that the take refuses (a competitor's checked
+  proof standing) or that waits (a stored competitor proof whose root no
+  tracker answered) lifts no row and answers `false`; a failure of the
+  take's record rolls the lift back and the frame answers the error.
+
 - The bounds: a 10 s connect time on every door; explorers 64 MiB (one transaction of 32 MiB as hex), ARC and Arcade REST 8 MiB, the block header service, Chaintracks and the header fallback 4 MiB, the fiat rates 256 KiB, the unauthenticated storage door 16 MiB (the authenticated door's own application bound) with a 30 s total time per call (`StorageClient::set_timeout`; it had none), the Arcade event stream 1 MiB a line and 1 MiB a frame's data, where each data line counts its value and one for the line itself (a frame of many short or empty data lines meets the cap as a frame of long ones does). The existing total times stand (30 s for the providers by default, 15 s for the header fallback, 10 s for the fiat rates). When an answer meets a bound the host sees `Network error: ... the answer passed this door's bound of <n> bytes; the read stopped there` for that call (an explorer ladder asks its next rung), and on the event stream `SSE stream: a line passed the stream's bound of 1048576 bytes; the connection ends there` in the task's log before it reconnects.
 
 ### Fixed
@@ -29,6 +49,22 @@
   migration stays `MigrationError` with its name
   (`tests/open_writes_nothing_tests.rs`).
 
+- A take is recorded for a transaction only from a status word about that
+  transaction, through the one take write. An event-stream frame that says
+  the network has seen or mined a transaction lifts its rows through
+  `apply_take_on`, as every other take does: refused beside a competitor's
+  checked proof, the tracker asked of an unchecked stored one, the request
+  `unmined` and every row of the txid neither `failed` nor `completed`
+  `unproven`, the provider's take recorded in the same write. At every post
+  of a bundle a row is lifted only on a result entry that names its txid
+  with an accepting word (the receive door, the wallet's own post, the
+  stored post, the send-waiting pass); an overall success or an entry about
+  another transaction of the bundle lifts nothing of it.
+- A question that could not be asked is not an answer: the alive check
+  answers alive, not alive (a status source that answered does not know
+  the transaction) or could not look (no source answered, or the call
+  erred), and none of its callers retires, fails or releases anything on
+  could not look.
 - A mark written on a checked proof is lowered only by evidence about that
   same proof. A `spent-proven` verdict is kept, with its schedule, when a
   later write brings `unknown` or a hint, and a coin that carries one is

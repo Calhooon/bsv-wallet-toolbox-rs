@@ -364,11 +364,12 @@ fails after the commit (the status write after a post, the retirement after a
 broadcast abort) is logged and the call answers its success.
 
 The Arcade SEEN, IN_BLOCK and MINED status paths all use
-`mark_transaction_seen_on_network_by` in `storage_sqlx/monitor.rs`. It groups
-the request and transaction status updates with the provider hint in one
-`write_tx()`: one writer acquisition and one `busy_timeout` (#205), with
-rollback on a status error or cancellation before commit. Hint-write errors
-remain logged without being returned. Previously the hint write's wait was
+`mark_transaction_seen_on_network_by` in `storage_sqlx/monitor.rs`, a take
+through the one take write (`competitor_proof::apply_take_on`): the
+competitor lookup before the writer, then the request, the rows and the
+provider's take record in one `write_tx()`: one writer acquisition and one
+`busy_timeout` (#205), with rollback on a write error or cancellation
+before commit, the record included. Previously the hint write's wait was
 followed by the status write's wait, risking the Arcade webhook sender's 10 s
 timeout with the default 5 s store timeout. MINED's later proof-ingest
 transaction stays separate (#201): it checks the tracker outside the writer,
@@ -736,7 +737,8 @@ host's retire are `failed` with `invalid`. The transitions, with who writes each
 | `unsigned`, `unprocessed` | `nosend` / `nosend` | `process_action` | `noSend` |
 | `unsigned`, `unprocessed` | `sending` / `unsent` | `process_action` | delayed or immediate send |
 | `unsigned`, `unprocessed` | `unproven` / (kept) | `process_action` | already sent (`is_new_tx` false) |
-| `sending` / `unsent` | `unproven` / `unmined` | the after-broadcast write, the internalize door's post, `send_waiting`, an Arcade SEEN frame, a status source holding it | an acceptance (a hint; the hint tier only) |
+| `sending` / `unsent` | `unproven` / `unmined` | the after-broadcast write, the internalize door's post, `send_waiting`, an Arcade SEEN frame, a status source holding it | an acceptance in an entry naming the txid, or a status source's `known`/`mined` for it (a hint; the hint tier only; through `apply_take_on`) |
+| `sending` / `unsent` | unchanged | the after-broadcast write, the internalize door's post, `send_waiting` | a bundle accepted with no entry naming the txid and its own status not holding it, or the alive check could not look |
 | `sending` / `unsent` | unchanged; the word on the history | the after-broadcast write, `send_waiting` | a refusal, a double-spend word, an orphan hold, a transient word |
 | `unproven` / `unmined` | `completed` / `completed` | the funnel | a proof checked against the tracker, inside the gate |
 | `completed` / `completed` | `unproven` / `unmined` | `demote_stale_proof` (the reorg and review tasks, the BEEF walk for an unchecked row) | the stored root gone from our header at its height |
