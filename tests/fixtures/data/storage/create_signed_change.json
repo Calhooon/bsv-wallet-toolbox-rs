@@ -127,7 +127,10 @@
           {"commission_id":1,"is_redeemed":0,"key_offset":"fixture-commission","locking_script":"51","satoshis":25,"transaction_id":1,"user_id":1}
         ],
         "locked_input_checks": [],
-        "monitor_state": [{"key":"max_acceptable_proof_height","text_value":null,"value":880000}],
+        "monitor_state": [
+          {"key":"broadcast_memory_handed_pass","text_value":null,"value":1},
+          {"key":"max_acceptable_proof_height","text_value":null,"value":880000}
+        ],
         "output_baskets": [
           {"basket_id":1,"is_deleted":0,"minimum_desired_utxo_value":1000,"name":"default","number_of_desired_utxos":1,"user_id":1},
           {"basket_id":2,"is_deleted":0,"minimum_desired_utxo_value":10000,"name":"receipts","number_of_desired_utxos":6,"user_id":1}
@@ -182,7 +185,10 @@
           {"commission_id":1,"is_redeemed":0,"key_offset":"fixture-commission","locking_script":"51","satoshis":25,"transaction_id":1,"user_id":1}
         ],
         "locked_input_checks": [],
-        "monitor_state": [{"key":"max_acceptable_proof_height","text_value":null,"value":880000}],
+        "monitor_state": [
+          {"key":"broadcast_memory_handed_pass","text_value":null,"value":1},
+          {"key":"max_acceptable_proof_height","text_value":null,"value":880000}
+        ],
         "output_baskets": [
           {"basket_id":1,"is_deleted":0,"minimum_desired_utxo_value":1000,"name":"default","number_of_desired_utxos":1,"user_id":1},
           {"basket_id":2,"is_deleted":0,"minimum_desired_utxo_value":10000,"name":"receipts","number_of_desired_utxos":6,"user_id":1}
@@ -237,7 +243,10 @@
           {"commission_id":1,"is_redeemed":0,"key_offset":"fixture-commission","locking_script":"51","satoshis":25,"transaction_id":1,"user_id":1}
         ],
         "locked_input_checks": [],
-        "monitor_state": [{"key":"max_acceptable_proof_height","text_value":null,"value":880000}],
+        "monitor_state": [
+          {"key":"broadcast_memory_handed_pass","text_value":null,"value":1},
+          {"key":"max_acceptable_proof_height","text_value":null,"value":880000}
+        ],
         "output_baskets": [
           {"basket_id":1,"is_deleted":0,"minimum_desired_utxo_value":1000,"name":"default","number_of_desired_utxos":1,"user_id":1},
           {"basket_id":2,"is_deleted":0,"minimum_desired_utxo_value":10000,"name":"receipts","number_of_desired_utxos":6,"user_id":1}
@@ -292,7 +301,10 @@
           {"commission_id":1,"is_redeemed":0,"key_offset":"fixture-commission","locking_script":"51","satoshis":25,"transaction_id":1,"user_id":1}
         ],
         "locked_input_checks": [],
-        "monitor_state": [{"key":"max_acceptable_proof_height","text_value":null,"value":880000}],
+        "monitor_state": [
+          {"key":"broadcast_memory_handed_pass","text_value":null,"value":1},
+          {"key":"max_acceptable_proof_height","text_value":null,"value":880000}
+        ],
         "output_baskets": [
           {"basket_id":1,"is_deleted":0,"minimum_desired_utxo_value":1000,"name":"default","number_of_desired_utxos":1,"user_id":1},
           {"basket_id":2,"is_deleted":0,"minimum_desired_utxo_value":10000,"name":"receipts","number_of_desired_utxos":6,"user_id":1}
