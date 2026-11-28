@@ -1656,7 +1656,8 @@ impl Services {
     }
 
     /// Steps 2 and 3 for one named spender: `Unreadable` when its bytes
-    /// are not held or do not name the outpoint.
+    /// are not held or do not name the outpoint; `Bound` (never `Proven`)
+    /// when they are exactly 64 bytes long (BRC-237, `crate::proof_leaf`).
     async fn bind_spender(&self, txid: &str, vout: u32, spender: &str) -> SpendEvidence {
         let raw_tx = match self.get_raw_tx(spender, false).await {
             Ok(GetRawTxResult {
@@ -1686,6 +1687,11 @@ impl Services {
                 "spend evidence: the named spender's bytes do not spend the outpoint"
             );
             return SpendEvidence::Unreadable(spender.to_string());
+        }
+        // A spender of exactly 64 bytes is never proven by a path
+        // (BRC-237, `crate::proof_leaf`): bound, as an unproven one is.
+        if !crate::proof_leaf::path_can_prove(&raw_tx) {
+            return SpendEvidence::Bound(spender.to_string());
         }
         match self.get_merkle_path(spender, false).await {
             Ok(found) if found.merkle_path.is_some() => SpendEvidence::Proven(spender.to_string()),
@@ -3004,6 +3010,26 @@ impl WalletServices for Services {
                 });
             }
         };
+
+        // A transaction of exactly 64 bytes carries no path into a bundle
+        // this crate builds (BRC-237, `crate::proof_leaf`): no path is asked,
+        // the bundle carries its bytes alone.
+        if !crate::proof_leaf::path_can_prove(&raw_tx) {
+            let mut beef = Beef::new();
+            beef.merge_raw_tx(raw_tx, None);
+            for input_txid in known_txids {
+                if known_set.contains(input_txid.as_str()) {
+                    beef.merge_txid_only(input_txid.clone());
+                }
+            }
+            return Ok(GetBeefResult {
+                name: "Services".to_string(),
+                txid: txid.to_string(),
+                beef: Some(beef.to_binary()),
+                has_proof: false,
+                error: None,
+            });
+        }
 
         // Get merkle path for this transaction
         let merkle_result = self.get_merkle_path(txid, false).await?;

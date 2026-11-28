@@ -3525,8 +3525,16 @@ pub(super) async fn beef_bfs_walk(
         };
 
         if let Some(tx_data) = tx_data_opt {
-            // If we have a merkle proof, add both tx and proof - no need to recurse
-            let bump_index = if let Some(merkle_path_bytes) = &tx_data.merkle_path {
+            // If we have a merkle proof, add both tx and proof - no need to recurse.
+            // A transaction of exactly 64 bytes carries no path into a
+            // bundle this crate builds (BRC-237, `crate::proof_leaf`): it
+            // rides as raw bytes and its parents are walked, as an
+            // unproven one's are.
+            let bump_index = if let Some(merkle_path_bytes) = tx_data
+                .merkle_path
+                .as_ref()
+                .filter(|_| crate::proof_leaf::path_can_prove(&tx_data.raw_tx))
+            {
                 match MerklePath::from_binary(merkle_path_bytes) {
                     Ok(merkle_path) => {
                         // P0-1: a stored proof that was never checked
@@ -4441,6 +4449,15 @@ pub(super) async fn compact_stored_beef(
             let txid: String = row.get("txid");
             let merkle_path_bytes: Vec<u8> = row.get("merkle_path");
 
+            // An entry of exactly 64 bytes takes no path (BRC-237,
+            // `crate::proof_leaf`), whatever the store holds for it.
+            if beef
+                .find_txid(&txid)
+                .and_then(|tx| tx.raw_tx())
+                .is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw))
+            {
+                continue;
+            }
             if let Ok(merkle_path) = MerklePath::from_binary(&merkle_path_bytes) {
                 // P0-1: a stored proof that was never checked is checked
                 // here, once, as in the walk; one the tracker refutes is
