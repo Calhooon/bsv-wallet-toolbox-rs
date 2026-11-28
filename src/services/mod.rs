@@ -44,6 +44,8 @@ mod network_isolation_tests;
 mod network_post_tests;
 #[cfg(test)]
 mod outward_bounds_tests;
+#[cfg(test)]
+mod provider_entry_tests;
 pub mod providers;
 #[allow(clippy::module_inception)]
 pub mod services;

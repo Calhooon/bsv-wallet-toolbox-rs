@@ -1023,8 +1023,9 @@ impl Arc {
                 .collect();
         }
 
-        // For additional txids, query their status
-        for txid in txids.iter().skip(1) {
+        // The submit answered for one txid: every other posted txid has
+        // its own status read, so an entry under a txid is that txid's own.
+        for txid in txids {
             if post_result.txid == *txid {
                 continue;
             }

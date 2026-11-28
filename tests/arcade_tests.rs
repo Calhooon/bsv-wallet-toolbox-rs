@@ -295,16 +295,14 @@ mod arcade_submit {
 
         mock.assert_async().await;
         assert_eq!(result.status, "success");
-        assert!(result
-            .txid_results
-            .iter()
-            .any(|r| r.txid == child_txid && r.status == "success"));
-        // The batch summary is surfaced in the result data.
-        assert!(result.txid_results[0]
-            .data
-            .as_deref()
+        // The summary speaks of no transaction: no entry under any txid.
+        assert!(result.txid_results.is_empty(), "{:?}", result.txid_results);
+        // The batch summary is surfaced in the result's notes.
+        assert!(result.notes.iter().any(|n| n
+            .get("what")
+            .and_then(|w| w.as_str())
             .unwrap_or_default()
-            .contains("submitted=2"));
+            .contains("submitted=2")));
     }
 
     #[tokio::test]
@@ -423,9 +421,10 @@ mod arcade_submit {
     }
 
     #[tokio::test]
-    async fn batch_http_rejection_is_definitive_for_the_subject() {
-        // Two unproven txs go through `/txs`; a 4xx validation rejection of the
-        // batch is the subject's rejection too.
+    async fn batch_http_rejection_is_a_fault_for_the_subject() {
+        // Two unproven txs go through `/txs`; a 4xx refusal of the batch
+        // does not say which transaction it refuses: a fault for the
+        // subject, not its rejection.
         let (beef, _root, _parent, child_txid) = build_three_level_beef();
 
         let mut server = mockito::Server::new_async().await;
@@ -439,8 +438,8 @@ mod arcade_submit {
         let arcade = Arcade::new(server.url(), None, None).unwrap();
         let result = arcade.post_beef(&beef, &[child_txid]).await.unwrap();
         let r = &result.txid_results[0];
-        assert_eq!(r.status, "422");
-        assert!(!r.service_error);
+        assert_eq!(r.status, "error");
+        assert!(r.service_error);
     }
 
     #[tokio::test]
