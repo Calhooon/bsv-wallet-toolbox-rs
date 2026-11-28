@@ -979,9 +979,18 @@ impl Services {
                 .record_broadcast_seen_many(provider_name, status, txids)
                 .await
             {
+                // A refused `handed` loses no take (it is none): the
+                // memory then holds no record that these bytes went to
+                // this provider.
+                let meaning = if status == BROADCAST_STATUS_HANDED {
+                    "handed refused: no take lost; no record that the bytes went to this provider"
+                } else {
+                    "accepted not recorded: a later reader of this memory does not see the take"
+                };
                 tracing::warn!(
                     name = %provider_name,
                     status,
+                    meaning,
                     error = %e,
                     "broadcast memory: could not record the delivery"
                 );
