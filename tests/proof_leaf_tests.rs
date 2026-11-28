@@ -265,3 +265,52 @@ async fn a_request_without_bytes_beside_a_64_byte_transaction_is_asked_no_path()
     );
     assert_eq!(history.matches("pathProvesNothing").count(), 1, "{history}");
 }
+
+/// Rows a store already holds are not rewritten: a transaction of `len`
+/// bytes held `completed` beside its `completed` request and a proof row
+/// linked to both (as an earlier version could store them), put through
+/// the status review and two passes of the proof task, the store's tracker
+/// confirming every root. What the store then holds and the paths asked.
+async fn held_completed(len: usize) -> ((i64, i64, Option<String>, Option<String>, String), usize) {
+    let raw = tx_of_len(len, 0x34);
+    let txid = txid_of(&raw);
+    let services = std::sync::Arc::new(chain_holds(&txid));
+    let s = store(services.clone()).await;
+    transaction_row(&s, &raw, "completed").await;
+    request_row(&s, &raw, "completed").await;
+    let proof = proof_row(&s, &raw).await;
+    exec(
+        &s,
+        &format!("UPDATE proven_tx_reqs SET proven_tx_id = {proof}"),
+    )
+    .await;
+    exec(
+        &s,
+        &format!("UPDATE transactions SET proven_tx_id = {proof}"),
+    )
+    .await;
+    s.review_status().await.unwrap();
+    s.synchronize_transaction_statuses().await.unwrap();
+    s.synchronize_transaction_statuses().await.unwrap();
+    let held = held(&s, &txid).await;
+    let asks = services.call_count("get_merkle_path");
+    println!("held completed, {len} bytes: {held:?}, paths asked {asks}");
+    (held, asks)
+}
+
+#[tokio::test]
+async fn a_completed_word_and_proof_row_a_store_holds_for_a_64_byte_transaction_stay() {
+    for len in [65usize, 64] {
+        let ((proofs, checks, tx, req, _), asks) = held_completed(len).await;
+        assert_eq!(proofs, 1, "{len} bytes: the proof row stays");
+        assert_eq!(tx.as_deref(), Some("completed"), "{len} bytes");
+        assert_eq!(req.as_deref(), Some("completed"), "{len} bytes");
+        assert_eq!(
+            asks, 0,
+            "{len} bytes: nothing asked for a completed request"
+        );
+        if len == 64 {
+            assert_eq!(checks, 0, "the read check writes no record for it");
+        }
+    }
+}
