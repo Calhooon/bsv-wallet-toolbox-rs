@@ -5,7 +5,7 @@
 The CI badge is the required set on `main`, the gate every pull request and push runs; the others are dispatched measurements (run once before a tag, never on a push), each its own workflow. Bench, Dependents and Fuzz are registered here so they can be dispatched; they measure the programme's beta line (`--ref beta`).
 
 Storage, signing, services and monitoring for BSV wallets. The stable line is
-**0.13.x** on crates.io; this tree is **0.13.9**, and it requires
+**0.13.x** on crates.io; this tree is **0.13.10**, and it requires
 **bsv-rs "0.8.13"** by caret (0.8.13 or a later 0.8 release), the Rust SDK published by this project. The toolbox
 implements wallet operations over local SQLite storage or a remote
 JSON-RPC storage service.
@@ -112,7 +112,7 @@ unknown and has not sent its paid request, so the payer is charged for a
 request that was never made. A host whose applications pay through the
 reference's SDK from its 4.1 should not serve them from 0.13.9 or earlier.
 
-From this line's next release the call is refused by name before anything is
+From 0.13.10 the call is refused by name before anything is
 built or written (`Validation error: createAction: sendWith with no inputs and
 no outputs is refused unless acceptDelayedBroadcast is true. The named
 transactions [...] were NOT sent by this call; ...`, naming at most three
