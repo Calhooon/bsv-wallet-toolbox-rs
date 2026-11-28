@@ -149,6 +149,12 @@ pub trait WalletServices: Send + Sync {
 
     /// Get merkle path proof for a transaction.
     ///
+    /// A path proves a txid alone: it says nothing of the transaction's
+    /// bytes. Its answer makes nothing proven in this crate until it passes
+    /// the proof-row funnel (`store_validated_proof_on`), which stores no
+    /// proof for a transaction of exactly 64 bytes (BRC-237), or a caller
+    /// that holds the bytes and asks the same rule (`proof_leaf`).
+    ///
     /// # Arguments
     /// * `txid` - Transaction hash for which proof is requested
     /// * `use_next` - If true, skip to next service before starting service requests cycle
