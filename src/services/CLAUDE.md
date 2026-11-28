@@ -650,6 +650,52 @@ All methods return `Result<T>` with these error variants:
 - `Error::TransactionError` - Transaction parsing/processing error
 - `Error::Internal` - Internal error
 
+## What an entry under a txid means
+
+A `PostBeefResult`'s entry (`PostTxResultForTxid`) under a txid is what the
+broadcaster said of that txid, and nothing else: every caller reads a take
+only from an entry that names the txid with an accepting word
+(`internalize_answer::accepting_instances`, `broadcast::classify_for_txid`),
+and a txid with no entry has its own status read once. Per provider:
+
+- **Arcade** (`arcade.rs`): `POST /tx` answers with one `txid` and its
+  `txStatus`; the entry is written under the txid the answer names (the
+  subject's only when the answer names the subject). `POST /txs` answers with
+  a summary of the batch (`submitted`, `duplicates`, `total`) and no status
+  per transaction: an accepted batch has `status: "success"`, the summary in
+  its notes, and NO entry under any txid. A refused `/tx` carried one
+  transaction: its refusal, by its code. A refused `/txs` batch does not say
+  which transaction it refuses: one entry for the subject, a fault
+  (`status: "error"`, `service_error: true`), never its rejection. A 2xx
+  answer whose word is fatal or orphan and that names no txid is a fault for
+  the subject too.
+- **Classic ARC** (`arc.rs`): the submit answers for one txid (the entry is
+  under the txid the answer names); the status of every other posted txid is
+  read (`GET /v1/tx/{txid}`) and its entry is that read's word.
+- **WhatsOnChain, Bitails**: each transaction of the bundle is broadcast
+  alone, so an entry is that transaction's own answer.
+
+Witnesses: `provider_entry_tests.rs` (each real client against a local mock
+server, a bundle of an unproven ancestor and its child) and
+`tests/bundle_provider_tests.rs` (the receive door through `Services` in
+Arcade mode).
+
+## The already-known answers
+
+A broadcaster's own answer that it already holds the transaction (in its
+node's mempool, known to it, or mined) is a take: an accepting entry under
+the txid. A status source's word is not a take. A double-spend word, a
+conflict and a script or policy failure stay refusals.
+
+| Provider | The answer for a transaction it already holds | Classed |
+|----------|-----------------------------------------------|---------|
+| Arcade | `POST /tx` 2xx with the current word (`SEEN_ON_NETWORK`, `MINED`, ...); `POST /txs` 202 counts it in `duplicates` | `/tx`: a take under the named txid; `/txs`: no entry (above) |
+| Classic ARC | `POST /v1/tx` 200 with the current word | a take |
+| WhatsOnChain | non-2xx, body `unexpected response code 500: Transaction already in the mempool`; the node's `257: txn-already-known`; `Transaction already in block chain` | a take (`data` `already-in-mempool` or `already-known`), read after `mempool-conflict` (double spend) and `Missing inputs` (orphan) |
+| Bitails | 201 with `[{"error":{"code":-27,"message":"already-in-mempool"}}]`, the code a JSON number or a string | a take (`data` `already-in-mempool`); `-25` a double spend or an orphan by its message |
+
+Witnesses: `already_known_tests.rs`.
+
 ## Call History Tracking
 
 Each `ServiceCollection` tracks:

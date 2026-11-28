@@ -48,7 +48,7 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `abort_action.rs` | Transaction abort/cancellation (#165): refuses `unproven` and every stored accepting word; `sending` with no acceptance stays abortable (inputs released, own outputs dead, memory `rejected`, descendants retired); both abort paths write the abort's mark on the request in their write (`abort_recovery.rs`), so a later take undoes the abort; the abort makes no header-service or explorer call (`wallet.md:98`, `tracker.md:25`, broadcaster B4 (d)) |
 | `internalize_action.rs` | External transaction internalization (1343 lines) |
 | `internalize_answer.rs` | The door's post of a held presentation classified: each instance took it (`accepting_instances`, per txid: an entry that names the txid with an accepting word; an overall success or an entry about another transaction of the bundle takes nothing of it, `unnamed_success` then has the caller read the txid's own status once), said no or did not answer; the review status of reading 10, the note's word, and the storage result's two fields (a refuted presentation's too) |
-| `competitor_proof.rs` | A competitor's checked proof stands against any take: the lookup (`competitor_check`, a stored proof read with or without its root-check record; the root asked now: stands, gone, or unanswered when no tracker answers) and the one write that applies a take (`apply_take_on`: refused on a standing one, the root-check record written in its write for a row that had none; withheld with a `takeNotCounted` note, why `trackerNotAnswered` or `storedAfterLookup`, beside one whose root no tracker answered, asked again by a later take) |
+| `competitor_proof.rs` | A competitor's checked proof stands against any take: the lookup (`competitor_check`, a stored proof read with or without its root-check record; the root asked now: stands, gone, or unanswered when no tracker answers; `recorded_check_on`, the same read on the writer's connection with no tracker asked, for a status frame's lift: a recorded proof stands, an unrecorded one waits with why `storedProofNotChecked`) and the one write that applies a take (`apply_take_on`: refused on a standing one, the root-check record written in its write for a row that had none; withheld with a `takeNotCounted` note, why `trackerNotAnswered` or `storedAfterLookup`, beside one whose root no tracker answered, asked again by a later take) |
 | `abort_recovery.rs` | A take heard after a release made on no evidence, by the row's state (the keeper's readings 18, 20 and 24): `failed_outgoing_rows` reads each `failed` outgoing row of the txid released (no output spent by it, no evidence), locked (an input spent by it) or with evidence (a `spent-proven` check at an input outpoint); `recover_released_on` recovers a released one in the take's write (the transaction `unproven`, its own outputs that nothing spent opened, from the abort's mark `write_abort_mark` where it names them, else from the row; an output a `failed` descendant spent released only on a positive ground that the descendant was never posted, `release_given_up_spends_on` and `post_record_on`: a request whose whole history reads and shows no post, or no request beside a row never signed (`transactions.txid` and `raw_tx` empty); a signed row with no request, a `previous` history, or a `spent-proven` check at the output's own outpoint, withheld; the recovered txid queued as the competitor of a live action holding one of its inputs; the cause `takenAfterAbort` or `takenAfterRelease`); the one recovery of a failed transaction's inputs (`remark_inputs_spent_on`), shared with the take beside a locked row, unfail's `LiftFailed` and the proof's completion; and the store's copy of a transaction read only when it hashes to its txid (`transaction_of`, `held_transaction_on`) |
 | `proof_completion.rs` | A checked proof completes every row of its txid, a `failed` one included (`complete_on_proof`, readings 19 and 20), written only with a `CheckedProof` (made by reading the root-check record of the root the proof row's own path computes, on the completing write): its inputs marked spent by it, its own outputs that nothing spent counted, an input another action spends left with it and the proven txid queued on that action's request as its competitor, the cause `provenOverFailed` (`inputsMarked: false` when no stored copy hashes to the txid); called by `ingest_merkle_proof`, the create door's broadcast with a proof (one write, rolled back whole on an error) and the status review's check 3 |
 | `storage_sqlx/review_proofs.rs` | The status review's check 3 (reading 23): a request `completed` with a proof linked completes the rows of its txid only on a proof this store checked, and so does an `unproven` row with no request beside a proof row of its txid (linked and completed, as on the stable line); an unchecked one is asked of the tracker with no lock held, then one write reading every row again: confirmed, the record and the completion; refuted, `demote_stale_proof_on`; undecided, nothing |
@@ -101,23 +101,45 @@ pub struct StorageSqlx {
 
 **Arcade callback status writes (#205):** `mark_transaction_seen_on_network_by`
 in `storage_sqlx/monitor.rs` is a take through the one take write
-(`competitor_proof::apply_take_on`): the competitor lookup before the
-writer, then one `write_tx()` for the request (`unmined` from every word but
-`completed`), every row of the txid neither `failed` nor `completed`
-(`unproven`) and the provider's `seen` recorded, refused beside a
-competitor's checked proof and waiting beside an unanswered stored one
-(`stream_take_tests.rs`); a replayed frame with nothing to lift writes
-nothing, and a record failure rolls the group back. The wrapper
-`mark_transaction_seen_on_network` delegates to it. The SEEN, IN_BLOCK and
-MINED arms therefore acquire one writer and take one `busy_timeout`, returning
-typed `StoreBusy` without writes when the lock is held (#44). A write error
-or cancellation before commit rolls back the group.
-No service or tracker is awaited in this transaction. MINED's later ingest
-still checks the tracker outside a writer, then opens its own transaction;
-a busy there can follow committed statuses and delivery retry is idempotent.
-The timing tests cover known and unknown txids below 1.5 times a 200 ms
-timeout; the previous two waits could exceed the webhook sender's 10 s limit
-with the default 5 s store timeout. The host deadline remains CLI #249's job.
+(`competitor_proof::apply_take_on`), and a status frame's lift is ONE store
+write on the one writer with nothing awaited ahead of it: the call opens
+`write_tx()` and nothing else comes before it, no service, no tracker and no
+read from the reader pool. Inside the write, on the writer's own connection,
+the stored competitors of the transaction are read
+(`competitor_proof::recorded_check_on`): one whose proof row has its
+root-check record and whose bytes spend one of the transaction's inputs
+refuses the lift on the record (the take's refusal note, `takeNotCounted`
+naming it); a stored competitor proof with no record makes the lift wait: no
+row raised, no take recorded, the note `takeNotCounted` with why
+`storedProofNotChecked`; with no competitor the request goes to `unmined`
+from every word but `completed`, every row of the txid neither `failed` nor
+`completed` to `unproven`, and the provider's `seen` is recorded in the same
+write. A replayed frame with nothing to lift records the provider's take and
+writes nothing else, and a record failure rolls the group back. The wrapper
+`mark_transaction_seen_on_network` delegates to it. WHERE A WAITING LIFT
+HEALS: in the send-waiting pass (`send_waiting_transactions`, the monitor's
+`SendWaitingTask`), never in the frame's call. The waiting request keeps its
+word (`unsent` or `sending`), so the pass posts it again on its cadence, and
+its take (an accepting entry that names the txid, or a status source holding
+it, `promote_taken` and `promote_if_alive`) goes through
+`StorageSqlx::competitor_check`, which asks the tracker of the unrecorded
+stored proof with no lock held: confirmed, the take is refused and the root
+recorded in that write; refuted, the take is applied. A waiting lift whose
+request carries any other word is read by the proof pass, whose checked
+proof completes every row of the txid. The SEEN, IN_BLOCK and MINED arms
+therefore acquire one writer and take one `busy_timeout`, returning typed
+`StoreBusy` without writes when the lock is held (#44), whatever the reader
+pool can do (`stream_frame_writer_tests.rs`: the writer held by another
+connection, and the reader pool unusable, each answering busy after the
+writer's one wait; `stream_take_tests.rs`: the three cells under a tracker
+and services that panic when called on the frame's path). A write error or
+cancellation before commit rolls back the group. A MINED frame's own proof
+keeps its road: after the seen write commits, the proof it carries is
+checked by the tracker outside any writer (`ingest_merkle_proof`), then
+stored in a transaction of its own; that root check is the one tracker call
+a frame makes, and a busy there can follow committed statuses, a delivery's
+retry being idempotent. The timing tests cover known and unknown txids below
+1.5 times a 200 ms timeout. The host deadline remains CLI #249's job.
 
 **The alive check (`process_action::reconcile_tx_status_via_services`, `AliveCheck`):** three answers: alive (a status detail for the txid reads `known` or `mined`), not alive (one reads `unknown`, the absence the status ladder lets stand), could not look (no detail for the txid, any other word, an error, or no services). Its callers and each one's wait on could not look: the undelivered retire (`promote_if_alive` in `retire_undeliverable_tx`) and the poisoned-chain retire's root answer `ServiceError` with nothing written, the host asks again; send-waiting's orphan arm, its definitive-word arm and its unnamed-success arm record the hint, re-asked on the cadence; the receive door's failure path leaves the receipt held (`sending`, `serviceError`), the send-waiting pass asks again; the wallet's wrapper (`reconcile_tx_status`, the after-post write) records the hint, the row `sending`. Witnesses `alive_check_tests.rs`; the word's ask through the retire and the review's check 1, `checked_word_route_tests.rs`. A post's word is read per txid (`broadcast::classify_for_txid`, `bundle_take_tests.rs`).
 

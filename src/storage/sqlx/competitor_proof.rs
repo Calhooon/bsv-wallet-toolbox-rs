@@ -33,6 +33,13 @@
 //! writer is taken: the door asks before its post and before its rows, and
 //! each writer of a take asks before it opens the write.
 //!
+//! A STATUS FRAME'S LIFT ASKS NOBODY ([`recorded_check_on`]). The event
+//! stream's seen write awaits nothing ahead of its writer, so it reads the
+//! stored competitors on the write itself and asks no tracker: a proof row
+//! with its root-check record stands on the record; one with no record
+//! leaves the lift waiting (`takeNotCounted`, why `storedProofNotChecked`)
+//! for the send-waiting pass, whose take asks the tracker as above.
+//!
 //! THE ONE WRITE THAT APPLIES A TAKE ([`apply_take_on`]). Every writer of a
 //! take reaches it: the internalize door, the send-waiting task, the
 //! retire path's status source (`promote_if_alive`), the unfail task and
