@@ -3083,8 +3083,12 @@ fn needed_by_roots(beef: &Beef, txids: &[String], roots: &[String]) -> HashSet<u
             continue;
         }
         let tx = &beef.txs[i];
-        // Proven, or nothing to walk into: this branch terminates here.
-        if tx.bump_index().is_some() || tx.is_txid_only() {
+        // Proven, or nothing to walk into: this branch terminates here. A
+        // transaction of exactly 64 bytes is never proven by its link
+        // (BRC-237, `crate::proof_leaf`): its parents are walked into.
+        let proven =
+            tx.bump_index().is_some() && tx.raw_tx().is_none_or(crate::proof_leaf::path_can_prove);
+        if proven || tx.is_txid_only() {
             continue;
         }
         let raw = match tx.raw_tx() {
