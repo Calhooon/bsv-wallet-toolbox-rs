@@ -83,15 +83,17 @@ async fn synced_as(len: usize, word: fn(&str) -> String, split: bool) -> String 
     chunks.push(chunk);
     let mut answer = String::new();
     for chunk in chunks {
-        answer = process_sync_chunk_internal(
+        answer = match process_sync_chunk_internal(
             &storage,
             args(&identity_key),
             chunk,
-            &mut Default::default(),
+            &mut crate::storage::SyncMap::default(),
         )
         .await
-        .map(|_| "ok".to_string())
-        .unwrap_or_else(|e| format!("error: {e}"));
+        {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("error: {e}"),
+        };
     }
     let proofs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proven_txs WHERE txid = ?")
         .bind(&txid)

@@ -74,7 +74,7 @@ fn spend_args(sign_and_process: bool) -> CreateActionArgs {
         options: Some(CreateActionOptions {
             no_send: Some(true),
             sign_and_process: Some(sign_and_process),
-            ..Default::default()
+            ..CreateActionOptions::default()
         }),
     }
 }

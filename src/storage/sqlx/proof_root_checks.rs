@@ -103,6 +103,20 @@ pub(crate) async fn stored_row_root_on(
     Ok(raw.and_then(|raw| crate::proof_leaf::proven_by(&raw, txid, merkle_path)))
 }
 
+/// The root `merkle_path` proves for `txid` by the stored proof row's own
+/// bytes where one is held, else by `held_raw` (the read check's bytes).
+async fn proved_root_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    merkle_path: &MerklePath,
+    held_raw: Option<&[u8]>,
+) -> Result<Option<String>> {
+    Ok(match stored_row_bytes_on(&mut *conn, txid).await? {
+        Some(raw) => crate::proof_leaf::proven_by(&raw, txid, merkle_path),
+        None => held_raw.and_then(|raw| crate::proof_leaf::proven_by(raw, txid, merkle_path)),
+    })
+}
+
 /// Is the stored proof `merkle_path` for `txid` a checked one? A path whose
 /// root cannot be computed is never checked, and neither is a row whose
 /// own bytes the path does not prove ([`stored_row_root_on`]): a stored row
@@ -188,29 +202,38 @@ pub(crate) async fn check_unchecked_stored_proof_on(
     if stored_proof_checked_on(&mut *conn, txid, merkle_path).await? {
         return Ok(ReadCheck::AlreadyChecked);
     }
-    let proved = match stored_row_bytes_on(&mut *conn, txid).await? {
-        Some(raw) => crate::proof_leaf::proven_by(&raw, txid, merkle_path),
-        None => held_raw.and_then(|raw| crate::proof_leaf::proven_by(raw, txid, merkle_path)),
-    };
-    let Some(root) = proved else {
+    let Some(root) = proved_root_on(&mut *conn, txid, merkle_path, held_raw).await? else {
         return Ok(ReadCheck::unproven(merkle_path, txid));
     };
     let Some(tracker) = tracker else {
         return Ok(ReadCheck::Undecided);
     };
-    match tracker
+    let answer = tracker
         .is_valid_root_for_height(&root, merkle_path.block_height)
-        .await
-    {
+        .await;
+    write_verdict(writer, txid, merkle_path.block_height, &root, answer).await
+}
+
+/// The read check's writes for the tracker's `answer` on `root` at
+/// `height`: the record on a confirmation, the demotion on a refutation
+/// (none with no `writer`), nothing on a fault.
+async fn write_verdict(
+    writer: Option<&Pool<Sqlite>>,
+    txid: &str,
+    height: u32,
+    root: &str,
+    answer: std::result::Result<bool, bsv_rs::transaction::ChainTrackerError>,
+) -> Result<ReadCheck> {
+    match answer {
         Ok(true) => {
             let Some(writer) = writer else {
                 return Ok(ReadCheck::Confirmed);
             };
             let mut w = super::storage_sqlx::acquire_writer(writer).await?;
-            record_root_checked_on(&mut w, txid, merkle_path.block_height, &root).await?;
+            record_root_checked_on(&mut w, txid, height, root).await?;
             tracing::info!(
                 txid = %txid,
-                height = merkle_path.block_height,
+                height = height,
                 marker = "unchecked_proof_confirmed",
                 "read check: a stored proof that was never checked is confirmed by the chain tracker"
             );
@@ -225,7 +248,7 @@ pub(crate) async fn check_unchecked_stored_proof_on(
             super::storage_sqlx::commit(wtx).await?;
             tracing::warn!(
                 txid = %txid,
-                height = merkle_path.block_height,
+                height = height,
                 marker = "unchecked_proof_demoted",
                 "read check: a stored proof that was never checked is refuted by the chain tracker; demoted, the transaction is unproven again"
             );
@@ -234,7 +257,7 @@ pub(crate) async fn check_unchecked_stored_proof_on(
         Err(e) => {
             tracing::debug!(
                 txid = %txid,
-                height = merkle_path.block_height,
+                height = height,
                 error = %e,
                 "read check: the chain tracker could not answer; the unchecked proof is left for the next read"
             );
