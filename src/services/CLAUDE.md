@@ -662,8 +662,19 @@ and a txid with no entry has its own status read once. Per provider:
   `txStatus`; the entry is written under the txid the answer names (the
   subject's only when the answer names the subject). `POST /txs` answers with
   a summary of the batch (`submitted`, `duplicates`, `total`) and no status
-  per transaction: an accepted batch has `status: "success"`, the summary in
-  its notes, and NO entry under any txid. A refused `/tx` carried one
+  per transaction: an accepted batch has the summary in its notes, and
+  right after it the provider reads each posted member's own status from
+  Arcade (`member_entry`: `GET /tx/{txid}`, one read a member, no retry, n
+  serial reads for a batch of n, each bounded by the client's timeout) and
+  writes an entry under that txid from that word by the submit word table
+  (`submit_outcome_for_word`): accepting `success`, `REJECTED` /
+  `DOUBLE_SPEND_ATTEMPTED` `rejected` (and the result's `status` `error`),
+  an orphan word an orphan fault, a word Arcade does not define a fault. A
+  member whose read fails, that Arcade does not hold (404), or whose
+  document names another txid has NO entry, and the caller reads its status
+  once. A BEEF whose every transaction carries a proof submits nothing and
+  has no entry (note `postBeefAllProven`; the caller's proof road decides).
+  A refused `/tx` carried one
   transaction: its refusal, by its code. A refused `/txs` batch does not say
   which transaction it refuses: one entry for the subject, a fault
   (`status: "error"`, `service_error: true`), never its rejection. A 2xx
@@ -671,14 +682,21 @@ and a txid with no entry has its own status read once. Per provider:
   the subject too.
 - **Classic ARC** (`arc.rs`): the submit answers for one txid (the entry is
   under the txid the answer names); the status of every other posted txid is
-  read (`GET /v1/tx/{txid}`) and its entry is that read's word.
+  read from ARC itself (`GET /v1/tx/{txid}`) and its entry is that read's
+  word (a 404 or a failed read a fault entry). A `/v1/txs` item that names
+  no txid (or cannot be read) is no entry: never attributed to a posted
+  transaction by its position (`ArcBatchPost::unnamed`, read only as a
+  missing-parent word about the batch).
 - **WhatsOnChain, Bitails**: each transaction of the bundle is broadcast
-  alone, so an entry is that transaction's own answer.
+  alone, so an entry is that transaction's own answer (WhatsOnChain's
+  single post answers every HTTP outcome as `Ok`; an `Err` there is a
+  fault, its text not read).
 
 Witnesses: `provider_entry_tests.rs` (each real client against a local mock
-server, a bundle of an unproven ancestor and its child) and
+server, a bundle of an unproven ancestor and its child),
 `tests/bundle_provider_tests.rs` (the receive door through `Services` in
-Arcade mode).
+Arcade mode) and `tests/batch_member_read_tests.rs` (Arcade's member reads
+through the provider and the create door).
 
 ## The already-known answers
 
@@ -689,7 +707,7 @@ conflict and a script or policy failure stay refusals.
 
 | Provider | The answer for a transaction it already holds | Classed |
 |----------|-----------------------------------------------|---------|
-| Arcade | `POST /tx` 2xx with the current word (`SEEN_ON_NETWORK`, `MINED`, ...); `POST /txs` 202 counts it in `duplicates` | `/tx`: a take under the named txid; `/txs`: no entry (above) |
+| Arcade | `POST /tx` 2xx with the current word (`SEEN_ON_NETWORK`, `MINED`, ...); `POST /txs` 202 counts it in `duplicates` | `/tx`: a take under the named txid; `/txs`: the member's own status read (above) |
 | Classic ARC | `POST /v1/tx` 200 with the current word | a take |
 | WhatsOnChain | non-2xx, body `unexpected response code 500: Transaction already in the mempool`; the node's `257: txn-already-known`; `Transaction already in block chain` | a take (`data` `already-in-mempool` or `already-known`), read after `mempool-conflict` (double spend) and `Missing inputs` (orphan) |
 | Bitails | 201 with `[{"error":{"code":-27,"message":"already-in-mempool"}}]`, the code a JSON number or a string | a take (`data` `already-in-mempool`); `-25` a double spend or an orphan by its message |
@@ -758,7 +776,8 @@ when one is attached (`WalletServices::set_broadcast_memory`; the `Wallet`, the 
   has no row (a `handed` row refreshes), every ladder word replaces it, and it is neither a take
   nor network evidence, so the seen set (`seen_set_from_records`: `seen` and `mined` alone, as
   before) leaves no bytes out on it, as it leaves none out on `accepted`. Arcade's accepted `/txs`
-  batch names no transaction, so each member is `handed`; a classic ARC package records the subject
+  batch names no transaction, so a member is `accepted` only from its own
+  status read's accepting entry and `handed` otherwise; a classic ARC package records the subject
   its answer names `accepted` and the package's other transactions `handed`. Witnesses:
   `tests/memory_word_tests.rs`, `tests/broadcast_memory_tests.rs`. SSE/webhook seen reports record `seen` for
   the reporting plane; proofs record `mined` for `network` (counts for every provider).
