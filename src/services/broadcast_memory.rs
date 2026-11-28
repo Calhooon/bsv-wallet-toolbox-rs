@@ -416,6 +416,18 @@ pub fn oldest_stale_ancestor(
 /// Implementations must be cheap to read: the broadcast path issues one
 /// record query per provider it actually tries (usually one) and one
 /// preference read per broadcast.
+///
+/// Besides the ladder's words ([`BroadcastStatus`]) the memory holds one
+/// word that is no rung: [`BROADCAST_STATUS_HANDED`], written for a
+/// transaction a provider was handed in a post it took when the answer
+/// carried no accepting entry naming it. It is written only where the
+/// pair has no row; a `handed` row is refreshed (its `seen_at`); no ladder
+/// word is ever replaced by it, and every ladder word replaces it. It is
+/// not a take and not network evidence. A host's own memory must accept
+/// the word through [`BroadcastMemory::record_broadcast_status`] (and
+/// `record_broadcast_status_many`) with those rules; one that refuses it
+/// loses no take, but holds no record that the bytes went to that
+/// provider.
 #[async_trait]
 pub trait BroadcastMemory: Send + Sync {
     /// Every row for `txids` recorded under `provider` or under the network
