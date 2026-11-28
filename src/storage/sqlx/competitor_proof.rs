@@ -252,10 +252,14 @@ pub(crate) async fn checked_spenders_on(
         .collect())
 }
 
-/// Do `competitor`'s stored bytes, hashing to its txid, spend `outpoint`?
-/// Bytes that do not hash to it are no competitor's.
+/// Do `competitor`'s stored bytes, hashing to its txid, spend `outpoint`,
+/// as a transaction its stored path can prove? Bytes that do not hash to
+/// it are no competitor's, and a stored proof row of a transaction exactly
+/// 64 bytes long is no proof (BRC-237, `proof_leaf::path_can_prove`): it
+/// is neither a standing competitor nor a recorded spender.
 fn spends(competitor: &str, competitor_raw: &[u8], outpoint: &(String, u32)) -> bool {
-    outpoints_of(competitor, competitor_raw).contains(outpoint)
+    crate::proof_leaf::path_can_prove(competitor_raw)
+        && outpoints_of(competitor, competitor_raw).contains(outpoint)
 }
 
 impl CompetitorCheck {
@@ -692,4 +696,28 @@ async fn note_take_refused(
         }),
     )
     .await
+}
+
+#[cfg(test)]
+mod proof_leaf_witnesses {
+    use super::spends;
+    use crate::proof_leaf::{tx_of_len, txid_of};
+
+    /// The one test both lookups of a stored competitor share (the take
+    /// guard's and the recorded spender's): the outpoint the fixture's one
+    /// input names.
+    fn stored_competitor_spends(len: usize) -> bool {
+        let raw = tx_of_len(len, 0x6e);
+        spends(&txid_of(&raw), &raw, &("6e".repeat(32), 0))
+    }
+
+    #[test]
+    fn a_stored_64_byte_competitor_does_not_stand() {
+        assert!(!stored_competitor_spends(64));
+    }
+
+    #[test]
+    fn a_stored_65_byte_competitor_stands() {
+        assert!(stored_competitor_spends(65));
+    }
 }

@@ -1158,6 +1158,12 @@ async fn a_raw_tx_both_explorers_lack_is_not_found() {
 /// A transaction with one input, spending `source_txid:source_vout`: its
 /// txid and its bytes in hex.
 pub(super) fn a_spender_of(source_txid: &str, source_vout: u32) -> (String, String) {
+    a_spender_locked(source_txid, source_vout, "51")
+}
+
+/// [`a_spender_of`] whose output is locked by `lock`: 61 bytes and the
+/// lock's.
+fn a_spender_locked(source_txid: &str, source_vout: u32, lock: &str) -> (String, String) {
     use bsv_rs::script::{LockingScript, UnlockingScript};
     use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
     let mut tx = Transaction::new();
@@ -1168,7 +1174,7 @@ pub(super) fn a_spender_of(source_txid: &str, source_vout: u32) -> (String, Stri
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
         satoshis: Some(900),
-        locking_script: LockingScript::from_hex("51").unwrap(),
+        locking_script: LockingScript::from_hex(lock).unwrap(),
         change: false,
     });
     (tx.id(), tx.to_hex())
@@ -1208,6 +1214,14 @@ struct SpendFixtures {
 }
 
 async fn spend_scene(scene: SpendScene) -> SpendFixtures {
+    let spender = scene
+        .spender_spends
+        .map(|(txid, vout)| a_spender_of(txid, vout));
+    spend_scene_of(scene, spender).await
+}
+
+/// [`spend_scene`] with the named spender's txid and bytes given.
+async fn spend_scene_of(scene: SpendScene, spender: Option<(String, String)>) -> SpendFixtures {
     let mut woc = crate::services::mock_server().await;
     let mut bitails = crate::services::mock_server().await;
     let mut ct = crate::services::mock_server().await;
@@ -1225,9 +1239,8 @@ async fn spend_scene(scene: SpendScene) -> SpendFixtures {
         error: None,
         notes: vec![],
     };
-    let spent_route = match scene.spender_spends {
-        Some((source_txid, source_vout)) => {
-            let (spender, spender_hex) = a_spender_of(source_txid, source_vout);
+    let spent_route = match spender {
+        Some((spender, spender_hex)) => {
             mocks.push(
                 woc.mock("GET", format!("/tx/{}/hex", spender).as_str())
                     .with_status(200)
@@ -1390,6 +1403,54 @@ async fn the_spenders_bytes_and_its_proof_are_a_spend() {
     let answer = f.services.is_utxo(UTXO_TXID, 0, UTXO_SCRIPT).await;
     assert_eq!(answer, UtxoVerdict::Spent);
     f.spent_route.assert_async().await;
+}
+
+/// The same scene for a spender of exactly 64 bytes, and one of 65: the
+/// verdict, and whether the bundle `get_beef` builds of it carries a path.
+async fn spender_of_len(len: usize) -> (UtxoVerdict, bool, bool) {
+    let lock = format!("51{}", "61".repeat(len - 62));
+    let (spender, hex) = a_spender_locked(UTXO_TXID, 0, &lock);
+    assert_eq!(hex.len() / 2, len);
+    let f = spend_scene_of(
+        SpendScene {
+            woc_unspent: Says::NotListed,
+            bitails_unspent: Says::NotListed,
+            spender_spends: Some((UTXO_TXID, 0)),
+            proven: true,
+            header_service: true,
+        },
+        Some((spender.clone(), hex)),
+    )
+    .await;
+    let verdict = f.services.is_utxo(UTXO_TXID, 0, UTXO_SCRIPT).await;
+    let served = f
+        .services
+        .get_beef(&spender, &[UTXO_TXID.to_string()])
+        .await
+        .unwrap();
+    let beef = bsv_rs::transaction::Beef::from_binary(&served.beef.unwrap()).unwrap();
+    let carries = beef
+        .find_txid(crate::tid(&spender))
+        .unwrap()
+        .bump_index()
+        .is_some();
+    (verdict, served.has_proof, carries)
+}
+
+/// A path the header service bears out proves no spender of exactly 64
+/// bytes (BRC-237): it is bound by its bytes, a hint, and the bundle built
+/// of it carries no path.
+#[tokio::test]
+async fn a_64_byte_spender_is_bound_and_never_proven() {
+    assert_eq!(
+        spender_of_len(64).await,
+        (UtxoVerdict::SpentHint, false, false)
+    );
+}
+
+#[tokio::test]
+async fn a_65_byte_spender_is_proven_by_its_path() {
+    assert_eq!(spender_of_len(65).await, (UtxoVerdict::Spent, true, true));
 }
 
 /// With no header service no proof can be checked, so nothing is `Spent`;
