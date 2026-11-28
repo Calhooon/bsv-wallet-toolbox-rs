@@ -79,8 +79,28 @@ pub(crate) async fn forget_root_check_on(conn: &mut SqliteConnection, txid: &str
     Ok(())
 }
 
+/// Does the stored proof row of `txid` hold bytes that no merkle path
+/// proves (exactly 64 long: BRC-237, `crate::proof_leaf::path_can_prove`)?
+/// One read of the length of `proven_txs.raw_tx`. A row whose bytes are
+/// not held (NULL, or no row) answers no: it is judged as this line judges
+/// it.
+pub(crate) async fn stored_proof_unprovable_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<bool> {
+    let len: Option<i64> = sqlx::query_scalar(
+        "SELECT length(raw_tx) FROM proven_txs WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1",
+    )
+    .bind(txid)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(len == Some(crate::proof_leaf::UNPROVABLE_TX_LEN as i64))
+}
+
 /// Is the stored proof `merkle_path` for `txid` a checked one? A path whose
-/// root cannot be computed is never checked.
+/// root cannot be computed is never checked, nor is the proof row of a
+/// transaction of exactly 64 bytes, whatever record it carries
+/// ([`stored_proof_unprovable_on`]): no path proves it.
 pub(crate) async fn stored_proof_checked_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -89,6 +109,9 @@ pub(crate) async fn stored_proof_checked_on(
     let Ok(root) = merkle_path.compute_root(Some(txid)) else {
         return Ok(false);
     };
+    if stored_proof_unprovable_on(&mut *conn, txid).await? {
+        return Ok(false);
+    }
     root_checked_on(conn, txid, merkle_path.block_height, &root).await
 }
 
@@ -103,8 +126,10 @@ pub(crate) enum ReadCheck {
     /// The tracker refuted the root. With a `writer` the row was demoted;
     /// with none the caller demotes it.
     Demoted,
-    /// No tracker, a tracker fault, or a root that does not compute: the
-    /// row is left as it was, unchecked, for the next read.
+    /// No tracker, a tracker fault, a root that does not compute, or a
+    /// proof row of a transaction of exactly 64 bytes (no path proves it,
+    /// BRC-237; nothing is asked and no record is written): the row is
+    /// left as it was, unchecked, for the next read.
     Undecided,
 }
 
@@ -141,6 +166,11 @@ pub(crate) async fn check_unchecked_stored_proof_on(
     txid: &str,
     merkle_path: &MerklePath,
 ) -> Result<ReadCheck> {
+    // A row whose bytes are 64 long is not a checked proof and is never
+    // made one (BRC-237): no tracker asked, no record, no demotion.
+    if stored_proof_unprovable_on(&mut *conn, txid).await? {
+        return Ok(ReadCheck::Undecided);
+    }
     if stored_proof_checked_on(&mut *conn, txid, merkle_path).await? {
         return Ok(ReadCheck::AlreadyChecked);
     }

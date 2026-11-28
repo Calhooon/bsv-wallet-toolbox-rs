@@ -211,6 +211,14 @@ impl StorageSqlx {
                         if path.compute_root(Some(&txid)).is_err() {
                             continue;
                         }
+                        // A proof row of a transaction of exactly 64 bytes
+                        // never leaves the candidates either (no path
+                        // proves it, BRC-237): it takes no place.
+                        if super::proof_root_checks::stored_proof_unprovable_on(&mut conn, &txid)
+                            .await?
+                        {
+                            continue;
+                        }
                         if kind == "linked"
                             && stored_proof_checked_on(&mut conn, &txid, &path).await?
                         {
