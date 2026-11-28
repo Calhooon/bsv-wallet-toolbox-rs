@@ -1014,8 +1014,26 @@ pub struct BitailsBroadcastResult {
 
 #[derive(Debug, Deserialize)]
 struct BitailsBroadcastError {
+    /// The node's error code, as text: the answer carries it as a JSON
+    /// number (`-27`) or as a string (`"-27"`), and both are read.
+    #[serde(deserialize_with = "code_as_text")]
     code: String,
+    #[serde(default)]
     message: String,
+}
+
+/// A broadcast error's `code`, a JSON number or a string, as text.
+fn code_as_text<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(code) => Ok(code),
+        serde_json::Value::Number(code) => Ok(code.to_string()),
+        other => Err(serde::de::Error::custom(format!(
+            "a broadcast error code that is neither a number nor a string: {other}"
+        ))),
+    }
 }
 
 #[cfg(feature = "break-glass-script-history")]

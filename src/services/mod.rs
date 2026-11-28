@@ -34,6 +34,8 @@
 //! let result = services.post_beef(&beef_bytes, &["txid..."]).await?;
 //! ```
 
+#[cfg(test)]
+mod already_known_tests;
 pub mod broadcast_memory;
 pub mod cadence;
 pub mod collection;
