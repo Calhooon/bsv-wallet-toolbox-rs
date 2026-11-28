@@ -136,6 +136,22 @@ impl StorageSqlx {
 
         // 3. Fix mismatches
         for (tx_id, txid, tx_status, req_status, proven_tx_id) in &mismatches {
+            // A request's `completed` word proves a txid alone. The row is
+            // completed only beside a proof this store checked for the
+            // transaction's own bytes (`CheckedProof::read_on`, the rule of
+            // `proof_leaf`, BRC-237); otherwise it stays as it is.
+            let checked = match proven_tx_id {
+                Some(id) => {
+                    let mut conn = self.pool().acquire().await?;
+                    super::super::proof_completion::CheckedProof::read_on(&mut conn, txid, *id)
+                        .await?
+                        .is_some()
+                }
+                None => false,
+            };
+            if tx_status == "unproven" && req_status == "completed" && !checked {
+                continue;
+            }
             if tx_status == "unproven" && req_status == "completed" {
                 // Transaction should be completed since proof exists
                 sqlx::query("UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE transaction_id = ?")
@@ -152,7 +168,7 @@ impl StorageSqlx {
                 && (req_status == "completed" || req_status == "unmined")
             {
                 // Transaction was sent; update status
-                let new_status = if req_status == "completed" && proven_tx_id.is_some() {
+                let new_status = if req_status == "completed" && checked {
                     "completed"
                 } else {
                     "unproven"
@@ -161,7 +177,7 @@ impl StorageSqlx {
                     "UPDATE transactions SET status = ?, proven_tx_id = ?, updated_at = ? WHERE transaction_id = ?",
                 )
                 .bind(new_status)
-                .bind(proven_tx_id)
+                .bind(proven_tx_id.filter(|_| checked || req_status != "completed"))
                 .bind(chrono::Utc::now())
                 .bind(tx_id)
                 .execute(&mut *self.writer_conn().await?)
