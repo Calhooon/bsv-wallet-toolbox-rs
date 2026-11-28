@@ -232,3 +232,43 @@ async fn the_65_byte_twins_rows_in_two_chunks_are_stored_as_before() {
         ("completed".into(), false, "completed".into(), false, 1)
     );
 }
+
+/// A chunk of one peer's proof row of a transaction of `len` bytes whose
+/// bytes do not hash to its txid (every other field as an honest row's),
+/// applied to a store whose services hold the block: the answer and the
+/// proof rows the store then holds.
+async fn sync_bytes_not_hashing(len: usize) -> (String, i64) {
+    let (mut p, header) = mined(len);
+    p.raw_tx = sixty_four::tx_of_len(len, 0x52);
+    let services = MockWalletServices::builder().roots_valid(true).build();
+    services.set_header_for_height(header);
+    let s = store(DST).await;
+    s.set_services(Arc::new(services));
+    s.find_or_insert_user(ALICE).await.unwrap();
+    let mut chunk = chunk_for(ALICE);
+    chunk.proven_txs = Some(vec![p.clone()]);
+    let answer = match s.process_sync_chunk(args_for(ALICE), chunk).await {
+        Ok(_) => "ok".to_string(),
+        Err(e) => e.to_string(),
+    };
+    let proofs = count(
+        &s,
+        &format!("SELECT COUNT(*) FROM proven_txs WHERE txid = '{}'", p.txid),
+    )
+    .await;
+    println!("bytes not hashing to the txid, {len} bytes: {answer:?}, proof rows {proofs}");
+    (answer, proofs)
+}
+
+#[tokio::test]
+async fn a_peers_proof_row_whose_bytes_do_not_hash_to_its_txid_is_refused_at_every_length() {
+    let twin = sync_bytes_not_hashing(65).await;
+    let sixty_four = sync_bytes_not_hashing(64).await;
+    for (len, (answer, proofs)) in [(65, twin), (64, sixty_four)] {
+        assert!(
+            answer.contains("raw transaction hash does not match txid"),
+            "{len} bytes: {answer}"
+        );
+        assert_eq!(proofs, 0, "{len} bytes");
+    }
+}

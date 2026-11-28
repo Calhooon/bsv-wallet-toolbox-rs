@@ -361,12 +361,15 @@ pub(super) async fn preflight(
 ) -> Result<ProofDecisions> {
     // A peer's proof row for a transaction of exactly 64 bytes is not
     // stored (BRC-237, `crate::proof_leaf`): no path proves such a
-    // transaction. It is left out of the chunk before any check, so the
-    // chunk's rows that name it are applied as rows whose proof this store
-    // does not hold (their link stored empty).
+    // transaction. A row whose bytes hash to its txid is left out of the
+    // chunk before any other check, so the chunk's rows that name it are
+    // applied as rows whose proof this store does not hold (their link
+    // stored empty); a row whose bytes do not is kept for the checks below,
+    // which answer it as they answer such a row of any length.
     let mut unprovable = HashSet::new();
     proofs.retain(|p| {
-        let provable = crate::proof_leaf::path_can_prove(&p.raw_tx);
+        let provable = crate::proof_leaf::path_can_prove(&p.raw_tx)
+            || !hash_hex(&p.raw_tx).eq_ignore_ascii_case(&p.txid);
         if !provable {
             unprovable.insert(p.txid.to_ascii_lowercase());
             tracing::warn!(
