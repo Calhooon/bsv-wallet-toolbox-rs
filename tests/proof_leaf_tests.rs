@@ -160,3 +160,55 @@ async fn the_funnel_stores_and_re_anchors_the_65_byte_twin_as_today() {
     let (_, proofs, height, _) = pushed(65, true).await;
     assert_eq!((proofs, height), (1, Some(i64::from(HEIGHT + 1))));
 }
+
+/// The status review over a stored proof row of a transaction of `len`
+/// bytes that was never checked (stored before migration 005, or merged by
+/// a sync), its request `completed` and linked to it, its transaction
+/// `unproven`, the store's tracker confirming every root; with `recorded`
+/// the row also carries a root-check record (written before this rule).
+async fn review(len: usize, recorded: bool) -> (i64, i64, Option<String>, Option<String>, String) {
+    let raw = tx_of_len(len, 0x33);
+    let txid = txid_of(&raw);
+    let s = store(std::sync::Arc::new(MockWalletServices::new())).await;
+    transaction_row(&s, &raw, "unproven").await;
+    request_row(&s, &raw, "completed").await;
+    let proof = proof_row(&s, &raw).await;
+    exec(
+        &s,
+        &format!("UPDATE proven_tx_reqs SET proven_tx_id = {proof}"),
+    )
+    .await;
+    if recorded {
+        exec(&s, &format!("INSERT INTO proof_root_checks (txid,height,merkle_root,checked_at) VALUES ('{txid}',{HEIGHT},'{txid}',datetime('now'))")).await;
+    }
+    s.review_status().await.unwrap();
+    let held = held(&s, &txid).await;
+    println!("review, {len} bytes, recorded {recorded}: {held:?}");
+    held
+}
+
+/// ITEM 4: a stored proof row of a 64-byte transaction is not a checked
+/// proof: the read check asks nothing and writes no record, and nothing
+/// completes on it.
+#[tokio::test]
+async fn the_review_takes_no_stored_proof_of_a_64_byte_transaction_as_checked() {
+    let (proofs, checks, tx, _, _) = review(64, false).await;
+    assert_eq!((proofs, checks), (1, 0), "no root-check record written");
+    assert_eq!(tx.as_deref(), Some("unproven"));
+    let (_, checks, tx, _, _) = review(64, true).await;
+    assert_eq!(checks, 1);
+    assert_eq!(
+        tx.as_deref(),
+        Some("unproven"),
+        "a record does not make it checked"
+    );
+}
+
+#[tokio::test]
+async fn the_review_completes_the_65_byte_twin_as_today() {
+    let (proofs, checks, tx, _, _) = review(65, false).await;
+    assert_eq!((proofs, checks), (1, 1));
+    assert_eq!(tx.as_deref(), Some("completed"));
+    let (_, _, tx, _, _) = review(65, true).await;
+    assert_eq!(tx.as_deref(), Some("completed"));
+}
