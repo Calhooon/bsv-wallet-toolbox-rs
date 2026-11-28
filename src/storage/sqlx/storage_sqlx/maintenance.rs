@@ -134,54 +134,66 @@ impl StorageSqlx {
                 .fetch_all(self.pool())
                 .await?;
 
-        // 3. Fix mismatches
+        // 3. Fix mismatches, each in one write transaction: the checked
+        // proof is read inside it, on the write that completes
+        // (`CheckedProof::read_on`), and the row is moved only from the
+        // status it was read in.
+        let mut fixed = 0usize;
         for (tx_id, txid, tx_status, req_status, proven_tx_id) in &mismatches {
+            if !(tx_status == "unproven" && req_status == "completed"
+                || tx_status == "sending" && (req_status == "completed" || req_status == "unmined"))
+            {
+                continue;
+            }
+            let mut wtx = self.write_tx().await?;
             // A request's `completed` word proves a txid alone. The row is
             // completed only beside a proof this store checked for the
             // transaction's own bytes (`CheckedProof::read_on`, the rule of
             // `proof_leaf`, BRC-237); otherwise it stays as it is.
             let checked = match proven_tx_id {
                 Some(id) => {
-                    let mut conn = self.pool().acquire().await?;
-                    super::super::proof_completion::CheckedProof::read_on(&mut conn, txid, *id)
+                    super::super::proof_completion::CheckedProof::read_on(&mut wtx, txid, *id)
                         .await?
                         .is_some()
                 }
                 None => false,
             };
-            if tx_status == "unproven" && req_status == "completed" && !checked {
+            let (new_status, link) = if tx_status == "unproven" {
+                if !checked {
+                    continue;
+                }
+                ("completed", *proven_tx_id)
+            } else if req_status == "completed" && checked {
+                ("completed", *proven_tx_id)
+            } else {
+                (
+                    "unproven",
+                    proven_tx_id.filter(|_| checked || req_status != "completed"),
+                )
+            };
+            let moved = sqlx::query(
+                "UPDATE transactions SET status = ?, proven_tx_id = ?, updated_at = ? \
+                 WHERE transaction_id = ? AND status = ?",
+            )
+            .bind(new_status)
+            .bind(link)
+            .bind(chrono::Utc::now())
+            .bind(tx_id)
+            .bind(tx_status)
+            .execute(&mut *wtx)
+            .await?
+            .rows_affected();
+            commit(wtx).await?;
+            if moved == 0 {
                 continue;
             }
-            if tx_status == "unproven" && req_status == "completed" {
-                // Transaction should be completed since proof exists
-                sqlx::query("UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE transaction_id = ?")
-                    .bind(proven_tx_id)
-                    .bind(chrono::Utc::now())
-                    .bind(tx_id)
-                    .execute(&mut *self.writer_conn().await?)
-                    .await?;
+            fixed += 1;
+            if tx_status == "unproven" {
                 log.push_str(&format!(
                     "Fixed tx {}: unproven -> completed (proof exists).\n",
                     txid
                 ));
-            } else if tx_status == "sending"
-                && (req_status == "completed" || req_status == "unmined")
-            {
-                // Transaction was sent; update status
-                let new_status = if req_status == "completed" && checked {
-                    "completed"
-                } else {
-                    "unproven"
-                };
-                sqlx::query(
-                    "UPDATE transactions SET status = ?, proven_tx_id = ?, updated_at = ? WHERE transaction_id = ?",
-                )
-                .bind(new_status)
-                .bind(proven_tx_id.filter(|_| checked || req_status != "completed"))
-                .bind(chrono::Utc::now())
-                .bind(tx_id)
-                .execute(&mut *self.writer_conn().await?)
-                .await?;
+            } else {
                 log.push_str(&format!(
                     "Fixed tx {}: sending -> {} (req={}).\n",
                     txid, new_status, req_status
@@ -189,8 +201,8 @@ impl StorageSqlx {
             }
         }
 
-        if !mismatches.is_empty() {
-            log.push_str(&format!("Fixed {} status mismatches.\n", mismatches.len()));
+        if fixed > 0 {
+            log.push_str(&format!("Fixed {} status mismatches.\n", fixed));
         }
 
         if log.is_empty() {
