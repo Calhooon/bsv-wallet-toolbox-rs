@@ -69,6 +69,7 @@ use crate::wallet::label;
 #[cfg(test)]
 mod beef_site_bytes_tests;
 mod locked_inputs;
+mod migration_list;
 mod monitor_state;
 mod poisoned_chain;
 mod process_action;

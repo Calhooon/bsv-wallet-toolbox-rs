@@ -13,6 +13,10 @@ pub(crate) const MIGRATION_009_BROADCAST_MEMORY_HANDED_SQL: &str =
 /// Name of migration 009, as `StorageSqlx::migrate` reports it.
 pub(crate) const MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME: &str = "009_broadcast_memory_handed";
 
+/// Short name of [`MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME`].
+#[cfg(test)]
+pub(crate) const MIGRATION_009_NAME: &str = MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME;
+
 /// The done-marker's `monitor_state` key: present once the pass has run.
 pub(crate) const MONITOR_STATE_KEY_HANDED_PASS: &str = "broadcast_memory_handed_pass";
 
