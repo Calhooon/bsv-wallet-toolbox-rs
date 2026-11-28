@@ -1981,6 +1981,10 @@ impl WalletServices for Services {
     /// So with no header service configured no proof is fetched and none
     /// is returned: the answer is `merkle_path: None` with a fault note
     /// ("could not look"), never an unchecked proof and never "not mined".
+    ///
+    /// It proves a txid alone (no bytes are read here): its answer makes
+    /// nothing proven until the proof-row funnel or a caller holding the
+    /// bytes applies the rule of proof (BRC-237, `crate::proof_leaf`).
     async fn get_merkle_path(&self, txid: &str, use_next: bool) -> Result<GetMerklePathResult> {
         if self.chaintracks.is_none() {
             let error = "no header service configured (chaintracks_url): a merkle proof cannot be checked, so none is fetched or returned";

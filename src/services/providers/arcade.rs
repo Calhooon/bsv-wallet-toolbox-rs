@@ -836,6 +836,8 @@ impl Arcade {
         // trust) and handed on as the header's merkle root so the caller
         // stores the real value instead of a zero placeholder; the caller
         // validates it against its own headers before latching anything.
+        // It proves a txid alone: the bytes are bound where the proof is
+        // stored (the proof-row funnel, BRC-237).
         let merkle_root = match bump.compute_root(Some(txid)) {
             Ok(root) => root,
             Err(e) => {

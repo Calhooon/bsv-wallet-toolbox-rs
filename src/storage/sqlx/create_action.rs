@@ -1283,6 +1283,11 @@ async fn plan_change(
 /// root, or a tracker fault, fails the call with the error the assembly's
 /// own verification gives. Bytes that do not parse, or a bump whose root
 /// does not compute, are left to the assembly to refuse.
+///
+/// It proves a root alone (no transaction is named) and writes no proof
+/// row: an entry's proof is judged by the assembly's verification, and a
+/// proof this store keeps passes the proof-row funnel, which stores none
+/// for a transaction of exactly 64 bytes (BRC-237).
 async fn confirm_caller_beef_roots(
     tracker: Option<&dyn ChainTracker>,
     input_beef: Option<&[u8]>,

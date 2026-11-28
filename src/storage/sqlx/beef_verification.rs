@@ -85,6 +85,13 @@ pub async fn verify_beef_merkle_proofs(
 ///
 /// This is a convenience function for verifying a specific txid within a BEEF.
 ///
+/// It proves a txid alone: the root the BEEF's path computes for `txid`,
+/// read against `chain_tracker`. It does not read the entry's bytes, so it
+/// does not apply the rule that a transaction of exactly 64 bytes is never
+/// taken as proven by a path (BRC-237); nothing in this crate calls it,
+/// and every proof this crate stores or attaches is bound to its bytes by
+/// the proof-row funnel and the stored-proof read check.
+///
 /// # Arguments
 ///
 /// * `beef` - The BEEF containing the transaction
