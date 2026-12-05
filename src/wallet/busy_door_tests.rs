@@ -102,7 +102,10 @@ pub(super) async fn fund_tagged(
         .await
         .unwrap();
     let mut parent = Transaction::new();
-    let mut input = TransactionInput::new(format!("{tag:064x}"), 0xffff_ffff);
+    let mut input = TransactionInput::new(
+        bsv_rs::Txid::from_hex(&format!("{tag:064x}")).unwrap(),
+        0xffff_ffff,
+    );
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     parent.inputs_mut().push(input);
     parent.outputs_mut().push(TransactionOutput {
@@ -113,7 +116,7 @@ pub(super) async fn fund_tagged(
     let txid = parent.id();
     let raw = parent.to_binary();
     let height = above_genesis(wallet, tag);
-    let bump = MerklePath::from_coinbase_txid(&txid, height);
+    let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
     let now = Utc::now();
     sqlx::query(
         "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at) \
@@ -253,7 +256,8 @@ async fn abort_action_on_a_busy_store_is_wallet_busy() {
 async fn internalize_action_on_a_busy_store_is_wallet_busy() {
     let (_dir, wallet) = wallet().await;
     let mut parent = Transaction::new();
-    let mut parent_input = TransactionInput::new("11".repeat(32), 0);
+    let mut parent_input =
+        TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
     parent_input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     parent.inputs_mut().push(parent_input);
     parent.outputs_mut().push(TransactionOutput {
@@ -263,7 +267,7 @@ async fn internalize_action_on_a_busy_store_is_wallet_busy() {
     });
     let parent_txid = parent.id();
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(parent_txid.clone(), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent_txid.clone()).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -274,10 +278,15 @@ async fn internalize_action_on_a_busy_store_is_wallet_busy() {
     let txid = tx.id();
     let mut beef = Beef::new();
     let proof_height = above_genesis(&wallet, 0);
-    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(&parent_txid, proof_height));
+    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
+        proof_height,
+    ));
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_transaction(tx);
-    let atomic = beef.to_binary_atomic(&txid).unwrap();
+    let atomic = beef
+        .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+        .unwrap();
 
     let held = wallet.storage().write_tx().await.unwrap();
     let result = wallet
@@ -398,7 +407,7 @@ async fn action_and_coin(
 /// A pending transaction under `reference`: one input, one output.
 async fn pending(wallet: &Wallet<StorageSqlx, MockWalletServices>, reference: &str, tag: &str) {
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(tag.repeat(32), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&tag.repeat(32)).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -693,7 +702,10 @@ async fn a_busy_status_write_after_the_broadcast_is_logged_and_healed_by_send_wa
         .create_action(labelled_payment(false), Some(ORIGINATOR))
         .await
         .expect("the transaction is on the network: the call succeeds");
-    let txid = hex::encode(result.txid.expect("the answer carries the txid"));
+    let txid = result
+        .txid
+        .expect("the answer carries the txid")
+        .to_string();
     assert!(result.tx.is_some());
 
     let marked = logs
@@ -782,7 +794,10 @@ async fn a_busy_status_write_after_a_sign_action_broadcast_is_its_success() {
         )
         .await
         .expect("the transaction is on the network: the call succeeds");
-    let txid = hex::encode(signed.txid.expect("the answer carries the txid"));
+    let txid = signed
+        .txid
+        .expect("the answer carries the txid")
+        .to_string();
     assert!(logs
         .lock()
         .unwrap()
@@ -1074,7 +1089,8 @@ async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_s
         .storage()
         .set_services(std::sync::Arc::new(MockWalletServices::new()));
     let mut parent = Transaction::new();
-    let mut parent_input = TransactionInput::new("33".repeat(32), 0);
+    let mut parent_input =
+        TransactionInput::new(bsv_rs::Txid::from_hex(&"33".repeat(32)).unwrap(), 0);
     parent_input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     parent.inputs_mut().push(parent_input);
     parent.outputs_mut().push(TransactionOutput {
@@ -1084,7 +1100,7 @@ async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_s
     });
     let parent_txid = parent.id();
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(parent_txid.clone(), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent_txid.clone()).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -1095,10 +1111,15 @@ async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_s
     let txid = tx.id();
     let mut beef = Beef::new();
     let parent_height = above_genesis(&wallet, 1);
-    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(&parent_txid, parent_height));
+    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
+        parent_height,
+    ));
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_transaction(tx);
-    let atomic = beef.to_binary_atomic(&txid).unwrap();
+    let atomic = beef
+        .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+        .unwrap();
 
     let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let _capture = tracing::subscriber::set_default(LogCapture(logs.clone()));

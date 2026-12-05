@@ -493,9 +493,9 @@ mod tests {
     fn review_actions_is_wallet_review_actions_with_its_results() {
         let refusal =
             bsv_rs::wallet::ReviewActionsRefusal::new(vec![bsv_rs::wallet::ReviewActionResult {
-                txid: [0; 32],
+                txid: Some(bsv_rs::Txid::from_display_bytes([0; 32])),
                 status: bsv_rs::wallet::ReviewActionResultStatus::DoubleSpend,
-                competing_txs: Some(vec![[7; 32]]),
+                competing_txs: Some(vec![bsv_rs::Txid::from_display_bytes([7; 32])]),
                 competing_beef: None,
             }]);
         let error = Error::ReviewActions(Box::new(refusal.clone()));

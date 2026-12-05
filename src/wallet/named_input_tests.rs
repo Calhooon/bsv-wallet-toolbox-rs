@@ -49,10 +49,7 @@ impl NamedInputScene {
     ) -> CreateActionInput {
         CreateActionInput {
             outpoint: Outpoint {
-                txid: hex::decode(&self.input.source_txid)
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
+                txid: bsv_rs::Txid::from_hex(&self.input.source_txid).unwrap(),
                 vout: self.input.source_vout,
             },
             unlocking_script: script,
@@ -100,7 +97,7 @@ pub(super) async fn named_input_scene() -> NamedInputScene {
         .create_action(payment(1_000), Some(ORIGINATOR))
         .await
         .unwrap();
-    let txid = hex::encode(made.txid.unwrap());
+    let txid = made.txid.unwrap().to_string();
     let (output_id, vout, satoshis, lock, prefix, suffix): (
         i64,
         u32,
@@ -263,7 +260,7 @@ async fn create_action_refuses_zero_caller_unlocking_script_length() {
 
 pub(super) fn subject(beef: &[u8]) -> Transaction {
     let beef = Beef::from_binary(beef).unwrap();
-    beef.find_txid(beef.atomic_txid.as_deref().unwrap())
+    beef.find_txid(beef.atomic_txid.unwrap())
         .unwrap()
         .tx()
         .unwrap()
@@ -554,7 +551,7 @@ pub(super) fn script_for_create_action(scene: &NamedInputScene) -> Vec<u8> {
     let key = named_key(scene);
     let mut draft = Transaction::new();
     draft.inputs_mut().push(TransactionInput::new(
-        scene.input.source_txid.clone(),
+        bsv_rs::Txid::from_hex(&scene.input.source_txid.clone()).unwrap(),
         scene.input.source_vout,
     ));
     let raw = draft.to_binary();

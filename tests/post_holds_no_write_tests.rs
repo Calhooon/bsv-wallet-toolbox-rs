@@ -416,7 +416,7 @@ async fn sign_action_post_holds_no_write() {
             )
             .await
             .expect("signed");
-        let txid = hex::encode(signed.txid.expect("the txid"));
+        let txid = signed.txid.expect("the txid").to_string();
         let reading = format!(
             "{} sendWith [{}]",
             words(&s.store, &txid).await,

@@ -1163,7 +1163,10 @@ pub(super) fn a_spender_of(source_txid: &str, source_vout: u32) -> (String, Stri
     let mut tx = Transaction::new();
     tx.set_version(1);
     tx.set_lock_time(0);
-    let mut input = TransactionInput::new(source_txid.to_string(), source_vout);
+    let mut input = TransactionInput::new(
+        bsv_rs::Txid::from_hex(&source_txid.to_string()).unwrap(),
+        source_vout,
+    );
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -1236,13 +1239,18 @@ async fn spend_scene(scene: SpendScene) -> SpendFixtures {
                     .await,
             );
             if scene.proven {
-                let bump =
-                    bsv_rs::transaction::MerklePath::from_coinbase_txid(&spender, SPEND_HEIGHT);
-                let root = bump.compute_root(Some(&spender)).unwrap();
+                let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+                    bsv_rs::Txid::from_hex(&spender).unwrap(),
+                    SPEND_HEIGHT,
+                );
+                let root = bump
+                    .compute_root(Some(bsv_rs::Txid::from_hex(&spender).unwrap()))
+                    .unwrap()
+                    .to_string();
                 let header = BlockHeader {
                     version: 1,
                     previous_hash: "0".repeat(64),
-                    merkle_root: root.clone(),
+                    merkle_root: root.clone().to_string(),
                     time: 1700000000,
                     bits: 486604799,
                     nonce: 12345,
@@ -1733,8 +1741,14 @@ async fn named_spender_pass(
         bitails_bytes.create_async().await,
     ];
 
-    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(&spender, SPEND_HEIGHT);
-    let root = bump.compute_root(Some(&spender)).unwrap();
+    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&spender).unwrap(),
+        SPEND_HEIGHT,
+    );
+    let root = bump
+        .compute_root(Some(bsv_rs::Txid::from_hex(&spender).unwrap()))
+        .unwrap()
+        .to_string();
     let header_asks = match scene {
         NamedSpender::BoundHeaderServiceFaults => 1,
         _ => 0,
@@ -1764,7 +1778,7 @@ async fn named_spender_pass(
             header: Some(BlockHeader {
                 version: 1,
                 previous_hash: "0".repeat(64),
-                merkle_root: root,
+                merkle_root: root.to_string(),
                 time: 1700000000,
                 bits: 486604799,
                 nonce: 12345,

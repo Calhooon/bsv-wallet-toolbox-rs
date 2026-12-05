@@ -96,7 +96,9 @@ async fn internalize_reads_the_stored_network_before_writing_received_outputs() 
     let bump = beef.merge_bump(proof(&parent, height));
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_transaction(child);
-    let bytes = beef.to_binary_atomic(&child_id).unwrap();
+    let bytes = beef
+        .to_binary_atomic(bsv_rs::Txid::from_hex(&child_id).unwrap())
+        .unwrap();
     let mut root: [u8; 32] = hex::decode(parent.id()).unwrap().try_into().unwrap();
     root.reverse();
 

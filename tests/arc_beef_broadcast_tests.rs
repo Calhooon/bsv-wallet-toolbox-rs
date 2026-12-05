@@ -21,7 +21,7 @@ fn build_single_tx_beef(version: u32) -> (Vec<u8>, String) {
     let txid = tx.id();
 
     // Build a simple merkle path (coinbase-style: single tx in block)
-    let bump = MerklePath::from_coinbase_txid(&txid, 800_000);
+    let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), 800_000);
 
     let mut beef = Beef::with_version(version);
     let bump_idx = beef.merge_bump(bump);
@@ -56,11 +56,12 @@ fn build_parent_child_beef_with_output(
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some("00".repeat(32)),
+            source_txid: Some(bsv_rs::Txid::from_hex(&"00".repeat(32)).unwrap()),
             source_output_index: 0,
             unlocking_script: Some(UnlockingScript::from_hex("00").unwrap()),
             unlocking_script_template: None,
             sequence: 0xFFFFFFFF,
+            ..Default::default()
         }],
         vec![TransactionOutput {
             satoshis: Some(satoshis),
@@ -77,11 +78,12 @@ fn build_parent_child_beef_with_output(
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some(parent_txid.clone()),
+            source_txid: Some(bsv_rs::Txid::from_hex(&parent_txid.clone()).unwrap()),
             source_output_index: 0,
             unlocking_script: Some(UnlockingScript::from_hex("4830450221009999999999999999999999999999999999999999999999999999999999999999022099999999999999999999999999999999999999999999999999999999999999990121030000000000000000000000000000000000000000000000000000000000000001").unwrap()),
             unlocking_script_template: None,
             sequence: 0xFFFFFFFF,
+            ..Default::default()
         }],
         vec![TransactionOutput {
             satoshis: Some(satoshis - 200),
@@ -96,7 +98,8 @@ fn build_parent_child_beef_with_output(
     let mut beef = Beef::with_version(BEEF_V1);
 
     // Add parent as proven (with merkle path)
-    let bump = MerklePath::from_coinbase_txid(&parent_txid, 800_000);
+    let bump =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent_txid).unwrap(), 800_000);
     let bump_idx = beef.merge_bump(bump);
     beef.merge_raw_tx(parent_tx.to_binary(), Some(bump_idx))
         .unwrap();
@@ -234,18 +237,18 @@ async fn test_post_beef_trim_removes_deep_ancestors() {
     let mut beef = Beef::with_version(BEEF_V1);
 
     // Add a "grandparent" proven tx (same bytes, different bump height)
-    let bump_gp = MerklePath::from_coinbase_txid(&txid, 799_999);
+    let bump_gp = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), 799_999);
     let bump_gp_idx = beef.merge_bump(bump_gp);
     beef.merge_raw_tx(tx_bytes.clone(), Some(bump_gp_idx))
         .unwrap();
 
-    let count_before = beef.txs.len();
+    let count_before = beef.txs().len();
     assert_eq!(count_before, 1, "Should have 1 tx before trim");
 
     // Trim -- since there's only one proven tx with no children referencing it
     // as an input from within the BEEF, it stays. This tests the mechanism works.
     beef.trim_known_proven();
-    let count_after = beef.txs.len();
+    let count_after = beef.txs().len();
     assert_eq!(
         count_after, 1,
         "Single proven tx should survive trim (it's the tip)"
@@ -587,13 +590,13 @@ async fn test_post_beef_v2_with_txid_only_sent_as_is() {
     let mut beef = Beef::with_version(BEEF_V2);
 
     // Add a proven transaction
-    let bump = MerklePath::from_coinbase_txid(&txid, 800_000);
+    let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), 800_000);
     let bump_idx = beef.merge_bump(bump);
     beef.merge_raw_tx(raw_tx, Some(bump_idx)).unwrap();
 
     // Add a txid-only entry (V2-only feature)
     let fake_txid = "bb".repeat(32);
-    beef.merge_txid_only(fake_txid);
+    beef.merge_txid_only(bsv_rs::Txid::from_hex(&fake_txid).unwrap());
 
     let beef_bytes = beef.to_binary().unwrap();
 
@@ -657,7 +660,7 @@ async fn test_post_beef_ef_embeds_parent_utxo() {
     // child tx manually and calling to_hex_ef().
     let beef_parsed = Beef::from_binary(&beef_bytes).unwrap();
     let new_btx = beef_parsed
-        .txs
+        .txs()
         .iter()
         .rev()
         .find(|btx| btx.bump_index().is_none() && !btx.is_txid_only())
@@ -665,7 +668,7 @@ async fn test_post_beef_ef_embeds_parent_utxo() {
     let mut new_tx = new_btx.tx().unwrap().clone();
     for input in new_tx.inputs_mut() {
         let src_txid = input.get_source_txid().unwrap();
-        let parent_btx = beef_parsed.find_txid(&src_txid).unwrap();
+        let parent_btx = beef_parsed.find_txid(src_txid).unwrap();
         input.source_transaction = Some(Box::new(parent_btx.tx().unwrap().clone()));
     }
     let expected_ef_hex = new_tx.to_hex_ef().unwrap();

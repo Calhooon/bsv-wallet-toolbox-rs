@@ -130,7 +130,10 @@ where
             None => vec![],
         };
         // TS `Wallet.ts:1078`: bind the answer to the query before the transform.
-        let certificates = filter_certificates_by_attributes(certificates, &crate::seeded::plain(&args.attributes))?;
+        let certificates = filter_certificates_by_attributes(
+            certificates,
+            &crate::seeded::plain(&args.attributes),
+        )?;
         finish(&settings, certificates, (args.offset, args.limit))
     }
 }

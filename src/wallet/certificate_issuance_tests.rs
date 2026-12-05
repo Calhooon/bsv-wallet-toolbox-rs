@@ -194,6 +194,8 @@ async fn prove(
         .await
         .unwrap()
         .keyring_for_verifier
+        .into_iter()
+        .collect()
 }
 
 fn acquisition_args(issued: &Issued) -> AcquireCertificateArgs {
@@ -201,7 +203,7 @@ fn acquisition_args(issued: &Issued) -> AcquireCertificateArgs {
         certificate_type: issued.certificate.cert_type.clone(),
         certifier: issued.certificate.certifier.clone(),
         acquisition_protocol: AcquisitionProtocol::Issuance,
-        fields: issued.plaintexts.clone(),
+        fields: issued.plaintexts.clone().into_iter().collect(),
         serial_number: None,
         revocation_outpoint: None,
         signature: None,
@@ -233,12 +235,13 @@ fn certifier_response(
         })
         .unwrap()
         .hmac;
+    let cert_type: [u8; 32] = BASE64
+        .decode(&prepared.cert_type_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
     let mut certificate = Certificate::new(
-        BASE64
-            .decode(&prepared.cert_type_b64)
-            .unwrap()
-            .try_into()
-            .unwrap(),
+        cert_type,
         serial,
         key(issued.keys.subject).public_key(),
         key(issued.keys.certifier).public_key(),

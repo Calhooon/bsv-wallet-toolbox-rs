@@ -52,13 +52,19 @@ fn direct_args() -> AcquireCertificateArgs {
         certificate_type: BASE64.encode([33; 32]),
         certifier: key(7),
         acquisition_protocol: AcquisitionProtocol::Direct,
-        fields: IndexMap::from([("name".to_string(), "YQ==".to_string())]),
+        fields: IndexMap::from([("name".to_string(), "YQ==".to_string())])
+            .into_iter()
+            .collect(),
         serial_number: Some(BASE64.encode([32; 32])),
         revocation_outpoint: Some(format!("{}.0", "ab".repeat(32))),
         signature: Some("300602010a02010b".to_string()),
         certifier_url: None,
         keyring_revealer: Some(KeyringRevealer::Certifier),
-        keyring_for_subject: Some(IndexMap::from([("name".to_string(), "Yg==".to_string())])),
+        keyring_for_subject: Some(
+            IndexMap::from([("name".to_string(), "Yg==".to_string())])
+                .into_iter()
+                .collect(),
+        ),
         privileged: None,
         privileged_reason: None,
     }
@@ -87,7 +93,10 @@ pub(super) async fn issued_to(subject: &str) -> MasterCertificate {
     )
     .await
     .unwrap();
-    master.set_revocation_outpoint(Some(Outpoint::new([0xab; 32], 0)));
+    master.set_revocation_outpoint(Some(Outpoint::new(
+        bsv_rs::Txid::from_display_bytes([0xab; 32]),
+        0,
+    )));
     master.set_signature(None);
     master.sign(&certifier).unwrap();
     assert!(master.verify().unwrap());
@@ -410,7 +419,7 @@ async fn refuses_an_absent_keyring_or_revealer() {
     )
     .await;
     let mut args = direct_args();
-    args.keyring_for_subject = Some(IndexMap::new());
+    args.keyring_for_subject = Some(IndexMap::new().into_iter().collect());
     // Presence is a validator rule; the later proof has separate requirements.
     assert!(direct_acquire::validate_acquire_direct_args(&args).is_ok());
     assert_refused(
@@ -458,7 +467,7 @@ async fn refuses_a_bad_keyring() {
     ] {
         refused_with(
             scenario,
-            |a| a.keyring_for_subject = Some(IndexMap::from([entry])),
+            |a| a.keyring_for_subject = Some(IndexMap::from([entry]).into_iter().collect()),
             &text,
         )
         .await;
@@ -556,7 +565,9 @@ async fn refuses_in_the_reference_order() {
             "outpoint before fields",
             Box::new(|a| {
                 a.revocation_outpoint = Some("abc.0".to_string());
-                a.fields = IndexMap::from([(String::new(), "YQ==".to_string())]);
+                a.fields = IndexMap::from([(String::new(), "YQ==".to_string())])
+                    .into_iter()
+                    .collect();
             }),
             refusal(
                 "revocationOutpoint",
@@ -566,7 +577,9 @@ async fn refuses_in_the_reference_order() {
         (
             "fields before signature",
             Box::new(|a| {
-                a.fields = IndexMap::from([(String::new(), "YQ==".to_string())]);
+                a.fields = IndexMap::from([(String::new(), "YQ==".to_string())])
+                    .into_iter()
+                    .collect();
                 a.signature = Some("deadbeef".to_string());
             }),
             refusal("field name", "at least 1 length."),
@@ -575,7 +588,11 @@ async fn refuses_in_the_reference_order() {
             "signature before keyring",
             Box::new(|a| {
                 a.signature = Some("deadbeef".to_string());
-                a.keyring_for_subject = Some(IndexMap::from([(String::new(), String::new())]));
+                a.keyring_for_subject = Some(
+                    IndexMap::from([(String::new(), String::new())])
+                        .into_iter()
+                        .collect(),
+                );
             }),
             refusal("signature", "a canonical DER-encoded ECDSA signature"),
         ),
@@ -592,7 +609,7 @@ async fn several_bad_names_refuse_in_insertion_order() {
     refused_with(
         "fields: supplied long name precedes the empty name",
         |a| {
-            a.fields = IndexMap::from([
+            a.fields = IndexMap::from_iter([
                 ("n".repeat(51), "YQ==".to_string()),
                 (String::new(), "YQ==".to_string()),
             ]);
@@ -603,7 +620,7 @@ async fn several_bad_names_refuse_in_insertion_order() {
     refused_with(
         "keyring: supplied long name precedes the bad value",
         |a| {
-            a.keyring_for_subject = Some(IndexMap::from([
+            a.keyring_for_subject = Some(IndexMap::from_iter([
                 ("b".repeat(51), "Yg==".to_string()),
                 ("a".to_string(), "!".to_string()),
             ]));
@@ -614,7 +631,7 @@ async fn several_bad_names_refuse_in_insertion_order() {
     refused_with(
         "keyring: supplied bad value precedes the long name",
         |a| {
-            a.keyring_for_subject = Some(IndexMap::from([
+            a.keyring_for_subject = Some(IndexMap::from_iter([
                 ("b".to_string(), "!".to_string()),
                 ("a".repeat(51), "Yg==".to_string()),
             ]));

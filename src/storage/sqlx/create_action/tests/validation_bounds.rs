@@ -24,16 +24,16 @@ fn args() -> bsv_rs::wallet::CreateActionArgs {
     }
 }
 
-fn txid(i: usize) -> [u8; 32] {
+fn txid(i: usize) -> bsv_rs::Txid {
     let mut txid = [0u8; 32];
     txid[..8].copy_from_slice(&(i as u64).to_le_bytes());
-    txid
+    bsv_rs::Txid::from_display_bytes(txid)
 }
 
 fn input(i: usize) -> CreateActionInput {
     CreateActionInput {
         outpoint: Outpoint {
-            txid: [7u8; 32],
+            txid: bsv_rs::Txid::from_display_bytes([7u8; 32]),
             vout: i as u32,
         },
         input_description: "input".to_string(),
@@ -57,7 +57,7 @@ fn output() -> CreateActionOutput {
 fn outpoints(n: usize) -> Vec<Outpoint> {
     (0..n)
         .map(|i| Outpoint {
-            txid: [9u8; 32],
+            txid: bsv_rs::Txid::from_display_bytes([9u8; 32]),
             vout: i as u32,
         })
         .collect()
@@ -244,7 +244,7 @@ fn options() -> CreateActionOptions {
 fn known_txids_over_the_bound_are_refused_by_the_bound() {
     let mut args = args();
     let mut o = options();
-    o.known_txids = Some(vec![[1u8; 32]; LIMIT + 1]);
+    o.known_txids = Some(vec![bsv_rs::Txid::from_display_bytes([1u8; 32]); LIMIT + 1]);
     args.options = Some(o);
     assert_eq!(refusal(&args), bound_text("knownTxids", LIMIT));
 }
@@ -253,7 +253,7 @@ fn known_txids_over_the_bound_are_refused_by_the_bound() {
 fn known_txids_at_the_bound_pass_it() {
     let mut args = args();
     let mut o = options();
-    o.known_txids = Some(vec![[1u8; 32]; LIMIT]);
+    o.known_txids = Some(vec![bsv_rs::Txid::from_display_bytes([1u8; 32]); LIMIT]);
     args.options = Some(o);
     assert!(validate_create_action_args(&args).is_ok());
 }
@@ -263,7 +263,7 @@ fn a_label_runs_ahead_of_the_known_txids_bound() {
     let mut args = args();
     args.labels = Some(vec![String::new()]);
     let mut o = options();
-    o.known_txids = Some(vec![[1u8; 32]; LIMIT + 1]);
+    o.known_txids = Some(vec![bsv_rs::Txid::from_display_bytes([1u8; 32]); LIMIT + 1]);
     args.options = Some(o);
     assert_eq!(
         refusal(&args),
@@ -307,7 +307,7 @@ fn known_txids_bound_runs_ahead_of_the_no_send_change_bound() {
     // knownTxids at 662 ahead of noSendChange at 667.
     let mut args = args();
     let mut o = options();
-    o.known_txids = Some(vec![[1u8; 32]; LIMIT + 1]);
+    o.known_txids = Some(vec![bsv_rs::Txid::from_display_bytes([1u8; 32]); LIMIT + 1]);
     o.no_send_change = Some(outpoints(LIMIT + 1));
     args.options = Some(o);
     assert_eq!(refusal(&args), bound_text("knownTxids", LIMIT));

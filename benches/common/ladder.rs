@@ -76,7 +76,7 @@ impl Fixture {
         let script = vec![0x51];
         let txid = "11".repeat(32);
         let mut spender = funding_transaction(123, &script);
-        spender.inputs_mut()[0].source_txid = Some(txid.clone());
+        spender.inputs_mut()[0].source_txid = Some(bsv_rs::Txid::from_hex(&txid.clone()).unwrap());
         spender.inputs_mut()[0].source_output_index = 0;
         let spender_id = spender.id();
         let mut hash = sha256(&script);
@@ -147,7 +147,7 @@ impl Fixture {
             .expect("TSC fixture");
         let root = MerklePath::from_hex(&bump)
             .expect("BUMP")
-            .compute_root(Some(&spender_id))
+            .compute_root(Some(bsv_rs::Txid::from_hex(&spender_id).unwrap()))
             .expect("root");
         routes.push(
             route(
@@ -180,7 +180,7 @@ impl Fixture {
             .await,
         );
         let header = serde_json::json!({"status": "success", "value": {
-            "version": 1, "previousHash": "00".repeat(32), "merkleRoot": root,
+            "version": 1, "previousHash": "00".repeat(32), "merkleRoot": root.to_string(),
             "time": 1_700_000_000, "bits": 486_604_799, "nonce": 1,
             "height": HEIGHT, "hash": block_hash
         }})

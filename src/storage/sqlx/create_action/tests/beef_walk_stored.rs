@@ -113,7 +113,7 @@ async fn test_m19_429_planted_stale_proof_spend_rides_raw_leg_and_heals() {
         tracker: &dyn ChainTracker,
     ) -> std::result::Result<(), String> {
         let beef_bytes = beef.to_binary().unwrap();
-        if beef_bytes.len() > 4 && !beef.bumps.is_empty() {
+        if beef_bytes.len() > 4 && !beef.bumps().is_empty() {
             let validation = beef.verify_valid(true);
             if !validation.valid {
                 return Err("inputBEEF: BEEF structure is invalid".to_string());
@@ -153,12 +153,10 @@ async fn test_m19_429_planted_stale_proof_spend_rides_raw_leg_and_heals() {
     // technique): the stored proof a seat held for the orphaned block.
     let stale_bump = MerklePath {
         block_height: HEIGHT,
-        path: vec![vec![MerklePathLeaf {
-            offset: 0,
-            hash: Some(FUNDING_TXID.to_string()),
-            txid: true,
-            duplicate: false,
-        }]],
+        path: vec![vec![MerklePathLeaf::new_txid(
+            0,
+            bsv_rs::Txid::from_hex(FUNDING_TXID).unwrap(),
+        )]],
     };
     let stale_bump_bytes = stale_bump.to_binary().unwrap();
     // The stored proof's root equals the txid (single-leaf) and the
@@ -274,14 +272,14 @@ async fn test_m19_429_planted_stale_proof_spend_rides_raw_leg_and_heals() {
         walk.err()
     );
     let entry = beef
-        .find_txid(FUNDING_TXID)
+        .find_txid(bsv_rs::Txid::from_hex(FUNDING_TXID).unwrap())
         .expect("the funding tx is in the BEEF");
     assert!(
         entry.bump_index().is_none(),
         "it rides the raw-tx leg; the refuted bump is not attached"
     );
     assert!(
-        beef.bumps.is_empty(),
+        beef.bumps().is_empty(),
         "the refuted bump was never merged into the BEEF"
     );
     // create_action's own inputBEEF root check now passes: there is no

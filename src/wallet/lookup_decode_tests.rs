@@ -19,12 +19,7 @@ const SUBJECT: u8 = 8;
 async fn answered(scripts: Vec<LockingScript>) -> Vec<String> {
     let outputs = scripts
         .into_iter()
-        .map(|script| OutputListItem {
-            beef: beef(script),
-            output_index: 0,
-            context: None,
-            txid: None,
-        })
+        .map(|script| OutputListItem::new(beef(script), 0))
         .collect();
     let tracker = MockChainTracker::always_valid(HEIGHT);
     overlay_certificates(outputs, &tracker, &ChainParams::mainnet())
@@ -78,9 +73,9 @@ async fn a_token_locked_by_another_key_is_dropped() {
 async fn a_token_with_only_its_locking_key_swapped_is_dropped() {
     let record = alice(2).await;
     let good = alice(3).await;
-    let mut chunks = token(&key(SUBJECT), record_json(&record)).chunks();
+    let mut chunks = token(&key(SUBJECT), record_json(&record)).chunks().to_vec();
     chunks[0] = token(&key(7), record_json(&record)).chunks()[0].clone();
-    only_the_good_token(LockingScript::from_chunks(chunks), &good).await;
+    only_the_good_token(LockingScript::from_chunks(chunks.to_vec()), &good).await;
 }
 
 /// `identityUtils.ts:532-539`: the subject's key, but a field signature
@@ -89,10 +84,10 @@ async fn a_token_with_only_its_locking_key_swapped_is_dropped() {
 async fn a_bad_field_signature_is_dropped() {
     let record = alice(2).await;
     let good = alice(3).await;
-    let mut chunks = token(&key(SUBJECT), record_json(&record)).chunks();
-    let signed_elsewhere = token(&key(SUBJECT), record_json(&good)).chunks();
+    let mut chunks = token(&key(SUBJECT), record_json(&record)).chunks().to_vec();
+    let signed_elsewhere = token(&key(SUBJECT), record_json(&good)).chunks().to_vec();
     chunks[3] = signed_elsewhere[3].clone();
-    only_the_good_token(LockingScript::from_chunks(chunks), &good).await;
+    only_the_good_token(LockingScript::from_chunks(chunks.to_vec()), &good).await;
 }
 
 /// `identityUtils.ts:502,516`: a third field, or a field pushed with a
@@ -101,13 +96,13 @@ async fn a_bad_field_signature_is_dropped() {
 async fn a_token_not_of_the_reference_shape_is_dropped() {
     let record = alice(2).await;
     let json = record_json(&record);
-    let mut third = token(&key(SUBJECT), json.clone()).chunks();
+    let mut third = token(&key(SUBJECT), json.clone()).chunks().to_vec();
     third.insert(4, ScriptChunk::new_push(vec![1, 2, 3]));
     third.push(ScriptChunk::new_opcode(0x75));
-    let mut wide = token(&key(SUBJECT), json.clone()).chunks();
+    let mut wide = token(&key(SUBJECT), json.clone()).chunks().to_vec();
     wide[2] = ScriptChunk::new(0x4e, Some(json));
     for (case, chunks) in [("a third field", third), ("a wide push", wide)] {
-        let script = LockingScript::from_chunks(chunks);
+        let script = LockingScript::from_chunks(chunks.to_vec());
         assert!(decode_identity_output(&script).is_err(), "{case}");
     }
 }
@@ -119,7 +114,7 @@ async fn a_token_not_of_the_reference_shape_is_dropped() {
 #[tokio::test]
 async fn a_token_with_no_field_is_dropped() {
     let good = alice(3).await;
-    let chunks = token(&key(SUBJECT), record_json(&good)).chunks();
+    let chunks = token(&key(SUBJECT), record_json(&good)).chunks().to_vec();
     let bare = LockingScript::from_chunks(chunks[..2].to_vec());
     assert!(decode_identity_output(&bare).is_err());
     only_the_good_token(bare, &good).await;
@@ -229,12 +224,12 @@ async fn a_certifier_above_p_is_read_as_to_binary_writes_it_and_dropped_at_verif
 /// as `PushDrop.decode` does (a key and no field; the fields behind `OP_1`
 /// in the CHECKSIG's place), each for `script`'s key.
 fn tokens_618(script: &LockingScript) -> [LockingScript; 2] {
-    let chunks = script.chunks();
+    let chunks = script.chunks().to_vec();
     let mut no_checksig = chunks.clone();
     no_checksig[1] = ScriptChunk::new_opcode(0x51);
     [
         LockingScript::from_chunks(chunks[..1].to_vec()),
-        LockingScript::from_chunks(no_checksig),
+        LockingScript::from_chunks(no_checksig.to_vec()),
     ]
 }
 

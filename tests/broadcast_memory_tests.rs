@@ -29,11 +29,14 @@ fn synthetic_tx(source_txid: Option<String>, source_vout: u32, satoshis: u64) ->
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some(source_txid.unwrap_or_else(|| "00".repeat(32))),
+            source_txid: Some(
+                bsv_rs::Txid::from_hex(&source_txid.unwrap_or_else(|| "00".repeat(32))).unwrap(),
+            ),
             source_output_index: source_vout,
             unlocking_script: Some(UnlockingScript::from_hex("00").unwrap()),
             unlocking_script_template: None,
             sequence: 0xFFFFFFFF,
+            ..Default::default()
         }],
         vec![TransactionOutput {
             satoshis: Some(satoshis),
@@ -63,7 +66,7 @@ fn build_chain() -> ChainBeef {
     let subject_tx = synthetic_tx(Some(b.clone()), 0, 1_000_000);
     let subject = subject_tx.id();
 
-    let bump = MerklePath::from_coinbase_txid(&root, 800_000);
+    let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&root).unwrap(), 800_000);
     let mut beef = Beef::with_version(BEEF_V1);
     let bump_idx = beef.merge_bump(bump);
     beef.merge_raw_tx(root_tx.to_binary(), Some(bump_idx))
@@ -1382,10 +1385,13 @@ mod storage_wiring {
         .await
         .expect("insert proven_tx_req");
 
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
-        let root = bump.compute_root(Some(&txid)).unwrap();
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
+        let root = bump
+            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+            .unwrap()
+            .to_string();
         let mut tracker = MockChainTracker::new(height + 1);
-        tracker.add_root(height, root);
+        tracker.add_root(height, root.to_string());
         storage.set_chain_tracker(StdArc::new(tracker)).await;
 
         let outcome = storage

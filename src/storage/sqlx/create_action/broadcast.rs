@@ -95,7 +95,8 @@ pub(super) async fn fetch_and_store_merkle_path(
             return None;
         }
     };
-    let computed_root = match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t))) {
+    let computed_root = match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t)))
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::debug!(txid = %txid, error = %e, "merkle root did not compute");

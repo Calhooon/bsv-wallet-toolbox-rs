@@ -71,10 +71,10 @@ pub mod managers;
 pub mod monitor;
 mod rng;
 mod seeded;
-mod txid_text;
 pub mod services;
 pub mod storage;
 pub mod tsc_proof;
+mod txid_text;
 pub mod wallet;
 
 #[path = "storage/sqlx/beef_verification/spend_verifier.rs"]

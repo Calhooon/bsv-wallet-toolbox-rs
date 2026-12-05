@@ -616,12 +616,12 @@ mod tests {
                 subject: "subject1".to_string(),
                 certifier: "certifier1".to_string(),
                 revocation_outpoint: String::new(),
-                fields: IndexMap::new(),
+                fields: IndexMap::new().into_iter().collect(),
                 signature: String::new(),
             },
             certifier_info: test_certifier(),
-            publicly_revealed_keyring: IndexMap::new(),
-            decrypted_fields: IndexMap::new(),
+            publicly_revealed_keyring: IndexMap::new().into_iter().collect(),
+            decrypted_fields: IndexMap::new().into_iter().collect(),
         };
 
         let cert2 = IdentityCertificate {
@@ -631,12 +631,12 @@ mod tests {
                 subject: "subject1".to_string(),
                 certifier: "certifier1".to_string(),
                 revocation_outpoint: String::new(),
-                fields: IndexMap::new(),
+                fields: IndexMap::new().into_iter().collect(),
                 signature: "different_sig".to_string(),
             },
             certifier_info: test_certifier(),
-            publicly_revealed_keyring: IndexMap::new(),
-            decrypted_fields: IndexMap::new(),
+            publicly_revealed_keyring: IndexMap::new().into_iter().collect(),
+            decrypted_fields: IndexMap::new().into_iter().collect(),
         };
 
         // Different (type_id, serial_number) should be kept
@@ -647,12 +647,12 @@ mod tests {
                 subject: "subject2".to_string(),
                 certifier: "certifier2".to_string(),
                 revocation_outpoint: String::new(),
-                fields: IndexMap::new(),
+                fields: IndexMap::new().into_iter().collect(),
                 signature: String::new(),
             },
             certifier_info: test_certifier(),
-            publicly_revealed_keyring: IndexMap::new(),
-            decrypted_fields: IndexMap::new(),
+            publicly_revealed_keyring: IndexMap::new().into_iter().collect(),
+            decrypted_fields: IndexMap::new().into_iter().collect(),
         };
 
         let certs = vec![cert1, cert2, cert3];

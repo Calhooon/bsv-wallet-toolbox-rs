@@ -38,7 +38,7 @@ const FORKID: &str = "The signature must use SIGHASH_FORKID.";
 
 /// One input spending `source:0` with `unlock`, one output.
 fn spend(source: &str, unlock: &str, satoshis: u64, lock: &str) -> Transaction {
-    let mut input = TransactionInput::new(source.to_string(), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&source.to_string()).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex(unlock).unwrap());
     let output = TransactionOutput::new(satoshis, LockingScript::from_hex(lock).unwrap());
     Transaction::with_params(1, vec![input], vec![output], 0)
@@ -88,9 +88,10 @@ fn lineage(bad: bool, parent_lock: &str) -> (Transaction, Beef, MockChainTracker
         let coin = &grandparent.outputs()[0].locking_script;
         sign_without_forkid(&mut parent, coin, 10_000, &key);
     }
-    let bump = MerklePath::from_coinbase_txid(&grandparent.id(), HEIGHT);
+    let bump =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&grandparent.id()).unwrap(), HEIGHT);
     let mut tracker = MockChainTracker::new(HEIGHT + 6);
-    tracker.add_root(HEIGHT, bump.compute_root(None).unwrap());
+    tracker.add_root(HEIGHT, bump.compute_root(None).unwrap().to_string());
     let mut beef = Beef::new();
     let index = beef.merge_bump(bump);
     beef.merge_raw_tx(grandparent.to_binary(), Some(index))
@@ -452,8 +453,9 @@ async fn process_new_tx_refuses_its_own_input_without_forkid() {
 /// BEEF holding it alone.
 fn proven(tracker: &mut MockChainTracker) -> (Transaction, Beef) {
     let source = spend(&"22".repeat(32), "00", 5_000, "51");
-    let bump = MerklePath::from_coinbase_txid(&source.id(), HEIGHT + 1);
-    tracker.add_root(HEIGHT + 1, bump.compute_root(None).unwrap());
+    let bump =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&source.id()).unwrap(), HEIGHT + 1);
+    tracker.add_root(HEIGHT + 1, bump.compute_root(None).unwrap().to_string());
     let mut beef = Beef::new();
     let index = beef.merge_bump(bump);
     beef.merge_raw_tx(source.to_binary(), Some(index)).unwrap();
@@ -711,7 +713,7 @@ async fn create_txid_only_refuses_missing_caller_ancestry() {
         let p2pkh = "76a914dbc0a7c84983c5bf199b7b2d41b3acf0408ee5aa88ac";
         let (parent, complete, tracker) = lineage(false, p2pkh);
         let missing = complete
-            .txs
+            .txs()
             .iter()
             .find(|tx| tx.bump_index().is_some())
             .unwrap()
@@ -728,7 +730,7 @@ async fn create_txid_only_refuses_missing_caller_ancestry() {
             panic!("expected an inputBEEF structure refusal, got {error:?}");
         };
         assert!(message.starts_with("inputBEEF: BEEF structure is invalid:"));
-        assert!(message.contains(&missing));
+        assert!(message.contains(&missing.to_string()));
         let actions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions")
             .fetch_one(storage.pool())
             .await

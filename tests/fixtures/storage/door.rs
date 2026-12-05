@@ -78,8 +78,16 @@ async fn template(wallet: &TestWallet, no_send: bool, coin: i64) -> Result<Strin
 #[tokio::test]
 async fn two_built_actions_post_concurrently_and_record_each_instance() -> Result<()> {
     let wallet = wallet().await?;
-    let a = hex::encode(build(&wallet, 1).await?.txid.context("signed txid")?);
-    let b = hex::encode(build(&wallet, 2).await?.txid.context("signed txid")?);
+    let a = build(&wallet, 1)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
+    let b = build(&wallet, 2)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     assert_eq!(wallet.services().call_count("post_beef"), 0);
     let (a_result, b_result) = tokio::join!(
         wallet.process_action(post(a.clone()), Some("fixture.local")),
@@ -116,7 +124,11 @@ async fn post_handles_templates_unknown_references_and_repeats_without_writes() 
         .await?;
     assert_eq!(status(&unknown), "failed");
     assert_eq!(rows(wallet.storage()).await?, before);
-    let txid = hex::encode(build(&wallet, 2).await?.txid.context("signed txid")?);
+    let txid = build(&wallet, 2)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     let reference: String = sqlx::query_scalar("SELECT reference FROM transactions WHERE txid = ?")
         .bind(&txid)
         .fetch_one(wallet.storage().pool())
@@ -146,7 +158,11 @@ async fn post_handles_templates_unknown_references_and_repeats_without_writes() 
 #[tokio::test]
 async fn post_preserves_no_send_and_schedules_delayed_without_network() -> Result<()> {
     let wallet = wallet().await?;
-    let txid = hex::encode(build(&wallet, 1).await?.txid.context("signed txid")?);
+    let txid = build(&wallet, 1)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     let before = rows(wallet.storage()).await?;
     let mut args = post(txid.clone());
     args.is_no_send = true;
@@ -178,7 +194,11 @@ async fn post_preserves_no_send_and_schedules_delayed_without_network() -> Resul
 #[tokio::test]
 async fn invalid_member_prevents_posting_the_ready_subset() -> Result<()> {
     let wallet = wallet().await?;
-    let txid = hex::encode(build(&wallet, 1).await?.txid.context("signed txid")?);
+    let txid = build(&wallet, 1)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     let before = rows(wallet.storage()).await?;
     let mut args = post(txid);
     args.send_with.push("not-built".into());
@@ -202,12 +222,13 @@ async fn post_rebuilds_trimmed_ancestry_from_storage() -> Result<()> {
     let mut known = [0; 32];
     known.copy_from_slice(&hex::decode(funding)?);
     let mut args = payment(true);
-    args.options.as_mut().context("options")?.known_txids = Some(vec![known]);
+    args.options.as_mut().context("options")?.known_txids =
+        Some(vec![bsv_rs::Txid::from_display_bytes(known)]);
     let built = wallet
         .create_action_offering(args, Some("fixture.local"), &[1], &[])
         .await?;
     let compact_len = built.beef.context("compact BEEF")?.len();
-    let txid = hex::encode(built.txid.context("txid")?);
+    let txid = built.txid.context("txid")?.to_string();
     assert_eq!(
         status(
             &wallet
@@ -237,7 +258,11 @@ async fn post_rebuilds_trimmed_ancestry_from_storage() -> Result<()> {
 #[tokio::test]
 async fn post_keeps_acceptance_and_refusal_words_per_instance() -> Result<()> {
     let wallet = wallet().await?;
-    let txid = hex::encode(build(&wallet, 1).await?.txid.context("signed txid")?);
+    let txid = build(&wallet, 1)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     let words = vec![
         success_post_beef_result("acceptor", &[&txid]),
         error_post_beef_result("refuser", "recorded refusal"),
@@ -276,7 +301,11 @@ async fn post_keeps_acceptance_and_refusal_words_per_instance() -> Result<()> {
 #[tokio::test]
 async fn no_send_outputs_match_the_reference_before_and_after_post() -> Result<()> {
     let wallet = wallet().await?;
-    let txid = hex::encode(build(&wallet, 1).await?.txid.context("signed txid")?);
+    let txid = build(&wallet, 1)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     for posted in [false, true] {
         if posted {
             wallet
@@ -303,7 +332,11 @@ async fn no_send_outputs_match_the_reference_before_and_after_post() -> Result<(
 #[tokio::test]
 async fn post_preserves_legacy_history_text() -> Result<()> {
     let wallet = wallet().await?;
-    let txid = hex::encode(build(&wallet, 1).await?.txid.context("signed txid")?);
+    let txid = build(&wallet, 1)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
         .bind("legacy history")
         .bind(&txid)
@@ -325,7 +358,11 @@ async fn post_preserves_legacy_history_text() -> Result<()> {
 #[tokio::test]
 async fn post_uses_the_services_tracker_when_storage_has_none() -> Result<()> {
     let wallet = wallet().await?;
-    let txid = hex::encode(build(&wallet, 1).await?.txid.context("signed txid")?);
+    let txid = build(&wallet, 1)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     wallet.storage().clear_chain_tracker().await;
     assert_eq!(
         status(
@@ -343,7 +380,11 @@ async fn post_uses_the_services_tracker_when_storage_has_none() -> Result<()> {
 #[tokio::test]
 async fn post_service_fault_is_recorded_without_fabricating_an_instance() -> Result<()> {
     let wallet = wallet().await?;
-    let txid = hex::encode(build(&wallet, 1).await?.txid.context("signed txid")?);
+    let txid = build(&wallet, 1)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     wallet.storage().set_services(std::sync::Arc::new(
         MockWalletServices::builder()
             .post_beef_network_error("recorded outage")
@@ -406,7 +447,11 @@ async fn post_note(wallet: &TestWallet, txid: &str) -> Result<Value> {
 
 /// The note the door's post path writes for an action built on `coin`.
 async fn door_note(wallet: &TestWallet, coin: i64) -> Result<Value> {
-    let built = hex::encode(build(wallet, coin).await?.txid.context("signed txid")?);
+    let built = build(wallet, coin)
+        .await?
+        .txid
+        .context("signed txid")?
+        .to_string();
     wallet
         .process_action(post(built.clone()), Some("fixture.local"))
         .await?;
@@ -427,13 +472,12 @@ fn recorded_history(source: &str, step: usize) -> Result<Value> {
 async fn composition_writes_the_post_note_the_door_post_writes() -> Result<()> {
     let wallet = wallet().await?;
     let door = door_note(&wallet, 1).await?;
-    let composed = hex::encode(
-        wallet
-            .create_action_offering(payment(false), Some("fixture.local"), &[2], &[])
-            .await?
-            .txid
-            .context("signed txid")?,
-    );
+    let composed = (wallet
+        .create_action_offering(payment(false), Some("fixture.local"), &[2], &[])
+        .await?
+        .txid
+        .context("signed txid")?)
+    .to_string();
     assert_eq!(post_note(&wallet, &composed).await?, door);
     assert_eq!(
         recorded_history(include_str!("../data/storage/door_composition.json"), 0)?,
@@ -455,7 +499,7 @@ async fn sign_posted(wallet: &TestWallet, coin: i64) -> Result<String> {
             Some("fixture.local"),
         )
         .await?;
-    Ok(hex::encode(signed.txid.context("signed txid")?))
+    Ok(signed.txid.context("signed txid")?.to_string())
 }
 
 /// #330: `sign_action`'s post writes the post note the door's post path and

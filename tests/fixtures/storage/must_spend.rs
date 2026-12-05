@@ -280,7 +280,7 @@ async fn under_the_rule_the_named_receipt_is_spent_and_the_proven_coin_left() ->
         .iter()
         .map(|i| {
             (
-                i.source_txid.clone().unwrap_or_default(),
+                i.source_txid.map(|t| t.to_string()).unwrap_or_default(),
                 i.source_output_index,
             )
         })

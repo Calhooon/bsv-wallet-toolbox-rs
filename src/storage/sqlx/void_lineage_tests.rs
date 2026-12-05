@@ -616,7 +616,10 @@ fn spend_args(txid: &str, vout: u32) -> bsv_rs::wallet::CreateActionArgs {
         description: "spend a pot".to_string(),
         input_beef: None,
         inputs: Some(vec![CreateActionInput {
-            outpoint: Outpoint { txid: id, vout },
+            outpoint: Outpoint {
+                txid: bsv_rs::Txid::from_display_bytes(id),
+                vout,
+            },
             input_description: "the pot".to_string(),
             unlocking_script: None,
             unlocking_script_length: Some(107),

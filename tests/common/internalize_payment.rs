@@ -155,7 +155,7 @@ pub fn refusal(answer: bsv_rs::Result<bool>, case: &str) -> (bsv_rs::WalletRefus
 }
 
 fn input(txid: &str, vout: u32) -> TransactionInput {
-    let mut input = TransactionInput::new(txid.to_string(), vout);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&txid.to_string()).unwrap(), vout);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     input
 }
@@ -179,8 +179,10 @@ fn proven_parent(outputs: u32) -> (Transaction, MerklePath) {
             change: false,
         });
     }
-    let bump =
-        MerklePath::from_coinbase_txid(&parent.id(), ProtocolEra::MAINNET_GENESIS_HEIGHT + 101);
+    let bump = MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent.id()).unwrap(),
+        ProtocolEra::MAINNET_GENESIS_HEIGHT + 101,
+    );
     (parent, bump)
 }
 
@@ -243,13 +245,15 @@ fn spend_parts(spent: u32, lock: LockingScript, proven: bool) -> SpendParts {
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     let child_bump = proven.then(|| {
         beef.merge_bump(MerklePath::from_coinbase_txid(
-            &txid,
+            bsv_rs::Txid::from_hex(&txid).unwrap(),
             ProtocolEra::MAINNET_GENESIS_HEIGHT + 102,
         ))
     });
     beef.merge_raw_tx(child.to_binary(), child_bump).unwrap();
     SpendParts {
-        beef: beef.to_binary_atomic(&txid).unwrap(),
+        beef: beef
+            .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+            .unwrap(),
         txid,
         raw: child.to_binary(),
         parent_txid,

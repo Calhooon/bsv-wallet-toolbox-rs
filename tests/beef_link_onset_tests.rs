@@ -22,7 +22,7 @@ const ONSET: u32 = 586;
 fn plain_sweep(spent: u32) -> (Vec<u8>, String) {
     let p2pkh = LockingScript::from_hex(&format!("76a914{}88ac", "22".repeat(20))).unwrap();
     let mut parent = Transaction::new();
-    let mut funding = TransactionInput::new("11".repeat(32), 0);
+    let mut funding = TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
     funding.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     parent.inputs_mut().push(funding);
     for _ in 0..spent {
@@ -33,12 +33,15 @@ fn plain_sweep(spent: u32) -> (Vec<u8>, String) {
         });
     }
     let parent_txid = parent.id();
-    let bump =
-        MerklePath::from_coinbase_txid(&parent_txid, ProtocolEra::MAINNET_GENESIS_HEIGHT + 101);
+    let bump = MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
+        ProtocolEra::MAINNET_GENESIS_HEIGHT + 101,
+    );
     let mut child = Transaction::new();
     child.set_version(1);
     for vout in 0..spent {
-        let mut input = TransactionInput::new(parent_txid.clone(), vout);
+        let mut input =
+            TransactionInput::new(bsv_rs::Txid::from_hex(&parent_txid.clone()).unwrap(), vout);
         input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         child.inputs_mut().push(input);
     }
@@ -52,14 +55,19 @@ fn plain_sweep(spent: u32) -> (Vec<u8>, String) {
     let bump = beef.merge_bump(bump);
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_raw_tx(child.to_binary(), None).unwrap();
-    (beef.to_binary_atomic(&txid).unwrap(), txid)
+    (
+        beef.to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+            .unwrap(),
+        txid,
+    )
 }
 
 /// From below: the default links a plain sweep of 586 outputs.
 #[test]
 fn the_default_links_a_plain_sweep_of_586_outputs() {
     let (beef, txid) = plain_sweep(ONSET);
-    let linked = Transaction::from_beef(&beef, Some(&txid)).expect("586 outputs link");
+    let linked = Transaction::from_beef(&beef, Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+        .expect("586 outputs link");
     assert_eq!(linked.inputs().len(), ONSET as usize);
 }
 
@@ -67,7 +75,8 @@ fn the_default_links_a_plain_sweep_of_586_outputs() {
 #[test]
 fn the_default_refuses_a_plain_sweep_of_587_outputs_for_its_heap() {
     let (beef, txid) = plain_sweep(ONSET + 1);
-    let refused = Transaction::from_beef(&beef, Some(&txid)).expect_err("587 outputs are refused");
+    let refused = Transaction::from_beef(&beef, Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+        .expect_err("587 outputs are refused");
     assert!(
         matches!(refused, bsv_rs::Error::BeefResourceLimit(_)),
         "the resource class: {refused:?}"

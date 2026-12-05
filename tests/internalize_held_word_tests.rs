@@ -117,7 +117,7 @@ async fn foreign_request(wallet: &TestWallet, txid: &str, word: &str) {
     .unwrap();
 }
 
-async fn listed(wallet: &TestWallet, basket: &str) -> u32 {
+async fn listed(wallet: &TestWallet, basket: &str) -> u64 {
     wallet
         .list_outputs(
             ListOutputsArgs {
@@ -164,7 +164,7 @@ async fn action(wallet: &TestWallet, txid: &str) -> (String, usize) {
     let a = actions
         .actions
         .iter()
-        .find(|a| hex::encode(a.txid) == txid)
+        .find(|a| a.txid.to_string() == txid)
         .expect("listed");
     (
         format!("{:?}", a.status),
@@ -400,7 +400,7 @@ async fn own_sending_action_with_a_merged_payment_is_listed_and_counted() {
         )
         .await
         .expect("a post no instance answered is not an error");
-    let own = hex::encode(made.txid.expect("txid"));
+    let own = made.txid.expect("txid").to_string();
     assert_eq!(tx_status(&wallet, &own).await, "sending");
     let (raw, paid_vout): (Vec<u8>, i64) = sqlx::query_as(
         "SELECT t.raw_tx, o.vout FROM transactions t JOIN outputs o \
@@ -419,7 +419,12 @@ async fn own_sending_action_with_a_merged_payment_is_listed_and_counted() {
     payment.output_index = u32::try_from(paid_vout).unwrap();
     internalize(
         &wallet,
-        args(atomic.to_binary_atomic(&own).unwrap(), payment),
+        args(
+            atomic
+                .to_binary_atomic(bsv_rs::Txid::from_hex(&own).unwrap())
+                .unwrap(),
+            payment,
+        ),
         "accepted",
     )
     .await;

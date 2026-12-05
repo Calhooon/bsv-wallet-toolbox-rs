@@ -29,7 +29,10 @@ fn spent(fill: char, vout: u32, column: Option<i64>) -> Spent {
 fn raw_tx(inputs: &[(&Spent, u32, &str)]) -> Vec<u8> {
     let mut tx = Transaction::new();
     for (source, sequence, unlocking) in inputs {
-        let mut input = TransactionInput::new(source.txid.clone(), source.vout);
+        let mut input = TransactionInput::new(
+            bsv_rs::Txid::from_hex(&source.txid.clone()).unwrap(),
+            source.vout,
+        );
         input.sequence = *sequence;
         input.unlocking_script = Some(UnlockingScript::from_hex(unlocking).unwrap());
         tx.add_input(input).unwrap();

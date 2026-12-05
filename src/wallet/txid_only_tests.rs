@@ -143,7 +143,7 @@ fn txid_only_payment(parent: &str) -> CreateActionArgs {
     options.return_txid_only = Some(true);
     options.no_send = Some(false);
     options.accept_delayed_broadcast = Some(false);
-    options.known_txids = Some(vec![hex::decode(parent).unwrap().try_into().unwrap()]);
+    options.known_txids = Some(vec![bsv_rs::Txid::from_hex(&parent).unwrap()]);
     args
 }
 
@@ -159,7 +159,10 @@ fn created(result: bsv_rs::Result<CreateActionResult>) -> CreateActionResult {
 async fn return_txid_only_immediate_posts_stored_beef() {
     let (wallet, parent) = funded_wallet().await;
     let result = created(wallet.create_action(txid_only_payment(&parent), None).await);
-    let txid = hex::encode(result.txid.expect("the answer carries its txid"));
+    let txid = result
+        .txid
+        .expect("the answer carries its txid")
+        .to_string();
     let (raw, input_beef, status): (Vec<u8>, Vec<u8>, String) =
         sqlx::query_as("SELECT raw_tx, input_beef, status FROM proven_tx_reqs WHERE txid = ?")
             .bind(&txid)
@@ -175,20 +178,33 @@ async fn return_txid_only_immediate_posts_stored_beef() {
         .to_binary()
         .is_empty());
     let stored = Beef::from_binary(&input_beef).unwrap();
-    assert!(stored.find_txid(&parent).unwrap().tx().is_some());
-    assert!(!stored.bumps.is_empty());
+    assert!(stored
+        .find_txid(bsv_rs::Txid::from_hex(&parent).unwrap())
+        .unwrap()
+        .tx()
+        .is_some());
+    assert!(!stored.bumps().is_empty());
 
     let posts = wallet.services().posts.lock().unwrap();
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0].txids.as_slice(), std::slice::from_ref(&txid));
     let posted = Beef::from_binary(&posts[0].beef).unwrap();
     assert_eq!(
-        posted.find_txid(&txid).unwrap().tx().unwrap().to_binary(),
+        posted
+            .find_txid(bsv_rs::Txid::from_hex(&txid).unwrap())
+            .unwrap()
+            .tx()
+            .unwrap()
+            .to_binary(),
         raw
     );
-    assert!(posted.find_txid(&parent).unwrap().tx().is_some());
-    assert_eq!(posted.txs.len(), 2);
-    assert_eq!(posted.bumps.len(), stored.bumps.len());
+    assert!(posted
+        .find_txid(bsv_rs::Txid::from_hex(&parent).unwrap())
+        .unwrap()
+        .tx()
+        .is_some());
+    assert_eq!(posted.txs().len(), 2);
+    assert_eq!(posted.bumps().len(), stored.bumps().len());
     assert_eq!(status, "unmined");
     assert!(result.signable_transaction.is_none());
     assert_eq!(wallet.services().mock.call_count("post_beef"), 1);
@@ -208,7 +224,7 @@ async fn assert_side_fields(
         let vouts: Vec<i64> = sqlx::query_scalar(
             "SELECT vout FROM outputs WHERE txid = ? AND change = 1 ORDER BY vout",
         )
-        .bind(hex::encode(txid))
+        .bind(txid.to_string())
         .fetch_all(wallet.storage().pool())
         .await
         .unwrap();
@@ -283,7 +299,7 @@ async fn other_create_options_keep_tx() {
             let result = created(wallet.create_action(args, None).await);
             let raw: Vec<u8> =
                 sqlx::query_scalar("SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?")
-                    .bind(hex::encode(result.txid.unwrap()))
+                    .bind(result.txid.unwrap().to_string())
                     .fetch_one(wallet.storage().pool())
                     .await
                     .unwrap();
@@ -315,7 +331,10 @@ async fn immediate_broadcast_writes_no_beef_dump() {
     let (wallet, parent) = funded_wallet().await;
     let started = std::time::SystemTime::now();
     let result = created(wallet.create_action(txid_only_payment(&parent), None).await);
-    let txid = hex::encode(result.txid.expect("the answer carries its txid"));
+    let txid = result
+        .txid
+        .expect("the answer carries its txid")
+        .to_string();
     assert_eq!(wallet.services().mock.call_count("post_beef"), 1);
 
     let path = std::env::temp_dir().join(format!("beef-{}.hex", &txid[..8]));

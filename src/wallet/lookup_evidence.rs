@@ -9,8 +9,8 @@
 //! an answer past the reference's limits is refused whole, as its
 //! `TransactionEvidenceError('limit')` rejects the lookup.
 
-use std::collections::{HashMap, HashSet};
 use crate::txid_text::BeefText;
+use std::collections::{HashMap, HashSet};
 
 use bsv_rs::block::ChainParams;
 use bsv_rs::overlay::OutputListItem;

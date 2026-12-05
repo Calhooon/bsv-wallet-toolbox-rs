@@ -93,7 +93,7 @@ impl Scene {
             block_hash: Some("cd".repeat(32)),
             block_height: Some(HEIGHT),
             merkle_path: Some(
-                MerklePath::from_coinbase_txid(txid, HEIGHT)
+                MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), HEIGHT)
                     .to_hex()
                     .unwrap(),
             ),
@@ -429,7 +429,7 @@ async fn count_status_busy_arms(status: &str, known: bool) -> usize {
     if !known {
         ev.txid = "ef".repeat(32);
         ev.merkle_path = Some(
-            MerklePath::from_coinbase_txid(&ev.txid, HEIGHT)
+            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&ev.txid).unwrap(), HEIGHT)
                 .to_hex()
                 .unwrap(),
         );

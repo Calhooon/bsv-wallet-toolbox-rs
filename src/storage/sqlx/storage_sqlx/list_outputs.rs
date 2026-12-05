@@ -494,7 +494,7 @@ mod tests {
             auth: &AuthId,
             offset: i32,
             limit: u32,
-        ) -> (usize, u32) {
+        ) -> (usize, u64) {
             let result = storage.list_outputs(auth, page(offset, limit)).await;
             let result = result.unwrap();
             (result.outputs.len(), result.total_outputs)

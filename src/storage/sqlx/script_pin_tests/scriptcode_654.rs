@@ -41,7 +41,7 @@ async fn verdict(
 ) -> crate::Result<()> {
     let (mut parent, mut child) = payment(&hex::encode(LOCK));
     parent.set_version(2);
-    child.inputs_mut()[0].source_txid = Some(parent.id());
+    child.inputs_mut()[0].source_txid = Some(bsv_rs::Txid::from_hex(&parent.id()).unwrap());
     child.set_version(2);
     let raw = parse_transaction(&child.to_binary()).unwrap();
     let digest = compute_sighash_dispatched_for_signing(&SighashParams {

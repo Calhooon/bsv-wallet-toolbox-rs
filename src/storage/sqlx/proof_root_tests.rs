@@ -171,7 +171,9 @@ async fn the_walks_own_fetch_with_no_tracker_stores_nothing() {
 
     let beef = walk(&s, txid, None).await;
 
-    let subject = beef.find_txid(txid).expect("the subject rides in the BEEF");
+    let subject = beef
+        .find_txid(bsv_rs::Txid::from_hex(txid).unwrap())
+        .expect("the subject rides in the BEEF");
     assert!(
         subject.bump_index().is_none(),
         "an unverifiable fetched proof is not attached"
@@ -268,13 +270,15 @@ async fn an_unchecked_stored_proof_is_demoted_on_read_when_its_root_is_not_activ
     let tracker = tracker_with(&[(1, COINBASE_TXID)]);
     let beef = walk(&s, &child_txid, Some(&tracker)).await;
 
-    let child = beef.find_txid(&child_txid).expect("the child rides");
+    let child = beef
+        .find_txid(bsv_rs::Txid::from_hex(&child_txid).unwrap())
+        .expect("the child rides");
     assert!(
         child.bump_index().is_none(),
         "the refuted bump is not attached"
     );
     assert!(
-        beef.find_txid(COINBASE_TXID)
+        beef.find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
             .and_then(|t| t.bump_index())
             .is_some(),
         "the parent's checked proof terminates the walk"
@@ -310,7 +314,7 @@ async fn an_unchecked_stored_proof_is_kept_when_no_tracker_can_decide() {
 
     let beef = walk(&s, COINBASE_TXID, None).await;
     assert!(beef
-        .find_txid(COINBASE_TXID)
+        .find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
         .and_then(|t| t.bump_index())
         .is_some());
     assert!(proven_row(&s, COINBASE_TXID).await.is_some());
@@ -341,7 +345,7 @@ async fn an_unchecked_active_proof_is_checked_once_then_treated_as_checked() {
     let confirms = tracker_with(&[(500, COINBASE_TXID)]);
     let beef = walk(&s, COINBASE_TXID, Some(&confirms)).await;
     assert!(beef
-        .find_txid(COINBASE_TXID)
+        .find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
         .and_then(|t| t.bump_index())
         .is_some());
     assert!(proven_row(&s, COINBASE_TXID).await.is_some());
@@ -349,7 +353,7 @@ async fn an_unchecked_active_proof_is_checked_once_then_treated_as_checked() {
     let refutes = tracker_with(&[]);
     let beef = walk(&s, COINBASE_TXID, Some(&refutes)).await;
     assert!(
-        beef.find_txid(COINBASE_TXID)
+        beef.find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
             .and_then(|t| t.bump_index())
             .is_none(),
         "a refuted bump is never attached"
@@ -410,7 +414,7 @@ async fn compaction_checks_an_unchecked_proof_once() {
         b
     };
     let attached = |b: &Beef| {
-        b.find_txid(COINBASE_TXID)
+        b.find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
             .and_then(|t| t.bump_index())
             .is_some()
     };
@@ -510,7 +514,7 @@ async fn compaction_attaches_no_unchecked_proof_without_a_tracker_answer() {
             .unwrap();
         drop(conn);
         assert!(
-            beef.find_txid(COINBASE_TXID)
+            beef.find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
                 .and_then(|t| t.bump_index())
                 .is_none(),
             "{case}: an unchecked proof is not attached by compaction"
@@ -604,7 +608,7 @@ async fn the_monitors_compaction_with_no_tracker_stores_no_unchecked_proof() {
     let after = Beef::from_binary(&after).unwrap();
     assert!(
         after
-            .find_txid(COINBASE_TXID)
+            .find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
             .and_then(|t| t.bump_index())
             .is_none(),
         "no unchecked proof is written into a stored BEEF"
@@ -625,10 +629,10 @@ async fn the_monitors_compaction_with_no_tracker_stores_no_unchecked_proof() {
             .unwrap();
     let after = Beef::from_binary(&after).unwrap();
     assert!(after
-        .find_txid(COINBASE_TXID)
+        .find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
         .and_then(|t| t.bump_index())
         .is_some());
-    assert!(after.txs.len() == 1, "the unreached filler is pruned");
+    assert!(after.txs().len() == 1, "the unreached filler is pruned");
 }
 
 // =============================================================================

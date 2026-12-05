@@ -331,7 +331,7 @@ fn a_wallet_over_a_manager_answers_held() {
     let args = common::args(beef, common::payment(&sender, PREFIX, "bQ=="));
     let answer = runtime.block_on(wallet.internalize_action(args, Some(ORIGIN)));
     let named = match &answer {
-        Err(bsv_rs::Error::WalletReviewActions(r)) => r.txid.map(hex::encode),
+        Err(bsv_rs::Error::WalletReviewActions(r)) => r.txid.map(|t| t.to_string()),
         _ => None,
     };
     let read = common::read_answer(answer);

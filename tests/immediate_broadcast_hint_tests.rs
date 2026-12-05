@@ -78,11 +78,12 @@ async fn seed() -> (StorageSqlx, PrivateKey, String) {
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some("00".repeat(32)),
+            source_txid: Some(bsv_rs::Txid::from_hex(&"00".repeat(32)).unwrap()),
             source_output_index: 0xffff_ffff,
             unlocking_script: Some(UnlockingScript::from_hex("00").unwrap()),
             unlocking_script_template: None,
             sequence: 0xffff_ffff,
+            ..Default::default()
         }],
         vec![TransactionOutput {
             satoshis: Some(FUNDING_SATS),
@@ -93,7 +94,10 @@ async fn seed() -> (StorageSqlx, PrivateKey, String) {
     );
     let parent_txid = parent.id();
     let now = chrono::Utc::now();
-    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(&parent_txid, 100_000);
+    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
+        100_000,
+    );
     sqlx::query("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at) VALUES (?, 100000, 0, ?, ?, ?, ?, ?, ?)")
         .bind(&parent_txid).bind("aa".repeat(32)).bind(&parent_txid).bind(bump.to_binary().unwrap())
         .bind(parent.to_binary()).bind(now).bind(now).execute(storage.writer()).await.expect("proven funding parent");
@@ -321,7 +325,7 @@ async fn create_action_answered_465_naming_a_competitor_is_a_hint_not_an_error()
         .create_action(pay_args(true), Some("test.local"))
         .await
         .expect("a broadcaster's refusal is not an error to the caller");
-    let txid = hex::encode(result.txid.expect("the txid"));
+    let txid = result.txid.expect("the txid").to_string();
     let swr = result.send_with_results.expect("sendWithResults");
     assert_eq!(swr.len(), 1);
     assert!(
@@ -329,7 +333,7 @@ async fn create_action_answered_465_naming_a_competitor_is_a_hint_not_an_error()
         "BRC-100's word for a transaction not yet proven: {:?}",
         swr[0].status
     );
-    assert_eq!(hex::encode(swr[0].txid), txid);
+    assert_eq!(swr[0].txid.to_string(), txid);
 
     let storage = wallet.storage();
     assert_eq!(
@@ -360,7 +364,7 @@ async fn create_action_answered_a_double_spend_word_naming_no_competitor_schedul
         .create_action(pay_args(true), Some("test.local"))
         .await
         .expect("a double-spend word is not an error to the caller");
-    let txid = hex::encode(result.txid.expect("the txid"));
+    let txid = result.txid.expect("the txid").to_string();
     assert!(matches!(
         result.send_with_results.expect("sendWithResults")[0].status,
         SendWithResultStatus::Sending
@@ -427,7 +431,7 @@ async fn a_status_source_holding_it_on_the_next_pass_promotes_it() {
         .create_action(pay_args(true), Some("test.local"))
         .await
         .expect("a refusal is not an error");
-    let txid = hex::encode(result.txid.expect("the txid"));
+    let txid = result.txid.expect("the txid").to_string();
     let storage = wallet.storage();
     assert_eq!(
         words(storage, &txid).await,
@@ -473,7 +477,7 @@ async fn create_action_whose_post_reaches_no_broadcaster_is_the_same_hint() {
         .create_action(pay_args(true), Some("test.local"))
         .await
         .expect("a transport fault is not an error to the caller");
-    let txid = hex::encode(result.txid.expect("the txid"));
+    let txid = result.txid.expect("the txid").to_string();
     assert!(matches!(
         result.send_with_results.expect("sendWithResults")[0].status,
         SendWithResultStatus::Sending
@@ -524,7 +528,7 @@ async fn sign_action_answered_465_is_a_hint_not_an_error() {
         )
         .await
         .expect("a broadcaster's refusal is not an error to the caller");
-    let txid = hex::encode(signed.txid.expect("the txid"));
+    let txid = signed.txid.expect("the txid").to_string();
 
     let storage = wallet.storage();
     assert_eq!(
@@ -540,7 +544,8 @@ async fn sign_action_answered_465_is_a_hint_not_an_error() {
 /// carrying its funding parent and a post-Genesis mainnet proof.
 fn incoming_atomic_beef() -> (Vec<u8>, String) {
     let mut parent = Transaction::new();
-    let mut parent_input = TransactionInput::new("11".repeat(32), 0);
+    let mut parent_input =
+        TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
     parent_input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     parent.inputs_mut().push(parent_input);
     parent.outputs_mut().push(TransactionOutput {
@@ -551,7 +556,7 @@ fn incoming_atomic_beef() -> (Vec<u8>, String) {
     let parent_txid = parent.id();
     let mut tx = Transaction::new();
     tx.set_version(1);
-    let mut input = TransactionInput::new(parent_txid.clone(), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent_txid.clone()).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -562,13 +567,17 @@ fn incoming_atomic_beef() -> (Vec<u8>, String) {
     let txid = tx.id();
     let mut beef = Beef::new();
     let bump_index = beef.merge_bump(bsv_rs::transaction::MerklePath::from_coinbase_txid(
-        &parent_txid,
+        bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
         ProtocolEra::MAINNET_GENESIS_HEIGHT + 101,
     ));
     beef.merge_raw_tx(parent.to_binary(), Some(bump_index))
         .unwrap();
     beef.merge_transaction(tx);
-    (beef.to_binary_atomic(&txid).unwrap(), txid)
+    (
+        beef.to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+            .unwrap(),
+        txid,
+    )
 }
 
 /// RED at `32a494d`: `internalizeAction`'s post answered 465 marked the

@@ -35,7 +35,7 @@ async fn test_walk_terminates_at_a_proven_ancestor() {
         kept.contains(&chain[1].1),
         "the proven parent contributes its transaction"
     );
-    assert_eq!(beef.bumps.len(), 1, "and its BUMP");
+    assert_eq!(beef.bumps().len(), 1, "and its BUMP");
     assert!(
         !kept.contains(&chain[0].1),
         "the recursion stops at the proven parent"
@@ -72,7 +72,7 @@ async fn test_walk_carries_an_unproven_ancestor_whole() {
     let kept = beef_txids(&beef);
     assert_eq!(kept.len(), 3, "the unproven middle hop is carried whole");
     assert!(kept.contains(&chain[1].1));
-    assert_eq!(beef.bumps.len(), 1, "the walk still reaches the proof");
+    assert_eq!(beef.bumps().len(), 1, "the walk still reaches the proof");
 }
 
 /// A valid BEEF is never refused for its counts (the no-limits posture):
@@ -118,7 +118,7 @@ async fn test_walk_reaches_the_proven_anchor_at_any_depth() {
     let kept = beef_txids(&beef);
     assert_eq!(kept.len(), HOPS, "every unproven ancestor is carried");
     assert!(kept.contains(&chain[0].1), "down to the proven anchor");
-    assert_eq!(beef.bumps.len(), 1);
+    assert_eq!(beef.bumps().len(), 1);
     // The walk holds children ahead of their parents; bsv-rs judges the
     // order held (BRC-62, since 0.9.0), so the check reads it sorted, as
     // the assembly and `to_binary` do.
@@ -198,18 +198,14 @@ async fn test_walk_links_a_root_that_a_siblings_bump_carries_unflagged() {
     beef.merge_bump(MerklePath {
         block_height: 964_422,
         path: vec![vec![
-            bsv_rs::transaction::MerklePathLeaf {
-                offset: 0,
-                hash: Some(txid_a.clone()),
-                txid: true,
-                duplicate: false,
-            },
-            bsv_rs::transaction::MerklePathLeaf {
-                offset: 1,
-                hash: Some(txid_b.clone()),
-                txid: false,
-                duplicate: false,
-            },
+            bsv_rs::transaction::MerklePathLeaf::new_txid(
+                0,
+                bsv_rs::Txid::from_hex(&txid_a).unwrap(),
+            ),
+            bsv_rs::transaction::MerklePathLeaf::new(
+                1,
+                bsv_rs::transaction::MerkleHash::from_hex(&txid_b).unwrap(),
+            ),
         ]],
     });
     let mut pending = vec![(txid_b.clone(), 0usize)];
@@ -226,7 +222,9 @@ async fn test_walk_links_a_root_that_a_siblings_bump_carries_unflagged() {
     )
     .await
     .unwrap();
-    let b = beef.find_txid(&txid_b).expect("B is carried");
+    let b = beef
+        .find_txid(bsv_rs::Txid::from_hex(&txid_b).unwrap())
+        .expect("B is carried");
     assert_eq!(
         b.bump_index(),
         Some(0),
@@ -365,5 +363,5 @@ async fn test_walk_queues_every_input_of_an_unproven_transaction() {
         kept.contains(&right),
         "its right parent is walked though the left one was queued ahead of it"
     );
-    assert_eq!(beef.bumps.len(), 2, "each parent with its BUMP");
+    assert_eq!(beef.bumps().len(), 2, "each parent with its BUMP");
 }

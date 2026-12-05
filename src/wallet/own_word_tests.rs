@@ -166,7 +166,7 @@ async fn create_accepts_its_own_input_valid_under_the_word() {
         let made = create_with_caller_script(&scene, script, no_send)
             .await
             .unwrap();
-        let txid = hex::encode(made.txid.unwrap());
+        let txid = made.txid.unwrap().to_string();
         let status: String = sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
             .bind(&txid)
             .fetch_one(scene.wallet.storage().pool())
@@ -221,7 +221,7 @@ async fn supply_source(scene: &NamedInputScene) -> Vec<u8> {
     let mut beef = Beef::new();
     let height = ProtocolEra::MAINNET_GENESIS_HEIGHT + 100;
     let index = beef.merge_bump(MerklePath::from_coinbase_txid(
-        &scene.input.source_txid,
+        bsv_rs::Txid::from_hex(&scene.input.source_txid).unwrap(),
         height,
     ));
     beef.merge_raw_tx(raw, Some(index)).unwrap();
@@ -260,8 +260,8 @@ fn supplied_args(
     let options = args.options.as_mut().unwrap();
     match respond {
         Respond::KnownTxid => {
-            let txid = hex::decode(&scene.input.source_txid).unwrap();
-            options.known_txids = Some(vec![txid.try_into().unwrap()]);
+            let txid = bsv_rs::Txid::from_hex(&scene.input.source_txid).unwrap();
+            options.known_txids = Some(vec![txid]);
         }
         Respond::TxidOnly => options.return_txid_only = Some(true),
         Respond::NoSend => {}
@@ -372,8 +372,8 @@ async fn create_txid_only_signs_and_stores_the_untrimmed_assembly() {
         options.no_send = Some(no_send);
         options.accept_delayed_broadcast = Some(delayed);
         options.return_txid_only = Some(true);
-        let source = hex::decode(&scene.input.source_txid).unwrap();
-        options.known_txids = Some(vec![source.try_into().unwrap()]);
+        let source = bsv_rs::Txid::from_hex(&scene.input.source_txid).unwrap();
+        options.known_txids = Some(vec![source]);
         let script = script_for_create_action(&scene);
         args.inputs = Some(vec![scene.caller_input(
             Some(script),
@@ -385,11 +385,13 @@ async fn create_txid_only_signs_and_stores_the_untrimmed_assembly() {
             .create_action(args, Some(ORIGINATOR))
             .await
             .unwrap();
-        let txid = hex::encode(made.txid.unwrap());
+        let txid = made.txid.unwrap().to_string();
         assert_eq!(posts(&scene), 0, "stored or delayed, nothing posted");
         let stored = stored_input_beef(&scene, &txid).await;
         let beef = Beef::from_binary(&stored.expect("the input BEEF is stored")).unwrap();
-        let entry = beef.find_txid(&scene.input.source_txid).unwrap();
+        let entry = beef
+            .find_txid(bsv_rs::Txid::from_hex(&scene.input.source_txid).unwrap())
+            .unwrap();
         assert!(!entry.is_txid_only(), "the stored copy is untrimmed");
     }
 }

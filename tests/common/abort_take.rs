@@ -211,9 +211,12 @@ pub async fn store_checked_proof(store: &StorageSqlx, competitor: &[u8]) {
         .unwrap()
         .id();
     let (root, path) = {
-        let path = MerklePath::from_coinbase_txid(&id, PROVEN_HEIGHT);
+        let path =
+            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&id).unwrap(), PROVEN_HEIGHT);
         (
-            path.compute_root(Some(&id)).unwrap(),
+            path.compute_root(Some(bsv_rs::Txid::from_hex(&id).unwrap()))
+                .unwrap()
+                .to_string(),
             path.to_binary().unwrap(),
         )
     };
@@ -774,7 +777,7 @@ pub async fn read(f: &Fixture, received: bool) -> Reading {
         .unwrap()
         .actions
         .iter()
-        .find(|a| hex::encode(a.txid) == f.txid)
+        .find(|a| a.txid.to_string() == f.txid)
         .map(|a| format!("{:?}", a.status));
     let _ = &f.parent_txid;
     Reading {

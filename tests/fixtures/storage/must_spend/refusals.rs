@@ -91,7 +91,7 @@ async fn a_named_coin_whose_beef_cannot_be_built_is_the_refusal() -> Result<()> 
     let (txid, _) = outpoint(&replay, "funding.3");
     let parent = replay.seeds["funding"].tx.inputs()[0]
         .source_txid
-        .clone()
+        .map(|t| t.to_string())
         .unwrap_or_default();
     sqlx::query("UPDATE transactions SET status = 'unproven', proven_tx_id = NULL WHERE txid = ?")
         .bind(&txid)

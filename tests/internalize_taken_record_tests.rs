@@ -218,7 +218,7 @@ async fn nosend_merged_by_its_owner() -> (
         .create_action(spend(lock_b, 1_000), Some(ORIGIN))
         .await
         .expect("a noSend action");
-    let t = hex::encode(made.txid.expect("txid"));
+    let t = made.txid.expect("txid").to_string();
     assert_eq!(status_of(&wallet_a, &root_a, &t).await, "nosend");
     let (raw, paid_vout): (Vec<u8>, i64) = sqlx::query_as(
         "SELECT t.raw_tx, o.vout FROM transactions t JOIN outputs o \
@@ -231,7 +231,9 @@ async fn nosend_merged_by_its_owner() -> (
     let paid_vout = u32::try_from(paid_vout).unwrap();
     let mut atomic = Beef::from_binary(&fund).unwrap();
     atomic.merge_raw_tx(raw, None).unwrap();
-    let beef_t = atomic.to_binary_atomic(&t).unwrap();
+    let beef_t = atomic
+        .to_binary_atomic(bsv_rs::Txid::from_hex(&t).unwrap())
+        .unwrap();
 
     internalize(
         &wallet_a,

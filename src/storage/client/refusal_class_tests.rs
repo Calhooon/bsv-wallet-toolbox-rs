@@ -183,19 +183,19 @@ async fn review_actions_keeps_its_results() {
     assert_eq!(err.to_string(), message);
     let expected = ReviewActionsRefusal::with_members(
         vec![ReviewActionResult {
-            txid: [0x11; 32],
+            txid: Some(bsv_rs::Txid::from_display_bytes([0x11; 32])),
             status: ReviewActionResultStatus::DoubleSpend,
-            competing_txs: Some(vec![[0x22; 32]]),
+            competing_txs: Some(vec![bsv_rs::Txid::from_display_bytes([0x22; 32])]),
             competing_beef: Some(vec![1, 2, 3]),
         }],
         vec![SendWithResult {
-            txid: [0x11; 32],
+            txid: bsv_rs::Txid::from_display_bytes([0x11; 32]),
             status: SendWithResultStatus::Failed,
         }],
-        Some([0x11; 32]),
+        Some(bsv_rs::Txid::from_display_bytes([0x11; 32])),
         None,
         Some(vec![bsv_rs::wallet::Outpoint {
-            txid: [0x11; 32],
+            txid: bsv_rs::Txid::from_display_bytes([0x11; 32]),
             vout: 0,
         }]),
     );

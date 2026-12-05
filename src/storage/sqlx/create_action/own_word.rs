@@ -11,11 +11,11 @@
 //! (`beef_verification::verify_own`), at the tip read before any writer.
 
 use super::beef_storage::get_tx_with_proof;
-use crate::txid_text::BeefText;
 use super::beef_verification::{header_fault, mining_tip, verify_own, SourceTx};
 use crate::error::{Error, Result};
 use crate::services::services::NO_HEADER_SERVICE;
 use crate::services::WalletServices;
+use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::ChainTip;
 use bsv_rs::transaction::{Beef, ChainTracker, MerklePath, Transaction};
 use sqlx::SqliteConnection;

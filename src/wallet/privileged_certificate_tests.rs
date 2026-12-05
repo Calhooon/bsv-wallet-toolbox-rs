@@ -138,7 +138,10 @@ async fn prove_revealing(
 }
 
 /// What the verifier reads with its keyring: the `name` field's plaintext.
-fn verifier_reads(master: &MasterCertificate, keyring: &IndexMap<String, String>) -> String {
+fn verifier_reads(
+    master: &MasterCertificate,
+    keyring: &IndexMap<String, String, impl std::hash::BuildHasher>,
+) -> String {
     let field_key = ProtoWallet::new(Some(verifier()))
         .decrypt(DecryptArgs {
             ciphertext: BASE64.decode(&keyring["name"]).unwrap(),

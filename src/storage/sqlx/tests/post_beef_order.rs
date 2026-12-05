@@ -17,9 +17,10 @@ const PROOF_HEIGHT: u32 = bsv_rs::script::ProtocolEra::MAINNET_GENESIS_HEIGHT + 
 
 fn raw_spending(txid: &str) -> Vec<u8> {
     let mut transaction = Transaction::new();
-    transaction
-        .inputs_mut()
-        .push(TransactionInput::new(txid.to_string(), 0));
+    transaction.inputs_mut().push(TransactionInput::new(
+        bsv_rs::Txid::from_hex(&txid.to_string()).unwrap(),
+        0,
+    ));
     transaction.outputs_mut().push(TransactionOutput::new(
         1_000,
         LockingScript::from_hex("51").unwrap(),
@@ -44,12 +45,10 @@ async fn assert_restored_ancestor_order(trimmed: bool) {
     let child_txid = compute_txid(&child_raw);
     let proof = MerklePath {
         block_height: PROOF_HEIGHT,
-        path: vec![vec![MerklePathLeaf {
-            offset: 0,
-            hash: Some(ancestor_txid.clone()),
-            txid: true,
-            duplicate: false,
-        }]],
+        path: vec![vec![MerklePathLeaf::new_txid(
+            0,
+            bsv_rs::Txid::from_hex(&ancestor_txid).unwrap(),
+        )]],
     };
     let recorded_at = Utc::now();
     sqlx::query(
@@ -71,7 +70,7 @@ async fn assert_restored_ancestor_order(trimmed: bool) {
     let mut input_beef = Beef::new();
     if trimmed {
         input_beef.merge_bump(proof);
-        input_beef.merge_txid_only(ancestor_txid.clone());
+        input_beef.merge_txid_only(bsv_rs::Txid::from_hex(&ancestor_txid.clone()).unwrap());
     }
     input_beef.merge_raw_tx(parent_raw, None).unwrap();
     let post = StoredPost {
@@ -89,10 +88,10 @@ async fn assert_restored_ancestor_order(trimmed: bool) {
     assert!(received.verify_valid(false).valid);
     assert_eq!(received.version, BEEF_V1);
     assert_eq!(
-        received.txs.iter().map(BeefTx::txid).collect::<Vec<_>>(),
+        received.txs().iter().map(BeefTx::txid).collect::<Vec<_>>(),
         [ancestor_txid, parent_txid, child_txid]
     );
-    assert!(received.txs.iter().all(|tx| !tx.is_txid_only()));
+    assert!(received.txs().iter().all(|tx| !tx.is_txid_only()));
     assert_eq!(post_services.call_count("get_raw_tx"), 0);
     assert_eq!(post_services.call_count("get_merkle_path"), 0);
     assert_eq!(post_services.call_count("post_beef"), 0);

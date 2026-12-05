@@ -87,7 +87,10 @@ async fn internalize_sweep(lock_derives: bool) -> Swept {
 #[tokio::test]
 async fn a_sweep_past_the_link_budget_with_a_payment_key_that_does_not_derive_is_refused() {
     let swept = internalize_sweep(false).await;
-    let linked = Transaction::from_beef(&swept.beef, Some(&swept.txid));
+    let linked = Transaction::from_beef(
+        &swept.beef,
+        Some(bsv_rs::Txid::from_hex(&swept.txid).unwrap()),
+    );
     assert!(linked.is_err(), "the linking door refuses the sweep");
     let (class, text) = refusal(swept.answer, "the sweep");
     assert_eq!(class, WalletRefusalClass::InvalidParameter);

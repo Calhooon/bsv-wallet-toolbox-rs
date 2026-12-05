@@ -32,7 +32,7 @@ fn test_validate_input_empty_unlocking_script_and_zero_length() {
     ] {
         args.inputs = Some(vec![CreateActionInput {
             outpoint: Outpoint {
-                txid: [0x11; 32],
+                txid: bsv_rs::Txid::from_display_bytes([0x11; 32]),
                 vout: 0,
             },
             input_description: "Test input".to_string(),
@@ -315,7 +315,7 @@ fn test_validate_input_missing_unlocking_script() {
         input_beef: None,
         inputs: Some(vec![CreateActionInput {
             outpoint: Outpoint {
-                txid: txid_arr,
+                txid: bsv_rs::Txid::from_display_bytes(txid_arr),
                 vout: 0,
             },
             input_description: "Test input".to_string(),
@@ -349,7 +349,7 @@ fn test_validate_input_unlocking_script_length_mismatch() {
         input_beef: None,
         inputs: Some(vec![CreateActionInput {
             outpoint: Outpoint {
-                txid: txid_arr,
+                txid: bsv_rs::Txid::from_display_bytes(txid_arr),
                 vout: 0,
             },
             input_description: "Test input".to_string(),
@@ -382,7 +382,7 @@ fn test_validate_duplicate_input_outpoints() {
         inputs: Some(vec![
             CreateActionInput {
                 outpoint: Outpoint {
-                    txid: txid_arr,
+                    txid: bsv_rs::Txid::from_display_bytes(txid_arr),
                     vout: 0,
                 },
                 input_description: "Input 1".to_string(),
@@ -392,7 +392,7 @@ fn test_validate_duplicate_input_outpoints() {
             },
             CreateActionInput {
                 outpoint: Outpoint {
-                    txid: txid_arr,
+                    txid: bsv_rs::Txid::from_display_bytes(txid_arr),
                     vout: 0,
                 }, // Same outpoint
                 input_description: "Input 2".to_string(),
@@ -425,7 +425,7 @@ fn test_validate_valid_input() {
         input_beef: None,
         inputs: Some(vec![CreateActionInput {
             outpoint: Outpoint {
-                txid: txid_arr,
+                txid: bsv_rs::Txid::from_display_bytes(txid_arr),
                 vout: 0,
             },
             input_description: "Valid input".to_string(),

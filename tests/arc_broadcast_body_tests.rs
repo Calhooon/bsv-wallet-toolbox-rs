@@ -93,7 +93,7 @@ fn row(name: &str) -> &'static [u8] {
 /// The subject: the last transaction of the plain twin.
 fn subject_of(plain: &[u8]) -> String {
     let beef = Beef::from_binary(plain).expect("the plain row parses");
-    beef.txs.last().expect("a transaction").txid()
+    beef.txs().last().expect("a transaction").txid().to_string()
 }
 
 /// What one request looked like to the mock.
@@ -549,9 +549,12 @@ async fn an_arc_400_leaves_the_transactions_word_unchanged() {
         .expect("basket");
 
     let beef = Beef::from_binary(plain).unwrap();
-    let subject_tx = beef.txs.last().unwrap().tx().unwrap().clone();
+    let subject_tx = beef.txs().last().unwrap().tx().unwrap().clone();
     let raw = subject_tx.to_binary();
-    let parent_txid = subject_tx.inputs()[0].get_source_txid().unwrap();
+    let parent_txid = subject_tx.inputs()[0]
+        .get_source_txid()
+        .unwrap()
+        .to_string();
     let then = chrono::Utc::now() - chrono::Duration::minutes(5);
     let lock = hex::decode("51").unwrap();
 

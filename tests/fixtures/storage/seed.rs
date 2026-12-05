@@ -55,15 +55,11 @@ impl ChainTracker for FixtureTracker {
     ) -> std::result::Result<Option<bsv_rs::transaction::beef_stream::ChainTip>, ChainTrackerError>
     {
         #[allow(deprecated)]
-        let tip = bsv_rs::transaction::beef_stream::ChainTip {
-            height: 880_000,
-            median_time_past: 1_700_000_000,
-            // The deprecated copy (bsv-rs 0.9.0-beta.4) from ChainParams; the
+        let tip = // The deprecated copy (bsv-rs 0.9.0-beta.4) from ChainParams; the
             // verifiers read ChainParams alone (#451).
-            genesis_height: bsv_rs::block::ChainParams::mainnet().genesis_height,
-            csv_height: 419_328,
-            next_block_time: None,
-        };
+            bsv_rs::transaction::beef_stream::ChainTip::new(880_000, 1_700_000_000)
+            .with_genesis_height(bsv_rs::block::ChainParams::mainnet().genesis_height)
+            .with_csv_height(419_328);
         Ok(Some(tip))
     }
 }
@@ -143,7 +139,7 @@ pub(super) async fn setup(inputs: &Inputs) -> Result<Replay> {
         .seeds
         .values()
         .filter_map(|seed| seed.proof.as_ref())
-        .map(|p| Ok((p.block_height, p.compute_root(None)?)))
+        .map(|p| Ok((p.block_height, p.compute_root(None)?.to_string())))
         .collect::<Result<Vec<_>>>()?;
     replay
         .storage
@@ -212,7 +208,7 @@ async fn seed_transaction(replay: &mut Replay, seed: &SeedTransaction, index: us
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some(source_txid),
+            source_txid: Some(bsv_rs::Txid::from_hex(&source_txid).unwrap()),
             source_output_index: vout,
             unlocking_script: Some(match &seed.unlocking {
                 Some(script) => UnlockingScript::from_binary(&hex::decode(script)?)?,
@@ -220,14 +216,18 @@ async fn seed_transaction(replay: &mut Replay, seed: &SeedTransaction, index: us
             }),
             unlocking_script_template: None,
             sequence: u32::MAX,
+            ..Default::default()
         }],
         outputs,
         index as u32,
     );
     let txid = tx.id();
-    let proof = seed
-        .proven
-        .then(|| MerklePath::from_coinbase_txid(&txid, 100_000 + index as u32));
+    let proof = seed.proven.then(|| {
+        MerklePath::from_coinbase_txid(
+            bsv_rs::Txid::from_hex(&txid).unwrap(),
+            100_000 + index as u32,
+        )
+    });
     if seed.store {
         let proven_id = if let Some(proof) = &proof {
             Some(sqlx::query("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)")
@@ -307,7 +307,7 @@ impl Replay {
         }
         let mut beef = Beef::new();
         merge(self, name, &mut beef)?;
-        Ok(beef.to_binary_atomic(&self.seeds[name].tx.id())?)
+        Ok(beef.to_binary_atomic(bsv_rs::Txid::from_hex(&self.seeds[name].tx.id()).unwrap())?)
     }
 }
 

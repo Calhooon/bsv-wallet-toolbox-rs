@@ -107,7 +107,7 @@ fn prepare() -> CreateActionArgs {
     )
 }
 
-fn naming(txids: &[[u8; 32]], delayed: bool) -> CreateActionOptions {
+fn naming(txids: &[bsv_rs::Txid], delayed: bool) -> CreateActionOptions {
     CreateActionOptions {
         send_with: Some(txids.to_vec()),
         accept_delayed_broadcast: Some(delayed),
@@ -117,12 +117,12 @@ fn naming(txids: &[[u8; 32]], delayed: bool) -> CreateActionOptions {
 
 /// Call 2's arguments, as the reference payer builds them: a description
 /// and two options, no inputs, no outputs, no labels.
-fn submit(txid: [u8; 32]) -> CreateActionArgs {
+fn submit(txid: bsv_rs::Txid) -> CreateActionArgs {
     action(None, naming(&[txid], false))
 }
 
 /// Call 1 through `wallet`: the prepared payment's txid.
-async fn prepared<S>(wallet: &W<S>) -> [u8; 32]
+async fn prepared<S>(wallet: &W<S>) -> bsv_rs::Txid
 where
     S: WalletStorageProvider + Send + Sync + 'static,
 {
@@ -134,8 +134,8 @@ where
 }
 
 /// (transaction statuses, request statuses) of `txid`.
-async fn words(store: &StorageSqlx, txid: &[u8; 32]) -> (Vec<String>, Vec<String>) {
-    let txid = hex::encode(txid);
+async fn words(store: &StorageSqlx, txid: &bsv_rs::Txid) -> (Vec<String>, Vec<String>) {
+    let txid = txid.to_string();
     let tx = sqlx::query_scalar::<_, String>("SELECT status FROM transactions WHERE txid = ?")
         .bind(&txid)
         .fetch_all(store.pool())
@@ -191,12 +191,12 @@ fn listed(results: Option<&[SendWithResult]>) -> Vec<(String, String)> {
     results
         .unwrap_or_default()
         .iter()
-        .map(|r| (hex::encode(r.txid), format!("{:?}", r.status)))
+        .map(|r| (r.txid.to_string(), format!("{:?}", r.status)))
         .collect()
 }
 
-fn entry(txid: &[u8; 32], word: &str) -> (String, String) {
-    (hex::encode(txid), word.to_string())
+fn entry(txid: &bsv_rs::Txid, word: &str) -> (String, String) {
+    (txid.to_string(), word.to_string())
 }
 
 /// The answer of a call that built nothing carries `sendWithResults` alone.
@@ -242,7 +242,7 @@ async fn the_payers_sequence(coins: u32) {
     let posted = posts(&wallet);
     assert_eq!(posted.len(), 1, "one post: {posted:?}");
     assert!(
-        posted[0].contains(&format!("txids=[\"{}\"]", hex::encode(txid))),
+        posted[0].contains(&format!("txids=[\"{}\"]", txid.to_string())),
         "exactly the payment: {posted:?}"
     );
 }
@@ -266,7 +266,7 @@ async fn a_payment_aborted_between_the_calls_is_not_sent() {
     let aborted = wallet
         .abort_action(
             AbortActionArgs {
-                reference: hex::encode(txid),
+                reference: txid.to_string(),
             },
             Some(ORIGIN),
         )
@@ -294,7 +294,7 @@ async fn a_payment_aborted_between_the_calls_is_not_sent() {
 /// broadcaster's answer, and what is read back.
 async fn cell(
     services: MockWalletServices,
-    options: impl FnOnce([u8; 32]) -> CreateActionOptions,
+    options: impl FnOnce(bsv_rs::Txid) -> CreateActionOptions,
 ) -> (Vec<String>, (Vec<String>, Vec<String>), usize) {
     let wallet = wallet_on(&store().await, &PrivateKey::random(), 3, services).await;
     let txid = prepared(&wallet).await;
@@ -306,7 +306,7 @@ async fn cell(
     assert_nothing_made(&answer);
     assert_eq!(counts(wallet.storage()).await, before, "nothing built");
     let read = entries(&answer);
-    assert!(read.iter().all(|(t, _)| *t == hex::encode(txid)));
+    assert!(read.iter().all(|(t, _)| *t == txid.to_string()));
     (
         read.into_iter().map(|(_, w)| w).collect(),
         words(wallet.storage(), &txid).await,
@@ -401,14 +401,14 @@ async fn two_users(a_services: MockWalletServices) -> (W, W) {
     (a, b)
 }
 
-async fn abort<S>(wallet: &W<S>, txid: &[u8; 32])
+async fn abort<S>(wallet: &W<S>, txid: &bsv_rs::Txid)
 where
     S: WalletStorageProvider + Send + Sync + 'static,
 {
     wallet
         .abort_action(
             AbortActionArgs {
-                reference: hex::encode(txid),
+                reference: txid.to_string(),
             },
             Some(ORIGIN),
         )
@@ -419,7 +419,7 @@ where
 /// The named txid of each cell of the rule, on a fresh pair of users:
 /// the cell's name, the caller's wallet, the txid and the store's words
 /// for it before the call.
-async fn named_cell(name: &str) -> (W, [u8; 32]) {
+async fn named_cell(name: &str) -> (W, bsv_rs::Txid) {
     let (a, b) = two_users(accepting()).await;
     let txid = match name {
         "another user's" => prepared(&b).await,
@@ -428,7 +428,7 @@ async fn named_cell(name: &str) -> (W, [u8; 32]) {
             abort(&a, &txid).await;
             txid
         }
-        "unknown" => [0x5a; 32],
+        "unknown" => bsv_rs::Txid::from_display_bytes([0x5a; 32]),
         "already unproven" => {
             let txid = prepared(&a).await;
             a.create_action(submit(txid), Some(ORIGIN)).await.unwrap();
@@ -505,7 +505,7 @@ async fn a_named_txid_beside_a_new_action_is_sent_only_when_it_is_the_callers_no
         let posted = posts(&a);
         let last = posted.last().expect("the new action's post");
         assert!(
-            last.contains(&format!("txids=[\"{}\"]", hex::encode(own))),
+            last.contains(&format!("txids=[\"{}\"]", own.to_string())),
             "{name}: the new action alone is posted: {last}"
         );
     }
@@ -538,10 +538,10 @@ async fn of_two_named_txids_beside_a_new_action_the_one_not_the_callers_is_not_s
     assert_eq!(words(a.storage(), &theirs).await, word("nosend", "nosend"));
     assert_eq!(words(a.storage(), &mine).await, word("unproven", "unmined"));
     let last = posts(&a).pop().expect("the one post");
-    let both = format!("txids={:?}", [hex::encode(mine), hex::encode(own)]);
+    let both = format!("txids={:?}", [mine.to_string(), own.to_string()]);
     assert!(last.contains(&both), "mine with the action: {last}");
     assert!(
-        posts(&a).iter().all(|p| !p.contains(&hex::encode(theirs))),
+        posts(&a).iter().all(|p| !p.contains(&theirs.to_string())),
         "nothing of the other user's is posted"
     );
 }
@@ -647,7 +647,7 @@ async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
     use serde_json::{json, Value};
 
     let root = PrivateKey::random();
-    let txid = [0x7c; 32];
+    let txid = bsv_rs::Txid::from_display_bytes([0x7c; 32]);
     let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
     let mut server = mockito::Server::new_async().await;
     let mut mocks = Vec::new();
@@ -695,7 +695,7 @@ async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
     assert_eq!(sent[0]["isSendWith"], json!(true));
     assert_eq!(sent[0]["isNoSend"], json!(false));
     assert_eq!(sent[0]["isDelayed"], json!(false));
-    assert_eq!(sent[0]["sendWith"], json!([hex::encode(txid)]));
+    assert_eq!(sent[0]["sendWith"], json!([txid.to_string()]));
 }
 
 /// A deferred action with nothing of the caller's (`signAndProcess: false`,
@@ -703,9 +703,9 @@ async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
 /// `acceptDelayedBroadcast`: (the action's txid, the answer's entries).
 async fn signed_deferred(
     wallet: &W,
-    send_with: Vec<[u8; 32]>,
+    send_with: Vec<bsv_rs::Txid>,
     delayed: bool,
-) -> ([u8; 32], Vec<(String, String)>) {
+) -> (bsv_rs::Txid, Vec<(String, String)>) {
     use base64::Engine;
     let deferred = action(
         None,
@@ -732,10 +732,10 @@ async fn signed_deferred(
 }
 
 /// Each post names exactly `txid`.
-fn posted_alone(wallet: &W, txid: &[u8; 32], count: usize) {
+fn posted_alone(wallet: &W, txid: &bsv_rs::Txid, count: usize) {
     let posted = posts(wallet);
     assert_eq!(posted.len(), count, "{posted:?}");
-    let alone = format!("txids=[\"{}\"]", hex::encode(txid));
+    let alone = format!("txids=[\"{}\"]", txid.to_string());
     assert!(posted.iter().all(|p| p.contains(&alone)), "{posted:?}");
 }
 
@@ -779,7 +779,10 @@ async fn a_txid_named_at_the_sign_that_is_not_the_callers_reads_failed_and_is_no
     for name in ["unknown", "another user's"] {
         let (a, b) = two_users(accepting()).await;
         let (named, before) = match name {
-            "unknown" => ([0x5a; 32], (vec![], vec![])),
+            "unknown" => (
+                bsv_rs::Txid::from_display_bytes([0x5a; 32]),
+                (vec![], vec![]),
+            ),
             _ => (prepared(&b).await, word("nosend", "nosend")),
         };
         let (own, got) = signed_deferred(&a, vec![named], false).await;

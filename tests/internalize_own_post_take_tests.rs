@@ -84,7 +84,7 @@ async fn a_receipt_of_a_txid_the_wallets_own_post_took_reads_taken() {
         )
         .await
         .expect("A's own action, posted and accepted");
-    let own = hex::encode(made.txid.expect("txid"));
+    let own = made.txid.expect("txid").to_string();
     let (raw, vout): (Vec<u8>, i64) = sqlx::query_as(
         "SELECT t.raw_tx, o.vout FROM transactions t JOIN outputs o \
          ON o.transaction_id = t.transaction_id WHERE t.txid = ? AND o.satoshis = 1000",
@@ -121,7 +121,12 @@ async fn a_receipt_of_a_txid_the_wallets_own_post_took_reads_taken() {
     payment.output_index = u32::try_from(vout).unwrap();
     let answer = wallet_c
         .internalize_action(
-            common::args(atomic.to_binary_atomic(&own).unwrap(), payment),
+            common::args(
+                atomic
+                    .to_binary_atomic(bsv_rs::Txid::from_hex(&own).unwrap())
+                    .unwrap(),
+                payment,
+            ),
             Some(ORIGIN),
         )
         .await;

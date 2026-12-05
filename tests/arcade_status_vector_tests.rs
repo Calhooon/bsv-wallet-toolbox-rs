@@ -37,7 +37,7 @@ fn cases(surface: &str) -> Vec<Value> {
 }
 
 fn coinbase_bump_hex(txid: &str, height: u32) -> String {
-    MerklePath::from_coinbase_txid(txid, height)
+    MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), height)
         .to_hex()
         .unwrap()
 }
@@ -58,11 +58,14 @@ fn synthetic_tx(source_txid: Option<String>, source_vout: u32, satoshis: u64) ->
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some(source_txid.unwrap_or_else(|| "00".repeat(32))),
+            source_txid: Some(
+                bsv_rs::Txid::from_hex(&source_txid.unwrap_or_else(|| "00".repeat(32))).unwrap(),
+            ),
             source_output_index: source_vout,
             unlocking_script: Some(UnlockingScript::from_hex("00").unwrap()),
             unlocking_script_template: None,
             sequence: 0xFFFFFFFF,
+            ..Default::default()
         }],
         vec![TransactionOutput {
             satoshis: Some(satoshis),
@@ -80,7 +83,10 @@ fn one_tx_beef() -> (Vec<u8>, Transaction, String) {
     let child = synthetic_tx(Some(parent_txid.clone()), 0, 1_000_000);
     let child_txid = child.id();
     let mut beef = Beef::with_version(BEEF_V1);
-    let idx = beef.merge_bump(MerklePath::from_coinbase_txid(&parent_txid, HEIGHT));
+    let idx = beef.merge_bump(MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
+        HEIGHT,
+    ));
     beef.merge_raw_tx(parent.to_binary(), Some(idx)).unwrap();
     beef.merge_transaction(child.clone());
     (beef.to_binary().unwrap(), child, child_txid)
@@ -258,10 +264,11 @@ mod push {
     async fn set_tracker(storage: &StorageSqlx, roots: &[(&str, u32)], tip: u32) {
         let mut tracker = MockChainTracker::new(tip);
         for (txid, height) in roots {
-            let root = MerklePath::from_coinbase_txid(txid, *height)
-                .compute_root(Some(txid))
-                .unwrap();
-            tracker.add_root(*height, root);
+            let root =
+                MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), *height)
+                    .compute_root(Some(bsv_rs::Txid::from_hex(txid).unwrap()))
+                    .unwrap();
+            tracker.add_root(*height, root.to_string());
         }
         storage
             .set_chain_tracker(std::sync::Arc::new(tracker))

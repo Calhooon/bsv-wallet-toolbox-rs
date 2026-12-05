@@ -140,8 +140,12 @@ async fn a_proofs_completion_marks_nothing_from_bytes_that_do_not_hash() {
     let (f, _parts, other) = aborted().await;
     let z = coin_two(&f, None).await;
     hold(&f, &other).await;
-    let path = MerklePath::from_coinbase_txid(&f.txid, PROVEN_HEIGHT);
-    let root = path.compute_root(Some(&f.txid)).unwrap();
+    let path =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&f.txid).unwrap(), PROVEN_HEIGHT);
+    let root = path
+        .compute_root(Some(bsv_rs::Txid::from_hex(&f.txid).unwrap()))
+        .unwrap()
+        .to_string();
     let outcome = f
         .store
         .ingest_merkle_proof(
@@ -185,8 +189,12 @@ async fn a_proofs_completion_queues_no_loser_from_bytes_that_do_not_hash() {
     .unwrap();
     let z = coin_two(&f, Some(loser)).await;
     hold(&f, &other).await;
-    let path = MerklePath::from_coinbase_txid(&f.txid, PROVEN_HEIGHT);
-    let root = path.compute_root(Some(&f.txid)).unwrap();
+    let path =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&f.txid).unwrap(), PROVEN_HEIGHT);
+    let root = path
+        .compute_root(Some(bsv_rs::Txid::from_hex(&f.txid).unwrap()))
+        .unwrap()
+        .to_string();
     f.store
         .ingest_merkle_proof(
             &f.txid,
@@ -251,7 +259,8 @@ async fn a_stored_competitor_whose_bytes_do_not_hash_is_no_competitor() {
         true,
     )
     .await;
-    let path = MerklePath::from_coinbase_txid(&fake_txid, PROVEN_HEIGHT);
+    let path =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&fake_txid).unwrap(), PROVEN_HEIGHT);
     sqlx::query(
         "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
          VALUES (?, ?, 0, ?, ?, ?, ?)",
@@ -259,7 +268,11 @@ async fn a_stored_competitor_whose_bytes_do_not_hash_is_no_competitor() {
     .bind(&fake_txid)
     .bind(PROVEN_HEIGHT)
     .bind("bb".repeat(32))
-    .bind(path.compute_root(Some(&fake_txid)).unwrap())
+    .bind(
+        path.compute_root(Some(bsv_rs::Txid::from_hex(&fake_txid).unwrap()))
+            .unwrap()
+            .to_string(),
+    )
     .bind(path.to_binary().unwrap())
     .bind(&f.competitor)
     .execute(store.writer())

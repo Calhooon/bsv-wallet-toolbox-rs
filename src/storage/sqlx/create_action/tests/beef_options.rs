@@ -56,7 +56,9 @@ async fn test_build_input_beef_with_known_txids() {
 
     // Parse the BEEF and verify the tx is txid-only
     let beef = Beef::from_binary(&beef_bytes).unwrap();
-    let beef_tx = beef.find_txid(txid).unwrap();
+    let beef_tx = beef
+        .find_txid(bsv_rs::Txid::from_hex(txid).unwrap())
+        .unwrap();
     assert!(
         beef_tx.is_txid_only(),
         "Known txid should be converted to txid-only"
@@ -80,7 +82,7 @@ async fn test_build_input_beef_with_user_input_beef() {
     let mut user_beef = Beef::new();
     let bump = synth_bump(100_000, user_txid);
     let mut tracker = bsv_rs::transaction::MockChainTracker::new(100_000);
-    tracker.add_root(100_000, bump.compute_root(None).unwrap());
+    tracker.add_root(100_000, bump.compute_root(None).unwrap().to_string());
     let idx = user_beef.merge_bump(bump);
     user_beef.merge_raw_tx(user_raw_tx, Some(idx)).unwrap();
     let user_beef_bytes = user_beef.to_binary().unwrap();
@@ -121,7 +123,8 @@ async fn test_build_input_beef_with_user_input_beef() {
     // Parse and verify the tx is included
     let beef = Beef::from_binary(&beef_bytes).unwrap();
     assert!(
-        beef.find_txid(user_txid).is_some(),
+        beef.find_txid(bsv_rs::Txid::from_hex(user_txid).unwrap())
+            .is_some(),
         "User-provided transaction should be in the BEEF"
     );
 }

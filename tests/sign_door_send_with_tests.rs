@@ -85,7 +85,7 @@ fn payment_output() -> CreateActionOutput {
 }
 
 /// The payer's prepared payment: a `noSend` action of the caller's.
-async fn prepared(wallet: &W) -> [u8; 32] {
+async fn prepared(wallet: &W) -> bsv_rs::Txid {
     let options = CreateActionOptions {
         randomize_outputs: Some(false),
         no_send: Some(true),
@@ -103,9 +103,9 @@ async fn prepared(wallet: &W) -> [u8; 32] {
 /// and `acceptDelayedBroadcast`: (the action's txid, the answer's entries).
 async fn signed_deferred(
     wallet: &W,
-    send_with: Vec<[u8; 32]>,
+    send_with: Vec<bsv_rs::Txid>,
     delayed: bool,
-) -> ([u8; 32], Vec<(String, String)>) {
+) -> (bsv_rs::Txid, Vec<(String, String)>) {
     use base64::Engine;
     let deferred = CreateActionOptions {
         sign_and_process: Some(false),
@@ -136,17 +136,17 @@ fn listed(results: Option<&[SendWithResult]>) -> Vec<(String, String)> {
     results
         .unwrap_or_default()
         .iter()
-        .map(|r| (hex::encode(r.txid), format!("{:?}", r.status)))
+        .map(|r| (r.txid.to_string(), format!("{:?}", r.status)))
         .collect()
 }
 
-fn entry(txid: &[u8; 32], word: &str) -> (String, String) {
-    (hex::encode(txid), word.to_string())
+fn entry(txid: &bsv_rs::Txid, word: &str) -> (String, String) {
+    (txid.to_string(), word.to_string())
 }
 
 /// (transaction statuses, request statuses) of `txid`.
-async fn words(store: &StorageSqlx, txid: &[u8; 32]) -> (Vec<String>, Vec<String>) {
-    let txid = hex::encode(txid);
+async fn words(store: &StorageSqlx, txid: &bsv_rs::Txid) -> (Vec<String>, Vec<String>) {
+    let txid = txid.to_string();
     let read = |sql: &'static str| {
         let txid = txid.clone();
         async move {
@@ -179,10 +179,10 @@ fn posts(wallet: &W) -> Vec<String> {
 }
 
 /// Exactly one post since `before` posts, naming `txids` in that order.
-fn one_post_naming(wallet: &W, before: usize, txids: &[[u8; 32]]) {
+fn one_post_naming(wallet: &W, before: usize, txids: &[bsv_rs::Txid]) {
     let posted = posts(wallet);
     assert_eq!(posted.len(), before + 1, "{posted:?}");
-    let named: Vec<String> = txids.iter().map(hex::encode).collect();
+    let named: Vec<String> = txids.iter().map(|t| t.to_string()).collect();
     let expected = format!("txids={named:?}");
     assert!(posted[before].contains(&expected), "{posted:?}");
 }
@@ -275,7 +275,7 @@ async fn a_double_spend_word_on_the_named_payment_is_a_hint() {
     let payment = prepared(&wallet(&store, &root, accepting()).await).await;
     let competitor = hex::encode([0x77; 32]);
     let services = MockWalletServices::builder()
-        .post_beef_double_spend(&hex::encode(payment), &competitor)
+        .post_beef_double_spend(&payment.to_string(), &competitor)
         .build();
     let a = wallet(&store, &root, services).await;
     let (own, got) = signed_deferred(&a, vec![payment], false).await;
@@ -393,7 +393,9 @@ async fn the_create_door_refuses_no_send_beside_send_with() {
 /// call: (the create's options, the sign's options). A create naming the
 /// payment carries an output of the caller's: with none it would build
 /// nothing (a `sendWith` alone).
-fn sign_cells(payment: [u8; 32]) -> Vec<(&'static str, CreateActionOptions, SignActionOptions)> {
+fn sign_cells(
+    payment: bsv_rs::Txid,
+) -> Vec<(&'static str, CreateActionOptions, SignActionOptions)> {
     let deferred = CreateActionOptions {
         sign_and_process: Some(false),
         ..Default::default()

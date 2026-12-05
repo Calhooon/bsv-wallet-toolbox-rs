@@ -65,7 +65,9 @@ fn requests<V: WalletServices + Send + Sync + 'static>(
         seek_permission: None,
     };
     let attributes = DiscoverByAttributesArgs {
-        attributes: IndexMap::from([("name".to_string(), "Alice".to_string())]),
+        attributes: IndexMap::from([("name".to_string(), "Alice".to_string())])
+            .into_iter()
+            .collect(),
         limit: None,
         offset: None,
         seek_permission: None,
@@ -123,16 +125,8 @@ async fn a_host_resolvers_outputs_meet_the_evidence() {
             locking_script: token(&key(8), record_json(&bare)),
             change: false,
         });
-    let unproven = OutputListItem {
-        beef: unproven.to_beef(true).unwrap(),
-        output_index: 0,
-        context: None,
-        txid: None,
-    };
-    let empty = OutputListItem {
-        beef: vec![],
-        ..unproven.clone()
-    };
+    let unproven = OutputListItem::new(unproven.to_beef(true).unwrap(), 0);
+    let empty = OutputListItem::new(vec![], unproven.output_index);
     let host = Host::new(vec![unproven, empty, published(&good)]);
     let serial = vec![good.serial_number.clone()];
     assert_eq!(

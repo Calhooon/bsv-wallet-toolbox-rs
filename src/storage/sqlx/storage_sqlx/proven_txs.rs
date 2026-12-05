@@ -283,15 +283,16 @@ impl StorageSqlx {
             }
         };
 
-        let computed_root = match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t))) {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok(ProofIngestOutcome::InvalidProof(format!(
-                    "failed to compute merkle root: {}",
-                    e
-                )))
-            }
-        };
+        let computed_root =
+            match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t))) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Ok(ProofIngestOutcome::InvalidProof(format!(
+                        "failed to compute merkle root: {}",
+                        e
+                    )))
+                }
+            };
 
         // The proof LAG gate (ts-stack `TaskCheckForProofs.maxAcceptableHeight`):
         // a proof for a block newer than the last header the monitor watched

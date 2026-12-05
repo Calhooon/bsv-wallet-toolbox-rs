@@ -282,11 +282,11 @@ mod monitor_integration {
         let height = 850000u32;
 
         // Build a valid BUMP (coinbase-style single-tx merkle path) and hex-encode it.
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
         let bump_hex = hex::encode(bump.to_binary().unwrap());
         // For a single-tx block the merkle root equals the txid.
         let merkle_root = bump
-            .compute_root(Some(&txid))
+            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
             .expect("compute_root for coinbase bump");
 
         // Configure mock to return the valid merkle path. The triage step
@@ -310,7 +310,7 @@ mod monitor_integration {
                 header: Some(bsv_wallet_toolbox_rs::BlockHeader {
                     version: 1,
                     previous_hash: "0".repeat(64),
-                    merkle_root,
+                    merkle_root: merkle_root.to_string(),
                     time: 1700000000,
                     bits: 486604799,
                     nonce: 12345,
@@ -389,9 +389,12 @@ mod monitor_integration {
         let txid = "c".repeat(64);
         let height = 851_234u32;
 
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
         let bump_hex = hex::encode(bump.to_binary().unwrap());
-        let merkle_root = bump.compute_root(Some(&txid)).expect("compute_root");
+        let merkle_root = bump
+            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+            .expect("compute_root")
+            .to_string();
 
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
@@ -411,7 +414,7 @@ mod monitor_integration {
                 header: Some(bsv_wallet_toolbox_rs::BlockHeader {
                     version: 1,
                     previous_hash: "0".repeat(64),
-                    merkle_root: merkle_root.clone(),
+                    merkle_root: merkle_root.clone().to_string(),
                     time: 1_700_000_000,
                     bits: 486604799,
                     nonce: 12345,
@@ -768,9 +771,11 @@ mod monitor_integration {
         use bsv_wallet_toolbox_rs::services::TxStatusDetail;
         use bsv_wallet_toolbox_rs::{GetMerklePathResult, GetStatusForTxidsResult};
 
-        let bump = MerklePath::from_coinbase_txid(txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), height);
         let bump_hex = hex::encode(bump.to_binary().unwrap());
-        let merkle_root = bump.compute_root(Some(txid)).expect("compute_root");
+        let merkle_root = bump
+            .compute_root(Some(bsv_rs::Txid::from_hex(txid).unwrap()))
+            .expect("compute_root");
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
                 name: "MockProvider".to_string(),
@@ -789,7 +794,7 @@ mod monitor_integration {
                 header: Some(bsv_wallet_toolbox_rs::BlockHeader {
                     version: 1,
                     previous_hash: "0".repeat(64),
-                    merkle_root: merkle_root.clone(),
+                    merkle_root: merkle_root.clone().to_string(),
                     time: 1_700_000_000,
                     bits: 486604799,
                     nonce: 12345,
@@ -800,7 +805,7 @@ mod monitor_integration {
                 notes: vec![],
             }))
             .build();
-        (mock, merkle_root)
+        (mock, merkle_root.to_string())
     }
 
     /// Insert a `transactions` row in the given status with NULL proven_tx_id
@@ -1106,7 +1111,10 @@ mod monitor_integration {
         // Parent: a coinbase-shaped tx with one P2PKH output.
         let mut parent = Transaction::new();
         parent.set_version(1);
-        let mut pin = TransactionInput::new("0".repeat(64), 0xffff_ffff);
+        let mut pin = TransactionInput::new(
+            bsv_rs::Txid::from_hex(&"0".repeat(64)).unwrap(),
+            0xffff_ffff,
+        );
         pin.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         parent.inputs_mut().push(pin);
         parent.outputs_mut().push(TransactionOutput {
@@ -1120,7 +1128,8 @@ mod monitor_integration {
         // Child: spends parent:0, one change output.
         let mut child = Transaction::new();
         child.set_version(1);
-        let mut cin = TransactionInput::new(parent_txid.clone(), 0);
+        let mut cin =
+            TransactionInput::new(bsv_rs::Txid::from_hex(&parent_txid.clone()).unwrap(), 0);
         cin.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         child.inputs_mut().push(cin);
         child.outputs_mut().push(TransactionOutput {

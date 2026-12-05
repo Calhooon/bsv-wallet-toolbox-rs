@@ -90,7 +90,11 @@ fn main() {
                 verify_signed(
                     store,
                     result.tx.as_deref().expect("signed transaction"),
-                    &result.txid.expect("signed txid"),
+                    result
+                        .txid
+                        .expect("signed txid")
+                        .to_display_bytes()
+                        .as_slice(),
                 )
                 .await;
                 store.reset().await;
@@ -119,7 +123,11 @@ fn main() {
                 verify_signed(
                     &large,
                     result.tx.as_deref().expect("signed transaction"),
-                    &result.txid.expect("signed txid"),
+                    result
+                        .txid
+                        .expect("signed txid")
+                        .to_display_bytes()
+                        .as_slice(),
                 )
                 .await;
                 large.reset().await;

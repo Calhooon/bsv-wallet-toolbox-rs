@@ -887,8 +887,7 @@ impl Arc {
                                 let mut hydrated = true;
                                 for input in new_tx.inputs_mut() {
                                     if let Ok(parent_txid) = input.get_source_txid() {
-                                        if let Some(parent_btx) =
-                                            beef_parsed.find_txid(parent_txid)
+                                        if let Some(parent_btx) = beef_parsed.find_txid(parent_txid)
                                         {
                                             if let Some(parent_tx) = parent_btx.tx() {
                                                 input.source_transaction =

@@ -513,7 +513,10 @@ mod review_status {
         // constraint: a path that computes its root, and the record of that
         // root's check, as the store's funnel writes it.
         let proven_tx_id = insert_proven_tx(&storage, &txid).await;
-        let path = bsv_rs::transaction::MerklePath::from_coinbase_txid(&txid, 850_000);
+        let path = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+            bsv_rs::Txid::from_hex(&txid).unwrap(),
+            850_000,
+        );
         sqlx::query("UPDATE proven_txs SET merkle_path = ? WHERE proven_tx_id = ?")
             .bind(path.to_binary().unwrap())
             .bind(proven_tx_id)
@@ -525,7 +528,11 @@ mod review_status {
              VALUES (?, 850000, ?, ?)",
         )
         .bind(&txid)
-        .bind(path.compute_root(Some(&txid)).unwrap())
+        .bind(
+            path.compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+                .unwrap()
+                .to_string(),
+        )
         .bind(Utc::now())
         .execute(storage.writer())
         .await

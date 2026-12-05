@@ -100,17 +100,11 @@ impl Fixture {
         };
         assert_eq!(
             (review.txid, review.status),
-            (
-                [0; 32],
-                bsv_rs::wallet::ReviewActionResultStatus::DoubleSpend
-            )
+            (None, bsv_rs::wallet::ReviewActionResultStatus::DoubleSpend)
         );
         assert_eq!(
             review.competing_txs,
-            Some(vec![hex::decode(&self.competitor)
-                .unwrap()
-                .try_into()
-                .unwrap()])
+            Some(vec![bsv_rs::Txid::from_hex(&self.competitor).unwrap()])
         );
         assert_eq!(
             self.snapshot().await,
@@ -137,9 +131,12 @@ impl Fixture {
     /// The review carries a BEEF of the competing txid alone.
     async fn txid_only_beef(&self) {
         let beef = self.beef().await;
-        assert_eq!(beef.txs.len(), 1);
-        assert!(beef.find_txid(&self.competitor).unwrap().is_txid_only());
-        assert!(beef.bumps.is_empty());
+        assert_eq!(beef.txs().len(), 1);
+        assert!(beef
+            .find_txid(bsv_rs::Txid::from_hex(&self.competitor).unwrap())
+            .unwrap()
+            .is_txid_only());
+        assert!(beef.bumps().is_empty());
     }
 
     async fn beef(&self) -> Beef {
@@ -166,11 +163,15 @@ async fn create_review_carries_competing_beef_with_stored_proof() {
     .await;
     let mut beef = f.beef().await;
     assert_eq!(
-        beef.find_txid(&f.competitor).unwrap().raw_tx(),
+        beef.find_txid(bsv_rs::Txid::from_hex(&f.competitor).unwrap())
+            .unwrap()
+            .raw_tx(),
         Some(f.raw.as_slice())
     );
-    assert_eq!(beef.txs.len(), 1, "a proof ends the ancestry walk");
-    assert!(beef.find_bump(&f.competitor).is_some());
+    assert_eq!(beef.txs().len(), 1, "a proof ends the ancestry walk");
+    assert!(beef
+        .find_bump(bsv_rs::Txid::from_hex(&f.competitor).unwrap())
+        .is_some());
     assert!(beef.verify_valid(false).valid);
 }
 
@@ -180,11 +181,17 @@ async fn create_review_carries_competing_beef_with_stored_ancestry() {
     f.request("unsent", None).await;
     let mut beef = f.beef().await;
     assert_eq!(
-        beef.find_txid(&f.competitor).unwrap().raw_tx(),
+        beef.find_txid(bsv_rs::Txid::from_hex(&f.competitor).unwrap())
+            .unwrap()
+            .raw_tx(),
         Some(f.raw.as_slice())
     );
-    assert!(beef.find_txid(&f.source).is_some());
-    assert!(beef.find_bump(&f.source).is_some());
+    assert!(beef
+        .find_txid(bsv_rs::Txid::from_hex(&f.source).unwrap())
+        .is_some());
+    assert!(beef
+        .find_bump(bsv_rs::Txid::from_hex(&f.source).unwrap())
+        .is_some());
     assert!(beef.verify_valid(false).valid);
 }
 
@@ -208,10 +215,17 @@ async fn create_review_carries_competing_beef_from_request_input_beef() {
         .await;
     let beef = f.beef().await;
     assert_eq!(
-        beef.find_txid(&f.competitor).unwrap().raw_tx(),
+        beef.find_txid(bsv_rs::Txid::from_hex(&f.competitor).unwrap())
+            .unwrap()
+            .raw_tx(),
         Some(f.raw.as_slice())
     );
-    assert_eq!(beef.find_bump(&f.source).unwrap().block_height, 100_003);
+    assert_eq!(
+        beef.find_bump(bsv_rs::Txid::from_hex(&f.source).unwrap())
+            .unwrap()
+            .block_height,
+        100_003
+    );
 }
 
 #[tokio::test]
@@ -324,7 +338,7 @@ async fn create_review_rereads_a_competitor_that_moved_before_the_lock() {
     };
     assert_eq!(
         review.competing_txs,
-        Some(vec![hex::decode(&raced).unwrap().try_into().unwrap()])
+        Some(vec![bsv_rs::Txid::from_hex(&raced).unwrap()])
     );
     let beef = Beef::from_binary(
         review
@@ -333,8 +347,12 @@ async fn create_review_rereads_a_competitor_that_moved_before_the_lock() {
             .expect("the repeated read prepared the new competitor's BEEF"),
     )
     .unwrap();
-    assert!(beef.find_txid(&raced).is_some_and(|tx| !tx.is_txid_only()));
-    assert!(beef.find_txid(&f.competitor).is_none());
+    assert!(beef
+        .find_txid(bsv_rs::Txid::from_hex(&raced).unwrap())
+        .is_some_and(|tx| !tx.is_txid_only()));
+    assert!(beef
+        .find_txid(bsv_rs::Txid::from_hex(&f.competitor).unwrap())
+        .is_none());
 }
 
 /// The competitor moves before every lock: the repeat finds it moved again,

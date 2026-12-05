@@ -101,7 +101,7 @@ async fn volunteered() -> VerifiableCertificate {
         &ProtoWallet::new(Some(key(9))),
         &key(9),
         key(8).public_key(),
-        [("name".to_string(), "Alice".to_string())].into(),
+        bsv_rs::SeededIndexMap::from_iter([("name".to_string(), "Alice".to_string())]),
         [1; 32],
         Some([2; 32]),
         Some(ORIGINATOR),

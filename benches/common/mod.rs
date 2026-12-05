@@ -51,15 +51,11 @@ impl ChainTracker for StoredRoots {
         &self,
     ) -> Result<Option<bsv_rs::transaction::beef_stream::ChainTip>, ChainTrackerError> {
         #[allow(deprecated)]
-        let tip = bsv_rs::transaction::beef_stream::ChainTip {
-            height: HEIGHT,
-            median_time_past: 1_700_000_000,
-            // The deprecated copy (bsv-rs 0.9.0-beta.4) from ChainParams; the
+        let tip = // The deprecated copy (bsv-rs 0.9.0-beta.4) from ChainParams; the
             // verifiers read ChainParams alone (#451).
-            genesis_height: bsv_rs::block::ChainParams::mainnet().genesis_height,
-            csv_height: 419_328,
-            next_block_time: None,
-        };
+            bsv_rs::transaction::beef_stream::ChainTip::new(HEIGHT, 1_700_000_000)
+            .with_genesis_height(bsv_rs::block::ChainParams::mainnet().genesis_height)
+            .with_csv_height(419_328);
         Ok(Some(tip))
     }
 }
@@ -68,7 +64,10 @@ impl ChainTracker for StoredRoots {
 /// single-leaf fixture checked against `StoredRoots`, never a network header.
 pub fn funding_transaction(tag: usize, script: &[u8]) -> Transaction {
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(format!("{tag:064x}"), u32::MAX);
+    let mut input = TransactionInput::new(
+        bsv_rs::Txid::from_hex(&format!("{tag:064x}")).unwrap(),
+        u32::MAX,
+    );
     input.unlocking_script = Some(UnlockingScript::from_hex("00").expect("fixture unlock"));
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -81,7 +80,7 @@ pub fn funding_transaction(tag: usize, script: &[u8]) -> Transaction {
 
 async fn store_proof(conn: &mut sqlx::SqliteConnection, tx: &Transaction) {
     let txid = tx.id();
-    let bump = MerklePath::from_coinbase_txid(&txid, HEIGHT);
+    let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), HEIGHT);
     sqlx::query(
         "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
          VALUES (?, ?, 0, ?, ?, ?, ?)",
@@ -250,9 +249,10 @@ pub async fn seed(count: usize) -> Store {
         .map(|i| {
             let tx = funding_transaction(i, &script);
             let txid = tx.id();
-            let proof = MerklePath::from_coinbase_txid(&txid, HEIGHT)
-                .to_binary()
-                .expect("a coinbase path writes");
+            let proof =
+                MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), HEIGHT)
+                    .to_binary()
+                    .expect("a coinbase path writes");
             (int(i) + 1, txid, tx.to_binary(), proof)
         })
         .collect();
@@ -417,11 +417,16 @@ impl Store {
         let tx = funding_transaction(self.coins.len(), &[0x51]);
         let txid = tx.id();
         let mut beef = Beef::new();
-        let index = beef.merge_bump(MerklePath::from_coinbase_txid(&txid, HEIGHT));
+        let index = beef.merge_bump(MerklePath::from_coinbase_txid(
+            bsv_rs::Txid::from_hex(&txid).unwrap(),
+            HEIGHT,
+        ));
         beef.merge_raw_tx(tx.to_binary(), Some(index))
             .expect("one transaction");
         InternalizeActionArgs {
-            tx: beef.to_binary_atomic(&txid).expect("atomic proof"),
+            tx: beef
+                .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+                .expect("atomic proof"),
             outputs: vec![InternalizeOutput {
                 output_index: 0,
                 protocol: "basket insertion".into(),

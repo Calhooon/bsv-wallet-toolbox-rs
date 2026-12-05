@@ -54,7 +54,7 @@ fn args(certifier: String, url: String) -> AcquireCertificateArgs {
         certificate_type: BASE64.encode([7; 32]),
         certifier,
         acquisition_protocol: AcquisitionProtocol::Issuance,
-        fields: IndexMap::new(),
+        fields: IndexMap::new().into_iter().collect(),
         serial_number: None,
         revocation_outpoint: None,
         signature: None,

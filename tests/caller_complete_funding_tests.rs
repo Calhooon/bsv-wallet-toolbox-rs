@@ -107,11 +107,12 @@ async fn seed(covenant_sats: u64) -> Seeded {
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some("00".repeat(32)),
+            source_txid: Some(bsv_rs::Txid::from_hex(&"00".repeat(32)).unwrap()),
             source_output_index: 0xffff_ffff,
             unlocking_script: Some(UnlockingScript::from_hex("00").unwrap()),
             unlocking_script_template: None,
             sequence: 0xffff_ffff,
+            ..Default::default()
         }],
         vec![
             TransactionOutput {
@@ -130,7 +131,10 @@ async fn seed(covenant_sats: u64) -> Seeded {
     let parent_txid = parent.id();
     let raw = parent.to_binary();
     let now = chrono::Utc::now();
-    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(&parent_txid, 100_000);
+    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
+        100_000,
+    );
     sqlx::query("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at) VALUES (?, 100000, 0, ?, ?, ?, ?, ?, ?)")
         .bind(&parent_txid).bind("aa".repeat(32)).bind(&parent_txid).bind(bump.to_binary().unwrap())
         .bind(parent.to_binary()).bind(now).bind(now).execute(storage.writer()).await.expect("proven funding parent");
@@ -284,7 +288,7 @@ async fn anyonecanpay_shortfall_is_funded_and_the_callers_bytes_are_untouched() 
     // The caller's input is vin 0, byte for byte: outpoint, script, sequence.
     let vin0 = &signed.inputs()[0];
     assert_eq!(
-        vin0.source_txid.as_deref(),
+        vin0.source_txid.map(|t| t.to_string()).as_deref(),
         Some(seeded.parent_txid.as_str())
     );
     assert_eq!(vin0.source_output_index, 0);
@@ -308,7 +312,7 @@ async fn anyonecanpay_shortfall_is_funded_and_the_callers_bytes_are_untouched() 
     // real P2PKH unlock the signer produced.
     let vin1 = &signed.inputs()[1];
     assert_eq!(
-        vin1.source_txid.as_deref(),
+        vin1.source_txid.map(|t| t.to_string()).as_deref(),
         Some(seeded.parent_txid.as_str())
     );
     assert_eq!(vin1.source_output_index, 1);
@@ -339,7 +343,7 @@ async fn anyonecanpay_shortfall_is_funded_and_the_callers_bytes_are_untouched() 
         "an accepted broadcast reports 'unproven', got {:?}",
         swr[0].status
     );
-    let txid = hex::encode(result.txid.unwrap());
+    let txid = result.txid.unwrap().to_string();
     assert_eq!(swr[0].txid, result.txid.unwrap());
     assert_eq!(tx_status(wallet.storage(), &txid).await, "unproven");
     assert_eq!(wallet.services().call_count("post_beef"), 1);
@@ -445,7 +449,7 @@ async fn transient_broadcast_fault_leaves_the_result_sending() {
         "ambiguous broadcast stays 'sending', got {:?}",
         swr[0].status
     );
-    let txid = hex::encode(result.txid.unwrap());
+    let txid = result.txid.unwrap().to_string();
     assert_eq!(tx_status(wallet.storage(), &txid).await, "sending");
 }
 
@@ -494,7 +498,7 @@ async fn definitive_rejection_is_a_hint_that_keeps_the_action_sending() {
         "a refused broadcast stays 'sending', got {:?}",
         swr[0].status
     );
-    let txid = hex::encode(result.txid.unwrap());
+    let txid = result.txid.unwrap().to_string();
 
     let storage = wallet.storage();
     assert_eq!(tx_status(storage, &txid).await, "sending");

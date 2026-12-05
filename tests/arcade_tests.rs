@@ -27,11 +27,14 @@ fn synthetic_tx(source_txid: Option<String>, source_vout: u32, satoshis: u64) ->
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some(source_txid.unwrap_or_else(|| "00".repeat(32))),
+            source_txid: Some(
+                bsv_rs::Txid::from_hex(&source_txid.unwrap_or_else(|| "00".repeat(32))).unwrap(),
+            ),
             source_output_index: source_vout,
             unlocking_script: Some(UnlockingScript::from_hex("00").unwrap()),
             unlocking_script_template: None,
             sequence: 0xFFFFFFFF,
+            ..Default::default()
         }],
         vec![TransactionOutput {
             satoshis: Some(satoshis),
@@ -56,7 +59,7 @@ fn build_three_level_beef() -> (Vec<u8>, String, String, String) {
     let child_tx = synthetic_tx(Some(parent_txid.clone()), 0, 1_000_000);
     let child_txid = child_tx.id();
 
-    let bump = MerklePath::from_coinbase_txid(&root_txid, height);
+    let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&root_txid).unwrap(), height);
 
     let mut beef = Beef::with_version(BEEF_V1);
     let bump_idx = beef.merge_bump(bump);
@@ -85,7 +88,8 @@ fn build_proven_parent_beef() -> (Vec<u8>, String, String) {
     let child_tx = synthetic_tx(Some(parent_txid.clone()), 0, 1_000_000);
     let child_txid = child_tx.id();
 
-    let bump = MerklePath::from_coinbase_txid(&parent_txid, height);
+    let bump =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent_txid).unwrap(), height);
 
     let mut beef = Beef::with_version(BEEF_V1);
     let bump_idx = beef.merge_bump(bump);
@@ -170,7 +174,7 @@ mod ef_conversion {
         let height = 800_000u32;
         let tx = synthetic_tx(None, 0xFFFFFFFF, 500_000);
         let txid = tx.id();
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
 
         let mut beef = Beef::with_version(BEEF_V1);
         let bump_idx = beef.merge_bump(bump);
@@ -466,7 +470,7 @@ mod arcade_submit {
         let height = 800_000u32;
         let tx = synthetic_tx(None, 0xFFFFFFFF, 500_000);
         let txid = tx.id();
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
         let mut beef = Beef::with_version(BEEF_V1);
         let bump_idx = beef.merge_bump(bump);
         beef.merge_raw_tx(tx.to_binary(), Some(bump_idx)).unwrap();
@@ -701,12 +705,15 @@ mod proof_ingestion {
 
         // Synthetic BUMP that actually validates: coinbase-style single-tx
         // block, so computed root == txid.
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
         let bump_bytes = bump.to_binary().unwrap();
-        let root = bump.compute_root(Some(&txid)).unwrap();
+        let root = bump
+            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+            .unwrap()
+            .to_string();
 
         let mut tracker = MockChainTracker::new(height + 1);
-        tracker.add_root(height, root.clone());
+        tracker.add_root(height, root.clone().to_string());
         storage.set_chain_tracker(Arc::new(tracker)).await;
 
         let outcome = storage
@@ -743,7 +750,7 @@ mod proof_ingestion {
         let height = 850_000u32;
         seed_tx(&storage, &txid, "unmined", "unproven").await;
 
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
 
         // Tracker knows a DIFFERENT root for this height.
         let mut tracker = MockChainTracker::new(height + 1);
@@ -804,10 +811,13 @@ mod proof_ingestion {
         let height = 850_000u32;
         seed_tx(&storage, &txid, "unmined", "unproven").await;
 
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
-        let root = bump.compute_root(Some(&txid)).unwrap();
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
+        let root = bump
+            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+            .unwrap()
+            .to_string();
         let mut tracker = MockChainTracker::new(height + 1);
-        tracker.add_root(height, root.clone());
+        tracker.add_root(height, root.clone().to_string());
         storage.set_chain_tracker(Arc::new(tracker)).await;
 
         let outcome = storage
@@ -926,8 +936,11 @@ mod arcade_reads {
     async fn mined_status_document_serves_the_merkle_path() {
         let txid = txid_of("a1");
         let height = 850_000u32;
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
-        let expected_root = bump.compute_root(Some(&txid)).unwrap();
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
+        let expected_root = bump
+            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+            .unwrap()
+            .to_string();
 
         let mut server = mockito::Server::new_async().await;
         let mock = server
@@ -949,7 +962,12 @@ mod arcade_reads {
         let hex_path = result.merkle_path.expect("merkle path");
         let parsed = MerklePath::from_binary(&hex::decode(&hex_path).unwrap()).unwrap();
         assert_eq!(parsed.block_height, height);
-        assert_eq!(parsed.compute_root(Some(&txid)).unwrap(), expected_root);
+        assert_eq!(
+            parsed
+                .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+                .unwrap(),
+            expected_root
+        );
 
         // The header carries what the document knew plus the recomputed root.
         let header = result.header.expect("header");
@@ -962,7 +980,7 @@ mod arcade_reads {
     async fn status_read_sends_the_configured_auth_headers() {
         let txid = txid_of("a2");
         let height = 850_001u32;
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
 
         let mut server = mockito::Server::new_async().await;
         let mock = server
@@ -1090,7 +1108,7 @@ mod arcade_reads {
         let seen = txid_of("b2");
         let missing = txid_of("b3");
         let height = 851_000u32;
-        let bump = MerklePath::from_coinbase_txid(&mined, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&mined).unwrap(), height);
 
         let mut server = mockito::Server::new_async().await;
         let _m1 = server
@@ -1144,7 +1162,7 @@ mod arcade_reads {
         let good = txid_of("c1");
         let broken = txid_of("c2");
         let height = 852_000u32;
-        let bump = MerklePath::from_coinbase_txid(&good, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&good).unwrap(), height);
 
         let mut server = mockito::Server::new_async().await;
         let _ok = server
@@ -1299,7 +1317,7 @@ mod triage_inline_proofs {
     /// A "mined" triage answer carrying the proof, the way Arcade's MINED
     /// status document does.
     fn mined_with_proof(txid: &str, height: u32) -> TxStatusDetail {
-        let bump = MerklePath::from_coinbase_txid(txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), height);
         TxStatusDetail {
             txid: txid.to_string(),
             status: "mined".to_string(),
@@ -1314,10 +1332,11 @@ mod triage_inline_proofs {
     fn tracker_for(pairs: &[(&str, u32)], tip: u32) -> MockChainTracker {
         let mut tracker = MockChainTracker::new(tip);
         for (txid, height) in pairs {
-            let root = MerklePath::from_coinbase_txid(txid, *height)
-                .compute_root(Some(txid))
-                .expect("root");
-            tracker.add_root(*height, root);
+            let root =
+                MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), *height)
+                    .compute_root(Some(bsv_rs::Txid::from_hex(txid).unwrap()))
+                    .expect("root");
+            tracker.add_root(*height, root.to_string());
         }
         tracker
     }
@@ -1448,8 +1467,10 @@ mod triage_inline_proofs {
             .set_chain_tracker(Arc::new(tracker_for(&[(&txid, height)], height + 1)))
             .await;
 
-        let honest = MerklePath::from_coinbase_txid(&txid, height);
-        let honest_root = honest.compute_root(Some(&txid)).expect("root");
+        let honest = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
+        let honest_root = honest
+            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+            .expect("root");
 
         let mock = Arc::new(
             MockWalletServices::builder()
@@ -1463,9 +1484,12 @@ mod triage_inline_proofs {
                         status: "mined".to_string(),
                         depth: Some(1),
                         merkle_path: Some(
-                            MerklePath::from_coinbase_txid(&other, height)
-                                .to_hex()
-                                .unwrap(),
+                            MerklePath::from_coinbase_txid(
+                                bsv_rs::Txid::from_hex(&other).unwrap(),
+                                height,
+                            )
+                            .to_hex()
+                            .unwrap(),
                         ),
                         block_height: Some(height),
                         block_hash: Some("bb".repeat(32)),
@@ -1477,7 +1501,7 @@ mod triage_inline_proofs {
                     header: Some(BlockHeader {
                         height,
                         hash: "cc".repeat(32),
-                        merkle_root: honest_root.clone(),
+                        merkle_root: honest_root.clone().to_string(),
                         ..Default::default()
                     }),
                     error: None,
@@ -1508,6 +1532,6 @@ mod triage_inline_proofs {
                 .fetch_one(storage.pool())
                 .await
                 .unwrap();
-        assert_eq!(stored_root, honest_root);
+        assert_eq!(stored_root, honest_root.to_string());
     }
 }

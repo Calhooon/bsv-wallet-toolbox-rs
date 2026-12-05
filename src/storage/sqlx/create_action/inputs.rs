@@ -1,8 +1,8 @@
 use super::StorageSqlx;
-use crate::txid_text::BeefText;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
 use crate::storage::sqlx::storage_sqlx::output_from_row;
+use crate::txid_text::BeefText;
 use chrono::Utc;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 use sqlx::Row;

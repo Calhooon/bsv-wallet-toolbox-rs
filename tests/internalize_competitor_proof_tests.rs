@@ -404,8 +404,14 @@ async fn cell(word: Option<&str>, proof: Proof, act: Act) -> Reading {
     // The competitor: spends the payer's output 0 of the parent.
     let competitor = common::competitor_of(&parts.parent_txid, 0);
     let competitor_txid = competitor.id();
-    let path = MerklePath::from_coinbase_txid(&competitor_txid, COMPETITOR_HEIGHT);
-    let competitor_root = path.compute_root(Some(&competitor_txid)).unwrap();
+    let path = MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&competitor_txid).unwrap(),
+        COMPETITOR_HEIGHT,
+    );
+    let competitor_root = path
+        .compute_root(Some(bsv_rs::Txid::from_hex(&competitor_txid).unwrap()))
+        .unwrap()
+        .to_string();
     store
         .set_chain_tracker(Arc::new(Headers {
             gone: (proof == Proof::Gone).then(|| (competitor_root.clone(), COMPETITOR_HEIGHT)),

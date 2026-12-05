@@ -15,12 +15,16 @@ fn tx_spending(parent: Option<&str>, tag: u8, satoshis: u64) -> Transaction {
         vec![TransactionInput {
             source_transaction: None,
             source_txid: Some(
-                parent.map_or_else(|| format!("{:02x}", tag).repeat(32), str::to_string),
+                bsv_rs::Txid::from_hex(
+                    &parent.map_or_else(|| format!("{:02x}", tag).repeat(32), str::to_string),
+                )
+                .unwrap(),
             ),
             source_output_index: if parent.is_some() { 0 } else { 0xffff_ffff },
             unlocking_script: Some(UnlockingScript::from_hex(&format!("01{:02x}", tag)).unwrap()),
             unlocking_script_template: None,
             sequence: 0xffff_ffff,
+            ..Default::default()
         }],
         vec![TransactionOutput {
             satoshis: Some(satoshis),
@@ -35,12 +39,10 @@ fn tx_spending(parent: Option<&str>, tag: u8, satoshis: u64) -> Transaction {
 fn bump_for(txid: &str, height: u32) -> MerklePath {
     MerklePath {
         block_height: height,
-        path: vec![vec![bsv_rs::transaction::MerklePathLeaf {
-            offset: 0,
-            hash: Some(txid.to_string()),
-            txid: true,
-            duplicate: false,
-        }]],
+        path: vec![vec![bsv_rs::transaction::MerklePathLeaf::new_txid(
+            0,
+            bsv_rs::Txid::from_hex(txid).unwrap(),
+        )]],
     }
 }
 
@@ -146,7 +148,7 @@ fn caller_beef(proven: &Transaction, txid_only: &[String]) -> Vec<u8> {
     let bi = beef.merge_bump(bump_for(&proven.id(), 800));
     beef.merge_raw_tx(proven.to_binary(), Some(bi)).unwrap();
     for t in txid_only {
-        beef.merge_txid_only(t.clone());
+        beef.merge_txid_only(bsv_rs::Txid::from_hex(&t.clone()).unwrap());
     }
     beef.to_binary().unwrap()
 }

@@ -203,19 +203,21 @@ async fn test_build_beef_includes_unconfirmed_parent() {
 
     // Verify both transactions are in the BEEF
     assert!(
-        beef.find_txid(&child_txid).is_some(),
+        beef.find_txid(bsv_rs::Txid::from_hex(&child_txid).unwrap())
+            .is_some(),
         "BEEF must contain the unconfirmed child tx"
     );
     assert!(
-        beef.find_txid(&parent_txid).is_some(),
+        beef.find_txid(bsv_rs::Txid::from_hex(&parent_txid).unwrap())
+            .is_some(),
         "BEEF must contain the confirmed parent tx"
     );
 
     // Verify the BEEF has at least 2 transactions (child + parent)
     assert!(
-        beef.txs.len() >= 2,
+        beef.txs().len() >= 2,
         "BEEF must contain at least 2 transactions (child + parent), got {}",
-        beef.txs.len()
+        beef.txs().len()
     );
 }
 
@@ -421,16 +423,30 @@ async fn test_input_beef_with_a_bump_carrying_its_txid_unflagged_is_linked_not_r
     user.merge_bump(path_flagging(&x.a.1, &x.b.1, &x.a.1));
     user.merge_raw_tx(x.b.0.clone(), None).unwrap();
     user.merge_raw_tx(x.t.0.clone(), None).unwrap();
-    for tx in user.txs.iter_mut().filter(|tx| tx.txid() == x.b.1) {
-        tx.set_bump_index(None);
-    }
-    for leaf in &mut user.bumps[0].path[0] {
-        leaf.txid = leaf.hash.as_deref() == Some(x.a.1.as_str());
-    }
+    user.set_bump_index(bsv_rs::Txid::from_hex(&x.b.1).unwrap(), None)
+        .unwrap();
+    user.edit_bump(0, |bump| {
+        for leaf in &mut bump.path[0] {
+            let hash = leaf.hash().unwrap();
+            *leaf = if hash == x.a.1.as_str() {
+                bsv_rs::transaction::MerklePathLeaf::new_txid(
+                    leaf.offset,
+                    bsv_rs::Txid::from_hex(&x.a.1).unwrap(),
+                )
+            } else {
+                bsv_rs::transaction::MerklePathLeaf::new(leaf.offset, hash)
+            };
+        }
+    })
+    .unwrap();
     let user_bytes = user.to_binary().unwrap();
     let soak = Beef::from_binary(&user_bytes).unwrap();
     assert!(
-        soak.find_txid(&x.b.1).unwrap().bump_index().is_none() && !leaf_flagged(&soak, &x.b.1),
+        soak.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+            .unwrap()
+            .bump_index()
+            .is_none()
+            && !leaf_flagged(&soak, &x.b.1),
         "precondition: the soak shape, b unlinked and its leaf plain"
     );
     let mut tracker = bsv_rs::transaction::MockChainTracker::new(1_000_000);
@@ -470,7 +486,11 @@ async fn test_input_beef_with_a_bump_carrying_its_txid_unflagged_is_linked_not_r
         };
         let mut beef = Beef::from_binary(&bytes).unwrap();
         assert!(
-            beef.find_txid(&x.b.1).unwrap().bump_index().is_some() && leaf_flagged(&beef, &x.b.1),
+            beef.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+                .unwrap()
+                .bump_index()
+                .is_some()
+                && leaf_flagged(&beef, &x.b.1),
             "{name}: b is linked and its leaf flagged"
         );
         assert!(beef.verify_valid(true).valid, "{name}: valid");
@@ -537,7 +557,7 @@ async fn test_build_input_beef_trims_known_txids_to_txid_only() {
     );
     let parsed = Beef::from_binary(&trimmed).unwrap();
     let known = parsed
-        .find_txid(&chain[0].1)
+        .find_txid(bsv_rs::Txid::from_hex(&chain[0].1).unwrap())
         .expect("the known ancestor is still referenced");
     assert!(known.is_txid_only(), "and is referenced by txid alone");
 }
@@ -616,7 +636,7 @@ async fn test_build_input_beef_ten_hops_stops_at_the_proven_hop() {
 #[test]
 fn the_txid_only_split_keeps_an_in_memory_entry_alone_764() {
     let (mut beef, [b, c, _]) = linked_in_memory_entry();
-    beef.merge_txid_only("ee".repeat(32));
+    beef.merge_txid_only(bsv_rs::Txid::from_hex(&"ee".repeat(32)).unwrap());
     let (kept, _) = super::split_txid_only_entries(&beef, std::slice::from_ref(&c)).unwrap();
     let kept_txids = beef_txids(&kept);
     assert!(kept_txids.contains(&c), "{kept_txids:?}");
@@ -624,5 +644,5 @@ fn the_txid_only_split_keeps_an_in_memory_entry_alone_764() {
         !kept_txids.contains(&b),
         "the linked parent stays out: {kept_txids:?}"
     );
-    assert!(kept.bumps.is_empty(), "no BUMP merged from the link");
+    assert!(kept.bumps().is_empty(), "no BUMP merged from the link");
 }

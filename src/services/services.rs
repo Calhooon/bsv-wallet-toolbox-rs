@@ -2212,7 +2212,9 @@ impl WalletServices for Services {
                                             match bsv_rs::transaction::MerklePath::from_binary(
                                                 &mp_bytes,
                                             ) {
-                                                Ok(bump) => match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t))) {
+                                                Ok(bump) => match bsv_rs::Txid::from_hex(txid)
+                                                    .and_then(|t| bump.compute_root(Some(t)))
+                                                {
                                                     Ok(computed_root) => {
                                                         match ct
                                                             .is_valid_root_for_height(
@@ -3050,7 +3052,8 @@ impl WalletServices for Services {
                     }
                     leaves.push(MerklePathLeaf::new(
                         sibling_offset,
-                        bsv_rs::transaction::MerkleHash::from_hex(node).map_err(|e| e.to_string())?,
+                        bsv_rs::transaction::MerkleHash::from_hex(node)
+                            .map_err(|e| e.to_string())?,
                     ));
                 }
 
@@ -4358,12 +4361,12 @@ mod tests {
     /// Helper: build a valid BUMP hex and its merkle root for a coinbase-style tx.
     fn build_valid_bump(txid: &str, height: u32) -> (String, String) {
         use bsv_rs::transaction::MerklePath;
-        let bump = MerklePath::from_coinbase_txid(txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), height);
         let bump_hex = bump.to_hex().unwrap();
         let merkle_root = bump
-            .compute_root(Some(txid))
+            .compute_root(Some(bsv_rs::Txid::from_hex(txid).unwrap()))
             .expect("compute_root for coinbase bump");
-        (bump_hex, merkle_root)
+        (bump_hex, merkle_root.to_string())
     }
 
     /// Helper: mock Chaintracks /findHeaderHexForHeight endpoint.
