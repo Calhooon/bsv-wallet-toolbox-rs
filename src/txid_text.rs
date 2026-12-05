@@ -30,11 +30,13 @@ impl BeefText for Beef {
 }
 
 /// `MerklePath::contains` by text: false for a text that is no txid.
+#[cfg(feature = "sqlite")]
 pub(crate) fn path_contains(path: &MerklePath, txid: &str) -> bool {
     txid_of(txid).is_some_and(|t| path.contains(t))
 }
 
 /// Display texts of a list of txids.
+#[cfg(feature = "sqlite")]
 pub(crate) fn texts(txids: &[Txid]) -> Vec<String> {
     txids.iter().map(Txid::to_string).collect()
 }
