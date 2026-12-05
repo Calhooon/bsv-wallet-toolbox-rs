@@ -211,7 +211,7 @@ async fn assert_spender_requires_review(status: &str) {
                 let [review] = refusal.review_action_results.as_slice() else {
                     panic!("one review result: {refusal:?}");
                 };
-                assert_eq!(review.txid, Some(bsv_rs::Txid::from_display_bytes([0; 32])));
+                assert_eq!(review.txid, None);
                 assert_eq!(
                     review.status,
                     bsv_rs::wallet::ReviewActionResultStatus::DoubleSpend
