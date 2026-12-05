@@ -350,3 +350,50 @@ async fn an_output_past_the_transaction_work_budget_is_dropped() {
     assert_eq!(kept_under(spending(&parent, 2).await, fits).await, 0);
     assert_eq!(kept_under(spending(&parent, 2).await, 2 * fits).await, 1);
 }
+
+/// The subject the reader picks from `output`'s BEEF: its Atomic txid, else
+/// its last entry's.
+fn subject(output: &OutputListItem) -> String {
+    let beef = Beef::from_binary(&output.beef).unwrap();
+    let last = beef.txs().last().map(|entry| entry.txid());
+    beef.atomic_txid.or(last).unwrap().to_string()
+}
+
+/// `output` with its `txid` member set to `txid`.
+fn naming(mut output: OutputListItem, txid: Option<String>) -> OutputListItem {
+    output.txid = txid;
+    output
+}
+
+/// `loadEvidenceTransaction` (ts-stack@a970d46
+/// `sdk/src/transaction/TransactionEvidence.ts:123-125`): an output whose
+/// `txid` names a transaction other than the subject the reader picked is
+/// dropped, the rest of the answer kept. Red before this check: the reader
+/// never read the output's `txid` and kept the certificate.
+#[tokio::test]
+async fn an_output_whose_txid_names_another_transaction_is_dropped() {
+    let other = transaction(alices_token(&alice(4).await)).id();
+    let output = naming(published(&alice(2).await), Some(other));
+    only_the_good_output(output, &tracker()).await;
+}
+
+/// Each form of the output's `txid` as the reference reads it
+/// (`TransactionEvidence.ts:123-125`): absent, the subject's, or the
+/// subject's in upper case keeps the output (the hint is compared in lower
+/// case); empty, or a text that is no txid, drops it.
+#[tokio::test]
+async fn an_outputs_txid_is_read_as_the_reference_reads_it() {
+    let record = alice(2).await;
+    let own = subject(&published(&record));
+    for (txid, keeps) in [
+        (None, true),
+        (Some(own.clone()), true),
+        (Some(own.to_uppercase()), true),
+        (Some(String::new()), false),
+        (Some("not a txid".to_string()), false),
+    ] {
+        let output = naming(published(&record), txid.clone());
+        let answer = kept(vec![output], &tracker()).await;
+        assert_eq!(answer.len(), usize::from(keeps), "txid {txid:?}");
+    }
+}

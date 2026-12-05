@@ -1094,7 +1094,10 @@ discover call's answer, class and text unchanged, as the reference's
 uncaught `getChainTracker()` is; the identity path's local records are not
 answered alongside it (#521). Every resolver answers outputs
 with their BEEF; for each (`lookup_evidence.rs`): the BEEF's transaction,
-the Atomic subject or else its last, holds the output index; its
+the Atomic subject or else its last, is the one the output's `txid`
+names when it has one (read in lower case; empty or another text drops
+the output, ts-stack@a970d46 `TransactionEvidence.ts:123-125`) and holds
+the output index; its
 unconfirmed graph is inside the BEEF, its inputs and scripts inside
 `defaultTransactionEvidenceLimits`; every BUMP root is one the tracker
 holds; a transaction at its block's offset 0 is 100 blocks deep; bsv-rs's

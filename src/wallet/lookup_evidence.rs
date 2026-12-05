@@ -172,7 +172,7 @@ async fn verify(
     chain: &ChainParams,
 ) -> std::result::Result<Verified, Refused> {
     let bytes = output.beef.as_slice();
-    let parsed = parse(bytes, output.output_index)?;
+    let parsed = parse(bytes, output.output_index, output.txid.as_deref())?;
     let observed_height = coinbase_depth(&parsed.coinbases, tracker).await?;
     let (headers, anchors) = held_roots(bytes, tracker).await?;
     let referenced = referenced_outpoints(bytes).map_err(|_| Dropped("its BEEF refused"))?;
@@ -199,8 +199,14 @@ async fn verify(
 /// `parseEvidence`'s reading (`TransactionEvidence.ts:93-128`): the bytes
 /// present and inside `CANDIDATE_BYTES`, the BEEF read with at most
 /// `TRANSACTIONS` entries, its transaction the Atomic subject or else its
-/// last, the output index inside it, and its unconfirmed graph.
-fn parse(bytes: &[u8], output_index: u32) -> std::result::Result<Parsed, Refused> {
+/// last, the output's `txid` when present that transaction's in lower case
+/// (ts-stack@a970d46 `TransactionEvidence.ts:123-125`), the output index
+/// inside it, and its unconfirmed graph.
+fn parse(
+    bytes: &[u8],
+    output_index: u32,
+    hint: Option<&str>,
+) -> std::result::Result<Parsed, Refused> {
     if bytes.is_empty() {
         return Err(Dropped("no chain evidence"));
     }
@@ -224,6 +230,9 @@ fn parse(bytes: &[u8], output_index: u32) -> std::result::Result<Parsed, Refused
     let tx = txs
         .get(&txid)
         .ok_or(Dropped("its transaction not in its BEEF"))?;
+    if hint.is_some_and(|hint| hint.to_lowercase() != txid) {
+        return Err(Dropped("its txid names another transaction"));
+    }
     let locking_script = tx
         .outputs()
         .get(output_index as usize)
