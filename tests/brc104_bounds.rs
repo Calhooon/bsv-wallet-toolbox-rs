@@ -193,6 +193,46 @@ fn response(case: &Case, server: &mut ServerGuard, at: &str) -> Mock {
     response.expect(1)
 }
 
+/// A case whose header bytes are not ASCII: the mock server's `http` may
+/// refuse to build its response, so the case is served as raw HTTP/1.1
+/// bytes from the loopback interface and reaches the client whatever `http`
+/// the mock server builds with.
+fn raw_bytes(case: &Case) -> bool {
+    case.signature.as_deref().is_some_and(|s| !s.is_ascii())
+}
+
+/// One raw HTTP/1.1 response to one request on 127.0.0.1; the handle
+/// answers how many requests it served.
+async fn raw_server(case: &Case) -> (String, tokio::task::JoinHandle<usize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let body = body(case);
+    let mut head = format!("HTTP/1.1 {} OK\r\n", case.status.unwrap_or(200)).into_bytes();
+    for (name, value) in response_headers(case) {
+        head.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    let length = body.len();
+    head.extend_from_slice(
+        format!("content-length: {length}\r\nconnection: close\r\n\r\n").as_bytes(),
+    );
+    head.extend_from_slice(&body);
+    let served = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "the request ended before its headers did");
+            request.extend_from_slice(&chunk[..n]);
+        }
+        stream.write_all(&head).await.unwrap();
+        stream.shutdown().await.unwrap();
+        1
+    });
+    (url, served)
+}
+
 async fn exchange(case: &Case) -> (bsv_rs::Result<()>, Vec<Delivery>, String) {
     let mut server = mockito::Server::new_async().await;
     let at = if case.handshake {
@@ -200,15 +240,22 @@ async fn exchange(case: &Case) -> (bsv_rs::Result<()>, Vec<Delivery>, String) {
     } else {
         "/sendMessage"
     };
-    let served = response(case, &mut server, at).create_async().await;
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .http2_prior_knowledge()
-        .http2_max_header_list_size(2 * 1024 * 1024)
-        .build()
-        .unwrap();
-    let transport = SimplifiedFetchTransport::with_client(&server.url(), client);
+        .redirect(reqwest::redirect::Policy::none());
+    let (url, client, served, raw) = if raw_bytes(case) {
+        let (url, raw) = raw_server(case).await;
+        (url, builder.http1_only().build().unwrap(), None, Some(raw))
+    } else {
+        let served = response(case, &mut server, at).create_async().await;
+        let client = builder
+            .http2_prior_knowledge()
+            .http2_max_header_list_size(2 * 1024 * 1024)
+            .build()
+            .unwrap();
+        (server.url(), client, Some(served), None)
+    };
+    let transport = SimplifiedFetchTransport::with_client(&url, client);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     transport.set_callback(Box::new(move |message| {
@@ -223,8 +270,13 @@ async fn exchange(case: &Case) -> (bsv_rs::Result<()>, Vec<Delivery>, String) {
     }));
     let result = transport.send(&message(case.handshake)).await;
     let messages = std::mem::take(&mut *seen.lock().unwrap());
-    served.assert_async().await;
-    (result, messages, server.url())
+    if let Some(served) = served {
+        served.assert_async().await;
+    }
+    if let Some(raw) = raw {
+        assert_eq!(raw.await.unwrap(), 1, "the raw server answers one request");
+    }
+    (result, messages, url)
 }
 
 async fn replay_family(family: &str) {
