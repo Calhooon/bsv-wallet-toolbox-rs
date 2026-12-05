@@ -579,7 +579,5 @@ async fn test_caller_named_basket_input_is_marked_spent_by_and_listed() {
     assert_eq!(listed.actions.len(), 1);
     let inputs = listed.actions[0].inputs.as_ref().expect("inputs listed");
     assert_eq!(inputs.len(), 2, "every input from storage: {:?}", inputs);
-    assert!(inputs
-        .iter()
-        .any(|i| i.source_outpoint.txid.to_string() == head_txid));
+    assert!(inputs.iter().any(|i| i.source_outpoint.txid == head_txid));
 }

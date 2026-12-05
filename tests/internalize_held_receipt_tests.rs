@@ -184,7 +184,7 @@ async fn seen(wallet: &TestWallet, txid: &str) -> Seen {
     let listed_action = actions
         .actions
         .iter()
-        .find(|a| a.txid.to_string() == txid)
+        .find(|a| a.txid == txid)
         .map_or_else(|| "absent".to_string(), |a| format!("{:?}", a.status));
     Seen {
         tx,

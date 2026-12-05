@@ -164,7 +164,7 @@ async fn action(wallet: &TestWallet, txid: &str) -> (String, usize) {
     let a = actions
         .actions
         .iter()
-        .find(|a| a.txid.to_string() == txid)
+        .find(|a| a.txid == txid)
         .expect("listed");
     (
         format!("{:?}", a.status),

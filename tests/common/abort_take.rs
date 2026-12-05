@@ -777,7 +777,7 @@ pub async fn read(f: &Fixture, received: bool) -> Reading {
         .unwrap()
         .actions
         .iter()
-        .find(|a| a.txid.to_string() == f.txid)
+        .find(|a| a.txid == f.txid)
         .map(|a| format!("{:?}", a.status));
     let _ = &f.parent_txid;
     Reading {

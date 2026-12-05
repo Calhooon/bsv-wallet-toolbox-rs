@@ -18,7 +18,7 @@ const PROOF_HEIGHT: u32 = bsv_rs::script::ProtocolEra::MAINNET_GENESIS_HEIGHT + 
 fn raw_spending(txid: &str) -> Vec<u8> {
     let mut transaction = Transaction::new();
     transaction.inputs_mut().push(TransactionInput::new(
-        bsv_rs::Txid::from_hex(&txid.to_string()).unwrap(),
+        bsv_rs::Txid::from_hex(txid).unwrap(),
         0,
     ));
     transaction.outputs_mut().push(TransactionOutput::new(

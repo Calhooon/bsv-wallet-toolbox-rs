@@ -242,7 +242,7 @@ async fn the_payers_sequence(coins: u32) {
     let posted = posts(&wallet);
     assert_eq!(posted.len(), 1, "one post: {posted:?}");
     assert!(
-        posted[0].contains(&format!("txids=[\"{}\"]", txid.to_string())),
+        posted[0].contains(&format!("txids=[\"{}\"]", txid)),
         "exactly the payment: {posted:?}"
     );
 }
@@ -306,7 +306,7 @@ async fn cell(
     assert_nothing_made(&answer);
     assert_eq!(counts(wallet.storage()).await, before, "nothing built");
     let read = entries(&answer);
-    assert!(read.iter().all(|(t, _)| *t == txid.to_string()));
+    assert!(read.iter().all(|(t, _)| txid == *t));
     (
         read.into_iter().map(|(_, w)| w).collect(),
         words(wallet.storage(), &txid).await,
@@ -505,7 +505,7 @@ async fn a_named_txid_beside_a_new_action_is_sent_only_when_it_is_the_callers_no
         let posted = posts(&a);
         let last = posted.last().expect("the new action's post");
         assert!(
-            last.contains(&format!("txids=[\"{}\"]", own.to_string())),
+            last.contains(&format!("txids=[\"{}\"]", own)),
             "{name}: the new action alone is posted: {last}"
         );
     }
@@ -735,7 +735,7 @@ async fn signed_deferred(
 fn posted_alone(wallet: &W, txid: &bsv_rs::Txid, count: usize) {
     let posted = posts(wallet);
     assert_eq!(posted.len(), count, "{posted:?}");
-    let alone = format!("txids=[\"{}\"]", txid.to_string());
+    let alone = format!("txids=[\"{}\"]", txid);
     assert!(posted.iter().all(|p| p.contains(&alone)), "{posted:?}");
 }
 

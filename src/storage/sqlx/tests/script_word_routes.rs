@@ -38,7 +38,7 @@ const FORKID: &str = "The signature must use SIGHASH_FORKID.";
 
 /// One input spending `source:0` with `unlock`, one output.
 fn spend(source: &str, unlock: &str, satoshis: u64, lock: &str) -> Transaction {
-    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&source.to_string()).unwrap(), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(source).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex(unlock).unwrap());
     let output = TransactionOutput::new(satoshis, LockingScript::from_hex(lock).unwrap());
     Transaction::with_params(1, vec![input], vec![output], 0)
