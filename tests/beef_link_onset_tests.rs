@@ -6,8 +6,12 @@
 //! bounds, the wire bound (16 MiB of re-materialized parents) and a heap
 //! bound (56 MiB). A child spending every output of one proven parent of
 //! plain-payment (P2PKH) outputs is linked by `Transaction::from_beef` up to
-//! 586 outputs and refused from 587 with `Error::BeefResourceLimit`; at
-//! `=0.9.0-beta.8` the wire bound alone took 702. No library door of this
+//! 616 outputs and refused from 617 with `Error::BeefResourceLimit`; at
+//! `=0.9.0-beta.9` and `=0.9.0-beta.10` up to 586 and refused from 587, at
+//! `=0.9.0-beta.8` the wire bound alone took 702. bsv-rs 0.9.0's meter
+//! weighs the heap its types hold, which is smaller (MIGRATION-0.9 table 4:
+//! "one child sweeping a parent's plain outputs links up to 616 of them
+//! where 0.8.17 refused from 587"). No library door of this
 //! crate links a BEEF with bsv-rs's doors (each reads its subject or its
 //! entry unlinked), so the figure is a host's that links in its own code.
 
@@ -15,7 +19,7 @@ use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
 use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
 
 /// The largest plain sweep the default links at the pin.
-const ONSET: u32 = 586;
+const ONSET: u32 = 616;
 
 /// An atomic BEEF of a proven parent of `spent` P2PKH outputs and a child
 /// spending every one of them: the bytes and the child's txid.
@@ -62,21 +66,21 @@ fn plain_sweep(spent: u32) -> (Vec<u8>, String) {
     )
 }
 
-/// From below: the default links a plain sweep of 586 outputs.
+/// From below: the default links a plain sweep of 616 outputs.
 #[test]
-fn the_default_links_a_plain_sweep_of_586_outputs() {
+fn the_default_links_a_plain_sweep_of_616_outputs() {
     let (beef, txid) = plain_sweep(ONSET);
     let linked = Transaction::from_beef(&beef, Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
-        .expect("586 outputs link");
+        .expect("616 outputs link");
     assert_eq!(linked.inputs().len(), ONSET as usize);
 }
 
 /// From above: one output more is refused for its heap, in bsv-rs's words.
 #[test]
-fn the_default_refuses_a_plain_sweep_of_587_outputs_for_its_heap() {
+fn the_default_refuses_a_plain_sweep_of_617_outputs_for_its_heap() {
     let (beef, txid) = plain_sweep(ONSET + 1);
     let refused = Transaction::from_beef(&beef, Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
-        .expect_err("587 outputs are refused");
+        .expect_err("617 outputs are refused");
     assert!(
         matches!(refused, bsv_rs::Error::BeefResourceLimit(_)),
         "the resource class: {refused:?}"
