@@ -7,8 +7,10 @@
 # asks git; a test passes them by hand, so the decision needs no repository).
 #
 #   vX.Y.Z         main's: the commit must be on main.
-#   vX.Y.Z-beta.N    beta's: the commit must be on beta; a prerelease. N is
-#                    the number of the bsv-rs prerelease the line pins.
+#   vX.Y.Z-beta.N    beta's: the commit must be on beta; a prerelease. N was
+#                    the number of the bsv-rs prerelease the line pinned
+#                    while it pinned one exactly; the line now requires
+#                    bsv-rs "0.9" from the registry, and N is its own count.
 #   vX.Y.Z-beta.N.M  beta's, the same: a later prerelease on that same pin (M counts from 1).
 #   anything else    refused (only -beta.N and -beta.N.M are prerelease
 #                    shapes here).
