@@ -32,7 +32,7 @@ fn answer(error: Value) -> String {
 }
 
 /// `relinquishCertificate` against a server answering `error`.
-async fn refused_with(error: Value) -> Error {
+pub(crate) async fn refused_with(error: Value) -> Error {
     let mut server = mockito::Server::new_async().await;
     let _refusal = server
         .mock("POST", "/")
@@ -349,5 +349,69 @@ async fn a_wallet_over_the_client_answers_the_typed_refusal() {
             assert_eq!(words, message);
         }
         other => panic!("expected the BadRequest refusal, got {other:?}"),
+    }
+}
+
+const REVIEW_WORDS: &str = "Undelayed createAction or signAction results require review.";
+
+/// One `doubleSpend` review with its evidence, the result's `txid` as given,
+/// and `extra` members on the envelope.
+async fn review_of(txid: Value, extra: Value) -> Error {
+    let mut error = json!({
+        "isError": true, "name": "WERR_REVIEW_ACTIONS", "message": REVIEW_WORDS, "code": 5,
+        "reviewActionResults": [{
+            "txid": txid, "status": "doubleSpend",
+            "competingTxs": ["22".repeat(32)], "competingBeef": [1, 2, 3]
+        }],
+        "sendWithResults": []
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        error[key] = value.clone();
+    }
+    refused_with(error).await
+}
+
+/// The one review result's txid, or the generic text's panic.
+fn review_txid(err: Error) -> Option<bsv_rs::Txid> {
+    match err {
+        Error::ReviewActions(refusal) => refusal.review_action_results[0].txid,
+        other => panic!("expected ReviewActions, got {other:?}"),
+    }
+}
+
+/// The empty text is no txid, in the reference's bounded pre-construction
+/// case alone (`WalletErrorFromJson.ts:117-139` at ts-stack 57c5f130).
+#[tokio::test]
+async fn review_reads_the_empty_text_as_no_txid() {
+    assert_eq!(review_txid(review_of(json!(""), json!({})).await), None);
+    for extra in [
+        json!({"txid": "11".repeat(32)}),
+        json!({"sendWithResults": [{"txid": "11".repeat(32), "status": "failed"}]}),
+        json!({"reviewActionResults": [
+            {"txid": "", "status": "doubleSpend", "competingTxs": ["22".repeat(32)], "competingBeef": []}
+        ]}),
+        json!({"reviewActionResults": [
+            {"txid": "", "status": "doubleSpend", "competingTxs": ["22".repeat(32), "22".repeat(32)], "competingBeef": [1]}
+        ]}),
+    ] {
+        assert_generic(review_of(json!(""), extra).await, 5, REVIEW_WORDS);
+    }
+}
+
+/// 64 zeros (a store on the 0.9 prereleases) stays a review, read as the
+/// key library's own reader reads it (`review_txid`): a txid of zeros.
+#[tokio::test]
+async fn review_reads_sixty_four_zeros_as_a_txid_of_zeros() {
+    let zeros = review_txid(review_of(json!("0".repeat(64)), json!({})).await);
+    assert_eq!(zeros, Some(bsv_rs::Txid::from_display_bytes([0; 32])));
+    let real = review_txid(review_of(json!("ab".repeat(32)), json!({})).await);
+    assert_eq!(real, Some(bsv_rs::Txid::from_display_bytes([0xab; 32])));
+}
+
+/// A text neither empty nor 64 hex digits is refused, as before.
+#[tokio::test]
+async fn review_refuses_a_txid_neither_empty_nor_sixty_four_hex() {
+    for bad in [json!("xyz"), json!("1".repeat(63)), json!(" "), json!(null)] {
+        assert_generic(review_of(bad, json!({})).await, 5, REVIEW_WORDS);
     }
 }

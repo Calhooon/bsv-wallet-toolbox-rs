@@ -352,3 +352,28 @@ async fn create_review_answers_busy_when_the_competitor_moves_twice() {
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
+
+/// The door's review answer crosses a remote store as the review: its result
+/// in the key library's JSON (the txid `None` written as the empty text, the
+/// reference's `''`, `createAction.ts:589` at ts-stack 57c5f130), the bytes
+/// as the storage wire's array of numbers, read back by the storage client.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn create_review_crosses_the_storage_wire_as_the_review() {
+    let f = fixture().await;
+    f.request("unsent", None).await;
+    let review = f.refuse().await;
+    let mut wire = serde_json::to_value(&review).unwrap();
+    assert_eq!(wire["txid"], "", "the key library writes no txid as ''");
+    wire["competingBeef"] = serde_json::json!(review.competing_beef);
+    let message = "Undelayed createAction or signAction results require review.";
+    let err = crate::storage::client::refusal_class_tests::refused_with(serde_json::json!({
+        "isError": true, "name": "WERR_REVIEW_ACTIONS", "message": message, "code": 5,
+        "reviewActionResults": [wire], "sendWithResults": []
+    }))
+    .await;
+    match err {
+        crate::Error::ReviewActions(read) => assert_eq!(read.review_action_results, vec![review]),
+        other => panic!("expected ReviewActions, got {other:?}"),
+    }
+}
