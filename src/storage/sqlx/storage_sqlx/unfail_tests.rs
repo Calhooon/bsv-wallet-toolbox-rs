@@ -42,8 +42,7 @@ mod tests {
             let mut tx = Transaction::new();
             tx.set_version(1);
             tx.set_lock_time(0);
-            let mut input =
-                TransactionInput::new(bsv_rs::Txid::from_hex(source_txid).unwrap(), source_vout);
+            let mut input = TransactionInput::new(crate::tid(source_txid), source_vout);
             input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
             tx.inputs_mut().push(input);
             tx.outputs_mut().push(TransactionOutput {

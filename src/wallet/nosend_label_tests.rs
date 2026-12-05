@@ -83,7 +83,7 @@ fn spend_to(outpoint: String, satoshis: u64, lock: &str) -> bsv_rs::transaction:
     use bsv_rs::script::{LockingScript, UnlockingScript};
     use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&outpoint).unwrap(), 0);
+    let mut input = TransactionInput::new(crate::tid(&outpoint), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -110,13 +110,12 @@ pub(super) fn atomic_beef_paying_at(lock: &str, height: u32) -> Vec<u8> {
     let txid = child.id();
     let mut beef = Beef::new();
     let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
-        bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
+        crate::tid(&parent_txid),
         height,
     ));
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_transaction(child);
-    beef.to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-        .unwrap()
+    beef.to_binary_atomic(crate::tid(&txid)).unwrap()
 }
 
 /// A basket insertion of an output locked by `7551` (`OP_DROP OP_1`),

@@ -66,7 +66,7 @@ pub(crate) fn census_beef_signed_by(bytes: usize, signer: u8) -> (Vec<u8>, Strin
     let hash = hash160(&key.public_key().to_compressed());
     let lock = [&[0x76, 0xa9, 0x14][..], &hash[..], &[0x88, 0xac][..]].concat();
     let mut parent = Transaction::new();
-    let mut funding = TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
+    let mut funding = TransactionInput::new(crate::tid(&"11".repeat(32)), 0);
     funding.unlocking_script = Some(UnlockingScript::from_binary(&[0x51]).expect("push"));
     parent.inputs_mut().push(funding);
     parent.outputs_mut().push(TransactionOutput {
@@ -77,10 +77,9 @@ pub(crate) fn census_beef_signed_by(bytes: usize, signer: u8) -> (Vec<u8>, Strin
     let parent_id = parent.id();
 
     let mut child = Transaction::new();
-    child.inputs_mut().push(TransactionInput::new(
-        bsv_rs::Txid::from_hex(&parent_id.clone()).unwrap(),
-        0,
-    ));
+    child
+        .inputs_mut()
+        .push(TransactionInput::new(crate::tid(&parent_id), 0));
     child.outputs_mut().push(TransactionOutput {
         satoshis: Some(10_000),
         locking_script: LockingScript::from_binary(&lock).expect("lock"),
@@ -107,13 +106,13 @@ pub(crate) fn census_beef_signed_by(bytes: usize, signer: u8) -> (Vec<u8>, Strin
 
     let mut beef = Beef::new();
     let index = beef.merge_bump(MerklePath::from_coinbase_txid(
-        bsv_rs::Txid::from_hex(&parent_id).unwrap(),
+        crate::tid(&parent_id),
         CENSUS_HEIGHT,
     ));
     beef.merge_raw_tx(parent.to_binary(), Some(index)).unwrap();
     beef.merge_raw_tx(child.to_binary(), None).unwrap();
     let atomic = beef
-        .to_binary_atomic(bsv_rs::Txid::from_hex(&child_id).unwrap())
+        .to_binary_atomic(crate::tid(&child_id))
         .expect("atomic");
     (atomic, child_id, parent_id)
 }
@@ -211,11 +210,10 @@ pub(crate) async fn census_store(parent: &str) -> (StorageSqlx, i64) {
         .expect("store");
     storage.migrate("a8-census", "a8").await.expect("migrate");
     storage.make_available().await.expect("available");
-    let root =
-        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(parent).unwrap(), CENSUS_HEIGHT)
-            .compute_root(None)
-            .expect("root")
-            .to_string();
+    let root = MerklePath::from_coinbase_txid(crate::tid(parent), CENSUS_HEIGHT)
+        .compute_root(None)
+        .expect("root")
+        .to_string();
     let roots = HashSet::from([(CENSUS_HEIGHT, root)]);
     storage
         .set_chain_tracker(std::sync::Arc::new(Headers::census(Some(roots))))

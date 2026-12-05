@@ -56,9 +56,7 @@ async fn test_build_input_beef_with_known_txids() {
 
     // Parse the BEEF and verify the tx is txid-only
     let beef = Beef::from_binary(&beef_bytes).unwrap();
-    let beef_tx = beef
-        .find_txid(bsv_rs::Txid::from_hex(txid).unwrap())
-        .unwrap();
+    let beef_tx = beef.find_txid(crate::tid(txid)).unwrap();
     assert!(
         beef_tx.is_txid_only(),
         "Known txid should be converted to txid-only"
@@ -123,8 +121,7 @@ async fn test_build_input_beef_with_user_input_beef() {
     // Parse and verify the tx is included
     let beef = Beef::from_binary(&beef_bytes).unwrap();
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(user_txid).unwrap())
-            .is_some(),
+        beef.find_txid(crate::tid(user_txid)).is_some(),
         "User-provided transaction should be in the BEEF"
     );
 }

@@ -259,7 +259,7 @@ mod tests {
     /// A transaction spending `source`'s output 0, paying one output.
     fn spending(source: &str) -> Transaction {
         let mut tx = Transaction::new();
-        let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(source).unwrap(), 0);
+        let mut input = TransactionInput::new(crate::tid(source), 0);
         input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         tx.inputs_mut().push(input);
         tx.outputs_mut().push(TransactionOutput {

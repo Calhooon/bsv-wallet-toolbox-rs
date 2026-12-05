@@ -145,8 +145,7 @@ fn a_beef() -> (Vec<u8>, String) {
     let (parent_txid, parent) = a_tx(2);
     let (txid, child) = spending(&parent_txid, 0);
     let mut beef = Beef::new();
-    let bump =
-        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent_txid).unwrap(), 100_000);
+    let bump = MerklePath::from_coinbase_txid(crate::tid(&parent_txid), 100_000);
     let proof = beef.merge_bump(bump);
     beef.merge_raw_tx(hex::decode(parent).unwrap(), Some(proof))
         .unwrap();

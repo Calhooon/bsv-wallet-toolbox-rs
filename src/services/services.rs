@@ -4361,10 +4361,10 @@ mod tests {
     /// Helper: build a valid BUMP hex and its merkle root for a coinbase-style tx.
     fn build_valid_bump(txid: &str, height: u32) -> (String, String) {
         use bsv_rs::transaction::MerklePath;
-        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), height);
+        let bump = MerklePath::from_coinbase_txid(crate::tid(txid), height);
         let bump_hex = bump.to_hex().unwrap();
         let merkle_root = bump
-            .compute_root(Some(bsv_rs::Txid::from_hex(txid).unwrap()))
+            .compute_root(Some(crate::tid(txid)))
             .expect("compute_root for coinbase bump");
         (bump_hex, merkle_root.to_string())
     }

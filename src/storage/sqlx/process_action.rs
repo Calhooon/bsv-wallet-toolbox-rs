@@ -1851,10 +1851,7 @@ mod tests {
         )
         .unwrap();
         let txid = compute_txid(&raw_tx);
-        let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
-            bsv_rs::Txid::from_hex(&txid).unwrap(),
-            100_000,
-        );
+        let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(crate::tid(&txid), 100_000);
         sqlx::query("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at) VALUES (?, 100000, 0, ?, ?, ?, ?, ?, ?)")
             .bind(&txid).bind("aa".repeat(32)).bind(&txid).bind(bump.to_binary().unwrap())
             .bind(&raw_tx).bind(now).bind(now).execute(storage.writer()).await.unwrap();

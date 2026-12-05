@@ -102,8 +102,7 @@ async fn create_pre_check_holds_for_the_proofs_want_of_headers() {
 /// root is wrong for the chain, or with `root` the right one.
 fn proven_only(root: bool) -> (Transaction, Beef, MockChainTracker) {
     let proven = spend(&"11".repeat(32), "00", 10_000, "51");
-    let bump =
-        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&proven.id()).unwrap(), HEIGHT);
+    let bump = MerklePath::from_coinbase_txid(crate::tid(&proven.id()), HEIGHT);
     let mut tracker = MockChainTracker::new(HEIGHT + 6);
     if root {
         tracker.add_root(HEIGHT, bump.compute_root(None).unwrap().to_string());

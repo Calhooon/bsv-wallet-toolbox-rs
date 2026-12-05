@@ -43,10 +43,7 @@ pub(super) async fn open_gate(s: &StorageSqlx, height: u32) {
 pub(super) fn single_leaf_bump(height: u32, txid: &str) -> Vec<u8> {
     MerklePath {
         block_height: height,
-        path: vec![vec![MerklePathLeaf::new_txid(
-            0,
-            bsv_rs::Txid::from_hex(txid).unwrap(),
-        )]],
+        path: vec![vec![MerklePathLeaf::new_txid(0, crate::tid(txid))]],
     }
     .to_binary()
     .unwrap()
@@ -857,14 +854,14 @@ async fn the_beef_walk_skips_a_refuted_stored_bump_and_demotes_nothing() {
     drop(conn);
 
     let child = beef
-        .find_txid(bsv_rs::Txid::from_hex(&child_txid).unwrap())
+        .find_txid(crate::tid(&child_txid))
         .expect("the child rides in the BEEF");
     assert!(
         child.bump_index().is_none(),
         "the refuted bump is not attached"
     );
     let parent = beef
-        .find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
+        .find_txid(crate::tid(COINBASE_TXID))
         .expect("the parent was walked one level deeper");
     assert!(
         parent.bump_index().is_some(),
@@ -928,15 +925,14 @@ async fn a_tracker_outage_keeps_the_stored_bump_and_mutates_nothing() {
     drop(conn);
 
     let child = beef
-        .find_txid(bsv_rs::Txid::from_hex(&child_txid).unwrap())
+        .find_txid(crate::tid(&child_txid))
         .expect("the child rides in the BEEF");
     assert!(
         child.bump_index().is_some(),
         "an outage is not a refutation: the bump stays"
     );
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
-            .is_none(),
+        beef.find_txid(crate::tid(COINBASE_TXID)).is_none(),
         "the proven child terminates the walk"
     );
     assert!(proven_row(&s, &child_txid).await.is_some());
@@ -1009,7 +1005,7 @@ async fn the_walks_own_proof_fetch_goes_through_the_funnel_and_the_gate() {
         .await
         .unwrap();
         let subject = beef
-            .find_txid(bsv_rs::Txid::from_hex(txid).unwrap())
+            .find_txid(crate::tid(txid))
             .expect("the subject rides in the BEEF");
         assert!(
             subject.bump_index().is_none(),
@@ -1042,7 +1038,7 @@ async fn the_walks_own_proof_fetch_goes_through_the_funnel_and_the_gate() {
         .await
         .unwrap();
         let subject = beef
-            .find_txid(bsv_rs::Txid::from_hex(txid).unwrap())
+            .find_txid(crate::tid(txid))
             .expect("the subject rides in the BEEF");
         assert!(
             subject.bump_index().is_some(),

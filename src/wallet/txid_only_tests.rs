@@ -143,7 +143,7 @@ fn txid_only_payment(parent: &str) -> CreateActionArgs {
     options.return_txid_only = Some(true);
     options.no_send = Some(false);
     options.accept_delayed_broadcast = Some(false);
-    options.known_txids = Some(vec![bsv_rs::Txid::from_hex(parent).unwrap()]);
+    options.known_txids = Some(vec![crate::tid(parent)]);
     args
 }
 
@@ -179,7 +179,7 @@ async fn return_txid_only_immediate_posts_stored_beef() {
         .is_empty());
     let stored = Beef::from_binary(&input_beef).unwrap();
     assert!(stored
-        .find_txid(bsv_rs::Txid::from_hex(&parent).unwrap())
+        .find_txid(crate::tid(&parent))
         .unwrap()
         .tx()
         .is_some());
@@ -191,7 +191,7 @@ async fn return_txid_only_immediate_posts_stored_beef() {
     let posted = Beef::from_binary(&posts[0].beef).unwrap();
     assert_eq!(
         posted
-            .find_txid(bsv_rs::Txid::from_hex(&txid).unwrap())
+            .find_txid(crate::tid(&txid))
             .unwrap()
             .tx()
             .unwrap()
@@ -199,7 +199,7 @@ async fn return_txid_only_immediate_posts_stored_beef() {
         raw
     );
     assert!(posted
-        .find_txid(bsv_rs::Txid::from_hex(&parent).unwrap())
+        .find_txid(crate::tid(&parent))
         .unwrap()
         .tx()
         .is_some());

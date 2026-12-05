@@ -120,7 +120,7 @@ pub(super) fn siblings() -> Siblings {
     let t_raw = child_spending(&b);
     let t = txid_of(&t_raw);
     let root = path_flagging(&a, &b, &a)
-        .compute_root(Some(bsv_rs::Txid::from_hex(&a).unwrap()))
+        .compute_root(Some(crate::tid(&a)))
         .unwrap()
         .to_string();
     Siblings {
@@ -136,7 +136,7 @@ pub(super) fn siblings() -> Siblings {
 pub(super) fn path_flagging(a: &str, b: &str, flagged: &str) -> MerklePath {
     let leaf = |offset: u64, hash: &str| {
         if hash == flagged {
-            MerklePathLeaf::new_txid(offset, bsv_rs::Txid::from_hex(hash).unwrap())
+            MerklePathLeaf::new_txid(offset, crate::tid(hash))
         } else {
             MerklePathLeaf::new(
                 offset,
@@ -215,7 +215,7 @@ async fn the_walk_flags_the_leaf_of_a_stored_proof_flagged_for_its_sibling() {
     let flagged = leaf_flagged(&beef, &x.b.1);
     let mut next = as_next_input_beef(&mut beef);
     assert_eq!(
-        next.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+        next.find_txid(crate::tid(&x.b.1))
             .and_then(|t| t.bump_index()),
         Some(0),
         "the link survives the bytes and the next merge: walk [{walked}] next [{}]",
@@ -251,7 +251,7 @@ async fn compaction_flags_the_leaf_it_links() {
     .unwrap();
     assert!(
         stored
-            .find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+            .find_txid(crate::tid(&x.b.1))
             .and_then(|t| t.bump_index())
             .is_some(),
         "compaction attaches b's stored proof"
@@ -263,7 +263,7 @@ async fn compaction_flags_the_leaf_it_links() {
     );
     let next = as_next_input_beef(&mut stored);
     assert!(
-        next.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+        next.find_txid(crate::tid(&x.b.1))
             .and_then(|t| t.bump_index())
             .is_some(),
         "the link survives the next merge: {}",
@@ -365,7 +365,7 @@ async fn replay_p0_1d_soak_walk() {
         );
         let mut next = as_next_input_beef(&mut beef);
         let linked = next
-            .find_txid(bsv_rs::Txid::from_hex(&root).unwrap())
+            .find_txid(crate::tid(&root))
             .and_then(|t| t.bump_index())
             .is_some();
         let valid = next.verify_valid(true).valid;
@@ -442,7 +442,7 @@ async fn the_monitors_compaction_stores_the_leaf_flagged() {
     let mut after = Beef::from_binary(&after).unwrap();
     let next = as_next_input_beef(&mut after);
     assert!(
-        next.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+        next.find_txid(crate::tid(&x.b.1))
             .and_then(|t| t.bump_index())
             .is_some(),
         "the stored link survives the next merge: {}",
@@ -465,7 +465,7 @@ async fn the_monitors_compaction_stores_the_leaf_flagged() {
 fn second_proof_of(b: &str) -> MerklePath {
     let leaf = |offset: u64, hash: String, txid: bool| {
         if txid {
-            MerklePathLeaf::new_txid(offset, bsv_rs::Txid::from_hex(&hash).unwrap())
+            MerklePathLeaf::new_txid(offset, crate::tid(&hash))
         } else {
             MerklePathLeaf::new(
                 offset,
@@ -495,13 +495,11 @@ async fn the_walk_links_a_txid_two_bumps_hold_to_the_last_732() {
     assert_eq!(beef.bumps().len(), 2, "two blocks, two BUMPs");
     walk_into(&s, &mut beef, std::slice::from_ref(&x.b.1), None).await;
     let linked = beef
-        .find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+        .find_txid(crate::tid(&x.b.1))
         .and_then(bsv_rs::transaction::BeefTx::bump_index);
     assert_eq!(linked, Some(1), "b's proof is the last BUMP holding it");
     assert_eq!(
-        beef.find_bump(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
-            .unwrap()
-            .block_height,
+        beef.find_bump(crate::tid(&x.b.1)).unwrap().block_height,
         HEIGHT + 1
     );
 }
@@ -524,7 +522,7 @@ fn the_linker_takes_the_last_bump_holding_a_txid_765() {
             for leaf in &mut bump.path[0] {
                 let hash = leaf.hash().unwrap();
                 *leaf = if hash == x.a.1.as_str() {
-                    MerklePathLeaf::new_txid(leaf.offset, bsv_rs::Txid::from_hex(&x.a.1).unwrap())
+                    MerklePathLeaf::new_txid(leaf.offset, crate::tid(&x.a.1))
                 } else {
                     MerklePathLeaf::new(leaf.offset, hash)
                 };
@@ -534,9 +532,7 @@ fn the_linker_takes_the_last_bump_holding_a_txid_765() {
     }
     link_txids_carried_by_bumps(&mut beef);
     assert_eq!(
-        beef.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
-            .unwrap()
-            .bump_index(),
+        beef.find_txid(crate::tid(&x.b.1)).unwrap().bump_index(),
         Some(1)
     );
     let flagged = |i: usize| {

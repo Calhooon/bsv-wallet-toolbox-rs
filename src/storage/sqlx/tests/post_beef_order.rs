@@ -17,10 +17,9 @@ const PROOF_HEIGHT: u32 = bsv_rs::script::ProtocolEra::MAINNET_GENESIS_HEIGHT + 
 
 fn raw_spending(txid: &str) -> Vec<u8> {
     let mut transaction = Transaction::new();
-    transaction.inputs_mut().push(TransactionInput::new(
-        bsv_rs::Txid::from_hex(txid).unwrap(),
-        0,
-    ));
+    transaction
+        .inputs_mut()
+        .push(TransactionInput::new(crate::tid(txid), 0));
     transaction.outputs_mut().push(TransactionOutput::new(
         1_000,
         LockingScript::from_hex("51").unwrap(),
@@ -47,7 +46,7 @@ async fn assert_restored_ancestor_order(trimmed: bool) {
         block_height: PROOF_HEIGHT,
         path: vec![vec![MerklePathLeaf::new_txid(
             0,
-            bsv_rs::Txid::from_hex(&ancestor_txid).unwrap(),
+            crate::tid(&ancestor_txid),
         )]],
     };
     let recorded_at = Utc::now();
@@ -70,7 +69,7 @@ async fn assert_restored_ancestor_order(trimmed: bool) {
     let mut input_beef = Beef::new();
     if trimmed {
         input_beef.merge_bump(proof);
-        input_beef.merge_txid_only(bsv_rs::Txid::from_hex(&ancestor_txid.clone()).unwrap());
+        input_beef.merge_txid_only(crate::tid(&ancestor_txid));
     }
     input_beef.merge_raw_tx(parent_raw, None).unwrap();
     let post = StoredPost {

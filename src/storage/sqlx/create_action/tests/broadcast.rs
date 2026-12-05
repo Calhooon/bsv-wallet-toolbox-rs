@@ -56,8 +56,7 @@ async fn test_the_broadcast_rebuild_has_a_network_fallback() {
 
     // The fetched tx should be in the BEEF
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(&missing_txid).unwrap())
-            .is_some(),
+        beef.find_txid(crate::tid(&missing_txid)).is_some(),
         "Network-fetched tx must be in the BEEF"
     );
 
@@ -98,10 +97,7 @@ async fn test_rebuild_beef_for_broadcast_with_proven_tx() {
     let txid = "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098";
 
     // Create a valid MerklePath for this tx and serialize it
-    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
-        bsv_rs::Txid::from_hex(txid).unwrap(),
-        100_000,
-    );
+    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(crate::tid(txid), 100_000);
     let merkle_path_bytes = bump.to_binary().unwrap();
 
     seed_proven_tx(&storage, txid, &raw_tx, &merkle_path_bytes).await;
@@ -113,15 +109,12 @@ async fn test_rebuild_beef_for_broadcast_with_proven_tx() {
 
     // The tx should be in the BEEF
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(txid).unwrap())
-            .is_some(),
+        beef.find_txid(crate::tid(txid)).is_some(),
         "Rebuilt BEEF must contain the requested txid"
     );
 
     // The tx should have a bump (merkle proof)
-    let beef_tx = beef
-        .find_txid(bsv_rs::Txid::from_hex(txid).unwrap())
-        .unwrap();
+    let beef_tx = beef.find_txid(crate::tid(txid)).unwrap();
     assert!(
         beef_tx.bump_index().is_some(),
         "Rebuilt BEEF tx should have a merkle proof (bump_index)"
@@ -217,7 +210,7 @@ async fn replay_input_beef_case() {
     }
     for root in &roots {
         let tx = beef
-            .find_txid(bsv_rs::Txid::from_hex(root).unwrap())
+            .find_txid(crate::tid(root))
             .expect("every root is carried");
         assert!(
             tx.bump_index().is_some() || tx.raw_tx().is_some(),

@@ -484,12 +484,12 @@ async fn ruling_7c_step_6_the_beef_carries_the_stale_ancestor_as_bytes() {
             .await
             .unwrap();
     let t = beef
-        .find_txid(bsv_rs::Txid::from_hex(&f.t).unwrap())
+        .find_txid(crate::tid(&f.t))
         .expect("T rides in the BEEF");
     assert!(t.bump_index().is_none(), "T as bytes, no BUMP");
     assert_eq!(t.raw_tx().map(<[u8]>::to_vec), Some(f.t_raw.clone()));
     let parent = beef
-        .find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
+        .find_txid(crate::tid(COINBASE_TXID))
         .expect("F is walked");
     assert!(parent.bump_index().is_some(), "F with its path at 100");
     assert!(
@@ -513,7 +513,7 @@ async fn ruling_7c_step_6_the_beef_carries_the_stale_ancestor_as_bytes() {
     .await
     .unwrap();
     assert!(beef
-        .find_txid(bsv_rs::Txid::from_hex(&f.t).unwrap())
+        .find_txid(crate::tid(&f.t))
         .unwrap()
         .bump_index()
         .is_none());
@@ -539,13 +539,12 @@ async fn ruling_7c_control_a_kept_root_merges_the_stored_path() {
             .await
             .unwrap();
     assert!(beef
-        .find_txid(bsv_rs::Txid::from_hex(&f.t).unwrap())
+        .find_txid(crate::tid(&f.t))
         .unwrap()
         .bump_index()
         .is_some());
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
-            .is_none(),
+        beef.find_txid(crate::tid(COINBASE_TXID)).is_none(),
         "the path ends the walk"
     );
 }

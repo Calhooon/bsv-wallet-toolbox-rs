@@ -198,10 +198,7 @@ async fn test_walk_links_a_root_that_a_siblings_bump_carries_unflagged() {
     beef.merge_bump(MerklePath {
         block_height: 964_422,
         path: vec![vec![
-            bsv_rs::transaction::MerklePathLeaf::new_txid(
-                0,
-                bsv_rs::Txid::from_hex(&txid_a).unwrap(),
-            ),
+            bsv_rs::transaction::MerklePathLeaf::new_txid(0, crate::tid(&txid_a)),
             bsv_rs::transaction::MerklePathLeaf::new(
                 1,
                 bsv_rs::transaction::MerkleHash::from_hex(&txid_b).unwrap(),
@@ -222,9 +219,7 @@ async fn test_walk_links_a_root_that_a_siblings_bump_carries_unflagged() {
     )
     .await
     .unwrap();
-    let b = beef
-        .find_txid(bsv_rs::Txid::from_hex(&txid_b).unwrap())
-        .expect("B is carried");
+    let b = beef.find_txid(crate::tid(&txid_b)).expect("B is carried");
     assert_eq!(
         b.bump_index(),
         Some(0),

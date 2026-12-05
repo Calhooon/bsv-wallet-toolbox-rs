@@ -162,14 +162,14 @@ async fn without_a_caller_tracker_the_step_reads_stored_proofs_against_the_stora
         .unwrap();
     let beef = Beef::from_binary(&created.input_beef.expect("the BEEF")).unwrap();
     let entry = beef
-        .find_txid(bsv_rs::Txid::from_hex(&coin).unwrap())
+        .find_txid(crate::tid(&coin))
         .expect("the coin's transaction rides");
     assert!(
         !entry.has_proof(),
         "the refuted stored bump never enters the BEEF"
     );
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(&parent).unwrap())
+        beef.find_txid(crate::tid(&parent))
             .is_some_and(BeefTx::has_proof),
         "the proven parent carries the coin's ancestry"
     );

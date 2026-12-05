@@ -121,7 +121,7 @@ pub(super) fn build_test_beef_with_bump(height: u32, _fake_root: &str) -> (Vec<u
         block_height: height,
         path: vec![vec![bsv_rs::transaction::MerklePathLeaf::new_txid(
             0,
-            bsv_rs::Txid::from_hex(txid).unwrap(),
+            crate::tid(txid),
         )]],
     };
     let bump_idx = beef.merge_bump(mp);
@@ -487,7 +487,7 @@ pub(super) fn synth_bump(height: u32, txid: &str) -> MerklePath {
         block_height: height,
         path: vec![vec![bsv_rs::transaction::MerklePathLeaf::new_txid(
             0,
-            bsv_rs::Txid::from_hex(txid).unwrap(),
+            crate::tid(txid),
         )]],
     }
 }

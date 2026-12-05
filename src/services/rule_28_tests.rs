@@ -1163,8 +1163,7 @@ pub(super) fn a_spender_of(source_txid: &str, source_vout: u32) -> (String, Stri
     let mut tx = Transaction::new();
     tx.set_version(1);
     tx.set_lock_time(0);
-    let mut input =
-        TransactionInput::new(bsv_rs::Txid::from_hex(source_txid).unwrap(), source_vout);
+    let mut input = TransactionInput::new(crate::tid(source_txid), source_vout);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -1238,11 +1237,11 @@ async fn spend_scene(scene: SpendScene) -> SpendFixtures {
             );
             if scene.proven {
                 let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
-                    bsv_rs::Txid::from_hex(&spender).unwrap(),
+                    crate::tid(&spender),
                     SPEND_HEIGHT,
                 );
                 let root = bump
-                    .compute_root(Some(bsv_rs::Txid::from_hex(&spender).unwrap()))
+                    .compute_root(Some(crate::tid(&spender)))
                     .unwrap()
                     .to_string();
                 let header = BlockHeader {
@@ -1739,12 +1738,10 @@ async fn named_spender_pass(
         bitails_bytes.create_async().await,
     ];
 
-    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
-        bsv_rs::Txid::from_hex(&spender).unwrap(),
-        SPEND_HEIGHT,
-    );
+    let bump =
+        bsv_rs::transaction::MerklePath::from_coinbase_txid(crate::tid(&spender), SPEND_HEIGHT);
     let root = bump
-        .compute_root(Some(bsv_rs::Txid::from_hex(&spender).unwrap()))
+        .compute_root(Some(crate::tid(&spender)))
         .unwrap()
         .to_string();
     let header_asks = match scene {

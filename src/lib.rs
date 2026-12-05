@@ -75,6 +75,8 @@ pub mod services;
 pub mod storage;
 pub mod tsc_proof;
 mod txid_text;
+#[cfg(test)]
+pub(crate) use txid_text::tid;
 pub mod wallet;
 
 #[path = "storage/sqlx/beef_verification/spend_verifier.rs"]
