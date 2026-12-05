@@ -243,17 +243,17 @@ async fn exchange(case: &Case) -> (bsv_rs::Result<()>, Vec<Delivery>, String) {
     let builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
-    let (url, client, served, raw) = if raw_bytes(case) {
+    let (url, client, mocked, raw) = if raw_bytes(case) {
         let (url, raw) = raw_server(case).await;
         (url, builder.http1_only().build().unwrap(), None, Some(raw))
     } else {
-        let served = response(case, &mut server, at).create_async().await;
+        let mocked = response(case, &mut server, at).create_async().await;
         let client = builder
             .http2_prior_knowledge()
             .http2_max_header_list_size(2 * 1024 * 1024)
             .build()
             .unwrap();
-        (server.url(), client, Some(served), None)
+        (server.url(), client, Some(mocked), None)
     };
     let transport = SimplifiedFetchTransport::with_client(&url, client);
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -270,8 +270,8 @@ async fn exchange(case: &Case) -> (bsv_rs::Result<()>, Vec<Delivery>, String) {
     }));
     let result = transport.send(&message(case.handshake)).await;
     let messages = std::mem::take(&mut *seen.lock().unwrap());
-    if let Some(served) = served {
-        served.assert_async().await;
+    if let Some(mocked) = mocked {
+        mocked.assert_async().await;
     }
     if let Some(raw) = raw {
         assert_eq!(raw.await.unwrap(), 1, "the raw server answers one request");
