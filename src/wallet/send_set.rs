@@ -145,7 +145,10 @@ fn the_set(
     txids.push(txid.to_string());
     keep_ancestor_closure(&mut beef, &txids);
     beef.sort_txs();
-    action_last(&mut beef, txid);
+    if let Err(e) = action_last(&mut beef, txid) {
+        tracing::warn!(txid = %txid, error = %e, "The action did not move last in the set's BEEF: the action is posted alone");
+        return alone();
+    }
     if beef.txs().iter().all(|tx| !tx.is_txid_only()) {
         beef.version = bsv_rs::transaction::BEEF_V1;
     }
@@ -223,8 +226,9 @@ fn outcome_of(
 /// Moves the action to the end of the BEEF when nothing in it spends the
 /// action: a broadcaster reads a BEEF's last transaction as its subject,
 /// and the post names the action last (`txids.last()`), as the reference's
-/// `[...sendWith, txid]`.
-fn action_last(beef: &mut Beef, txid: &str) {
+/// `[...sendWith, txid]`. The entry's bytes are read before the cut, so a
+/// refusal leaves the bundle as it was.
+fn action_last(beef: &mut Beef, txid: &str) -> bsv_rs::Result<()> {
     let spends_it = beef.txs().iter().any(|t| {
         t.tx().is_some_and(|tx| {
             tx.inputs()
@@ -233,21 +237,22 @@ fn action_last(beef: &mut Beef, txid: &str) {
         })
     });
     if spends_it {
-        return;
+        return Ok(());
     }
     // MIGRATION-0.9 row 7: an entry moves to the end by its bytes and its
     // BUMP index, cut out with `retain_txs` and merged back.
     let Some(id) = crate::txid_text::txid_of(txid) else {
-        return;
+        return Ok(());
     };
     let Some((raw, index)) = beef
         .find_txid(id)
         .and_then(|t| Some((t.raw_tx_or_compute()?, t.bump_index())))
     else {
-        return;
+        return Ok(());
     };
+    bsv_rs::transaction::BeefTx::from_raw_tx(raw.clone(), index)?;
     beef.retain_txs(|t| t.txid() != id);
-    let _ = beef.merge_raw_tx(raw, index);
+    beef.merge_raw_tx(raw, index).map(|_| ())
 }
 
 #[cfg(test)]
@@ -279,7 +284,7 @@ mod tests {
         let mut beef = Beef::new();
         beef.merge_raw_tx(action.to_binary(), None).unwrap();
         beef.merge_raw_tx(payment.to_binary(), None).unwrap();
-        action_last(&mut beef, &action.id());
+        action_last(&mut beef, &action.id()).unwrap();
         let order: Vec<String> = beef.txs().iter().map(|t| t.txid().to_string()).collect();
         assert_eq!(order, vec![payment.id(), action.id()]);
     }
@@ -292,7 +297,7 @@ mod tests {
         let mut beef = Beef::new();
         beef.merge_raw_tx(action.to_binary(), None).unwrap();
         beef.merge_raw_tx(payment.to_binary(), None).unwrap();
-        action_last(&mut beef, &action.id());
+        action_last(&mut beef, &action.id()).unwrap();
         let order: Vec<String> = beef.txs().iter().map(|t| t.txid().to_string()).collect();
         assert_eq!(order, vec![action.id(), payment.id()]);
     }
