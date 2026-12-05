@@ -15,19 +15,20 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let _ = mp.compute_root(None);
-    let leaves: Vec<String> = mp
+    let leaves: Vec<bsv_rs::Txid> = mp
         .path
         .first()
         .map(|level| {
             level
                 .iter()
-                .filter_map(|l| l.hash.clone())
+                .filter_map(|l| l.hash())
+                .map(|h| bsv_rs::Txid::from_wire_bytes(*h.as_wire_bytes()))
                 .take(4)
                 .collect()
         })
         .unwrap_or_default();
     for txid in &leaves {
-        let _ = mp.compute_root(Some(txid));
+        let _ = mp.compute_root(Some(*txid));
     }
     // A path a reader read always writes (bsv-rs #817's writer rule).
     let bytes = mp.to_binary().expect("a path read from bytes writes");

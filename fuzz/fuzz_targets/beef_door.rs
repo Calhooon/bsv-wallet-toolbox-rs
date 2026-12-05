@@ -18,11 +18,13 @@ fuzz_target!(|data: &[u8]| {
     let Ok(mut beef) = Beef::from_binary(data) else {
         return;
     };
-    let txids: Vec<String> = beef.txs.iter().map(|t| t.txid()).collect();
+    let txids: Vec<String> = beef.txs().iter().map(|t| t.txid().to_string()).collect();
     let _ = beef.verify_valid(true);
     for txid in txids.iter().take(4) {
         let _ = validate_beef_for_broadcast(&beef, txid);
         let _ = unproven_ancestors_in_beef(data, txid);
-        let _ = beef.to_binary_atomic(txid);
+        if let Ok(txid) = bsv_rs::Txid::from_hex(txid) {
+            let _ = beef.to_binary_atomic(txid);
+        }
     }
 });
