@@ -7223,11 +7223,9 @@ mod tests {
         };
         beef.merge_raw_tx(unsigned_tx.clone(), None).unwrap();
         let unsigned_txid = compute_txid(&unsigned_tx);
-        let atomic_beef = beef
-            .to_binary_atomic(bsv_rs::Txid::from_hex(&unsigned_txid).unwrap())
-            .expect(
-                "builder must produce AtomicBEEF from input_beef + unsigned_tx + tentative txid",
-            );
+        let atomic_beef = beef.to_binary_atomic(crate::tid(&unsigned_txid)).expect(
+            "builder must produce AtomicBEEF from input_beef + unsigned_tx + tentative txid",
+        );
 
         // The canonical TS parser does `Beef::from_binary(...)`
         // internally and expects `atomic_txid` to be populated. If it

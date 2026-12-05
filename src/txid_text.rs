@@ -58,3 +58,10 @@ pub(crate) fn root_text(path: &MerklePath, text: &str) -> Option<String> {
 pub(crate) fn texts(txids: &[Txid]) -> Vec<String> {
     txids.iter().map(Txid::to_string).collect()
 }
+
+/// The txid a test's literal text names; a text that is no txid is the
+/// test's own fault.
+#[cfg(test)]
+pub(crate) fn tid(text: &str) -> Txid {
+    Txid::from_hex(text).expect("a test txid is 64 hex characters")
+}

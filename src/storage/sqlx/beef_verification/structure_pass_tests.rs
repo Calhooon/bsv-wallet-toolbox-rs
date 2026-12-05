@@ -71,8 +71,7 @@ async fn a_pre_genesis_spend_is_not_judged_by_the_word_pass_alone() {
     for lock in [[0x51], [0x00]] {
         let parent = source(&lock);
         let child = spend(&parent, 0, Some(&[]));
-        let bump =
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent.id()).unwrap(), COIN);
+        let bump = MerklePath::from_coinbase_txid(crate::tid(&parent.id()), COIN);
         let mut tracker = MockChainTracker::new(TIP);
         tracker.add_root(COIN, bump.compute_root(None).unwrap().to_string());
         let mut beef = Beef::new();

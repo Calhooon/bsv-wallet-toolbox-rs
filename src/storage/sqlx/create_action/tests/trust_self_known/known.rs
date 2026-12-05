@@ -32,7 +32,7 @@ async fn a_known_proven_txid_only_input_is_resolved_from_storage() {
         "no txid-only entry rides"
     );
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(&known.id()).unwrap())
+        beef.find_txid(crate::tid(&known.id()))
             .unwrap()
             .bump_index()
             .is_some(),
@@ -68,12 +68,12 @@ async fn a_known_unproven_txid_only_input_rides_with_its_stored_ancestry() {
     let mut beef = Beef::from_binary(&result.input_beef.unwrap()).unwrap();
     assert!(beef.txs().iter().all(|t| !t.is_txid_only()));
     assert!(beef
-        .find_txid(bsv_rs::Txid::from_hex(&known.id()).unwrap())
+        .find_txid(crate::tid(&known.id()))
         .unwrap()
         .raw_tx()
         .is_some());
     assert!(beef
-        .find_txid(bsv_rs::Txid::from_hex(&grandparent.id()).unwrap())
+        .find_txid(crate::tid(&grandparent.id()))
         .unwrap()
         .bump_index()
         .is_some());

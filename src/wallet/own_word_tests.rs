@@ -221,7 +221,7 @@ async fn supply_source(scene: &NamedInputScene) -> Vec<u8> {
     let mut beef = Beef::new();
     let height = ProtocolEra::MAINNET_GENESIS_HEIGHT + 100;
     let index = beef.merge_bump(MerklePath::from_coinbase_txid(
-        bsv_rs::Txid::from_hex(&scene.input.source_txid).unwrap(),
+        crate::tid(&scene.input.source_txid),
         height,
     ));
     beef.merge_raw_tx(raw, Some(index)).unwrap();
@@ -260,7 +260,7 @@ fn supplied_args(
     let options = args.options.as_mut().unwrap();
     match respond {
         Respond::KnownTxid => {
-            let txid = bsv_rs::Txid::from_hex(&scene.input.source_txid).unwrap();
+            let txid = crate::tid(&scene.input.source_txid);
             options.known_txids = Some(vec![txid]);
         }
         Respond::TxidOnly => options.return_txid_only = Some(true),
@@ -372,7 +372,7 @@ async fn create_txid_only_signs_and_stores_the_untrimmed_assembly() {
         options.no_send = Some(no_send);
         options.accept_delayed_broadcast = Some(delayed);
         options.return_txid_only = Some(true);
-        let source = bsv_rs::Txid::from_hex(&scene.input.source_txid).unwrap();
+        let source = crate::tid(&scene.input.source_txid);
         options.known_txids = Some(vec![source]);
         let script = script_for_create_action(&scene);
         args.inputs = Some(vec![scene.caller_input(
@@ -390,7 +390,7 @@ async fn create_txid_only_signs_and_stores_the_untrimmed_assembly() {
         let stored = stored_input_beef(&scene, &txid).await;
         let beef = Beef::from_binary(&stored.expect("the input BEEF is stored")).unwrap();
         let entry = beef
-            .find_txid(bsv_rs::Txid::from_hex(&scene.input.source_txid).unwrap())
+            .find_txid(crate::tid(&scene.input.source_txid))
             .unwrap();
         assert!(!entry.is_txid_only(), "the stored copy is untrimmed");
     }

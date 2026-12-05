@@ -153,10 +153,7 @@ async fn test_m19_429_planted_stale_proof_spend_rides_raw_leg_and_heals() {
     // technique): the stored proof a seat held for the orphaned block.
     let stale_bump = MerklePath {
         block_height: HEIGHT,
-        path: vec![vec![MerklePathLeaf::new_txid(
-            0,
-            bsv_rs::Txid::from_hex(FUNDING_TXID).unwrap(),
-        )]],
+        path: vec![vec![MerklePathLeaf::new_txid(0, crate::tid(FUNDING_TXID))]],
     };
     let stale_bump_bytes = stale_bump.to_binary().unwrap();
     // The stored proof's root equals the txid (single-leaf) and the
@@ -272,7 +269,7 @@ async fn test_m19_429_planted_stale_proof_spend_rides_raw_leg_and_heals() {
         walk.err()
     );
     let entry = beef
-        .find_txid(bsv_rs::Txid::from_hex(FUNDING_TXID).unwrap())
+        .find_txid(crate::tid(FUNDING_TXID))
         .expect("the funding tx is in the BEEF");
     assert!(
         entry.bump_index().is_none(),

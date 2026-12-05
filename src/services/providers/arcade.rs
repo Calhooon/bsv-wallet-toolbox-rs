@@ -1846,7 +1846,7 @@ mod tests {
             block_hash: Some("bb".repeat(32)),
             block_height: Some(height),
             merkle_path: Some(
-                MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), height)
+                MerklePath::from_coinbase_txid(crate::tid(txid), height)
                     .to_hex()
                     .unwrap(),
             ),
@@ -1857,7 +1857,7 @@ mod tests {
     #[test]
     fn test_decode_bump_candidates_hex_and_base64() {
         let txid = "aa".repeat(32);
-        let bytes = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), 850_000)
+        let bytes = MerklePath::from_coinbase_txid(crate::tid(&txid), 850_000)
             .to_binary()
             .unwrap();
 
@@ -1880,7 +1880,7 @@ mod tests {
         assert_eq!(bump.block_height, height);
         assert_eq!(
             bytes,
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height)
+            MerklePath::from_coinbase_txid(crate::tid(&txid), height)
                 .to_binary()
                 .unwrap()
         );
@@ -1905,7 +1905,7 @@ mod tests {
     fn test_status_proof_accepts_a_base64_merkle_path() {
         let txid = "cc".repeat(32);
         let height = 851_000u32;
-        let bytes = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height)
+        let bytes = MerklePath::from_coinbase_txid(crate::tid(&txid), height)
             .to_binary()
             .unwrap();
 
@@ -1933,7 +1933,7 @@ mod tests {
         assert_eq!(
             detail.merkle_path.as_deref(),
             Some(
-                MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height)
+                MerklePath::from_coinbase_txid(crate::tid(&txid), height)
                     .to_hex()
                     .unwrap()
                     .as_str()

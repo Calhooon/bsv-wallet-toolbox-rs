@@ -49,7 +49,7 @@ impl NamedInputScene {
     ) -> CreateActionInput {
         CreateActionInput {
             outpoint: Outpoint {
-                txid: bsv_rs::Txid::from_hex(&self.input.source_txid).unwrap(),
+                txid: crate::tid(&self.input.source_txid),
                 vout: self.input.source_vout,
             },
             unlocking_script: script,
@@ -551,7 +551,7 @@ pub(super) fn script_for_create_action(scene: &NamedInputScene) -> Vec<u8> {
     let key = named_key(scene);
     let mut draft = Transaction::new();
     draft.inputs_mut().push(TransactionInput::new(
-        bsv_rs::Txid::from_hex(&scene.input.source_txid.clone()).unwrap(),
+        crate::tid(&scene.input.source_txid.clone()),
         scene.input.source_vout,
     ));
     let raw = draft.to_binary();

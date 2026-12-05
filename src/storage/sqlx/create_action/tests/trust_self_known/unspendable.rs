@@ -76,9 +76,7 @@ async fn a_precheck_skips_a_coin_whose_beef_cannot_be_built() {
                 .await
                 .unwrap();
         let beef = Beef::from_binary(&stored.unwrap()).unwrap();
-        assert!(beef
-            .find_txid(bsv_rs::Txid::from_hex(&demoted.id()).unwrap())
-            .is_none());
+        assert!(beef.find_txid(crate::tid(&demoted.id())).is_none());
         assert!(storage.in_flight_picks().reserved().is_empty());
     }
 }

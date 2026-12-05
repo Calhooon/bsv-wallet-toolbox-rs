@@ -21,7 +21,7 @@ const HEIGHT: u32 = ProtocolEra::MAINNET_GENESIS_HEIGHT + 100;
 fn payment(lock: &str) -> (Transaction, Transaction) {
     let mut parent = Transaction::new();
     parent.set_version(1);
-    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
+    let mut input = TransactionInput::new(crate::tid(&"11".repeat(32)), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     parent.inputs_mut().push(input);
     parent.outputs_mut().push(TransactionOutput {
@@ -31,10 +31,9 @@ fn payment(lock: &str) -> (Transaction, Transaction) {
     });
     let mut child = Transaction::new();
     child.set_version(1);
-    child.inputs_mut().push(TransactionInput::new(
-        bsv_rs::Txid::from_hex(&parent.id()).unwrap(),
-        0,
-    ));
+    child
+        .inputs_mut()
+        .push(TransactionInput::new(crate::tid(&parent.id()), 0));
     child.outputs_mut().push(TransactionOutput {
         satoshis: Some(90),
         locking_script: LockingScript::from_hex("51").unwrap(),
@@ -55,9 +54,9 @@ fn atomic_payment(
 ) -> (Vec<u8>, (u64, [u8; 32])) {
     let parent_id = parent.id();
     let child_id = child.id();
-    let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent_id).unwrap(), height);
+    let bump = MerklePath::from_coinbase_txid(crate::tid(&parent_id), height);
     let root = bump
-        .compute_root(Some(bsv_rs::Txid::from_hex(&parent_id).unwrap()))
+        .compute_root(Some(crate::tid(&parent_id)))
         .unwrap()
         .to_string();
     let mut root_bytes: [u8; 32] = hex::decode(root).unwrap().try_into().unwrap();
@@ -66,9 +65,7 @@ fn atomic_payment(
     let index = beef.merge_bump(bump);
     beef.merge_raw_tx(parent.to_binary(), Some(index)).unwrap();
     beef.merge_transaction(child);
-    let bytes = beef
-        .to_binary_atomic(bsv_rs::Txid::from_hex(&child_id).unwrap())
-        .unwrap();
+    let bytes = beef.to_binary_atomic(crate::tid(&child_id)).unwrap();
     (bytes, (u64::from(height), root_bytes))
 }
 
@@ -387,7 +384,7 @@ async fn verify_entries(
 }
 
 fn proof(tx: &Transaction, height: u32) -> MerklePath {
-    MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&tx.id()).unwrap(), height)
+    MerklePath::from_coinbase_txid(crate::tid(&tx.id()), height)
 }
 
 fn spend_refusal(result: crate::Result<()>) -> SpendRefusal {
@@ -401,7 +398,7 @@ fn spend_refusal(result: crate::Result<()>) -> SpendRefusal {
 async fn word_checks_an_unproven_ancestor_of_the_subject() {
     let (root, bad_parent) = signed_payment(0x01);
     let (_, mut subject) = payment("51");
-    subject.inputs_mut()[0].source_txid = Some(bsv_rs::Txid::from_hex(&bad_parent.id()).unwrap());
+    subject.inputs_mut()[0].source_txid = Some(crate::tid(&bad_parent.id()));
     subject.inputs_mut()[0].unlocking_script = Some(UnlockingScript::from_hex("").unwrap());
     let parent_id = bad_parent.id();
     let bump = proof(&root, HEIGHT);
@@ -440,7 +437,7 @@ async fn word_preserves_later_transactions_after_default_script_refusal() {
     let height = ProtocolEra::MAINNET_CHRONICLE_HEIGHT;
     let (root, parent) = signed_payment(0x61);
     let (_, mut subject) = payment("51");
-    subject.inputs_mut()[0].source_txid = Some(bsv_rs::Txid::from_hex(&parent.id()).unwrap());
+    subject.inputs_mut()[0].source_txid = Some(crate::tid(&parent.id()));
     subject.inputs_mut()[0].unlocking_script = Some(UnlockingScript::from_hex("").unwrap());
     subject.outputs_mut()[0].satoshis = Some(91);
     let subject_id = subject.id();
@@ -477,8 +474,7 @@ async fn word_keeps_structural_refusals_final() {
     let height = ProtocolEra::MAINNET_CHRONICLE_HEIGHT;
     let (root, child) = signed_payment(0x61);
     let (_, mut absent_parent) = payment("51");
-    absent_parent.inputs_mut()[0].source_txid =
-        Some(bsv_rs::Txid::from_hex(&"55".repeat(32)).unwrap());
+    absent_parent.inputs_mut()[0].source_txid = Some(crate::tid(&"55".repeat(32)));
     let bump = proof(&root, height);
     let result = verify_entries(
         vec![(root, Some(0)), (child, None), (absent_parent, None)],
@@ -501,7 +497,7 @@ async fn word_preserves_later_mining_refusals_after_default_script_refusal() {
     let height = ProtocolEra::MAINNET_CHRONICLE_HEIGHT;
     let (root, parent) = signed_payment(0x61);
     let (_, mut nonfinal) = payment("51");
-    nonfinal.inputs_mut()[0].source_txid = Some(bsv_rs::Txid::from_hex(&parent.id()).unwrap());
+    nonfinal.inputs_mut()[0].source_txid = Some(crate::tid(&parent.id()));
     nonfinal.inputs_mut()[0].unlocking_script = Some(UnlockingScript::from_hex("").unwrap());
     nonfinal.inputs_mut()[0].sequence = u32::MAX - 1;
     nonfinal.set_lock_time(height + 7);
@@ -539,7 +535,7 @@ async fn word_preserves_spent_outputs_after_default_script_refusal() {
     let height = ProtocolEra::MAINNET_CHRONICLE_HEIGHT;
     let (root, parent) = signed_payment(0x61);
     let (_, mut spend) = payment("51");
-    spend.inputs_mut()[0].source_txid = Some(bsv_rs::Txid::from_hex(&parent.id()).unwrap());
+    spend.inputs_mut()[0].source_txid = Some(crate::tid(&parent.id()));
     spend.inputs_mut()[0].unlocking_script = Some(UnlockingScript::from_hex("").unwrap());
     let mut respend = spend.clone();
     respend.outputs_mut()[0].satoshis = Some(80);
@@ -570,10 +566,9 @@ async fn word_accepts_a_chronicle_signature_on_a_pre_chronicle_coin() {
     let (new_coin, mut child) = signed_payment(0x61);
     let mut old_coin = new_coin.clone();
     old_coin.inputs_mut()[0].source_output_index = 1;
-    child.inputs_mut().push(TransactionInput::new(
-        bsv_rs::Txid::from_hex(&old_coin.id()).unwrap(),
-        0,
-    ));
+    child
+        .inputs_mut()
+        .push(TransactionInput::new(crate::tid(&old_coin.id()), 0));
     child.outputs_mut()[0].satoshis = Some(190);
     sign_input(&new_coin, &mut child, 0, 0x61);
     sign_input(&old_coin, &mut child, 1, 0x61);
@@ -656,10 +651,10 @@ async fn word_uses_the_next_block_for_an_unproven_coin() {
     let (mut root, _) = payment("51");
     root.outputs_mut()[0].satoshis = Some(110);
     let mut parent = parent;
-    parent.inputs_mut()[0].source_txid = Some(bsv_rs::Txid::from_hex(&root.id()).unwrap());
+    parent.inputs_mut()[0].source_txid = Some(crate::tid(&root.id()));
     parent.inputs_mut()[0].unlocking_script = Some(UnlockingScript::from_hex("").unwrap());
     let mut subject = subject;
-    subject.inputs_mut()[0].source_txid = Some(bsv_rs::Txid::from_hex(&parent.id()).unwrap());
+    subject.inputs_mut()[0].source_txid = Some(crate::tid(&parent.id()));
     sign_input(&parent, &mut subject, 0, 0x61);
     let bump = proof(&root, HEIGHT);
     // The block after this tip is Chronicle's: the mempool parent and its

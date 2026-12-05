@@ -206,10 +206,7 @@ static SEEDS: AtomicU32 = AtomicU32::new(0);
 async fn store_token(wallet: &FullWallet, script: LockingScript, basket: &str, tags: &[String]) {
     let tag = SEEDS.fetch_add(1, Ordering::SeqCst);
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(
-        bsv_rs::Txid::from_hex(&format!("{tag:064x}")).unwrap(),
-        0xffff_ffff,
-    );
+    let mut input = TransactionInput::new(crate::tid(&format!("{tag:064x}")), 0xffff_ffff);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -219,7 +216,7 @@ async fn store_token(wallet: &FullWallet, script: LockingScript, basket: &str, t
     });
     let (txid, raw) = (tx.id(), tx.to_binary());
     let height = bsv_rs::block::ChainParams::mainnet().genesis_height + 1 + tag;
-    let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
+    let bump = MerklePath::from_coinbase_txid(crate::tid(&txid), height);
     let db = wallet.storage().writer();
     let user: i64 = sqlx::query_scalar("SELECT user_id FROM users")
         .fetch_one(db)

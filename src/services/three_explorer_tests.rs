@@ -286,11 +286,7 @@ async fn bananablocks_serves_a_proof_the_header_service_accepts() {
     let bump = result.merkle_path.as_deref().expect("a proof");
     let path = bsv_rs::transaction::MerklePath::from_hex(bump).unwrap();
     assert_eq!(path.block_height, height);
-    assert_eq!(
-        path.compute_root(Some(bsv_rs::Txid::from_hex(&a).unwrap()))
-            .unwrap(),
-        root
-    );
+    assert_eq!(path.compute_root(Some(crate::tid(&a))).unwrap(), root);
     assert_eq!(result.header.as_ref().unwrap().hash, block_hash);
 }
 

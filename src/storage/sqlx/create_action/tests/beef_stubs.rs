@@ -58,10 +58,7 @@ async fn l2_23_pin_i_internalize_refuses_stub_without_storing() {
         let result = super::super::internalize_action::internalize_action_internal(
             &s,
             user.user_id,
-            l2_23_args(
-                stub.to_binary_atomic(bsv_rs::Txid::from_hex(&chain[1].1).unwrap())
-                    .unwrap(),
-            ),
+            l2_23_args(stub.to_binary_atomic(crate::tid(&chain[1].1)).unwrap()),
         )
         .await;
         let count: i64 = sqlx::query_scalar(
@@ -94,8 +91,7 @@ async fn l2_23_pin_ii_walk_recovers_the_proven_parent() {
     let (_, bytes, chain) = l2_23_assembly(true).await;
     let mut beef = Beef::from_binary(&bytes).unwrap();
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(&chain[0].1).unwrap())
-            .is_some(),
+        beef.find_txid(crate::tid(&chain[0].1)).is_some(),
         "stored stub must not end the walk"
     );
     assert_eq!(beef.bumps().len(), 1);
@@ -118,10 +114,7 @@ async fn l2_23_pin_iii_strict_round_trip_of_wallet_assembly() {
     let result = super::super::internalize_action::internalize_action_internal(
         &s,
         user.user_id,
-        l2_23_args(
-            beef.to_binary_atomic(bsv_rs::Txid::from_hex(&chain[2].1).unwrap())
-                .unwrap(),
-        ),
+        l2_23_args(beef.to_binary_atomic(crate::tid(&chain[2].1)).unwrap()),
     )
     .await;
     assert!(
@@ -177,8 +170,6 @@ async fn l2_23_final_bumpless_invalid_assembly_is_an_error() {
 async fn l2_23_walk_without_tracker_recovers_local_parent() {
     let (_, bytes, chain) = l2_23_assembly(false).await;
     let mut beef = Beef::from_binary(&bytes).unwrap();
-    assert!(beef
-        .find_txid(bsv_rs::Txid::from_hex(&chain[0].1).unwrap())
-        .is_some());
+    assert!(beef.find_txid(crate::tid(&chain[0].1)).is_some());
     assert!(beef.verify_valid(true).valid);
 }

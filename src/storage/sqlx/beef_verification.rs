@@ -536,10 +536,8 @@ mod tests {
         let txid = compute_txid(&raw_tx);
 
         // For a coinbase-only block, the merkle root is the txid itself
-        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
-        let merkle_root = bump
-            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
-            .unwrap();
+        let bump = MerklePath::from_coinbase_txid(crate::tid(&txid), height);
+        let merkle_root = bump.compute_root(Some(crate::tid(&txid))).unwrap();
 
         let mut beef = Beef::new();
         let bump_index = beef.merge_bump(bump);
@@ -764,8 +762,7 @@ mod tests {
 
         // Now add a bogus BUMP that doesn't match this tx
         let fake_txid = "aa".repeat(32);
-        let bump =
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&fake_txid).unwrap(), height);
+        let bump = MerklePath::from_coinbase_txid(crate::tid(&fake_txid), height);
         beef.merge_bump(bump);
 
         // Now we have a BUMP but the structure is invalid (the tx references
@@ -809,7 +806,7 @@ mod tests {
 
         // A txid-only entry no BUMP of this BEEF proves
         let known_txid = "bb".repeat(32);
-        beef.merge_txid_only(bsv_rs::Txid::from_hex(&known_txid.clone()).unwrap());
+        beef.merge_txid_only(crate::tid(&known_txid));
 
         let mut tracker = MockChainTracker::new(height + 2);
         tracker.add_root(height, merkle_root);
@@ -829,12 +826,9 @@ mod tests {
         );
 
         // The same entry proven by a BUMP of this BEEF is valid
-        let stub_bump = MerklePath::from_coinbase_txid(
-            bsv_rs::Txid::from_hex(&known_txid).unwrap(),
-            height + 1,
-        );
+        let stub_bump = MerklePath::from_coinbase_txid(crate::tid(&known_txid), height + 1);
         let stub_root = stub_bump
-            .compute_root(Some(bsv_rs::Txid::from_hex(&known_txid).unwrap()))
+            .compute_root(Some(crate::tid(&known_txid)))
             .unwrap();
         beef.merge_bump(stub_bump);
         tracker.add_root(height + 1, stub_root.to_string());
@@ -918,10 +912,8 @@ mod tests {
         let raw_tx = MINIMAL_TX_BYTES.to_vec();
         let txid = compute_txid(&raw_tx);
 
-        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
-        let merkle_root = bump
-            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
-            .unwrap();
+        let bump = MerklePath::from_coinbase_txid(crate::tid(&txid), height);
+        let merkle_root = bump.compute_root(Some(crate::tid(&txid))).unwrap();
 
         let mut beef = Beef::new();
         let bump_index = beef.merge_bump(bump);
@@ -985,10 +977,9 @@ mod tests {
         // Build the parent tx (proven)
         let parent_raw = MINIMAL_TX_BYTES.to_vec();
         let parent_txid = compute_txid(&parent_raw);
-        let parent_bump =
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent_txid).unwrap(), height);
+        let parent_bump = MerklePath::from_coinbase_txid(crate::tid(&parent_txid), height);
         let merkle_root = parent_bump
-            .compute_root(Some(bsv_rs::Txid::from_hex(&parent_txid).unwrap()))
+            .compute_root(Some(crate::tid(&parent_txid)))
             .unwrap();
 
         // Build a child tx that spends the parent
@@ -1233,17 +1224,11 @@ mod tests {
         raw_tx2[last_idx] = 0x01; // change last byte (locktime)
         let txid2 = compute_txid(&raw_tx2);
 
-        let bump1 =
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid1).unwrap(), height1);
-        let root1 = bump1
-            .compute_root(Some(bsv_rs::Txid::from_hex(&txid1).unwrap()))
-            .unwrap();
+        let bump1 = MerklePath::from_coinbase_txid(crate::tid(&txid1), height1);
+        let root1 = bump1.compute_root(Some(crate::tid(&txid1))).unwrap();
 
-        let bump2 =
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid2).unwrap(), height2);
-        let root2 = bump2
-            .compute_root(Some(bsv_rs::Txid::from_hex(&txid2).unwrap()))
-            .unwrap();
+        let bump2 = MerklePath::from_coinbase_txid(crate::tid(&txid2), height2);
+        let root2 = bump2.compute_root(Some(crate::tid(&txid2))).unwrap();
 
         let mut beef = Beef::new();
         let bi1 = beef.merge_bump(bump1);
@@ -1281,14 +1266,10 @@ mod tests {
         raw_tx2[last_idx2] = 0x01;
         let txid2 = compute_txid(&raw_tx2);
 
-        let bump1 =
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid1).unwrap(), height1);
-        let root1 = bump1
-            .compute_root(Some(bsv_rs::Txid::from_hex(&txid1).unwrap()))
-            .unwrap();
+        let bump1 = MerklePath::from_coinbase_txid(crate::tid(&txid1), height1);
+        let root1 = bump1.compute_root(Some(crate::tid(&txid1))).unwrap();
 
-        let bump2 =
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid2).unwrap(), height2);
+        let bump2 = MerklePath::from_coinbase_txid(crate::tid(&txid2), height2);
 
         let mut beef = Beef::new();
         let bi1 = beef.merge_bump(bump1);
@@ -1318,12 +1299,11 @@ mod tests {
     async fn test_verify_txid_only_entry() {
         let mut beef = Beef::new();
         let txid = "ee".repeat(32);
-        beef.merge_txid_only(bsv_rs::Txid::from_hex(&txid.clone()).unwrap());
+        beef.merge_txid_only(crate::tid(&txid));
 
         // Add a dummy BUMP so bumps is not empty
         let dummy_txid = "ff".repeat(32);
-        let bump =
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&dummy_txid).unwrap(), 100);
+        let bump = MerklePath::from_coinbase_txid(crate::tid(&dummy_txid), 100);
         beef.merge_bump(bump);
 
         let tracker = AlwaysValidChainTracker;
@@ -1345,10 +1325,8 @@ mod tests {
         let txid = tx.id();
 
         // Create a coinbase-style merkle proof for this txid
-        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
-        let merkle_root = bump
-            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
-            .unwrap();
+        let bump = MerklePath::from_coinbase_txid(crate::tid(&txid), height);
+        let merkle_root = bump.compute_root(Some(crate::tid(&txid))).unwrap();
         assert_eq!(merkle_root, txid, "For coinbase-only block, root == txid");
 
         let mut beef = Beef::new();
@@ -1360,7 +1338,7 @@ mod tests {
         beef.merge_transaction(tx);
 
         // Set bump_index on the real tx
-        let _ = beef.set_bump_index(bsv_rs::Txid::from_hex(&txid).unwrap(), Some(bump_idx));
+        let _ = beef.set_bump_index(crate::tid(&txid), Some(bump_idx));
 
         let mut tracker = MockChainTracker::new(height + 1);
         tracker.add_root(height, merkle_root.to_string());

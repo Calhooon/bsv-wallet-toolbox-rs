@@ -38,7 +38,7 @@ const FORKID: &str = "The signature must use SIGHASH_FORKID.";
 
 /// One input spending `source:0` with `unlock`, one output.
 fn spend(source: &str, unlock: &str, satoshis: u64, lock: &str) -> Transaction {
-    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(source).unwrap(), 0);
+    let mut input = TransactionInput::new(crate::tid(source), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex(unlock).unwrap());
     let output = TransactionOutput::new(satoshis, LockingScript::from_hex(lock).unwrap());
     Transaction::with_params(1, vec![input], vec![output], 0)
@@ -88,8 +88,7 @@ fn lineage(bad: bool, parent_lock: &str) -> (Transaction, Beef, MockChainTracker
         let coin = &grandparent.outputs()[0].locking_script;
         sign_without_forkid(&mut parent, coin, 10_000, &key);
     }
-    let bump =
-        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&grandparent.id()).unwrap(), HEIGHT);
+    let bump = MerklePath::from_coinbase_txid(crate::tid(&grandparent.id()), HEIGHT);
     let mut tracker = MockChainTracker::new(HEIGHT + 6);
     tracker.add_root(HEIGHT, bump.compute_root(None).unwrap().to_string());
     let mut beef = Beef::new();
@@ -453,8 +452,7 @@ async fn process_new_tx_refuses_its_own_input_without_forkid() {
 /// BEEF holding it alone.
 fn proven(tracker: &mut MockChainTracker) -> (Transaction, Beef) {
     let source = spend(&"22".repeat(32), "00", 5_000, "51");
-    let bump =
-        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&source.id()).unwrap(), HEIGHT + 1);
+    let bump = MerklePath::from_coinbase_txid(crate::tid(&source.id()), HEIGHT + 1);
     tracker.add_root(HEIGHT + 1, bump.compute_root(None).unwrap().to_string());
     let mut beef = Beef::new();
     let index = beef.merge_bump(bump);

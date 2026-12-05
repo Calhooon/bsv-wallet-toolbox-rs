@@ -1883,7 +1883,7 @@ mod tests {
     fn merge_test_parent(beef: &mut Beef) {
         let (raw, txid) = test_parent();
         let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
-            bsv_rs::Txid::from_hex(&txid).unwrap(),
+            crate::tid(&txid),
             PROVEN_HEIGHT,
         ));
         beef.merge_raw_tx(raw, Some(bump)).unwrap();
@@ -1902,8 +1902,7 @@ mod tests {
         tx.set_lock_time(0);
 
         // Add the input spending the requested outpoint
-        let mut input =
-            TransactionInput::new(bsv_rs::Txid::from_hex(source_txid).unwrap(), source_vout);
+        let mut input = TransactionInput::new(crate::tid(source_txid), source_vout);
         input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         tx.inputs_mut().push(input);
 
@@ -1929,9 +1928,7 @@ mod tests {
         beef.merge_transaction(tx);
 
         // Use to_binary_atomic to create AtomicBEEF format with embedded txid
-        let beef_bytes = beef
-            .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-            .unwrap();
+        let beef_bytes = beef.to_binary_atomic(crate::tid(&txid)).unwrap();
 
         (beef_bytes, txid, satoshis)
     }
@@ -2174,9 +2171,7 @@ mod tests {
         let (raw, txid) = raw_tx_spending(&[], 1_000);
         let mut beef = Beef::new();
         beef.merge_raw_tx(raw, None).unwrap();
-        let bytes = beef
-            .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-            .unwrap();
+        let bytes = beef.to_binary_atomic(crate::tid(&txid)).unwrap();
 
         let err = internalize_action_internal(
             &storage,
@@ -2248,7 +2243,7 @@ mod tests {
         let (anchor, anchor_txid) = raw_tx_spending(&[(&"11".repeat(32), 0)], 50_000);
         let mut beef = Beef::new();
         let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
-            bsv_rs::Txid::from_hex(&anchor_txid).unwrap(),
+            crate::tid(&anchor_txid),
             900_000,
         ));
         beef.merge_raw_tx(anchor, Some(bump)).unwrap();
@@ -2263,9 +2258,7 @@ mod tests {
             beef.merge_raw_tx(raw, None).unwrap();
             parent = txid;
         }
-        let bytes = beef
-            .to_binary_atomic(bsv_rs::Txid::from_hex(&parent).unwrap())
-            .unwrap();
+        let bytes = beef.to_binary_atomic(crate::tid(&parent)).unwrap();
 
         let result = internalize_action_internal(
             &storage,
@@ -2599,7 +2592,7 @@ mod tests {
         tx.set_version(1);
         tx.set_lock_time(0);
 
-        let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&test_parent().1).unwrap(), 0);
+        let mut input = TransactionInput::new(crate::tid(&test_parent().1), 0);
         input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         tx.inputs_mut().push(input);
 
@@ -2629,9 +2622,7 @@ mod tests {
         merge_test_parent(&mut beef);
         beef.merge_transaction(tx);
         // Use to_binary_atomic to create AtomicBEEF format
-        let beef_bytes = beef
-            .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-            .unwrap();
+        let beef_bytes = beef.to_binary_atomic(crate::tid(&txid)).unwrap();
 
         let args = InternalizeActionArgs {
             tx: beef_bytes,
@@ -2727,10 +2718,7 @@ mod tests {
         tx.set_lock_time(0);
 
         let mut input = TransactionInput::new(
-            bsv_rs::Txid::from_hex(
-                "0000000000000000000000000000000000000000000000000000000000000000",
-            )
-            .unwrap(),
+            crate::tid("0000000000000000000000000000000000000000000000000000000000000000"),
             0,
         );
         input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
@@ -2749,19 +2737,14 @@ mod tests {
         let txid = tx.id();
         let raw_tx = tx.to_binary();
 
-        let bump =
-            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), PROVEN_HEIGHT);
-        let merkle_root = bump
-            .compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
-            .unwrap();
+        let bump = MerklePath::from_coinbase_txid(crate::tid(&txid), PROVEN_HEIGHT);
+        let merkle_root = bump.compute_root(Some(crate::tid(&txid))).unwrap();
 
         let mut beef = Beef::new();
         let bump_index = beef.merge_bump(bump.clone());
         beef.merge_raw_tx(raw_tx, Some(bump_index)).unwrap();
 
-        let beef_bytes = beef
-            .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-            .unwrap();
+        let beef_bytes = beef.to_binary_atomic(crate::tid(&txid)).unwrap();
 
         let mut tracker = MockChainTracker::new(PROVEN_HEIGHT + 6);
         tracker.add_root(PROVEN_HEIGHT, merkle_root.to_string());
@@ -3221,7 +3204,7 @@ mod tests {
         assert_eq!(idx, 0, "single-leaf BUMP puts the txid at offset 0");
         assert_eq!(
             merkle_root,
-            bump.compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+            bump.compute_root(Some(crate::tid(&txid)))
                 .unwrap()
                 .to_string()
         );
@@ -3423,7 +3406,7 @@ mod tests {
         let beef = Beef::from_binary(&bytes).unwrap();
         let mut stub = Beef::new();
         stub.merge_raw_tx(
-            beef.find_txid(bsv_rs::Txid::from_hex(&txid).unwrap())
+            beef.find_txid(crate::tid(&txid))
                 .unwrap()
                 .tx()
                 .unwrap()
@@ -3432,8 +3415,7 @@ mod tests {
         )
         .unwrap();
         let args = wallet_payment_args(
-            stub.to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-                .unwrap(),
+            stub.to_binary_atomic(crate::tid(&txid)).unwrap(),
             "missing ancestry",
         );
         let result = internalize_action_internal(&storage, user_id, args).await;
@@ -3455,16 +3437,13 @@ mod tests {
     fn test_extract_bump_claim() {
         let (beef_bytes, txid, _satoshis, bump, _tracker) = create_proven_atomic_beef();
         let beef = Beef::from_binary(&beef_bytes).unwrap();
-        let claim = extract_bump_claim(
-            beef.find_bump(bsv_rs::Txid::from_hex(&txid).unwrap()),
-            &txid,
-        )
-        .expect("BUMP present");
+        let claim =
+            extract_bump_claim(beef.find_bump(crate::tid(&txid)), &txid).expect("BUMP present");
         assert_eq!(claim.height, PROVEN_HEIGHT);
         assert_eq!(claim.idx, 0);
         assert_eq!(
             claim.computed_root,
-            bump.compute_root(Some(bsv_rs::Txid::from_hex(&txid).unwrap()))
+            bump.compute_root(Some(crate::tid(&txid)))
                 .unwrap()
                 .to_string()
         );
@@ -3476,7 +3455,7 @@ mod tests {
         plain
             .merge_raw_tx(
                 complete
-                    .find_txid(bsv_rs::Txid::from_hex(&plain_txid).unwrap())
+                    .find_txid(crate::tid(&plain_txid))
                     .unwrap()
                     .tx()
                     .unwrap()
@@ -3484,11 +3463,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(extract_bump_claim(
-            plain.find_bump(bsv_rs::Txid::from_hex(&plain_txid).unwrap()),
-            &plain_txid
-        )
-        .is_none());
+        assert!(
+            extract_bump_claim(plain.find_bump(crate::tid(&plain_txid)), &plain_txid).is_none()
+        );
     }
 
     /// A BUMP that does not actually contain the target txid yields no claim —
@@ -3498,17 +3475,10 @@ mod tests {
         let (beef_bytes, txid, ..) = create_proven_atomic_beef();
         let mut beef = Beef::from_binary(&beef_bytes).unwrap();
         // Replace the BUMP with one proving a DIFFERENT txid at the same height.
-        let other = MerklePath::from_coinbase_txid(
-            bsv_rs::Txid::from_hex(&"7c".repeat(32)).unwrap(),
-            PROVEN_HEIGHT,
-        );
+        let other = MerklePath::from_coinbase_txid(crate::tid(&"7c".repeat(32)), PROVEN_HEIGHT);
         beef.edit_bump(0, |b| *b = other).unwrap();
         assert!(
-            extract_bump_claim(
-                beef.find_bump(bsv_rs::Txid::from_hex(&txid).unwrap()),
-                &txid
-            )
-            .is_none(),
+            extract_bump_claim(beef.find_bump(crate::tid(&txid)), &txid).is_none(),
             "a BUMP that does not contain the txid must not be usable as its proof"
         );
     }
@@ -3840,12 +3810,9 @@ mod tests {
     #[test]
     fn test_extract_input_outpoints_skips_missing_source_txid() {
         let mut tx = Transaction::new();
-        tx.inputs_mut().push(TransactionInput::new(
-            bsv_rs::Txid::from_hex(&"aa".repeat(32)).unwrap(),
-            3,
-        ));
-        let mut missing =
-            TransactionInput::new(bsv_rs::Txid::from_hex(&"bb".repeat(32)).unwrap(), 1);
+        tx.inputs_mut()
+            .push(TransactionInput::new(crate::tid(&"aa".repeat(32)), 3));
+        let mut missing = TransactionInput::new(crate::tid(&"bb".repeat(32)), 1);
         missing.source_txid = None;
         tx.inputs_mut().push(missing);
 
@@ -4039,8 +4006,7 @@ mod tests {
     fn payment_spending_abcd(unlocking: &str) -> (Vec<u8>, String, MockChainTracker) {
         let mut parent = Transaction::new();
         parent.set_version(1);
-        let mut funding =
-            TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
+        let mut funding = TransactionInput::new(crate::tid(&"11".repeat(32)), 0);
         funding.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         parent.inputs_mut().push(funding);
         parent.outputs_mut().push(TransactionOutput {
@@ -4052,8 +4018,7 @@ mod tests {
 
         let mut payment = Transaction::new();
         payment.set_version(1);
-        let mut input =
-            TransactionInput::new(bsv_rs::Txid::from_hex(&parent_txid.clone()).unwrap(), 0);
+        let mut input = TransactionInput::new(crate::tid(&parent_txid), 0);
         input.unlocking_script = Some(UnlockingScript::from_hex(unlocking).unwrap());
         payment.inputs_mut().push(input);
         payment.outputs_mut().push(TransactionOutput {
@@ -4066,21 +4031,14 @@ mod tests {
         });
         let txid = payment.id();
 
-        let bump = MerklePath::from_coinbase_txid(
-            bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
-            PROVEN_HEIGHT,
-        );
-        let root = bump
-            .compute_root(Some(bsv_rs::Txid::from_hex(&parent_txid).unwrap()))
-            .unwrap();
+        let bump = MerklePath::from_coinbase_txid(crate::tid(&parent_txid), PROVEN_HEIGHT);
+        let root = bump.compute_root(Some(crate::tid(&parent_txid))).unwrap();
         let mut beef = Beef::new();
         let bump_index = beef.merge_bump(bump);
         beef.merge_raw_tx(parent.to_binary(), Some(bump_index))
             .unwrap();
         beef.merge_transaction(payment);
-        let bytes = beef
-            .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-            .unwrap();
+        let bytes = beef.to_binary_atomic(crate::tid(&txid)).unwrap();
 
         let mut tracker = MockChainTracker::new(PROVEN_HEIGHT + 6);
         tracker.add_root(PROVEN_HEIGHT, root.to_string());
@@ -4229,9 +4187,7 @@ mod tests {
             let bump = beef.merge_bump(original.bumps()[0].clone());
             beef.merge_raw_tx(parent, Some(bump)).unwrap();
             beef.merge_transaction(payment);
-            let bytes = beef
-                .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-                .unwrap();
+            let bytes = beef.to_binary_atomic(crate::tid(&txid)).unwrap();
             let storage = create_test_storage().await;
             let user_id = create_test_user(&storage).await;
             storage

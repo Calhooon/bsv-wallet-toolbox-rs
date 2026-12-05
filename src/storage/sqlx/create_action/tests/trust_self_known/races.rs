@@ -209,14 +209,13 @@ async fn a_proof_stored_after_the_precheck_is_read_before_the_lock_on_the_second
     );
     let beef = Beef::from_binary(result.input_beef.as_ref().expect("a BEEF")).unwrap();
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(&funding.id()).unwrap())
+        beef.find_txid(crate::tid(&funding.id()))
             .and_then(|t| t.bump_index())
             .is_some(),
         "the funding transaction rides with its new proof"
     );
     assert!(
-        beef.find_txid(bsv_rs::Txid::from_hex(&parent.id()).unwrap())
-            .is_none(),
+        beef.find_txid(crate::tid(&parent.id())).is_none(),
         "its parent is not needed"
     );
     assert_eq!(

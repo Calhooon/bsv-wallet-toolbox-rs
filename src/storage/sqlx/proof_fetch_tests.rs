@@ -164,7 +164,7 @@ async fn a_fetched_checked_proof_completes_a_failed_row() {
         .unwrap();
     println!("fetched: {got:?} {history}");
     assert!(beef
-        .find_txid(bsv_rs::Txid::from_hex(&a).unwrap())
+        .find_txid(crate::tid(&a))
         .and_then(|t| t.bump_index())
         .is_some());
     assert_eq!(got, ("completed".to_string(), (false, Some(action)), true));
@@ -189,7 +189,7 @@ async fn a_completion_that_fails_rolls_the_fetched_proof_back() {
     let got = reading(&s, &a, coin, own).await;
     println!("rolled back: {got:?}");
     assert!(beef
-        .find_txid(bsv_rs::Txid::from_hex(&a).unwrap())
+        .find_txid(crate::tid(&a))
         .and_then(|t| t.bump_index())
         .is_none());
     assert_eq!(got, before);

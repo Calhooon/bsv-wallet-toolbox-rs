@@ -287,7 +287,7 @@ async fn an_unproven_output_is_kept_only_when_its_spend_verifies() {
     let mut answer = Vec::new();
     for unlocking in ["5151", "5152"] {
         let mut child = transaction(alices_token(&good));
-        let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent.id()).unwrap(), 0);
+        let mut input = TransactionInput::new(crate::tid(&parent.id()), 0);
         input.set_unlocking_script(bsv_rs::script::UnlockingScript::from_hex(unlocking).unwrap());
         *child.inputs_mut() = vec![input];
         let mut beef = Beef::from_binary(&proven(&parent, HEIGHT)).unwrap();
@@ -307,8 +307,7 @@ async fn spending(parent: &bsv_rs::transaction::Transaction, inputs: u32) -> Out
     let mut child = transaction(alices_token(&alice(2).await));
     *child.inputs_mut() = (0..inputs)
         .map(|vout| {
-            let mut input =
-                TransactionInput::new(bsv_rs::Txid::from_hex(&parent.id()).unwrap(), vout);
+            let mut input = TransactionInput::new(crate::tid(&parent.id()), vout);
             input.set_unlocking_script(bsv_rs::script::UnlockingScript::from_hex("5151").unwrap());
             input
         })
