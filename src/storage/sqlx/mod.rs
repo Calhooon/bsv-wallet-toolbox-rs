@@ -57,6 +57,8 @@ mod held_receipts;
 mod internalize_action;
 mod internalize_answer;
 use crate::wallet::label;
+#[cfg(test)]
+mod beef_site_bytes_tests;
 mod locked_inputs;
 mod monitor_state;
 mod poisoned_chain;
