@@ -50,7 +50,7 @@ pub mod auth;
 mod brc104_bounds_tests;
 mod json_rpc;
 #[cfg(test)]
-mod refusal_class_tests;
+pub(crate) mod refusal_class_tests;
 mod storage_client;
 #[cfg(test)]
 mod transport_fault_tests;

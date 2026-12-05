@@ -333,8 +333,13 @@ fn review_action_result(value: &Value) -> Option<bsv_rs::wallet::ReviewActionRes
     if status != Review::DoubleSpend && (competing_txs.is_some() || competing_beef.is_some()) {
         return None;
     }
+    // The empty text is no txid; the envelope checks its bounded case.
+    let txid = match item.get("txid")? {
+        Value::String(text) if text.is_empty() => None,
+        value => Some(txid(value)?),
+    };
     Some(bsv_rs::wallet::ReviewActionResult {
-        txid: Some(txid(item.get("txid")?)?),
+        txid,
         status,
         competing_txs,
         competing_beef,
@@ -363,6 +368,34 @@ fn results<T>(value: Option<&Value>, read: fn(&Value) -> Option<T>) -> Option<Ve
     items.iter().map(read).collect()
 }
 
+/// A review result with no txid (`''`) is read only as the reference's
+/// bounded pre-construction case (`WalletErrorFromJson.ts:117-139` at
+/// ts-stack 57c5f130): one `doubleSpend` result, no send results, no `txid`,
+/// `tx`, `noSendChange` or `signableTransaction`, distinct competing txids
+/// and a competing BEEF, neither empty.
+fn pre_construction(
+    obj: &Map<String, Value>,
+    reviews: &[bsv_rs::wallet::ReviewActionResult],
+    sends: &[bsv_rs::wallet::SendWithResult],
+) -> bool {
+    let [review] = reviews else { return false };
+    let absent = ["txid", "tx", "noSendChange", "signableTransaction"]
+        .iter()
+        .all(|member| !obj.contains_key(*member));
+    let distinct = review.competing_txs.as_deref().is_some_and(|txids| {
+        !txids.is_empty()
+            && txids.iter().collect::<std::collections::HashSet<_>>().len() == txids.len()
+    });
+    review.status == bsv_rs::wallet::ReviewActionResultStatus::DoubleSpend
+        && sends.is_empty()
+        && absent
+        && distinct
+        && review
+            .competing_beef
+            .as_ref()
+            .is_some_and(|beef| !beef.is_empty())
+}
+
 /// `reviewActionsEnvelope` (`WalletErrorFromJson.ts:89-143`).
 fn review_actions(
     obj: &Map<String, Value>,
@@ -374,9 +407,16 @@ fn review_actions(
             .map(|text| bsv_rs::wallet::Outpoint::from_string(text).ok())
             .collect::<Option<Vec<_>>>()
     })?;
+    let reviews = results(obj.get("reviewActionResults"), review_action_result)?;
+    let sends = results(obj.get("sendWithResults"), send_with_result)?;
+    if reviews.iter().any(|review| review.txid.is_none())
+        && !pre_construction(obj, &reviews, &sends)
+    {
+        return None;
+    }
     let mut refusal = bsv_rs::wallet::ReviewActionsRefusal::with_members(
-        results(obj.get("reviewActionResults"), review_action_result)?,
-        results(obj.get("sendWithResults"), send_with_result)?,
+        reviews,
+        sends,
         optional(obj.get("txid"), txid)?,
         optional(obj.get("tx"), bytes)?,
         no_send_change,
