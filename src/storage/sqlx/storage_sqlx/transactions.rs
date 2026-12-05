@@ -264,6 +264,7 @@ impl StorageSqlx {
             } else {
                 [0u8; 32]
             };
+            let txid = bsv_rs::Txid::from_display_bytes(txid);
 
             // Parse status
             let status = match status_str.as_str() {
@@ -412,7 +413,8 @@ impl StorageSqlx {
                     let input_description: Option<String> = i_row.get("output_description");
                     // The raw input spending this outpoint (:84).
                     let raw_input = raw_inputs.iter().find(|input| {
-                        input.source_txid == source_txid && input.source_output_index == source_vout
+                        input.source_txid.map(|t| t.to_string()) == source_txid
+                            && input.source_output_index == source_vout
                     });
 
                     // Parse source txid
@@ -438,7 +440,7 @@ impl StorageSqlx {
 
                     wallet_inputs.push(WalletActionInput {
                         source_outpoint: Outpoint {
-                            txid: source_txid_bytes,
+                            txid: bsv_rs::Txid::from_display_bytes(source_txid_bytes),
                             vout: source_vout,
                         },
                         source_satoshis: source_satoshis as u64,

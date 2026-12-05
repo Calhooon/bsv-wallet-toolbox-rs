@@ -1,4 +1,5 @@
 use super::StorageSqlx;
+use crate::txid_text::BeefText;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
 use crate::storage::sqlx::storage_sqlx::output_from_row;
@@ -44,7 +45,7 @@ pub(super) async fn validate_and_extend_inputs(
 
     if let Some(ref inputs) = args.inputs {
         for (i, input) in inputs.iter().enumerate() {
-            let txid = hex::encode(input.outpoint.txid);
+            let txid = input.outpoint.txid.to_string();
             let vout = input.outpoint.vout;
 
             // Keep nullable fields until the stored-input guards have run;
@@ -58,7 +59,7 @@ pub(super) async fn validate_and_extend_inputs(
                 (out.satoshis as u64, script, Some(out))
             } else if let Some(ref beef) = input_beef {
                 // Output not in storage - look it up in the input_beef
-                if let Some(beef_tx) = beef.find_txid(&txid) {
+                if let Some(beef_tx) = beef.find_txid_text(&txid) {
                     if let Some(tx) = beef_tx.tx() {
                         if let Some(out) = tx.outputs().get(vout as usize) {
                             let sats = out.satoshis.unwrap_or(0);
@@ -224,17 +225,17 @@ async fn get_locking_script_from_raw_tx(
 
 // createAction.ts:503-509: `new WERR_REVIEW_ACTIONS([{ txid: '', status:
 // 'doubleSpend', competingTxs: [doubleSpendTxid], competingBeef }], [])`.
-// bsv-rs's result txid is 32 bytes, so the reference's '' is all zeros
-// here. The door attaches the competing BEEF prepared by review_beef before
+// bsv-rs's result txid is an `Option<Txid>` since 0.9.0, so the
+// reference's '' is `None` here (MIGRATION-0.9 row 15). The door attaches the competing BEEF prepared by review_beef before
 // the write lock; a newly observed spend rolls back and repeats that read.
 fn double_spend_review(competing_txid: &str) -> Error {
     let competing_txs = hex::decode(competing_txid)
         .ok()
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        .map(|txid| vec![txid]);
+        .map(|txid| vec![bsv_rs::Txid::from_display_bytes(txid)]);
     Error::ReviewActions(Box::new(bsv_rs::wallet::ReviewActionsRefusal::new(vec![
         bsv_rs::wallet::ReviewActionResult {
-            txid: [0; 32],
+            txid: None,
             status: bsv_rs::wallet::ReviewActionResultStatus::DoubleSpend,
             competing_txs,
             competing_beef: None,

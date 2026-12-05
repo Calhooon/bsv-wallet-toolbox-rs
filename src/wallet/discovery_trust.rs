@@ -123,14 +123,14 @@ where
         let certificates = match self.overlay_tracker().await? {
             Some(tracker) => {
                 let outputs = resolver
-                    .lookup_by_attributes(&args.attributes, &certifiers)
+                    .lookup_by_attributes(&crate::seeded::plain(&args.attributes), &certifiers)
                     .await;
                 self.verified_overlay(outputs, tracker).await
             }
             None => vec![],
         };
         // TS `Wallet.ts:1078`: bind the answer to the query before the transform.
-        let certificates = filter_certificates_by_attributes(certificates, &args.attributes)?;
+        let certificates = filter_certificates_by_attributes(certificates, &crate::seeded::plain(&args.attributes))?;
         finish(&settings, certificates, (args.offset, args.limit))
     }
 }

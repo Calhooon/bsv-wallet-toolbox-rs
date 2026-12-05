@@ -12,9 +12,8 @@ pub(crate) fn bump_leaf_index(bump: &MerklePath, txid: &str) -> i64 {
         .first()
         .and_then(|level| {
             level.iter().find(|leaf| {
-                leaf.hash
-                    .as_deref()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(txid))
+                leaf.hash()
+                    .is_some_and(|h| h.to_string().eq_ignore_ascii_case(txid))
             })
         })
         .map(|leaf| leaf.offset as i64)
@@ -284,7 +283,7 @@ impl StorageSqlx {
             }
         };
 
-        let computed_root = match bump.compute_root(Some(txid)) {
+        let computed_root = match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t))) {
             Ok(r) => r,
             Err(e) => {
                 return Ok(ProofIngestOutcome::InvalidProof(format!(
@@ -335,12 +334,14 @@ impl StorageSqlx {
             return Ok(ProofIngestOutcome::TrackerUnavailable);
         };
         match tracker
-            .is_valid_root_for_height(&computed_root, block_height)
+            .is_valid_root_for_height(&computed_root.to_string(), block_height)
             .await
         {
             Ok(true) => {}
             Ok(false) => {
-                return Ok(ProofIngestOutcome::InvalidMerkleRoot { computed_root });
+                return Ok(ProofIngestOutcome::InvalidMerkleRoot {
+                    computed_root: computed_root.to_string(),
+                });
             }
             Err(e) => {
                 return Ok(ProofIngestOutcome::TrackerError(e.to_string()));
@@ -349,7 +350,7 @@ impl StorageSqlx {
 
         let merkle_root = header_merkle_root
             .map(|s| s.to_string())
-            .unwrap_or_else(|| computed_root.clone());
+            .unwrap_or_else(|| computed_root.to_string());
 
         // ONE funnel for every proof store (`store_validated_proof_on`): the
         // gate read on the write connection, replace-on-differ (ts-stack
@@ -363,7 +364,7 @@ impl StorageSqlx {
             &ValidatedProofRow {
                 txid,
                 block_height,
-                checked_root: &computed_root,
+                checked_root: &computed_root.to_string(),
                 block_hash,
                 merkle_root: &merkle_root,
                 merkle_path: merkle_path_bytes,

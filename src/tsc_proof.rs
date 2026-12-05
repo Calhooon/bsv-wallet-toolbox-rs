@@ -81,7 +81,10 @@ fn tsc_proof_to_merkle_path(
 
         if level == 0 {
             // Level 0 contains the txid
-            let txid_leaf = MerklePathLeaf::new_txid(current_offset, txid.to_string());
+            let txid_leaf = MerklePathLeaf::new_txid(
+                current_offset,
+                bsv_rs::Txid::from_hex(txid).map_err(|e| e.to_string())?,
+            );
             leaves.push(txid_leaf);
         }
 
@@ -100,7 +103,10 @@ fn tsc_proof_to_merkle_path(
             if node.len() != 64 || hex::decode(node).is_err() {
                 return Err(format!("invalid node hash at level {}", level));
             }
-            let sibling_leaf = MerklePathLeaf::new(sibling_offset, node.clone());
+            let sibling_leaf = MerklePathLeaf::new(
+                sibling_offset,
+                bsv_rs::transaction::MerkleHash::from_hex(node).map_err(|e| e.to_string())?,
+            );
             leaves.push(sibling_leaf);
         }
 

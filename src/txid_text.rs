@@ -1,0 +1,40 @@
+//! The crate holds a transaction id as its display text; bsv-rs 0.9 takes a
+//! `Txid` at its BEEF and merkle path doors. These read a text through
+//! `Txid::from_hex` and keep a lookup's miss an answer: a text that is no
+//! txid finds nothing, as at the 0.8 doors (MIGRATION-0.9 row 3, the `?`
+//! trap: `Txid::from_hex(&text).ok().and_then(|t| beef.find_txid(t))`).
+
+use bsv_rs::transaction::{Beef, BeefTx, MerklePath, Txid};
+
+/// The txid a text names, `None` for a text that is no txid.
+pub(crate) fn txid_of(text: &str) -> Option<Txid> {
+    Txid::from_hex(text).ok()
+}
+
+/// The BEEF's lookups by a txid's text.
+pub(crate) trait BeefText {
+    /// `find_txid` by text.
+    fn find_txid_text(&self, txid: &str) -> Option<&BeefTx>;
+    /// `find_bump` by text.
+    fn find_bump_text(&self, txid: &str) -> Option<&MerklePath>;
+}
+
+impl BeefText for Beef {
+    fn find_txid_text(&self, txid: &str) -> Option<&BeefTx> {
+        txid_of(txid).and_then(|t| self.find_txid(t))
+    }
+
+    fn find_bump_text(&self, txid: &str) -> Option<&MerklePath> {
+        txid_of(txid).and_then(|t| self.find_bump(t))
+    }
+}
+
+/// `MerklePath::contains` by text: false for a text that is no txid.
+pub(crate) fn path_contains(path: &MerklePath, txid: &str) -> bool {
+    txid_of(txid).is_some_and(|t| path.contains(t))
+}
+
+/// Display texts of a list of txids.
+pub(crate) fn texts(txids: &[Txid]) -> Vec<String> {
+    txids.iter().map(Txid::to_string).collect()
+}

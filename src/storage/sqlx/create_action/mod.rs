@@ -350,7 +350,7 @@ impl Door<'_> {
     fn known_txids(&self) -> Vec<String> {
         self.options()
             .and_then(|o| o.known_txids.as_ref())
-            .map(|txids| txids.iter().map(hex::encode).collect())
+            .map(|txids| txids.iter().map(bsv_rs::Txid::to_string).collect())
             .unwrap_or_default()
     }
 
@@ -778,7 +778,9 @@ fn trim_known_txids(untrimmed: &[u8], known_txids: &[String]) -> Result<Vec<u8>>
     }
     let mut beef = bsv_rs::transaction::Beef::from_binary(untrimmed)?;
     for known_txid in known_txids {
-        beef.make_txid_only(known_txid);
+        if let Some(known_txid) = crate::txid_text::txid_of(known_txid) {
+            beef.make_txid_only(known_txid);
+        }
     }
     Ok(beef.to_binary()?)
 }

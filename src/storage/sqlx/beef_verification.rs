@@ -3,6 +3,7 @@
 //! This module provides functions for verifying BEEF (Background Evaluation
 //! Extended Format) merkle proofs against a ChainTracker.
 
+use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{
     display_hex, verify_stream_structure, ChainTip, Hash32, Headers, SpendRefusal, StreamError,
     Verdict,
@@ -41,6 +42,9 @@ pub(super) fn stream_error(error: StreamError) -> Error {
             kind: r.kind(),
         },
         StreamError::Io(e) => Error::IoError(e),
+        // A reading fault a later bsv-rs names is a refusal, never an
+        // accepted BEEF (MIGRATION-0.9 row 9).
+        other => Error::ValidationError(format!("Invalid BEEF: {other}")),
     }
 }
 
@@ -347,7 +351,7 @@ pub async fn verify_beef_merkle_proofs(
 
     // No roots still requires a valid graph. Preserve the no-proof result
     // only after the structural check has succeeded.
-    if beef.bumps.is_empty() {
+    if beef.bumps().is_empty() {
         return Ok(false);
     }
 
@@ -396,7 +400,7 @@ pub async fn verify_txid_merkle_proof(
     // Find the BUMP (merkle proof) for this txid and extract data
     // This must be done synchronously before any await points due to RefCell in Beef
     let (block_height, computed_root) = {
-        let bump = match beef.find_bump(txid) {
+        let bump = match beef.find_bump_text(txid) {
             Some(b) => b,
             None => return Ok(false), // No proof for this txid
         };
@@ -405,7 +409,9 @@ pub async fn verify_txid_merkle_proof(
         let height = bump.block_height;
 
         // Compute the merkle root from the BUMP
-        let root = bump.compute_root(Some(txid)).map_err(|e| {
+        let root = bsv_rs::Txid::from_hex(txid)
+            .and_then(|t| bump.compute_root(Some(t)))
+            .map_err(|e| {
             Error::ValidationError(format!(
                 "Failed to compute merkle root for txid {}: {}",
                 txid, e
@@ -417,7 +423,7 @@ pub async fn verify_txid_merkle_proof(
 
     // Verify against the chain (async operation)
     let is_valid = chain_tracker
-        .is_valid_root_for_height(&computed_root, block_height)
+        .is_valid_root_for_height(&computed_root.to_string(), block_height)
         .await
         .map_err(tracker_fault)?;
 

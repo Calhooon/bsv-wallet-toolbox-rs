@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+use crate::txid_text::BeefText;
 use bsv_rs::transaction::Beef;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::Row;
@@ -202,9 +203,9 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
         if let Some(beef_bytes) = input_beef {
             if let Ok(beef) = Beef::from_binary(&beef_bytes) {
                 // Check if BEEF contains a merkle proof for this txid
-                if let Some(bump) = beef.find_bump(txid) {
+                if let Some(bump) = beef.find_bump_text(txid) {
                     // Found merkle proof in stored BEEF!
-                    if let Some(beef_tx) = beef.find_txid(txid) {
+                    if let Some(beef_tx) = beef.find_txid_text(txid) {
                         // Use raw_tx() to preserve original bytes — do NOT
                         // re-serialize via tx().to_binary() as it can produce
                         // different bytes for non-standard scripts (PushDrop etc.)
@@ -218,7 +219,7 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
                 }
 
                 // No proof in BEEF, but we can still get the raw transaction
-                if let Some(beef_tx) = beef.find_txid(txid) {
+                if let Some(beef_tx) = beef.find_txid_text(txid) {
                     if let Some(raw) = beef_tx.raw_tx() {
                         return Ok(Some(BeefTxData {
                             raw_tx: raw.to_vec(),
@@ -258,8 +259,8 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
         if let Some(beef_bytes) = input_beef {
             if let Ok(beef) = Beef::from_binary(&beef_bytes) {
                 // Check if BEEF contains a merkle proof for this txid
-                if let Some(bump) = beef.find_bump(txid) {
-                    if let Some(beef_tx) = beef.find_txid(txid) {
+                if let Some(bump) = beef.find_bump_text(txid) {
+                    if let Some(beef_tx) = beef.find_txid_text(txid) {
                         if let Some(raw) = beef_tx.raw_tx() {
                             return Ok(Some(BeefTxData {
                                 raw_tx: raw.to_vec(),
@@ -270,7 +271,7 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
                 }
 
                 // No proof, but try to get raw tx from BEEF
-                if let Some(beef_tx) = beef.find_txid(txid) {
+                if let Some(beef_tx) = beef.find_txid_text(txid) {
                     if let Some(raw) = beef_tx.raw_tx() {
                         return Ok(Some(BeefTxData {
                             raw_tx: raw.to_vec(),

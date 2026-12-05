@@ -16,9 +16,13 @@ pub(super) fn caller_beef_roots(input_beef: Option<&[u8]>) -> Vec<(u32, String)>
     let Ok(beef) = Beef::from_binary(bytes) else {
         return Vec::new();
     };
-    beef.bumps
+    beef.bumps()
         .iter()
-        .filter_map(|b| b.compute_root(None).ok().map(|r| (b.block_height, r)))
+        .filter_map(|b| {
+            b.compute_root(None)
+                .ok()
+                .map(|r| (b.block_height, r.to_string()))
+        })
         .collect()
 }
 

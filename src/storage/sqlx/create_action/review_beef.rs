@@ -1,6 +1,7 @@
 //! Stored evidence for createAction's double-spend review (#389).
 
 use super::beef_graph::merge_beef_linked;
+use crate::txid_text::BeefText;
 use super::beef_storage::parse_input_txids;
 use super::StorageSqlx;
 use crate::error::Result;
@@ -32,7 +33,7 @@ impl PreparedReviews {
                  WHERE o.user_id = ? AND o.txid = ? AND o.vout = ? AND t.txid <> ''",
             )
             .bind(user_id)
-            .bind(hex::encode(input.outpoint.txid))
+            .bind(input.outpoint.txid.to_string())
             .bind(input.outpoint.vout)
             .fetch_optional(&mut *conn)
             .await?;
@@ -58,7 +59,7 @@ impl PreparedReviews {
         let Some([txid]) = review.competing_txs.as_deref() else {
             return Ok(true);
         };
-        let Some(beef) = self.0.remove(&hex::encode(txid)) else {
+        let Some(beef) = self.0.remove(&txid.to_string()) else {
             return Ok(false);
         };
         review.competing_beef = Some(beef?);
@@ -83,16 +84,16 @@ async fn build_competing_beef(conn: &mut SqliteConnection, root: &str) -> Result
         if !visited.insert(txid.clone()) {
             continue;
         }
-        if beef.find_txid(&txid).is_none_or(BeefTx::is_txid_only) {
+        if beef.find_txid_text(&txid).is_none_or(BeefTx::is_txid_only) {
             let Some(fragment) = stored_fragment(conn, &txid).await? else {
                 return txid_only(root);
             };
             merge_beef_linked(&mut beef, &fragment)?;
         }
-        if beef.find_txid(&txid).is_none() {
+        if beef.find_txid_text(&txid).is_none() {
             return txid_only(root);
         }
-        let raw = beef.find_txid(&txid).and_then(|tx| {
+        let raw = beef.find_txid_text(&txid).and_then(|tx| {
             if tx.bump_index().is_none() {
                 tx.raw_tx().map(<[u8]>::to_vec)
             } else {
@@ -112,7 +113,7 @@ async fn build_competing_beef(conn: &mut SqliteConnection, root: &str) -> Result
 
 fn txid_only(txid: &str) -> Result<Vec<u8>> {
     let mut beef = Beef::new();
-    beef.merge_txid_only(txid.to_owned());
+    beef.merge_txid_only(bsv_rs::Txid::from_hex(txid)?);
     Ok(beef.to_binary()?)
 }
 

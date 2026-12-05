@@ -853,7 +853,7 @@ impl Arc {
                     // Extract the new (unproven) transaction data upfront so we
                     // don't hold borrows across await points.
                     let new_tx_cloned = beef_parsed
-                        .txs
+                        .txs()
                         .iter()
                         .rev()
                         .find(|btx| btx.bump_index().is_none() && !btx.is_txid_only())
@@ -861,14 +861,14 @@ impl Arc {
                     let new_txid = new_tx_cloned.as_ref().map(|tx| tx.id());
 
                     let unproven_ancestors: Vec<String> = beef_parsed
-                        .txs
+                        .txs()
                         .iter()
                         .filter(|btx| {
                             btx.bump_index().is_none()
                                 && !btx.is_txid_only()
-                                && Some(btx.txid()) != new_txid
+                                && Some(btx.txid().to_string()) != new_txid
                         })
-                        .map(|btx| btx.txid())
+                        .map(|btx| btx.txid().to_string())
                         .collect();
 
                     // ANY unproven ancestor ⇒ full BEEF (no cap) unless this ARC has
@@ -888,7 +888,7 @@ impl Arc {
                                 for input in new_tx.inputs_mut() {
                                     if let Ok(parent_txid) = input.get_source_txid() {
                                         if let Some(parent_btx) =
-                                            beef_parsed.find_txid(&parent_txid)
+                                            beef_parsed.find_txid(parent_txid)
                                         {
                                             if let Some(parent_tx) = parent_btx.tx() {
                                                 input.source_transaction =
@@ -958,7 +958,7 @@ impl Arc {
                                 tracing::debug!(
                                     name = %self.name,
                                     unproven_ancestors = unproven_ancestors.len(),
-                                    total_txs = beef_parsed.txs.len(),
+                                    total_txs = beef_parsed.txs().len(),
                                     "BEEF has unproven ancestors none of which this ARC has seen — trying full BEEF first"
                                 );
                                 result.notes.push(make_note(&self.name, "postBeefFull"));

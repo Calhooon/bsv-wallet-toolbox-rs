@@ -836,7 +836,7 @@ impl Arcade {
         // trust) and handed on as the header's merkle root so the caller
         // stores the real value instead of a zero placeholder; the caller
         // validates it against its own headers before latching anything.
-        let merkle_root = match bump.compute_root(Some(txid)) {
+        let merkle_root = match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t))) {
             Ok(root) => root,
             Err(e) => {
                 return Ok(self.no_merkle_path("getMerklePathBadProof", Some(e.to_string())));
@@ -854,7 +854,7 @@ impl Arcade {
             header: Some(BlockHeader {
                 height: block_height,
                 hash: block_hash,
-                merkle_root,
+                merkle_root: merkle_root.to_string(),
                 ..Default::default()
             }),
             error: None,
@@ -1132,22 +1132,26 @@ pub fn beef_to_ef_batch_skipping(beef: &[u8], skip: &HashSet<String>) -> Result<
     // Parsed BEEF transactions have no sources linked themselves, so the
     // clones stay flat (no recursive blowup). Skipped transactions stay in
     // the map: their children still need them as sources.
-    let mut tx_map: HashMap<String, Transaction> = HashMap::with_capacity(beef.txs.len());
-    for btx in &beef.txs {
+    let mut tx_map: HashMap<String, Transaction> = HashMap::with_capacity(beef.txs().len());
+    for btx in beef.txs() {
         if let Some(tx) = btx.tx() {
-            tx_map.insert(btx.txid(), tx.clone());
+            tx_map.insert(btx.txid().to_string(), tx.clone());
         }
     }
 
-    let subject_txid = beef.txs.last().map(|btx| btx.txid()).unwrap_or_default();
+    let subject_txid = beef
+        .txs()
+        .last()
+        .map(|btx| btx.txid().to_string())
+        .unwrap_or_default();
     let mut batch = EfBatch {
         entries: Vec::new(),
         subject_txid: subject_txid.clone(),
         skipped: Vec::new(),
     };
 
-    for btx in &beef.txs {
-        let txid = btx.txid();
+    for btx in beef.txs() {
+        let txid = btx.txid().to_string();
 
         if btx.has_proof() {
             // Already mined — provides source data for children, nothing to broadcast.
@@ -1175,7 +1179,7 @@ pub fn beef_to_ef_batch_skipping(beef: &[u8], skip: &HashSet<String>) -> Result<
             let src_txid = input.get_source_txid().map_err(|e| {
                 Error::ServiceError(format!("input in {} has no source txid: {}", txid, e))
             })?;
-            let src = tx_map.get(&src_txid).ok_or_else(|| {
+            let src = tx_map.get(&src_txid.to_string()).ok_or_else(|| {
                 Error::ServiceError(format!(
                     "source tx {} for {} not present in BEEF",
                     src_txid, txid

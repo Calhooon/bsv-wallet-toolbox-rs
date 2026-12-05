@@ -152,12 +152,12 @@ pub(crate) fn chain_tip(
     next_block_time: Option<u32>,
 ) -> bsv_rs::transaction::beef_stream::ChainTip {
     #[allow(deprecated)] // the compatibility copy, read by no path of ours
-    bsv_rs::transaction::beef_stream::ChainTip {
-        height,
-        median_time_past,
-        genesis_height: chain.genesis_height,
-        csv_height,
-        next_block_time,
+    let tip = bsv_rs::transaction::beef_stream::ChainTip::new(height, median_time_past)
+        .with_genesis_height(chain.genesis_height)
+        .with_csv_height(csv_height);
+    match next_block_time {
+        Some(time) => tip.with_next_block_time(time),
+        None => tip,
     }
 }
 

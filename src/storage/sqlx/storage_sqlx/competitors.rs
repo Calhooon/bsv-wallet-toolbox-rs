@@ -51,17 +51,17 @@ async fn competitor_proof_meets_our_header(
 ) -> Option<(Vec<u8>, u32, String, i64)> {
     let bytes = hex::decode(merkle_path_hex).ok()?;
     let bump = MerklePath::from_binary(&bytes).ok()?;
-    let root = bump.compute_root(Some(competitor)).ok()?;
+    let root = bsv_rs::Txid::from_hex(competitor).and_then(|t| bump.compute_root(Some(t))).ok()?;
     let checked = bump.block_height <= gate
         && matches!(
             tracker
-                .is_valid_root_for_height(&root, bump.block_height)
+                .is_valid_root_for_height(&root.to_string(), bump.block_height)
                 .await,
             Ok(true)
         );
     checked.then(|| {
         let idx = super::proven_txs::bump_leaf_index(&bump, competitor);
-        (bytes, bump.block_height, root, idx)
+        (bytes, bump.block_height, root.to_string(), idx)
     })
 }
 

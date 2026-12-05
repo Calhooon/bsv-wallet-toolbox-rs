@@ -279,8 +279,9 @@ fn identifier(value: &Value) -> Option<&str> {
     })
 }
 
-fn txid(value: &Value) -> Option<[u8; 32]> {
-    hex::decode(identifier(value)?).ok()?.try_into().ok()
+fn txid(value: &Value) -> Option<bsv_rs::Txid> {
+    let bytes: [u8; 32] = hex::decode(identifier(value)?).ok()?.try_into().ok()?;
+    Some(bsv_rs::Txid::from_display_bytes(bytes))
 }
 
 /// `byteArray`: at most 32 MiB of integers 0 to 255.
@@ -322,15 +323,18 @@ fn review_action_result(value: &Value) -> Option<bsv_rs::wallet::ReviewActionRes
     let competing_txs = optional(item.get("competingTxs"), |value| {
         strings(value, 1000)?
             .into_iter()
-            .map(|text| hex::decode(text).ok()?.try_into().ok())
-            .collect::<Option<Vec<[u8; 32]>>>()
+            .map(|text| {
+                let bytes: [u8; 32] = hex::decode(text).ok()?.try_into().ok()?;
+                Some(bsv_rs::Txid::from_display_bytes(bytes))
+            })
+            .collect::<Option<Vec<bsv_rs::Txid>>>()
     })?;
     let competing_beef = optional(item.get("competingBeef"), bytes)?;
     if status != Review::DoubleSpend && (competing_txs.is_some() || competing_beef.is_some()) {
         return None;
     }
     Some(bsv_rs::wallet::ReviewActionResult {
-        txid: txid(item.get("txid")?)?,
+        txid: Some(txid(item.get("txid")?)?),
         status,
         competing_txs,
         competing_beef,

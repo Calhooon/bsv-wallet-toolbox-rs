@@ -12,6 +12,7 @@
 //! - Testnet: `https://test-api.bitails.io/`
 
 use crate::services::providers::http_client::{self, AnswerRead, Client};
+use crate::txid_text::BeefText;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -494,7 +495,7 @@ impl Bitails {
         // Broadcast each requested txid
         for txid in txids {
             // Find the transaction in the BEEF
-            let beef_tx = parsed_beef.find_txid(txid);
+            let beef_tx = parsed_beef.find_txid_text(txid);
             let raw_tx = beef_tx.and_then(|btx| btx.tx()).map(|tx| tx.to_binary());
 
             let tx_result = match raw_tx {

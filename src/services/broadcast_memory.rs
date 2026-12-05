@@ -604,10 +604,10 @@ impl BroadcastMemory for InMemoryBroadcastMemory {
 pub fn unproven_ancestors_in_beef(beef: &[u8], subject: &str) -> Vec<String> {
     match bsv_rs::transaction::Beef::from_binary(beef) {
         Ok(parsed) => parsed
-            .txs
+            .txs()
             .iter()
             .filter(|btx| btx.bump_index().is_none() && !btx.is_txid_only())
-            .map(|btx| btx.txid())
+            .map(|btx| btx.txid().to_string())
             .filter(|txid| txid != subject)
             .collect(),
         Err(_) => Vec::new(),

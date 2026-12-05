@@ -329,7 +329,7 @@ fn validate_issuance_args(args: &mut AcquireCertificateArgs) -> Result<(String, 
     args.certificate_type = validate_certificate_base64_arg(&args.certificate_type, "type")?;
     let certifier = validate_public_key_arg(&args.certifier, "certifier")?;
     args.certifier_url = Some(validate_issuance_url(url)?);
-    validate_issuance_fields(&args.fields)?;
+    validate_issuance_fields(&crate::seeded::plain(&args.fields))?;
     args.privileged = Some(args.privileged.unwrap_or(false));
     // The repeated privilege checks at :1342-1348 cannot refuse after :1308.
     Ok(certifier)
@@ -436,7 +436,7 @@ where
         wallet,
         certifier,
         subject,
-        &args.fields,
+        &crate::seeded::plain(&args.fields),
         originator,
     )
     .await?;
@@ -708,8 +708,11 @@ fn parse_revocation_outpoint(text: &str) -> Option<bsv_rs::wallet::Outpoint> {
     {
         return None;
     }
-    let txid = hex::decode(txid).ok()?.try_into().ok()?;
-    Some(bsv_rs::wallet::Outpoint::new(txid, vout.parse().ok()?))
+    let txid: [u8; 32] = hex::decode(txid).ok()?.try_into().ok()?;
+    Some(bsv_rs::wallet::Outpoint::new(
+        bsv_rs::Txid::from_display_bytes(txid),
+        vout.parse().ok()?,
+    ))
 }
 
 // Certificate.verify (Certificate.ts:425-441) answers false on any toBinary
@@ -1090,7 +1093,7 @@ where
         certifier: certifier.to_hex(),
         revocation_outpoint,
         signature,
-        fields: parsed.certificate.fields.clone(),
+        fields: crate::seeded::seeded(&parsed.certificate.fields),
     })
 }
 

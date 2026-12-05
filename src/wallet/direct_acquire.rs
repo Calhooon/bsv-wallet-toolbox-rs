@@ -39,7 +39,7 @@ struct Present<'a> {
     signature: &'a str,
     revocation_outpoint: &'a str,
     revealer: &'a KeyringRevealer,
-    keyring: &'a IndexMap<String, String>,
+    keyring: &'a bsv_rs::SeededIndexMap<String, String>,
 }
 
 const DIRECT: &str = "valid when acquisitionProtocol is \"direct\"";
@@ -95,13 +95,13 @@ pub(super) fn validate_acquire_direct_args(
     let (certifier, _) = validate_public_key_arg(&args.certifier, "certifier")?;
     let revocation_outpoint =
         validate_outpoint_arg(present.revocation_outpoint, "revocationOutpoint")?;
-    validate_certificate_fields_arg(&args.fields)?;
+    validate_certificate_fields_arg(&crate::seeded::plain(&args.fields))?;
     let signature = validate_certificate_signature_arg(present.signature, "signature")?;
     let verifier = match present.revealer {
         KeyringRevealer::Certifier => certifier.clone(),
         KeyringRevealer::PublicKey(key) => key.to_hex(),
     };
-    validate_keyring_for_subject_arg(present.keyring)?;
+    validate_keyring_for_subject_arg(&crate::seeded::plain(present.keyring))?;
     Ok(ValidDirectAcquire {
         certificate: WalletCertificate {
             certificate_type,
@@ -113,7 +113,7 @@ pub(super) fn validate_acquire_direct_args(
             fields: args.fields.clone(),
         },
         verifier,
-        keyring: present.keyring.clone(),
+        keyring: crate::seeded::plain(present.keyring),
     })
 }
 

@@ -36,10 +36,10 @@ impl StorageSqlx {
 
             // Find unproven txids in this BEEF
             let unproven_txids: Vec<String> = beef
-                .txs
+                .txs()
                 .iter()
                 .filter(|tx| tx.bump_index().is_none() && !tx.is_txid_only())
-                .map(|tx| tx.txid())
+                .map(|tx| tx.txid().to_string())
                 .collect();
 
             if unproven_txids.is_empty() {
@@ -101,8 +101,9 @@ impl StorageSqlx {
                         else {
                             continue;
                         };
-                        if let Some(tx) = beef.find_txid_mut(txid) {
-                            tx.set_bump_index(Some(bump_index));
+                        if crate::txid_text::txid_of(txid)
+                            .is_some_and(|t| beef.set_bump_index(t, Some(bump_index)).is_ok())
+                        {
                             upgraded += 1;
                         }
                     }

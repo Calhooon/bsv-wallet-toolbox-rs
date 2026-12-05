@@ -294,7 +294,7 @@ impl Error {
         accepting_word: Option<&str>,
     ) -> Self {
         let mut record = bsv_rs::AbortAcceptance::new(reference, class, self.to_string());
-        record.txid = txid.map(Into::into);
+        record.txid = txid.and_then(|t| bsv_rs::Txid::from_hex(t).ok());
         record.status = status.map(Into::into);
         record.accepting_word = accepting_word.map(Into::into);
         Self::SdkError(bsv_rs::Error::AbortAccepted(Box::new(record)))

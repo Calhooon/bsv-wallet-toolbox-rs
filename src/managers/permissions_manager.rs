@@ -9,6 +9,7 @@
 //! request handlers for user consent flows.
 
 use std::collections::HashMap;
+use crate::txid_text::BeefText;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1611,13 +1612,13 @@ fn originator_lookup_values(originator: &str) -> (String, Vec<Option<String>>) {
 /// canonical lock-before `PushDrop` of `count` data fields and a signature,
 /// within the decoder's bounds.
 fn token_source(beef: &Beef, output: &WalletOutput, count: usize) -> Option<PushDrop> {
-    let txid = bsv_rs::primitives::to_hex(&output.outpoint.txid);
+    let txid = output.outpoint.txid.to_string();
     // The entry's own transaction, unlinked: the source is read from its
     // outputs and its id alone, so no ancestry is linked and bsv-rs's link
     // budget (GHSA-gvmh-f5gf-5vjj, #749), which refuses a token transaction
     // spending many outputs of one parent, never applies. The bytes are the
     // underlying wallet's own list_outputs answer.
-    let tx = beef.find_txid(&txid)?.tx()?;
+    let tx = beef.find_txid_text(&txid)?.tx()?;
     let tx_output = tx
         .outputs()
         .get(usize::try_from(output.outpoint.vout).ok()?)?;

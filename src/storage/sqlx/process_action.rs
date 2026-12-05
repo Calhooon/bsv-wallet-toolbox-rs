@@ -784,14 +784,15 @@ async fn stored_post_beef(storage: &StorageSqlx, posts: &[StoredPost]) -> Result
     beef.sort_txs();
     // A proven txid-only entry validates, but a broadcaster still needs its
     // bytes. Only the caller of the build declared those ancestors known.
-    if beef.txs.iter().any(BeefTx::is_txid_only) || !beef.verify_valid(true).valid {
+    if beef.txs().iter().any(BeefTx::is_txid_only) || !beef.verify_valid(true).valid {
         let mut missing = beef.sort_txs().missing_inputs;
         missing.extend(
-            beef.txs
+            beef.txs()
                 .iter()
                 .filter(|tx| tx.is_txid_only())
                 .map(BeefTx::txid),
         );
+        let missing = crate::txid_text::texts(&missing);
         let mut conn = storage.pool().acquire().await?;
         let ancestors = super::create_action::rebuild_beef_for_broadcast(
             &mut conn,
@@ -805,7 +806,7 @@ async fn stored_post_beef(storage: &StorageSqlx, posts: &[StoredPost]) -> Result
         beef.sort_txs();
     }
     verify_stored_post_beef(storage, &mut beef).await?;
-    if beef.txs.iter().all(|tx| !tx.is_txid_only()) {
+    if beef.txs().iter().all(|tx| !tx.is_txid_only()) {
         beef.version = bsv_rs::transaction::BEEF_V1;
     }
     Ok(beef.to_binary()?)

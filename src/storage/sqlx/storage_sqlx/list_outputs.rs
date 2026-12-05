@@ -287,6 +287,7 @@ impl StorageSqlx {
             } else {
                 [0u8; 32]
             };
+            let txid = bsv_rs::Txid::from_display_bytes(txid);
 
             // Get tags if requested
             let tags: Option<Vec<String>> = if include_tags {
@@ -387,7 +388,7 @@ impl StorageSqlx {
             short_page_total(outputs.len() as u32, limit, actual_offset).unwrap_or(total_count);
 
         Ok(ListOutputsResult {
-            total_outputs,
+            total_outputs: u64::from(total_outputs),
             beef,
             outputs,
         })

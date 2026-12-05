@@ -1733,7 +1733,7 @@ impl Services {
                     input.source_output_index == vout
                         && input
                             .get_source_txid()
-                            .is_ok_and(|source| source.eq_ignore_ascii_case(txid))
+                            .is_ok_and(|source| source.to_string().eq_ignore_ascii_case(txid))
                 })
             })
             .unwrap_or(false);
@@ -2212,11 +2212,11 @@ impl WalletServices for Services {
                                             match bsv_rs::transaction::MerklePath::from_binary(
                                                 &mp_bytes,
                                             ) {
-                                                Ok(bump) => match bump.compute_root(Some(txid)) {
+                                                Ok(bump) => match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t))) {
                                                     Ok(computed_root) => {
                                                         match ct
                                                             .is_valid_root_for_height(
-                                                                &computed_root,
+                                                                &computed_root.to_string(),
                                                                 header.height,
                                                             )
                                                             .await
@@ -3029,7 +3029,10 @@ impl WalletServices for Services {
                 let mut leaves = Vec::new();
 
                 if level == 0 {
-                    let txid_leaf = MerklePathLeaf::new_txid(current_offset, txid.clone());
+                    let txid_leaf = MerklePathLeaf::new_txid(
+                        current_offset,
+                        bsv_rs::Txid::from_hex(txid).map_err(|e| e.to_string())?,
+                    );
                     leaves.push(txid_leaf);
                 }
 
@@ -3045,7 +3048,10 @@ impl WalletServices for Services {
                     if node.len() != 64 || hex::decode(node).is_err() {
                         return Err("invalid node hash in TSC proof".to_string());
                     }
-                    leaves.push(MerklePathLeaf::new(sibling_offset, node.clone()));
+                    leaves.push(MerklePathLeaf::new(
+                        sibling_offset,
+                        bsv_rs::transaction::MerkleHash::from_hex(node).map_err(|e| e.to_string())?,
+                    ));
                 }
 
                 leaves.sort_by_key(|l| l.offset);
@@ -3150,7 +3156,9 @@ impl WalletServices for Services {
         // For this implementation, we just add known txids as references
         for input_txid in known_txids {
             if known_set.contains(input_txid.as_str()) {
-                beef.merge_txid_only(input_txid.clone());
+                if let Ok(txid) = bsv_rs::Txid::from_hex(input_txid) {
+                    beef.merge_txid_only(txid);
+                }
             }
         }
 
