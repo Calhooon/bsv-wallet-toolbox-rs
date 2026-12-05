@@ -685,8 +685,10 @@ async fn test_post_beef_ef_embeds_parent_utxo() {
 
     assert_eq!(parsed_ef_tx.inputs().len(), 1);
     let input = &parsed_ef_tx.inputs()[0];
-    let source_tx = input.source_transaction.as_ref().unwrap();
-    let source_output = &source_tx.outputs()[input.source_output_index as usize];
+    // Since bsv-rs 0.9.0 the EF reader holds the spent output aside and
+    // links no source transaction (MIGRATION-0.9 table 4, #1180).
+    assert!(input.source_transaction.is_none());
+    let source_output = input.spent_output().unwrap();
 
     assert_eq!(
         source_output.satoshis,
