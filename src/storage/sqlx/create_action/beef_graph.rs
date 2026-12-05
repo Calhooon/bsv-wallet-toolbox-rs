@@ -249,7 +249,7 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
 
     // Rebuild: bumps first so each merged transaction rediscovers its index.
     let mut pruned = Beef::with_version(beef.version);
-    pruned.atomic_txid = beef.atomic_txid.clone();
+    pruned.atomic_txid = beef.atomic_txid;
 
     let mut kept: Vec<usize> = needed.into_iter().collect();
     kept.sort_unstable();

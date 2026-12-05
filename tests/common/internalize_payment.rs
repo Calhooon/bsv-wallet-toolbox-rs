@@ -155,7 +155,7 @@ pub fn refusal(answer: bsv_rs::Result<bool>, case: &str) -> (bsv_rs::WalletRefus
 }
 
 fn input(txid: &str, vout: u32) -> TransactionInput {
-    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&txid.to_string()).unwrap(), vout);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(txid).unwrap(), vout);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     input
 }

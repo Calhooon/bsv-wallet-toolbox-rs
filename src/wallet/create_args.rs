@@ -212,7 +212,7 @@ pub(crate) fn validate_create_action_args(args: &bsv_rs::wallet::CreateActionArg
             )?;
             let mut seen_outpoints = std::collections::HashSet::new();
             for outpoint in no_send_change {
-                let key = format!("{}.{}", outpoint.txid.to_string(), outpoint.vout);
+                let key = format!("{}.{}", outpoint.txid, outpoint.vout);
                 if !seen_outpoints.insert(key.clone()) {
                     return Err(Error::ValidationError(format!(
                         "duplicate outpoint in noSendChange: {}",
@@ -238,11 +238,7 @@ pub(crate) fn validate_create_action_args(args: &bsv_rs::wallet::CreateActionArg
     if let Some(ref inputs) = args.inputs {
         let mut seen_outpoints = std::collections::HashSet::new();
         for (i, input) in inputs.iter().enumerate() {
-            let outpoint_key = format!(
-                "{}.{}",
-                input.outpoint.txid.to_string(),
-                input.outpoint.vout
-            );
+            let outpoint_key = format!("{}.{}", input.outpoint.txid, input.outpoint.vout);
             if !seen_outpoints.insert(outpoint_key.clone()) {
                 return Err(Error::ValidationError(format!(
                     "inputs[{}]: duplicate outpoint {}",

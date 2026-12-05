@@ -61,7 +61,7 @@ fn output(txid: &str) -> WalletOutput {
         custom_instructions: None,
         tags: None,
         outpoint: Outpoint {
-            txid: bsv_rs::Txid::from_hex(&txid).unwrap(),
+            txid: bsv_rs::Txid::from_hex(txid).unwrap(),
             vout: 0,
         },
         labels: None,

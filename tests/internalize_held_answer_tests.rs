@@ -473,7 +473,7 @@ async fn after_the_refusal_the_held_rows_read_as_held_and_a_repeat_answers_today
     let status = actions
         .actions
         .iter()
-        .find(|a| a.txid.to_string() == txid)
+        .find(|a| a.txid == txid)
         .map(|a| format!("{:?}", a.status));
     println!(
         "after the refusal: tx {} listed {listed} balance {balance} offered {offered:?} listActions {status:?}",

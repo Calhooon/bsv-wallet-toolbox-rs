@@ -77,7 +77,7 @@ fn pay(satoshis: u64, delayed: bool, no_send: bool, send_with: &[String]) -> Cre
             send_with: (!send_with.is_empty()).then(|| {
                 send_with
                     .iter()
-                    .map(|t| bsv_rs::Txid::from_hex(&t).unwrap())
+                    .map(|t| bsv_rs::Txid::from_hex(t).unwrap())
                     .collect()
             }),
             ..Default::default()

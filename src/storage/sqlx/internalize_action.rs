@@ -1902,10 +1902,8 @@ mod tests {
         tx.set_lock_time(0);
 
         // Add the input spending the requested outpoint
-        let mut input = TransactionInput::new(
-            bsv_rs::Txid::from_hex(&source_txid.to_string()).unwrap(),
-            source_vout,
-        );
+        let mut input =
+            TransactionInput::new(bsv_rs::Txid::from_hex(source_txid).unwrap(), source_vout);
         input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         tx.inputs_mut().push(input);
 
@@ -2730,7 +2728,7 @@ mod tests {
 
         let mut input = TransactionInput::new(
             bsv_rs::Txid::from_hex(
-                &"0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+                "0000000000000000000000000000000000000000000000000000000000000000",
             )
             .unwrap(),
             0,

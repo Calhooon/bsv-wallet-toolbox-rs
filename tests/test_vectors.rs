@@ -1605,10 +1605,8 @@ mod merkle_path {
 
             if level == 0 {
                 // Level 0 contains the txid and its sibling
-                let txid_leaf = MerklePathLeaf::new_txid(
-                    current_offset,
-                    bsv_rs::Txid::from_hex(&txid.to_string()).unwrap(),
-                );
+                let txid_leaf =
+                    MerklePathLeaf::new_txid(current_offset, bsv_rs::Txid::from_hex(txid).unwrap());
                 leaves.push(txid_leaf);
             }
 

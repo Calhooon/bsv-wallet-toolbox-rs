@@ -143,7 +143,7 @@ fn txid_only_payment(parent: &str) -> CreateActionArgs {
     options.return_txid_only = Some(true);
     options.no_send = Some(false);
     options.accept_delayed_broadcast = Some(false);
-    options.known_txids = Some(vec![bsv_rs::Txid::from_hex(&parent).unwrap()]);
+    options.known_txids = Some(vec![bsv_rs::Txid::from_hex(parent).unwrap()]);
     args
 }
 
