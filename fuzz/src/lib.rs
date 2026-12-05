@@ -81,12 +81,15 @@ pub fn answer(prefix: &'static str, data: &[u8]) {
 
 /// The real service ladders with every explorer, ARC and the header service
 /// on the loopback server: `/woc`, `/bitails`, `/bb`, `/arc`, `/headers`.
+/// The loopback `/arc` is a classic ARC stub, the deprecated knob's own
+/// case until the stub speaks Arcade (#317).
+#[allow(deprecated)]
 pub fn services() -> &'static Services {
     static SERVICES: OnceLock<Services> = OnceLock::new();
     SERVICES.get_or_init(|| {
         let base = base();
         let mut options = ServicesOptions::mainnet()
-            .with_arc(format!("{base}/arc"), None)
+            .with_classic_arc(format!("{base}/arc"), None)
             .with_chaintracks_url(format!("{base}/headers"));
         options.bhs_url = None;
         options.arc_gorillapool_url = None;
