@@ -182,7 +182,8 @@ pub fn sample() -> &'static (String, String, Vec<u8>) {
         let txid = beef
             .merge_raw_tx(hex::decode(&raw).expect("hex"), None)
             .expect("one transaction")
-            .txid();
+            .txid()
+            .to_string();
         (raw, txid, beef.to_binary().expect("the sample writes"))
     })
 }
