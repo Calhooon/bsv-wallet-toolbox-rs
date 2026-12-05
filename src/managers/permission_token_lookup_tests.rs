@@ -709,7 +709,7 @@ async fn a_key_only_or_no_checksig_token_does_not_answer_618() {
             chunks[1] = bsv_rs::script::ScriptChunk::new_opcode(0x51);
         }
         let tags = strings(&["originator app.example.com", "basket tickets"]);
-        let script = LockingScript::from_chunks(chunks.to_vec());
+        let script = LockingScript::from_chunks(chunks);
         store_token(wallet, script, "admin basket-access", &tags).await;
         assert!(basket_call(&scene).await.unwrap());
         assert_eq!(prompts(&scene), 1, "shape {shape}");

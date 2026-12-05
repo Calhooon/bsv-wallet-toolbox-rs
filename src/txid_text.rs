@@ -17,6 +17,9 @@ pub(crate) trait BeefText {
     fn find_txid_text(&self, txid: &str) -> Option<&BeefTx>;
     /// `find_bump` by text.
     fn find_bump_text(&self, txid: &str) -> Option<&MerklePath>;
+    /// `make_txid_only` for each text that is a txid.
+    #[cfg(feature = "sqlite")]
+    fn make_txids_only(&mut self, txids: &[String]);
 }
 
 impl BeefText for Beef {
@@ -27,12 +30,27 @@ impl BeefText for Beef {
     fn find_bump_text(&self, txid: &str) -> Option<&MerklePath> {
         txid_of(txid).and_then(|t| self.find_bump(t))
     }
+
+    #[cfg(feature = "sqlite")]
+    fn make_txids_only(&mut self, txids: &[String]) {
+        for txid in txids.iter().filter_map(|t| txid_of(t)) {
+            self.make_txid_only(txid);
+        }
+    }
 }
 
 /// `MerklePath::contains` by text: false for a text that is no txid.
 #[cfg(feature = "sqlite")]
 pub(crate) fn path_contains(path: &MerklePath, txid: &str) -> bool {
     txid_of(txid).is_some_and(|t| path.contains(t))
+}
+
+/// The root `path` computes for the txid `text` names, as its text; `None`
+/// for a text that is no txid or a path that does not compute.
+#[cfg(feature = "sqlite")]
+pub(crate) fn root_text(path: &MerklePath, text: &str) -> Option<String> {
+    let root = path.compute_root(Some(txid_of(text)?)).ok()?;
+    Some(root.to_string())
 }
 
 /// Display texts of a list of txids.

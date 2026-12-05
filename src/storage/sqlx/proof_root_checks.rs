@@ -86,11 +86,10 @@ pub(crate) async fn stored_proof_checked_on(
     txid: &str,
     merkle_path: &MerklePath,
 ) -> Result<bool> {
-    let Ok(root) = bsv_rs::Txid::from_hex(txid).and_then(|t| merkle_path.compute_root(Some(t)))
-    else {
+    let Some(root) = crate::txid_text::root_text(merkle_path, txid) else {
         return Ok(false);
     };
-    root_checked_on(conn, txid, merkle_path.block_height, &root.to_string()).await
+    root_checked_on(conn, txid, merkle_path.block_height, &root).await
 }
 
 /// What the one-time read check of an UNCHECKED stored proof found.
@@ -144,12 +143,11 @@ pub(crate) async fn check_unchecked_stored_proof_on(
     let Some(tracker) = tracker else {
         return Ok(ReadCheck::Undecided);
     };
-    let Ok(root) = bsv_rs::Txid::from_hex(txid).and_then(|t| merkle_path.compute_root(Some(t)))
-    else {
+    let Some(root) = crate::txid_text::root_text(merkle_path, txid) else {
         return Ok(ReadCheck::Undecided);
     };
     match tracker
-        .is_valid_root_for_height(&root.to_string(), merkle_path.block_height)
+        .is_valid_root_for_height(&root, merkle_path.block_height)
         .await
     {
         Ok(true) => {
@@ -157,8 +155,7 @@ pub(crate) async fn check_unchecked_stored_proof_on(
                 return Ok(ReadCheck::Confirmed);
             };
             let mut w = super::storage_sqlx::acquire_writer(writer).await?;
-            record_root_checked_on(&mut w, txid, merkle_path.block_height, &root.to_string())
-                .await?;
+            record_root_checked_on(&mut w, txid, merkle_path.block_height, &root).await?;
             tracing::info!(
                 txid = %txid,
                 height = merkle_path.block_height,

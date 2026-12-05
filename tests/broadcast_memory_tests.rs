@@ -1391,7 +1391,7 @@ mod storage_wiring {
             .unwrap()
             .to_string();
         let mut tracker = MockChainTracker::new(height + 1);
-        tracker.add_root(height, root.to_string());
+        tracker.add_root(height, root.clone());
         storage.set_chain_tracker(StdArc::new(tracker)).await;
 
         let outcome = storage

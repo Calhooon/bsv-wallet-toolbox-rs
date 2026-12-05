@@ -414,7 +414,7 @@ mod monitor_integration {
                 header: Some(bsv_wallet_toolbox_rs::BlockHeader {
                     version: 1,
                     previous_hash: "0".repeat(64),
-                    merkle_root: merkle_root.clone().to_string(),
+                    merkle_root: merkle_root.clone(),
                     time: 1_700_000_000,
                     bits: 486604799,
                     nonce: 12345,

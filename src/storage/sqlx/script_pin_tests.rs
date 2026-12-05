@@ -381,7 +381,7 @@ async fn verify_entries(
         .collect::<Vec<_>>();
     // The supplied order and duplicate entries kept for the reader.
     let mut writer = Writer::new();
-    write_rows_v2(&mut writer, &proofs, &entries);
+    write_rows_v2(&mut writer, proofs, entries);
     let tracker = FixtureTracker { roots, tip };
     verify_beef_spends(&writer.into_bytes(), &tracker.roots, &tracker, network).await
 }
@@ -748,8 +748,8 @@ mod scriptcode_654;
 /// sort (MIGRATION-0.9 row 7), so the reader's witnesses write the bytes.
 pub(super) fn write_rows_v2(
     writer: &mut bsv_rs::primitives::Writer,
-    bumps: &[bsv_rs::transaction::MerklePath],
-    rows: &[(bsv_rs::transaction::Transaction, Option<usize>)],
+    bumps: Vec<bsv_rs::transaction::MerklePath>,
+    rows: Vec<(bsv_rs::transaction::Transaction, Option<usize>)>,
 ) {
     writer.write_u32_le(bsv_rs::transaction::BEEF_V2);
     writer.write_var_int(bumps.len() as u64);
@@ -761,7 +761,7 @@ pub(super) fn write_rows_v2(
         match bump {
             Some(index) => {
                 writer.write_u8(1);
-                writer.write_var_int(*index as u64);
+                writer.write_var_int(index as u64);
             }
             None => {
                 writer.write_u8(0);
