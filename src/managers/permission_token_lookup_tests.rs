@@ -206,7 +206,10 @@ static SEEDS: AtomicU32 = AtomicU32::new(0);
 async fn store_token(wallet: &FullWallet, script: LockingScript, basket: &str, tags: &[String]) {
     let tag = SEEDS.fetch_add(1, Ordering::SeqCst);
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(format!("{tag:064x}"), 0xffff_ffff);
+    let mut input = TransactionInput::new(
+        bsv_rs::Txid::from_hex(&format!("{tag:064x}")).unwrap(),
+        0xffff_ffff,
+    );
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -216,7 +219,7 @@ async fn store_token(wallet: &FullWallet, script: LockingScript, basket: &str, t
     });
     let (txid, raw) = (tx.id(), tx.to_binary());
     let height = bsv_rs::block::ChainParams::mainnet().genesis_height + 1 + tag;
-    let bump = MerklePath::from_coinbase_txid(&txid, height);
+    let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
     let db = wallet.storage().writer();
     let user: i64 = sqlx::query_scalar("SELECT user_id FROM users")
         .fetch_one(db)
@@ -699,14 +702,14 @@ async fn a_key_only_or_no_checksig_token_does_not_answer_618() {
         let scene = scene().await;
         let wallet = &scene.counted.inner;
         let fields = strings(&[APP, &live().to_string(), BASKET]);
-        let mut chunks = token_script(wallet, &fields).await.chunks();
+        let mut chunks = token_script(wallet, &fields).await.chunks().to_vec();
         if shape == 0 {
             chunks.truncate(1);
         } else {
             chunks[1] = bsv_rs::script::ScriptChunk::new_opcode(0x51);
         }
         let tags = strings(&["originator app.example.com", "basket tickets"]);
-        let script = LockingScript::from_chunks(chunks);
+        let script = LockingScript::from_chunks(chunks.to_vec());
         store_token(wallet, script, "admin basket-access", &tags).await;
         assert!(basket_call(&scene).await.unwrap());
         assert_eq!(prompts(&scene), 1, "shape {shape}");

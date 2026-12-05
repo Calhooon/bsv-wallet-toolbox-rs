@@ -17,7 +17,7 @@ use bsv_rs::wallet::{Outpoint, WalletOutput};
 /// signature field: the BEEF of both, the child's txid.
 fn fanned_token(fan: u32, fields: usize) -> (Beef, String) {
     let mut parent = Transaction::new();
-    let mut funding = TransactionInput::new("11".repeat(32), 0);
+    let mut funding = TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
     funding.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     parent.inputs_mut().push(funding);
     let p2pkh = LockingScript::from_hex(&format!("76a914{}88ac", "22".repeat(20))).unwrap();
@@ -31,7 +31,8 @@ fn fanned_token(fan: u32, fields: usize) -> (Beef, String) {
     let parent_txid = parent.id();
     let mut child = Transaction::new();
     for vout in 0..fan {
-        let mut input = TransactionInput::new(parent_txid.clone(), vout);
+        let mut input =
+            TransactionInput::new(bsv_rs::Txid::from_hex(&parent_txid.clone()).unwrap(), vout);
         input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         child.inputs_mut().push(input);
     }
@@ -60,7 +61,7 @@ fn output(txid: &str) -> WalletOutput {
         custom_instructions: None,
         tags: None,
         outpoint: Outpoint {
-            txid: hex::decode(txid).unwrap().try_into().unwrap(),
+            txid: bsv_rs::Txid::from_hex(&txid).unwrap(),
             vout: 0,
         },
         labels: None,

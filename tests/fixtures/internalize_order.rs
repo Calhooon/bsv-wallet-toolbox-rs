@@ -49,7 +49,7 @@ async fn wallet(
 
 fn payment() -> InternalizeActionArgs {
     let mut parent = Transaction::new();
-    let mut input = TransactionInput::new("11".repeat(32), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     parent.inputs_mut().push(input);
     parent.outputs_mut().push(TransactionOutput {
@@ -58,7 +58,7 @@ fn payment() -> InternalizeActionArgs {
         change: false,
     });
     let mut child = Transaction::new();
-    let mut input = TransactionInput::new(parent.id(), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent.id()).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     child.inputs_mut().push(input);
     child.outputs_mut().push(TransactionOutput {
@@ -68,11 +68,16 @@ fn payment() -> InternalizeActionArgs {
     });
     let txid = child.id();
     let mut beef = Beef::new();
-    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(&parent.id(), 100_001));
+    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent.id()).unwrap(),
+        100_001,
+    ));
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_transaction(child);
     InternalizeActionArgs {
-        tx: beef.to_binary_atomic(&txid).unwrap(),
+        tx: beef
+            .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+            .unwrap(),
         outputs: vec![InternalizeOutput {
             output_index: 0,
             protocol: "wallet payment".into(),
@@ -192,7 +197,7 @@ async fn create_description_refused_before_input_script() {
     args.description = "x".into();
     args.inputs = Some(vec![CreateActionInput {
         outpoint: Outpoint {
-            txid: [0x11; 32],
+            txid: bsv_rs::Txid::from_display_bytes([0x11; 32]),
             vout: 0,
         },
         input_description: "create input witness".into(),
@@ -217,7 +222,7 @@ async fn create_input_script_refused_before_output() {
     let mut args = create_args(None);
     args.inputs = Some(vec![CreateActionInput {
         outpoint: Outpoint {
-            txid: [0x11; 32],
+            txid: bsv_rs::Txid::from_display_bytes([0x11; 32]),
             vout: 0,
         },
         input_description: "create input witness".into(),
@@ -247,7 +252,7 @@ async fn create_input_script_refused_before_output() {
 fn create_input(unlocking_script: Vec<u8>) -> CreateActionInput {
     CreateActionInput {
         outpoint: Outpoint {
-            txid: [0x11; 32],
+            txid: bsv_rs::Txid::from_display_bytes([0x11; 32]),
             vout: 0,
         },
         input_description: "create input witness".into(),

@@ -211,7 +211,7 @@ async fn assert_spender_requires_review(status: &str) {
                 let [review] = refusal.review_action_results.as_slice() else {
                     panic!("one review result: {refusal:?}");
                 };
-                assert_eq!(review.txid, [0; 32]);
+                assert_eq!(review.txid, Some(bsv_rs::Txid::from_display_bytes([0; 32])));
                 assert_eq!(
                     review.status,
                     bsv_rs::wallet::ReviewActionResultStatus::DoubleSpend
@@ -220,7 +220,7 @@ async fn assert_spender_requires_review(status: &str) {
                     review
                         .competing_txs
                         .as_deref()
-                        .map(|txs| txs.iter().map(hex::encode).collect::<Vec<_>>()),
+                        .map(|txs| txs.iter().map(|t| t.to_string()).collect::<Vec<_>>()),
                     Some(vec![competing_txid.clone()])
                 );
                 assert!(refusal.send_with_results.is_empty());
@@ -581,5 +581,5 @@ async fn test_caller_named_basket_input_is_marked_spent_by_and_listed() {
     assert_eq!(inputs.len(), 2, "every input from storage: {:?}", inputs);
     assert!(inputs
         .iter()
-        .any(|i| hex::encode(i.source_outpoint.txid) == head_txid));
+        .any(|i| i.source_outpoint.txid.to_string() == head_txid));
 }

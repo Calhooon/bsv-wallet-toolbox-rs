@@ -40,26 +40,27 @@ fn op_true_output(satoshis: u64) -> TransactionOutput {
 /// child spending A0's output `vout`.
 fn child_beef(vout: u32) -> Vec<u8> {
     let mut a0 = Transaction::new();
-    let mut input = TransactionInput::new("11".repeat(32), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     a0.inputs_mut().push(input);
     a0.outputs_mut()
         .extend([op_true_output(20_000), op_true_output(20_000)]);
     let a0_txid = a0.id();
     let mut child = Transaction::new();
-    let mut input = TransactionInput::new(a0_txid.clone(), vout);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&a0_txid.clone()).unwrap(), vout);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     child.inputs_mut().push(input);
     child.outputs_mut().push(op_true_output(9_999));
     let txid = child.id();
     let mut beef = Beef::new();
     let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
-        &a0_txid,
+        bsv_rs::Txid::from_hex(&a0_txid).unwrap(),
         ProtocolEra::MAINNET_GENESIS_HEIGHT + 100,
     ));
     beef.merge_raw_tx(a0.to_binary(), Some(bump)).unwrap();
     beef.merge_transaction(child);
-    beef.to_binary_atomic(&txid).unwrap()
+    beef.to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+        .unwrap()
 }
 
 fn insertion(tx: Vec<u8>, custom_instructions: String) -> InternalizeActionArgs {

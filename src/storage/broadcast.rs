@@ -308,7 +308,12 @@ pub fn validate_beef_for_broadcast(beef: &Beef, txid: &str) -> std::result::Resu
         let source_txid = input
             .source_txid
             .map(|t| t.to_string())
-            .or_else(|| input.source_transaction.as_ref().map(|_| "embedded".to_string()))
+            .or_else(|| {
+                input
+                    .source_transaction
+                    .as_ref()
+                    .map(|_| "embedded".to_string())
+            })
             .unwrap_or_else(|| "unknown".to_string());
 
         if source_txid == "unknown" {

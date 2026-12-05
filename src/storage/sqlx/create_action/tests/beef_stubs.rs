@@ -58,7 +58,10 @@ async fn l2_23_pin_i_internalize_refuses_stub_without_storing() {
         let result = super::super::internalize_action::internalize_action_internal(
             &s,
             user.user_id,
-            l2_23_args(stub.to_binary_atomic(&chain[1].1).unwrap()),
+            l2_23_args(
+                stub.to_binary_atomic(bsv_rs::Txid::from_hex(&chain[1].1).unwrap())
+                    .unwrap(),
+            ),
         )
         .await;
         let count: i64 = sqlx::query_scalar(
@@ -91,10 +94,11 @@ async fn l2_23_pin_ii_walk_recovers_the_proven_parent() {
     let (_, bytes, chain) = l2_23_assembly(true).await;
     let mut beef = Beef::from_binary(&bytes).unwrap();
     assert!(
-        beef.find_txid(&chain[0].1).is_some(),
+        beef.find_txid(bsv_rs::Txid::from_hex(&chain[0].1).unwrap())
+            .is_some(),
         "stored stub must not end the walk"
     );
-    assert_eq!(beef.bumps.len(), 1);
+    assert_eq!(beef.bumps().len(), 1);
     assert!(beef.verify_valid(true).valid);
 }
 
@@ -110,11 +114,14 @@ async fn l2_23_pin_iii_strict_round_trip_of_wallet_assembly() {
     s.set_chain_tracker(std::sync::Arc::new(L2MiningHeaders(t)))
         .await;
     let mut beef = Beef::from_binary(&bytes).unwrap();
-    beef.bumps[0].block_height = height;
+    beef.edit_bump(0, |b| b.block_height = height).unwrap();
     let result = super::super::internalize_action::internalize_action_internal(
         &s,
         user.user_id,
-        l2_23_args(beef.to_binary_atomic(&chain[2].1).unwrap()),
+        l2_23_args(
+            beef.to_binary_atomic(bsv_rs::Txid::from_hex(&chain[2].1).unwrap())
+                .unwrap(),
+        ),
     )
     .await;
     assert!(
@@ -123,7 +130,7 @@ async fn l2_23_pin_iii_strict_round_trip_of_wallet_assembly() {
     );
     assert!(result.unwrap().base.accepted);
     assert_eq!(
-        beef.bumps.len(),
+        beef.bumps().len(),
         1,
         "unmodified assembly must carry its anchor proof"
     );
@@ -170,6 +177,8 @@ async fn l2_23_final_bumpless_invalid_assembly_is_an_error() {
 async fn l2_23_walk_without_tracker_recovers_local_parent() {
     let (_, bytes, chain) = l2_23_assembly(false).await;
     let mut beef = Beef::from_binary(&bytes).unwrap();
-    assert!(beef.find_txid(&chain[0].1).is_some());
+    assert!(beef
+        .find_txid(bsv_rs::Txid::from_hex(&chain[0].1).unwrap())
+        .is_some());
     assert!(beef.verify_valid(true).valid);
 }

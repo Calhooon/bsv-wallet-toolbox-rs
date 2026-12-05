@@ -84,7 +84,7 @@ impl Normalizer {
                             .checked_add_signed(delta)
                             .context("canonical BEEF size")?,
                     );
-                    if beef.txs.iter().all(|tx| !tx.is_txid_only()) {
+                    if beef.txs().iter().all(|tx| !tx.is_txid_only()) {
                         beef.version = bsv_rs::transaction::BEEF_V1;
                         let length = beef.to_binary().unwrap().len();
                         self.beef_sizes.insert(
@@ -304,7 +304,7 @@ fn transaction(raw: &[u8]) -> Result<Value> {
     let tx = Transaction::from_binary(raw)?;
     anyhow::ensure!(tx.to_binary() == raw, "raw transaction does not round-trip");
     let inputs: Vec<_> = tx.inputs().iter().map(|input| json!({
-        "sourceTxid": input.source_txid, "vout": input.source_output_index,
+        "sourceTxid": input.source_txid.map(|t| t.to_string()), "vout": input.source_output_index,
         "sequence": input.sequence,
         "unlockingScript": input.unlocking_script.as_ref().map(|s| hex::encode(s.to_binary())).unwrap_or_default(),
     })).collect();
@@ -319,7 +319,7 @@ fn transaction(raw: &[u8]) -> Result<Value> {
 fn beef(raw: &[u8]) -> Result<Value> {
     let beef = Beef::from_binary(raw)?;
     let txs = beef
-        .txs
+        .txs()
         .iter()
         .map(|tx| {
             let body = if let Some(body) = tx.tx() {
@@ -327,12 +327,12 @@ fn beef(raw: &[u8]) -> Result<Value> {
             } else {
                 tx.raw_tx().map(transaction).transpose()?
             };
-            Ok(json!({"txid": tx.txid(), "bumpIndex": tx.bump_index(), "transaction": body}))
+            Ok(json!({"txid": tx.txid().to_string(), "bumpIndex": tx.bump_index(), "transaction": body}))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(
-        json!({"version": beef.version, "atomicTxid": beef.atomic_txid,
-        "bumps": beef.bumps.iter().map(merkle).collect::<Vec<_>>(), "transactions": txs}),
+        json!({"version": beef.version, "atomicTxid": beef.atomic_txid.map(|t| t.to_string()),
+        "bumps": beef.bumps().iter().map(merkle).collect::<Vec<_>>(), "transactions": txs}),
     )
 }
 
@@ -342,7 +342,7 @@ fn merkle(path: &MerklePath) -> Value {
         .iter()
         .map(|level| {
             level.iter().map(|leaf| json!({
-        "offset": leaf.offset, "hash": leaf.hash, "txid": leaf.txid, "duplicate": leaf.duplicate,
+        "offset": leaf.offset, "hash": leaf.hash().map(|h| h.to_string()), "txid": leaf.is_txid(), "duplicate": leaf.is_duplicate(),
     })).collect()
         })
         .collect();

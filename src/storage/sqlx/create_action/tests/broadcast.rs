@@ -56,7 +56,8 @@ async fn test_the_broadcast_rebuild_has_a_network_fallback() {
 
     // The fetched tx should be in the BEEF
     assert!(
-        beef.find_txid(&missing_txid).is_some(),
+        beef.find_txid(bsv_rs::Txid::from_hex(&missing_txid).unwrap())
+            .is_some(),
         "Network-fetched tx must be in the BEEF"
     );
 
@@ -97,7 +98,10 @@ async fn test_rebuild_beef_for_broadcast_with_proven_tx() {
     let txid = "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098";
 
     // Create a valid MerklePath for this tx and serialize it
-    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(txid, 100_000);
+    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(txid).unwrap(),
+        100_000,
+    );
     let merkle_path_bytes = bump.to_binary().unwrap();
 
     seed_proven_tx(&storage, txid, &raw_tx, &merkle_path_bytes).await;
@@ -109,12 +113,15 @@ async fn test_rebuild_beef_for_broadcast_with_proven_tx() {
 
     // The tx should be in the BEEF
     assert!(
-        beef.find_txid(txid).is_some(),
+        beef.find_txid(bsv_rs::Txid::from_hex(txid).unwrap())
+            .is_some(),
         "Rebuilt BEEF must contain the requested txid"
     );
 
     // The tx should have a bump (merkle proof)
-    let beef_tx = beef.find_txid(txid).unwrap();
+    let beef_tx = beef
+        .find_txid(bsv_rs::Txid::from_hex(txid).unwrap())
+        .unwrap();
     assert!(
         beef_tx.bump_index().is_some(),
         "Rebuilt BEEF tx should have a merkle proof (bump_index)"
@@ -134,7 +141,7 @@ async fn test_rebuild_beef_for_broadcast_empty_txids() {
         .unwrap();
 
     assert!(
-        beef.txs.is_empty(),
+        beef.txs().is_empty(),
         "Empty input txids should produce an empty BEEF"
     );
 }
@@ -201,15 +208,17 @@ async fn replay_input_beef_case() {
     let valid = beef.verify_valid(true).valid;
     println!(
         "replay: valid={valid} {} tx(s), {} bump(s), {} bytes",
-        beef.txs.len(),
-        beef.bumps.len(),
+        beef.txs().len(),
+        beef.bumps().len(),
         beef.to_binary().unwrap().len()
     );
     if !valid {
         panic!("{}", describe_invalid_beef(&mut beef, &roots));
     }
     for root in &roots {
-        let tx = beef.find_txid(root).expect("every root is carried");
+        let tx = beef
+            .find_txid(bsv_rs::Txid::from_hex(root).unwrap())
+            .expect("every root is carried");
         assert!(
             tx.bump_index().is_some() || tx.raw_tx().is_some(),
             "root {root} is proven or carried whole"
@@ -335,7 +344,7 @@ async fn test_the_broadcast_rebuild_fetches_a_missing_proof_and_stores_it_throug
     let kept = beef_txids(&beef);
     assert_eq!(kept.len(), 1, "only the proven parent is needed");
     assert!(kept.contains(&chain[1].1));
-    assert_eq!(beef.bumps.len(), 1, "carrying the freshly fetched BUMP");
+    assert_eq!(beef.bumps().len(), 1, "carrying the freshly fetched BUMP");
     assert!(
         !kept.contains(&chain[0].1),
         "the parent's stored ancestry is dropped once it is proven"
@@ -368,7 +377,8 @@ async fn test_the_broadcast_rebuild_fetches_a_missing_proof_and_stores_it_throug
 /// proven ancestor dragged its own parents in.
 fn beef_diag_report(label: &str, beef: &mut Beef, roots: &[String], elapsed_ms: u128) {
     let bytes = beef.to_binary().unwrap();
-    let all: std::collections::HashSet<String> = beef.txs.iter().map(|t| t.txid()).collect();
+    let all: std::collections::HashSet<String> =
+        beef.txs().iter().map(|t| t.txid().to_string()).collect();
 
     let mut with_bump = 0usize;
     let mut txid_only = 0usize;
@@ -378,7 +388,7 @@ fn beef_diag_report(label: &str, beef: &mut Beef, roots: &[String], elapsed_ms: 
     // the BEEF unless some other unproven tx needs them.
     let mut needed_by_unproven: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    for tx in &mut beef.txs {
+    for tx in beef.txs() {
         if tx.bump_index().is_some() || tx.is_txid_only() {
             continue;
         }
@@ -394,7 +404,7 @@ fn beef_diag_report(label: &str, beef: &mut Beef, roots: &[String], elapsed_ms: 
     // A root is always legitimately present: it is an input being spent.
     let root_set: std::collections::HashSet<&String> = roots.iter().collect();
 
-    for tx in &mut beef.txs {
+    for tx in beef.txs() {
         if tx.is_txid_only() {
             txid_only += 1;
             continue;
@@ -403,7 +413,7 @@ fn beef_diag_report(label: &str, beef: &mut Beef, roots: &[String], elapsed_ms: 
             continue;
         }
         with_bump += 1;
-        let txid = tx.txid();
+        let txid = tx.txid().to_string();
         let raw = match tx.raw_tx().map(|r| r.to_vec()) {
             Some(r) => r,
             None => continue,
@@ -429,10 +439,10 @@ fn beef_diag_report(label: &str, beef: &mut Beef, roots: &[String], elapsed_ms: 
     for r in roots {
         println!("                     {}", r);
     }
-    println!("  transactions     : {}", beef.txs.len());
+    println!("  transactions     : {}", beef.txs().len());
     println!("  with BUMP        : {}", with_bump);
     println!("  txid-only        : {}", txid_only);
-    println!("  bumps            : {}", beef.bumps.len());
+    println!("  bumps            : {}", beef.bumps().len());
     println!(
         "  total bytes      : {} ({} KB)",
         bytes.len(),

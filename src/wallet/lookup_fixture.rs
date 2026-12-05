@@ -60,7 +60,10 @@ pub(crate) async fn revealed(
     .unwrap();
     // Signed again over a revocation outpoint, which issuance leaves unset.
     let mut signed = master.certificate;
-    signed.set_revocation_outpoint(Some(Outpoint::new([0xaa; 32], 0)));
+    signed.set_revocation_outpoint(Some(Outpoint::new(
+        bsv_rs::Txid::from_display_bytes([0xaa; 32]),
+        0,
+    )));
     signed.set_signature(None);
     signed.sign(certifier).unwrap();
     let names: Vec<String> = plain.keys().cloned().collect();
@@ -86,12 +89,12 @@ pub(crate) async fn revealed(
     OverlayCertificate {
         type_id: certificate.certificate_type,
         serial_number: certificate.serial_number,
-        subject: certificate.subject.to_hex(),
-        certifier: certificate.certifier.to_hex(),
-        revocation_outpoint: certificate.revocation_outpoint.map(|o| o.to_string()),
-        signature: certificate.signature.map(hex::encode),
-        fields: certificate.fields,
-        keyring,
+        subject: certificate.subject,
+        certifier: certificate.certifier,
+        revocation_outpoint: Some(certificate.revocation_outpoint),
+        signature: Some(certificate.signature),
+        fields: certificate.fields.into_iter().collect(),
+        keyring: keyring.into_iter().collect(),
         decrypted_fields: IndexMap::new(),
     }
 }
@@ -138,7 +141,7 @@ pub(crate) const HEIGHT: u32 = 800_000;
 /// A transaction spending a coin outside any BEEF, its output 0 `script`.
 pub(crate) fn transaction(script: LockingScript) -> Transaction {
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new("11".repeat(32), 0);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
     input.set_unlocking_script(UnlockingScript::new());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -158,8 +161,11 @@ pub(crate) fn proven(tx: &Transaction, height: u32) -> Vec<u8> {
 /// `tx` alone in a BEEF, proven at `height` at its block's `offset`, 0 or 1.
 pub(crate) fn proven_at(tx: &Transaction, height: u32, offset: u64) -> Vec<u8> {
     let mut leaves = vec![
-        MerklePathLeaf::new_txid(offset, tx.id()),
-        MerklePathLeaf::new(offset ^ 1, "22".repeat(32)),
+        MerklePathLeaf::new_txid(offset, bsv_rs::Txid::from_hex(&tx.id()).unwrap()),
+        MerklePathLeaf::new(
+            offset ^ 1,
+            bsv_rs::transaction::MerkleHash::from_hex(&"22".repeat(32)).unwrap(),
+        ),
     ];
     leaves.sort_by_key(|leaf| leaf.offset);
     let bump = MerklePath::new(height, vec![leaves]).unwrap();
@@ -178,10 +184,5 @@ pub(crate) fn beef(script: LockingScript) -> Vec<u8> {
 /// subject `revealed` issued it to, in a BEEF at output 0.
 pub(crate) fn published(record: &OverlayCertificate) -> OutputListItem {
     let subject = subjects().lock().unwrap()[&record.subject].clone();
-    OutputListItem {
-        beef: beef(token(&subject, record_json(record))),
-        output_index: 0,
-        context: None,
-        txid: None,
-    }
+    OutputListItem::new(beef(token(&subject, record_json(record))), 0)
 }

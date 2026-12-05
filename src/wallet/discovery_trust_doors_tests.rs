@@ -180,7 +180,7 @@ impl OverlayLookupResolver for RecordingResolver {
 
 fn attribute_args(attributes: IndexMap<String, String>) -> DiscoverByAttributesArgs {
     DiscoverByAttributesArgs {
-        attributes,
+        attributes: attributes.into_iter().collect(),
         limit: None,
         offset: None,
         seek_permission: None,
@@ -489,7 +489,7 @@ async fn discovery_identity_and_attributes_share_sorted_keys_and_trust() {
     assert_eq!(identity.total_certificates, 2);
     let attributes = IndexMap::from([("name".into(), "Alice".into())]);
     let attribute_args = DiscoverByAttributesArgs {
-        attributes: attributes.clone(),
+        attributes: attributes.clone().into_iter().collect(),
         limit: Some(1),
         offset: Some(1),
         seek_permission: None,

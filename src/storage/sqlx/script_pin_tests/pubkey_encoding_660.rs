@@ -33,7 +33,7 @@ const ERAS: [u32; 2] = [
 async fn door(lock: &str, unlock: &str, version: u32, height: u32) -> crate::Result<()> {
     let (mut parent, mut child) = payment(lock);
     parent.set_version(version);
-    child.inputs_mut()[0].source_txid = Some(parent.id());
+    child.inputs_mut()[0].source_txid = Some(bsv_rs::Txid::from_hex(&parent.id()).unwrap());
     child.set_version(version);
     child.inputs_mut()[0].unlocking_script = Some(UnlockingScript::from_hex(unlock).unwrap());
     verify_at_height(parent, child, height).await

@@ -124,7 +124,7 @@ struct Seen {
     req: String,
     broadcast_rows: Vec<(String, String)>,
     balance: u64,
-    listed_outputs: u32,
+    listed_outputs: u64,
     listed_action: String,
 }
 
@@ -184,7 +184,7 @@ async fn seen(wallet: &TestWallet, txid: &str) -> Seen {
     let listed_action = actions
         .actions
         .iter()
-        .find(|a| hex::encode(a.txid) == txid)
+        .find(|a| a.txid.to_string() == txid)
         .map_or_else(|| "absent".to_string(), |a| format!("{:?}", a.status));
     Seen {
         tx,
@@ -446,7 +446,7 @@ async fn own_change_of_a_sending_action_is_still_counted() {
         .create_action(sent, Some(ORIGIN))
         .await
         .expect("a broadcast no instance answered is not an error");
-    let own = hex::encode(made.txid.expect("the txid"));
+    let own = made.txid.expect("the txid").to_string();
     let (status, change): (String, i64) = sqlx::query_as(
         "SELECT t.status, COALESCE(SUM(o.satoshis), 0) FROM transactions t \
          JOIN outputs o ON o.transaction_id = t.transaction_id \

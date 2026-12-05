@@ -139,12 +139,7 @@ fn outpoints_of(txid: &str, raw_tx: &[u8]) -> Vec<(String, u32)> {
 pub(crate) fn inputs_of(tx: &bsv_rs::transaction::Transaction) -> Vec<(String, u32)> {
     tx.inputs()
         .iter()
-        .filter_map(|i| {
-            Some((
-                i.get_source_txid().ok()?.to_string(),
-                i.source_output_index,
-            ))
-        })
+        .filter_map(|i| Some((i.get_source_txid().ok()?.to_string(), i.source_output_index)))
         .collect()
 }
 
@@ -355,17 +350,26 @@ impl StorageSqlx {
         let Ok(bump) = bsv_rs::transaction::MerklePath::from_binary(path) else {
             return RootAnswer::Gone;
         };
-        let Ok(root) = bsv_rs::Txid::from_hex(competitor).and_then(|t| bump.compute_root(Some(t))) else {
+        let Ok(root) = bsv_rs::Txid::from_hex(competitor).and_then(|t| bump.compute_root(Some(t)))
+        else {
             return RootAnswer::Gone;
         };
         if bump.block_height != height {
             return RootAnswer::Gone;
         }
         let answer = match self.get_chain_tracker().await {
-            Some(tracker) => tracker.is_valid_root_for_height(&root.to_string(), height).await,
+            Some(tracker) => {
+                tracker
+                    .is_valid_root_for_height(&root.to_string(), height)
+                    .await
+            }
             None => match self.get_services() {
                 Ok(services) => match services.get_chain_tracker().await {
-                    Ok(tracker) => tracker.is_valid_root_for_height(&root.to_string(), height).await,
+                    Ok(tracker) => {
+                        tracker
+                            .is_valid_root_for_height(&root.to_string(), height)
+                            .await
+                    }
                     Err(_) => return RootAnswer::Unanswered,
                 },
                 Err(_) => return RootAnswer::Unanswered,

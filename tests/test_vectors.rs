@@ -327,7 +327,10 @@ mod create_action_validation {
             description: "test transaction".to_string(),
             input_beef: None,
             inputs: Some(vec![CreateActionInput {
-                outpoint: Outpoint { txid, vout: 0 },
+                outpoint: Outpoint {
+                    txid: bsv_rs::Txid::from_display_bytes(txid),
+                    vout: 0,
+                },
                 input_description: "test input".to_string(),
                 unlocking_script: None,
                 unlocking_script_length: None,
@@ -362,7 +365,10 @@ mod create_action_validation {
             description: "test transaction".to_string(),
             input_beef: None,
             inputs: Some(vec![CreateActionInput {
-                outpoint: Outpoint { txid, vout: 0 },
+                outpoint: Outpoint {
+                    txid: bsv_rs::Txid::from_display_bytes(txid),
+                    vout: 0,
+                },
                 input_description: "test input".to_string(),
                 unlocking_script: Some(vec![0x00]), // 1 byte
                 unlocking_script_length: Some(2),   // says 2
@@ -395,14 +401,20 @@ mod create_action_validation {
             input_beef: None,
             inputs: Some(vec![
                 CreateActionInput {
-                    outpoint: Outpoint { txid, vout: 0 },
+                    outpoint: Outpoint {
+                        txid: bsv_rs::Txid::from_display_bytes(txid),
+                        vout: 0,
+                    },
                     input_description: "input 1".to_string(),
                     unlocking_script: Some(vec![0x00]),
                     unlocking_script_length: None,
                     sequence_number: None,
                 },
                 CreateActionInput {
-                    outpoint: Outpoint { txid, vout: 0 },
+                    outpoint: Outpoint {
+                        txid: bsv_rs::Txid::from_display_bytes(txid),
+                        vout: 0,
+                    },
                     input_description: "input 2".to_string(),
                     unlocking_script: Some(vec![0x00]),
                     unlocking_script_length: None,
@@ -444,7 +456,16 @@ mod create_action_validation {
             labels: None,
             options: Some(CreateActionOptions {
                 no_send: Some(true),
-                no_send_change: Some(vec![Outpoint { txid, vout: 0 }, Outpoint { txid, vout: 0 }]),
+                no_send_change: Some(vec![
+                    Outpoint {
+                        txid: bsv_rs::Txid::from_display_bytes(txid),
+                        vout: 0,
+                    },
+                    Outpoint {
+                        txid: bsv_rs::Txid::from_display_bytes(txid),
+                        vout: 0,
+                    },
+                ]),
                 sign_and_process: None,
                 accept_delayed_broadcast: None,
                 trust_self: None,
@@ -1584,7 +1605,10 @@ mod merkle_path {
 
             if level == 0 {
                 // Level 0 contains the txid and its sibling
-                let txid_leaf = MerklePathLeaf::new_txid(current_offset, txid.to_string());
+                let txid_leaf = MerklePathLeaf::new_txid(
+                    current_offset,
+                    bsv_rs::Txid::from_hex(&txid.to_string()).unwrap(),
+                );
                 leaves.push(txid_leaf);
             }
 
@@ -1604,7 +1628,10 @@ mod merkle_path {
                 if node.len() != 64 || hex::decode(node).is_err() {
                     return Err("invalid node hash".to_string());
                 }
-                let sibling_leaf = MerklePathLeaf::new(sibling_offset, node.clone());
+                let sibling_leaf = MerklePathLeaf::new(
+                    sibling_offset,
+                    bsv_rs::transaction::MerkleHash::from_hex(&node.clone()).unwrap(),
+                );
                 leaves.push(sibling_leaf);
             }
 
@@ -1735,7 +1762,7 @@ mod merkle_path {
 
         // Verify the first level has a duplicate leaf
         let first_level = &merkle_path.path[0];
-        let has_duplicate = first_level.iter().any(|leaf| leaf.duplicate);
+        let has_duplicate = first_level.iter().any(|leaf| leaf.is_duplicate());
         assert!(
             has_duplicate,
             "First level should contain a duplicate marker leaf"
@@ -1843,8 +1870,9 @@ mod merkle_path {
 
         // compute_root should succeed and return a 64-char hex string
         let root = merkle_path
-            .compute_root(Some(txid))
-            .expect("compute_root should succeed");
+            .compute_root(Some(bsv_rs::Txid::from_hex(txid).unwrap()))
+            .expect("compute_root should succeed")
+            .to_string();
         assert_eq!(root.len(), 64, "Merkle root should be 64 hex chars");
         assert!(
             hex::decode(&root).is_ok(),
@@ -1874,8 +1902,9 @@ mod merkle_path {
         let merkle_path = tsc_proof_to_merkle_path(txid, 0, &nodes, block_height).unwrap();
 
         let root = merkle_path
-            .compute_root(Some(txid))
-            .expect("compute_root with duplicate should succeed");
+            .compute_root(Some(bsv_rs::Txid::from_hex(txid).unwrap()))
+            .expect("compute_root with duplicate should succeed")
+            .to_string();
         assert_eq!(root.len(), 64, "Merkle root should be 64 hex chars");
     }
 

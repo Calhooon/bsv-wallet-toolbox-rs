@@ -54,11 +54,12 @@ pub async fn seed_coins(
             1,
             vec![TransactionInput {
                 source_transaction: None,
-                source_txid: Some("00".repeat(32)),
+                source_txid: Some(bsv_rs::Txid::from_hex(&"00".repeat(32)).unwrap()),
                 source_output_index: 0xffff_ffff,
                 unlocking_script: Some(UnlockingScript::from_hex("00").unwrap()),
                 unlocking_script_template: None,
                 sequence: 0xffff_ffff,
+                ..Default::default()
             }],
             vec![TransactionOutput {
                 satoshis: Some(u64::try_from(satoshis).unwrap()),
@@ -69,7 +70,8 @@ pub async fn seed_coins(
         );
         let parent_txid = parent.id();
         let now = chrono::Utc::now();
-        let bump = MerklePath::from_coinbase_txid(&parent_txid, height);
+        let bump =
+            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent_txid).unwrap(), height);
         sqlx::query(
             "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, \
              raw_tx, created_at, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)",

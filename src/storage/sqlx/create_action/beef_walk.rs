@@ -1,4 +1,3 @@
-use crate::txid_text::BeefText;
 use super::beef_graph::{
     compact_stored_beef, merge_beef_linked, merge_proof_for, prune_beef_to_roots,
     validate_stored_beef,
@@ -10,6 +9,7 @@ use super::broadcast::{
 };
 use super::StorageSqlx;
 use crate::error::{Error, Result};
+use crate::txid_text::BeefText;
 use bsv_rs::transaction::{Beef, ChainTracker, MerklePath};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use std::collections::HashSet;
@@ -58,7 +58,8 @@ pub(in crate::storage::sqlx) async fn stored_bump_refuted(
     let Some(tracker) = chain_tracker else {
         return false;
     };
-    let Ok(root) = bsv_rs::Txid::from_hex(txid).and_then(|t| merkle_path.compute_root(Some(t))) else {
+    let Ok(root) = bsv_rs::Txid::from_hex(txid).and_then(|t| merkle_path.compute_root(Some(t)))
+    else {
         return false;
     };
     matches!(
@@ -114,7 +115,11 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
         // Of two BUMPs holding the txid the LAST is the proof, as the
         // reference's index answers (ts-stack@edf6e03 `Beef.ts:576-585`) and
         // bsv-rs's merge takes it since 0.9.0-beta.7 (#732, #765).
-        if let Some(bump_idx) = beef.bumps().iter().rposition(|b| crate::txid_text::path_contains(b, &txid)) {
+        if let Some(bump_idx) = beef
+            .bumps()
+            .iter()
+            .rposition(|b| crate::txid_text::path_contains(b, &txid))
+        {
             if let Some(id) = crate::txid_text::txid_of(&txid) {
                 let _ = beef.edit_bump(bump_idx, |b| b.contains_and_mark(id));
             }

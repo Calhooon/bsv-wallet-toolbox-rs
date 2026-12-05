@@ -1101,7 +1101,7 @@ mod tests {
         use bsv_rs::script::{LockingScript, UnlockingScript};
         use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
         let mut tx = Transaction::new();
-        let mut input = TransactionInput::new(OUT.to_string(), 0);
+        let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&OUT.to_string()).unwrap(), 0);
         input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         tx.inputs_mut().push(input);
         tx.outputs_mut().push(TransactionOutput {

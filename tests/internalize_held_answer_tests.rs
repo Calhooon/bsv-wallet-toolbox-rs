@@ -125,10 +125,19 @@ async fn history(wallet: &TestWallet, txid: &str) -> String {
 /// review result with `status`, the message opening with the sentence.
 fn assert_held(refusal: &ReviewActionsRefusal, txid: &str, status: Review) {
     let bytes = hex::decode(txid).unwrap();
-    assert_eq!(refusal.txid.map(|t| t.to_vec()), Some(bytes.clone()));
+    assert_eq!(
+        refusal.txid.map(|t| t.to_display_bytes().to_vec()),
+        Some(bytes.clone())
+    );
     assert_eq!(refusal.send_with_results.len(), 1);
     assert_eq!(refusal.send_with_results[0].status, Send::Sending);
-    assert_eq!(refusal.send_with_results[0].txid.to_vec(), bytes);
+    assert_eq!(
+        refusal.send_with_results[0]
+            .txid
+            .to_display_bytes()
+            .to_vec(),
+        bytes
+    );
     assert_eq!(refusal.review_action_results.len(), 1);
     assert_eq!(refusal.review_action_results[0].status, status);
     assert!(refusal.message.starts_with(SENTENCE), "{}", refusal.message);
@@ -191,7 +200,7 @@ async fn internalize_every_door_said_no_names_each_reason_and_the_competitor_sti
         r.review_action_results[0]
             .competing_txs
             .as_ref()
-            .map(|c| c.iter().map(hex::encode).collect::<Vec<_>>()),
+            .map(|c| c.iter().map(|t| t.to_string()).collect::<Vec<_>>()),
         Some(vec![RIVAL.to_string()])
     );
     for words in [
@@ -464,7 +473,7 @@ async fn after_the_refusal_the_held_rows_read_as_held_and_a_repeat_answers_today
     let status = actions
         .actions
         .iter()
-        .find(|a| hex::encode(a.txid) == txid)
+        .find(|a| a.txid.to_string() == txid)
         .map(|a| format!("{:?}", a.status));
     println!(
         "after the refusal: tx {} listed {listed} balance {balance} offered {offered:?} listActions {status:?}",

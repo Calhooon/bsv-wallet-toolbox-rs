@@ -163,7 +163,10 @@ async fn a_fetched_checked_proof_completes_a_failed_row() {
         .await
         .unwrap();
     println!("fetched: {got:?} {history}");
-    assert!(beef.find_txid(&a).and_then(|t| t.bump_index()).is_some());
+    assert!(beef
+        .find_txid(bsv_rs::Txid::from_hex(&a).unwrap())
+        .and_then(|t| t.bump_index())
+        .is_some());
     assert_eq!(got, ("completed".to_string(), (false, Some(action)), true));
     assert_eq!(req_state(&s, &a).await.unwrap().0, "completed");
     assert!(history.contains("provenOverFailed"));
@@ -185,7 +188,10 @@ async fn a_completion_that_fails_rolls_the_fetched_proof_back() {
     let beef = walk(&s, &a, None).await;
     let got = reading(&s, &a, coin, own).await;
     println!("rolled back: {got:?}");
-    assert!(beef.find_txid(&a).and_then(|t| t.bump_index()).is_none());
+    assert!(beef
+        .find_txid(bsv_rs::Txid::from_hex(&a).unwrap())
+        .and_then(|t| t.bump_index())
+        .is_none());
     assert_eq!(got, before);
     assert!(proven_row(&s, &a).await.is_none());
     assert_eq!(req_state(&s, &a).await.unwrap().0, "unmined");

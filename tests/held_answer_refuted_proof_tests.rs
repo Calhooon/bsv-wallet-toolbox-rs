@@ -114,7 +114,8 @@ async fn pair(cause: Cause, other_live: bool, linked: bool) -> Cell {
     } else {
         None
     };
-    let path = MerklePath::from_coinbase_txid(&f.txid, PROVEN_HEIGHT);
+    let path =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&f.txid).unwrap(), PROVEN_HEIGHT);
     let ptx = sqlx::query(
         "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
          VALUES (?, ?, 0, ?, ?, ?, ?)",
@@ -122,7 +123,11 @@ async fn pair(cause: Cause, other_live: bool, linked: bool) -> Cell {
     .bind(&f.txid)
     .bind(PROVEN_HEIGHT)
     .bind("bb".repeat(32))
-    .bind(path.compute_root(Some(&f.txid)).unwrap())
+    .bind(
+        path.compute_root(Some(bsv_rs::Txid::from_hex(&f.txid).unwrap()))
+            .unwrap()
+            .to_string(),
+    )
     .bind(path.to_binary().unwrap())
     .bind(&parts.raw)
     .execute(store.writer())

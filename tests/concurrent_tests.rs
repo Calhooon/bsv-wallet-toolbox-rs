@@ -550,7 +550,7 @@ mod concurrent {
         spend
             .inputs_mut()
             .push(bsv_rs::transaction::TransactionInput::new(
-                fund_txid.clone(),
+                bsv_rs::Txid::from_hex(&fund_txid.clone()).unwrap(),
                 0,
             ));
         let txid = spend.id();

@@ -35,7 +35,8 @@ async fn resolve_known_txid_only_entries(
 ) -> Result<(Beef, Vec<String>)> {
     // With no txid-only entry the split keeps a clone of the whole BEEF;
     // under `a8-beef-bytes` (#556) the caller's is kept, no body copied.
-    if super::beef_verification::a8_beef_bytes() && !user_beef.txs().iter().any(BeefTx::is_txid_only)
+    if super::beef_verification::a8_beef_bytes()
+        && !user_beef.txs().iter().any(BeefTx::is_txid_only)
     {
         return Ok((user_beef, Vec::new()));
     }
@@ -62,7 +63,11 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
         return Ok((user_beef.clone(), Vec::new()));
     }
 
-    let txids: Vec<String> = user_beef.txs().iter().map(|tx| tx.txid().to_string()).collect();
+    let txids: Vec<String> = user_beef
+        .txs()
+        .iter()
+        .map(|tx| tx.txid().to_string())
+        .collect();
     let needed = needed_by_roots(user_beef, &txids, roots);
 
     let mut kept = Beef::with_version(user_beef.version);

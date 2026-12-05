@@ -254,12 +254,13 @@ fn action_last(beef: &mut Beef, txid: &str) {
 mod tests {
     use super::action_last;
     use bsv_rs::script::{LockingScript, UnlockingScript};
-    use bsv_rs::transaction::{Beef, BeefTx, Transaction, TransactionInput, TransactionOutput};
+    use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
 
     /// A transaction spending `source`'s output 0, paying one output.
     fn spending(source: &str) -> Transaction {
         let mut tx = Transaction::new();
-        let mut input = TransactionInput::new(source.to_string(), 0);
+        let mut input =
+            TransactionInput::new(bsv_rs::Txid::from_hex(&source.to_string()).unwrap(), 0);
         input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
         tx.inputs_mut().push(input);
         tx.outputs_mut().push(TransactionOutput {
@@ -280,7 +281,7 @@ mod tests {
         beef.merge_raw_tx(action.to_binary(), None).unwrap();
         beef.merge_raw_tx(payment.to_binary(), None).unwrap();
         action_last(&mut beef, &action.id());
-        let order: Vec<String> = beef.txs.iter().map(BeefTx::txid).collect();
+        let order: Vec<String> = beef.txs().iter().map(|t| t.txid().to_string()).collect();
         assert_eq!(order, vec![payment.id(), action.id()]);
     }
 
@@ -293,7 +294,7 @@ mod tests {
         beef.merge_raw_tx(action.to_binary(), None).unwrap();
         beef.merge_raw_tx(payment.to_binary(), None).unwrap();
         action_last(&mut beef, &action.id());
-        let order: Vec<String> = beef.txs.iter().map(BeefTx::txid).collect();
+        let order: Vec<String> = beef.txs().iter().map(|t| t.txid().to_string()).collect();
         assert_eq!(order, vec![action.id(), payment.id()]);
     }
 }

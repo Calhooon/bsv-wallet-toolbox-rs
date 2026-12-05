@@ -102,10 +102,11 @@ async fn create_pre_check_holds_for_the_proofs_want_of_headers() {
 /// root is wrong for the chain, or with `root` the right one.
 fn proven_only(root: bool) -> (Transaction, Beef, MockChainTracker) {
     let proven = spend(&"11".repeat(32), "00", 10_000, "51");
-    let bump = MerklePath::from_coinbase_txid(&proven.id(), HEIGHT);
+    let bump =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&proven.id()).unwrap(), HEIGHT);
     let mut tracker = MockChainTracker::new(HEIGHT + 6);
     if root {
-        tracker.add_root(HEIGHT, bump.compute_root(None).unwrap());
+        tracker.add_root(HEIGHT, bump.compute_root(None).unwrap().to_string());
     }
     let mut beef = Beef::new();
     let index = beef.merge_bump(bump);
@@ -225,7 +226,7 @@ async fn create_reads_a_caller_root_against_the_services_header_service() {
     let (_server, storage, user_id) = services_only(&"c".repeat(64)).await;
     let created = create_on(&storage, user_id, &proven, &mut beef).await;
     assert_wrong_root(&storage, created).await;
-    let root = beef.bumps[0].compute_root(None).unwrap();
+    let root = beef.bumps()[0].compute_root(None).unwrap().to_string();
     let (_server, storage, user_id) = services_only(&root).await;
     create_on(&storage, user_id, &proven, &mut beef)
         .await

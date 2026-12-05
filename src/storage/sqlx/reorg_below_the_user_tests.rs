@@ -483,13 +483,17 @@ async fn ruling_7c_step_6_the_beef_carries_the_stale_ancestor_as_bytes() {
         rebuild_beef_for_broadcast(&mut conn, s.writer(), std::slice::from_ref(&f.t), Some(&s))
             .await
             .unwrap();
-    let t = beef.find_txid(&f.t).expect("T rides in the BEEF");
+    let t = beef
+        .find_txid(bsv_rs::Txid::from_hex(&f.t).unwrap())
+        .expect("T rides in the BEEF");
     assert!(t.bump_index().is_none(), "T as bytes, no BUMP");
     assert_eq!(t.raw_tx().map(<[u8]>::to_vec), Some(f.t_raw.clone()));
-    let parent = beef.find_txid(COINBASE_TXID).expect("F is walked");
+    let parent = beef
+        .find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
+        .expect("F is walked");
     assert!(parent.bump_index().is_some(), "F with its path at 100");
     assert!(
-        beef.bumps.iter().all(|b| b.block_height != H),
+        beef.bumps().iter().all(|b| b.block_height != H),
         "never A1's path"
     );
 
@@ -508,8 +512,12 @@ async fn ruling_7c_step_6_the_beef_carries_the_stale_ancestor_as_bytes() {
     )
     .await
     .unwrap();
-    assert!(beef.find_txid(&f.t).unwrap().bump_index().is_none());
-    assert!(beef.bumps.iter().all(|b| b.block_height != H));
+    assert!(beef
+        .find_txid(bsv_rs::Txid::from_hex(&f.t).unwrap())
+        .unwrap()
+        .bump_index()
+        .is_none());
+    assert!(beef.bumps().iter().all(|b| b.block_height != H));
     drop(conn);
     assert!(
         proven_row(&s, &f.t).await.is_some(),
@@ -530,9 +538,14 @@ async fn ruling_7c_control_a_kept_root_merges_the_stored_path() {
         rebuild_beef_for_broadcast(&mut conn, s.writer(), std::slice::from_ref(&f.t), Some(&s))
             .await
             .unwrap();
-    assert!(beef.find_txid(&f.t).unwrap().bump_index().is_some());
+    assert!(beef
+        .find_txid(bsv_rs::Txid::from_hex(&f.t).unwrap())
+        .unwrap()
+        .bump_index()
+        .is_some());
     assert!(
-        beef.find_txid(COINBASE_TXID).is_none(),
+        beef.find_txid(bsv_rs::Txid::from_hex(COINBASE_TXID).unwrap())
+            .is_none(),
         "the path ends the walk"
     );
 }

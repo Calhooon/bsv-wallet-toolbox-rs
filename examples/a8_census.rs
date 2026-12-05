@@ -68,13 +68,9 @@ impl ChainTracker for CensusRoots {
         &self,
     ) -> Result<Option<bsv_rs::transaction::beef_stream::ChainTip>, ChainTrackerError> {
         #[allow(deprecated)]
-        let tip = bsv_rs::transaction::beef_stream::ChainTip {
-            height: BEEF_HEIGHT,
-            median_time_past: 1_700_000_000,
-            genesis_height: bsv_rs::block::ChainParams::mainnet().genesis_height,
-            csv_height: 419_328,
-            next_block_time: None,
-        };
+        let tip = bsv_rs::transaction::beef_stream::ChainTip::new(BEEF_HEIGHT, 1_700_000_000)
+            .with_genesis_height(bsv_rs::block::ChainParams::mainnet().genesis_height)
+            .with_csv_height(419_328);
         Ok(Some(tip))
     }
 }
@@ -93,9 +89,10 @@ fn big_beef(bytes: usize) -> (Vec<u8>, String, String) {
     let parent_id = parent.id();
 
     let mut child = Transaction::new();
-    child
-        .inputs_mut()
-        .push(TransactionInput::new(parent_id.clone(), 0));
+    child.inputs_mut().push(TransactionInput::new(
+        bsv_rs::Txid::from_hex(&parent_id.clone()).unwrap(),
+        0,
+    ));
     child.outputs_mut().push(TransactionOutput {
         satoshis: Some(10_000),
         locking_script: LockingScript::from_binary(&lock).expect("lock"),
@@ -123,10 +120,15 @@ fn big_beef(bytes: usize) -> (Vec<u8>, String, String) {
     let child_id = child.id();
 
     let mut beef = Beef::new();
-    let index = beef.merge_bump(MerklePath::from_coinbase_txid(&parent_id, BEEF_HEIGHT));
+    let index = beef.merge_bump(MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent_id).unwrap(),
+        BEEF_HEIGHT,
+    ));
     beef.merge_raw_tx(parent.to_binary(), Some(index)).unwrap();
     beef.merge_raw_tx(child.to_binary(), None).unwrap();
-    let atomic = beef.to_binary_atomic(&child_id).expect("atomic");
+    let atomic = beef
+        .to_binary_atomic(bsv_rs::Txid::from_hex(&child_id).unwrap())
+        .expect("atomic");
     (atomic, child_id, parent_id)
 }
 
@@ -156,7 +158,7 @@ fn create_from_beef(beef: &[u8], child_id: &str) -> CreateActionArgs {
         description: "census caller beef".into(),
         input_beef: Some(beef.to_vec()),
         inputs: Some(vec![CreateActionInput {
-            outpoint: Outpoint::new(txid, 0),
+            outpoint: Outpoint::new(bsv_rs::Txid::from_display_bytes(txid), 0),
             input_description: "census caller input".into(),
             unlocking_script: None,
             unlocking_script_length: Some(108),

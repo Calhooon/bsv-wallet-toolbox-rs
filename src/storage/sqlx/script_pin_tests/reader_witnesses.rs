@@ -13,7 +13,7 @@ use bsv_rs::primitives::bsv::sighash::{parse_transaction, TxSighashCache};
 use bsv_rs::primitives::Writer;
 use bsv_rs::script::{ProtocolEra, ScriptResource, Spend, TxSpendParams, UnlockingScript, Word};
 use bsv_rs::transaction::beef_stream::SpendRefusal;
-use bsv_rs::transaction::{Beef, BeefTx, Transaction};
+use bsv_rs::transaction::Transaction;
 use std::sync::Arc;
 
 const HEIGHT: u32 = ProtocolEra::MAINNET_CHRONICLE_HEIGHT;
@@ -25,18 +25,12 @@ fn atomic(
     txs: Vec<(Transaction, Option<usize>)>,
     parent: &Transaction,
 ) -> Vec<u8> {
-    let mut beef = Beef::new();
-    beef.merge_bump(proof(parent, HEIGHT));
-    beef.txs = txs
-        .into_iter()
-        .map(|(tx, bump)| BeefTx::from_tx(tx, bump))
-        .collect();
     let mut writer = Writer::new();
     writer.write_u32_le(0x0101_0101);
     let mut id = hex::decode(subject.id()).unwrap();
     id.reverse();
     writer.write_bytes(&id);
-    beef.to_writer(&mut writer).unwrap();
+    super::write_rows_v2(&mut writer, &[proof(parent, HEIGHT)], &txs);
     writer.into_bytes()
 }
 

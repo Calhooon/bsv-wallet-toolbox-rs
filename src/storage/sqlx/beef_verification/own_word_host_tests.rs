@@ -98,7 +98,7 @@ fn three_inputs() -> (Transaction, Transaction) {
     *parent.outputs_mut() = vec![parent.outputs()[0].clone(); 3];
     let mut child = spend(&parent, 0, Some(&[]));
     for vout in 1..3 {
-        let mut input = TransactionInput::new(parent.id(), vout);
+        let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent.id()).unwrap(), vout);
         input.unlocking_script = Some(UnlockingScript::from_binary(&[]).unwrap());
         child.inputs_mut().push(input);
     }
@@ -315,9 +315,10 @@ fn proven_frame(
     child: &Transaction,
 ) -> (Beef, bsv_rs::transaction::MockChainTracker) {
     use bsv_rs::transaction::{MerklePath, MockChainTracker};
-    let bump = MerklePath::from_coinbase_txid(&parent.id(), GENESIS);
+    let bump =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent.id()).unwrap(), GENESIS);
     let mut tracker = MockChainTracker::new(tip().height);
-    tracker.add_root(GENESIS, bump.compute_root(None).unwrap());
+    tracker.add_root(GENESIS, bump.compute_root(None).unwrap().to_string());
     let mut beef = Beef::new();
     let index = beef.merge_bump(bump);
     beef.merge_raw_tx(parent.to_binary(), Some(index)).unwrap();
@@ -356,7 +357,7 @@ async fn host_storage_internalize_refuses_before_writes_through_a_clone() {
     let (child, mut beef, tracker) = proven_beef();
     storage.set_chain_tracker(Arc::new(tracker)).await;
     let args = serde_json::from_value(serde_json::json!({
-        "tx": beef.to_binary_atomic(&child.id()).unwrap(),
+        "tx": beef.to_binary_atomic(bsv_rs::Txid::from_hex(&child.id()).unwrap()).unwrap(),
         "description": "host verifier fixture",
         "outputs": [{"outputIndex": 0, "protocol": "basket insertion",
             "insertionRemittance": {"basket": "host-test"}}]
@@ -383,7 +384,8 @@ async fn host_live_pass_preserves_value_refusals() {
     let (mut child, mut beef, tracker) = proven_beef();
     child.outputs_mut()[0].satoshis = Some(SATOSHIS + 1);
     // Only the proven source and this overspending child belong in the frame.
-    beef.txs.pop();
+    let last = beef.txs().last().map(|t| t.txid());
+    beef.retain_txs(|t| Some(t.txid()) != last);
     beef.merge_raw_tx(child.to_binary(), None).unwrap();
     let roots = beef_roots(&beef);
     let error = super::super::super::verify_beef_spends_with_verifier(
@@ -405,10 +407,11 @@ async fn host_live_pass_preserves_value_refusals() {
 }
 
 fn beef_roots(beef: &Beef) -> Vec<(u64, Hash32)> {
-    beef.bumps
+    beef.bumps()
         .iter()
         .map(|bump| {
-            let root = bsv_rs::primitives::from_hex(&bump.compute_root(None).unwrap()).unwrap();
+            let root = bsv_rs::primitives::from_hex(&bump.compute_root(None).unwrap().to_string())
+                .unwrap();
             let mut wire: [u8; 32] = root.try_into().unwrap();
             wire.reverse();
             (u64::from(bump.block_height), wire)

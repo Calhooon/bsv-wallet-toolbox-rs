@@ -148,7 +148,8 @@ async fn scene(verifier: Arc<dyn SpendVerifier>, count: usize) -> Scene {
         .await
         .unwrap();
     let mut parent = Transaction::new();
-    let mut input = TransactionInput::new("00".repeat(32), u32::MAX);
+    let mut input =
+        TransactionInput::new(bsv_rs::Txid::from_hex(&"00".repeat(32)).unwrap(), u32::MAX);
     input.unlocking_script = Some(UnlockingScript::from_binary(&[0]).unwrap());
     parent.inputs_mut().push(input);
     *parent.outputs_mut() = vec![
@@ -164,7 +165,7 @@ async fn scene(verifier: Arc<dyn SpendVerifier>, count: usize) -> Scene {
     let now = chrono::Utc::now();
     sqlx::query("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)")
         .bind(&txid).bind(HEIGHT).bind("aa".repeat(32)).bind(&txid)
-        .bind(MerklePath::from_coinbase_txid(&txid, HEIGHT).to_binary().unwrap()).bind(&raw).bind(now).bind(now)
+        .bind(MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), HEIGHT).to_binary().unwrap()).bind(&raw).bind(now).bind(now)
         .execute(storage.writer()).await.unwrap();
     let id = sqlx::query("INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, lock_time, description, txid, raw_tx, created_at, updated_at) VALUES (?, 'completed', 'funding', 0, ?, 1, 0, 'funding', ?, ?, ?, ?)")
         .bind(user.user_id).bind(i64::try_from(SATOSHIS * u64::try_from(count).unwrap()).unwrap()).bind(&txid).bind(&raw).bind(now).bind(now)
@@ -382,7 +383,7 @@ async fn sign_action_host_refusal_keeps_unsigned_action() {
 fn caller_input(scene: &Scene, script: Option<Vec<u8>>) -> CreateActionInput {
     CreateActionInput {
         outpoint: Outpoint {
-            txid: hex::decode(scene.parent.id()).unwrap().try_into().unwrap(),
+            txid: bsv_rs::Txid::from_hex(&scene.parent.id()).unwrap(),
             vout: 0,
         },
         unlocking_script_length: script.is_none().then_some(110),
@@ -394,9 +395,10 @@ fn caller_input(scene: &Scene, script: Option<Vec<u8>>) -> CreateActionInput {
 
 fn caller_script(scene: &Scene, bad: bool) -> Vec<u8> {
     let mut draft = Transaction::new();
-    draft
-        .inputs_mut()
-        .push(TransactionInput::new(scene.parent.id(), 0));
+    draft.inputs_mut().push(TransactionInput::new(
+        bsv_rs::Txid::from_hex(&scene.parent.id()).unwrap(),
+        0,
+    ));
     let lock = Script::from_binary(&scene.parent.outputs()[0].locking_script.to_binary()).unwrap();
     let mut script = P2PKH::unlock(&scene.key, SignOutputs::None, true)
         .sign(&SigningContext::new(&draft.to_binary(), 0, SATOSHIS, &lock))
@@ -561,9 +563,10 @@ async fn create_caller_input_beef_uses_host_before_signing() {
     let host = Arc::new(RecordingVerifier::new(false, None));
     let scene = scene(host.clone(), 1).await;
     let mut child = Transaction::new();
-    child
-        .inputs_mut()
-        .push(TransactionInput::new(scene.parent.id(), 0));
+    child.inputs_mut().push(TransactionInput::new(
+        bsv_rs::Txid::from_hex(&scene.parent.id()).unwrap(),
+        0,
+    ));
     child.outputs_mut().push(TransactionOutput {
         satoshis: Some(SATOSHIS - 1_000),
         locking_script: scene.parent.outputs()[0].locking_script.clone(),
@@ -577,7 +580,10 @@ async fn create_caller_input_beef_uses_host_before_signing() {
     );
     interpreter(&scene, &child.to_binary()).unwrap();
     let mut beef = Beef::new();
-    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(&scene.parent.id(), HEIGHT));
+    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&scene.parent.id()).unwrap(),
+        HEIGHT,
+    ));
     beef.merge_raw_tx(scene.parent.to_binary(), Some(bump))
         .unwrap();
     beef.merge_raw_tx(child.to_binary(), None).unwrap();
@@ -585,7 +591,7 @@ async fn create_caller_input_beef_uses_host_before_signing() {
     args.input_beef = Some(beef.to_binary().unwrap());
     args.inputs = Some(vec![CreateActionInput {
         outpoint: Outpoint {
-            txid: hex::decode(child.id()).unwrap().try_into().unwrap(),
+            txid: bsv_rs::Txid::from_hex(&child.id()).unwrap(),
             vout: 0,
         },
         unlocking_script: None,

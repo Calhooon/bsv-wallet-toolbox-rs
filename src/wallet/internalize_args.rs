@@ -357,7 +357,7 @@ mod tests {
     fn payment() -> Vec<u8> {
         let transaction = |outpoint: String| {
             let mut tx = Transaction::new();
-            let mut input = TransactionInput::new(outpoint, 0);
+            let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&outpoint).unwrap(), 0);
             input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
             tx.inputs_mut().push(input);
             tx.outputs_mut().push(TransactionOutput {
@@ -372,10 +372,14 @@ mod tests {
         let txid = child.id();
         let mut beef = Beef::new();
         // Height unjudged: `validate_internalize_action_args` refuses before any script.
-        let bump = beef.merge_bump(MerklePath::from_coinbase_txid(&parent.id(), 100_001));
+        let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
+            bsv_rs::Txid::from_hex(&parent.id()).unwrap(),
+            100_001,
+        ));
         beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
         beef.merge_transaction(child);
-        beef.to_binary_atomic(&txid).unwrap()
+        beef.to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+            .unwrap()
     }
 
     /// The pairing `Wallet::internalize_action` relies on: one answer per

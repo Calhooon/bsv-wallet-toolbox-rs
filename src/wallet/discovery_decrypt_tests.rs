@@ -29,7 +29,9 @@ async fn record(serial: u8, name: &str) -> OverlayCertificate {
 
 fn by_name(name: &str) -> DiscoverByAttributesArgs {
     DiscoverByAttributesArgs {
-        attributes: IndexMap::from([("name".to_string(), name.to_string())]),
+        attributes: IndexMap::from([("name".to_string(), name.to_string())])
+            .into_iter()
+            .collect(),
         limit: None,
         offset: None,
         seek_permission: None,

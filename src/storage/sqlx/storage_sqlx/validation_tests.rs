@@ -63,7 +63,8 @@ mod tests {
         // Build the parent tx (proven, coinbase-like)
         let parent_raw = MINIMAL_TX_BYTES.to_vec();
         let parent_txid = test_compute_txid(&parent_raw);
-        let parent_bump = MerklePath::from_coinbase_txid(&parent_txid, height);
+        let parent_bump =
+            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent_txid).unwrap(), height);
 
         // Build a child tx that spends the parent
         let parent_txid_bytes = bsv_rs::primitives::from_hex(&parent_txid).unwrap();
@@ -106,7 +107,7 @@ mod tests {
         let height = 800_000u32;
         let raw_tx = MINIMAL_TX_BYTES.to_vec();
         let txid = test_compute_txid(&raw_tx);
-        let bump = MerklePath::from_coinbase_txid(&txid, height);
+        let bump = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height);
 
         let mut beef = Beef::new();
         let bump_index = beef.merge_bump(bump);

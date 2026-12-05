@@ -132,8 +132,11 @@ async fn internalize_against_header(
 /// The proof's height and root in the fixture's BEEF.
 fn proof(bytes: &[u8]) -> (u32, String) {
     let beef = Beef::from_binary(bytes).unwrap();
-    let bump = &beef.bumps[0];
-    (bump.block_height, bump.compute_root(None).unwrap())
+    let bump = &beef.bumps()[0];
+    (
+        bump.block_height,
+        bump.compute_root(None).unwrap().to_string(),
+    )
 }
 
 fn proof_height(bytes: &[u8]) -> u32 {

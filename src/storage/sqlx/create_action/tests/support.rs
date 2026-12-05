@@ -119,12 +119,10 @@ pub(super) fn build_test_beef_with_bump(height: u32, _fake_root: &str) -> (Vec<u
     let mut beef = Beef::new();
     let mp = MerklePath {
         block_height: height,
-        path: vec![vec![bsv_rs::transaction::MerklePathLeaf {
-            offset: 0,
-            hash: Some(txid.to_string()),
-            txid: true,
-            duplicate: false,
-        }]],
+        path: vec![vec![bsv_rs::transaction::MerklePathLeaf::new_txid(
+            0,
+            bsv_rs::Txid::from_hex(txid).unwrap(),
+        )]],
     };
     let bump_idx = beef.merge_bump(mp);
     beef.merge_raw_tx(raw_tx, Some(bump_idx)).unwrap();
@@ -487,12 +485,10 @@ pub(super) fn txid_of(raw: &[u8]) -> String {
 pub(super) fn synth_bump(height: u32, txid: &str) -> MerklePath {
     MerklePath {
         block_height: height,
-        path: vec![vec![bsv_rs::transaction::MerklePathLeaf {
-            offset: 0,
-            hash: Some(txid.to_string()),
-            txid: true,
-            duplicate: false,
-        }]],
+        path: vec![vec![bsv_rs::transaction::MerklePathLeaf::new_txid(
+            0,
+            bsv_rs::Txid::from_hex(txid).unwrap(),
+        )]],
     }
 }
 
@@ -511,7 +507,7 @@ pub(super) fn synth_chain(n: usize) -> Vec<(Vec<u8>, String)> {
 }
 
 pub(super) fn beef_txids(beef: &Beef) -> HashSet<String> {
-    beef.txs.iter().map(|t| t.txid()).collect()
+    beef.txs().iter().map(|t| t.txid().to_string()).collect()
 }
 
 pub(super) async fn seed_proven_chain_tx(
@@ -674,7 +670,7 @@ pub(super) fn linked_in_memory_entry() -> (Beef, [String; 3]) {
     c.inputs_mut()[0].source_transaction = Some(Box::new(b));
     let u = synth_chain(1).pop().unwrap();
     let mut beef = Beef::new();
-    beef.txs.push(bsv_rs::transaction::BeefTx::from_tx(c, None));
+    beef.merge_raw_tx(c.to_binary(), None).unwrap();
     beef.merge_raw_tx(u.0, None).unwrap();
     (beef, [chain[1].1.clone(), chain[2].1.clone(), u.1])
 }

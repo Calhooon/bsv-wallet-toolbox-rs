@@ -157,14 +157,14 @@ fn create_args() -> CreateActionArgs {
             sign_and_process: Some(true),
             accept_delayed_broadcast: Some(true),
             trust_self: Some(TrustSelf::Known),
-            known_txids: Some(vec![[0x22; 32]]),
+            known_txids: Some(vec![bsv_rs::Txid::from_display_bytes([0x22; 32])]),
             return_txid_only: Some(true),
             no_send: Some(true),
             no_send_change: Some(vec![Outpoint {
-                txid: [0x22; 32],
+                txid: bsv_rs::Txid::from_display_bytes([0x22; 32]),
                 vout: 1,
             }]),
-            send_with: Some(vec![[0x22; 32]]),
+            send_with: Some(vec![bsv_rs::Txid::from_display_bytes([0x22; 32])]),
             randomize_outputs: Some(false),
         }),
     }
@@ -468,7 +468,7 @@ wire!(relinquish_output, "relinquishOutput", |c: StorageClient<
         RelinquishOutputArgs {
             basket: "basket".into(),
             output: Outpoint {
-                txid: [0x22; 32],
+                txid: bsv_rs::Txid::from_display_bytes([0x22; 32]),
                 vout: 1,
             },
         },

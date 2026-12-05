@@ -73,15 +73,17 @@ async fn walk_into(
 
 fn describe_shape(beef: &Beef) -> String {
     let mut out = String::new();
-    for (i, b) in beef.bumps.iter().enumerate() {
+    for (i, b) in beef.bumps().iter().enumerate() {
         let leaves: Vec<String> = b.path[0]
             .iter()
             .map(|l| {
                 format!(
                     "{}@{}{}",
-                    l.hash.as_deref().map(|h| &h[..8]).unwrap_or("dup"),
+                    l.hash()
+                        .map(|h| h.to_string()[..8].to_string())
+                        .unwrap_or_else(|| "dup".to_string()),
                     l.offset,
-                    if l.txid { "(txid)" } else { "" }
+                    if l.is_txid() { "(txid)" } else { "" }
                 )
             })
             .collect();
@@ -91,10 +93,10 @@ fn describe_shape(beef: &Beef) -> String {
             leaves.join(",")
         ));
     }
-    for tx in &beef.txs {
+    for tx in beef.txs() {
         out.push_str(&format!(
             "tx {} bump {:?}; ",
-            &tx.txid()[..8],
+            &tx.txid().to_string()[..8],
             tx.bump_index()
         ));
     }
@@ -117,23 +119,30 @@ pub(super) fn siblings() -> Siblings {
     let b = txid_of(&b_raw);
     let t_raw = child_spending(&b);
     let t = txid_of(&t_raw);
-    let root = path_flagging(&a, &b, &a).compute_root(Some(&a)).unwrap();
+    let root = path_flagging(&a, &b, &a)
+        .compute_root(Some(bsv_rs::Txid::from_hex(&a).unwrap()))
+        .unwrap()
+        .to_string();
     Siblings {
         a: (a_raw, a),
         b: (b_raw, b),
         t: (t_raw, t),
-        root,
+        root: root.to_string(),
     }
 }
 
 /// The block's two-leaf path with only `flagged`'s leaf marked as a txid,
 /// written in the provider's order (offset 1 first), as the soak row was.
 pub(super) fn path_flagging(a: &str, b: &str, flagged: &str) -> MerklePath {
-    let leaf = |offset: u64, hash: &str| MerklePathLeaf {
-        offset,
-        hash: Some(hash.to_string()),
-        txid: hash == flagged,
-        duplicate: false,
+    let leaf = |offset: u64, hash: &str| {
+        if hash == flagged {
+            MerklePathLeaf::new_txid(offset, bsv_rs::Txid::from_hex(hash).unwrap())
+        } else {
+            MerklePathLeaf::new(
+                offset,
+                bsv_rs::transaction::MerkleHash::from_hex(hash).unwrap(),
+            )
+        }
     };
     MerklePath {
         block_height: HEIGHT,
@@ -143,10 +152,10 @@ pub(super) fn path_flagging(a: &str, b: &str, flagged: &str) -> MerklePath {
 
 /// Whether `txid`'s level-0 leaf is flagged in some bump of `beef`.
 pub(super) fn leaf_flagged(beef: &Beef, txid: &str) -> bool {
-    beef.bumps.iter().any(|b| {
+    beef.bumps().iter().any(|b| {
         b.path[0]
             .iter()
-            .any(|l| l.txid && l.hash.as_deref() == Some(txid))
+            .any(|l| l.is_txid() && l.hash().is_some_and(|h| h == txid))
     })
 }
 
@@ -201,12 +210,13 @@ async fn the_walk_flags_the_leaf_of_a_stored_proof_flagged_for_its_sibling() {
     let tracker = tracker_with(&[(HEIGHT, &x.root)]);
     let roots = vec![x.b.1.clone()];
     let mut beef = walk_and_prune(&s, &roots, Some(&tracker)).await;
-    assert_eq!(beef.txs.len(), 1, "b alone: its proof stops the walk");
+    assert_eq!(beef.txs().len(), 1, "b alone: its proof stops the walk");
     let walked = describe_shape(&beef);
     let flagged = leaf_flagged(&beef, &x.b.1);
     let mut next = as_next_input_beef(&mut beef);
     assert_eq!(
-        next.find_txid(&x.b.1).and_then(|t| t.bump_index()),
+        next.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+            .and_then(|t| t.bump_index()),
         Some(0),
         "the link survives the bytes and the next merge: walk [{walked}] next [{}]",
         describe_shape(&next)
@@ -241,7 +251,7 @@ async fn compaction_flags_the_leaf_it_links() {
     .unwrap();
     assert!(
         stored
-            .find_txid(&x.b.1)
+            .find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
             .and_then(|t| t.bump_index())
             .is_some(),
         "compaction attaches b's stored proof"
@@ -253,7 +263,7 @@ async fn compaction_flags_the_leaf_it_links() {
     );
     let next = as_next_input_beef(&mut stored);
     assert!(
-        next.find_txid(&x.b.1)
+        next.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
             .and_then(|t| t.bump_index())
             .is_some(),
         "the link survives the next merge: {}",
@@ -269,7 +279,7 @@ fn two_bumps_for_one_block_merge_without_losing_a_flag() {
         for flagged in order {
             beef.merge_bump(path_flagging(&x.a.1, &x.b.1, flagged));
         }
-        assert_eq!(beef.bumps.len(), 1, "one block, one bump");
+        assert_eq!(beef.bumps().len(), 1, "one block, one bump");
         assert!(
             leaf_flagged(&beef, &x.a.1) && leaf_flagged(&beef, &x.b.1),
             "both flags kept: {}",
@@ -354,7 +364,10 @@ async fn replay_p0_1d_soak_walk() {
             beef.to_binary().unwrap() == stored
         );
         let mut next = as_next_input_beef(&mut beef);
-        let linked = next.find_txid(&root).and_then(|t| t.bump_index()).is_some();
+        let linked = next
+            .find_txid(bsv_rs::Txid::from_hex(&root).unwrap())
+            .and_then(|t| t.bump_index())
+            .is_some();
         let valid = next.verify_valid(true).valid;
         // `describe_invalid_beef` writes the bytes to /tmp; the owner's
         // wallet state is not copied, so the sorter is asked directly.
@@ -429,7 +442,7 @@ async fn the_monitors_compaction_stores_the_leaf_flagged() {
     let mut after = Beef::from_binary(&after).unwrap();
     let next = as_next_input_beef(&mut after);
     assert!(
-        next.find_txid(&x.b.1)
+        next.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
             .and_then(|t| t.bump_index())
             .is_some(),
         "the stored link survives the next merge: {}",
@@ -450,11 +463,15 @@ async fn the_monitors_compaction_stores_the_leaf_flagged() {
 /// A second block's path holding `b` at offset 0 beside another leaf, at
 /// `HEIGHT + 1` (a reorg's second proof of one txid).
 fn second_proof_of(b: &str) -> MerklePath {
-    let leaf = |offset: u64, hash: String, txid: bool| MerklePathLeaf {
-        offset,
-        hash: Some(hash),
-        txid,
-        duplicate: false,
+    let leaf = |offset: u64, hash: String, txid: bool| {
+        if txid {
+            MerklePathLeaf::new_txid(offset, bsv_rs::Txid::from_hex(&hash).unwrap())
+        } else {
+            MerklePathLeaf::new(
+                offset,
+                bsv_rs::transaction::MerkleHash::from_hex(&hash).unwrap(),
+            )
+        }
     };
     MerklePath {
         block_height: HEIGHT + 1,
@@ -475,13 +492,18 @@ async fn the_walk_links_a_txid_two_bumps_hold_to_the_last_732() {
     let mut beef = Beef::new();
     beef.merge_bump(path_flagging(&x.a.1, &x.b.1, &x.a.1));
     beef.merge_bump(second_proof_of(&x.b.1));
-    assert_eq!(beef.bumps.len(), 2, "two blocks, two BUMPs");
+    assert_eq!(beef.bumps().len(), 2, "two blocks, two BUMPs");
     walk_into(&s, &mut beef, std::slice::from_ref(&x.b.1), None).await;
     let linked = beef
-        .find_txid(&x.b.1)
+        .find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
         .and_then(bsv_rs::transaction::BeefTx::bump_index);
     assert_eq!(linked, Some(1), "b's proof is the last BUMP holding it");
-    assert_eq!(beef.find_bump(&x.b.1).unwrap().block_height, HEIGHT + 1);
+    assert_eq!(
+        beef.find_bump(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+            .unwrap()
+            .block_height,
+        HEIGHT + 1
+    );
 }
 
 /// The carried-txid linker, on an entry no merge linked (the bytes a
@@ -494,20 +516,33 @@ fn the_linker_takes_the_last_bump_holding_a_txid_765() {
     beef.merge_bump(path_flagging(&x.a.1, &x.b.1, &x.a.1));
     beef.merge_bump(second_proof_of(&x.b.1));
     beef.merge_raw_tx(x.b.0.clone(), None).unwrap();
-    for tx in &mut beef.txs {
-        tx.set_bump_index(None);
+    for txid in beef.txs().iter().map(|tx| tx.txid()).collect::<Vec<_>>() {
+        beef.set_bump_index(txid, None).unwrap();
     }
-    for bump in &mut beef.bumps {
-        for leaf in &mut bump.path[0] {
-            leaf.txid = leaf.hash.as_deref() == Some(x.a.1.as_str());
-        }
+    for i in 0..beef.bumps().len() {
+        beef.edit_bump(i, |bump| {
+            for leaf in &mut bump.path[0] {
+                let hash = leaf.hash().unwrap();
+                *leaf = if hash == x.a.1.as_str() {
+                    MerklePathLeaf::new_txid(leaf.offset, bsv_rs::Txid::from_hex(&x.a.1).unwrap())
+                } else {
+                    MerklePathLeaf::new(leaf.offset, hash)
+                };
+            }
+        })
+        .unwrap();
     }
     link_txids_carried_by_bumps(&mut beef);
-    assert_eq!(beef.find_txid(&x.b.1).unwrap().bump_index(), Some(1));
+    assert_eq!(
+        beef.find_txid(bsv_rs::Txid::from_hex(&x.b.1).unwrap())
+            .unwrap()
+            .bump_index(),
+        Some(1)
+    );
     let flagged = |i: usize| {
-        beef.bumps[i].path[0]
+        beef.bumps()[i].path[0]
             .iter()
-            .any(|l| l.txid && l.hash.as_deref() == Some(x.b.1.as_str()))
+            .any(|l| l.is_txid() && l.hash().is_some_and(|h| h == x.b.1.as_str()))
     };
     assert!(
         flagged(1) && !flagged(0),

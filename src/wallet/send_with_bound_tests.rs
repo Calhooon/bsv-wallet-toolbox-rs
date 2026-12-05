@@ -14,13 +14,13 @@ const REFERENCE: &str = "bWlzc2luZw==";
 const BOUND_TEXT: &str =
     "Validation error: The sendWith parameter must be an array of at most 1000 items";
 
-fn txid(i: usize) -> [u8; 32] {
+fn txid(i: usize) -> bsv_rs::Txid {
     let mut txid = [0u8; 32];
     txid[..8].copy_from_slice(&(i as u64).to_le_bytes());
-    txid
+    bsv_rs::Txid::from_display_bytes(txid)
 }
 
-fn sign_request(send_with: Vec<[u8; 32]>) -> SignActionArgs {
+fn sign_request(send_with: Vec<bsv_rs::Txid>) -> SignActionArgs {
     SignActionArgs {
         reference: REFERENCE.to_string(),
         spends: HashMap::new(),
@@ -33,7 +33,7 @@ fn sign_request(send_with: Vec<[u8; 32]>) -> SignActionArgs {
     }
 }
 
-async fn refusal(send_with: Vec<[u8; 32]>) -> (WalletRefusalClass, String) {
+async fn refusal(send_with: Vec<bsv_rs::Txid>) -> (WalletRefusalClass, String) {
     let (_dir, wallet) = wallet().await;
     let before = store_snapshot(&wallet).await;
     let error = wallet

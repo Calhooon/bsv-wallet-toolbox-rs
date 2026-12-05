@@ -51,7 +51,9 @@ async fn competitor_proof_meets_our_header(
 ) -> Option<(Vec<u8>, u32, String, i64)> {
     let bytes = hex::decode(merkle_path_hex).ok()?;
     let bump = MerklePath::from_binary(&bytes).ok()?;
-    let root = bsv_rs::Txid::from_hex(competitor).and_then(|t| bump.compute_root(Some(t))).ok()?;
+    let root = bsv_rs::Txid::from_hex(competitor)
+        .and_then(|t| bump.compute_root(Some(t)))
+        .ok()?;
     let checked = bump.block_height <= gate
         && matches!(
             tracker

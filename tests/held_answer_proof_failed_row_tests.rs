@@ -91,7 +91,10 @@ async fn proved(cause: Cause) -> Proved {
         .execute(store.writer())
         .await
         .unwrap();
-    let path = MerklePath::from_coinbase_txid(&fixture.txid, PROVEN_HEIGHT);
+    let path = MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&fixture.txid).unwrap(),
+        PROVEN_HEIGHT,
+    );
     let outcome = store
         .ingest_merkle_proof(
             &fixture.txid,

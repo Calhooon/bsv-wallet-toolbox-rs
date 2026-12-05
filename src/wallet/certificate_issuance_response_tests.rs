@@ -115,7 +115,7 @@ async fn response_run(
     mutate: impl Fn(&mut Value) + Send + Sync + 'static,
 ) -> (Result<WalletCertificate>, Value) {
     let fields = IndexMap::from([("city".to_string(), "Paris".to_string())]);
-    let outpoint = Outpoint::new([0; 32], 0);
+    let outpoint = Outpoint::new(bsv_rs::Txid::from_display_bytes([0; 32]), 0);
     response_run_with(observer, cert_type, nonce, fields, outpoint, mutate).await
 }
 
@@ -168,7 +168,7 @@ async fn response_run_with(
         }).expect(1).create_async().await;
     let mut acquisition = args(certifier(), server.url());
     acquisition.certificate_type = cert_type;
-    acquisition.fields = fields;
+    acquisition.fields = fields.into_iter().collect();
     let fixture_url = acquisition.certifier_url.take().unwrap();
     acquisition.certifier_url = Some("https://issuer.example".to_string());
     let result = ISSUANCE_TEST_URL
@@ -481,7 +481,7 @@ async fn empty_master_keyring_is_refused_before_storage() {
         BASE64.encode([7; 32]),
         vec![5; 32],
         IndexMap::new(),
-        Outpoint::new([0; 32], 0),
+        Outpoint::new(bsv_rs::Txid::from_display_bytes([0; 32]), 0),
         |_| {},
     )
     .await;
@@ -600,10 +600,22 @@ async fn false_server_nonce_result_is_ignored_as_in_reference() {
 async fn outpoint_grammar_is_to_binary_grammar() {
     let txid = [0xab; 32];
     for (signed, text) in [
-        (Outpoint::new([0; 32], 0), "unparsable".to_string()),
-        (Outpoint::new(txid, 7), format!("{}.07", "AB".repeat(32))),
-        (Outpoint::new(txid, 0), format!("{}.", "ab".repeat(32))),
-        (Outpoint::new(txid, 0), format!("{}.0.0", "ab".repeat(32))),
+        (
+            Outpoint::new(bsv_rs::Txid::from_display_bytes([0; 32]), 0),
+            "unparsable".to_string(),
+        ),
+        (
+            Outpoint::new(bsv_rs::Txid::from_display_bytes(txid), 7),
+            format!("{}.07", "AB".repeat(32)),
+        ),
+        (
+            Outpoint::new(bsv_rs::Txid::from_display_bytes(txid), 0),
+            format!("{}.", "ab".repeat(32)),
+        ),
+        (
+            Outpoint::new(bsv_rs::Txid::from_display_bytes(txid), 0),
+            format!("{}.0.0", "ab".repeat(32)),
+        ),
     ] {
         let (result, _) = response_run_with(
             &ObservedWallet::default(),
@@ -626,7 +638,7 @@ async fn outpoint_grammar_is_to_binary_grammar() {
             BASE64.encode([7; 32]),
             vec![5; 32],
             IndexMap::from([("city".to_string(), "Paris".to_string())]),
-            Outpoint::new(txid, vout),
+            Outpoint::new(bsv_rs::Txid::from_display_bytes(txid), vout),
             {
                 let text = text.clone();
                 move |r| r["certificate"]["revocationOutpoint"] = json!(text)
@@ -640,7 +652,7 @@ async fn outpoint_grammar_is_to_binary_grammar() {
     let hex: String = hex::encode((0u8..32).collect::<Vec<u8>>());
     for (text, vout) in [(hex.clone(), 0), (format!("{hex}.7"), 7)] {
         let outpoint = parse_revocation_outpoint(&text).unwrap();
-        assert_eq!(hex::encode(outpoint.txid), hex);
+        assert_eq!(outpoint.txid.to_string(), hex);
         assert_eq!(outpoint.vout, vout);
     }
 }

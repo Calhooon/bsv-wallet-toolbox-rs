@@ -42,7 +42,8 @@ fn judge(child: &Transaction, parent: &Transaction, proven: Option<u32>) -> Resu
 
 fn source(lock: &[u8]) -> Transaction {
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(format!("{:064x}", 7), 0);
+    let mut input =
+        TransactionInput::new(bsv_rs::Txid::from_hex(&format!("{:064x}", 7)).unwrap(), 0);
     input.unlocking_script = Some(UnlockingScript::from_binary(&[0x51]).unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -55,7 +56,7 @@ fn source(lock: &[u8]) -> Transaction {
 
 fn spend(parent: &Transaction, vout: u32, unlock: Option<&[u8]>) -> Transaction {
     let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(parent.id(), vout);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent.id()).unwrap(), vout);
     input.unlocking_script = unlock.map(|u| UnlockingScript::from_binary(u).unwrap());
     tx.inputs_mut().push(input);
     tx.outputs_mut().push(TransactionOutput {
@@ -178,7 +179,10 @@ fn a_coin_mined_before_genesis_is_left_to_the_node() {
 #[test]
 fn a_coinbase_source_supplies_its_output() {
     let mut parent = source(&[0x8d, 0x52, 0x87]);
-    parent.inputs_mut()[0] = TransactionInput::new(format!("{:064x}", 0), u32::MAX);
+    parent.inputs_mut()[0] = TransactionInput::new(
+        bsv_rs::Txid::from_hex(&format!("{:064x}", 0)).unwrap(),
+        u32::MAX,
+    );
     parent.inputs_mut()[0].unlocking_script = Some(UnlockingScript::from_binary(&[0x51]).unwrap());
     let refused = spend(&parent, 0, Some(&[0x52]));
     assert!(matches!(

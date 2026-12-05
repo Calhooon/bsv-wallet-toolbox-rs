@@ -837,12 +837,10 @@ mod reorg_m19 {
         hex::encode(
             MerklePath {
                 block_height: height,
-                path: vec![vec![MerklePathLeaf {
-                    offset: 0,
-                    hash: Some(txid.to_string()),
-                    txid: true,
-                    duplicate: false,
-                }]],
+                path: vec![vec![MerklePathLeaf::new_txid(
+                    0,
+                    bsv_rs::Txid::from_hex(txid).unwrap(),
+                )]],
             }
             .to_binary()
             .unwrap(),

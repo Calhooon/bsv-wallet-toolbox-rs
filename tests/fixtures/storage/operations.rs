@@ -62,11 +62,12 @@ fn sign(
             });
             Ok(TransactionInput {
                 source_transaction: None,
-                source_txid: Some(input.source_txid.clone()),
+                source_txid: Some(bsv_rs::Txid::from_hex(&input.source_txid.clone()).unwrap()),
                 source_output_index: input.source_vout,
                 unlocking_script: Some(UnlockingScript::from_binary(&[])?),
                 unlocking_script_template: None,
                 sequence: provided.and_then(|i| i.sequence_number).unwrap_or(u32::MAX),
+                ..Default::default()
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -347,7 +348,7 @@ impl Replay {
             .await;
         match result {
             Ok(result) => {
-                let txid = result.txid.map(hex::encode);
+                let txid = result.txid.map(|t| t.to_string());
                 let reference = if let Some(signable) = &result.signable_transaction {
                     bsv_rs::primitives::to_base64(&signable.reference)
                 } else {

@@ -162,7 +162,7 @@ fn test_prune_stops_at_a_proven_ancestor() {
         !kept.contains(&chain[0].1),
         "the proven parent's own parent must be dropped"
     );
-    assert_eq!(beef.bumps.len(), 1, "the surviving bump is kept");
+    assert_eq!(beef.bumps().len(), 1, "the surviving bump is kept");
     assert!(beef.verify_valid(true).valid, "the pruned BEEF is valid");
 }
 
@@ -177,7 +177,7 @@ fn test_prune_carries_an_unproven_ancestor_whole() {
     prune_beef_to_roots(&mut beef, &[chain[2].1.clone()]).unwrap();
 
     assert_eq!(
-        beef.txs.len(),
+        beef.txs().len(),
         3,
         "with no proof anywhere the whole chain is still required"
     );
@@ -196,7 +196,7 @@ fn test_prune_ten_hops_with_the_middle_ones_proven() {
             beef.merge_raw_tx(raw.clone(), None).unwrap();
         }
     }
-    assert_eq!(beef.txs.len(), 10);
+    assert_eq!(beef.txs().len(), 10);
 
     prune_beef_to_roots(&mut beef, &[chain[9].1.clone()]).unwrap();
 
@@ -205,7 +205,11 @@ fn test_prune_ten_hops_with_the_middle_ones_proven() {
     let kept = beef_txids(&beef);
     let expected: HashSet<String> = chain[5..].iter().map(|(_, t)| t.clone()).collect();
     assert_eq!(kept, expected, "exactly hops 5..9 survive");
-    assert_eq!(beef.bumps.len(), 1, "only hop 5's bump is still referenced");
+    assert_eq!(
+        beef.bumps().len(),
+        1,
+        "only hop 5's bump is still referenced"
+    );
     assert!(beef.verify_valid(true).valid);
 }
 
@@ -241,7 +245,7 @@ fn test_prune_leaves_a_beef_alone_when_no_root_is_present() {
         beef.merge_raw_tx(raw.clone(), None).unwrap();
     }
     prune_beef_to_roots(&mut beef, &["00".repeat(32)]).unwrap();
-    assert_eq!(beef.txs.len(), 2, "pruning must never empty a BEEF");
+    assert_eq!(beef.txs().len(), 2, "pruning must never empty a BEEF");
 }
 
 /// bsv-rs #764: the prune's rebuild re-merges a kept in-memory entry with
@@ -255,5 +259,5 @@ fn the_prune_rebuild_keeps_an_in_memory_entry_alone_764() {
     let kept = beef_txids(&beef);
     assert!(kept.contains(&c) && !kept.contains(&u), "{kept:?}");
     assert!(!kept.contains(&b), "the linked parent stays out: {kept:?}");
-    assert!(beef.bumps.is_empty(), "no BUMP merged from the link");
+    assert!(beef.bumps().is_empty(), "no BUMP merged from the link");
 }

@@ -149,7 +149,8 @@ async fn aborted(mode: u8) -> (Fixture, Arc<Switch>, common::SpendParts) {
 
 /// The proof row and the request's link as written with no root check.
 async fn unchecked_proof(f: &Fixture, raw: &[u8]) {
-    let path = MerklePath::from_coinbase_txid(&f.txid, PROVEN_HEIGHT);
+    let path =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&f.txid).unwrap(), PROVEN_HEIGHT);
     let ptx = sqlx::query(
         "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
          VALUES (?, ?, 0, ?, ?, ?, ?)",
@@ -157,7 +158,11 @@ async fn unchecked_proof(f: &Fixture, raw: &[u8]) {
     .bind(&f.txid)
     .bind(PROVEN_HEIGHT)
     .bind("bb".repeat(32))
-    .bind(path.compute_root(Some(&f.txid)).unwrap())
+    .bind(
+        path.compute_root(Some(bsv_rs::Txid::from_hex(&f.txid).unwrap()))
+            .unwrap()
+            .to_string(),
+    )
     .bind(path.to_binary().unwrap())
     .bind(raw)
     .execute(f.store.writer())
@@ -300,7 +305,8 @@ async fn a_synced_request_and_proof_row_complete_only_on_a_checked_root() {
             offsets: vec![],
         };
         let now = chrono::Utc::now();
-        let path = MerklePath::from_coinbase_txid(&f.txid, PROVEN_HEIGHT);
+        let path =
+            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&f.txid).unwrap(), PROVEN_HEIGHT);
         let chunk = SyncChunk {
             from_storage_identity_key: "elsewhere".into(),
             to_storage_identity_key: "here".into(),
@@ -311,7 +317,10 @@ async fn a_synced_request_and_proof_row_complete_only_on_a_checked_root() {
                 height: i64::from(PROVEN_HEIGHT),
                 index: 0,
                 block_hash: "bb".repeat(32),
-                merkle_root: path.compute_root(Some(&f.txid)).unwrap(),
+                merkle_root: path
+                    .compute_root(Some(bsv_rs::Txid::from_hex(&f.txid).unwrap()))
+                    .unwrap()
+                    .to_string(),
                 merkle_path: path.to_binary().unwrap(),
                 raw_tx: parts.raw.clone(),
                 created_at: now,
@@ -365,13 +374,18 @@ async fn a_synced_request_and_proof_row_complete_only_on_a_checked_root() {
 async fn a_checked_proof_completes_with_no_ask() {
     let (f, tracker, parts) = aborted(FAULT).await;
     unchecked_proof(&f, &parts.raw).await;
-    let path = MerklePath::from_coinbase_txid(&f.txid, PROVEN_HEIGHT);
+    let path =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&f.txid).unwrap(), PROVEN_HEIGHT);
     sqlx::query(
         "INSERT INTO proof_root_checks (txid, height, merkle_root, checked_at) VALUES (?, ?, ?, ?)",
     )
     .bind(&f.txid)
     .bind(PROVEN_HEIGHT)
-    .bind(path.compute_root(Some(&f.txid)).unwrap())
+    .bind(
+        path.compute_root(Some(bsv_rs::Txid::from_hex(&f.txid).unwrap()))
+            .unwrap()
+            .to_string(),
+    )
     .bind(chrono::Utc::now())
     .execute(f.store.writer())
     .await

@@ -2601,7 +2601,10 @@ mod tests {
             options: Some(CreateActionOptions {
                 no_send: None,
                 accept_delayed_broadcast: None,
-                send_with: Some(vec![[0u8; 32], [1u8; 32]]), // Two txids
+                send_with: Some(vec![
+                    bsv_rs::Txid::from_display_bytes([0u8; 32]),
+                    bsv_rs::Txid::from_display_bytes([1u8; 32]),
+                ]), // Two txids
                 sign_and_process: None,
                 known_txids: None,
                 return_txid_only: None,

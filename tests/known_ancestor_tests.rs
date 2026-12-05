@@ -59,11 +59,12 @@ async fn seed() -> (StorageSqlx, PrivateKey, String) {
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some("00".repeat(32)),
+            source_txid: Some(bsv_rs::Txid::from_hex(&"00".repeat(32)).unwrap()),
             source_output_index: 0xffff_ffff,
             unlocking_script: Some(UnlockingScript::from_hex("00").unwrap()),
             unlocking_script_template: None,
             sequence: 0xffff_ffff,
+            ..Default::default()
         }],
         vec![TransactionOutput {
             satoshis: Some(FUNDING_SATS),
@@ -74,7 +75,10 @@ async fn seed() -> (StorageSqlx, PrivateKey, String) {
     );
     let parent_txid = parent.id();
     let now = chrono::Utc::now();
-    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(&parent_txid, 100_000);
+    let bump = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&parent_txid).unwrap(),
+        100_000,
+    );
     sqlx::query("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at) VALUES (?, 100000, 0, ?, ?, ?, ?, ?, ?)")
         .bind(&parent_txid).bind("aa".repeat(32)).bind(&parent_txid).bind(bump.to_binary().unwrap())
         .bind(parent.to_binary()).bind(now).bind(now).execute(storage.writer()).await.expect("proven funding parent");
@@ -141,7 +145,7 @@ fn pay_args(sign_and_process: bool) -> CreateActionArgs {
 
 fn assert_ancestor(bytes: &[u8], ancestor: &str, subject: &str, path: &str, known: bool) {
     let beef = Beef::from_binary(bytes).expect("result BEEF parses");
-    let entry = beef.txs.iter().find(|tx| tx.txid() == ancestor);
+    let entry = beef.txs().iter().find(|tx| tx.txid() == ancestor);
     let shape = match entry {
         None => "omitted",
         Some(tx) if tx.is_txid_only() => "txid-only",
@@ -150,7 +154,7 @@ fn assert_ancestor(bytes: &[u8], ancestor: &str, subject: &str, path: &str, know
     println!("{path}: known={known}, ancestor={shape}");
     assert_eq!(shape, if known { "txid-only" } else { "whole" });
     assert!(beef
-        .txs
+        .txs()
         .iter()
         .any(|tx| tx.txid() == subject && !tx.is_txid_only()));
 }
@@ -164,7 +168,7 @@ async fn witness(deferred: bool, known: bool) {
     let options = args.options.as_mut().unwrap();
     options.no_send = Some(true);
     if known {
-        options.known_txids = Some(vec![hex::decode(&ancestor).unwrap().try_into().unwrap()]);
+        options.known_txids = Some(vec![bsv_rs::Txid::from_hex(&ancestor).unwrap()]);
     }
     let result = wallet
         .create_action(args, Some("test.local"))
@@ -176,7 +180,7 @@ async fn witness(deferred: bool, known: bool) {
         assert_ancestor(
             &signable.tx,
             &ancestor,
-            preview.atomic_txid.as_deref().unwrap(),
+            &preview.atomic_txid.unwrap().to_string(),
             "createAction.signableTransaction.tx",
             known,
         );
@@ -194,7 +198,7 @@ async fn witness(deferred: bool, known: bool) {
         assert_ancestor(
             signed.tx.as_deref().unwrap(),
             &ancestor,
-            &hex::encode(signed.txid.unwrap()),
+            &signed.txid.unwrap().to_string(),
             "signAction.tx",
             known,
         );
@@ -203,7 +207,7 @@ async fn witness(deferred: bool, known: bool) {
         assert_ancestor(
             result.beef.as_deref().expect("inline result BEEF"),
             &ancestor,
-            &hex::encode(result.txid.unwrap()),
+            &result.txid.unwrap().to_string(),
             "createAction.beef",
             known,
         );

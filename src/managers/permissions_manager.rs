@@ -8,8 +8,8 @@
 //! caches permissions with a 5-minute TTL, and supports pluggable permission
 //! request handlers for user consent flows.
 
-use std::collections::HashMap;
 use crate::txid_text::BeefText;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

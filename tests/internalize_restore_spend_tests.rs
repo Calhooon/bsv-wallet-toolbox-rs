@@ -137,7 +137,10 @@ async fn spends_the_coin(wallet: &TestWallet, tx: &Transaction, txid: &str, vout
     assert_eq!(tx.inputs().len(), 1, "the coin alone funds the spend");
     let input = &tx.inputs()[0];
     assert_eq!(
-        (input.get_source_txid().unwrap(), input.source_output_index),
+        (
+            input.get_source_txid().unwrap().to_string(),
+            input.source_output_index
+        ),
         (txid.to_string(), vout),
         "the spend selects the coin"
     );
@@ -250,7 +253,7 @@ async fn a_restored_change_row_with_the_wallets_identity_key_is_spent() {
     let unselected = wallet
         .create_action(ordinary, Some("test.local"))
         .await
-        .map(|made| made.txid.map(hex::encode))
+        .map(|made| made.txid.map(|t| t.to_string()))
         .map_err(|e| e.to_string());
     println!("an ordinary action while unproven: {unselected:?}");
     let unselected = unselected.expect_err("not selected while unproven");

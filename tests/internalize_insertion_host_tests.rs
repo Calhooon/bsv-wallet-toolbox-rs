@@ -69,7 +69,7 @@ async fn needs_change(wallet: &TestWallet) -> String {
         )
         .await;
     match answer {
-        Ok(made) => format!("made {:?}", made.txid.map(hex::encode)),
+        Ok(made) => format!("made {:?}", made.txid.map(|t| t.to_string())),
         Err(e) => e.to_string(),
     }
 }

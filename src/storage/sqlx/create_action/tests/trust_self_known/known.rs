@@ -28,11 +28,14 @@ async fn a_known_proven_txid_only_input_is_resolved_from_storage() {
 
     let mut beef = Beef::from_binary(&result.input_beef.unwrap()).unwrap();
     assert!(
-        beef.txs.iter().all(|t| !t.is_txid_only()),
+        beef.txs().iter().all(|t| !t.is_txid_only()),
         "no txid-only entry rides"
     );
     assert!(
-        beef.find_txid(&known.id()).unwrap().bump_index().is_some(),
+        beef.find_txid(bsv_rs::Txid::from_hex(&known.id()).unwrap())
+            .unwrap()
+            .bump_index()
+            .is_some(),
         "storage's proof rides"
     );
     assert!(beef.verify_valid(false).valid);
@@ -63,10 +66,14 @@ async fn a_known_unproven_txid_only_input_rides_with_its_stored_ancestry() {
     .expect("the wallet's own unproven transaction is resolved with its ancestry");
 
     let mut beef = Beef::from_binary(&result.input_beef.unwrap()).unwrap();
-    assert!(beef.txs.iter().all(|t| !t.is_txid_only()));
-    assert!(beef.find_txid(&known.id()).unwrap().raw_tx().is_some());
+    assert!(beef.txs().iter().all(|t| !t.is_txid_only()));
     assert!(beef
-        .find_txid(&grandparent.id())
+        .find_txid(bsv_rs::Txid::from_hex(&known.id()).unwrap())
+        .unwrap()
+        .raw_tx()
+        .is_some());
+    assert!(beef
+        .find_txid(bsv_rs::Txid::from_hex(&grandparent.id()).unwrap())
         .unwrap()
         .bump_index()
         .is_some());

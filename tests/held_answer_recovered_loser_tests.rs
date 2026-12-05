@@ -107,7 +107,8 @@ async fn a_recovered_row_is_queued_as_the_competitor_of_the_action_holding_its_i
     );
 
     // R's proof meets our headers: the competitor proof ask retires L.
-    let path = MerklePath::from_coinbase_txid(&f.txid, PROVEN_HEIGHT);
+    let path =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&f.txid).unwrap(), PROVEN_HEIGHT);
     let services = MockWalletServices::builder()
         .get_raw_tx_response(MockResponse::Success(GetRawTxResult {
             name: "mock".to_string(),
@@ -122,7 +123,10 @@ async fn a_recovered_row_is_queued_as_the_competitor_of_the_action_holding_its_i
             header: Some(BlockHeader {
                 version: 0x2000_0000,
                 previous_hash: "p".repeat(64),
-                merkle_root: path.compute_root(Some(&f.txid)).unwrap(),
+                merkle_root: path
+                    .compute_root(Some(bsv_rs::Txid::from_hex(&f.txid).unwrap()))
+                    .unwrap()
+                    .to_string(),
                 time: 1_700_000_000,
                 bits: 0,
                 nonce: 0,

@@ -190,7 +190,7 @@ pub async fn made(
         )
         .await
         .expect("createAction");
-    let txid = hex::encode(made.txid.expect("txid"));
+    let txid = made.txid.expect("txid").to_string();
     let vout_where = |change: i64| {
         sqlx::query_scalar::<_, i64>("SELECT vout FROM outputs WHERE txid = ? AND change = ?")
             .bind(txid.clone())
@@ -204,7 +204,9 @@ pub async fn made(
     let mut beef = Beef::from_binary(funding).expect("the payment's BEEF");
     beef.merge_raw_tx(made.tx.expect("the raw transaction"), None)
         .unwrap();
-    let atomic = beef.to_binary_atomic(&txid).unwrap();
+    let atomic = beef
+        .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+        .unwrap();
     let index = |vout: i64| u32::try_from(vout).unwrap();
     (atomic, txid, index(change), index(paid))
 }

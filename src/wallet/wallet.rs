@@ -1944,11 +1944,11 @@ where
         let atomic_beef = bsv_rs::Txid::from_hex(&unsigned_txid)
             .and_then(|t| beef.to_binary_atomic(t))
             .map_err(|e| {
-            internal_fault(format!(
-                "create_action: failed to encode AtomicBEEF for signableTransaction.tx: {}",
-                e
-            ))
-        })?;
+                internal_fault(format!(
+                    "create_action: failed to encode AtomicBEEF for signableTransaction.tx: {}",
+                    e
+                ))
+            })?;
 
         Ok(CreateActionResult {
             txid: None,
@@ -2584,11 +2584,11 @@ where
             bsv_rs::Txid::from_hex(&txid)
                 .and_then(|t| beef.to_binary_atomic(t))
                 .map_err(|e| {
-                internal_fault(format!(
-                    "sign_action: failed to encode AtomicBEEF for result.tx: {}",
-                    e
-                ))
-            })?
+                    internal_fault(format!(
+                        "sign_action: failed to encode AtomicBEEF for result.tx: {}",
+                        e
+                    ))
+                })?
         };
 
         Ok(SignActionResult {
@@ -5082,7 +5082,7 @@ mod tests {
                         // Canonical DER with in-range scalars; this door does not
                         // verify the certificate's signature cryptographically.
                         signature: "300602010a02010b".to_string(),
-                        fields: self.fields.clone(),
+                        fields: self.fields.clone().into_iter().collect(),
                     };
                     let auth = wallet.auth();
                     let now = Utc::now();
@@ -6119,7 +6119,7 @@ mod tests {
                                         certificate_type: BASE64.encode([33; 32]),
                                         certifier: key(31),
                                         acquisition_protocol: AcquisitionProtocol::Direct,
-                                        fields: IndexMap::new(),
+                                        fields: IndexMap::new().into_iter().collect(),
                                         serial_number: Some(BASE64.encode([32; 32])),
                                         revocation_outpoint: Some(outpoint.clone()),
                                         signature: Some("300602010a02010b".to_string()),
@@ -6127,7 +6127,9 @@ mod tests {
                                         keyring_revealer: Some(
                                             bsv_rs::wallet::KeyringRevealer::Certifier,
                                         ),
-                                        keyring_for_subject: Some(IndexMap::new()),
+                                        keyring_for_subject: Some(
+                                            IndexMap::new().into_iter().collect(),
+                                        ),
                                         privileged: None,
                                         privileged_reason: None,
                                     },
@@ -6961,7 +6963,7 @@ mod tests {
             certifier: "02".to_string() + &"ab".repeat(32),
             revocation_outpoint: "txid.0".to_string(),
             signature: "deadbeef".to_string(),
-            fields: IndexMap::from([
+            fields: IndexMap::from_iter([
                 ("name".to_string(), "enc_name".to_string()),
                 ("email".to_string(), "enc_email".to_string()),
             ]),
@@ -7221,9 +7223,11 @@ mod tests {
         };
         beef.merge_raw_tx(unsigned_tx.clone(), None).unwrap();
         let unsigned_txid = compute_txid(&unsigned_tx);
-        let atomic_beef = beef.to_binary_atomic(&unsigned_txid).expect(
-            "builder must produce AtomicBEEF from input_beef + unsigned_tx + tentative txid",
-        );
+        let atomic_beef = beef
+            .to_binary_atomic(bsv_rs::Txid::from_hex(&unsigned_txid).unwrap())
+            .expect(
+                "builder must produce AtomicBEEF from input_beef + unsigned_tx + tentative txid",
+            );
 
         // The canonical TS parser does `Beef::from_binary(...)`
         // internally and expects `atomic_txid` to be populated. If it
@@ -7235,8 +7239,8 @@ mod tests {
             "signableTransaction.tx must carry the AtomicBEEF atomic_txid prefix"
         );
         assert_eq!(
-            parsed.atomic_txid.as_deref(),
-            Some(unsigned_txid.as_str()),
+            parsed.atomic_txid.map(|t| t.to_string()),
+            Some(unsigned_txid.clone()),
             "atomic_txid must equal the tentative unsigned-tx txid the builder anchored at"
         );
 
@@ -7360,7 +7364,7 @@ mod tests {
     fn covenant_input(unlocking_script: Option<Vec<u8>>) -> bsv_rs::wallet::CreateActionInput {
         bsv_rs::wallet::CreateActionInput {
             outpoint: bsv_rs::wallet::Outpoint {
-                txid: [0u8; 32],
+                txid: bsv_rs::Txid::from_display_bytes([0u8; 32]),
                 vout: 0,
             },
             input_description: "pf head".to_string(),
@@ -7482,7 +7486,7 @@ mod reference_tests {
             .expect("the answered reference must identify the pending action");
         let stored: (String, String) =
             sqlx::query_as("SELECT reference, status FROM transactions WHERE txid = ?")
-                .bind(hex::encode(signed.txid.unwrap()))
+                .bind(signed.txid.unwrap().to_string())
                 .fetch_one(wallet.storage().pool())
                 .await
                 .unwrap();
