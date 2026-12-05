@@ -181,6 +181,13 @@ manifests alone. The row turns green when the CLI takes the toolbox's
 0.14.0-beta.10 with `bsv-rs` `=0.9.0-beta.10` and a `bsv-tracker` on the same
 `bsv-rs` (bsv-wallet-cli#386).
 
+This tree's requirement moves from the exact `=0.9.0-beta.10` to `bsv-rs`
+`"0.9"`, a caret range from the registry (0.9.0 and 0.9.1 published; 0.9.1
+resolved at the move), in both workspaces; nothing is pinned exactly, and
+`cargo update -p bsv-rs` takes the library's patches. A dependent that pins
+`bsv-rs` exactly at a 0.9.0 prerelease does not resolve against this tree
+until it asks a 0.9 release (`tools/dependents-check.sh --line beta`).
+
 ### Re-pin plan
 
 The toolbox's #419 pin moves this tree to `bsv-rs =0.9.0-beta.3` in both
