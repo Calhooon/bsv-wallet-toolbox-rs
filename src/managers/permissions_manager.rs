@@ -1645,9 +1645,19 @@ const PROTO_WALLET_LIST_REFUSAL: &str =
     "listOutputs requires a full wallet implementation with UTXO management";
 
 /// Whether a list failure is an underlying that cannot list, which holds no
-/// token, rather than a fault.
+/// token, rather than a fault. Since bsv-rs 0.9.0 `ProtoWallet`'s unserved
+/// calls answer `WalletRefusal { class: NotImplemented }`, the words
+/// unchanged (MIGRATION-0.9 table 4, #843); a host's wallet that still
+/// answers the plain `WalletError` with those words reads the same.
 fn cannot_list(error: &bsv_rs::Error) -> bool {
-    matches!(error, bsv_rs::Error::WalletError(message) if message == PROTO_WALLET_LIST_REFUSAL)
+    match error {
+        bsv_rs::Error::WalletRefusal { class, message } => {
+            *class == bsv_rs::WalletRefusalClass::NotImplemented
+                && message == PROTO_WALLET_LIST_REFUSAL
+        }
+        bsv_rs::Error::WalletError(message) => message == PROTO_WALLET_LIST_REFUSAL,
+        _ => false,
+    }
 }
 
 /// A stored token's standing for a request.
