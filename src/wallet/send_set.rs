@@ -301,4 +301,20 @@ mod tests {
         let order: Vec<String> = beef.txs().iter().map(|t| t.txid().to_string()).collect();
         assert_eq!(order, vec![action.id(), payment.id()]);
     }
+
+    /// The bytes the set writes for a fixed bundle with the action held
+    /// before an unrelated `Y` (`tests/fixtures/data/beef_sites/held_order.json`):
+    /// equal by a run before the 0.9 port and after it.
+    #[test]
+    fn send_set_writes_the_held_bytes() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/data/beef_sites/held_order.json"
+        ))
+        .unwrap();
+        let held = hex::decode(v["send"].as_str().unwrap()).unwrap();
+        let mut beef = Beef::from_binary(&held).unwrap();
+        action_last(&mut beef, v["txids"]["S"].as_str().unwrap()).unwrap();
+        let written = hex::encode(beef.to_binary().unwrap());
+        assert_eq!(written, v["written"]["send_set/send"].as_str().unwrap());
+    }
 }
