@@ -281,7 +281,7 @@ impl StorageSqlx {
                 certifier,
                 revocation_outpoint,
                 signature,
-                fields,
+                fields: crate::seeded::seeded(&fields),
             };
 
             certificates.push(CertificateResult {
@@ -289,7 +289,7 @@ impl StorageSqlx {
                 keyring: if keyring.is_empty() {
                     None
                 } else {
-                    Some(keyring)
+                    Some(crate::seeded::seeded(&keyring))
                 },
                 verifier,
             });

@@ -11,6 +11,7 @@
 //! (`beef_verification::verify_own`), at the tip read before any writer.
 
 use super::beef_storage::get_tx_with_proof;
+use crate::txid_text::BeefText;
 use super::beef_verification::{header_fault, mining_tip, verify_own, SourceTx};
 use crate::error::{Error, Result};
 use crate::services::services::NO_HEADER_SERVICE;
@@ -56,14 +57,14 @@ pub(in crate::storage::sqlx) async fn own_word_tip(
 /// The source in `beef` when it carries the transaction's bytes, its proof
 /// height from its BUMP.
 fn beef_source(beef: &Beef, txid: &str) -> Option<SourceTx> {
-    let entry = beef.find_txid(txid)?;
+    let entry = beef.find_txid_text(txid)?;
     let raw = match entry.raw_tx() {
         Some(raw) => raw.to_vec(),
         None => entry.tx()?.to_binary(),
     };
     let proven_height = entry
         .bump_index()
-        .and_then(|index| beef.bumps.get(index))
+        .and_then(|index| beef.bumps().get(index))
         .map(|bump| u64::from(bump.block_height));
     Some(SourceTx { raw, proven_height })
 }
@@ -88,7 +89,7 @@ pub(in crate::storage::sqlx) async fn judge_own_tx(
         let mut sources = HashMap::new();
         let mut stored = Vec::new();
         for input in tx.inputs() {
-            let txid = input.get_source_txid()?;
+            let txid = input.get_source_txid()?.to_string();
             if sources.contains_key(&txid) || stored.contains(&txid) {
                 continue;
             }

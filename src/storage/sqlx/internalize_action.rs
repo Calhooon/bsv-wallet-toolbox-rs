@@ -1241,7 +1241,7 @@ fn extract_bump_claim(bump: Option<&MerklePath>, txid: &str) -> Option<BumpClaim
 
     // compute_root(Some(txid)) fails unless txid is actually in the path, so a
     // malformed or unrelated BUMP is rejected right here.
-    let computed_root = bump.compute_root(Some(txid)).ok()?;
+    let computed_root = bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t))).ok()?;
 
     // TS parity: internalizeAction.ts:465-472 — the leaf index comes from the
     // level-0 entry whose hash IS the txid; TS throws when it is missing.
@@ -1250,16 +1250,15 @@ fn extract_bump_claim(bump: Option<&MerklePath>, txid: &str) -> Option<BumpClaim
         .first()?
         .iter()
         .find(|leaf| {
-            leaf.hash
-                .as_deref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(txid))
+            leaf.hash()
+                .is_some_and(|h| h.to_string().eq_ignore_ascii_case(txid))
         })?
         .offset as i64;
 
     Some(BumpClaim {
         height: bump.block_height,
         idx,
-        computed_root,
+        computed_root: computed_root.to_string(),
         merkle_path: bump.to_binary().ok()?,
     })
 }
@@ -1399,8 +1398,7 @@ pub(crate) fn extract_input_outpoints(tx: &Transaction) -> Vec<(String, u32)> {
         .iter()
         .filter_map(|i| {
             i.source_txid
-                .clone()
-                .map(|txid| (txid, i.source_output_index))
+                .map(|txid| (txid.to_string(), i.source_output_index))
         })
         .collect()
 }

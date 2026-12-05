@@ -258,7 +258,7 @@ pub fn validate_beef_for_broadcast(beef: &Beef, txid: &str) -> std::result::Resu
     // errored on >1 unproven, miscounting every legitimate ancestor as a stray leaf and
     // false-warning on every real chain.)
     let unproven: Vec<&bsv_rs::transaction::BeefTx> = beef
-        .txs
+        .txs()
         .iter()
         .filter(|tx| tx.bump_index().is_none() && !tx.is_txid_only())
         .collect();
@@ -273,7 +273,7 @@ pub fn validate_beef_for_broadcast(beef: &Beef, txid: &str) -> std::result::Resu
     let leaf = match unproven.iter().find(|tx| tx.txid() == txid) {
         Some(tx) => *tx,
         None => {
-            let ids: Vec<String> = unproven.iter().map(|t| t.txid()).collect();
+            let ids: Vec<String> = unproven.iter().map(|t| t.txid().to_string()).collect();
             return Err(format!(
                 "BEEF for {} does not contain the target as an unproven leaf (unproven: {:?})",
                 txid, ids
@@ -307,9 +307,9 @@ pub fn validate_beef_for_broadcast(beef: &Beef, txid: &str) -> std::result::Resu
     for (i, input) in parsed.inputs().iter().enumerate() {
         let source_txid = input
             .source_txid
-            .as_deref()
-            .or_else(|| input.source_transaction.as_ref().map(|_| "embedded"))
-            .unwrap_or("unknown");
+            .map(|t| t.to_string())
+            .or_else(|| input.source_transaction.as_ref().map(|_| "embedded".to_string()))
+            .unwrap_or_else(|| "unknown".to_string());
 
         if source_txid == "unknown" {
             missing_sources.push(format!("input[{}]: no source txid", i));
@@ -320,7 +320,10 @@ pub fn validate_beef_for_broadcast(beef: &Beef, txid: &str) -> std::result::Resu
         }
 
         // Check if the source txid exists in the BEEF
-        if beef.find_txid(source_txid).is_none() {
+        if crate::txid_text::txid_of(&source_txid)
+            .and_then(|t| beef.find_txid(t))
+            .is_none()
+        {
             missing_sources.push(format!("input[{}]: source {} not in BEEF", i, source_txid));
         }
     }

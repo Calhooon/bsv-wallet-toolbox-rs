@@ -142,7 +142,7 @@ impl OverlayCertificate {
         if decrypted.is_empty() {
             return None;
         }
-        self.decrypted_fields = decrypted;
+        self.decrypted_fields = crate::seeded::plain(&decrypted);
         Some(self)
     }
 }

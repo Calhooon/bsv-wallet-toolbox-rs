@@ -77,10 +77,10 @@ async fn moved_in_this_call<S: WalletStorageProvider>(
 /// graph). BUMPs are left intact.
 pub(super) fn keep_ancestor_closure(beef: &mut Beef, roots: &[String]) {
     let by_id: HashMap<String, usize> = beef
-        .txs
+        .txs()
         .iter()
         .enumerate()
-        .map(|(i, t)| (t.txid(), i))
+        .map(|(i, t)| (t.txid().to_string(), i))
         .collect();
     let mut keep: HashSet<String> = HashSet::new();
     let mut stack = roots.to_vec();
@@ -88,9 +88,9 @@ pub(super) fn keep_ancestor_closure(beef: &mut Beef, roots: &[String]) {
         if !keep.insert(id.clone()) {
             continue;
         }
-        if let Some(tx) = by_id.get(&id).and_then(|&idx| beef.txs[idx].tx()) {
+        if let Some(tx) = by_id.get(&id).and_then(|&idx| beef.txs()[idx].tx()) {
             for input in tx.inputs() {
-                if let Ok(source) = input.get_source_txid() {
+                if let Ok(source) = input.get_source_txid().map(|t| t.to_string()) {
                     if by_id.contains_key(&source) {
                         stack.push(source);
                     }
@@ -98,7 +98,7 @@ pub(super) fn keep_ancestor_closure(beef: &mut Beef, roots: &[String]) {
             }
         }
     }
-    beef.txs.retain(|t| keep.contains(&t.txid()));
+    beef.retain_txs(|t| keep.contains(&t.txid().to_string()));
 }
 
 /// The action's broadcast BEEF with each moved named transaction and its
@@ -146,7 +146,7 @@ fn the_set(
     keep_ancestor_closure(&mut beef, &txids);
     beef.sort_txs();
     action_last(&mut beef, txid);
-    if beef.txs.iter().all(|tx| !tx.is_txid_only()) {
+    if beef.txs().iter().all(|tx| !tx.is_txid_only()) {
         beef.version = bsv_rs::transaction::BEEF_V1;
     }
     match beef.to_binary() {
@@ -225,7 +225,7 @@ fn outcome_of(
 /// and the post names the action last (`txids.last()`), as the reference's
 /// `[...sendWith, txid]`.
 fn action_last(beef: &mut Beef, txid: &str) {
-    let spends_it = beef.txs.iter().any(|t| {
+    let spends_it = beef.txs().iter().any(|t| {
         t.tx().is_some_and(|tx| {
             tx.inputs()
                 .iter()
@@ -235,10 +235,19 @@ fn action_last(beef: &mut Beef, txid: &str) {
     if spends_it {
         return;
     }
-    if let Some(at) = beef.txs.iter().position(|t| t.txid() == txid) {
-        let action = beef.txs.remove(at);
-        beef.txs.push(action);
-    }
+    // MIGRATION-0.9 row 7: an entry moves to the end by its bytes and its
+    // BUMP index, cut out with `retain_txs` and merged back.
+    let Some(id) = crate::txid_text::txid_of(txid) else {
+        return;
+    };
+    let Some((raw, index)) = beef
+        .find_txid(id)
+        .and_then(|t| Some((t.raw_tx_or_compute()?, t.bump_index())))
+    else {
+        return;
+    };
+    beef.retain_txs(|t| t.txid() != id);
+    let _ = beef.merge_raw_tx(raw, index);
 }
 
 #[cfg(test)]

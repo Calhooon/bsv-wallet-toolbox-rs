@@ -1153,7 +1153,7 @@ where
                     subject: certificate.subject,
                     certifier: certificate.certifier,
                     revocation_outpoint: certificate.revocation_outpoint,
-                    fields: certificate.fields,
+                    fields: crate::seeded::plain(&certificate.fields),
                     signature: certificate.signature,
                 };
                 if !super::certificate_issuance::issued_certificate_verifies(&raw) {
@@ -1267,7 +1267,7 @@ where
             txid: None,
             raw_tx: None,
             reference: None,
-            send_with: named.iter().map(hex::encode).collect(),
+            send_with: named.iter().map(bsv_rs::Txid::to_string).collect(),
         };
         let processed = self.storage.process_action(&self.auth(), process).await?;
         let sent = processed.send_with_results.unwrap_or_default();
@@ -1487,7 +1487,7 @@ where
             .options
             .as_ref()
             .and_then(|o| o.send_with.clone())
-            .map(|txids| txids.iter().map(hex::encode).collect())
+            .map(|txids| txids.iter().map(bsv_rs::Txid::to_string).collect())
             .unwrap_or_default();
 
         // The door (bsv-wallet-cli #44): with signAndProcess, the create
@@ -1673,22 +1673,22 @@ where
                         // parses cleanly (BRC-62: a BEEF should carry exactly the subject's
                         // dependency graph). BUMPs are left intact — retained txs' bump_index
                         // still resolves; surplus BUMPs are harmless.
-                        let before = beef.txs.len();
+                        let before = beef.txs().len();
                         super::send_set::keep_ancestor_closure(
                             &mut beef,
                             std::slice::from_ref(&txid),
                         );
-                        if beef.txs.len() < before {
+                        if beef.txs().len() < before {
                             tracing::debug!(
                                 txid = %txid,
-                                pruned = before - beef.txs.len(),
-                                kept = beef.txs.len(),
+                                pruned = before - beef.txs().len(),
+                                kept = beef.txs().len(),
                                 "Pruned BEEF to subject ancestor closure for ARC compatibility"
                             );
                         }
 
                         // Force V1 for ARC compatibility
-                        let can_downgrade = beef.txs.iter().all(|tx| !tx.is_txid_only());
+                        let can_downgrade = beef.txs().iter().all(|tx| !tx.is_txid_only());
                         if can_downgrade && beef.version != bsv_rs::transaction::BEEF_V1 {
                             beef.version = bsv_rs::transaction::BEEF_V1;
                         }
@@ -1735,8 +1735,8 @@ where
                             tracing::info!(
                                 txid = %txid,
                                 beef_version = parsed.version,
-                                num_bumps = parsed.bumps.len(),
-                                num_txs = parsed.txs.len(),
+                                num_bumps = parsed.bumps().len(),
+                                num_txs = parsed.txs().len(),
                                 beef_len = beef_bytes.len(),
                                 "BEEF parsed for broadcast"
                             );
@@ -1788,6 +1788,7 @@ where
                 hex::decode(&txid).map_err(|e| internal_fault(format!("Invalid txid: {}", e)))?;
             let mut txid_array = [0u8; 32];
             txid_array.copy_from_slice(&txid_bytes);
+            let txid_array = bsv_rs::Txid::from_display_bytes(txid_array);
 
             return Ok(CreateActionResult {
                 txid: Some(txid_array),
@@ -1884,7 +1885,7 @@ where
                 .options
                 .as_ref()
                 .and_then(|o| o.send_with.clone())
-                .map(|txids| txids.iter().map(hex::encode).collect())
+                .map(|txids| txids.iter().map(bsv_rs::Txid::to_string).collect())
                 .unwrap_or_default(),
             created_at: Utc::now(),
         };
@@ -1940,7 +1941,9 @@ where
             ))
         })?;
         let unsigned_txid = compute_txid(&unsigned_tx);
-        let atomic_beef = beef.to_binary_atomic(&unsigned_txid).map_err(|e| {
+        let atomic_beef = bsv_rs::Txid::from_hex(&unsigned_txid)
+            .and_then(|t| beef.to_binary_atomic(t))
+            .map_err(|e| {
             internal_fault(format!(
                 "create_action: failed to encode AtomicBEEF for signableTransaction.tx: {}",
                 e
@@ -1954,7 +1957,7 @@ where
                 vouts
                     .into_iter()
                     .map(|v| Outpoint {
-                        txid: [0u8; 32], // No txid yet for unsigned transaction
+                        txid: bsv_rs::Txid::from_wire_bytes([0u8; 32]), // No txid yet for unsigned transaction
                         vout: v,
                     })
                     .collect()
@@ -2305,7 +2308,7 @@ where
             .options
             .as_ref()
             .and_then(|o| o.send_with.clone())
-            .map(|txids| txids.iter().map(hex::encode).collect())
+            .map(|txids| txids.iter().map(bsv_rs::Txid::to_string).collect())
             .unwrap_or_else(|| pending_tx.send_with.clone());
 
         let is_send_with = !send_with.is_empty();
@@ -2549,6 +2552,7 @@ where
             hex::decode(&txid).map_err(|e| internal_fault(format!("Invalid txid: {}", e)))?;
         let mut txid_array = [0u8; 32];
         txid_array.copy_from_slice(&txid_bytes);
+        let txid_array = bsv_rs::Txid::from_display_bytes(txid_array);
 
         // BRC-100: `SignActionResult.tx` is ATOMIC BEEF, not the bare signed
         // transaction. Every consumer treats it that way — the TS toolbox
@@ -2577,7 +2581,9 @@ where
                     "sign_action: failed to merge the signed transaction into input_beef: {e}"
                 ))
             })?;
-            beef.to_binary_atomic(&txid).map_err(|e| {
+            bsv_rs::Txid::from_hex(&txid)
+                .and_then(|t| beef.to_binary_atomic(t))
+                .map_err(|e| {
                 internal_fault(format!(
                     "sign_action: failed to encode AtomicBEEF for result.tx: {}",
                     e
@@ -2963,6 +2969,12 @@ where
                 .await
                 .map_err(Into::into)
             }
+            // A protocol a later bsv-rs names is refused, never acquired
+            // (MIGRATION-0.9 row 9).
+            _ => Err(crate::Error::ValidationError(
+                "The acquisitionProtocol parameter must be \"direct\" or \"issuance\"".to_string(),
+            )
+            .into()),
         }
     }
 
@@ -3009,7 +3021,7 @@ where
         // on the stored row (MasterCertificate.ts:348-365). SQLite matches the normalized certifier byte for
         // byte; the remote storage server decides its own collation.
         validate_privilege_arg(args.privileged, args.privileged_reason.as_deref())?;
-        validate_certificate_fields_arg(&args.certificate.fields)?;
+        validate_certificate_fields_arg(&crate::seeded::plain(&args.certificate.fields))?;
         let certificate_type = validate_certificate_base64_arg(
             &args.certificate.certificate_type,
             "certificate.type",
@@ -3129,9 +3141,9 @@ where
             &keys,
             &certifier,
             &verifier,
-            &storage_cert.certificate.fields,
+            &crate::seeded::plain(&storage_cert.certificate.fields),
             &args.fields_to_reveal,
-            master_keyring,
+            &crate::seeded::plain(master_keyring),
             &storage_cert.certificate.serial_number,
             args.privileged,
             args.privileged_reason.as_deref(),
@@ -3139,7 +3151,7 @@ where
         .await?;
 
         Ok(ProveCertificateResult {
-            keyring_for_verifier,
+            keyring_for_verifier: crate::seeded::seeded(&keyring_for_verifier),
             certificate: None,
             verifier: None,
         })

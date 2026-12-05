@@ -10,6 +10,7 @@
 //! `TransactionEvidenceError('limit')` rejects the lookup.
 
 use std::collections::{HashMap, HashSet};
+use crate::txid_text::BeefText;
 
 use bsv_rs::block::ChainParams;
 use bsv_rs::overlay::OutputListItem;
@@ -207,18 +208,18 @@ fn parse(bytes: &[u8], output_index: u32) -> std::result::Result<Parsed, Refused
         return Err(Limit);
     }
     let beef = Beef::from_binary(bytes).map_err(|_| Dropped("a BEEF that does not parse"))?;
-    if beef.txs.len() > TRANSACTIONS {
+    if beef.txs().len() > TRANSACTIONS {
         return Err(Limit);
     }
     let txid = beef
         .atomic_txid
-        .clone()
-        .or_else(|| beef.txs.last().map(|tx| tx.txid()))
+        .or_else(|| beef.txs().last().map(|tx| tx.txid()))
+        .map(|t| t.to_string())
         .ok_or(Dropped("its transaction not in its BEEF"))?;
     let txs: HashMap<String, _> = beef
-        .txs
+        .txs()
         .iter()
-        .filter_map(|entry| Some((entry.txid(), entry.tx()?)))
+        .filter_map(|entry| Some((entry.txid().to_string(), entry.tx()?)))
         .collect();
     let tx = txs
         .get(&txid)
@@ -273,7 +274,7 @@ fn unconfirmed_graph(
         if inputs > INPUTS || script_bytes > SCRIPT_BYTES {
             return Err(Limit);
         }
-        if let Some(bump) = beef.find_bump(&txid) {
+        if let Some(bump) = beef.find_bump_text(&txid) {
             if at_offset_zero(bump, &txid) {
                 proven.push(bump.block_height);
             }
@@ -285,7 +286,8 @@ fn unconfirmed_graph(
         for input in tx.inputs() {
             let source = input
                 .get_source_txid()
-                .map_err(|_| Dropped("an input with no source"))?;
+                .map_err(|_| Dropped("an input with no source"))?
+                .to_string();
             if !spent.insert((source.clone(), input.source_output_index)) {
                 return Err(Dropped("an outpoint spent twice"));
             }
@@ -299,7 +301,7 @@ fn at_offset_zero(bump: &MerklePath, txid: &str) -> bool {
     bump.path.first().is_some_and(|level| {
         level
             .iter()
-            .any(|leaf| leaf.offset == 0 && leaf.hash.as_deref() == Some(txid))
+            .any(|leaf| leaf.offset == 0 && leaf.hash().is_some_and(|h| h == txid))
     })
 }
 

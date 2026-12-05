@@ -95,7 +95,7 @@ pub(super) async fn fetch_and_store_merkle_path(
             return None;
         }
     };
-    let computed_root = match bump.compute_root(Some(txid)) {
+    let computed_root = match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t))) {
         Ok(r) => r,
         Err(e) => {
             tracing::debug!(txid = %txid, error = %e, "merkle root did not compute");
@@ -105,7 +105,7 @@ pub(super) async fn fetch_and_store_merkle_path(
 
     // Never store a proof the chain rejects. Matches ingest_merkle_proof.
     match tracker
-        .is_valid_root_for_height(&computed_root, header.height)
+        .is_valid_root_for_height(&computed_root.to_string(), header.height)
         .await
     {
         Ok(true) => {}
@@ -135,7 +135,7 @@ pub(super) async fn fetch_and_store_merkle_path(
         &ValidatedProofRow {
             txid,
             block_height: header.height,
-            checked_root: &computed_root,
+            checked_root: &computed_root.to_string(),
             block_hash: &header.hash,
             merkle_root: &header.merkle_root,
             merkle_path: &bytes,

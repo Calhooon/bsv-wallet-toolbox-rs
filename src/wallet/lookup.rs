@@ -86,12 +86,12 @@ impl OverlayCertificate {
                 subject: self.subject.clone(),
                 certifier: self.certifier.clone(),
                 revocation_outpoint: self.revocation_outpoint.clone().unwrap_or_default(),
-                fields: self.fields.clone(),
+                fields: crate::seeded::seeded(&self.fields),
                 signature: self.signature.clone().unwrap_or_default(),
             },
             certifier_info,
-            publicly_revealed_keyring: self.keyring.clone(),
-            decrypted_fields: self.decrypted_fields.clone(),
+            publicly_revealed_keyring: crate::seeded::seeded(&self.keyring),
+            decrypted_fields: crate::seeded::seeded(&self.decrypted_fields),
         }
     }
 
@@ -195,6 +195,8 @@ impl HttpLookupResolver {
                 .map(|s| s.to_string())
                 .collect(),
             NetworkPreset::Local => vec!["http://localhost:8080".to_string()],
+            // A preset a later bsv-rs names has no tracker list of ours.
+            _ => Vec::new(),
         };
         Self {
             slap_trackers,

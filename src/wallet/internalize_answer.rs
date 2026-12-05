@@ -70,14 +70,8 @@ fn instance_line(instance: &str, word: &str) -> String {
 
 /// A hex txid as the SDK's 32 bytes (all zeros for a malformed one, as the
 /// create door's send results read it).
-fn txid_bytes(txid: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    if let Ok(bytes) = hex::decode(txid) {
-        if bytes.len() == 32 {
-            out.copy_from_slice(&bytes);
-        }
-    }
-    out
+fn txid_bytes(txid: &str) -> bsv_rs::Txid {
+    bsv_rs::Txid::from_hex(txid).unwrap_or(bsv_rs::Txid::from_wire_bytes([0u8; 32]))
 }
 
 /// A storage send result as the SDK's: `unproven`, `sending`, else
@@ -98,7 +92,7 @@ pub(crate) fn send_result(r: &SendWithResult) -> bsv_rs::wallet::SendWithResult 
 fn review_result(r: &ReviewActionResult) -> bsv_rs::wallet::ReviewActionResult {
     use bsv_rs::wallet::ReviewActionResultStatus as Review;
     bsv_rs::wallet::ReviewActionResult {
-        txid: txid_bytes(&r.txid),
+        txid: Some(txid_bytes(&r.txid)),
         status: match r.status {
             ReviewActionResultStatus::Success => Review::Success,
             ReviewActionResultStatus::DoubleSpend => Review::DoubleSpend,

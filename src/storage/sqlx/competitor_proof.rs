@@ -141,7 +141,7 @@ pub(crate) fn inputs_of(tx: &bsv_rs::transaction::Transaction) -> Vec<(String, u
         .iter()
         .filter_map(|i| {
             Some((
-                i.get_source_txid().ok()?.to_ascii_lowercase(),
+                i.get_source_txid().ok()?.to_string(),
                 i.source_output_index,
             ))
         })
@@ -355,24 +355,24 @@ impl StorageSqlx {
         let Ok(bump) = bsv_rs::transaction::MerklePath::from_binary(path) else {
             return RootAnswer::Gone;
         };
-        let Ok(root) = bump.compute_root(Some(competitor)) else {
+        let Ok(root) = bsv_rs::Txid::from_hex(competitor).and_then(|t| bump.compute_root(Some(t))) else {
             return RootAnswer::Gone;
         };
         if bump.block_height != height {
             return RootAnswer::Gone;
         }
         let answer = match self.get_chain_tracker().await {
-            Some(tracker) => tracker.is_valid_root_for_height(&root, height).await,
+            Some(tracker) => tracker.is_valid_root_for_height(&root.to_string(), height).await,
             None => match self.get_services() {
                 Ok(services) => match services.get_chain_tracker().await {
-                    Ok(tracker) => tracker.is_valid_root_for_height(&root, height).await,
+                    Ok(tracker) => tracker.is_valid_root_for_height(&root.to_string(), height).await,
                     Err(_) => return RootAnswer::Unanswered,
                 },
                 Err(_) => return RootAnswer::Unanswered,
             },
         };
         match answer {
-            Ok(true) => RootAnswer::Stands(root),
+            Ok(true) => RootAnswer::Stands(root.to_string()),
             Ok(false) => RootAnswer::Gone,
             Err(_) => RootAnswer::Unanswered,
         }

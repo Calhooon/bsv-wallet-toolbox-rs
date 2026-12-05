@@ -35,7 +35,7 @@ async fn resolve_known_txid_only_entries(
 ) -> Result<(Beef, Vec<String>)> {
     // With no txid-only entry the split keeps a clone of the whole BEEF;
     // under `a8-beef-bytes` (#556) the caller's is kept, no body copied.
-    if super::beef_verification::a8_beef_bytes() && !user_beef.txs.iter().any(BeefTx::is_txid_only)
+    if super::beef_verification::a8_beef_bytes() && !user_beef.txs().iter().any(BeefTx::is_txid_only)
     {
         return Ok((user_beef, Vec::new()));
     }
@@ -58,23 +58,25 @@ async fn resolve_known_txid_only_entries(
 /// The caller's BEEF without the txid-only entries storage must answer for,
 /// and their txids (`resolve_known_txid_only_entries`).
 fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, Vec<String>)> {
-    if !user_beef.txs.iter().any(|tx| tx.is_txid_only()) {
+    if !user_beef.txs().iter().any(|tx| tx.is_txid_only()) {
         return Ok((user_beef.clone(), Vec::new()));
     }
 
-    let txids: Vec<String> = user_beef.txs.iter().map(|tx| tx.txid()).collect();
+    let txids: Vec<String> = user_beef.txs().iter().map(|tx| tx.txid().to_string()).collect();
     let needed = needed_by_roots(user_beef, &txids, roots);
 
     let mut kept = Beef::with_version(user_beef.version);
-    for bump in &user_beef.bumps {
+    for bump in user_beef.bumps() {
         kept.merge_bump(bump.clone());
     }
     let mut from_storage = Vec::new();
-    for (i, tx) in user_beef.txs.iter().enumerate() {
+    for (i, tx) in user_beef.txs().iter().enumerate() {
         if tx.is_txid_only() {
             let txid = &txids[i];
-            if user_beef.bumps.iter().any(|b| b.contains(txid)) {
-                kept.merge_txid_only(txid.clone());
+            if let Some(id) = crate::txid_text::txid_of(txid)
+                .filter(|id| user_beef.bumps().iter().any(|b| b.contains(*id)))
+            {
+                kept.merge_txid_only(id);
             } else if needed.contains(&i) {
                 from_storage.push(txid.clone());
             }
@@ -198,13 +200,13 @@ pub(super) async fn assemble_input_beef(
                     // sibling hash is linked here; the walk never revisits
                     // a txid the caller's BEEF supplied.
                     merge_beef_linked(&mut beef, &user_beef)?;
-                    caller_roots.extend(user_beef.bumps.iter().filter_map(|bump| {
+                    caller_roots.extend(user_beef.bumps().iter().filter_map(|bump| {
                         let root = bump.compute_root(None).ok()?;
-                        Some((bump.block_height, root))
+                        Some((bump.block_height, root.to_string()))
                     }));
                     // Mark txids from user BEEF as already processed
-                    for tx in &user_beef.txs {
-                        processed_txids.insert(tx.txid());
+                    for tx in user_beef.txs() {
+                        processed_txids.insert(tx.txid().to_string());
                     }
                 }
                 Err(e) => {
@@ -255,7 +257,7 @@ pub(super) async fn assemble_input_beef(
         } else {
             format!(
                 "ancestor(s) not stored, and createAction fetches none: [{}]; ",
-                missing.join(",")
+                crate::txid_text::texts(&missing).join(",")
             )
         };
         return Err(Error::ValidationError(format!(
@@ -286,7 +288,9 @@ pub(super) async fn assemble_input_beef(
     // Gap #2: Trim known_txids to txid-only format
     // This reduces BEEF size when the recipient already has these transactions
     for known_txid in known_txids {
-        beef.make_txid_only(known_txid);
+        if let Some(known_txid) = crate::txid_text::txid_of(known_txid) {
+            beef.make_txid_only(known_txid);
+        }
     }
 
     // Serialize BEEF to binary
@@ -422,16 +426,17 @@ pub(super) struct CallerWord<'a> {
 /// passes', unchanged.
 fn judged_set(caller: &Beef, assembled: &Beef, held: &HashSet<String>) -> HashSet<String> {
     caller
-        .txs
+        .txs()
         .iter()
         .filter(|tx| !tx.is_txid_only())
         .map(BeefTx::txid)
-        .filter(|txid| !held.contains(txid))
+        .filter(|txid| !held.contains(&txid.to_string()))
         .filter(|txid| {
             assembled
-                .find_txid(txid)
+                .find_txid(*txid)
                 .is_some_and(|tx| !tx.is_txid_only() && tx.bump_index().is_none())
         })
+        .map(|txid| txid.to_string())
         .collect()
 }
 
@@ -620,7 +625,7 @@ pub(super) async fn change_coin_gap(
     Ok(Some(if missing.is_empty() {
         vec![txid.to_string()]
     } else {
-        missing
+        crate::txid_text::texts(&missing)
     }))
 }
 #[cfg(test)]

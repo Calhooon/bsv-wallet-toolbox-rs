@@ -1,5 +1,6 @@
+use crate::txid_text::BeefText;
 use super::beef_graph::{
-    compact_stored_beef, flag_txid_leaf, merge_beef_linked, merge_proof_for, prune_beef_to_roots,
+    compact_stored_beef, merge_beef_linked, merge_proof_for, prune_beef_to_roots,
     validate_stored_beef,
 };
 use super::beef_storage::{get_stored_beef, get_tx_with_proof, parse_input_txids};
@@ -57,12 +58,12 @@ pub(in crate::storage::sqlx) async fn stored_bump_refuted(
     let Some(tracker) = chain_tracker else {
         return false;
     };
-    let Ok(root) = merkle_path.compute_root(Some(txid)) else {
+    let Ok(root) = bsv_rs::Txid::from_hex(txid).and_then(|t| merkle_path.compute_root(Some(t))) else {
         return false;
     };
     matches!(
         tracker
-            .is_valid_root_for_height(&root, merkle_path.block_height)
+            .is_valid_root_for_height(&root.to_string(), merkle_path.block_height)
             .await,
         Ok(false)
     )
@@ -113,11 +114,13 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
         // Of two BUMPs holding the txid the LAST is the proof, as the
         // reference's index answers (ts-stack@edf6e03 `Beef.ts:576-585`) and
         // bsv-rs's merge takes it since 0.9.0-beta.7 (#732, #765).
-        if let Some(bump_idx) = beef.bumps.iter().rposition(|b| b.contains(&txid)) {
-            flag_txid_leaf(&mut beef.bumps[bump_idx], &txid);
+        if let Some(bump_idx) = beef.bumps().iter().rposition(|b| crate::txid_text::path_contains(b, &txid)) {
+            if let Some(id) = crate::txid_text::txid_of(&txid) {
+                let _ = beef.edit_bump(bump_idx, |b| b.contains_and_mark(id));
+            }
             // Decide from a copy: no borrow of `beef` may live across the await.
             let existing = beef
-                .find_txid(&txid)
+                .find_txid_text(&txid)
                 .map(|e| (e.bump_index().is_some(), e.raw_tx().map(<[u8]>::to_vec)));
             let raw = match existing {
                 Some((true, _)) => None,
@@ -133,7 +136,7 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
         }
 
         // Check if already in BEEF (from user inputBEEF or previously merged)
-        if beef.find_txid(&txid).is_some() {
+        if beef.find_txid_text(&txid).is_some() {
             continue;
         }
 
@@ -178,7 +181,7 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
                 // it dead weight. Keep only the subject's closure, or, when the
                 // stored BEEF holds only ancestors, the closure of its inputs.
                 let mut stored_roots = vec![txid.clone()];
-                if stored_beef.find_txid(&txid).is_none() {
+                if stored_beef.find_txid_text(&txid).is_none() {
                     if let Some(data) = tx_data_opt.as_ref() {
                         if let Ok(inputs) = parse_input_txids(&data.raw_tx) {
                             if !inputs.is_empty() {
@@ -201,14 +204,14 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
                 if stored_beef_valid {
                     merge_beef_linked(beef, &stored_beef)?;
 
-                    for beef_tx in &stored_beef.txs {
-                        processed_txids.insert(beef_tx.txid());
+                    for beef_tx in stored_beef.txs() {
+                        processed_txids.insert(beef_tx.txid().to_string());
                     }
 
                     // Only a structurally complete stored graph can end the
                     // walk. An unsourced stored body is discarded above and
                     // its raw subject takes the recursive input path below.
-                    if beef.find_txid(&txid).is_some() {
+                    if beef.find_txid_text(&txid).is_some() {
                         continue;
                     }
                 }

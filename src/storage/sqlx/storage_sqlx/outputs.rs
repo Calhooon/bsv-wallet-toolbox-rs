@@ -171,7 +171,7 @@ impl StorageSqlx {
         let now = Utc::now();
 
         // Get txid (convert from [u8; 32] to hex string) and vout from the Outpoint struct
-        let txid = hex::encode(args.output.txid);
+        let txid = args.output.txid.to_string();
         let vout: i32 = args.output.vout as i32;
 
         // Remove from basket by setting basket_id to NULL

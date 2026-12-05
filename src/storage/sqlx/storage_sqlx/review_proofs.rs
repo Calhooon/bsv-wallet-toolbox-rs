@@ -124,7 +124,11 @@ impl StorageSqlx {
         };
         let verdict =
             check_unchecked_stored_proof_on(&mut conn, None, tracker, txid, &path).await?;
-        Ok(Some((read, verdict, path.compute_root(Some(txid)).ok())))
+        let root = bsv_rs::Txid::from_hex(txid)
+            .and_then(|t| path.compute_root(Some(t)))
+            .ok()
+            .map(|root| root.to_string());
+        Ok(Some((read, verdict, root)))
     }
 
     /// The one write: every row read again, then the verdict's writes.

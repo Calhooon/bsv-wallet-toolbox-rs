@@ -1,6 +1,6 @@
 use super::beef_storage::parse_input_txids;
 use crate::error::Result;
-use bsv_rs::transaction::{Beef, ChainTracker, MerklePath};
+use bsv_rs::transaction::{Beef, ChainTracker, MerklePath, Txid};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use sqlx::Row;
 use std::collections::HashSet;
@@ -64,12 +64,8 @@ pub(super) async fn validate_stored_beef(
 /// from a sibling's proof carries our transaction as a plain hash; flagging
 /// it is what lets the BEEF's own linker and validator treat it as proven.
 pub(in crate::storage::sqlx) fn flag_txid_leaf(bump: &mut MerklePath, txid: &str) {
-    if let Some(level0) = bump.path.first_mut() {
-        for leaf in level0.iter_mut() {
-            if leaf.hash.as_deref() == Some(txid) {
-                leaf.txid = true;
-            }
-        }
+    if let Ok(txid) = Txid::from_hex(txid) {
+        bump.contains_and_mark(txid);
     }
 }
 
@@ -90,7 +86,7 @@ pub(in crate::storage::sqlx) fn merge_proof_for(
     mut merkle_path: MerklePath,
     txid: &str,
 ) -> Option<usize> {
-    if !merkle_path.contains(txid) {
+    if !Txid::from_hex(txid).is_ok_and(|t| merkle_path.contains(t)) {
         return None;
     }
     flag_txid_leaf(&mut merkle_path, txid);
@@ -110,19 +106,19 @@ pub(in crate::storage::sqlx) fn merge_proof_for(
 /// answers (`Beef.ts:576-585`). Since bsv-rs 0.9.0-beta.7 (#765) its merges
 /// link so themselves; this pass keeps the rule for an entry they did not.
 pub(in crate::storage::sqlx) fn link_txids_carried_by_bumps(beef: &mut Beef) {
-    let unlinked: Vec<(usize, String)> = beef
-        .txs
+    let unlinked: Vec<Txid> = beef
+        .txs()
         .iter()
-        .enumerate()
-        .filter(|(_, tx)| tx.bump_index().is_none())
-        .map(|(i, tx)| (i, tx.txid()))
+        .filter(|tx| tx.bump_index().is_none())
+        .map(|tx| tx.txid())
         .collect();
     let mut linked = false;
-    for (i, txid) in unlinked {
-        if let Some(bump_idx) = beef.bumps.iter().rposition(|b| b.contains(&txid)) {
-            flag_txid_leaf(&mut beef.bumps[bump_idx], &txid);
-            beef.txs[i].set_bump_index(Some(bump_idx));
-            linked = true;
+    for txid in unlinked {
+        if let Some(bump_idx) = beef.bumps().iter().rposition(|b| b.contains(txid)) {
+            let _ = beef.edit_bump(bump_idx, |b| b.contains_and_mark(txid));
+            if beef.set_bump_index(txid, Some(bump_idx)).is_ok() {
+                linked = true;
+            }
         }
     }
     if linked {
@@ -136,6 +132,11 @@ pub(super) fn merge_beef_linked(beef: &mut Beef, other: &Beef) -> Result<()> {
     beef.merge_beef(other)?;
     link_txids_carried_by_bumps(beef);
     Ok(())
+}
+
+/// A list of transaction ids as their display text.
+fn texts(txids: &[Txid]) -> Vec<String> {
+    txids.iter().map(Txid::to_string).collect()
 }
 
 /// Why a BEEF failed structural validation, in one line. "BEEF structure is
@@ -160,12 +161,12 @@ pub(in crate::storage::sqlx) fn describe_invalid_beef(beef: &mut Beef, roots: &[
         "roots [{}]; missing inputs [{}]; transactions with missing inputs [{}]; \
          not valid [{}]; txid-only [{}]; {} tx(s), {} bump(s), {}",
         short(roots),
-        short(&sr.missing_inputs),
-        short(&sr.with_missing_inputs),
-        short(&sr.not_valid),
-        short(&sr.txid_only),
-        beef.txs.len(),
-        beef.bumps.len(),
+        short(&texts(&sr.missing_inputs)),
+        short(&texts(&sr.with_missing_inputs)),
+        short(&texts(&sr.not_valid)),
+        short(&texts(&sr.txid_only)),
+        beef.txs().len(),
+        beef.bumps().len(),
         beef.to_binary().map_or_else(
             |e| format!("not writable: {e}"),
             |bytes| format!("{} bytes", bytes.len())
@@ -193,7 +194,7 @@ pub(super) fn needed_by_roots(beef: &Beef, txids: &[String], roots: &[String]) -
         if !needed.insert(i) {
             continue;
         }
-        let tx = &beef.txs[i];
+        let tx = &beef.txs()[i];
         // Proven, or nothing to walk into: this branch terminates here.
         if tx.bump_index().is_some() || tx.is_txid_only() {
             continue;
@@ -234,15 +235,15 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
     beef: &mut Beef,
     roots: &[String],
 ) -> Result<()> {
-    if beef.txs.is_empty() || roots.is_empty() {
+    if beef.txs().is_empty() || roots.is_empty() {
         return Ok(());
     }
 
     // `BeefTx::txid()` re-hashes the raw bytes on every call, so index once.
-    let txids: Vec<String> = beef.txs.iter().map(|tx| tx.txid()).collect();
+    let txids: Vec<String> = beef.txs().iter().map(|tx| tx.txid().to_string()).collect();
     let needed = needed_by_roots(beef, &txids, roots);
 
-    if needed.is_empty() || needed.len() == beef.txs.len() {
+    if needed.is_empty() || needed.len() == beef.txs().len() {
         return Ok(());
     }
 
@@ -255,20 +256,20 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
 
     let mut bump_indices: Vec<usize> = kept
         .iter()
-        .filter_map(|&i| beef.txs[i].bump_index())
+        .filter_map(|&i| beef.txs()[i].bump_index())
         .collect();
     bump_indices.sort_unstable();
     bump_indices.dedup();
     for bi in bump_indices {
-        if let Some(bump) = beef.bumps.get(bi) {
+        if let Some(bump) = beef.bumps().get(bi) {
             pruned.merge_bump(bump.clone());
         }
     }
 
     for i in kept {
-        let tx = &beef.txs[i];
+        let tx = &beef.txs()[i];
         if tx.is_txid_only() {
-            pruned.merge_txid_only(txids[i].clone());
+            pruned.merge_txid_only(tx.txid());
         } else if let Some(raw) = tx.raw_tx() {
             pruned.merge_raw_tx(raw.to_vec(), None)?;
         } else if let Some(t) = tx.tx() {
@@ -309,10 +310,10 @@ pub(in crate::storage::sqlx) async fn compact_stored_beef(
 ) -> Result<()> {
     // Collect unproven txids in the BEEF
     let unproven_txids: Vec<String> = beef
-        .txs
+        .txs()
         .iter()
         .filter(|tx| tx.bump_index().is_none() && !tx.is_txid_only())
-        .map(|tx| tx.txid())
+        .map(|tx| tx.txid().to_string())
         .collect();
 
     if unproven_txids.is_empty() {
@@ -362,8 +363,8 @@ pub(in crate::storage::sqlx) async fn compact_stored_beef(
                 let Some(bump_index) = merge_proof_for(beef, merkle_path, &txid) else {
                     continue;
                 };
-                if let Some(tx) = beef.find_txid_mut(&txid) {
-                    tx.set_bump_index(Some(bump_index));
+                if let Ok(txid) = Txid::from_hex(&txid) {
+                    let _ = beef.set_bump_index(txid, Some(bump_index));
                 }
             }
         }
