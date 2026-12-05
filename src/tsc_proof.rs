@@ -69,9 +69,9 @@ fn tsc_proof_to_merkle_path(
         return Err("empty nodes list".to_string());
     }
 
-    if txid.len() != 64 || hex::decode(txid).is_err() {
+    let Ok(leaf_txid) = bsv_rs::Txid::from_hex(txid) else {
         return Err("invalid txid".to_string());
-    }
+    };
 
     let mut path: Vec<Vec<MerklePathLeaf>> = Vec::new();
     let mut current_offset = index;
@@ -81,10 +81,7 @@ fn tsc_proof_to_merkle_path(
 
         if level == 0 {
             // Level 0 contains the txid
-            let txid_leaf = MerklePathLeaf::new_txid(
-                current_offset,
-                bsv_rs::Txid::from_hex(txid).map_err(|e| e.to_string())?,
-            );
+            let txid_leaf = MerklePathLeaf::new_txid(current_offset, leaf_txid);
             leaves.push(txid_leaf);
         }
 

@@ -127,7 +127,7 @@ pub(super) fn siblings() -> Siblings {
         a: (a_raw, a),
         b: (b_raw, b),
         t: (t_raw, t),
-        root: root.to_string(),
+        root,
     }
 }
 

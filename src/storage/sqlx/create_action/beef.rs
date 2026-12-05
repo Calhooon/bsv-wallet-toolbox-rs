@@ -292,11 +292,7 @@ pub(super) async fn assemble_input_beef(
 
     // Gap #2: Trim known_txids to txid-only format
     // This reduces BEEF size when the recipient already has these transactions
-    for known_txid in known_txids {
-        if let Some(known_txid) = crate::txid_text::txid_of(known_txid) {
-            beef.make_txid_only(known_txid);
-        }
-    }
+    crate::txid_text::BeefText::make_txids_only(&mut beef, known_txids);
 
     // Serialize BEEF to binary
     let beef_bytes = beef.to_binary()?;

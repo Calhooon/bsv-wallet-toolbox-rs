@@ -30,7 +30,7 @@ fn atomic(
     let mut id = hex::decode(subject.id()).unwrap();
     id.reverse();
     writer.write_bytes(&id);
-    super::write_rows_v2(&mut writer, &[proof(parent, HEIGHT)], &txs);
+    super::write_rows_v2(&mut writer, vec![proof(parent, HEIGHT)], txs);
     writer.into_bytes()
 }
 

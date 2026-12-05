@@ -713,7 +713,7 @@ mod proof_ingestion {
             .to_string();
 
         let mut tracker = MockChainTracker::new(height + 1);
-        tracker.add_root(height, root.clone().to_string());
+        tracker.add_root(height, root.clone());
         storage.set_chain_tracker(Arc::new(tracker)).await;
 
         let outcome = storage
@@ -817,7 +817,7 @@ mod proof_ingestion {
             .unwrap()
             .to_string();
         let mut tracker = MockChainTracker::new(height + 1);
-        tracker.add_root(height, root.clone().to_string());
+        tracker.add_root(height, root.clone());
         storage.set_chain_tracker(Arc::new(tracker)).await;
 
         let outcome = storage

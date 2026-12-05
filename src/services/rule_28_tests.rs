@@ -1248,7 +1248,7 @@ async fn spend_scene(scene: SpendScene) -> SpendFixtures {
                 let header = BlockHeader {
                     version: 1,
                     previous_hash: "0".repeat(64),
-                    merkle_root: root.clone().to_string(),
+                    merkle_root: root.clone(),
                     time: 1700000000,
                     bits: 486604799,
                     nonce: 12345,
@@ -1776,7 +1776,7 @@ async fn named_spender_pass(
             header: Some(BlockHeader {
                 version: 1,
                 previous_hash: "0".repeat(64),
-                merkle_root: root.to_string(),
+                merkle_root: root.clone(),
                 time: 1700000000,
                 bits: 486604799,
                 nonce: 12345,

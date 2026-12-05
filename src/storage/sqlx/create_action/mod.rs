@@ -777,11 +777,7 @@ fn trim_known_txids(untrimmed: &[u8], known_txids: &[String]) -> Result<Vec<u8>>
         return Ok(untrimmed.to_vec());
     }
     let mut beef = bsv_rs::transaction::Beef::from_binary(untrimmed)?;
-    for known_txid in known_txids {
-        if let Some(known_txid) = crate::txid_text::txid_of(known_txid) {
-            beef.make_txid_only(known_txid);
-        }
-    }
+    crate::txid_text::BeefText::make_txids_only(&mut beef, known_txids);
     Ok(beef.to_binary()?)
 }
 
