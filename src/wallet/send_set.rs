@@ -145,14 +145,11 @@ fn the_set(
     txids.push(txid.to_string());
     keep_ancestor_closure(&mut beef, &txids);
     beef.sort_txs();
-    if let Err(e) = action_last(&mut beef, txid) {
-        tracing::warn!(txid = %txid, error = %e, "The action did not move last in the set's BEEF: the action is posted alone");
-        return alone();
-    }
     if beef.txs().iter().all(|tx| !tx.is_txid_only()) {
         beef.version = bsv_rs::transaction::BEEF_V1;
     }
-    match beef.to_binary() {
+    // The action moves last before the write; either refusal posts it alone.
+    match action_last(&mut beef, txid).and_then(|()| beef.to_binary()) {
         Ok(bytes) => (bytes, txids),
         Err(e) => {
             tracing::warn!(txid = %txid, error = %e, "The set's BEEF was not written: the action is posted alone");
