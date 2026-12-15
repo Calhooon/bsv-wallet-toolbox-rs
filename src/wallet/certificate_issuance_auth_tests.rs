@@ -42,6 +42,32 @@ async fn refused_exact(server: &ServerGuard, detail: &str) {
     );
 }
 
+/// The SDK refusal by its class, the toolbox's existing envelope and the
+/// SDK's fixed words in their order: `opens` opens the detail and the last
+/// of `then` closes it. What the SDK writes of the refused input between
+/// them (a sample of it, a position, a length) is its own to change.
+async fn refused_in_order(server: &ServerGuard, opens: &str, then: &[&str]) {
+    let error = issue(server).await.unwrap_err();
+    assert!(
+        matches!(&error, bsv_rs::Error::WalletFault(fault)
+            if fault.family == bsv_rs::WalletFaultFamily::Transport),
+        "expected a transport fault, got {error:?}"
+    );
+    let text = error.to_string();
+    let opening = format!("{SEND_REFUSED}{opens}");
+    let mut rest = text.strip_prefix(opening.as_str());
+    for word in then {
+        rest = rest
+            .and_then(|rest| rest.split_once(word))
+            .map(|(_, after)| after);
+    }
+    assert_eq!(
+        rest,
+        Some(""),
+        "{opening:?}, then {then:?} in order: {text}"
+    );
+}
+
 /// `certifier`'s answer on `/signCertificate`, expected once.
 async fn answered(
     server: &mut ServerGuard,
@@ -249,7 +275,7 @@ async fn a_redirect_on_the_signed_request_is_refused() {
 }
 
 #[tokio::test]
-async fn malformed_handshake_json_uses_the_reference_words() {
+async fn malformed_handshake_json_is_refused_with_no_general_request() {
     let mut server = mockito::Server::new_async().await;
     let handshake = server
         .mock("POST", "/.well-known/auth")
@@ -258,9 +284,12 @@ async fn malformed_handshake_json_uses_the_reference_words() {
         .create_async()
         .await;
     let request = plain(&mut server, SIGN, 200, 0).await;
-    refused_exact(
+    // The syntax refusal names the token; the sample of the body, or its
+    // position and length, is bsv-rs's between the two.
+    refused_in_order(
         &server,
-        "authentication error: Unexpected token 'o', \"not auth\" is not valid JSON",
+        "authentication error: Unexpected token 'o'",
+        &[" is not valid JSON"],
     )
     .await;
     handshake.assert_async().await;
@@ -277,9 +306,18 @@ async fn malformed_requested_certificates_are_refused_before_the_issuance_body()
         .expect(1)
         .create_async()
         .await;
-    refused_exact(&server, &format!(
-        "authentication error: Failed to parse x-bsv-auth-requested-certificates returned by {}/signCertificate: not auth. Unexpected token 'o', \"not auth\" is not valid JSON", server.url()
-    )).await;
+    // The header is named with its URL, then the syntax refusal; the header's
+    // value, or its length, is bsv-rs's between them.
+    let named = format!(
+        "authentication error: Failed to parse x-bsv-auth-requested-certificates returned by {}/signCertificate: ",
+        server.url()
+    );
+    refused_in_order(
+        &server,
+        &named,
+        &[". Unexpected token 'o'", " is not valid JSON"],
+    )
+    .await;
     request.assert_async().await;
 }
 
