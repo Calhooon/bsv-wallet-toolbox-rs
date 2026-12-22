@@ -1,5 +1,7 @@
 # The toolbox north star
 
+**Where the plan lives (2026-12-22).** The plan is two milestones on GitHub: [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8) and [After 0.14.0](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/11). Each outcome is an epic with its pieces as sub-issues, and what waits on what is written on each issue as "blocked by". An issue is open only if it can lose money, keys or stored data, gives a wrong answer, or breaks one of our own consumers. The phases, the ranked queue and the loop further down this page are history: they are cut when #904 rewrites this page to one screen. The programme issue #80 is closed.
+
 This crate builds and stores wallet actions and supplies the service ladders its
 hosts use. Its programme is [#80][epic]: one row beside the CLI and bsv-rs on a
 shared scoreboard, with consumers checked through the worker layer to the apps.

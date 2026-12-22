@@ -3,6 +3,8 @@
 Rust implementation of the BSV wallet toolbox (`@bsv/wallet-toolbox` / `go-wallet-toolbox`).
 Provides storage, services, and monitoring for BSV wallets, built on top of `bsv-sdk`.
 
+**The plan:** two GitHub milestones, [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8) then [After 0.14.0](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/11): epics with sub-issues and "blocked by" links. An issue is open only if it can lose money, keys or stored data, gives a wrong answer, or breaks one of our consumers.
+
 **Crate:** `bsv-wallet-toolbox` v0.1.0 | **Edition:** 2021 | **License:** MIT
 **Stats:** 69 source files, ~51k lines of Rust
 
