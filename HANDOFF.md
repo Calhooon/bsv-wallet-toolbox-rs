@@ -1,5 +1,7 @@
 # HANDOFF: captain-bsv-wallet-toolbox-rs
 
+**Current state (2026-12-22).** The plan is on GitHub: [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8), then [After 0.14.0](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/11). `beta` is the line that becomes `main` at the cut; `main` is `v0.13.10` and takes nothing. This file below is history; #904 cuts it to one screen.
+
 The captain's record of the north-star programme (epic #80). Re-orient from this file and `cca runs --project bsv-wallet-toolbox-rs --open` after any restart. The lane briefs are under `docs/lanes/`; the rules every lane assumes are `docs/lanes/README.md`.
 
 ## The lines (2026-10-23)
