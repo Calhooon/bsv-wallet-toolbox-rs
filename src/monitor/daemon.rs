@@ -12,6 +12,7 @@ use crate::services::WalletServices;
 use crate::storage::MonitorStorage;
 use crate::{Error, Result};
 
+use super::caught::{caught, failed_by_panic};
 use super::config::{MonitorOptions, TaskConfig};
 use super::tasks::{
     ArcadeEventsTask, CheckForProofsTask, CheckNoSendsTask, ClockTask, CompactBeefTask,
@@ -27,10 +28,32 @@ pub struct TaskHealth {
     pub last_run: Option<Instant>,
     /// The result of the last successful run, or `None` if the task has never succeeded.
     pub last_result: Option<TaskResult>,
-    /// The error message from the last failed run, if any.
+    /// The error message from the last failed run, if any. A run that
+    /// panicked is a failed run: its message is here, after `panicked: `.
     pub last_error: Option<String>,
-    /// Number of consecutive fatal errors (resets on success).
+    /// Number of consecutive failed runs (resets on success).
     pub consecutive_errors: u32,
+}
+
+/// The health of each task, shared by the daemon and what reports to it.
+pub(super) type HealthMap = Arc<RwLock<HashMap<TaskType, TaskHealth>>>;
+
+/// Writes the outcome of one run of a task into its health.
+pub(super) async fn record_run(health: &HealthMap, task: TaskType, outcome: &Result<TaskResult>) {
+    let mut health = health.write().await;
+    let entry = health.entry(task).or_default();
+    entry.last_run = Some(Instant::now());
+    match outcome {
+        Ok(result) => {
+            entry.last_result = Some(result.clone());
+            entry.last_error = None;
+            entry.consecutive_errors = 0;
+        }
+        Err(e) => {
+            entry.last_error = Some(e.to_string());
+            entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+        }
+    }
 }
 
 /// Aggregate health status for the entire monitor daemon.
@@ -110,10 +133,17 @@ where
     running: Arc<AtomicBool>,
     task_handles: RwLock<HashMap<TaskType, JoinHandle<()>>>,
     /// Per-task health tracking, updated after each task run.
-    task_health: Arc<RwLock<HashMap<TaskType, TaskHealth>>>,
+    task_health: HealthMap,
     /// Unique identifier for this monitor instance, used for distributed task locking.
     instance_id: String,
+    /// Tests only: the next run of each task named here panics.
+    #[cfg(test)]
+    pub(super) panic_next: PanicNext,
 }
+
+/// Tests only: the tasks whose next run panics.
+#[cfg(test)]
+pub(super) type PanicNext = Arc<std::sync::Mutex<std::collections::HashSet<TaskType>>>;
 
 impl<S, V> Monitor<S, V>
 where
@@ -148,6 +178,8 @@ where
             task_handles: RwLock::new(HashMap::new()),
             task_health: Arc::new(RwLock::new(HashMap::new())),
             instance_id,
+            #[cfg(test)]
+            panic_next: PanicNext::default(),
         }
     }
 
@@ -260,7 +292,8 @@ where
                     arcade_cfg.url.clone(),
                     arcade_cfg.callback_token.clone(),
                     proofs_trigger.clone(),
-                );
+                )
+                .reporting_to(self.task_health.clone());
                 let handle = self.spawn_task(
                     TaskType::ArcadeEvents,
                     Arc::new(task),
@@ -410,6 +443,11 @@ where
     /// is force-triggered below, so a single `run_once` CAN back-fill
     /// `transactions.proven_tx_id` for a tx that mined while nothing was
     /// running — it does not have to wait for a new block header.
+    ///
+    /// A task that panics does not stop the ones after it: its entry in the
+    /// answer has no items and one error, `panicked: ` and the panic's
+    /// message, and [`Monitor::health`] counts it as a failed run. A task
+    /// that answers an error ends the run with that error.
     pub async fn run_once(&self) -> Result<HashMap<TaskType, TaskResult>> {
         // Same prerequisite `start()` establishes: storage-side operations
         // (synchronize_transaction_statuses, send_waiting_transactions, ...)
@@ -422,7 +460,7 @@ where
 
         if self.options.tasks.clock.enabled {
             let task = ClockTask::new();
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::Clock, &task).await?;
             results.insert(TaskType::Clock, result);
         }
 
@@ -437,7 +475,7 @@ where
                 self.services.clone(),
                 reorg_queue.clone(),
             );
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::NewHeader, &task).await?;
             results.insert(TaskType::NewHeader, result);
         }
 
@@ -447,13 +485,13 @@ where
                 self.services.clone(),
                 reorg_queue.clone(),
             );
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::Reorg, &task).await?;
             results.insert(TaskType::Reorg, result);
         }
 
         if self.options.tasks.review_proven_txs.enabled {
             let task = ReviewProvenTxsTask::new(self.storage.clone(), self.services.clone());
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::ReviewProvenTxs, &task).await?;
             results.insert(TaskType::ReviewProvenTxs, result);
         }
 
@@ -461,74 +499,102 @@ where
             let task = CheckForProofsTask::new(self.storage.clone(), self.services.clone());
             // In run_once, always trigger so proofs are checked
             task.trigger();
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::CheckForProofs, &task).await?;
             results.insert(TaskType::CheckForProofs, result);
         }
 
         if self.options.tasks.send_waiting.enabled {
             let task = SendWaitingTask::new(self.storage.clone(), self.services.clone());
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::SendWaiting, &task).await?;
             results.insert(TaskType::SendWaiting, result);
         }
 
         if self.options.tasks.fail_abandoned.enabled {
             let task =
                 FailAbandonedTask::new(self.storage.clone(), self.options.fail_abandoned_timeout);
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::FailAbandoned, &task).await?;
             results.insert(TaskType::FailAbandoned, result);
         }
 
         if self.options.tasks.unfail.enabled {
             let task = UnfailTask::new(self.storage.clone(), self.services.clone());
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::UnFail, &task).await?;
             results.insert(TaskType::UnFail, result);
         }
 
         if self.options.tasks.check_no_sends.enabled {
             let task = CheckNoSendsTask::new(self.storage.clone(), self.services.clone());
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::CheckNoSends, &task).await?;
             results.insert(TaskType::CheckNoSends, result);
         }
 
         if self.options.tasks.review_status.enabled {
             let task = ReviewStatusTask::new(self.storage.clone());
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::ReviewStatus, &task).await?;
             results.insert(TaskType::ReviewStatus, result);
         }
 
         if self.options.tasks.purge.enabled {
             let task = PurgeTask::new(self.storage.clone());
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::Purge, &task).await?;
             results.insert(TaskType::Purge, result);
         }
 
         if self.options.tasks.compact_beef.enabled {
             let task = CompactBeefTask::new(self.storage.clone());
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::CompactBeef, &task).await?;
             results.insert(TaskType::CompactBeef, result);
         }
 
         if self.options.tasks.sync_when_idle.enabled {
             let task = SyncWhenIdleTask::new();
-            let result = task.run().await?;
+            let result = self.run_in_turn(TaskType::SyncWhenIdle, &task).await?;
             results.insert(TaskType::SyncWhenIdle, result);
         }
 
         if self.options.tasks.monitor_call_history.enabled {
             let task = MonitorCallHistoryTask::new(self.services.clone());
-            let result = task.run().await?;
+            let result = self
+                .run_in_turn(TaskType::MonitorCallHistory, &task)
+                .await?;
             results.insert(TaskType::MonitorCallHistory, result);
         }
 
         Ok(results)
     }
 
+    /// One task's run inside `run_once`, recorded in its health.
+    async fn run_in_turn(&self, task_type: TaskType, task: &dyn MonitorTask) -> Result<TaskResult> {
+        let ran = caught(async {
+            #[cfg(test)]
+            panic_if_planted(&self.panic_next, task_type);
+            task.run().await
+        })
+        .await;
+        let (outcome, answer) = match ran {
+            Ok(Ok(result)) => (Ok(result.clone()), Ok(result)),
+            Ok(Err(e)) => (Err(Error::Internal(e.to_string())), Err(e)),
+            Err(message) => {
+                let failed = failed_by_panic(&message);
+                tracing::error!(task = task_type.as_str(), error = %failed, "Task failed");
+                let mut told = TaskResult::new();
+                told.add_error(failed.to_string());
+                (Err(failed), Ok(told))
+            }
+        };
+        record_run(&self.task_health, task_type, &outcome).await;
+        answer
+    }
+
     /// Spawn a task with the given configuration.
     ///
     /// The task is spawned as a tokio background task. Before the first run,
-    /// the task's optional `setup()` method is called. Each run acquires a
-    /// distributed task lock (for multi-instance support) and logs results
-    /// and any non-fatal errors encountered during execution.
+    /// the task's optional `setup()` method is called; one that fails is tried
+    /// again at the next cycle. Each run acquires a distributed task lock (for
+    /// multi-instance support) and logs results and any non-fatal errors
+    /// encountered during execution. A panic in the setup or in a run is a
+    /// failed run: it is recorded in the task's health, and the task runs
+    /// again at its next cycle.
     fn spawn_task(
         &self,
         task_type: TaskType,
@@ -541,71 +607,77 @@ where
         let task_name = task_type.as_str();
         let storage = self.storage.clone();
         let instance_id = self.instance_id.clone();
-        let health_map = self.task_health.clone();
+        let health = self.task_health.clone();
+        #[cfg(test)]
+        let panic_next = self.panic_next.clone();
 
         tokio::spawn(async move {
-            // Run optional async setup phase before first run
-            if let Err(e) = task.setup().await {
-                tracing::error!(
-                    task = task_name,
-                    error = %e,
-                    "Task setup failed"
-                );
-                return;
-            }
-
-            // Wait for initial delay if not starting immediately
-            if !start_immediately {
-                tokio::time::sleep(interval).await;
-            }
-
             // Use 2x interval as TTL so locks expire if an instance crashes
             let lock_ttl = interval * 2;
+            let mut set_up = false;
 
-            loop {
-                if !running.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                // Try to acquire the distributed task lock
-                let acquired = match storage
-                    .try_acquire_task_lock(task_name, &instance_id, lock_ttl)
-                    .await
-                {
-                    Ok(acquired) => acquired,
-                    Err(e) => {
-                        tracing::warn!(
-                            task = task_name,
-                            error = %e,
-                            "Failed to acquire task lock, skipping run"
-                        );
+            while running.load(Ordering::Relaxed) {
+                // The optional setup, before the first run.
+                if !set_up {
+                    let ready = caught(task.setup())
+                        .await
+                        .unwrap_or_else(|message| Err(failed_by_panic(&message)));
+                    if let Err(e) = ready {
+                        tracing::error!(task = task_name, error = %e, "Task setup failed");
+                        record_run(&health, task_type, &Err(e)).await;
                         tokio::time::sleep(interval).await;
                         continue;
                     }
-                };
-
-                if !acquired {
-                    tracing::debug!(
-                        task = task_name,
-                        "Task lock held by another instance, skipping"
-                    );
-                    tokio::time::sleep(interval).await;
-                    continue;
+                    set_up = true;
+                    if !start_immediately {
+                        tokio::time::sleep(interval).await;
+                        continue;
+                    }
                 }
 
-                // Run the task and update health tracking
-                match task.run().await {
-                    Ok(result) => {
-                        if result.items_processed > 0 {
-                            tracing::info!(
+                // One cycle: the distributed lock, then the run. `None`: this
+                // cycle is skipped.
+                let outcome = caught(async {
+                    match storage
+                        .try_acquire_task_lock(task_name, &instance_id, lock_ttl)
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::debug!(
                                 task = task_name,
-                                processed = result.items_processed,
-                                errors = result.errors.len(),
-                                "Task completed"
+                                "Task lock held by another instance, skipping"
                             );
+                            return Ok(None);
                         }
-                        // Persistent error logging for non-fatal task errors
-                        if !result.errors.is_empty() {
+                        Err(e) => {
+                            tracing::warn!(
+                                task = task_name,
+                                error = %e,
+                                "Failed to acquire task lock, skipping run"
+                            );
+                            return Ok(None);
+                        }
+                    }
+                    #[cfg(test)]
+                    panic_if_planted(&panic_next, task_type);
+                    task.run().await.map(Some)
+                })
+                .await
+                .unwrap_or_else(|message| Err(failed_by_panic(&message)));
+
+                if let Some(outcome) = outcome.transpose() {
+                    match &outcome {
+                        Ok(result) => {
+                            if result.items_processed > 0 {
+                                tracing::info!(
+                                    task = task_name,
+                                    processed = result.items_processed,
+                                    errors = result.errors.len(),
+                                    "Task completed"
+                                );
+                            }
+                            // Persistent error logging for non-fatal task errors
                             for error in &result.errors {
                                 tracing::warn!(
                                     task = task_name,
@@ -614,42 +686,38 @@ where
                                 );
                             }
                         }
-                        // Record successful run in health state
-                        let mut health = health_map.write().await;
-                        let entry = health.entry(task_type).or_default();
-                        entry.last_run = Some(Instant::now());
-                        entry.last_result = Some(result);
-                        entry.last_error = None;
-                        entry.consecutive_errors = 0;
+                        Err(e) => {
+                            tracing::error!(task = task_name, error = %e, "Task failed");
+                        }
                     }
-                    Err(e) => {
-                        tracing::error!(
+                    record_run(&health, task_type, &outcome).await;
+
+                    // Release the lock after the run, whatever came of it
+                    let released = caught(storage.release_task_lock(task_name, &instance_id))
+                        .await
+                        .unwrap_or_else(|message| Err(failed_by_panic(&message)));
+                    if let Err(e) = released {
+                        tracing::warn!(
                             task = task_name,
                             error = %e,
-                            "Task failed"
+                            "Failed to release task lock"
                         );
-                        // Record failure in health state
-                        let mut health = health_map.write().await;
-                        let entry = health.entry(task_type).or_default();
-                        entry.last_run = Some(Instant::now());
-                        entry.last_error = Some(e.to_string());
-                        entry.consecutive_errors += 1;
                     }
-                }
-
-                // Release the lock after task completes
-                if let Err(e) = storage.release_task_lock(task_name, &instance_id).await {
-                    tracing::warn!(
-                        task = task_name,
-                        error = %e,
-                        "Failed to release task lock"
-                    );
                 }
 
                 // Wait for next interval
                 tokio::time::sleep(interval).await;
             }
         })
+    }
+}
+
+/// Tests only: panics when the next run of `task` is planted to.
+#[cfg(test)]
+fn panic_if_planted(planted: &PanicNext, task: TaskType) {
+    let planted = planted.lock().unwrap().remove(&task);
+    if planted {
+        panic!("planted in {task}");
     }
 }
 
@@ -789,3 +857,7 @@ mod tests {
         assert!(!health.all_tasks_healthy());
     }
 }
+
+#[cfg(all(test, feature = "sqlite"))]
+#[path = "panic_tests.rs"]
+mod panic_tests;
