@@ -12,10 +12,11 @@ use crate::lock_utils::{lock_read, lock_write};
 #[cfg(test)]
 use crate::services::arcade_test_options;
 use crate::services::broadcast_memory::{
-    accepted_and_handed, apply_sticky_provider_order, unproven_ancestors_in_beef, BroadcastMemory,
-    BroadcastStatus, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_HANDED,
-    PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC,
-    PROVIDER_TAAL_ARC, PROVIDER_WHATSONCHAIN,
+    accepted_and_handed, accepted_by, apply_sticky_provider_order, unproven_ancestors_in_beef,
+    BroadcastMemory, BroadcastSeenRecord, BroadcastStatus, HeldAncestors,
+    BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_HANDED, PREF_LAST_ACCEPTED_PROVIDER,
+    PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
+    PROVIDER_WHATSONCHAIN,
 };
 use crate::services::providers::http_client::AnswerRead;
 #[cfg(feature = "break-glass-script-history")]
@@ -277,17 +278,17 @@ trait RawTxService {
 trait PostBeefService {
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<PostBeefResult>;
 
-    /// `post_beef` with the provider's seen set (txids it has already
-    /// accepted or seen, from the attached `BroadcastMemory`). The default
-    /// ignores the set and reports a conventional full-package delivery;
+    /// `post_beef` with what the attached `BroadcastMemory` holds of the
+    /// send's unproven ancestors for this provider. The default ignores it
+    /// and reports a conventional full-package delivery;
     /// the ARC-family providers override it with their reduced sends.
-    async fn post_beef_seen(
+    async fn post_beef_held(
         &self,
         beef: &[u8],
         txids: &[String],
-        seen: &HashSet<String>,
+        held: &HeldAncestors,
     ) -> Result<(PostBeefResult, PostBeefDelivery)> {
-        let _ = seen;
+        let _ = held;
         let result = self.post_beef(beef, txids).await?;
         let delivery = PostBeefDelivery::full_package(beef.len(), &result, txids);
         Ok((result, delivery))
@@ -467,13 +468,13 @@ impl PostBeefService for Arc {
         self.post_beef(beef, txids).await
     }
 
-    async fn post_beef_seen(
+    async fn post_beef_held(
         &self,
         beef: &[u8],
         txids: &[String],
-        seen: &HashSet<String>,
+        held: &HeldAncestors,
     ) -> Result<(PostBeefResult, PostBeefDelivery)> {
-        self.post_beef_seen(beef, txids, seen).await
+        self.post_beef_seen(beef, txids, &held.seen).await
     }
 }
 
@@ -483,13 +484,13 @@ impl PostBeefService for Arcade {
         self.post_beef(beef, txids).await
     }
 
-    async fn post_beef_seen(
+    async fn post_beef_held(
         &self,
         beef: &[u8],
         txids: &[String],
-        seen: &HashSet<String>,
+        held: &HeldAncestors,
     ) -> Result<(PostBeefResult, PostBeefDelivery)> {
-        self.post_beef_seen(beef, txids, seen).await
+        self.post_beef_held(beef, txids, held).await
     }
 }
 
@@ -1010,6 +1011,38 @@ impl Services {
         }
     }
 
+    /// What the memory holds of `unproven_ancestors` for `provider_name`:
+    /// those it may leave out of this send ([`Self::skippable_ancestors`])
+    /// and those it accepted by name. Nothing when the memory cannot be
+    /// read.
+    async fn held_ancestors(
+        &self,
+        memory: &dyn BroadcastMemory,
+        provider_name: &str,
+        unproven_ancestors: &[String],
+    ) -> HeldAncestors {
+        let records = match memory
+            .broadcast_records(Some(provider_name), unproven_ancestors)
+            .await
+        {
+            Ok(records) => records,
+            Err(e) => {
+                tracing::warn!(
+                    name = %provider_name,
+                    error = %e,
+                    "broadcast memory: record lookup failed; sending the full package"
+                );
+                return HeldAncestors::default();
+            }
+        };
+        HeldAncestors {
+            seen: self
+                .skippable_ancestors(memory, provider_name, unproven_ancestors, &records)
+                .await,
+            accepted: accepted_by(provider_name, &records),
+        }
+    }
+
     /// The unproven ancestors `provider_name` may leave out of this send:
     /// the memory's network-evidence rows
     /// ([`seen_set_from_records`](crate::services::seen_set_from_records);
@@ -1027,27 +1060,14 @@ impl Services {
         memory: &dyn BroadcastMemory,
         provider_name: &str,
         unproven_ancestors: &[String],
+        records: &[BroadcastSeenRecord],
     ) -> HashSet<String> {
         use crate::services::broadcast_memory::{
             oldest_stale_ancestor, seen_set_from_records, BroadcastStatus,
             BROADCAST_SEEN_STALE_SECS, BROADCAST_STATUS_REJECTED, BROADCAST_STATUS_UNKNOWN,
         };
 
-        let records = match memory
-            .broadcast_records(Some(provider_name), unproven_ancestors)
-            .await
-        {
-            Ok(records) => records,
-            Err(e) => {
-                tracing::warn!(
-                    name = %provider_name,
-                    error = %e,
-                    "broadcast memory: record lookup failed; sending the full package"
-                );
-                return HashSet::new();
-            }
-        };
-        let mut seen = seen_set_from_records(provider_name, unproven_ancestors, &records);
+        let mut seen = seen_set_from_records(provider_name, unproven_ancestors, records);
         if seen.is_empty() || provider_name != PROVIDER_ARCADE_V2 {
             return seen;
         }
@@ -1062,7 +1082,7 @@ impl Services {
         let Some(stale) = oldest_stale_ancestor(
             provider_name,
             &skipped,
-            &records,
+            records,
             chrono::Utc::now(),
             BROADCAST_SEEN_STALE_SECS,
         ) else {
@@ -2470,21 +2490,21 @@ impl WalletServices for Services {
                     // One record query per provider actually tried (usually
                     // one per broadcast), plus at most one Arcade status
                     // probe when the oldest evidence is stale.
-                    let seen: HashSet<String> = match &memory {
+                    let held = match &memory {
                         Some(memory) if !unproven_ancestors.is_empty() => {
-                            self.skippable_ancestors(
+                            self.held_ancestors(
                                 memory.as_ref(),
                                 &provider_name,
                                 &unproven_ancestors,
                             )
                             .await
                         }
-                        _ => HashSet::new(),
+                        _ => HeldAncestors::default(),
                     };
 
                     let mut call = ServiceCall::new();
                     let started = std::time::Instant::now();
-                    match service.post_beef_seen(beef, txids, &seen).await {
+                    match service.post_beef_held(beef, txids, &held).await {
                         Ok((result, delivery)) => {
                             let is_success = result.is_success();
                             if is_success {
@@ -2497,7 +2517,7 @@ impl WalletServices for Services {
                                     reduced = delivery.reduced,
                                     bytes = delivery.bytes_sent,
                                     fallback_full = delivery.fallback_full,
-                                    seen = seen.len(),
+                                    seen = held.seen.len(),
                                     unproven_ancestors = unproven_ancestors.len(),
                                     ms = started.elapsed().as_millis(),
                                     "broadcast accepted"
@@ -2539,14 +2559,30 @@ impl WalletServices for Services {
                 }
             }
             PostBeefMode::PromiseAll => {
+                // One record query for the pass: which ancestors each
+                // provider already accepted by name.
+                let records = match &memory {
+                    Some(memory) if !unproven_ancestors.is_empty() => memory
+                        .broadcast_records(None, &unproven_ancestors)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, "broadcast memory: record lookup failed; every member is read");
+                            Vec::new()
+                        }),
+                    _ => Vec::new(),
+                };
                 // Post to all services in parallel (always the full package)
                 let futures: Vec<_> = all_services
                     .iter()
-                    .map(|(_service_name, _provider_name, service)| {
+                    .map(|(_service_name, provider_name, service)| {
                         let svc = service.clone();
                         let beef = beef.to_vec();
                         let txids = txids.to_vec();
-                        async move { svc.post_beef(&beef, &txids).await }
+                        let held = HeldAncestors {
+                            seen: HashSet::new(),
+                            accepted: accepted_by(provider_name, &records),
+                        };
+                        async move { svc.post_beef_held(&beef, &txids, &held).await }
                     })
                     .collect();
 
@@ -2557,7 +2593,7 @@ impl WalletServices for Services {
                 {
                     let mut call = ServiceCall::new();
                     match result {
-                        Ok(r) => {
+                        Ok((r, _)) => {
                             if r.is_success() {
                                 call.mark_success(None);
                                 lock_write(&self.post_beef_services)?
