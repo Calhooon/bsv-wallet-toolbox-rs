@@ -1,6 +1,6 @@
 use super::{
-    parse_input_txids, rebuild_beef_for_broadcast, validate_beef_for_broadcast, Beef, Duration,
-    Error, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, SendWithResult,
+    commit, parse_input_txids, rebuild_beef_for_broadcast, validate_beef_for_broadcast, Beef,
+    Duration, Error, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, SendWithResult,
     StorageProcessActionResults, StorageSqlx, TableProvenTxReq, WalletStorageReader,
 };
 use crate::services::broadcast_memory::{
@@ -78,7 +78,7 @@ impl StorageSqlx {
     /// cadence and nothing else, and the words are recorded on its history.
     /// The transaction's word, its inputs and its outputs do not move
     /// (bsv-stack-lean #65; `docs/charters/tracker.md` section 2 there).
-    async fn record_send_waiting_hint(
+    pub(in crate::storage::sqlx) async fn record_send_waiting_hint(
         &self,
         req: &TableProvenTxReq,
         attempts: i32,
@@ -88,15 +88,21 @@ impl StorageSqlx {
         let next = crate::services::cadence::send_waiting_reask_minutes(
             u32::try_from(attempts).unwrap_or(0),
         );
-        // The history as it stands now, not as this pass read it: a note
-        // written since (a take that counted for nothing) is kept.
-        let current: Option<String> =
-            sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE proven_tx_req_id = ?")
-                .bind(req.proven_tx_req_id)
-                .fetch_optional(self.pool())
-                .await?;
+        // The request as it stands in this write, not as this pass read it:
+        // a note written since (a take that counted for nothing) is kept,
+        // and a request another write moved during the post (the host's
+        // abort: `invalid`; a take: `unmined`) keeps its word: the hint
+        // never re-queues it.
+        let mut tx = self.write_tx().await?;
+        let current: Option<String> = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
+            .bind(req.proven_tx_req_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(current) = current else {
+            return Ok(());
+        };
         let history = append_req_history_note(
-            current.as_deref().unwrap_or(&req.history),
+            &current,
             serde_json::json!({
                 "when": now.to_rfc3339(),
                 "what": "sendWaitingHint",
@@ -105,17 +111,14 @@ impl StorageSqlx {
                 "nextReaskMinutes": next,
             }),
         );
-        // A request another write moved during the post (the host's abort:
-        // `invalid`; a take: `unmined`) keeps its word: the hint never
-        // re-queues it.
-        sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
+        sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
             .bind(i64::from(attempts))
             .bind(history)
             .bind(now)
             .bind(req.proven_tx_req_id)
-            .execute(&mut *self.writer_conn().await?)
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+        commit(tx).await
     }
 
     /// The answer for `req` after a take, from what the store holds then:
@@ -171,11 +174,14 @@ impl StorageSqlx {
         words: serde_json::Value,
         competitors: &[String],
     ) -> Result<()> {
+        // Read and written in one write transaction: a word or a note
+        // another write sets stands.
+        let mut tx = self.write_tx().await?;
         let row: Option<(i64, i64, String, String)> = sqlx::query_as(
             "SELECT proven_tx_req_id, attempts, history, status FROM proven_tx_reqs WHERE txid = ?",
         )
         .bind(txid)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *tx)
         .await?;
         let Some((proven_tx_req_id, attempts, history, status)) = row else {
             return Ok(());
@@ -199,18 +205,14 @@ impl StorageSqlx {
                 "nextReaskMinutes": next,
             }),
         );
-        // A word another write set since the read above stands, as at the
-        // loop's own hint.
-        let written = sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending', 'unprocessed')")
+        sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
             .bind(attempts)
             .bind(history)
             .bind(now)
             .bind(proven_tx_req_id)
-            .execute(&mut *self.writer_conn().await?)
+            .execute(&mut *tx)
             .await?;
-        if written.rows_affected() == 0 {
-            return Ok(());
-        }
+        commit(tx).await?;
         self.queue_competitors(txid, competitors).await?;
         Ok(())
     }

@@ -13,7 +13,7 @@
 //! request's own sending. Its status: a request still to send (`unsent`,
 //! `sending`, `unprocessed`) is left `unsent`; any other word stays.
 
-use super::{Result, StorageSqlx, REQ_HISTORY_NOTES_KEPT};
+use super::{commit, Result, StorageSqlx, REQ_HISTORY_NOTES_KEPT};
 
 /// The `what` of the door's note.
 pub(crate) const DOOR_POST_NOTE: &str = "doorPost";
@@ -66,7 +66,8 @@ impl StorageSqlx {
     /// each instance's note replaces the door's older one for it (see the
     /// module). `own_request` is whether this presentation created the
     /// request; only then does its sending clock move. A named competitor
-    /// is queued for a proof ask.
+    /// is queued for a proof ask. The request is read and written in one
+    /// write transaction, so a word or a note another write sets stands.
     pub(in crate::storage::sqlx) async fn record_door_post_note(
         &self,
         txid: &str,
@@ -76,11 +77,12 @@ impl StorageSqlx {
         instances: &[InstanceNote],
         competitors: &[String],
     ) -> Result<()> {
+        let mut tx = self.write_tx().await?;
         let row: Option<(i64, i64, String, String)> = sqlx::query_as(
             "SELECT proven_tx_req_id, attempts, history, status FROM proven_tx_reqs WHERE txid = ?",
         )
         .bind(txid)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *tx)
         .await?;
         let Some((proven_tx_req_id, attempts, history, status)) = row else {
             return Ok(());
@@ -114,10 +116,8 @@ impl StorageSqlx {
         if clock {
             query = query.bind(attempts).bind(now);
         }
-        query
-            .bind(proven_tx_req_id)
-            .execute(&mut *self.writer_conn().await?)
-            .await?;
+        query.bind(proven_tx_req_id).execute(&mut *tx).await?;
+        commit(tx).await?;
         self.queue_competitors(txid, competitors).await?;
         Ok(())
     }

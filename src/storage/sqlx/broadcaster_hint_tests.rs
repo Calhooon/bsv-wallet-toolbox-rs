@@ -27,7 +27,7 @@ use crate::services::traits::{
 };
 use crate::services::WalletServices;
 use crate::storage::entities::ProvenTxReqStatus;
-use crate::storage::traits::WalletStorageProvider;
+use crate::storage::traits::{FindProvenTxReqsArgs, WalletStorageProvider, WalletStorageReader};
 use crate::storage::MonitorStorage;
 
 /// A transaction spending `parent_txid`:0 that differs from ours by its value.
@@ -522,4 +522,141 @@ async fn an_immediate_hint_leaves_a_word_set_after_its_read() {
         let noted = history.contains("immediateBroadcastHint");
         assert_eq!(noted, waiting, "{word}: {history}");
     }
+}
+
+/// Runs `hint` while another write holds the writer, and `sql` (bound with
+/// `value` and the txid) in that write once the hint has had time to read.
+async fn beside_a_write<T>(
+    s: &StorageSqlx,
+    txid: &str,
+    sql: &'static str,
+    value: &str,
+    hint: impl std::future::Future<Output = T>,
+) -> T {
+    let mut held = s.write_tx().await.unwrap();
+    let write = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query(sql)
+            .bind(value)
+            .bind(txid)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        super::storage_sqlx::commit(held).await.unwrap();
+    };
+    tokio::join!(hint, write).0
+}
+
+/// The door's note beside a word another write sets while the note waits
+/// for the writer: the word stands and the request's clock does not move,
+/// for a request the door made and for one it did not. A request still to
+/// send is left `unsent`, its clock moved only for the door's own.
+#[tokio::test]
+async fn a_door_note_leaves_a_word_set_while_it_waits() {
+    type Row = (String, i64, chrono::DateTime<Utc>, Vec<u8>, String);
+    const ROW: &str =
+        "SELECT status, attempts, updated_at, raw_tx, history FROM proven_tx_reqs WHERE txid = ?";
+    let mut wrong = Vec::new();
+    for own_request in [true, false] {
+        for word in ["unmined", "completed", "invalid", "doubleSpend", "sending"] {
+            let s = storage().await;
+            let ours = seed_announced(&s).await;
+            let before: Row = sqlx::query_as(ROW)
+                .bind(&ours.txid)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+            beside_a_write(
+                &s,
+                &ours.txid,
+                "UPDATE proven_tx_reqs SET status = ? WHERE txid = ?",
+                word,
+                s.record_door_post_note(&ours.txid, 1, own_request, "serviceError", &[], &[]),
+            )
+            .await
+            .unwrap();
+            let after: Row = sqlx::query_as(ROW)
+                .bind(&ours.txid)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+            let waiting = word == "sending";
+            let clock = waiting && own_request;
+            if after.0 != if waiting { "unsent" } else { word }
+                || after.1 != before.1 + i64::from(clock)
+                || (after.2 != before.2) != clock
+                || after.3 != before.3
+            {
+                wrong.push(format!(
+                    "own {own_request}, {word}: {} {}",
+                    after.0, after.1
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A note another write adds while a hint waits for the writer is kept
+/// beside the hint's own, by each of the three hints.
+#[tokio::test]
+async fn a_hint_keeps_a_note_written_while_it_waits() {
+    let mut lost = Vec::new();
+    for hint in ["doorPost", "immediateBroadcastHint", "sendWaitingHint"] {
+        let s = storage().await;
+        let ours = seed_announced(&s).await;
+        let req = s
+            .find_proven_tx_reqs(FindProvenTxReqsArgs {
+                txids: Some(vec![ours.txid.clone()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .remove(0);
+        let instance = [super::storage_sqlx::InstanceNote {
+            instance: "arcade".to_string(),
+            word: "no".to_string(),
+        }];
+        let write = async {
+            match hint {
+                "doorPost" => {
+                    s.record_door_post_note(&ours.txid, 1, true, "serviceError", &instance, &[])
+                        .await
+                }
+                "immediateBroadcastHint" => {
+                    s.record_immediate_broadcast_hint(
+                        &ours.txid,
+                        "serviceError",
+                        serde_json::json!([]),
+                        &[],
+                    )
+                    .await
+                }
+                _ => {
+                    s.record_send_waiting_hint(&req, 1, serde_json::json!([]), Utc::now())
+                        .await
+                }
+            }
+        };
+        beside_a_write(
+            &s,
+            &ours.txid,
+            "UPDATE proven_tx_reqs SET history = ? WHERE txid = ?",
+            r#"{"notes":[{"what":"another"}]}"#,
+            write,
+        )
+        .await
+        .unwrap();
+        let history = history_of(&s, &ours.txid).await;
+        let notes: Vec<&str> = history["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["what"].as_str())
+            .collect();
+        if notes != ["another", hint] {
+            lost.push(format!("{hint}: {notes:?}"));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
 }
