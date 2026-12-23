@@ -23,11 +23,12 @@
 //!   held copy of the transaction that hashes to its txid (its inputs cannot
 //!   be read): the request reads `invalid`, and a `refutedProofNotRecovered`
 //!   note says why.
-//! - a RECEIVED row alone: the request reads `invalid`.
+//! - a RECEIVED row alone, or no `failed` row but one never broadcast: the
+//!   request reads `invalid`.
 //!
-//! Beside a live row of the txid (another user's) the request stays that
-//! row's in every case above: it goes on asking for the proof, which
-//! completes every row.
+//! Beside a live row of the txid (`storage_sqlx::live_rows_on`: one a
+//! broadcaster may have taken) the request stays that row's in every case
+//! above: it goes on asking for the proof, which completes every row.
 //!
 //! No coin changes here: a refuted proof proves no spend. An input the row
 //! holds stays held (the locked-input re-check gives it back on the chain's
@@ -39,6 +40,7 @@ use sqlx::SqliteConnection;
 use super::abort_recovery::{
     failed_outgoing_rows, held_transaction_on, note_request_on, FailedState,
 };
+use super::storage_sqlx::live_rows_on;
 use crate::Result;
 
 /// The cause on the request's history: why the row was not recovered.
@@ -63,17 +65,18 @@ async fn note_on(
 }
 
 /// The request at the ended row's word, on the demotion's write, unless a
-/// live row of the txid (any user's) needs it asking.
+/// live row of the txid needs it asking.
 async fn end_request_on(
     conn: &mut SqliteConnection,
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    if live_rows_on(&mut *conn, txid).await? > 0 {
+        return Ok(());
+    }
     sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ?1 \
-         WHERE txid = ?2 AND status = 'unmined' \
-           AND NOT EXISTS (SELECT 1 FROM transactions \
-                           WHERE txid = ?2 AND status NOT IN ('failed', 'completed'))",
+        "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
+         WHERE txid = ? AND status = 'unmined'",
     )
     .bind(now)
     .bind(txid)
@@ -119,17 +122,16 @@ pub(crate) async fn ask_beside_refuted_proof_on(
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
-    let (failed, outgoing, live): (i64, i64, i64) = sqlx::query_as(
-        "SELECT COUNT(CASE WHEN status = 'failed' THEN 1 END), \
-                COUNT(CASE WHEN status = 'failed' AND is_outgoing = 1 THEN 1 END), \
-                COUNT(CASE WHEN status NOT IN ('failed', 'completed') THEN 1 END) \
+    let (rows, outgoing): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), \
+                COUNT(CASE WHEN status = 'failed' AND is_outgoing = 1 THEN 1 END) \
          FROM transactions WHERE txid = ?",
     )
     .bind(txid)
     .fetch_one(&mut *conn)
     .await?;
     if outgoing == 0 {
-        if failed > 0 {
+        if rows > 0 {
             end_request_on(conn, txid, now).await?;
         }
         return Ok(false);
@@ -152,7 +154,7 @@ pub(crate) async fn ask_beside_refuted_proof_on(
         return Ok(false);
     }
     let taken = input_taken_on(conn, txid, &outpoints).await?;
-    if live > 0 {
+    if live_rows_on(&mut *conn, txid).await? > 0 {
         return Ok(false);
     }
     if taken || rows.iter().all(|r| r.state == FailedState::Locked) {
