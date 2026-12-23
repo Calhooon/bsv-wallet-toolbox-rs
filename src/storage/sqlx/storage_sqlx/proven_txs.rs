@@ -334,6 +334,31 @@ fn anchor_from_row(row: (String, i64, String, String)) -> ProvenTxAnchor {
 }
 
 impl StorageSqlx {
+    /// The bytes of `txid` from the services, where no copy this store
+    /// holds hashes to it ([`hashing_copy_on`]) and theirs does. `None`:
+    /// a copy is held, no services are set, or none answered with the
+    /// transaction (a fault is the next pass's to ask again).
+    async fn bytes_to_prove(&self, txid: &str) -> Result<Option<Vec<u8>>> {
+        let mut conn = self.pool().acquire().await?;
+        let held = hashing_copy_on(&mut conn, txid, None).await?.is_some();
+        drop(conn);
+        if held {
+            return Ok(None);
+        }
+        let Ok(services) = crate::storage::WalletStorageReader::get_services(self) else {
+            return Ok(None);
+        };
+        Ok(match services.get_raw_tx(txid, false).await {
+            Ok(answer) => answer
+                .raw_tx
+                .filter(|raw| crate::proof_leaf::hashes_to(raw, txid)),
+            Err(e) => {
+                tracing::debug!(txid = %txid, error = %e, "ingest_merkle_proof: the transaction's bytes were not fetched");
+                None
+            }
+        })
+    }
+
     /// Validate and store a merkle proof for a transaction, completing its
     /// proven_tx_req and transaction records.
     ///
@@ -448,6 +473,11 @@ impl StorageSqlx {
             .map(|s| s.to_string())
             .unwrap_or_else(|| computed_root.to_string());
 
+        // The proof is judged by, and stored with, the transaction's bytes.
+        // A row synced without them has none here: ask for them, once the
+        // path's root stands and with no lock held.
+        let fetched = self.bytes_to_prove(txid).await?;
+
         // ONE funnel for every proof store (`store_validated_proof_on`): the
         // gate read on the write connection, replace-on-differ (ts-stack
         // `internalizeAction`: "in the event of a reorg, the proof in this
@@ -465,7 +495,7 @@ impl StorageSqlx {
                 merkle_root: &merkle_root,
                 merkle_path: merkle_path_bytes,
                 idx: bump_leaf_index(&bump, txid),
-                raw_tx: None,
+                raw_tx: fetched.as_deref(),
             },
         )
         .await?;
