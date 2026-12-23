@@ -518,7 +518,7 @@ async fn output_without_purpose_is_not_offered_as_change() {
 }
 
 #[tokio::test]
-async fn output_newer_row_without_purpose_is_not_offered_as_change() {
+async fn output_newer_row_without_purpose_keeps_the_stored_one() {
     let mut sync = OutputSync::new().await;
     let mut chunk = sync.export().await;
     OutputSync::managed_change(&mut chunk, Some("change"));
@@ -528,8 +528,8 @@ async fn output_newer_row_without_purpose_is_not_offered_as_change() {
     OutputSync::managed_change(&mut chunk, None);
     chunk.outputs.as_mut().unwrap()[0].updated_at += Duration::seconds(1);
     sync.apply(chunk).await;
-    assert_eq!(sync.change_offered().await, (0, false, false));
-    assert_eq!(sync.stored_purpose().await, "");
+    assert_eq!(sync.change_offered().await, (1, true, true));
+    assert_eq!(sync.stored_purpose().await, "change");
 }
 
 #[tokio::test]

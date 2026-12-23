@@ -2150,14 +2150,17 @@ async fn upsert_output(
         // Update if chunk is newer. EntityOutput.mergeExisting (ts-stack
         // edf6e03, :340-357) assigns these columns and no others: it leaves
         // transaction_id (the match key), satoshis, derivation_prefix,
-        // derivation_suffix and sequence_number as stored (#276, #298).
+        // derivation_suffix and sequence_number as stored (#276, #298). A
+        // store that does not send `purpose` says nothing of it, nor of
+        // `provided_by`: both stay, so a received coin is still one.
         if output.updated_at > local_updated {
             sqlx::query(
                 r#"
                 UPDATE outputs
                 SET basket_id = ?, locking_script = ?,
                     script_length = ?, script_offset = ?, type = ?, spendable = ?, change = ?,
-                    sender_identity_key = ?, custom_instructions = ?, provided_by = ?, purpose = ?,
+                    sender_identity_key = ?, custom_instructions = ?,
+                    provided_by = COALESCE(?, provided_by), purpose = COALESCE(?, purpose),
                     output_description = ?, spent_by = ?, spending_description = ?,
                     updated_at = ?
                 WHERE output_id = ?
@@ -2172,8 +2175,8 @@ async fn upsert_output(
             .bind(output.change)
             .bind(&output.sender_identity_key)
             .bind(&output.custom_instructions)
-            .bind(&output.provided_by)
-            .bind(output.purpose.as_deref().unwrap_or(""))
+            .bind(output.purpose.as_ref().map(|_| &output.provided_by))
+            .bind(&output.purpose)
             .bind(&output.output_description)
             .bind(local_spent_by)
             .bind(&output.spending_description)
