@@ -20,6 +20,12 @@ async fn held_tx(s: &StorageSqlx, user: i64, reference: &str, txid: &str, status
     exec(s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,raw_tx,input_beef,created_at,updated_at) VALUES ({user},'{status}','{reference}',0,0,'held','{txid}',X'aa',X'bb',{day},{day})")).await
 }
 
+/// A request of `txid` on `s` with these JSON columns, stamped day 0.
+async fn held_req(s: &StorageSqlx, txid: &str, history: &str, notify: &str, batch: Option<&str>) {
+    let batch = batch.map_or("NULL".to_string(), |b| format!("'{b}'"));
+    exec(s, &format!("INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,input_beef,batch,created_at,updated_at) VALUES ('{txid}','unmined',2,'{history}',1,'{notify}',X'aa',X'bb',{batch},{THEN},{THEN})")).await;
+}
+
 /// Alice's store and her id there.
 async fn alices() -> (std::sync::Arc<StorageSqlx>, i64) {
     let s = store(DST).await;
@@ -39,6 +45,129 @@ async fn status_of(s: &StorageSqlx, reference: &str) -> String {
         .fetch_one(s.pool())
         .await
         .unwrap()
+}
+
+/// A held request keeps its status, attempts, link and bytes whatever the
+/// chunk's says; the notes and the notify ids are united; a batch is taken
+/// where none is held.
+#[tokio::test]
+async fn an_existing_request_is_merged_not_replaced() {
+    let (s, user) = alices().await;
+    let p = proof(7, 'a');
+    let t = p.txid.clone();
+    let mine = held_tx(&s, user, "held", &t, "unproven").await;
+    held_req(
+        &s,
+        &t,
+        r#"{"notes":[{"what":"a","when":"2026-01-01T00:00:00Z"}]}"#,
+        &format!(r#"{{"transactionIds":[{mine}]}}"#),
+        None,
+    )
+    .await;
+    let mut theirs = request(3, &t, Some(7));
+    theirs.status = ProvenTxReqStatus::Invalid;
+    theirs.attempts = 99;
+    theirs.raw_tx = Some(vec![]);
+    theirs.history = r#"{"notes":[{"what":"a","when":"2026-01-01T00:00:00Z"},{"what":"b","when":"2026-01-02T00:00:00Z"}]}"#.to_string();
+    theirs.notify = r#"{"transactionIds":[50]}"#.to_string();
+    theirs.notified = true;
+    theirs.batch = Some("B1".to_string());
+    theirs.updated_at = at(30);
+    let mut chunk = chunk_for(ALICE);
+    chunk.proven_txs = Some(vec![p]);
+    chunk.transactions = Some(vec![transaction(50, "theirs", Some(&"b".repeat(64)))]);
+    chunk.proven_tx_reqs = Some(vec![theirs]);
+    // The same chunk again adds nothing.
+    apply(&s, chunk.clone()).await.unwrap();
+    apply(&s, chunk).await.unwrap();
+    let brought = count(
+        &s,
+        "SELECT transaction_id FROM transactions WHERE reference = 'theirs'",
+    )
+    .await;
+    assert_eq!(
+        req_row(&s, &t).await,
+        (
+            "unmined".to_string(),
+            2,
+            vec![0xaa],
+            Some(vec![0xbb]),
+            None,
+            r#"{"notes":[{"what":"a","when":"2026-01-01T00:00:00Z"},{"what":"b","when":"2026-01-02T00:00:00Z"}]}"#.to_string(),
+            format!(r#"{{"transactionIds":[{mine},{brought}]}}"#),
+            Some("B1".to_string()),
+        )
+    );
+    assert_eq!(count(&s, "SELECT notified FROM proven_tx_reqs").await, 0);
+}
+
+/// An older request's notes and notify ids are united too, and the held
+/// stamp stands.
+#[tokio::test]
+async fn an_older_request_still_adds_its_notes() {
+    let (s, _) = alices().await;
+    let t = "a".repeat(64);
+    let note = r#"{"notes":[{"what":"b","when":"2026-01-02T00:00:00Z"}]}"#;
+    held_req(&s, &t, "{}", "{}", None).await;
+    let mut theirs = request(3, &t, None);
+    theirs.history = note.to_string();
+    theirs.updated_at = at(-5);
+    let mut chunk = chunk_for(ALICE);
+    chunk.proven_tx_reqs = Some(vec![theirs]);
+    apply(&s, chunk).await.unwrap();
+    assert_eq!(req_row(&s, &t).await.5, note);
+    let kept = "SELECT COUNT(*) FROM proven_tx_reqs WHERE updated_at LIKE '2026-01-01%'";
+    assert_eq!(count(&s, kept).await, 1);
+}
+
+/// A request whose batch differs from the held one refuses the chunk.
+#[tokio::test]
+async fn a_request_with_another_batch_is_refused() {
+    let (s, _) = alices().await;
+    let t = "a".repeat(64);
+    held_req(&s, &t, "{}", "{}", Some("B0")).await;
+    let mut theirs = request(3, &t, None);
+    theirs.batch = Some("B1".to_string());
+    let mut chunk = chunk_for(ALICE);
+    chunk.proven_tx_reqs = Some(vec![theirs]);
+    assert_eq!(
+        refusal(&apply(&s, chunk).await),
+        format!("Sync error: sync chunk request {t} batch B1 differs from the held batch B0")
+    );
+    assert_eq!(req_row(&s, &t).await.7.as_deref(), Some("B0"));
+}
+
+/// A new request's status is stored in the reference's own words.
+#[tokio::test]
+async fn a_new_requests_status_is_stored_in_the_references_words() {
+    use ProvenTxReqStatus::*;
+    let (s, _) = alices().await;
+    let mut chunk = chunk_for(ALICE);
+    let rows = [DoubleSpend, InProgress, NotFound, NoSend, NonFinal]
+        .into_iter()
+        .enumerate()
+        .map(|(i, status)| {
+            let mut r = request(i as i64 + 1, &format!("{i}").repeat(64), None);
+            r.status = status;
+            r
+        });
+    chunk.proven_tx_reqs = Some(rows.collect());
+    apply(&s, chunk).await.unwrap();
+    let words: Vec<String> =
+        ::sqlx::query_scalar("SELECT status FROM proven_tx_reqs ORDER BY txid")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        words,
+        [
+            "doubleSpend",
+            "inProgress",
+            "notFound",
+            "nosend",
+            "nonfinal"
+        ]
+    );
 }
 
 /// An older transaction row that links a proof where the held one links none

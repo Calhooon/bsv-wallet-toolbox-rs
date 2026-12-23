@@ -293,6 +293,12 @@ async fn the_review_writes_nothing_when_a_row_moved_while_the_tracker_answered()
 async fn a_synced_request_and_proof_row_complete_only_on_a_checked_root() {
     for mode in [REFUTE, CONFIRM] {
         let (f, _tracker, parts) = aborted(mode).await;
+        // The request comes new: one this store holds keeps its own word.
+        sqlx::query("DELETE FROM proven_tx_reqs WHERE txid = ?")
+            .bind(&f.txid)
+            .execute(f.store.writer())
+            .await
+            .unwrap();
         let identity = PrivateKey::random().public_key().to_hex();
         f.store.find_or_insert_user(&identity).await.unwrap();
         let args = RequestSyncChunkArgs {

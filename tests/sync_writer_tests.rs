@@ -497,7 +497,7 @@ async fn a_peer_that_reads_its_offsets_from_the_stored_map_reaches_the_end() {
     assert_eq!(left, 0);
 }
 
-/// A request's word that another write sets while a chunk waits for the
+/// A transaction's word that another write sets while a chunk waits for the
 /// writer stands: the chunk compares its row with the one stored when it
 /// writes.
 #[tokio::test]
@@ -515,14 +515,14 @@ async fn a_word_written_while_a_chunk_waits_for_the_writer_stands() {
         .unwrap();
     let txid = proof(0, 'a').txid;
     let mut held = chunk_for(ALICE);
-    held.proven_tx_reqs = Some(vec![request(3, &txid, None)]);
+    held.transactions = Some(vec![transaction(3, "r", Some(&txid))]);
     s.process_sync_chunk(args_for(ALICE), held).await.unwrap();
 
-    let mut newer = request(3, &txid, None);
-    newer.status = ProvenTxReqStatus::Unsent;
+    let mut newer = transaction(3, "r", Some(&txid));
+    newer.status = TransactionStatus::Sending;
     newer.updated_at = at(1);
     let mut chunk = chunk_for(ALICE);
-    chunk.proven_tx_reqs = Some(vec![newer]);
+    chunk.transactions = Some(vec![newer]);
     let mut write = s.write_tx().await.unwrap();
     let waiting = tokio::spawn({
         let s = s.clone();
@@ -532,16 +532,15 @@ async fn a_word_written_while_a_chunk_waits_for_the_writer_stands() {
     // is not there yet reads the row later still, so the answer below does
     // not turn on the wait.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    ::sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'doubleSpend', updated_at = ? WHERE txid = ?",
-    )
-    .bind(at(2))
-    .bind(&txid)
-    .execute(&mut *write)
-    .await
-    .unwrap();
+    ::sqlx::query("UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ?")
+        .bind(at(2))
+        .bind(&txid)
+        .execute(&mut *write)
+        .await
+        .unwrap();
     write.commit().await.unwrap();
     let r = bounded("the waiting chunk", waiting).await.unwrap();
     assert_eq!(refusal(&r), "ok");
-    assert_eq!(req_row(&s, &txid).await.0, "doubleSpend");
+    let stands = "SELECT COUNT(*) FROM transactions WHERE status = 'failed'";
+    assert_eq!(count(&s, stands).await, 1);
 }

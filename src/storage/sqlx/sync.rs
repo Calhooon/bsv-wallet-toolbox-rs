@@ -814,22 +814,11 @@ async fn apply_chunk(
     // Process proven tx reqs last: `notify` names transactions by id.
     if let Some(reqs) = &chunk.proven_tx_reqs {
         for req in reqs {
-            let mut req = req.clone();
             let raw = req.raw_tx.as_deref();
             let named = req.proven_tx_id.is_some();
-            match held_proof_link(&mut *conn, named, Some(&req.txid), raw).await? {
-                ProofLink::Held(id) => req.proven_tx_id = id,
-                ProofLink::NotHeld | ProofLink::Unprovable => {
-                    req.proven_tx_id = None;
-                    if req.status == ProvenTxReqStatus::Completed {
-                        req.status = ProvenTxReqStatus::Unmined;
-                    }
-                }
-            }
-            if let Some(notify) = mapped_notify(&req.notify, transaction_id_map) {
-                req.notify = notify;
-            }
-            let upsert_result = upsert_proven_tx_req(&mut *conn, &req).await?;
+            let link = held_proof_link(&mut *conn, named, Some(&req.txid), raw).await?;
+            let upsert_result =
+                upsert_proven_tx_req(&mut *conn, req, link, transaction_id_map).await?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -1763,86 +1752,83 @@ async fn upsert_proven_tx(
     }
 }
 
-/// A request's `notify` with the transactions it names by the source's ids
-/// named by this store's; one this sync has not mapped is left out. `None`
-/// where it names none.
-fn mapped_notify(notify: &str, transactions: &HashMap<i64, i64>) -> Option<String> {
-    let mut notify: serde_json::Value = serde_json::from_str(notify).ok()?;
-    let ids = notify.get_mut("transactionIds")?.as_array_mut()?;
-    *ids = ids
-        .iter()
-        .filter_map(|id| transactions.get(&id.as_i64()?))
-        .map(|id| serde_json::json!(id))
-        .collect();
-    Some(notify.to_string())
-}
-
+/// Writes a synced request.
+///
+/// A held request is merged as the reference's
+/// `EntityProvenTxReq.mergeExisting` merges it, whichever row is newer: its
+/// status, attempts, proof link and bytes are this store's own account of
+/// the transaction and stay; the notes and the notify ids are united; a
+/// batch is taken where none is held, and one that differs refuses the
+/// chunk.
 async fn upsert_proven_tx_req(
     conn: &mut SqliteConnection,
     req: &TableProvenTxReq,
+    link: ProofLink,
+    transactions: &HashMap<i64, i64>,
 ) -> Result<UpsertResult> {
-    // Check if exists by txid
+    use super::sync_merge::{mapped_notify_ids, merged_history, notify_ids, notify_naming};
     let existing = sqlx::query(
         r#"
-        SELECT proven_tx_req_id, updated_at FROM proven_tx_reqs
-        WHERE txid = ?
+        SELECT proven_tx_req_id, history, notify, notified, batch, updated_at
+        FROM proven_tx_reqs WHERE txid = ?
         "#,
     )
     .bind(&req.txid)
     .fetch_optional(&mut *conn)
     .await?;
-
-    let status_str = super::request_words::stored(req.status);
+    let named = mapped_notify_ids(&req.notify, transactions);
+    // Naming a transaction to notify makes the request one to notify again.
+    let names_some = named.as_ref().is_some_and(|ids| !ids.is_empty());
 
     if let Some(row) = existing {
         let local_id: i64 = row.get("proven_tx_req_id");
         let local_updated: DateTime<Utc> = row.get("updated_at");
-
-        // Update if chunk is newer. Mirror the INSERT column set: canonical
-        // process_action can mutate notify / raw_tx / input_beef / batch
-        // post-creation (attempts append, post-broadcast metadata, multi-tx
-        // batch regroup), so the UPDATE must refresh those alongside
-        // status/attempts/history/notified/proven_tx_id or a newer-wins
-        // replacement on an existing local row silently keeps the older
-        // mutable state. raw_tx is BLOB NOT NULL — coalesce to empty if
-        // the chunk's req carries None (real reqs always carry it).
-        if req.updated_at > local_updated {
-            sqlx::query(
-                r#"
-                UPDATE proven_tx_reqs
-                SET status = ?, attempts = ?, history = ?, notified = ?,
-                    notify = ?, raw_tx = ?, input_beef = ?, proven_tx_id = ?,
-                    batch = ?, updated_at = ?
-                WHERE proven_tx_req_id = ?
-                "#,
-            )
-            .bind(status_str)
-            .bind(req.attempts)
-            .bind(&req.history)
-            .bind(req.notified as i32)
-            .bind(&req.notify)
-            .bind(req.raw_tx.clone().unwrap_or_default())
-            .bind(&req.input_beef)
-            .bind(req.proven_tx_id)
-            .bind(&req.batch)
-            .bind(req.updated_at)
-            .bind(local_id)
-            .execute(&mut *conn)
-            .await?;
+        let mut notify: String = row.get("notify");
+        let notified: bool = row.get("notified");
+        let held_batch: Option<String> = row.get("batch");
+        if let (Some(held), Some(theirs)) = (&held_batch, &req.batch) {
+            if held != theirs {
+                return Err(Error::SyncError(format!(
+                    "sync chunk request {} batch {theirs} differs from the held batch {held}",
+                    req.txid
+                )));
+            }
         }
+        if let Some(mut ids) = named.filter(|_| names_some) {
+            ids.extend(notify_ids(&notify));
+            notify = notify_naming(&notify, &ids);
+        }
+        sqlx::query(
+            r#"
+            UPDATE proven_tx_reqs
+            SET history = ?, notify = ?, notified = ?, batch = ?, updated_at = ?
+            WHERE proven_tx_req_id = ?
+            "#,
+        )
+        .bind(merged_history(row.get("history"), &req.history))
+        .bind(notify)
+        .bind(notified && !names_some)
+        .bind(held_batch.as_ref().or(req.batch.as_ref()))
+        .bind(req.updated_at.max(local_updated))
+        .bind(local_id)
+        .execute(&mut *conn)
+        .await?;
 
         Ok(UpsertResult {
             local_id,
             is_new: false,
         })
     } else {
-        // Insert new. raw_tx is BLOB NOT NULL (no default) — it MUST be in the
-        // INSERT or applying a pulled chunk carrying a proven_tx_req fails the
-        // NOT NULL constraint (sqlite rc=19), aborting the sync. Also carry
-        // input_beef/notify/batch for re-broadcast fidelity (notify drives the
-        // monitor's notification state; batch groups multi-tx broadcasts in
-        // send_waiting). Coalesce a missing raw_tx to an empty blob (real reqs
-        // always carry it).
+        let status = match req.status {
+            ProvenTxReqStatus::Completed if !link.may_complete() => ProvenTxReqStatus::Unmined,
+            status => status,
+        };
+        let notify = match named {
+            Some(ids) => notify_naming(&req.notify, &ids),
+            None => req.notify.clone(),
+        };
+        // raw_tx is NOT NULL: a request that carries none is stored with
+        // empty bytes.
         let result = sqlx::query(
             r#"
             INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, input_beef, proven_tx_id, batch, created_at, updated_at)
@@ -1850,14 +1836,14 @@ async fn upsert_proven_tx_req(
             "#,
         )
         .bind(&req.txid)
-        .bind(status_str)
+        .bind(super::request_words::stored(status))
         .bind(req.attempts)
         .bind(&req.history)
-        .bind(req.notified as i32)
-        .bind(&req.notify)
+        .bind(req.notified && !names_some)
+        .bind(notify)
         .bind(req.raw_tx.clone().unwrap_or_default())
         .bind(&req.input_beef)
-        .bind(req.proven_tx_id)
+        .bind(link.id())
         .bind(&req.batch)
         .bind(req.created_at)
         .bind(req.updated_at)
