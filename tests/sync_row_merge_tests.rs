@@ -131,23 +131,6 @@ async fn an_older_request_still_adds_its_notes() {
     assert_eq!(count(&s, kept).await, 1);
 }
 
-/// A request whose batch differs from the held one refuses the chunk.
-#[tokio::test]
-async fn a_request_with_another_batch_is_refused() {
-    let (s, _) = alices().await;
-    let t = "a".repeat(64);
-    held_req(&s, &t, "{}", "{}", Some("B0")).await;
-    let mut theirs = request(3, &t, None);
-    theirs.batch = Some("B1".to_string());
-    let mut chunk = chunk_for(ALICE);
-    chunk.proven_tx_reqs = Some(vec![theirs]);
-    assert_eq!(
-        refusal(&apply(&s, chunk).await),
-        format!("Sync error: sync chunk request {t} batch B1 differs from the held batch B0")
-    );
-    assert_eq!(req_row(&s, &t).await.7.as_deref(), Some("B0"));
-}
-
 /// A new request's status is stored in the reference's own words.
 #[tokio::test]
 async fn a_new_requests_status_is_stored_in_the_references_words() {

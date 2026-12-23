@@ -190,3 +190,93 @@ async fn a_store_that_holds_a_txid_twice_keeps_its_two_rows() {
     let want = [("refA", "from refC"), ("refB", "from refB")];
     assert_eq!(held, want.map(|(r, d)| (r.to_string(), d.to_string())));
 }
+
+// 4. A backup never stops for a batch.
+
+/// A request sent again in a second group send is backed up with its new
+/// batch, and so is what comes after it.
+#[tokio::test]
+async fn a_request_sent_again_in_a_new_batch_is_backed_up() {
+    let (a, ua) = alices(SRC).await;
+    let (b, _) = alices(DST).await;
+    let mut ids = vec![];
+    for n in 1..=3u8 {
+        let (txid, raw, _, _) = mined(n);
+        let raw = hex::encode(raw);
+        exec(&a, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({ua},'nosend','r{n}',1,-1,1,0,'pay','{txid}',X'{raw}',{D1},{D1})")).await;
+        exec(&a, &format!("INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,input_beef,created_at,updated_at) VALUES ('{txid}','nosend',0,'{{}}',0,'{{}}',X'{raw}',X'0100beef0000',{D1},{D1})")).await;
+        ids.push(txid);
+    }
+    let batch = "SELECT batch FROM proven_tx_reqs ORDER BY txid";
+    for set in [[0, 1], [0, 2]] {
+        let args = StorageProcessActionArgs {
+            is_new_tx: false,
+            is_send_with: true,
+            is_no_send: false,
+            is_delayed: true,
+            reference: None,
+            txid: None,
+            raw_tx: None,
+            send_with: set.map(|i: usize| ids[i].clone()).to_vec(),
+        };
+        let auth = AuthId::with_user_id(ALICE, ua);
+        a.process_action(&auth, args).await.unwrap();
+        sync(&a, &b).await;
+        let [sent, held] = [&a, &b].map(|s| async {
+            let rows: Vec<Option<String>> =
+                ::sqlx::query_scalar(batch).fetch_all(s.pool()).await.unwrap();
+            rows
+        });
+        assert_eq!(held.await, sent.await);
+    }
+    received(&a, ua, 9, "later", D9).await;
+    sync(&a, &b).await;
+    let later = "SELECT COUNT(*) FROM transactions WHERE reference = 'later'";
+    assert_eq!(count(&b, later).await, 1);
+}
+
+/// The newer row's batch stands; a row that names none, or an empty one,
+/// changes none.
+#[tokio::test]
+async fn the_newer_rows_batch_stands() {
+    let t = "a".repeat(64);
+    for (held, theirs, day, want) in [
+        (Some("B0"), Some("B1"), 30, Some("B1")),
+        (Some("B0"), Some("B1"), -5, Some("B0")),
+        (Some("B0"), None, 30, Some("B0")),
+        (Some("B0"), Some(""), 30, Some("B0")),
+        (None, Some("B1"), -5, Some("B1")),
+        (Some(""), Some("B1"), -5, Some("B1")),
+        (None, Some(""), 30, None),
+    ] {
+        let (s, _) = alices(DST).await;
+        let batch = held.map_or("NULL".to_string(), |b| format!("'{b}'"));
+        exec(&s, &format!("INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,batch,created_at,updated_at) VALUES ('{t}','unmined',2,'{{}}',1,'{{}}',X'aa',{batch},{D1},{D1})")).await;
+        let mut r = request(3, &t, None);
+        r.batch = theirs.map(str::to_string);
+        r.updated_at = at(day);
+        let mut chunk = chunk_for(ALICE);
+        chunk.proven_tx_reqs = Some(vec![r]);
+        apply(&s, chunk).await;
+        let got = req_row(&s, &t).await.7;
+        assert_eq!(got.as_deref(), want, "{held:?} {theirs:?} day {day}");
+    }
+}
+
+/// A request with no batch is read, and sent, as one with none.
+#[tokio::test]
+async fn a_request_with_no_batch_reads_as_none() {
+    for stored in ["NULL", "''"] {
+        let (s, u) = alices(SRC).await;
+        let (txid, ..) = mined(1);
+        received(&s, u, 1, "r", D1).await;
+        exec(&s, &format!("INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,batch,created_at,updated_at) VALUES ('{txid}','unmined',0,'{{}}',0,'{{}}',X'aa',{stored},{D1},{D1})")).await;
+        let sent = s.get_sync_chunk(args_for(ALICE)).await.unwrap();
+        assert_eq!(sent.proven_tx_reqs.unwrap()[0].batch, None, "{stored}");
+        let read = s
+            .find_proven_tx_reqs(FindProvenTxReqsArgs::default())
+            .await
+            .unwrap();
+        assert_eq!(read[0].batch, None, "{stored}");
+    }
+}

@@ -332,8 +332,11 @@
     commissions from one row to the other, which this release does not do.
   - A request: the held status, attempts, proof link and bytes stay; the
     history notes and the `notify` ids of both are kept, and `notified` is
-    false again where the chunk names a transaction; a batch is taken where
-    none is held, and a different one refuses the chunk.
+    false again where the chunk names a transaction. Where both name a
+    batch the newer row's stands: a request posted again in another group
+    send has a new batch, and the reference and 0.13.10 refuse its chunk and
+    with it every later sync. A request with no batch is read, and sent, as
+    one with none, where it was an empty text.
   - A history note that names a user by number (`user`, `userId`) names it by
     this store's number, where the reference and 0.13.10 keep the sender's.
     A user the sync does not bring has none here, so its number is left out

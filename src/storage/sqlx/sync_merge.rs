@@ -31,6 +31,11 @@ pub(super) fn merged_status<'a>(
     }
 }
 
+/// A text column's word: an empty one says nothing, as NULL does.
+pub(super) fn said(text: Option<String>) -> Option<String> {
+    text.filter(|text| !text.is_empty())
+}
+
 /// The properties of a note that name a user by number: this line's
 /// `doorPost` and the reference's `internalizeAction` notes.
 const NOTE_USER: [&str; 2] = ["user", "userId"];

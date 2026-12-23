@@ -1036,7 +1036,7 @@ async fn fetch_proven_tx_reqs_for_sync(
                 raw_tx: row.try_get("raw_tx").ok().flatten(),
                 input_beef: row.try_get("input_beef").ok().flatten(),
                 proven_tx_id: row.get("proven_tx_id"),
-                batch: row.try_get("batch").ok(),
+                batch: super::sync_merge::said(row.get("batch")),
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
             }
@@ -1781,9 +1781,10 @@ async fn upsert_proven_tx(
 /// A held request is merged as the reference's
 /// `EntityProvenTxReq.mergeExisting` merges it, whichever row is newer: its
 /// status, attempts, proof link and bytes are this store's own account of
-/// the transaction and stay; the notes and the notify ids are united; a
-/// batch is taken where none is held, and one that differs refuses the
-/// chunk.
+/// the transaction and stay; the notes and the notify ids are united. The
+/// newer row's batch stands, or the one row's that names one: a request
+/// posted again in another group send has a new batch (the reference refuses
+/// the chunk).
 async fn upsert_proven_tx_req(
     conn: &mut SqliteConnection,
     req: &TableProvenTxReq,
@@ -1791,7 +1792,7 @@ async fn upsert_proven_tx_req(
     history: &str,
     transactions: &HashMap<i64, i64>,
 ) -> Result<UpsertResult> {
-    use super::sync_merge::{mapped_notify_ids, merged_history, notify_ids, notify_naming};
+    use super::sync_merge::{mapped_notify_ids, merged_history, notify_ids, notify_naming, said};
     let existing = sqlx::query(
         r#"
         SELECT proven_tx_req_id, history, notify, notified, batch, updated_at
@@ -1801,6 +1802,7 @@ async fn upsert_proven_tx_req(
     .bind(&req.txid)
     .fetch_optional(&mut *conn)
     .await?;
+    let batch = said(req.batch.clone());
     let named = mapped_notify_ids(&req.notify, transactions);
     // Naming a transaction to notify makes the request one to notify again.
     let names_some = named.as_ref().is_some_and(|ids| !ids.is_empty());
@@ -1810,15 +1812,12 @@ async fn upsert_proven_tx_req(
         let local_updated: DateTime<Utc> = row.get("updated_at");
         let mut notify: String = row.get("notify");
         let notified: bool = row.get("notified");
-        let held_batch: Option<String> = row.get("batch");
-        if let (Some(held), Some(theirs)) = (&held_batch, &req.batch) {
-            if held != theirs {
-                return Err(Error::SyncError(format!(
-                    "sync chunk request {} batch {theirs} differs from the held batch {held}",
-                    req.txid
-                )));
-            }
-        }
+        let held_batch = said(row.get("batch"));
+        let batch = if req.updated_at > local_updated {
+            batch.or(held_batch)
+        } else {
+            held_batch.or(batch)
+        };
         if let Some(mut ids) = named.filter(|_| names_some) {
             ids.extend(notify_ids(&notify));
             notify = notify_naming(&notify, &ids);
@@ -1833,7 +1832,7 @@ async fn upsert_proven_tx_req(
         .bind(merged_history(row.get("history"), history))
         .bind(notify)
         .bind(notified && !names_some)
-        .bind(held_batch.as_ref().or(req.batch.as_ref()))
+        .bind(batch)
         .bind(req.updated_at.max(local_updated))
         .bind(local_id)
         .execute(&mut *conn)
@@ -1869,7 +1868,7 @@ async fn upsert_proven_tx_req(
         .bind(req.raw_tx.clone().unwrap_or_default())
         .bind(&req.input_beef)
         .bind(link.id())
-        .bind(&req.batch)
+        .bind(batch)
         .bind(req.created_at)
         .bind(req.updated_at)
         .execute(&mut *conn)

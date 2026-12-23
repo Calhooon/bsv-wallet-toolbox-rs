@@ -113,7 +113,7 @@ impl StorageSqlx {
                 raw_tx: row.try_get("raw_tx").ok().flatten(),
                 input_beef: row.try_get("input_beef").ok().flatten(),
                 proven_tx_id: row.get("proven_tx_id"),
-                batch: row.try_get("batch").ok(),
+                batch: crate::storage::sqlx::sync_merge::said(row.get("batch")),
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
             });
