@@ -730,9 +730,6 @@ impl Arcade {
                 return None;
             }
         };
-        if !info.txid.eq_ignore_ascii_case(txid) {
-            return None;
-        }
         let entry = |status: &str, what: &str, double_spend, orphan_mempool, service_error| {
             PostTxResultForTxid {
                 txid: txid.to_string(),
@@ -916,7 +913,9 @@ impl Arcade {
 
     /// Query the current status of a transaction (`GET /tx/{txid}`).
     ///
-    /// Only works for transactions Arcade has seen.
+    /// Only works for transactions Arcade has seen. A document whose own
+    /// txid is not `txid` (letter case aside) is no word about it: `None`,
+    /// as for a transaction Arcade does not hold.
     pub async fn get_tx_status(&self, txid: &str) -> Result<Option<ArcadeTxInfo>> {
         let url = format!("{}/tx/{}", self.url, txid);
         let response = self
@@ -932,7 +931,7 @@ impl Arcade {
                 let data: ArcadeTxInfo = response.json().await.or_door(|e| {
                     Error::ServiceError(format!("Failed to parse Arcade tx info: {}", e))
                 })?;
-                Ok(Some(data))
+                Ok(Some(data).filter(|d| d.txid.eq_ignore_ascii_case(txid)))
             }
             reqwest::StatusCode::NOT_FOUND => Ok(None),
             status => Err(Error::ServiceError(format!(

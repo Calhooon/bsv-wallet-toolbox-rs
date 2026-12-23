@@ -130,6 +130,19 @@ async fn the_door_lifts_the_child_on_its_own_status() {
     assert!(read, "T's own status was read");
 }
 
+/// Arcade's status document for T naming another transaction, mined: no
+/// word about T, which stays held.
+#[tokio::test]
+async fn the_door_does_not_lift_the_child_on_a_document_about_another_txid() {
+    let ((rows, request), read) = received(200, |_| {
+        format!(r#"{{"txid":"{}","txStatus":"MINED"}}"#, "cd".repeat(32))
+    })
+    .await;
+    assert_eq!(rows, vec!["sending".to_string()]);
+    assert_eq!(request, "unsent");
+    assert!(read, "T's own status was read");
+}
+
 /// The real services in Arcade mode at `url`.
 fn arcade_services(url: String) -> Services {
     Services::with_options(

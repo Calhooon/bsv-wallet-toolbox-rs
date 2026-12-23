@@ -147,3 +147,92 @@ async fn bitails_document_naming_another_txid_is_unknown() {
         assert_eq!(got.results[0].status, want, "{named} {block}");
     }
 }
+
+/// The name an Arcade or ARC status document of T gives, and whether it is
+/// a word about T.
+fn named(t: &str) -> [(String, bool); 3] {
+    [
+        (t.to_string(), true),
+        (t.to_uppercase(), true),
+        ("cd".repeat(32), false),
+    ]
+}
+
+async fn document(server: &mut super::MockServer, path: String, body: String) -> mockito::Mock {
+    server
+        .mock("GET", path.as_str())
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(body)
+        .create_async()
+        .await
+}
+
+/// An Arcade status document about another txid is no word about the one
+/// asked: every read of it answers as for a transaction Arcade does not
+/// hold.
+#[tokio::test]
+async fn arcade_document_naming_another_txid_is_unknown() {
+    let t = "ab".repeat(32);
+    for (name, about_t) in named(&t) {
+        for (word, held) in [("MINED", "mined"), ("SEEN_ON_NETWORK", "known")] {
+            let mut server = super::mock_server().await;
+            let body = format!(r#"{{"txid":"{name}","txStatus":"{word}"}}"#);
+            let _document = document(&mut server, format!("/tx/{t}"), body).await;
+            let arcade = Arcade::new(server.url(), None, None).unwrap();
+            let info = arcade.get_tx_status(&t).await.unwrap();
+            assert_eq!(info.is_some(), about_t, "{name} {word}");
+            let got = arcade
+                .get_status_for_txids(std::slice::from_ref(&t))
+                .await
+                .unwrap();
+            assert_eq!(got.results[0].txid, t);
+            let want = if about_t { held } else { "unknown" };
+            assert_eq!(got.results[0].status, want, "{name} {word}");
+        }
+    }
+}
+
+/// The same for classic ARC's status document, its merkle path included.
+#[tokio::test]
+async fn arc_document_naming_another_txid_is_unknown() {
+    let t = "ab".repeat(32);
+    for (name, about_t) in named(&t) {
+        let mut server = super::mock_server().await;
+        let body = format!(r#"{{"txid":"{name}","txStatus":"MINED","merklePath":"00"}}"#);
+        let _document = document(&mut server, format!("/v1/tx/{t}"), body).await;
+        let arc = Arc::new(server.url(), None, None).unwrap();
+        assert_eq!(arc.get_tx_data(&t).await.unwrap().is_some(), about_t);
+        let path = arc.get_merkle_path(&t).await.unwrap().merkle_path;
+        assert_eq!(path.is_some(), about_t, "{name}");
+    }
+}
+
+/// `get_broadcaster_statuses` answers `Unknown` for a document about
+/// another txid, from Arcade and from each classic ARC.
+#[tokio::test]
+#[allow(deprecated)]
+async fn broadcaster_statuses_read_only_a_document_about_the_txid_asked() {
+    let t = "ab".repeat(32);
+    for (name, about_t) in named(&t) {
+        let want = if about_t {
+            BroadcastStatus::Seen
+        } else {
+            BroadcastStatus::Unknown
+        };
+        let mut server = super::mock_server().await;
+        let body = format!(r#"{{"txid":"{name}","txStatus":"SEEN_ON_NETWORK"}}"#);
+        let _arcade = document(&mut server, format!("/tx/{t}"), body.clone()).await;
+        let _arc = document(&mut server, format!("/v1/tx/{t}"), body).await;
+        let arcade = ServicesOptions::mainnet().with_arcade(server.url(), None);
+        let classic = ServicesOptions::mainnet()
+            .with_classic_arc(server.url(), None)
+            .with_gorillapool(server.url(), None);
+        for (options, count) in [(arcade, 1), (classic, 2)] {
+            let services = Services::with_options(Chain::Main, options).unwrap();
+            let got = services.get_broadcaster_statuses(&t).await;
+            assert_eq!(got.len(), count, "{got:?}");
+            assert!(got.iter().all(|(_, s)| *s == want), "{name}: {got:?}");
+        }
+    }
+}

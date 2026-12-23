@@ -323,3 +323,34 @@ async fn bitails_entry_is_each_transactions_own_answer() {
         of_t[0]
     );
 }
+
+/// Classic ARC's status document for A that names a third transaction is no
+/// word about A: A's entry is a fault, never a success.
+#[tokio::test]
+async fn arc_status_document_naming_a_third_txid_is_not_the_members() {
+    let b = bundle();
+    let mut server = super::mock_server().await;
+    let _posted = json(
+        server.mock("POST", "/v1/tx"),
+        200,
+        format!(r#"{{"txid":"{}","txStatus":"SEEN_ON_NETWORK"}}"#, b.t),
+    )
+    .create_async()
+    .await;
+    let _read = json(
+        server.mock("GET", format!("/v1/tx/{}", b.a).as_str()),
+        200,
+        format!(r#"{{"txid":"{}","txStatus":"MINED"}}"#, "cd".repeat(32)),
+    )
+    .create_async()
+    .await;
+    let arc = Arc::new(server.url(), None, None).unwrap();
+    let result = arc
+        .post_beef(&b.beef, &[b.a.clone(), b.t.clone()])
+        .await
+        .unwrap();
+    assert!(accepting(&result, &b.t), "{:?}", result.txid_results);
+    let of_a = entries(&result, &b.a);
+    assert_eq!(of_a.len(), 1, "{:?}", result.txid_results);
+    assert!(!of_a[0].is_success() && of_a[0].service_error, "{of_a:?}");
+}
