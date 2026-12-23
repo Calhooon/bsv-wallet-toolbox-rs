@@ -4,16 +4,19 @@
 //! A coin the sender holds closed (not spendable) may come before the
 //! transaction that spends it, or from a sender that names no spender. It is
 //! stored closed and AWAITS its spender: the sync's stored map keeps it
-//! (`sync_map::Ids::awaited`), the spender is set when it arrives
-//! ([`settle`]), and until then nothing here that opens a transaction's own
+//! (`sync_map::Ids::awaited`), the spender is set when it arrives, by its
+//! id ([`settle_named`]) or by the coin its bytes spend, asked once a chunk's
+//! rows are in ([`settle_spends`]) and at the end of a run
+//! ([`settle_waiting`]), and until then nothing here that opens a transaction's own
 //! outputs opens it ([`awaited_outputs`]).
 
 use std::collections::{HashMap, HashSet};
 
 use sqlx::SqliteConnection;
 
+use super::internalize_action::extract_input_outpoints;
 use crate::error::Result;
-use crate::storage::entities::{TableTransaction, TransactionStatus};
+use crate::storage::entities::TransactionStatus;
 
 /// The spender an awaiting coin's sender did not name. No row has this id.
 const UNNAMED: i64 = 0;
@@ -119,16 +122,12 @@ pub(super) fn by_spender(awaited: &HashMap<i64, i64>) -> HashMap<i64, Vec<i64>> 
     coins
 }
 
-/// A synced transaction arrived and is this store's row `here`, which reads
-/// `status`: the coins that await it (`coins`, [`by_spender`]) and the held
-/// coins its bytes spend, where no spender is recorded, are spent by it. The
-/// bytes are read only where they hash to the row's txid. A `failed` one
-/// spends nothing.
-pub(super) async fn settle(
+/// A synced transaction the sender numbers `theirs` arrived and is this
+/// store's row `here`: the coins that await it (`coins`, [`by_spender`]) are
+/// spent by it, unless it is `failed` here, which spends nothing.
+pub(super) async fn settle_named(
     conn: &mut SqliteConnection,
-    user_id: i64,
-    tx: &TableTransaction,
-    here: i64,
+    (theirs, here): (i64, i64),
     status: &str,
     coins: &HashMap<i64, Vec<i64>>,
     awaited: &mut HashMap<i64, i64>,
@@ -136,7 +135,7 @@ pub(super) async fn settle(
     if status == TransactionStatus::Failed.as_str() {
         return Ok(());
     }
-    for output in coins.get(&tx.transaction_id).into_iter().flatten() {
+    for output in coins.get(&theirs).into_iter().flatten() {
         sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
             .bind(here)
             .bind(output)
@@ -144,31 +143,121 @@ pub(super) async fn settle(
             .await?;
         awaited.remove(output);
     }
-    let txid: Option<String> =
-        sqlx::query_scalar("SELECT txid FROM transactions WHERE transaction_id = ?")
-            .bind(here)
-            .fetch_one(&mut *conn)
-            .await?;
-    let spends = (txid.as_deref().zip(tx.raw_tx.as_deref()))
-        .and_then(|(txid, raw)| super::abort_recovery::transaction_of(txid, raw))
-        .map(|tx| super::internalize_action::extract_input_outpoints(&tx));
-    for (txid, vout) in spends.into_iter().flatten() {
-        let spent: Vec<i64> = sqlx::query_scalar(
-            "UPDATE outputs SET spendable = 0, spent_by = ? \
-             WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ?) \
-               AND vout = ? AND user_id = ? AND spent_by IS NULL \
-             RETURNING output_id",
+    Ok(())
+}
+
+/// The held coins that `raw`, the bytes a chunk brought of this store's
+/// transaction `here`, spends, where no spender is recorded, are spent by
+/// it. Asked once every row of the chunk is in, for a chunk brings a
+/// transaction ahead of the coins. The bytes are read only where they hash
+/// to the row's txid; a `failed` row spends nothing.
+pub(super) async fn settle_spends(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    here: i64,
+    raw: &[u8],
+    awaited: &mut HashMap<i64, i64>,
+) -> Result<()> {
+    let txid: Option<String> = sqlx::query_scalar(
+        "SELECT txid FROM transactions \
+         WHERE transaction_id = ? AND status <> 'failed' AND txid IS NOT NULL",
+    )
+    .bind(here)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let spends = txid
+        .and_then(|txid| super::abort_recovery::transaction_of(&txid, raw))
+        .map(|tx| extract_input_outpoints(&tx));
+    for outpoint in spends.into_iter().flatten() {
+        spend(&mut *conn, user_id, here, &outpoint, awaited).await?;
+    }
+    Ok(())
+}
+
+/// The end of a run: a coin that still awaits its spender takes the
+/// transaction held here whose bytes spend it, whichever chunk or sync
+/// brought that. One pass over the user's transactions, only where a coin
+/// waits.
+pub(super) async fn settle_waiting(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    awaited: &mut HashMap<i64, i64>,
+) -> Result<()> {
+    const PAGE: i64 = 500;
+    if awaited.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = awaited.keys().copied().collect();
+    let waiting: Vec<(String, u32)> = sqlx::query_as(
+        "SELECT t.txid, o.vout FROM outputs o \
+         JOIN transactions t ON t.transaction_id = o.transaction_id \
+         WHERE o.output_id IN (SELECT value FROM json_each(?)) \
+           AND o.user_id = ? AND o.spent_by IS NULL AND t.txid IS NOT NULL",
+    )
+    .bind(serde_json::to_string(&ids)?)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let waiting: HashSet<(String, u32)> = waiting.into_iter().collect();
+    let mut after = 0;
+    while !waiting.is_empty() {
+        let page: Vec<(i64, String, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT t.transaction_id, t.txid, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) \
+             FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+             WHERE t.user_id = ? AND t.transaction_id > ? \
+               AND t.status <> 'failed' AND t.txid IS NOT NULL \
+             ORDER BY t.transaction_id LIMIT ?",
         )
-        .bind(here)
-        .bind(txid)
         .bind(user_id)
-        .bind(i64::from(vout))
-        .bind(user_id)
+        .bind(after)
+        .bind(PAGE)
         .fetch_all(&mut *conn)
         .await?;
-        for output in spent {
-            awaited.remove(&output);
+        let Some((last, ..)) = page.last() else { break };
+        after = *last;
+        for (here, txid, raw) in &page {
+            let Some(tx) = (raw.as_deref())
+                .and_then(|raw| bsv_rs::transaction::Transaction::from_binary(raw).ok())
+            else {
+                continue;
+            };
+            let mut spends = extract_input_outpoints(&tx);
+            spends.retain(|outpoint| waiting.contains(outpoint));
+            if spends.is_empty() || !tx.id().eq_ignore_ascii_case(txid) {
+                continue;
+            }
+            for outpoint in &spends {
+                spend(&mut *conn, user_id, *here, outpoint, awaited).await?;
+            }
         }
+    }
+    Ok(())
+}
+
+/// The user's coin at an outpoint is spent by this store's transaction
+/// `here`, where no spender is recorded.
+async fn spend(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    here: i64,
+    (txid, vout): &(String, u32),
+    awaited: &mut HashMap<i64, i64>,
+) -> Result<()> {
+    let spent: Vec<i64> = sqlx::query_scalar(
+        "UPDATE outputs SET spendable = 0, spent_by = ? \
+         WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ?) \
+           AND vout = ? AND user_id = ? AND spent_by IS NULL \
+         RETURNING output_id",
+    )
+    .bind(here)
+    .bind(txid)
+    .bind(user_id)
+    .bind(i64::from(*vout))
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for output in spent {
+        awaited.remove(&output);
     }
     Ok(())
 }

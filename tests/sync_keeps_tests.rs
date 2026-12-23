@@ -496,6 +496,32 @@ async fn the_review_does_not_open_a_coin_the_sender_spent() {
     }
 }
 
+/// A coin the sender closed and names no spender of takes the one whose
+/// bytes come in the same sync: in the coin's own chunk, or in an earlier
+/// one, at the end of the run.
+#[tokio::test]
+async fn a_new_coin_takes_the_spender_whose_bytes_came_before_it() {
+    for one_chunk in [true, false] {
+        let (s, _) = alices(DST).await;
+        let parent = transaction(5, "r", Some(&mined(1).0));
+        let spend = spend_of(1, 6, "spend", TransactionStatus::Unproven);
+        let mut first = transactions(vec![parent, spend]);
+        let coins_chunk = outputs(coin(1, 8, false, None));
+        if one_chunk {
+            first.outputs = coins_chunk.outputs;
+            apply(&s, first).await;
+        } else {
+            apply(&s, first).await;
+            apply_later(&s, coins_chunk).await;
+            assert_eq!(coins(&s).await, [(false, None)]);
+            apply_later(&s, chunk_for(ALICE)).await;
+        }
+        let spent = (false, Some("spend".to_string()));
+        assert_eq!(coins(&s).await, [spent], "one chunk {one_chunk}");
+        assert_eq!(waiting(&s).await, 0, "one chunk {one_chunk}");
+    }
+}
+
 /// Bytes that are not the row's transaction say nothing of what it spends.
 #[tokio::test]
 async fn bytes_of_another_txid_spend_nothing() {
@@ -508,6 +534,15 @@ async fn bytes_of_another_txid_spend_nothing() {
         apply_later(&s, chunk_for(ALICE)).await;
         assert_eq!(coins(&s).await, [(true, None)], "{txid:?}");
     }
+}
+
+/// How many coins the stored maps of all senders say await a spender.
+async fn waiting(s: &StorageSqlx) -> i64 {
+    count(
+        s,
+        "SELECT COUNT(*) FROM sync_states s, json_each(s.sync_map, '$.awaitedSpender.idMap')",
+    )
+    .await
 }
 
 // 6. A purpose and a history.

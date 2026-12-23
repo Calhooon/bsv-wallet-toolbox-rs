@@ -558,6 +558,7 @@ async fn apply_chunk(
     }
 
     if chunk_is_empty {
+        super::sync_spends::settle_waiting(&mut *conn, user_id, &mut ids.awaited).await?;
         result.done = true;
         return Ok(result);
     }
@@ -641,6 +642,7 @@ async fn apply_chunk(
     }
 
     // Process transactions
+    let mut brought: Vec<(i64, &[u8])> = Vec::new();
     if let Some(transactions) = &chunk.transactions {
         let awaiting = super::sync_spends::by_spender(&ids.awaited);
         for tx in transactions {
@@ -653,16 +655,15 @@ async fn apply_chunk(
             } else {
                 ids.failed.remove(&tx.transaction_id);
             }
-            super::sync_spends::settle(
+            super::sync_spends::settle_named(
                 &mut *conn,
-                user_id,
-                tx,
-                upsert_result.local_id,
+                (tx.transaction_id, upsert_result.local_id),
                 &status,
                 &awaiting,
                 &mut ids.awaited,
             )
             .await?;
+            brought.extend(raw.map(|raw| (upsert_result.local_id, raw)));
             remap(
                 transaction_id_map,
                 entity_names::TRANSACTION,
@@ -753,6 +754,11 @@ async fn apply_chunk(
             }
             update_max_updated_at(&mut result.max_updated_at, output.updated_at);
         }
+    }
+
+    // What the chunk's transactions spend, now that its coins are in.
+    for (here, raw) in brought {
+        super::sync_spends::settle_spends(&mut *conn, user_id, here, raw, &mut ids.awaited).await?;
     }
 
     // Process tx label maps (need transaction and label ID translation)
