@@ -111,6 +111,13 @@ impl Scheduled {
             self.reask_due = false;
         }
     }
+
+    /// It was tried at `now` and no broadcaster answered for it, though the
+    /// broadcasters are not silent: the wait runs from now, the count stays.
+    fn unanswered(&mut self, now: DateTime<Utc>) {
+        self.last = now;
+        self.state.last_at = Some(now);
+    }
 }
 
 /// The payments of one pass that are on the schedule, by txid.
@@ -321,10 +328,11 @@ impl StorageSqlx {
             let beef = match self.beef_to_announce(txid).await {
                 Ok(beef) => beef,
                 Err(e) => {
-                    // Nothing to post. Paced as an offer that was made, so
-                    // its ancestors are not looked for at every pass.
+                    // Nothing to post, and so no answer to count. It waits
+                    // again, so its ancestors are not looked for at every
+                    // pass.
                     tracing::warn!(txid = %txid, error = %e, "a forgotten payment could not be put together to be offered again");
-                    payment.heard(now);
+                    payment.unanswered(now);
                     self.write_offer(txid, payment.state, None).await?;
                     continue;
                 }
@@ -340,9 +348,11 @@ impl StorageSqlx {
                 heard = true;
             }
             // With another payment answered in this same pass, silence is
-            // about this one: it takes its place in the schedule.
-            if was_answered || heard {
+            // about this one: it waits again, uncounted.
+            if was_answered {
                 payment.heard(now);
+            } else if heard {
+                payment.unanswered(now);
             }
             let takers = accepting_instances(&words, txid);
             if !takers.is_empty() {

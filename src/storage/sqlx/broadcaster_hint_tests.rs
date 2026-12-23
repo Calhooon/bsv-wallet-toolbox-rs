@@ -654,7 +654,12 @@ async fn a_hint_keeps_a_note_written_while_it_waits() {
                     .await
                 }
                 _ => s
-                    .record_send_waiting_hint(&req, true, serde_json::json!([]), Utc::now())
+                    .record_send_waiting_hint(
+                        &req,
+                        super::storage_sqlx::Met::Answer,
+                        serde_json::json!([]),
+                        Utc::now(),
+                    )
                     .await
                     .map(|_| ()),
             }

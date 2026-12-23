@@ -8,7 +8,7 @@ use crate::services::broadcast_memory::{
 };
 
 use super::super::competitor_proof::TakeRows;
-use super::offers::{waiting_after_post, whose_on, WaitingAct};
+use super::offers::{waiting_after_post, whose_on, Met, WaitingAct};
 
 /// How many notes a request's history keeps, the newest.
 pub(in crate::storage::sqlx) const REQ_HISTORY_NOTES_KEPT: usize = 32;
@@ -73,14 +73,14 @@ pub(in crate::storage::sqlx) fn append_req_history_note(
 impl StorageSqlx {
     /// A post drew no accepting word, or never reached a broadcaster: the
     /// words are recorded on the request's history, and one some broadcaster
-    /// `answered` counts for its schedule (`services::cadence::next_act`).
+    /// answered (`met`) counts for its schedule (`services::cadence::next_act`).
     /// The transaction's word, its inputs and its outputs do not move and the
     /// request stays `unsent`. Answers whether the payment has offers left;
     /// one that has none is the caller's to end ([`Self::end_hold`]).
     pub(in crate::storage::sqlx) async fn record_send_waiting_hint(
         &self,
         req: &TableProvenTxReq,
-        answered: bool,
+        met: Met,
         words: serde_json::Value,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool> {
@@ -99,7 +99,7 @@ impl StorageSqlx {
             return Ok(true);
         };
         let whose = whose_on(&mut tx, &req.txid).await?;
-        let after = waiting_after_post(&current, &self.offer_pace()?, whose, answered, now);
+        let after = waiting_after_post(&current, &self.offer_pace()?, whose, met, now);
         let history = append_req_history_note(
             &after.history,
             serde_json::json!({
@@ -126,14 +126,12 @@ impl StorageSqlx {
     async fn after_no_take(
         &self,
         req: &TableProvenTxReq,
-        answered: bool,
+        met: Met,
         words: serde_json::Value,
         now: chrono::DateTime<chrono::Utc>,
         services: &dyn crate::services::WalletServices,
     ) -> Result<SendWithResult> {
-        let stays = self
-            .record_send_waiting_hint(req, answered, words, now)
-            .await?;
+        let stays = self.record_send_waiting_hint(req, met, words, now).await?;
         let word = if stays {
             "sending"
         } else {
@@ -174,7 +172,7 @@ impl StorageSqlx {
         };
         if !applied || word == "failed" {
             // The end of a hold is the next pass's here: a take was heard.
-            self.record_send_waiting_hint(req, true, post_beef_words(results), now)
+            self.record_send_waiting_hint(req, Met::Answer, post_beef_words(results), now)
                 .await?;
         }
         Ok(SendWithResult {
@@ -225,7 +223,7 @@ impl StorageSqlx {
             )
         } else {
             let whose = whose_on(&mut tx, txid).await?;
-            let after = waiting_after_post(&history, &self.offer_pace()?, whose, true, now);
+            let after = waiting_after_post(&history, &self.offer_pace()?, whose, Met::Answer, now);
             (after.history, after.next_minutes)
         };
         let history = append_req_history_note(
@@ -481,6 +479,7 @@ impl StorageSqlx {
                         self.broadcasters_answered().await?;
                         heard = true;
                     }
+                    let met = Met::of(was_answered, heard);
                     // The instances that took this txid, read per txid as
                     // the door and the wallet's own post read them (an
                     // instance whose answer says success for another txid
@@ -576,7 +575,7 @@ impl StorageSqlx {
                             let answer = self
                                 .after_no_take(
                                     req,
-                                    was_answered || heard,
+                                    Met::of(was_answered, true),
                                     post_beef_words(&results_vec),
                                     now,
                                     &*services,
@@ -627,7 +626,10 @@ impl StorageSqlx {
                             let answer = self
                                 .after_no_take(
                                     req,
-                                    true,
+                                    // A word about another transaction of
+                                    // the bundle is an answer, not one for
+                                    // this payment.
+                                    Met::of(was_answered, true),
                                     post_beef_words(&results_vec),
                                     now,
                                     &*services,
@@ -653,13 +655,13 @@ impl StorageSqlx {
                             // request it could not read): recorded, and nothing
                             // else moves however many there have been. With
                             // another payment answered in this pass the silence
-                            // is about this one, which takes its place in the
-                            // schedule; else the broadcasters are left alone
+                            // is about this one, which waits again, uncounted;
+                            // else the broadcasters are left alone
                             // and the pass ends.
                             let answer = self
                                 .after_no_take(
                                     req,
-                                    heard,
+                                    met,
                                     post_beef_words(&results_vec),
                                     now,
                                     &*services,
@@ -693,7 +695,7 @@ impl StorageSqlx {
                     let answer = self
                         .after_no_take(
                             req,
-                            heard,
+                            Met::of(false, heard),
                             serde_json::json!([{ "error": e.to_string() }]),
                             now,
                             &*services,

@@ -233,12 +233,51 @@ impl World {
 
     /// The send-waiting pass; how many posts it made.
     async fn send_waiting(&self, post: Post, txids: &[String]) -> usize {
-        let mock = self.answering(post, Status::Absent, txids);
+        self.send_waiting_told(post, Status::Absent, txids).await.1
+    }
+
+    /// The send-waiting pass, `txids` answered `status`: how often it read
+    /// their status, and how many posts it made.
+    async fn send_waiting_told(
+        &self,
+        post: Post,
+        status: Status,
+        txids: &[String],
+    ) -> (usize, usize) {
+        let mock = self.answering(post, status, txids);
         let store = self.store();
         store
             .send_waiting_transactions(Duration::ZERO)
             .await
             .unwrap();
+        (
+            mock.call_count("get_status_for_txids"),
+            mock.call_count("post_beef"),
+        )
+    }
+
+    /// One pass in which the broadcasters answer the posts of `txids` as
+    /// `posts`, in turn, and no source knows any: how many it made. `block`
+    /// picks the proof pass at a new block, else the send-waiting one.
+    async fn pass_in_turn(&mut self, posts: [Post; 2], txids: &[String; 2], block: bool) -> usize {
+        let answers = [0, 1].map(|n| post_answer(posts[n], &txids[n]));
+        let mock = Arc::new(
+            MockWalletServices::builder()
+                .post_beef_response(MockResponse::Sequence(answers.to_vec()))
+                .get_status_for_txids_response(status_answer(Status::Absent, txids))
+                .build(),
+        );
+        self.height += 1;
+        let store = self.store();
+        WalletStorageProvider::set_services(store, mock.clone() as Arc<dyn WalletServices>);
+        if block {
+            let gate = self.height;
+            store.set_max_acceptable_proof_height(gate).await.unwrap();
+            store.synchronize_transaction_statuses().await.unwrap();
+        } else {
+            let min_age = Duration::ZERO;
+            store.send_waiting_transactions(min_age).await.unwrap();
+        }
         mock.call_count("post_beef")
     }
 
@@ -747,7 +786,8 @@ async fn the_proof_task_runs_when_a_reask_is_due() {
 }
 
 /// One payment that draws no answer while others are answered is its own
-/// trouble: it is counted, and never keeps the others waiting.
+/// trouble: it waits its own wait, uncounted, and never keeps the others
+/// waiting.
 #[tokio::test]
 async fn a_payment_no_broadcaster_can_read_keeps_no_other_waiting() {
     let w = World::new(Post::Refuses).await;
@@ -774,7 +814,7 @@ async fn a_payment_no_broadcaster_can_read_keeps_no_other_waiting() {
         .unwrap();
     assert_eq!(w.history(&odd).await["offers"]["posts"], 1);
     assert_eq!(w.history(&fine).await["offers"]["posts"], 1);
-    // Then the other one's turn: answered, and the odd one counted.
+    // Then the other one's turn: answered, and the odd one not counted.
     w.after(70, &odd).await;
     w.after(80, &fine).await;
     mock(vec![refused, silent]);
@@ -783,7 +823,55 @@ async fn a_payment_no_broadcaster_can_read_keeps_no_other_waiting() {
         .await
         .unwrap();
     assert_eq!(w.history(&fine).await["offers"]["posts"], 2);
-    assert_eq!(w.history(&odd).await["offers"]["posts"], 2);
+    assert_eq!(w.history(&odd).await["offers"]["posts"], 1);
+}
+
+/// One payment answered, then one met by silence, pass after pass: the
+/// second one's count stays, it does not end, and it waits its hour each
+/// time and not a minute.
+#[tokio::test]
+async fn silence_beside_an_answer_feeds_no_count() {
+    for silence in [Post::Unavailable, Post::Unreachable] {
+        // The door's own post of both was answered, or not.
+        for (door, posts) in [(Post::Refuses, 1), (silence, 0)] {
+            let mut w = World::new(door).await;
+            let t = [w.pay().await, w.pay().await];
+            w.received(&t[1]).await;
+            for pass in 1..=9 {
+                w.after(10_000, &t[0]).await;
+                w.after(if pass == 1 { 9_000 } else { 60 }, &t[1]).await;
+                let made = w.pass_in_turn([Post::Refuses, silence], &t, false).await;
+                assert_eq!(made, 2, "{silence:?} after {door:?}, pass {pass}");
+                let kept = w.history(&t[1]).await["offers"]["posts"].clone();
+                assert_eq!(kept, posts, "{silence:?} after {door:?}, pass {pass}");
+                w.after(59, &t[1]).await;
+                let early = w.pass_in_turn([silence, silence], &t, false).await;
+                assert_eq!(early, 0, "{silence:?} after {door:?}, pass {pass}");
+            }
+            assert_eq!(w.words(&t[1]).await.0, "sending", "{silence:?}");
+        }
+    }
+}
+
+/// The same for payments a broadcaster took once.
+#[tokio::test]
+async fn silence_beside_an_answer_feeds_no_count_of_a_taken_payment() {
+    for silence in [Post::Unavailable, Post::Unreachable] {
+        let mut w = World::new(Post::Takes).await;
+        let t = [w.pay().await, w.pay().await];
+        for pass in 1..=4 {
+            w.after(10_000, &t[0]).await;
+            w.after(60, &t[1]).await;
+            let made = w.pass_in_turn([Post::Refuses, silence], &t, true).await;
+            assert_eq!(made, 2, "{silence:?}, pass {pass}");
+            let counted = w.history(&t[1]).await["reasks"]["reasks"].as_u64();
+            assert_eq!(counted, Some(0), "{silence:?}, pass {pass}");
+            w.after(59, &t[1]).await;
+            let early = w.pass_in_turn([silence, silence], &t, true).await;
+            assert_eq!(early, 0, "{silence:?}, pass {pass}");
+        }
+        assert_eq!(w.words(&t[1]).await, taken(), "{silence:?}");
+    }
 }
 
 /// Arcade holds it as an orphan and no other source knows it: a payment a

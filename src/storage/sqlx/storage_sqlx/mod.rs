@@ -27,6 +27,8 @@ mod monitor;
 mod monitor_event_tests;
 mod monitor_events;
 mod offers;
+#[cfg(test)]
+pub(in crate::storage::sqlx) use offers::Met;
 mod output_selection;
 mod outputs;
 #[cfg(test)]

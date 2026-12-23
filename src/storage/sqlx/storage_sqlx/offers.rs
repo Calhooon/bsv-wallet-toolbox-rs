@@ -5,9 +5,9 @@
 //! What is kept, with no column of its own:
 //!
 //! - on the payment's request, in its history under [`OFFERS_KEY`]: how many
-//!   answered posts it had, when the last one was, and when it was last
-//!   tried ([`Offers`]). Counted there and not in `attempts`, which silence
-//!   moves too.
+//!   posts of it a broadcaster answered, what its wait runs from, and when
+//!   it was last tried ([`Offers`]). Counted there and not in `attempts`,
+//!   which silence moves too.
 //! - for the broadcasters together, in `monitor_state`: how many tries in a
 //!   row none of them answered, and when the last was. Silence is theirs,
 //!   not a payment's: while they are left alone nothing is offered but a
@@ -54,38 +54,63 @@ pub(super) fn has_waited(
 }
 
 /// What the schedule knows of one payment no broadcaster has taken.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Offers {
     /// Posts some broadcaster answered and none took, the opening one among
     /// them.
     posts: u32,
-    /// When the last of them was; with none, when the request was written.
-    #[serde(rename = "lastAt")]
-    last: DateTime<Utc>,
+    /// What its wait runs from: the last of them, or a later post that met
+    /// silence while the broadcasters answered for others. `None` before
+    /// either: it is offered as soon as the broadcasters may be asked.
+    #[serde(rename = "lastAt", skip_serializing_if = "Option::is_none")]
+    last: Option<DateTime<Utc>>,
     /// The last post, answered or not: whose turn it is.
-    #[serde(rename = "triedAt")]
+    #[serde(rename = "triedAt", skip_serializing_if = "Option::is_none")]
     tried: Option<DateTime<Utc>>,
 }
 
+/// How the broadcasters met one post that none of them took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::storage::sqlx) enum Met {
+    /// One at least answered for this payment.
+    Answer,
+    /// None answered for it, though one answered in the same pass: the
+    /// silence is about this payment. It waits again; its count stays.
+    SilenceBesideAnswers,
+    /// None answered at all: the broadcasters are left alone, and nothing
+    /// moves on the payment.
+    Silence,
+}
+
+impl Met {
+    /// `answered` for this payment, else whether any was `heard` in the pass.
+    pub(super) fn of(answered: bool, heard: bool) -> Self {
+        match (answered, heard) {
+            (true, _) => Self::Answer,
+            (false, true) => Self::SilenceBesideAnswers,
+            (false, false) => Self::Silence,
+        }
+    }
+}
+
 impl Offers {
-    fn read(history: &str) -> Option<Self> {
-        serde_json::from_value(history_object(history).remove(OFFERS_KEY)?).ok()
+    /// The state `history` keeps, or that of a payment never posted.
+    fn read(history: &str) -> Self {
+        history_object(history)
+            .remove(OFFERS_KEY)
+            .and_then(|kept| serde_json::from_value(kept).ok())
+            .unwrap_or_default()
     }
 
-    /// The state kept for `req`, or that of one never posted.
-    fn waiting(req: &TableProvenTxReq) -> Self {
-        Self::read(&req.history).unwrap_or(Self {
-            posts: 0,
-            last: req.updated_at,
-            tried: None,
-        })
-    }
-
-    /// The state after a post at `now` that some broadcaster `answered`.
-    fn after(self, answered: bool, now: DateTime<Utc>) -> Self {
+    /// The state after a post at `now` that `met` this.
+    fn after(self, met: Met, now: DateTime<Utc>) -> Self {
         Self {
-            posts: self.posts.saturating_add(u32::from(answered)),
-            last: if answered { now } else { self.last },
+            posts: self.posts.saturating_add(u32::from(met == Met::Answer)),
+            last: if met == Met::Silence {
+                self.last
+            } else {
+                Some(now)
+            },
             tried: Some(now),
         }
     }
@@ -95,14 +120,8 @@ impl Offers {
         self.posts.saturating_sub(1)
     }
 
-    /// What is next. One whose opening post nobody answered is offered as
-    /// soon as the broadcasters may be asked.
+    /// What is next. Its wait runs from `last`.
     fn next(&self, pace: &OfferPace, whose: Whose) -> NextAct {
-        if self.posts == 0 {
-            return NextAct::OfferAgain {
-                wait: std::time::Duration::ZERO,
-            };
-        }
         next_act(
             pace,
             whose,
@@ -110,11 +129,6 @@ impl Offers {
                 offers_nobody_took: self.offers_nobody_took(),
             },
         )
-    }
-
-    /// Least recently tried first.
-    fn turn(&self) -> DateTime<Utc> {
-        self.tried.unwrap_or(self.last)
     }
 
     fn write(self, history: &str) -> String {
@@ -133,24 +147,21 @@ pub(super) struct WaitingAfterPost {
     pub(super) next_minutes: Option<u64>,
 }
 
-/// `history` after a post at `now` that some broadcaster `answered` and none
-/// took. `whose` is whose payment it is.
+/// `history` after a post at `now` that nobody took and that `met` this.
+/// `whose` is whose payment it is.
 pub(super) fn waiting_after_post(
     history: &str,
     pace: &OfferPace,
     whose: Whose,
-    answered: bool,
+    met: Met,
     now: DateTime<Utc>,
 ) -> WaitingAfterPost {
-    let before = Offers::read(history).unwrap_or(Offers {
-        posts: 0,
-        last: now,
-        tried: None,
-    });
-    let after = before.after(answered, now);
+    let after = Offers::read(history).after(met, now);
     WaitingAfterPost {
         history: after.write(history),
         next_minutes: match after.next(pace, whose) {
+            // Offered as soon as the broadcasters may be asked.
+            _ if after.last.is_none() => Some(0),
             NextAct::OfferAgain { wait }
             | NextAct::Reask { wait }
             | NextAct::ReadStatusAtNextBlockOrReask { wait } => Some(wait.as_secs().div_ceil(60)),
@@ -230,8 +241,8 @@ impl StorageSqlx {
     }
 
     /// Of `reqs`, the payments no broadcaster has taken, what is due at
-    /// `now`: the holds that are over, whether or not the broadcasters are
-    /// left alone, then the offers, least recently tried first. One never
+    /// `now`: the ends to ask for, whether or not the broadcasters are left
+    /// alone, then the offers, least recently tried first. One never
     /// tried by this pass is due a minute after a door last wrote it (its own
     /// post may still be out), also while the broadcasters are left alone.
     pub(super) async fn waiting_due(
@@ -244,7 +255,7 @@ impl StorageSqlx {
         let mut ended = Vec::new();
         let mut due = Vec::new();
         for req in reqs {
-            let offers = Offers::waiting(&req);
+            let offers = Offers::read(&req.history);
             let is_due = if offers.tried.is_none() {
                 let doors = send_waiting_reask_minutes(u32::from(req.attempts > 0));
                 req.updated_at + chrono::Duration::minutes(doors) <= now
@@ -261,12 +272,13 @@ impl StorageSqlx {
                     NextAct::OfferAgain { wait }
                     | NextAct::Reask { wait }
                     | NextAct::ReadStatusAtNextBlockOrReask { wait } => {
-                        open && has_waited(offers.last, wait, now)
+                        open && offers.last.is_none_or(|last| has_waited(last, wait, now))
                     }
                 }
             };
             if is_due {
-                due.push((offers.turn(), req));
+                // Least recently tried first.
+                due.push((offers.tried.unwrap_or(req.updated_at), req));
             }
         }
         due.sort_by_key(|(turn, _)| *turn);
@@ -310,7 +322,7 @@ impl StorageSqlx {
         if whose_on(&mut tx, txid).await? == Whose::Own {
             return Ok("sending");
         }
-        let offers = Offers::read(&history).map_or(0, |o| o.offers_nobody_took());
+        let offers = Offers::read(&history).offers_nobody_took();
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT transaction_id FROM transactions \
              WHERE txid = ? AND status = 'sending' AND is_outgoing = 0",

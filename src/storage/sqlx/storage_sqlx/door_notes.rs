@@ -13,7 +13,7 @@
 //! request's own sending. Its status: a request still to send (`unsent`,
 //! `sending`, `unprocessed`) is left `unsent`; any other word stays.
 
-use super::offers::{waiting_after_post, whose_on};
+use super::offers::{waiting_after_post, whose_on, Met};
 use super::send_waiting::history_object;
 use super::{commit, Result, StorageSqlx, REQ_HISTORY_NOTES_KEPT};
 
@@ -106,7 +106,7 @@ impl StorageSqlx {
         if clock && answered {
             let whose = whose_on(&mut tx, txid).await?;
             history =
-                waiting_after_post(&history, &self.offer_pace()?, whose, answered, now).history;
+                waiting_after_post(&history, &self.offer_pace()?, whose, Met::Answer, now).history;
         }
         let status = if sends { "unsent" } else { status.as_str() };
         let sql = if clock {
