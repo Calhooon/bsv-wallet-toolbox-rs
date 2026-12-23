@@ -578,6 +578,9 @@ pub async fn act_on(
                     Some(ORIGIN),
                 )
                 .await;
+            // The door's take moves its presenter's rows; the others' follow
+            // by the monitor, here by the network's own word of it.
+            let _ = store.mark_transaction_seen_on_network(&txid).await;
         }
         Act::SendWaiting => {
             store

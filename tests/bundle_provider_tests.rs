@@ -262,5 +262,9 @@ async fn a_payment_whose_proof_waits_is_counted_on_its_checked_root() {
         .broadcast_records(None, std::slice::from_ref(&t))
         .await
         .unwrap();
-    assert!(takes.is_empty(), "{takes:?}");
+    let takes: Vec<_> = takes
+        .iter()
+        .map(|t| (t.provider.as_str(), t.status.as_str()))
+        .collect();
+    assert_eq!(takes, [("chain", "mined")], "its checked proof is the take");
 }

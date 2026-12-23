@@ -671,8 +671,8 @@ mod concurrent {
                 .unwrap();
         assert_eq!(
             (final_status.0.as_str(), req_status.0.as_str(), released),
-            ("unproven", "unmined", (false, Some(tx_id))),
-            "the status, request and input lock agree whichever write won"
+            ("unproven", "unsent", (false, Some(tx_id))),
+            "the status, request and input lock agree whichever write won; a success that names no taker leaves the request to be sent"
         );
         assert_eq!(
             history.0.contains("takenAfterAbort"),

@@ -7,6 +7,7 @@ use super::beef_walk::beef_bfs_walk;
 use super::proof_asks::Turn;
 use super::StorageSqlx;
 use crate::error::Result;
+use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::services::traits::{BlockHeader, WalletServices};
 use crate::storage::traits::WalletStorageReader;
 use bsv_rs::transaction::{Beef, ChainTracker, MerklePath};
@@ -351,6 +352,35 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
     Ok(beef)
 }
 
+/// Keep a transaction a provider served: its request `unmined`, the
+/// network's hold of it on record in the same write. A request the store has
+/// is left.
+async fn keep_fetched_tx(storage: &StorageSqlx, txid: &str, raw_tx: &[u8]) -> Result<()> {
+    let now = Utc::now();
+    let mut tx = storage.write_tx().await?;
+    let made = sqlx::query(
+        "INSERT OR IGNORE INTO proven_tx_reqs \
+           (txid, status, raw_tx, history, notify, created_at, updated_at) \
+         VALUES (?, 'unmined', ?, '{}', '{}', ?, ?)",
+    )
+    .bind(txid)
+    .bind(raw_tx)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    if made.rows_affected() > 0 {
+        super::super::held_receipts::record_take_on(
+            &mut tx,
+            txid,
+            BROADCAST_PROVIDER_CHAIN,
+            BROADCAST_STATUS_SEEN,
+        )
+        .await?;
+    }
+    super::super::storage_sqlx::commit(tx).await
+}
+
 /// Attempts to fetch a missing transaction from the network via wallet services.
 ///
 /// This is the network fallback for BEEF construction. When a transaction is not
@@ -401,21 +431,8 @@ pub(super) async fn try_network_fallback(
 
                 // Store locally for future use (best effort: a busy writer
                 // or a failed insert is ignored)
-                let now = Utc::now();
-                if let Ok(mut writer) = storage.writer_conn().await {
-                    let _ = sqlx::query(
-                        r#"
-                        INSERT OR IGNORE INTO proven_tx_reqs
-                            (txid, status, raw_tx, history, notify, created_at, updated_at)
-                        VALUES (?, 'unmined', ?, '{}', '{}', ?, ?)
-                        "#,
-                    )
-                    .bind(txid)
-                    .bind(raw_tx)
-                    .bind(now)
-                    .bind(now)
-                    .execute(&mut *writer)
-                    .await;
+                if let Err(error) = keep_fetched_tx(storage, txid, raw_tx).await {
+                    tracing::debug!(txid = %txid, %error, "the fetched transaction is not kept");
                 }
 
                 // Also try to get the merkle proof from the network, and record

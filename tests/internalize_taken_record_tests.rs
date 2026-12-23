@@ -193,7 +193,7 @@ async fn assert_held(wallet: &TestWallet, root: &PrivateKey, txid: &str, case: &
 }
 
 /// User A's `noSend` action T paying B, merged by A's own internalize with no
-/// BUMP: the request goes `unmined`. Returns A's wallet, B's
+/// BUMP, its request `unmined` with no take on record. Returns A's wallet, B's
 /// wallet and root, T's atomic BEEF, B's payment output and T's txid.
 async fn nosend_merged_by_its_owner() -> (
     TestWallet,
@@ -241,7 +241,15 @@ async fn nosend_merged_by_its_owner() -> (
         "accepted",
     )
     .await;
-    assert_eq!(request_word(&wallet_a, &t).await, "unmined");
+    // The merge names no take, so nothing moves; an earlier version raised
+    // both words, and a store it wrote still reads so.
+    assert_eq!(request_word(&wallet_a, &t).await, "nosend");
+    for raised in [
+        "UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?",
+        "UPDATE transactions SET status = 'unproven' WHERE txid = ?",
+    ] {
+        sql(&wallet_a, raised, &t).await;
+    }
     assert!(records(&wallet_a, &t).await.is_empty(), "nobody posted T");
 
     let wallet_b = beside(&wallet_a, &root_b, no_answer()).await;

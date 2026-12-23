@@ -1638,7 +1638,8 @@ fn outcome_by_words(
 /// named instance's take or a status source, and is else left to its send.
 ///
 /// Behavior varies by `BroadcastOutcome`:
-/// - **Success**: tx->'unproven', req->'unmined'.
+/// - **Success**: tx->'unproven', req->'unmined' with its take on record; with
+///   none to name (no words, no status source), req->'unsent'.
 /// - **Every other outcome** (a broadcaster's refusal, a 465 and every other
 ///   `is_rejection` code, Arcade's REJECTED, a double-spend word named or
 ///   not, an orphan-mempool hold, a transient word, no broadcaster reached):
@@ -1687,8 +1688,8 @@ pub(super) async fn refuse_unheld(storage: &StorageSqlx, user_id: i64, txid: &st
 /// source holds a refused transaction, as the internalize door and
 /// send-waiting record theirs. So a later receipt of the txid by another
 /// user reads the take whichever services a host built (DECISIONS 29.1, the held word). With
-/// no words and no status source (a host's bare success) nothing is
-/// recorded, as before.
+/// no words and no status source holding it (a host's bare success) nothing
+/// is recorded, and the request is one the monitor sends.
 pub(crate) async fn update_transaction_status_after_post_words(
     storage: &StorageSqlx,
     user_id: i64,
@@ -1701,12 +1702,15 @@ pub(crate) async fn update_transaction_status_after_post_words(
     // word: with the per-instance words in hand, a success none of whose
     // entries names `txid` (a bundle accepted with no word about it) is no
     // word about `txid` (`broadcast::classify_for_txid`), and its own
-    // status is read once, as after a refusal. With no words (a host's own
-    // call) the outcome given stands.
+    // status is read once, as after a refusal; so is it for a success with
+    // no words at all (a host's own call, a remote client's). The outcome
+    // given stands for the caller's rows, and the request waits for a take
+    // with a name.
     // So is a take one entry names beside another's double-spend word.
     let (outcome, unnamed) = outcome_by_words(outcome, words, txid);
     let outcome = &outcome;
     let ask = unnamed
+        || (words.is_empty() && outcome.is_success())
         || matches!(
             outcome,
             BroadcastOutcome::DoubleSpend { .. }
@@ -3011,14 +3015,14 @@ mod tests {
         let status: String = tx_row.get("status");
         assert_eq!(status, "unproven");
 
-        // --- Verify: proven_tx_req status is 'unmined' ---
+        // --- Verify: proven_tx_req is one to send: no take is named ---
         let req_row = sqlx::query("SELECT status FROM proven_tx_reqs WHERE txid = ?")
             .bind(&txid)
             .fetch_one(storage.pool())
             .await
             .unwrap();
         let req_status: String = req_row.get("status");
-        assert_eq!(req_status, "unmined");
+        assert_eq!(req_status, "unsent");
     }
 
     // =========================================================================

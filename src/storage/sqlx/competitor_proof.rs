@@ -59,7 +59,7 @@
 
 use sqlx::SqliteConnection;
 
-use super::storage_sqlx::{request_need_on, Beside, RequestNeed};
+use super::storage_sqlx::{request_need_on, serve_request_on, Beside, RequestNeed};
 use super::StorageSqlx;
 use crate::storage::traits::WalletStorageReader;
 use crate::Result;
@@ -456,10 +456,10 @@ pub(crate) enum TakeRows {
     /// meanwhile (`invalid`, `doubleSpend`) keeps its word unless a row of
     /// the txid is live after the lift.
     HeldAndOpen,
-    /// [`Self::Held`]'s rows of one user, for that user's own call after a
-    /// post: another user's row of the txid, and its coins, follow by the
-    /// monitor's passes. With no instance named as the taker the request
-    /// waits for its send while another user's row needs it.
+    /// [`Self::Held`]'s rows of one user, for that user's own call (its
+    /// receipt, or its word after a post): another user's row of the txid,
+    /// and its coins, follow by the monitor. With no taker named the
+    /// request is one to send.
     HeldOf(i64),
 }
 
@@ -709,9 +709,9 @@ async fn lift_rows_on(
 /// unrecovered (its inputs locked): then it keeps its word, raised only for
 /// a live row of another user, and the take is a hint on its history. The
 /// send-waiting pass's take ([`TakeRows::HeldAndOpen`]) reopens no ended
-/// request beside rows that are all ended or proven. One user's word that
-/// names no taker ([`TakeRows::HeldOf`]) leaves a request still to be sent
-/// to its send while another user's transaction needs it.
+/// request beside rows that are all ended or proven. A word that names no
+/// taker (a host's bare success) is no take: the request is left to its
+/// send, or made one to send.
 async fn raise_or_hold_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -719,11 +719,6 @@ async fn raise_or_hold_on(
     rows: TakeRows,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    if let (Some(owner), true) = (rows.owner(), takers.is_empty()) {
-        if waits_for_another_on(conn, txid, owner).await? {
-            return Ok(());
-        }
-    }
     let (stands, live): (i64, i64) = sqlx::query_as(
         "SELECT \
            (SELECT COUNT(*) FROM transactions WHERE txid = ?1 AND status = 'failed' AND is_outgoing = 1), \
@@ -733,6 +728,11 @@ async fn raise_or_hold_on(
     .fetch_one(&mut *conn)
     .await?;
     if stands == 0 || live > 0 {
+        if takers.is_empty() {
+            // `unmined` names its take: with none, the monitor's send does.
+            serve_request_on(conn, txid, None, now).await?;
+            return Ok(());
+        }
         sqlx::query(if rows == TakeRows::HeldAndOpen && live == 0 {
             "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
              WHERE txid = ? AND status NOT IN ('completed', 'invalid', 'doubleSpend')"

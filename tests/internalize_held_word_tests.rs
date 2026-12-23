@@ -243,7 +243,10 @@ async fn receipt_beside_a_foreign_request(word: &str) {
         .fetch_one(wallet.storage().pool())
         .await
         .unwrap();
-    assert_eq!(req, word, "the other user's request keeps its word");
+    assert_eq!(
+        req, "unsent",
+        "beside {word}: the request serves the receipt"
+    );
 }
 
 #[tokio::test]

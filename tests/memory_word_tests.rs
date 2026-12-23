@@ -302,6 +302,7 @@ async fn an_entry_naming_the_child_records_accepted_and_a_seen_ancestor_is_left_
     );
     assert_eq!(
         row_words(&store, &s.t).await,
-        vec!["unproven".to_string(), "unproven".to_string()]
+        vec!["sending".to_string(), "unproven".to_string()],
+        "the presenter's row; the other user's follows by the monitor"
     );
 }

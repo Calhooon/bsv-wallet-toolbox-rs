@@ -10,7 +10,8 @@
 
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{
-    BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
+    BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_MINED,
+    BROADCAST_STATUS_SEEN,
 };
 use crate::storage::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
@@ -34,7 +35,7 @@ use super::beef_verification::check_received_beef;
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer::{self, DoorAnswer};
 use super::storage_sqlx::{
-    store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
+    serve_request_on, store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
 };
 use super::StorageSqlx;
 
@@ -302,6 +303,9 @@ pub async fn internalize_action_internal(
     // new row of this user written held (no checked proof, no recorded
     // take), whatever request the store already holds for the txid.
     let mut door_posts = false;
+    // Whether the status sources are asked for a take of the caller's own
+    // `nosend` transaction this receipt merged into.
+    let mut asks_the_network = false;
 
     let transaction_id = if is_merge {
         let etx = existing_tx
@@ -335,14 +339,17 @@ pub async fn internalize_action_internal(
         // With a VALIDATED BUMP: record the proven_txs row, promote tx ->
         // 'completed' WITH `proven_tx_id` linked, and retire req 'nosend' ->
         // 'completed' (also carrying `proven_tx_id`). TS parity:
-        // internalizeAction.ts:547-556 — `findOrInsertProvenTxFromBump` then
+        // internalizeAction.ts:547-556, `findOrInsertProvenTxFromBump` then
         // `updateTransaction({ provenTxId, status: 'completed' })` and
         // `req.provenTxId = proven.provenTxId; req.status = 'completed'`.
         // Retiring the req to 'completed' takes it out of the CheckForProofs
         // eligible set, so the proof MUST be linked here or it never will be.
-        // Without a validated BUMP (no BUMP at all, or one the ChainTracker
-        // would not confirm): promote tx -> 'unproven' and advance the req to
-        // 'unmined' (creating it if absent) so CheckForProofs owns it.
+        // With a take on record, or a BUMP the tracker confirmed whose row
+        // the LAG gate deferred (recorded as the chain's): tx -> 'unproven',
+        // and the req 'unmined' (created if absent) so CheckForProofs owns it.
+        // With neither, the caller's word is no take: nothing moves here,
+        // and the status sources are asked once after the commit (below).
+        // The reference promotes on the caller's word alone.
         //
         // Other statuses are intentionally left alone ('sending' is owned by
         // SendWaiting; 'unproven'/'completed' by CheckForProofs) — this
@@ -371,7 +378,10 @@ pub async fn internalize_action_internal(
                 .bind(&txid)
                 .execute(&mut *tx)
                 .await?;
-            } else {
+            } else if has_proof || super::held_receipts::was_taken(&mut tx, &txid).await? {
+                if has_proof {
+                    record_mined_claim(&mut tx, &txid).await?;
+                }
                 sqlx::query(
                     "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
                 )
@@ -379,24 +389,15 @@ pub async fn internalize_action_internal(
                 .bind(tx_id)
                 .execute(&mut *tx)
                 .await?;
-
-                let advanced = sqlx::query(
-                    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status = 'nosend'",
-                )
-                .bind(now)
-                .bind(&txid)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-
-                if advanced == 0 {
-                    // No 'nosend' req to advance. If a req exists in another
-                    // status its current owner keeps it (create is a no-op);
-                    // if none exists, create one as 'unmined' so
-                    // CheckForProofs tracks this now-broadcast txid.
-                    create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, "unmined").await?;
+                if !create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, "unmined").await? {
+                    serve_request_on(&mut tx, &txid, Some(&args.tx), now).await?;
                 }
+            } else {
+                asks_the_network = true;
             }
+        } else if etx.status == TransactionStatus::Sending && !etx.is_outgoing {
+            // A held receipt, repeated: the request serves it.
+            serve_request_on(&mut tx, &txid, Some(&args.tx), now).await?;
         }
 
         tx_id
@@ -674,9 +675,16 @@ pub async fn internalize_action_internal(
     let mut own_request = false;
     if !proof_stored && !is_merge {
         let req_status = if has_proof { "unmined" } else { "unsent" };
-        // A request another user's act wrote for this txid keeps its word;
-        // it is no verdict for this user's presentation (reading 11).
         own_request = create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, req_status).await?;
+        if has_proof {
+            record_mined_claim(&mut tx, &txid).await?;
+        }
+        if !own_request {
+            // Another user's act wrote the word it has: it serves this
+            // user's transaction too, and one made to send for it counts
+            // from here.
+            own_request = serve_request_on(&mut tx, &txid, Some(&args.tx), Utc::now()).await?;
+        }
     }
 
     // Commit the SQL transaction. All DB operations above are now atomically persisted.
@@ -721,6 +729,14 @@ pub async fn internalize_action_internal(
         }
         answer.results(&txid)
     } else {
+        if asks_the_network {
+            let check = competitor.unwrap_or_default();
+            if let Err(e) =
+                take_what_the_network_holds(storage, &check, (&raw_tx, &args.tx), user_id).await
+            {
+                crate::storage::broadcast::post_broadcast_status_write_failed(&txid, &e);
+            }
+        }
         (None, None)
     };
 
@@ -1179,16 +1195,15 @@ async fn insert_proven_tx_from_bump(
 /// broadcast by `broadcast_new_internalized_req` (TS parity: newInternalize's
 /// shareReqsWithWorld). If the broadcast is transiently unavailable, the
 /// `'unsent'` status keeps `send_waiting_transactions` as the retry backstop.
-/// The nosend merge path creates it `'unmined'` (already broadcast externally)
-/// so CheckForProofs owns it.
+/// The nosend merge path creates it `'unmined'` beside a take on record, so
+/// CheckForProofs owns it.
 ///
 /// Stores both the raw transaction and the complete incoming BEEF.
 /// The input_beef is crucial for spending — it contains ancestor transactions
 /// that are needed to construct valid BEEFs for outputs of this transaction.
 ///
 /// Returns `true` if a new req was created, `false` if one already existed
-/// (in which case its current status/owner is left untouched — TS parity
-/// with `pr.isNew`).
+/// (TS parity with `pr.isNew`), which is left to `serve_request_on`.
 async fn create_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -1462,7 +1477,7 @@ async fn broadcast_new_internalized_req(
     } else {
         vec![(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)]
     };
-    match record_door_take(storage, check, &takers).await {
+    match record_door_take(storage, check, &takers, user).await {
         Ok(super::competitor_proof::TakeApplied::Refused { competitor }) => {
             (DoorAnswer::Refuted { competitor }, Ok(()))
         }
@@ -1519,15 +1534,56 @@ fn door_note(instance: &str, word: &str) -> InstanceNote {
     }
 }
 
+/// A receipt merged into the caller's own `nosend` transaction says that it
+/// was sent, by some other road: the status sources are asked once, nothing
+/// is posted, and one that holds it is the take, on record, in the write
+/// that makes the request (of `bytes`, the transaction and its BEEF) where
+/// there is none. Otherwise the transaction stays `nosend`, its user's to
+/// send or give up.
+async fn take_what_the_network_holds(
+    storage: &StorageSqlx,
+    check: &super::competitor_proof::CompetitorCheck,
+    (raw_tx, beef): (&[u8], &[u8]),
+    user: i64,
+) -> Result<()> {
+    let Ok(services) = storage.get_services() else {
+        return Ok(());
+    };
+    let answer =
+        super::process_action::reconcile_tx_status_via_services(&*services, check.txid()).await;
+    if answer.is_alive() {
+        let takers = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
+        let mut tx = storage.write_tx().await?;
+        create_proven_tx_req(&mut tx, check.txid(), raw_tx, beef, "nosend").await?;
+        let rows = super::competitor_proof::TakeRows::HeldOf(user);
+        super::competitor_proof::apply_take_on(&mut tx, check, &takers, rows, Utc::now()).await?;
+        super::storage_sqlx::commit(tx).await?;
+    }
+    Ok(())
+}
+
+/// The take of a transaction whose BUMP the tracker confirmed and whose
+/// proof row the LAG gate deferred: the chain holds it.
+async fn record_mined_claim(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    super::held_receipts::record_take_on(
+        conn,
+        txid,
+        BROADCAST_PROVIDER_CHAIN,
+        BROADCAST_STATUS_MINED,
+    )
+    .await
+}
+
 /// A take of the door's post, through the one write that applies a take
 /// (`competitor_proof::apply_take_on`): the request to `unmined` from every
-/// word but `completed`, every row of the txid that is neither `failed` nor
-/// `completed` to `unproven`, each take recorded; nothing raised while a
-/// competitor's checked proof stands.
+/// word but `completed`, `user`'s row of the txid to `unproven`, each take
+/// recorded; nothing raised while a competitor's checked proof stands.
+/// Another user's row of the txid follows by the monitor.
 async fn record_door_take(
     storage: &StorageSqlx,
     check: &super::competitor_proof::CompetitorCheck,
     takers: &[(&str, &str)],
+    user: i64,
 ) -> Result<super::competitor_proof::TakeApplied> {
     #[cfg(test)]
     storage.busy_status_write()?;
@@ -1536,7 +1592,7 @@ async fn record_door_take(
         &mut tx,
         check,
         takers,
-        super::competitor_proof::TakeRows::Held,
+        super::competitor_proof::TakeRows::HeldOf(user),
         Utc::now(),
     )
     .await?;
@@ -2785,37 +2841,50 @@ mod tests {
         assert_eq!(count_selectable_coins(&storage, user_id).await, 0);
     }
 
-    /// Merge into a pre-existing 'nosend' tx without proof: tx is promoted
-    /// to 'unproven' and the 'nosend' req is advanced to 'unmined'
-    /// (TS mergedInternalize wasNoSend parity, internalizeAction.ts:526-554).
-    /// The merged coin becomes selectable.
+    /// Merge into a pre-existing 'nosend' tx without proof: with a take on
+    /// record the tx is promoted to 'unproven', the 'nosend' req is advanced
+    /// to 'unmined' and the merged coin becomes selectable; with none the
+    /// tx and the req keep their words (the reference promotes on the
+    /// caller's word, internalizeAction.ts:526-554).
     #[tokio::test]
     async fn test_merge_nosend_promotes_tx_and_advances_req() {
-        let storage = create_test_storage().await;
-        let user_id = create_test_user(&storage).await;
-        let (beef_bytes, txid, _satoshis) = create_test_atomic_beef();
+        for (taken, tx_word, req_word, coins) in [
+            (true, "unproven", "unmined", 1),
+            (false, "nosend", "nosend", 0),
+        ] {
+            let storage = create_test_storage().await;
+            let user_id = create_test_user(&storage).await;
+            let (beef_bytes, txid, _satoshis) = create_test_atomic_beef();
 
-        insert_existing_tx(&storage, user_id, &txid, "nosend").await;
-        insert_req(&storage, &txid, "nosend").await;
+            insert_existing_tx(&storage, user_id, &txid, "nosend").await;
+            insert_req(&storage, &txid, "nosend").await;
+            if taken {
+                record_seen(&storage, &txid).await;
+            }
 
-        let args = wallet_payment_args(beef_bytes, "merge into nosend");
-        let result = internalize_action_internal(&storage, user_id, args)
-            .await
-            .unwrap();
+            let args = wallet_payment_args(beef_bytes, "merge into nosend");
+            let result = internalize_action_internal(&storage, user_id, args)
+                .await
+                .unwrap();
 
-        assert!(result.is_merge);
-        assert_eq!(
-            tx_status(&storage, user_id, &txid).await.as_deref(),
-            Some("unproven")
-        );
-        assert_eq!(
-            req_status(&storage, &txid).await.as_deref(),
-            Some("unmined")
-        );
-        assert_eq!(count_selectable_coins(&storage, user_id).await, 1);
+            assert!(result.is_merge);
+            assert_eq!(
+                tx_status(&storage, user_id, &txid).await.as_deref(),
+                Some(tx_word)
+            );
+            assert_eq!(req_status(&storage, &txid).await.as_deref(), Some(req_word));
+            assert_eq!(count_selectable_coins(&storage, user_id).await, coins);
+        }
     }
 
-    /// The merge into a 'nosend' transaction moves the caller's row alone: a
+    async fn record_seen(storage: &StorageSqlx, txid: &str) {
+        storage
+            .record_broadcast_status(txid, BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)
+            .await
+            .unwrap();
+    }
+
+    /// The merge into a taken 'nosend' transaction moves the caller's row alone: a
     /// request another user's live row has under way keeps its word, and one
     /// reading 'nosend' only goes on to 'unmined'.
     #[tokio::test]
@@ -2833,6 +2902,7 @@ mod tests {
             insert_existing_tx(&storage, user_id, &txid, "nosend").await;
             insert_existing_tx(&storage, other.user_id, &txid, theirs).await;
             insert_req(&storage, &txid, request).await;
+            record_seen(&storage, &txid).await;
 
             let args = wallet_payment_args(beef_bytes, "merge beside another");
             internalize_action_internal(&storage, user_id, args)
@@ -2848,7 +2918,7 @@ mod tests {
         }
     }
 
-    /// Merge into a 'nosend' tx that has no proven_tx_req at all: a req is
+    /// Merge into a taken 'nosend' tx that has no proven_tx_req at all: a req is
     /// created directly as 'unmined' so CheckForProofs tracks the
     /// externally-broadcast txid.
     #[tokio::test]
@@ -2858,6 +2928,7 @@ mod tests {
         let (beef_bytes, txid, _satoshis) = create_test_atomic_beef();
 
         insert_existing_tx(&storage, user_id, &txid, "nosend").await;
+        record_seen(&storage, &txid).await;
 
         let args = wallet_payment_args(beef_bytes, "merge into nosend, no req");
         let result = internalize_action_internal(&storage, user_id, args)
