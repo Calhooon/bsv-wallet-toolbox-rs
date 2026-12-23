@@ -529,13 +529,13 @@ fn row_2_no_broadcaster_for_an_hour_delayed() {
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_3_a_strangers_spend_is_mined() {
-    needs_a_person(&run(s3("3", false, &COINS)));
+    right_by(&run(s3("3", false, &COINS)), 95);
 }
 
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_3_onecoin() {
-    needs_a_person(&run(s3("3-onecoin", false, &ONE)));
+    right_by(&run(s3("3-onecoin", false, &ONE)), 95);
 }
 
 #[test]
