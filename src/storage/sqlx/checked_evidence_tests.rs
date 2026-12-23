@@ -140,6 +140,15 @@ async fn synced_r(c: &Cell) {
         &single_leaf_bump(950, &r),
     )
     .await;
+    // A user's chunk carries the proofs its transactions are linked to.
+    sqlx::query(
+        "UPDATE transactions SET proven_tx_id = (SELECT proven_tx_id FROM proven_txs WHERE txid = ?1)
+         WHERE txid = ?1",
+    )
+    .bind(&r)
+    .execute(other.writer())
+    .await
+    .unwrap();
     let identity = "c".repeat(66);
     let args = RequestSyncChunkArgs {
         from_storage_identity_key: "0".repeat(64),
