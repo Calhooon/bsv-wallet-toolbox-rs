@@ -1,6 +1,6 @@
 use super::{
     async_trait, lock_read, lock_write, Arc, Error, Result, Row, StorageSqlx, TableSettings, Utc,
-    WalletServices, WalletStorageProvider, DEFAULT_MAX_OUTPUT_SCRIPT, MIGRATIONS,
+    WalletServices, WalletStorageProvider, DEFAULT_MAX_OUTPUT_SCRIPT,
 };
 
 impl StorageSqlx {
@@ -99,11 +99,12 @@ impl StorageSqlx {
             self.ensure_locked_inputs_schema().await?;
             super::monitor_state::ensure_monitor_state_schema(self.writer()).await?;
             super::proof_root_checks::ensure_proof_root_checks_schema(self.writer()).await?;
+            // The memory's `accepted` rows held before 009 read `handed`,
+            // once a store (its marker read ahead of any write). Ahead of
+            // 006, which spares a row whose memory reads `accepted`.
+            crate::storage::sqlx::handed_pass::run_handed_pass(self.writer()).await?;
             // Held receipts written `unproven` before 006 move to `sending`.
             crate::storage::sqlx::held_receipts::move_held_receipts(self.writer()).await?;
-            // The memory's `accepted` rows held before 009 read `handed`,
-            // once a store (its marker read ahead of any write).
-            crate::storage::sqlx::handed_pass::run_handed_pass(self.writer()).await?;
             self.cache_settings(&settings)?;
             Ok(settings)
         } else {
@@ -145,10 +146,7 @@ impl StorageSqlx {
         *lock_write(&self.storage_identity_key)? = storage_identity_key.to_string();
         *lock_write(&self.storage_name)? = storage_name.to_string();
 
-        Ok(MIGRATIONS
-            .last()
-            .map(|(name, _)| name.to_string())
-            .unwrap_or_default())
+        Ok(crate::storage::sqlx::migration_list::newest_name().to_string())
     }
 
     pub(super) async fn destroy_impl(&self) -> Result<()> {

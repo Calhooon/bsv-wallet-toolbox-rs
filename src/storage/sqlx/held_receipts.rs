@@ -100,7 +100,9 @@ pub(crate) const MIGRATION_006_HELD_RECEIPTS_NAME: &str = "006_held_receipts";
 /// Move every held receipt a store holds as `unproven` to `sending`
 /// (migration 006; idempotent). Called on `make_available()`, after 002
 /// and 005, whose `broadcast_seen` and `proof_root_checks` the statement
-/// reads.
+/// reads, and after 009, which turns the memory's old `accepted` rows: a
+/// row this statement spares on a record of a take is spared at every
+/// later open too.
 pub(crate) async fn move_held_receipts(pool: &Pool<Sqlite>) -> Result<()> {
     super::broadcast_seen::apply_migration_sql(
         pool,
