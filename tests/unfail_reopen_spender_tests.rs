@@ -378,6 +378,43 @@ async fn withheld(s: &StorageSqlx) -> Vec<String> {
         .unwrap()
 }
 
+/// A coin a sync closed whose spender has not come is not reopened while it
+/// waits, a provider answering it unspent; it is tried again at each pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_that_awaits_its_synced_spender_is_not_reopened() {
+    let root = PrivateKey::random();
+    let s = store(A, &root.public_key().to_hex()).await;
+    let wallet = wallet_on(&root, &s).await;
+    let (one_txid, change) = change_held_not_spendable(&wallet, &root, &s).await;
+    let id: i64 = ::sqlx::query_scalar("SELECT output_id FROM outputs WHERE txid = ? AND vout = 1")
+        .bind(&one_txid)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    let map = format!(
+        r#"{{"awaitedSpender":{{"entityName":"awaitedSpender","idMap":{{"{id}":7}},"count":0}}}}"#
+    );
+    ::sqlx::query("INSERT INTO sync_states (user_id,storage_identity_key,storage_name,status,init,ref_num,sync_map) VALUES (1,?,'peer','unknown',0,'ref',?)")
+        .bind(B)
+        .bind(map)
+        .execute(s.writer())
+        .await
+        .unwrap();
+
+    fail(&s, &one_txid).await;
+    unfail(&s, &one_txid).await;
+    assert_eq!(row(&s, &change).await, "spendable=0 spent_by=None");
+    let waits = |events: Vec<String>| events.iter().any(|e| e.contains(&one_txid));
+    assert!(waits(withheld(&s).await), "tried again at the next pass");
+
+    ::sqlx::query("UPDATE sync_states SET sync_map = '{}'")
+        .execute(s.writer())
+        .await
+        .unwrap();
+    unfail(&s, &one_txid).await;
+    assert_eq!(row(&s, &change).await, "spendable=1 spent_by=None");
+}
+
 /// One store, two users: X's action created and not signed (an `unsigned`
 /// row with no bytes, named as the spender of X's coin) is held while Y's
 /// transaction is unfailed. Y's output nothing spends is reopened.

@@ -341,6 +341,19 @@
     this store's number, where the reference and 0.13.10 keep the sender's.
     A user the sync does not bring has none here, so its number is left out
     of the note.
+  - A spent coin stays spent. An incoming output row whose spender this store
+    does not hold (not sent yet, or not named by the sender) never clears a
+    held spender, where the reference clears it, and a coin the sender holds
+    spent is stored closed and takes its spender when that transaction
+    arrives, in the same chunk or a later one, by its id or by the coin its
+    bytes spend. An older row closes a coin offered here only where it names
+    a spender, one this store does not hold `failed`.
+    Until the spender arrives nothing opens the coin: not the status review
+    completing a `failed` transaction, nor a take or the unfail task
+    recovering one. A held spender is let go when it is `failed` here and the
+    sender offers the coin. The coins that wait are kept in
+    `sync_states.sync_map` under `awaitedSpender`, beside
+    `failedTransaction`, the sender's transactions that read `failed`.
   - Every note that arrives is kept, where one with a property more than a
     held note was left out, and so was every note beside a held history of
     empty text.

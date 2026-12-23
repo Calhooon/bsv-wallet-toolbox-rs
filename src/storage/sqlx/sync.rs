@@ -13,6 +13,7 @@ use crate::storage::entities::*;
 use crate::storage::traits::*;
 
 use super::storage_sqlx::sequence_number_from_row;
+use super::sync_spends::{merged, Held, Merged, Named};
 use super::StorageSqlx;
 
 #[cfg(test)]
@@ -641,11 +642,27 @@ async fn apply_chunk(
 
     // Process transactions
     if let Some(transactions) = &chunk.transactions {
+        let awaiting = super::sync_spends::by_spender(&ids.awaited);
         for tx in transactions {
             let raw = tx.raw_tx.as_deref();
             let named = tx.proof_txid.is_some();
             let link = held_proof_link(&mut *conn, named, tx.txid.as_deref(), raw).await?;
-            let upsert_result = upsert_transaction(&mut *conn, user_id, tx, link).await?;
+            let (upsert_result, status) = upsert_transaction(&mut *conn, user_id, tx, link).await?;
+            if tx.status == TransactionStatus::Failed {
+                (ids.failed).insert(tx.transaction_id, upsert_result.local_id);
+            } else {
+                ids.failed.remove(&tx.transaction_id);
+            }
+            super::sync_spends::settle(
+                &mut *conn,
+                user_id,
+                tx,
+                upsert_result.local_id,
+                &status,
+                &awaiting,
+                &mut ids.awaited,
+            )
+            .await?;
             remap(
                 transaction_id_map,
                 entity_names::TRANSACTION,
@@ -705,18 +722,24 @@ async fn apply_chunk(
             let Some(tx_id) = local_tx_id else { continue };
             // Like EntityOutput.mergeNew/mergeExisting, a spend references the
             // receiving store's transaction ID, including earlier chunks.
-            let local_spent_by = output
-                .spent_by
-                .and_then(|id| transaction_id_map.get(&id).copied());
-            let upsert_result = upsert_output(
-                &mut *conn,
-                user_id,
-                output,
-                tx_id,
-                local_basket_id,
-                local_spent_by,
-            )
-            .await?;
+            let named = match output.spent_by {
+                None => Named::Nobody,
+                Some(id) => match transaction_id_map.get(&id).copied() {
+                    None => Named::Unmapped(id),
+                    Some(id) => Named::Here {
+                        id,
+                        failed: transaction_failed(&mut *conn, id).await?,
+                    },
+                },
+            };
+            let (upsert_result, spending) =
+                upsert_output(&mut *conn, user_id, output, tx_id, local_basket_id, named).await?;
+            super::sync_spends::keep_awaited(
+                &mut ids.awaited,
+                upsert_result.local_id,
+                spending,
+                ids.failed.contains_key(&output.transaction_id),
+            );
             remap(
                 output_id_map,
                 entity_names::OUTPUT,
@@ -2059,7 +2082,8 @@ async fn held_transaction(
     .await?)
 }
 
-/// Writes a synced transaction, `link` its proof here.
+/// Writes a synced transaction, `link` its proof here; the status its row
+/// reads after.
 ///
 /// A held transaction is merged as the reference's
 /// `EntityTransaction.mergeExisting` merges it: a newer row brings its
@@ -2084,7 +2108,7 @@ async fn upsert_transaction(
     user_id: i64,
     tx: &TableTransaction,
     link: ProofLink,
-) -> Result<UpsertResult> {
+) -> Result<(UpsertResult, String)> {
     let existing = held_transaction(&mut *conn, user_id, tx).await?;
 
     if let Some(row) = existing {
@@ -2109,7 +2133,7 @@ async fn upsert_transaction(
                 .as_ref()
                 .is_some_and(|(txid, checked)| *checked && held_txid.as_ref() == Some(txid));
         if proved_here && !same_txid {
-            return Ok(merged);
+            return Ok((merged, held_status));
         }
         let held_link_is_of_the_row = held_proof
             .as_ref()
@@ -2177,7 +2201,8 @@ async fn upsert_transaction(
             .await?;
         }
 
-        Ok(merged)
+        let status = if newer { status } else { &held_status };
+        Ok((merged, status.to_string()))
     } else {
         // A new row says `completed` only where its proof can be held here.
         let status = match tx.status {
@@ -2207,10 +2232,11 @@ async fn upsert_transaction(
         .execute(&mut *conn)
         .await?;
 
-        Ok(UpsertResult {
+        let new = UpsertResult {
             local_id: result.last_insert_rowid(),
             is_new: true,
-        })
+        };
+        Ok((new, status.as_str().to_string()))
     }
 }
 
@@ -2247,14 +2273,27 @@ async fn find_transaction_id_for_sync(
     Ok(row.map(|r| r.get::<i64, _>("transaction_id")))
 }
 
+/// Does this store's transaction `id` read `failed`?
+async fn transaction_failed(conn: &mut SqliteConnection, id: i64) -> Result<bool> {
+    let failed: Option<bool> =
+        sqlx::query_scalar("SELECT status = 'failed' FROM transactions WHERE transaction_id = ?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(failed.unwrap_or(false))
+}
+
+/// Writes a synced output of this store's transaction `tx_id`, `named` the
+/// spender its row names; the coin's spending after
+/// ([`super::sync_spends::merged`]).
 async fn upsert_output(
     conn: &mut SqliteConnection,
     user_id: i64,
     output: &TableOutput,
     tx_id: i64,
     local_basket_id: Option<i64>,
-    local_spent_by: Option<i64>,
-) -> Result<UpsertResult> {
+    named: Named,
+) -> Result<(UpsertResult, Merged)> {
     // The SELECT key must match the schema's UNIQUE constraint exactly.
     // `outputs` is declared `UNIQUE(transaction_id, vout, user_id)`.
     // The prior SELECT used `(user_id, txid, vout)` — the denormalized
@@ -2280,8 +2319,10 @@ async fn upsert_output(
     // `partial: { userId, transactionId, vout }`).
     let existing = sqlx::query(
         r#"
-        SELECT output_id, updated_at FROM outputs
-        WHERE user_id = ? AND transaction_id = ? AND vout = ?
+        SELECT o.output_id, o.updated_at, o.spendable, o.spent_by,
+               COALESCE(t.status <> 'failed', 0) AS spent
+        FROM outputs o LEFT JOIN transactions t ON t.transaction_id = o.spent_by
+        WHERE o.user_id = ? AND o.transaction_id = ? AND o.vout = ?
         "#,
     )
     .bind(user_id)
@@ -2294,6 +2335,21 @@ async fn upsert_output(
         let local_id: i64 = row.get("output_id");
         let local_updated: DateTime<Utc> = row.get("updated_at");
 
+        let held = Held {
+            spendable: row.get("spendable"),
+            spent_by: row.get("spent_by"),
+            spent: row.get("spent"),
+        };
+        // A coin whose spender failed since the sender's row was stored takes
+        // that row again: the row offers it.
+        let reopens = output.updated_at == local_updated
+            && output.spendable
+            && held.spent_by.is_some()
+            && !held.spendable
+            && !held.spent;
+        let newer = output.updated_at > local_updated;
+        let spending = merged(Some(held), newer || reopens, output.spendable, named);
+
         // Update if chunk is newer. EntityOutput.mergeExisting (ts-stack
         // edf6e03, :340-357) assigns these columns and no others: it leaves
         // transaction_id (the match key), satoshis, derivation_prefix,
@@ -2301,7 +2357,7 @@ async fn upsert_output(
         // store that sends no `purpose`, or `''`, says nothing of it, nor of
         // `provided_by`: both stay, so a received coin is still one.
         let purpose = super::sync_merge::said(output.purpose.clone());
-        if output.updated_at > local_updated {
+        if newer {
             sqlx::query(
                 r#"
                 UPDATE outputs
@@ -2319,26 +2375,35 @@ async fn upsert_output(
             .bind(output.script_length)
             .bind(output.script_offset)
             .bind(&output.output_type)
-            .bind(output.spendable)
+            .bind(spending.spendable)
             .bind(output.change)
             .bind(&output.sender_identity_key)
             .bind(&output.custom_instructions)
             .bind(purpose.as_ref().map(|_| &output.provided_by))
             .bind(&purpose)
             .bind(&output.output_description)
-            .bind(local_spent_by)
+            .bind(spending.spent_by)
             .bind(&output.spending_description)
             .bind(output.updated_at)
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
+        } else if (spending.spendable, spending.spent_by) != (held.spendable, held.spent_by) {
+            sqlx::query("UPDATE outputs SET spendable = ?, spent_by = ? WHERE output_id = ?")
+                .bind(spending.spendable)
+                .bind(spending.spent_by)
+                .bind(local_id)
+                .execute(&mut *conn)
+                .await?;
         }
 
-        Ok(UpsertResult {
+        let merged = UpsertResult {
             local_id,
             is_new: false,
-        })
+        };
+        Ok((merged, spending))
     } else {
+        let spending = merged(None, true, output.spendable, named);
         // Insert new - provided_by and purpose are required columns. A missing
         // purpose is written as '' (Go's zero value, go-wallet-toolbox e824899
         // wdk/table_output.go:23 and chunk_processor.go:389; the TS reference
@@ -2365,7 +2430,7 @@ async fn upsert_output(
         .bind(output.script_length)
         .bind(output.script_offset)
         .bind(&output.output_type)
-        .bind(output.spendable)
+        .bind(spending.spendable)
         .bind(output.change)
         .bind(&output.derivation_prefix)
         .bind(&output.derivation_suffix)
@@ -2374,7 +2439,7 @@ async fn upsert_output(
         .bind(&output.provided_by)
         .bind(output.purpose.as_deref().unwrap_or(""))
         .bind(&output.output_description)
-        .bind(local_spent_by)
+        .bind(spending.spent_by)
         .bind(output.sequence_number)
         .bind(&output.spending_description)
         .bind(output.created_at)
@@ -2382,10 +2447,11 @@ async fn upsert_output(
         .execute(&mut *conn)
         .await?;
 
-        Ok(UpsertResult {
+        let new = UpsertResult {
             local_id: result.last_insert_rowid(),
             is_new: true,
-        })
+        };
+        Ok((new, spending))
     }
 }
 

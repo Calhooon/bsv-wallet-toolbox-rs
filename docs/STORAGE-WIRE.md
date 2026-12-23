@@ -278,7 +278,9 @@ or `sequenceNumber`; #276 preserves the received metadata on newer SQLx rows, an
 since #298 the SQLx update writes the reference's columns and no others, leaving
 those five as stored. `transactionId` is the match key (`EntityOutput.ts:306-311`),
 so an incoming row on another transaction is another output. Null metadata clears the stored value; equal or older rows
-leave it alone. This adds no validation guard. The existing timestamp check
+leave it alone. `spentBy` differs since #839: a row that names no spender the
+store holds clears none, and a coin its sender spent stays closed until the
+spender arrives (`sync_spends.rs`). This adds no validation guard. The existing timestamp check
 runs in `upsert_output`, called by `process_sync_chunk_internal`; no earlier
 helper compares incoming and local output timestamps.
 

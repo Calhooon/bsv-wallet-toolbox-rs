@@ -50,11 +50,7 @@ async fn apply_later(s: &StorageSqlx, chunk: SyncChunk) {
 /// transaction's id and the output's.
 async fn received(s: &StorageSqlx, u: i64, n: u8, reference: &str, day: &str) -> (i64, i64) {
     let (txid, raw, _, _) = mined(n);
-    let b = s
-        .find_or_create_default_basket(u)
-        .await
-        .unwrap()
-        .basket_id;
+    let b = s.find_or_create_default_basket(u).await.unwrap().basket_id;
     let raw = hex::encode(raw);
     let t = exec(s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({u},'completed','{reference}',0,1000,1,0,'recv','{txid}',X'{raw}',{day},{day})")).await;
     let o = exec(s, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,derivation_prefix,derivation_suffix,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({u},{t},{b},1,1,0,1000,'storage','receive','P2PKH','{txid}','cA==','cw==',1,0,X'51',{day},{day})")).await;
@@ -223,8 +219,10 @@ async fn a_request_sent_again_in_a_new_batch_is_backed_up() {
         a.process_action(&auth, args).await.unwrap();
         sync(&a, &b).await;
         let [sent, held] = [&a, &b].map(|s| async {
-            let rows: Vec<Option<String>> =
-                ::sqlx::query_scalar(batch).fetch_all(s.pool()).await.unwrap();
+            let rows: Vec<Option<String>> = ::sqlx::query_scalar(batch)
+                .fetch_all(s.pool())
+                .await
+                .unwrap();
             rows
         });
         assert_eq!(held.await, sent.await);
@@ -281,6 +279,157 @@ async fn a_request_with_no_batch_reads_as_none() {
     }
 }
 
+// 5. A spent coin stays spent.
+
+/// The sender spent the coin; the receiver holds it unspent, under the same
+/// reference or its own, its row older or newer than the spend.
+#[tokio::test]
+async fn a_coin_the_sender_spent_is_not_listed() {
+    for reference in ["refA", "refB"] {
+        for held_day in [D1, "'2026-01-20T00:00:00.000Z'"] {
+            let (a, ua) = alices(SRC).await;
+            let (b, ub) = alices(DST).await;
+            let (_, o) = received(&a, ua, 1, "refA", D1).await;
+            received(&b, ub, 1, reference, held_day).await;
+            let sp = exec(&a, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,created_at,updated_at) VALUES ({ua},'unproven','spend',1,-1,'x','{}',{D9},{D9})", "d".repeat(64))).await;
+            exec(&a, &format!("UPDATE outputs SET spendable=0, spent_by={sp}, updated_at={D9} WHERE output_id={o}")).await;
+            sync(&a, &b).await;
+            assert_eq!((listed(&a, ua).await, listed(&b, ub).await), (0, 0));
+            let spent = (false, Some("spend".to_string()));
+            assert_eq!(coins(&b).await, [spent], "{reference} {held_day}");
+        }
+    }
+}
+
+/// A coin this store spent stays spent by the same transaction whatever a
+/// row that names no spender known here says; once that transaction is failed
+/// here too, a newer row that offers the coin opens it.
+#[tokio::test]
+async fn a_held_spender_is_not_cleared() {
+    for (spender, day, spendable, spent_by, want) in [
+        ("unproven", 30, false, None, (false, Some("mine"))),
+        ("unproven", 30, false, Some(999), (false, Some("mine"))),
+        ("unproven", 30, true, None, (false, Some("mine"))),
+        ("unproven", -5, false, Some(999), (false, Some("mine"))),
+        ("failed", 30, false, None, (false, Some("mine"))),
+        ("failed", 30, true, None, (true, None)),
+        ("failed", -5, true, None, (false, Some("mine"))),
+    ] {
+        let (s, u) = alices(DST).await;
+        let (_, o) = received(&s, u, 1, "r", D1).await;
+        let sp = exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,created_at,updated_at) VALUES ({u},'{spender}','mine',1,-1,'x','{}',{D1},{D1})", "c".repeat(64))).await;
+        exec(
+            &s,
+            &format!("UPDATE outputs SET spendable=0, spent_by={sp} WHERE output_id={o}"),
+        )
+        .await;
+        apply(&s, outputs(coin(1, day, spendable, spent_by))).await;
+        let want = (want.0, want.1.map(str::to_string));
+        assert_eq!(
+            coins(&s).await,
+            [want],
+            "{spender} {spendable} {spent_by:?}"
+        );
+    }
+}
+
+/// A coin that names a spender not sent yet is stored closed, new or held,
+/// and takes its spender when that transaction comes, in a later chunk or
+/// after a run that starts over. One that is failed here spends nothing.
+#[tokio::test]
+async fn a_coin_takes_its_spender_when_it_arrives() {
+    for held in [false, true] {
+        for spendable in [false, true] {
+            let (s, u) = alices(DST).await;
+            let parent = transaction(5, "r", Some(&mined(1).0));
+            if held {
+                received(&s, u, 1, "r", D1).await;
+            }
+            apply(&s, transactions(vec![parent.clone()])).await;
+            let row = coin(1, 9, spendable, Some(6));
+            apply_later(&s, outputs(row.clone())).await;
+            assert_eq!(coins(&s).await, [(false, None)], "held {held}");
+            let mut spender = transaction(6, "spend", None);
+            spender.status = TransactionStatus::Failed;
+            apply_later(&s, transactions(vec![spender.clone()])).await;
+            assert_eq!(coins(&s).await, [(false, None)], "held {held}");
+            spender.status = TransactionStatus::Unsigned;
+            spender.updated_at = at(1);
+            let spent = [(false, Some("spend".to_string()))];
+            if held {
+                apply_later(&s, transactions(vec![spender])).await;
+            } else {
+                // The next run sends every row again.
+                let mut again = transactions(vec![parent, spender]);
+                again.outputs = Some(vec![coin(1, 9, false, Some(6))]);
+                apply(&s, again).await;
+            }
+            assert_eq!(coins(&s).await, spent, "held {held}");
+        }
+    }
+}
+
+/// A sender that names no spender (0.13.10) still sends the spending
+/// transaction's bytes: the held coin it spends takes it.
+#[tokio::test]
+async fn a_held_coin_takes_the_spender_whose_bytes_spend_it() {
+    for (status, want) in [
+        (TransactionStatus::Unproven, (false, Some("spend"))),
+        (TransactionStatus::Failed, (true, None)),
+    ] {
+        let (s, u) = alices(DST).await;
+        received(&s, u, 1, "r", D9).await;
+        let mut chunk = transactions(vec![spend_of(1, 6, "spend", status)]);
+        chunk.outputs = Some(vec![coin(1, 5, status == TransactionStatus::Failed, None)]);
+        apply(&s, chunk).await;
+        let want = (want.0, want.1.map(str::to_string));
+        assert_eq!(coins(&s).await, [want], "{status:?}");
+    }
+}
+
+/// This store holds the coin's transaction `failed`; the sender holds it
+/// live, the coin spent. The status review completes the transaction on its
+/// proof and leaves the coin closed, its spender named or not. A coin the
+/// sender closed for its own `failed` transaction is opened by the review.
+#[tokio::test]
+async fn the_review_does_not_open_a_coin_the_sender_spent() {
+    for (theirs, spent_by, open) in [
+        (TransactionStatus::Completed, Some(999), false),
+        (TransactionStatus::Completed, None, false),
+        (TransactionStatus::Failed, None, true),
+    ] {
+        for held_day in [D1, "'2026-01-20T00:00:00.000Z'"] {
+            let headers = Arc::new(Headers::default());
+            headers.carry(1);
+            let w = w_store(Tracker::Confirms, &headers).await;
+            held_at(&w, 1, "failed", "r", held_day).await;
+            exec(&w, "UPDATE outputs SET spendable = 0").await;
+            let (txid, raw_tx, merkle_path, merkle_root) = mined(1);
+            let mut p = proof(7, 'a');
+            p.height = 100;
+            (p.txid, p.raw_tx, p.merkle_path, p.merkle_root) =
+                (txid.clone(), raw_tx.clone(), merkle_path, merkle_root);
+            let mut t = transaction(5, "r", Some(&txid));
+            t.status = theirs;
+            t.proof_txid = Some(txid.clone());
+            t.updated_at = at(8);
+            let mut first = transactions(vec![t]);
+            first.proven_txs = Some(vec![p]);
+            apply(&w, first).await;
+            let mut second = outputs(coin(1, 8, false, spent_by));
+            let mut r = request(3, &txid, Some(7));
+            r.status = ProvenTxReqStatus::Completed;
+            r.raw_tx = Some(raw_tx);
+            second.proven_tx_reqs = Some(vec![r]);
+            apply_later(&w, second).await;
+            MonitorStorage::review_status(&*w).await.unwrap();
+            let case = format!("{theirs:?} {spent_by:?} held {held_day}");
+            assert_eq!(row(&w, "r").await, "completed:linked", "{case}");
+            assert_eq!(coins(&w).await, [(open, None)], "{case}");
+        }
+    }
+}
+
 // 6. A purpose and a history.
 
 /// An empty purpose is no purpose: the stored one stays, and `provided_by`.
@@ -329,7 +478,10 @@ async fn a_history_with_more_notes_is_united() {
             apply(&s, chunk.clone()).await;
             let got: serde_json::Value =
                 serde_json::from_str(&req_row(&s, &t).await.5).expect(&held);
-            assert_eq!(got, serde_json::from_str::<serde_json::Value>(&want).unwrap());
+            assert_eq!(
+                got,
+                serde_json::from_str::<serde_json::Value>(&want).unwrap()
+            );
         }
     }
 }

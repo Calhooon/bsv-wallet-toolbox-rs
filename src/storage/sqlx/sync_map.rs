@@ -29,6 +29,10 @@ type Stored = BTreeMap<String, StoredEntity>;
 /// The stored entry of the sender's user number. The reference keeps none
 /// and passes over it.
 const USER: &str = "user";
+/// The stored entry of [`Ids::awaited`], which the reference passes over too.
+pub(super) const AWAITED: &str = "awaitedSpender";
+/// The stored entry of [`Ids::failed`], the same.
+const FAILED: &str = "failedTransaction";
 
 /// What a sync has mapped so far.
 #[derive(Clone)]
@@ -37,33 +41,54 @@ pub(super) struct Ids {
     /// The sender's number for the synced user, from the user row a run
     /// starts with; a request that names it comes chunks later.
     pub(super) sender: Option<i64>,
+    /// This store's outputs that a sync closed and whose spender has not
+    /// come, each with the sender's id of it, 0 where none is named
+    /// (`sync_spends`).
+    pub(super) awaited: HashMap<i64, i64>,
+    /// The sender's transactions whose own rows read `failed`, each with
+    /// this store's row.
+    pub(super) failed: HashMap<i64, i64>,
 }
 
 /// The ids a chunk starts with. A run that starts over, no `since` and every
 /// offset 0, starts with none of the stored ones: they are an earlier run's,
-/// and its source may have been rebuilt since. `held` is what the caller
-/// carried from its own earlier chunks.
+/// and its source may have been rebuilt since. The coins that await their
+/// spender still do, its id forgotten: the run sends their rows again.
+/// `held` is what the caller carried from its own earlier chunks.
 pub(super) fn ids_before(stored: &str, args: &RequestSyncChunkArgs, held: &SyncMap) -> Result<Ids> {
     let starts_over = args.since.is_none() && args.offsets.iter().all(|o| o.offset == 0);
-    let mut ids = SyncMap::default();
-    let mut sender = None;
-    if !starts_over {
-        let mut stored: Stored = serde_json::from_str(stored)
-            .map_err(|e| Error::SyncError(format!("the stored sync map does not read: {e}")))?;
-        for (name, map) in mapped(&mut ids) {
-            if let Some(entity) = stored.remove(name) {
-                *map = entity.id_map;
-            }
+    let mut stored: Stored = match serde_json::from_str(stored) {
+        Ok(stored) => stored,
+        Err(_) if starts_over => Stored::new(),
+        Err(e) => {
+            let text = format!("the stored sync map does not read: {e}");
+            return Err(Error::SyncError(text));
         }
-        sender = stored
-            .remove(USER)
-            .and_then(|user| user.id_map.into_keys().next());
+    };
+    let mut entry = |name: &str| stored.remove(name).map(|entity| entity.id_map);
+    let mut ids = SyncMap::default();
+    let mut awaited = entry(AWAITED).unwrap_or_default();
+    let mut failed = HashMap::new();
+    let mut sender = None;
+    if starts_over {
+        awaited.values_mut().for_each(|spender| *spender = 0);
+    } else {
+        for (name, map) in mapped(&mut ids) {
+            *map = entry(name).unwrap_or_default();
+        }
+        failed = entry(FAILED).unwrap_or_default();
+        sender = entry(USER).and_then(|user| user.into_keys().next());
     }
     let mut held = held.clone();
     for ((_, map), (_, held)) in mapped(&mut ids).into_iter().zip(mapped(&mut held)) {
         map.extend(held.drain());
     }
-    Ok(Ids { rows: ids, sender })
+    Ok(Ids {
+        rows: ids,
+        sender,
+        awaited,
+        failed,
+    })
 }
 
 /// The map to store with `chunk`. A chunk that ends the run leaves the counts
@@ -92,13 +117,20 @@ pub(super) fn stored_after(
             (name.to_string(), entity)
         })
         .collect();
-    if let Some(sender) = ids.sender {
-        let entity = StoredEntity {
-            entity_name: USER.to_string(),
-            id_map: HashMap::from([(sender, user_id)]),
-            count: 0,
-        };
-        stored.insert(USER.to_string(), entity);
+    let sender = ids.sender.map(|sender| (sender, user_id));
+    for (name, id_map) in [
+        (USER, sender.into_iter().collect()),
+        (AWAITED, ids.awaited),
+        (FAILED, ids.failed),
+    ] {
+        if !id_map.is_empty() {
+            let entity = StoredEntity {
+                entity_name: name.to_string(),
+                id_map,
+                count: 0,
+            };
+            stored.insert(name.to_string(), entity);
+        }
     }
     Ok(serde_json::to_string(&stored)?)
 }

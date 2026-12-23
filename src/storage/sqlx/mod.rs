@@ -104,6 +104,7 @@ mod stored_spenders;
 mod sync;
 mod sync_map;
 mod sync_merge;
+mod sync_spends;
 #[cfg(test)]
 mod void_lineage_tests;
 mod word_scope;

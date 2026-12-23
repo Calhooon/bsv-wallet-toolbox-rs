@@ -296,6 +296,8 @@ async fn output_metadata_updates_clear_and_ignore_older_chunks() {
     sync.update_source_metadata().await;
     let cleared = sync.export().await;
     sync.apply(cleared.clone()).await;
+    // A row that names no spender leaves the held one (#839).
+    sync.expected.spent_by = Some(203);
     sync.assert_stored().await;
 
     sync.apply(original).await;

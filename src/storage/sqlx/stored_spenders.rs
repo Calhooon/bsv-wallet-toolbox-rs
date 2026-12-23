@@ -288,8 +288,13 @@ impl StorageSqlx {
         event_id: Option<i64>,
     ) -> Result<Opening> {
         let mut w = self.write_tx().await?;
-        let held =
+        let mut held =
             stored_spenders_of_output(&mut w, output.output_id, output.txid, output.vout).await?;
+        // Closed by a sync that has not brought its spender yet: one this
+        // store does not hold.
+        if (super::sync_spends::awaited_outputs(&mut w).await?).contains(&output.output_id) {
+            held.unreadable += 1;
+        }
         if !held.none_held() {
             w.rollback().await?;
             tracing::info!(

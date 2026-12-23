@@ -246,14 +246,15 @@ pub(crate) async fn note_request_on(
 }
 
 /// Open again `transaction_id`'s own outputs that nothing spent: those in
-/// `closed`, or every one closed when `closed` is `None`. Returns the ids.
+/// `closed`, or every one closed when `closed` is `None`, but for one a sync
+/// closed whose spender has not come (`sync_spends`). Returns the ids.
 pub(crate) async fn open_own_outputs(
     conn: &mut SqliteConnection,
     transaction_id: i64,
     closed: Option<Vec<i64>>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
-    let closed: Vec<i64> = match closed {
+    let mut closed: Vec<i64> = match closed {
         Some(closed) => closed,
         None => {
             sqlx::query_scalar(
@@ -266,6 +267,8 @@ pub(crate) async fn open_own_outputs(
             .await?
         }
     };
+    let awaited = super::sync_spends::awaited_outputs(conn).await?;
+    closed.retain(|id| !awaited.contains(id));
     sqlx::query(
         "UPDATE outputs SET spendable = 1, updated_at = ? \
          WHERE transaction_id = ? AND spent_by IS NULL \

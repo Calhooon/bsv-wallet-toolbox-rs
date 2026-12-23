@@ -116,7 +116,11 @@ fn assert_drain_leaves_status(shape: Shape, v: &[String; 4]) {
     assert_eq!(v[1], "0", "the drain read no header: {}", v[0]);
     // The held row is found by its txid, so no second row is made.
     assert!(v[0].contains("X wx:failed:linked |"), "{shape:?} {}", v[0]);
-    assert!(v[0].contains("Y wy:unproven:linked |"), "{shape:?} {}", v[0]);
+    assert!(
+        v[0].contains("Y wy:unproven:linked |"),
+        "{shape:?} {}",
+        v[0]
+    );
     assert!(v[0].contains("checked 0"), "{}", v[0]);
 }
 
