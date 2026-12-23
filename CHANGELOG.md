@@ -217,6 +217,30 @@
   into its integer column, a foreign key failure), so update the receiving
   store first (`tests/sync_rows_tests.rs`).
 
+- `WalletStorageManager` answers as 0.13.10 does (#839), and in three places
+  where 0.13.10 does not:
+  - After `set_active` the running manager acts on the new active at once:
+    `get_active_store` names it and the next `createAction` writes there.
+    Each call acts for the manager's user as the active store numbers it, so
+    a `Wallet` built before the switch keeps working after it.
+  - `Wallet::new` over a manager runs on a tokio runtime of either flavour,
+    where it panicked (#855).
+  - A sync asks its reader by the offsets in the reference's order, the only
+    order a reference server takes.
+  - From 0.13.9: every sync entry refuses an identity that is not the
+    manager's; a sync refuses two stores of different chains (`mainnet` is
+    `main`, `testnet` is `test`), a writer's answer that carries an error,
+    and an unfinished answer to a chunk of no rows; a pull keeps the
+    wallet's own active store whatever the reader's row names; `set_active`
+    runs one at a time, writes each store's row by that store's own user id,
+    and after a failure part way is finished by the same call or undone by a
+    call back, the active answered as not enabled meanwhile; no state lock is
+    held while a store answers, stores are opened once, and a store being
+    added takes no role from the others until it is open.
+  - For hosts: gate writes on `is_active_enabled`; a call that failed part
+    way or was dropped may have moved some stores' rows
+    (`tests/sync_set_active_tests.rs`, `tests/manager_running_tests.rs`).
+
 - Opening a store that needs no migration takes no write: a migration's
   data statement (006's `UPDATE`) runs only after a read built from its own
   condition finds a row it would change, so `make_available()` on a store
