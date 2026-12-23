@@ -405,6 +405,8 @@ async fn verify_roots(tracker: &dyn ChainTracker, roots: &[(u32, String)]) -> Re
 /// unproven caller transaction is there to judge; its era policy from the
 /// storage's `network`.
 pub(super) struct CallerWord<'a> {
+    /// The caller, whose own transactions were judged at their own doors.
+    pub(super) user_id: i64,
     pub(super) tracker: Option<&'a dyn ChainTracker>,
     pub(super) services: Option<std::sync::Arc<dyn crate::services::WalletServices>>,
     pub(super) network: &'a str,
@@ -419,10 +421,11 @@ pub(super) struct CallerWord<'a> {
 ///
 /// - `createAction` judges the unproven raw transactions the caller's
 ///   `inputBEEF` brings that the assembly does not prove and the store does
-///   not hold (`held`: a transaction with a row in `transactions`,
-///   `proven_tx_reqs` or `proven_txs` was judged at its own door), the
-///   same set whatever the caller asks back (every option assembles the
-///   inputs, `returnTXIDOnly` too, #454, #463);
+///   not hold for the caller (`held`: a transaction of the caller's own, or
+///   a proven one, was judged at its own door; another user's row says
+///   nothing of these bytes to this caller), the same set whatever the
+///   caller asks back (every option assembles the inputs, `returnTXIDOnly`
+///   too, #454, #463);
 /// - `processAction` judges none: every transaction a post carries is the
 ///   store's, the posted roots (the wallet's own) and their stored ancestry
 ///   alike (the caller's bytes judged here at create, the wallet's earlier
@@ -446,17 +449,22 @@ fn judged_set(caller: &Beef, assembled: &Beef, held: &HashSet<String>) -> HashSe
         .collect()
 }
 
-/// The txids of `txids` the store holds: a row in `transactions`,
-/// `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader.
-async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<HashSet<String>> {
+/// The txids of `txids` already judged for the word's user: one of its own
+/// rows in `transactions`, or a proven transaction, read on the pre-check's
+/// reader.
+async fn store_holds(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    txids: &[String],
+) -> Result<HashSet<String>> {
     let mut held = HashSet::new();
     for txid in txids {
         let holds: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid = ?1) \
-             OR EXISTS(SELECT 1 FROM proven_tx_reqs WHERE txid = ?1) \
+            "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid = ?1 AND user_id = ?2) \
              OR EXISTS(SELECT 1 FROM proven_txs WHERE txid = ?1)",
         )
         .bind(txid)
+        .bind(user_id)
         .fetch_one(&mut *conn)
         .await?;
         if holds {
@@ -498,7 +506,7 @@ pub(super) async fn judge_caller_beef(
     if raw.is_empty() {
         return Ok(());
     }
-    let held = store_holds(conn, &raw).await?;
+    let held = store_holds(conn, word.user_id, &raw).await?;
     let judged = judged_set(&caller, &beef, &held);
     if judged.is_empty() {
         return Ok(());
@@ -571,7 +579,7 @@ async fn judge_read_caller_beef(
     if raw.is_empty() {
         return Ok(());
     }
-    let held: HashSet<Hash32> = store_holds(conn, &raw)
+    let held: HashSet<Hash32> = store_holds(conn, word.user_id, &raw)
         .await?
         .iter()
         .filter_map(|txid| caller_hash(txid))

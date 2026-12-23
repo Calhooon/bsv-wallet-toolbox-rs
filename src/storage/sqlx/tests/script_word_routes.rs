@@ -702,6 +702,20 @@ async fn create_txid_only_accepts_a_caller_parent_the_store_holds() {
     created.unwrap();
 }
 
+/// The held transactions are the caller's: a parent only another user's row
+/// holds was judged at no door of the caller's, so it is judged here.
+#[tokio::test]
+async fn create_judges_a_caller_parent_only_another_user_holds() {
+    let (storage, user_id) = store().await;
+    let (other, _) = storage.find_or_insert_user("02other").await.unwrap();
+    let p2pkh = "76a914dbc0a7c84983c5bf199b7b2d41b3acf0408ee5aa88ac";
+    let (parent, mut beef, tracker) = lineage(true, p2pkh);
+    internalized(&storage, other.user_id, &parent, &mut beef).await;
+    let args = caller_args(&parent, &beef.to_binary().unwrap(), false);
+    let created = create_action_internal(&storage, Some(&tracker), user_id, args).await;
+    assert_forkid_refusal(created.map(|_| ()).unwrap_err(), &parent);
+}
+
 /// An exactly framed caller BEEF can still lack the parent's ancestry.
 /// Both returned formats refuse that chain before writing an action.
 #[tokio::test]

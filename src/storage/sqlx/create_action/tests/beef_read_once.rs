@@ -62,6 +62,7 @@ async fn the_judge_reads_the_corpus_the_same_on_both_paths() {
     ] {
         for network in ["main", "test"] {
             let word = CallerWord {
+                user_id: 1,
                 tracker: Some(&headers),
                 services: None,
                 network,
@@ -87,6 +88,7 @@ async fn the_judge_leaves_a_held_ancestor_unjudged_on_both_paths() {
     let (bytes, child, _) = census_beef_signed_by(1_000, 8);
     let headers = Headers::census(None);
     let word = CallerWord {
+        user_id: 1,
         tracker: Some(&headers),
         services: None,
         network: "main",
@@ -99,12 +101,18 @@ async fn the_judge_leaves_a_held_ancestor_unjudged_on_both_paths() {
         "the wrong key's spend is judged on a bare store"
     );
     assert_eq!(bare, judge_on(true, &mut conn, &bytes, &bytes, &word).await);
-    // The store holds the child: `held` is not empty, the judged set is.
-    sqlx::query("INSERT INTO proven_tx_reqs (txid, raw_tx) VALUES (?1, x'00')")
-        .bind(&child)
-        .execute(storage.writer())
-        .await
-        .unwrap();
+    // The caller holds the child: `held` is not empty, the judged set is.
+    let (user, _) = storage.find_or_insert_user("02holder").await.unwrap();
+    assert_eq!(user.user_id, word.user_id);
+    sqlx::query(
+        "INSERT INTO transactions (user_id, status, reference, is_outgoing, txid, description) \
+         VALUES (?1, 'unproven', 'held-child', 0, ?2, 'the held child')",
+    )
+    .bind(user.user_id)
+    .bind(&child)
+    .execute(storage.writer())
+    .await
+    .unwrap();
     let oracle = judge_on(false, &mut conn, &bytes, &bytes, &word).await;
     assert_eq!(oracle, "Ok");
     assert_eq!(

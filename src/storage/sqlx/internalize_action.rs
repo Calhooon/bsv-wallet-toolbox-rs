@@ -2939,6 +2939,39 @@ mod tests {
         assert_eq!(count_selectable_coins(&storage, user_id).await, 1);
     }
 
+    /// The merge into a 'nosend' transaction moves the caller's row alone: a
+    /// request another user's live row has under way keeps its word, and one
+    /// reading 'nosend' only goes on to 'unmined'.
+    #[tokio::test]
+    async fn test_merge_nosend_beside_another_users_row() {
+        for (theirs, request, after) in [
+            ("sending", "unsent", "unsent"),
+            ("unproven", "unmined", "unmined"),
+            ("completed", "completed", "completed"),
+            ("nosend", "nosend", "unmined"),
+        ] {
+            let storage = create_test_storage().await;
+            let user_id = create_test_user(&storage).await;
+            let (other, _) = storage.find_or_insert_user("02other").await.unwrap();
+            let (beef_bytes, txid, _satoshis) = create_test_atomic_beef();
+            insert_existing_tx(&storage, user_id, &txid, "nosend").await;
+            insert_existing_tx(&storage, other.user_id, &txid, theirs).await;
+            insert_req(&storage, &txid, request).await;
+
+            let args = wallet_payment_args(beef_bytes, "merge beside another");
+            internalize_action_internal(&storage, user_id, args)
+                .await
+                .unwrap();
+
+            let words = (
+                tx_status(&storage, user_id, &txid).await.unwrap(),
+                tx_status(&storage, other.user_id, &txid).await.unwrap(),
+                req_status(&storage, &txid).await.unwrap(),
+            );
+            assert_eq!(words, ("unproven".into(), theirs.into(), after.into()));
+        }
+    }
+
     /// Merge into a 'nosend' tx that has no proven_tx_req at all: a req is
     /// created directly as 'unmined' so CheckForProofs tracks the
     /// externally-broadcast txid.

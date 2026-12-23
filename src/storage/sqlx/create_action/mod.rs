@@ -194,6 +194,7 @@ pub async fn create_action_at_door_internal(
     let door = Door {
         storage,
         word: CallerWord {
+            user_id,
             tracker: chain_tracker.or(storage_tracker.as_deref()),
             services: services.clone(),
             network: &network,
