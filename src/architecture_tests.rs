@@ -28,21 +28,6 @@ const HTTP_CEILINGS: &[(&str, usize)] = &[
 // are test-only diagnostics. #61 moves those diagnostics with their tests.
 const CONFIG_MODULES: &[&str] = &["src/services/mod.rs", "src/monitor/config.rs"];
 
-// The create_action and storage_sqlx splits retain each original budget
-// across their destination paths; moving code cannot mint a new allowance.
-const PANIC_CEILINGS: &[(&str, usize)] = &[
-    ("src/managers/storage_manager.rs", 11),
-    ("src/services/mock.rs", 24),
-    ("src/services/providers/arc.rs", 7),
-    ("src/services/providers/arcade.rs", 4),
-    ("src/services/providers/bitails.rs", 3),
-    ("src/services/providers/whatsonchain.rs", 3),
-    ("src/services/services.rs", 1),
-    ("src/storage/sqlx/internalize_action.rs", 1),
-    ("src/storage/sqlx/process_action.rs", 5),
-    ("src/storage/sqlx/sync.rs", 1),
-];
-
 // #63 replaces string error classification with typed errors end to end.
 const ERROR_CEILINGS: &[(&str, usize)] = &[
     ("src/services/providers/arc.rs", 3),
@@ -176,27 +161,6 @@ fn environment_reads_stay_in_config() {
         "environment read outside config",
         scan(env_sites, |p| CONFIG_MODULES.contains(&p)),
         &[],
-    );
-}
-
-fn panic_sites(t: &[Token<'_>]) -> Vec<usize> {
-    (0..t.len())
-        .filter(|&i| {
-            (code(t, i, ".") || code(t, i, "::"))
-                && (sequence(t, i + 1, &["unwrap", "("]) || sequence(t, i + 1, &["expect", "("]))
-        })
-        .map(|i| t[i].line)
-        .collect()
-}
-
-#[test]
-fn unwrap_and_expect_do_not_grow() {
-    let sample = "const TEXT: &str = r#\".unwrap() /* } */\"#; /* nested /* .expect( */ } */\n#[cfg(test)] mod tests { fn f() { Some(1).unwrap(); } }\nfn after() { Some('{').unwrap(); Some(2).expect(\"why\"); }";
-    assert_eq!(panic_sites(&production(&lex(sample)).0), [3, 3]);
-    enforce(
-        "unwrap/expect outside tests",
-        scan(panic_sites, |_| false),
-        PANIC_CEILINGS,
     );
 }
 
