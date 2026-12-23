@@ -646,7 +646,7 @@ async fn apply_chunk(
         for tx in transactions {
             let raw = tx.raw_tx.as_deref();
             let named = tx.proof_txid.is_some();
-            let link = held_proof_link(&mut *conn, named, tx.txid.as_deref(), raw).await?;
+            let link = held_proof_link(&mut *conn, named, said_txid(tx), raw).await?;
             let (upsert_result, status) = upsert_transaction(&mut *conn, user_id, tx, link).await?;
             if tx.status == TransactionStatus::Failed {
                 (ids.failed).insert(tx.transaction_id, upsert_result.local_id);
@@ -2047,6 +2047,12 @@ async fn proof_row_of(
     Ok(Some((txid, checked)))
 }
 
+/// The txid a synced transaction names. An empty one is none: a sender may
+/// write a transaction not signed yet so.
+fn said_txid(tx: &TableTransaction) -> Option<&str> {
+    tx.txid.as_deref().filter(|txid| !txid.is_empty())
+}
+
 /// The row of `tx` this store holds, as the reference's
 /// `EntityTransaction.mergeFind` finds it: by the user and the txid, which
 /// every store knows the transaction by, then by the reference, which the
@@ -2058,13 +2064,13 @@ async fn held_transaction(
     user_id: i64,
     tx: &TableTransaction,
 ) -> Result<Option<sqlx::sqlite::SqliteRow>> {
-    if tx.txid.is_some() {
+    if let Some(txid) = said_txid(tx) {
         let held = sqlx::query(
             "SELECT transaction_id, updated_at, proven_tx_id, status, txid FROM transactions \
              WHERE user_id = ? AND txid = ? ORDER BY reference = ? DESC, transaction_id LIMIT 1",
         )
         .bind(user_id)
-        .bind(&tx.txid)
+        .bind(txid)
         .bind(&tx.reference)
         .fetch_optional(&mut *conn)
         .await?;
@@ -2110,6 +2116,7 @@ async fn upsert_transaction(
     link: ProofLink,
 ) -> Result<(UpsertResult, String)> {
     let existing = held_transaction(&mut *conn, user_id, tx).await?;
+    let said_txid = said_txid(tx);
 
     if let Some(row) = existing {
         let local_id: i64 = row.get("transaction_id");
@@ -2123,7 +2130,7 @@ async fn upsert_transaction(
             is_new: false,
         };
 
-        let same_txid = tx.txid.is_some() && tx.txid == held_txid;
+        let same_txid = said_txid.is_some() && said_txid == held_txid.as_deref();
         let held_proof = match held_link {
             Some(id) => proof_row_of(&mut *conn, id).await?,
             None => None,
@@ -2137,7 +2144,7 @@ async fn upsert_transaction(
         }
         let held_link_is_of_the_row = held_proof
             .as_ref()
-            .is_some_and(|(txid, _)| tx.txid.as_ref() == Some(txid));
+            .is_some_and(|(txid, _)| said_txid == Some(txid));
         let kept_link = match link {
             _ if proved_here => held_link,
             ProofLink::Unprovable => None,
@@ -2169,7 +2176,7 @@ async fn upsert_transaction(
                 WHERE transaction_id = ?13
                 "#,
             )
-            .bind(&tx.txid)
+            .bind(said_txid)
             .bind(status)
             .bind(&tx.description)
             .bind(tx.satoshis)
@@ -2216,7 +2223,7 @@ async fn upsert_transaction(
             "#,
         )
         .bind(user_id)
-        .bind(&tx.txid)
+        .bind(said_txid)
         .bind(status.as_str())
         .bind(&tx.reference)
         .bind(&tx.description)
@@ -2248,7 +2255,8 @@ async fn upsert_transaction(
 /// during a prior sync session or via a local `createAction`, and the
 /// current chunk's `transactions` section did not re-deliver it.
 ///
-/// Returns `None` only when the parent is genuinely absent locally;
+/// Returns `None` only when the parent is genuinely absent locally, or the
+/// output names no txid (an empty one);
 /// the orchestrator then treats the output as orphan and skips it,
 /// consistent with the skip-on-missing-parent pattern already used by
 /// `tx_label_maps`, `output_tag_maps`, `commissions`, and
@@ -2258,6 +2266,9 @@ async fn find_transaction_id_for_sync(
     user_id: i64,
     txid: &str,
 ) -> Result<Option<i64>> {
+    if txid.is_empty() {
+        return Ok(None);
+    }
     let row = sqlx::query(
         r#"
         SELECT transaction_id FROM transactions

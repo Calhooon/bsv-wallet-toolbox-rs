@@ -187,6 +187,38 @@ async fn a_store_that_holds_a_txid_twice_keeps_its_two_rows() {
     assert_eq!(held, want.map(|(r, d)| (r.to_string(), d.to_string())));
 }
 
+/// A transaction not signed yet has no txid, sent empty or not at all: each
+/// is a row of its own, found again by its reference, and an output that
+/// names an empty txid belongs to none of them.
+#[tokio::test]
+async fn an_empty_txid_is_no_txid() {
+    let (s, _) = alices(DST).await;
+    let unsigned = |id, reference, txid| {
+        let mut t = transaction(id, reference, txid);
+        t.status = TransactionStatus::Unsigned;
+        t
+    };
+    for day in [1, 2] {
+        let mut rows = vec![
+            unsigned(5, "u1", Some("")),
+            unsigned(6, "u2", Some("")),
+            unsigned(7, "u3", None),
+        ];
+        rows.iter_mut().for_each(|t| t.updated_at = at(day));
+        let mut chunk = transactions(rows);
+        chunk.outputs = Some(vec![output_row(9, 99, "")]);
+        apply(&s, chunk).await;
+        let held: Vec<(String, Option<String>)> =
+            ::sqlx::query_as("SELECT reference, txid FROM transactions ORDER BY reference")
+                .fetch_all(s.pool())
+                .await
+                .unwrap();
+        let want = ["u1", "u2", "u3"].map(|r| (r.to_string(), None));
+        assert_eq!(held, want, "day {day}");
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM outputs").await, 0);
+    }
+}
+
 // 4. A backup never stops for a batch.
 
 /// A request sent again in a second group send is backed up with its new
