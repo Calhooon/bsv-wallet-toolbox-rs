@@ -12,7 +12,8 @@
 //! coin at the same outpoint is left in every cell.
 //!
 //! Where 0.13.10 answers otherwise: the recovered row's output
-//! stays closed there; a row whose own bytes do not hash to its txid stays
+//! stays closed there; a row whose input a `failed` action holds stays
+//! `failed` there, and is recovered here; a row whose own bytes do not hash to its txid stays
 //! `failed` there, where this line reads the proof row's or the request's
 //! copy; and a `completed` request beside a received `failed` row reads
 //! `invalid` there, `unmined` here.
