@@ -175,8 +175,8 @@ async fn remove_proof_row_on(
     Ok(forgotten)
 }
 
-/// How many rows of `txid`, any user's, keep its request asking for a proof:
-/// those a broadcaster may have taken. A row never broadcast has no proof to
+/// How many rows of `txid`, any user's, keep its request asking for a proof
+/// and let a lost one be announced: those a broadcaster may have taken. A row never broadcast has no proof to
 /// ask for, and beside an `unmined` request it could not be aborted.
 pub(in crate::storage::sqlx) async fn live_rows_on(
     conn: &mut sqlx::SqliteConnection,
@@ -315,18 +315,16 @@ impl StorageSqlx {
     ) -> Result<crate::storage::BroadcastOutcome> {
         use crate::storage::{classify_broadcast_results, BroadcastOutcome};
         let services = self.get_services()?;
-        // A transaction whose every row is `failed` is not posted: its
-        // inputs are offered again, and only a provider's word brings it back.
-        let ended: bool = sqlx::query_scalar(
-            "SELECT COUNT(*) > 0 AND COUNT(*) = COUNT(CASE WHEN status = 'failed' THEN 1 END) \
-             FROM transactions WHERE txid = ?",
-        )
-        .bind(txid)
-        .fetch_one(self.pool())
-        .await?;
-        if ended {
+        // Only a transaction a broadcaster may have taken is posted. The
+        // inputs of a `failed` one are offered again, and one never broadcast
+        // is its owner's to send: a lost proof is no word to post either.
+        let live = {
+            let mut conn = self.pool().acquire().await?;
+            live_rows_on(&mut conn, txid).await?
+        };
+        if live == 0 {
             return Err(Error::InvalidOperation(format!(
-                "transaction {txid} is failed: not announced"
+                "transaction {txid} has no row a broadcaster may have taken: not announced"
             )));
         }
         let raw: Option<(Vec<u8>,)> = sqlx::query_as(

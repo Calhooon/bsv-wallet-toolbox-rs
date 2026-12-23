@@ -1236,7 +1236,9 @@ pub trait MonitorStorage: WalletStorageProvider {
     /// status moves on any answer: a refusal is written on the request's
     /// history and a competitor a double-spend word names is queued for the
     /// proof ask, so the action is failed only on that competitor's checked
-    /// proof. The caller makes the one call per stale episode.
+    /// proof. The caller makes the one call per stale episode. A transaction
+    /// with no row a broadcaster may have taken (`unproven`, `sending`,
+    /// `completed`) is not posted: `InvalidOperation`.
     async fn announce_lost_proof(&self, txid: &str) -> Result<crate::storage::BroadcastOutcome> {
         let _ = txid;
         Err(Error::StorageError(
