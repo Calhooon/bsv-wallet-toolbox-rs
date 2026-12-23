@@ -344,3 +344,36 @@ async fn raw_bytes_that_do_not_parse_are_the_calls_error() {
         "{answer:?}"
     );
 }
+
+/// (j) Empty bytes are no bytes: a request whose bytes a sync wrote empty
+/// (its column takes no NULL) serves 0, as one that is not there.
+#[tokio::test]
+async fn a_request_of_empty_bytes_serves_zero() {
+    let a = spent('1', 0, Some(7));
+    let (storage, auth) = store_with(None, Some(("completed", vec![])), &[a]).await;
+    let served = inputs(&storage, &auth).await;
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].sequence_number, 0);
+    assert_eq!(served[0].unlocking_script, None);
+}
+
+/// (k) A proof row of empty bytes does not hide the request's bytes.
+#[tokio::test]
+async fn a_proof_row_of_empty_bytes_leaves_the_request_read() {
+    let a = spent('1', 0, None);
+    let raw = raw_tx(&[(&a, 5, "52")]);
+    let (storage, auth) = store_with(None, Some(("completed", raw)), &[a]).await;
+    sqlx::query(
+        "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx)
+         VALUES (?, 1, 0, ?, ?, X'00', X'')",
+    )
+    .bind("f".repeat(64))
+    .bind("b".repeat(64))
+    .bind("d".repeat(64))
+    .execute(storage.writer())
+    .await
+    .unwrap();
+    let served = inputs(&storage, &auth).await;
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].sequence_number, 5);
+}
