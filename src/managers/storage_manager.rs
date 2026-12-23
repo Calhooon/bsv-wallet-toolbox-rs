@@ -233,10 +233,18 @@ pub struct WalletStorageManager {
 /// The stores the services go to, and the one whose broadcast memory they
 /// use.
 struct ServiceStores {
-    /// Every store, in the order of the manager's `stores`.
-    all: Vec<Arc<dyn MonitorStorage>>,
+    /// Every store, in the order of the manager's `stores`: an add lists a
+    /// store in both in one step.
+    all: Vec<Listed>,
     /// The active; before the earliest open, the store ahead in the order.
     active: Option<Arc<dyn MonitorStorage>>,
+}
+
+/// A store of `ServiceStores`, with the storage identity key an add read
+/// from it: none for a store given to `new` that no add has asked.
+struct Listed {
+    storage: Arc<dyn MonitorStorage>,
+    key: Option<String>,
 }
 
 /// The synced entities in the order the reference's reader takes their
@@ -449,10 +457,15 @@ impl WalletStorageManager {
             }
         }
 
-        let all: Vec<_> = stores.iter().map(|s| s.storage.clone()).collect();
         let service_stores = ServiceStores {
-            active: all.first().cloned(),
-            all,
+            active: stores.first().map(|s| s.storage.clone()),
+            all: stores
+                .iter()
+                .map(|s| Listed {
+                    storage: s.storage.clone(),
+                    key: None,
+                })
+                .collect(),
         };
         Self {
             stores: RwLock::new(stores),
@@ -1051,33 +1064,66 @@ impl WalletStorageManager {
     /// When every row names the store added, `set_active` to it moves there.
     /// A call dropped or failed part way leaves the store out, or listed and
     /// not open: the next `make_available`, or `set_active` to it, opens it.
+    ///
+    /// A store is listed once, by its storage identity key: an add of one
+    /// already listed finishes what an earlier add left (opens it, gives it
+    /// its role) and answers as that add would have. So does an add of
+    /// another handle with a listed store's key: the manager keeps the handle
+    /// it listed, and the one given is neither held nor given the services.
     pub async fn add_wallet_storage_provider(
         &self,
         provider: Arc<dyn MonitorStorage>,
     ) -> Result<()> {
-        provider.make_available().await?;
+        let key = provider.make_available().await?.storage_identity_key;
+        self.list_once(provider, key).await?;
 
-        {
-            let mut service_stores = self.lock_service_stores();
-            let services = lock_read(&self.services_sync)?.clone();
-            if let Some(services) = services {
-                provider.set_services(services);
-            }
-            service_stores.all.push(provider.clone());
-            self.attach_active_memory(&service_stores);
-        }
-
-        // The store is pushed not open: it holds no role until the open
-        // below ends with a partition that takes it in. The manager stays
-        // available on the roles it had meanwhile, and after an open that
-        // fails, which the next open (`make_available`) tries again.
-        self.stores
-            .write()
-            .await
-            .push(ManagedStorage::new(provider));
-
+        // A store listed not open holds no role until this open ends with a
+        // partition that takes it in. The manager stays available on the
+        // roles it had meanwhile, and after an open that fails, which the
+        // next open (`make_available`) tries again.
         self.make_available().await?;
         Ok(())
+    }
+
+    /// Lists the store whose storage identity key is `key`, and hands it the
+    /// services, unless a store of that key is listed. The look and the
+    /// writes of both lists are one step under the stores write lock, with no
+    /// await: two adds of one store list it once, and a dropped add leaves it
+    /// in both lists or in neither.
+    async fn list_once(&self, provider: Arc<dyn MonitorStorage>, key: String) -> Result<()> {
+        loop {
+            let (i, unread) = {
+                let mut stores = self.stores.write().await;
+                let mut service_stores = self.lock_service_stores();
+                let mut unread = None;
+                for (i, (store, listed)) in stores.iter().zip(&service_stores.all).enumerate() {
+                    let opened = store.settings.as_ref().map(|s| &s.storage_identity_key);
+                    match opened.or(listed.key.as_ref()) {
+                        Some(listed) if *listed == key => return Ok(()),
+                        Some(_) => {}
+                        None => unread = Some((i, listed.storage.clone())),
+                    }
+                }
+                let Some(unread) = unread else {
+                    let services = lock_read(&self.services_sync)?.clone();
+                    if let Some(services) = services {
+                        provider.set_services(services);
+                    }
+                    service_stores.all.push(Listed {
+                        storage: provider.clone(),
+                        key: Some(key),
+                    });
+                    stores.push(ManagedStorage::new(provider));
+                    self.attach_active_memory(&service_stores);
+                    return Ok(());
+                };
+                unread
+            };
+            // A store given to `new` and not yet opened: its key is asked
+            // with no lock held, then the list is looked at again.
+            let settings = unread.make_available().await?;
+            self.lock_service_stores().all[i].key = Some(settings.storage_identity_key);
+        }
     }
 
     /// Gets information about all configured stores.
@@ -2097,7 +2143,7 @@ impl WalletStorageProvider for WalletStorageManager {
         if let Ok(mut guard) = lock_write(&self.services_sync) {
             *guard = Some(services.clone());
         }
-        for storage in &service_stores.all {
+        for Listed { storage, .. } in &service_stores.all {
             storage.set_services(services.clone());
         }
         self.attach_active_memory(&service_stores);
