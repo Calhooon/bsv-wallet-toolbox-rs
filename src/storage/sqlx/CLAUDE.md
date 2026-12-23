@@ -57,6 +57,7 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `storage_sqlx/door_notes.rs` | The door's notes on a request: one per instance, naming the presenter, off another user's request's clock |
 | `sync.rs` | Multi-storage synchronization: the chunk reader, and the writer (checks, then one write) |
 | `sync_map.rs` | The ids a sync has mapped and the rows it has counted, stored in `sync_states.sync_map` in the reference's form |
+| `sync_merge.rs` | A synced request's `history` and `notify`: united with the held ones, users and transactions named by this store's numbers |
 | `../beef_verification.rs`, `../beef_verification/` | BEEF verification, outside this folder since #913: `received.rs`' `check_received_beef` is the one check of a received BEEF, run by this store's internalize door and by a wallet whose storage is not local, so it compiles with no SQL store |
 | `migrations/001_initial.sql` | Initial schema with 16 tables (284 lines) |
 | `migrations/002_broadcast_seen.sql` | `broadcast_seen` + `broadcast_prefs` (broadcast acceptance memory, 0.3.56); applied on `migrate()` AND `make_available()` |
@@ -474,17 +475,18 @@ Constants for sync offsets (exported as `entity_names` module):
 ### Key Features
 - **get_sync_chunk**: the reference's order whatever order the offsets are listed in (proofs first, requests last, so a request's `notify` ids name transactions already sent), the user's own proofs and requests alone, a transaction's proof link sent as the proof's txid, a block hash that is not 64 hexadecimal characters sent empty; offset-based resumption, size/item limiting, since filtering (`tests/sync_rows_tests.rs`)
 - **process_sync_chunk**: `check_chunk` judges what needs no store (whatever asks a service or a tracker goes there, ahead of the writer), then `apply_chunk` writes the user row and every row on one `write_tx`, with the sync state and the id map: a chunk is stored whole or not at all. INSERT/UPDATE by `updated_at`, compared inside that write; requests last, their `notify` ids mapped. The user must exist (`find_or_insert_user` first). Refused: a chunk not bound to its request, a user row of another identity, an output whose basket is not mapped, one source id for two rows (`tests/sync_writer_tests.rs`)
-- **The stored map** (`sync_map.rs`): each chunk starts with the ids the last one stored, so a peer that calls `process_sync_chunk` chunk by chunk finds its parents; a run with no `since` and every offset 0 starts with none. The counts are the offsets a peer asks next, 0 again when the run ends. `process_sync_chunk_mapped`'s own map is added to it
+- **Held rows** (`tests/sync_row_merge_tests.rs`, the status tables in `tests/sync_merge_*_tests.rs`): a transaction and a request are merged field by field as the reference's `mergeExisting` does. A transaction (`upsert_transaction`): a newer row brings its fields, an older one only a proof link the held row lacks; `completed` is written only beside a proof this store has checked, else the held status stays; a row held `completed` on a checked proof stays so; a missing link or missing bytes clear nothing of the same txid. A request (`upsert_proven_tx_req`): the held status, attempts, link and bytes stay, notes and `notify` ids are united, a batch is taken where none is held and another one refuses the chunk. A request that brings the bytes of a 64-byte transaction takes the user's `completed` row of it back to `unproven`: requests come last, so the check runs where the request lands
+- **The stored map** (`sync_map.rs`): each chunk starts with the ids the last one stored, so a peer that calls `process_sync_chunk` chunk by chunk finds its parents; a run with no `since` and every offset 0 starts with none. The counts are the offsets a peer asks next, 0 again when the run ends. `process_sync_chunk_mapped`'s own map is added to it. An entry `user` beside the reference's twelve keeps the sender's number for the user, which a request's notes name chunks later
 
 Output sync preserves all 25 `TableOutput` columns, including
 `output_description`, `spent_by`, `sequence_number`, `spending_description`,
 `purpose`, and `provided_by` (#276). The exporter selects each column explicitly
 and decodes nullable metadata without hiding missing columns. Sequence numbers
-retain the full `u32` range. Inserts write the whole row. Both the insert and
-the newer-row update write `purpose` as given: a missing one is `''` (Go's
-zero value; the TS reference refuses the row, #350 holds the pick; the column
-is `TEXT NOT NULL`), never `change`, so a synced coin without purpose is never
-offered as change (#313).
+retain the full `u32` range. Inserts write the whole row, a missing `purpose`
+as `''` (Go's zero value; the TS reference refuses the row, #350 holds the
+pick; the column is `TEXT NOT NULL`), never `change`, so a synced coin whose
+purpose nobody said is never offered as change (#313). A newer row without a
+`purpose` keeps the stored `purpose` and `provided_by` (#839).
 Newer-row updates
 write the reference `mergeExisting` columns (`output_description`, `spent_by`,
 `spending_description` among them) and no others: `transaction_id` (the match

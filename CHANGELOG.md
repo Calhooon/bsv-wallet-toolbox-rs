@@ -298,7 +298,7 @@
     peer takes its next offsets from; a sync with no `since` and every
     offset 0 starts with none. A new request's `notify` names this store's
     transactions.
-  - A request's word that another write sets while a chunk waits for the
+  - A transaction's word that another write sets while a chunk waits for the
     writer is compared with the chunk's, not overwritten unread.
   - Refused, with nothing stored, as 0.13.10 refuses them: a chunk whose
     source, destination or user is not its request's; a user row of another
@@ -308,6 +308,31 @@
   - For hosts: a chunk no longer creates its user, so a host that calls
     `process_sync_chunk` directly calls `find_or_insert_user` on that store
     first (`tests/sync_writer_tests.rs`).
+
+- The storage sync merges a transaction and a request the store already
+  holds field by field, as the reference and 0.13.10 do, where a newer row
+  replaced the held one (#839).
+  - A transaction: a newer row brings its fields; an older one brings a
+    proof link the held row lacks, and nothing else of its own. `completed`
+    is written over another status only beside a proof whose root this store
+    has checked; without one the held status stays, a `failed` one too, and
+    the link is kept for the status review. A row held `completed` on such a
+    proof stays `completed`. A row with no proof link does not clear the held
+    link to the proof of its txid. One with no bytes does not clear the bytes
+    held of its txid, which the reference and 0.13.10 clear.
+  - A request: the held status, attempts, proof link and bytes stay; the
+    history notes and the `notify` ids of both are kept, and `notified` is
+    false again where the chunk names a transaction; a batch is taken where
+    none is held, and a different one refuses the chunk.
+  - A history note that names a user by number (`user`, `userId`) names it by
+    this store's number, where the reference and 0.13.10 keep the sender's.
+    A user the sync does not bring has none here, so its number is left out
+    of the note.
+  - A newer output row without a `purpose` keeps the stored `purpose` and
+    `provided_by`: a received coin stays one.
+  - A `completed` transaction of exactly 64 bytes whose bytes come only with
+    its request, in the same chunk or a later one, is `unproven` once the
+    request is stored (`tests/sync_row_merge_tests.rs`).
 
 - Opening a store that needs no migration takes no write: a migration's
   data statement (006's `UPDATE`) runs only after a read built from its own
