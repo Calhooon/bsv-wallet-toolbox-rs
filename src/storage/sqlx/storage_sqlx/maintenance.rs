@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use super::stale_proofs::may_be_taken;
 use super::{
     commit, AuthId, Error, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
     WalletStorageReader,
@@ -8,8 +9,8 @@ use super::{
 #[path = "review_proofs.rs"]
 mod review_proofs;
 
-/// Check 1's rows, read on its write: every row not `failed` of a txid
-/// whose request reads `invalid`, kept where the word ends it
+/// Check 1's rows, read on its write: every candidate
+/// ([`invalid_word_candidates_on`]), kept where the word ends it
 /// (`word_scope::rows_a_word_ends_on`: an outgoing row; a received row only
 /// on evidence against its transaction).
 async fn invalid_word_rows_on(
@@ -21,25 +22,26 @@ async fn invalid_word_rows_on(
     super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, now).await
 }
 
-/// Check 1's candidates: every row not `failed` of a txid whose request
-/// reads `invalid` and that has no proof row (`transaction_id`, `txid`,
-/// `is_outgoing`). A proof row is judged by the pass over held proofs
+/// Check 1's candidates: every row a broadcaster may have taken
+/// (`stale_proofs::may_be_taken`) of a txid whose request reads `invalid`
+/// and that has no proof row (`transaction_id`, `txid`, `is_outgoing`). The
+/// word is a verdict about a broadcast, so a row never broadcast keeps its
+/// own word and its inputs, and `abortAction` gives them back; `failed`, its
+/// inputs would wait for a word of the chain about a transaction it was
+/// never given. A proof row is judged by the pass over held proofs
 /// (`review_proofs`), never overruled by the word.
 async fn invalid_word_candidates_on(
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<Vec<(i64, String, bool)>> {
-    let candidates: Vec<(i64, String, bool)> = sqlx::query_as(
-        r#"
-        SELECT transaction_id, txid, is_outgoing FROM transactions
-        WHERE status != 'failed'
-          AND txid IN (
-            SELECT ptr.txid FROM proven_tx_reqs ptr
-            WHERE ptr.status = 'invalid'
-              AND NOT EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = ptr.txid)
-          )
-        ORDER BY transaction_id
-        "#,
-    )
+    let candidates: Vec<(i64, String, bool)> = sqlx::query_as(concat!(
+        "SELECT transaction_id, txid, is_outgoing FROM transactions WHERE ",
+        may_be_taken!(),
+        " AND txid IN ( \
+                SELECT ptr.txid FROM proven_tx_reqs ptr \
+                WHERE ptr.status = 'invalid' \
+                  AND NOT EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = ptr.txid)) \
+             ORDER BY transaction_id",
+    ))
     .fetch_all(&mut *conn)
     .await?;
     Ok(candidates)
@@ -323,7 +325,8 @@ impl StorageSqlx {
         let now = chrono::Utc::now();
 
         // Check 1: Mark transactions as failed if their proven_tx_req is 'invalid'.
-        // TS reference uses: WHERE status != 'failed' (includes 'completed').
+        // TS reference uses: WHERE status != 'failed' (includes 'completed');
+        // here a row never broadcast is left (`invalid_word_candidates_on`).
         // With no proof row held, an 'invalid' request says the tx was never
         // confirmed on-chain, so even 'completed' transactions are 'failed'.
         // The request's word ends the rows of the user whose word it is

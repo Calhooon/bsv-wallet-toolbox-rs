@@ -42,6 +42,9 @@ enum Kind {
     LinkedDoubleSpend,
     /// The row links the proof row; the txid holds no request.
     LinkedNoRequest,
+    /// The same, the proof removed by `demote_stale_proof`, as the reorg
+    /// path and a bundle's read do, ahead of the first review.
+    DemotedNoRequest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,7 +185,7 @@ async fn shape(
         Kind::Check3 => proof_request(&w, n, "completed", Some(p)).await,
         Kind::Linked => proof_request(&w, n, "invalid", None).await,
         Kind::LinkedDoubleSpend => proof_request(&w, n, "doubleSpend", None).await,
-        Kind::LinkedNoRequest => {}
+        Kind::LinkedNoRequest | Kind::DemotedNoRequest => {}
     }
     exec(
         &w,
@@ -263,7 +266,7 @@ fn expected(kind: Kind, row: Row) -> String {
         Kind::LinkedDoubleSpend => "doubleSpend",
         _ if asked => "unfail",
         Kind::Check3 | Kind::Linked => "invalid",
-        Kind::LinkedNoRequest => "none",
+        Kind::LinkedNoRequest | Kind::DemotedNoRequest => "none",
     };
     format!("row failed:- | own output spendable 0 | input {input} | req {req}")
 }
@@ -425,35 +428,53 @@ fn chain_knows_nothing_of(n: u8) -> MockWalletServices {
         .build()
 }
 
-/// Bob's action of `n` at `word`, never broadcast, holding his coin of 2000,
-/// beside `n`'s refuted proof as `kind`: beside the wallet's own `failed`
-/// row as `failed` names it, or with no `failed` row of the txid. `links`:
-/// the action links the refuted proof itself. After the passes the action
-/// reads its own word with no link, the request does not ask for the proof,
-/// Bob's abort is honoured, and he counts his coin again and nothing of the
-/// action. Returns what is off.
-async fn a_never_broadcast_row_is_let_go(
+/// How many times the monitor's passes run ahead of an abort.
+const PASSES: usize = 3;
+
+/// One cell of the never-broadcast table: `n`'s refuted proof as `kind`,
+/// beside an action of the same txid at `word`, never broadcast, that holds
+/// its user's coin of 2000.
+#[derive(Clone, Copy, Debug)]
+struct Never {
     kind: Kind,
+    /// The wallet's own `failed` row of the txid, or none.
     failed: Option<Row>,
+    /// The action links the refuted proof itself.
     links: bool,
-    word: &str,
+    /// The action is of the user whose row is `failed`, else another's.
+    one_user: bool,
+    word: &'static str,
+}
+
+/// The cell `c` on a store of its own: the store, its services, the action's
+/// user, its row and the coin it holds.
+async fn never_broadcast(
+    c: Never,
     n: u8,
-) -> Vec<String> {
-    let (w, _, t, _, _) = shape(kind, failed.unwrap_or(Row::Released), n).await;
+) -> (Arc<StorageSqlx>, Arc<MockWalletServices>, AuthId, i64, i64) {
+    let (w, _, t, own, _) = shape(c.kind, c.failed.unwrap_or(Row::Released), n).await;
     let (txid, raw, _, _) = mined(n);
     let (src, vout) = input_of(n);
     let raw = hex::encode(raw);
-    let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
-    let b = bob.user_id;
-    let basket = w.find_or_create_default_basket(b).await.unwrap().basket_id;
-    let source = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES ({b},'completed','bsrc',0,2000,1,0,'in','{src}',{NOW},{NOW})")).await;
-    let action = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({b},'{word}','action',1,-1000,1,0,'pay','{txid}',X'{raw}',{NOW},{NOW})")).await;
-    let coin = exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,spent_by,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{source},{basket},0,{action},1,{vout},2000,'storage','change','P2PKH','{src}',1,0,X'51',{NOW},{NOW})")).await;
-    exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{action},{basket},1,1,0,1000,'storage','change','P2PKH','{txid}',1,0,X'51',{NOW},{NOW})")).await;
-    if links {
+    let identity = if c.one_user { ALICE } else { BOB };
+    let (user, _) = w.find_or_insert_user(identity).await.unwrap();
+    let u = user.user_id;
+    let basket = w.find_or_create_default_basket(u).await.unwrap().basket_id;
+    let word = c.word;
+    let action = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({u},'{word}','action',1,-1000,1,0,'pay','{txid}',X'{raw}',{NOW},{NOW})")).await;
+    let coin = if c.one_user {
+        let own = own.unwrap();
+        exec(&w, &format!("UPDATE outputs SET basket_id = {basket}, spendable = 0, spent_by = {action} WHERE output_id = {own}")).await;
+        own
+    } else {
+        let source = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES ({u},'completed','bsrc',0,2000,1,0,'in','{src}',{NOW},{NOW})")).await;
+        exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,spent_by,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({u},{source},{basket},0,{action},1,{vout},2000,'storage','change','P2PKH','{src}',1,0,X'51',{NOW},{NOW})")).await
+    };
+    exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({u},{action},{basket},1,1,0,1000,'storage','change','P2PKH','{txid}',1,0,X'51',{NOW},{NOW})")).await;
+    if c.links {
         exec(&w, &format!("UPDATE transactions SET proven_tx_id = (SELECT proven_tx_id FROM proven_txs WHERE txid = '{txid}') WHERE transaction_id = {action}")).await;
     }
-    if failed.is_none() {
+    if c.failed.is_none() {
         for table in ["outputs", "transactions"] {
             exec(
                 &w,
@@ -462,36 +483,98 @@ async fn a_never_broadcast_row_is_let_go(
             .await;
         }
     }
-    w.set_services(Arc::new(chain_knows_nothing_of(n)));
+    let services = Arc::new(chain_knows_nothing_of(n));
+    w.set_services(services.clone());
+    (w, services, AuthId::with_user_id(identity, u), action, coin)
+}
 
-    MonitorStorage::review_status(&*w).await.unwrap();
-    w.synchronize_transaction_statuses().await.unwrap();
-    w.un_fail().await.unwrap();
-    w.synchronize_transaction_statuses().await.unwrap();
-
+/// The cell through [`PASSES`] rounds of the status review with the proof,
+/// send, unfail and locked-input passes between: after each the action reads
+/// its own word with no link, holds its coin, and no request asks for the
+/// proof; then the abort is honoured, the user counts the coin again and
+/// nothing of the action, one more round moves none of it, and nothing was
+/// posted. Returns what is off.
+async fn a_never_broadcast_row_is_let_go(c: Never, n: u8) -> Vec<String> {
+    let (w, services, auth, action, coin) = never_broadcast(c, n).await;
+    let (txid, _, _, _) = mined(n);
     let mut wrong = Vec::new();
-    let after = view(&w, n).await;
-    println!("NEVER {kind:?} {failed:?} links {links} {word}: {after}");
-    if !after.contains(&format!("action:{word}:-")) {
-        wrong.push(format!("the action's own word: {after}"));
+    if c.kind == Kind::DemotedNoRequest {
+        assert!(w.demote_stale_proof(&txid).await.unwrap());
+        // Only the unfail task's question makes a request here.
+        let after = view(&w, n).await;
+        let want = if c.failed == Some(Row::Released) {
+            "req unfail"
+        } else {
+            "req none"
+        };
+        if !after.contains(want) {
+            wrong.push(format!("the demotion, want {want}: {after}"));
+        }
     }
-    if after.contains("req unmined") {
-        wrong.push(format!("the request asks: {after}"));
+    for pass in 1..=PASSES {
+        a_round_of_passes(&w, &txid).await;
+        let after = view(&w, n).await;
+        println!("NEVER {c:?} pass {pass}: {after}");
+        if !after.contains(&format!("action:{}:-", c.word)) {
+            wrong.push(format!("pass {pass}, the action's own word: {after}"));
+        }
+        if after.contains("req unmined") {
+            wrong.push(format!("pass {pass}, the request asks: {after}"));
+        }
+        let held = coin_state(&w, coin, action).await;
+        if held != "spendable 0 spent_by it" {
+            wrong.push(format!("pass {pass}, the input: {held}"));
+        }
     }
-    let auth = AuthId::with_user_id(BOB, b);
     let abort = AbortActionArgs {
         reference: "action".to_string(),
     };
     if let Err(e) = w.abort_action(&auth, abort).await {
         wrong.push(format!("the abort: {e}"));
     }
-    let held = coin_state(&w, coin, action).await;
-    if held != "spendable 1 spent_by none" {
-        wrong.push(format!("the input: {held}"));
+    for when in ["after the abort", "a round later"] {
+        let held = coin_state(&w, coin, action).await;
+        if held != "spendable 1 spent_by none" {
+            wrong.push(format!("{when}, the input: {held}"));
+        }
+        let listed = listed(&w, &auth).await;
+        if listed != [2000] {
+            wrong.push(format!("{when}, listOutputs: {listed:?}"));
+        }
+        a_round_of_passes(&w, &txid).await;
     }
+    let posts = services.call_count("post_beef");
+    if posts != 0 {
+        wrong.push(format!("{posts} posts"));
+    }
+    wrong.into_iter().map(|e| format!("{c:?}: {e}")).collect()
+}
+
+/// The monitor's passes once, the status review first, with the hour an
+/// ended request waits for its next check gone by.
+async fn a_round_of_passes(w: &StorageSqlx, txid: &str) {
+    MonitorStorage::review_status(w).await.unwrap();
+    w.synchronize_transaction_statuses().await.unwrap();
+    w.send_waiting_transactions(std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    exec(
+        w,
+        &format!("UPDATE proven_tx_reqs SET updated_at = {OLD} WHERE txid = '{txid}'"),
+    )
+    .await;
+    w.un_fail().await.unwrap();
+    let services = w.get_services().unwrap();
+    w.recheck_locked_inputs(services.as_ref(), 50, true)
+        .await
+        .unwrap();
+}
+
+/// The satoshis of `auth`'s listed outputs.
+async fn listed(w: &StorageSqlx, auth: &AuthId) -> Vec<u64> {
     let listed = w
         .list_outputs(
-            &auth,
+            auth,
             ListOutputsArgs {
                 basket: "default".to_string(),
                 tags: None,
@@ -507,29 +590,43 @@ async fn a_never_broadcast_row_is_let_go(
         )
         .await
         .unwrap();
-    let listed: Vec<u64> = listed.outputs.iter().map(|o| o.satoshis).collect();
-    if listed != [2000] {
-        wrong.push(format!("listOutputs: {listed:?}"));
-    }
-    wrong
-        .into_iter()
-        .map(|e| format!("{kind:?} failed row {failed:?} links {links} {word}: {e}"))
-        .collect()
+    listed.outputs.iter().map(|o| o.satoshis).collect()
 }
 
-/// The three failed-row shapes by the four words no broadcaster was given.
+/// `kind` by the `failed` row (released, still holding its input, none), by
+/// one user or two, by the four words no broadcaster was given. One user has
+/// no cell where the `failed` row holds the coin the action holds.
 async fn never_broadcast_rows_are_let_go(kind: Kind, links: bool, mut n: u8) {
     let mut wrong = Vec::new();
-    for failed in [Some(Row::Released), Some(Row::Locked), None] {
+    let mut cells = 0;
+    for (failed, one_user) in [
+        (Some(Row::Released), false),
+        (Some(Row::Locked), false),
+        (None, false),
+        (Some(Row::Released), true),
+        (None, true),
+    ] {
         for word in ["nosend", "unsigned", "unprocessed", "nonfinal"] {
             n += 1;
-            // With no request and no `failed` row a proof is a candidate by
-            // the action's link alone.
-            let links = links || (failed.is_none() && kind == Kind::LinkedNoRequest);
-            wrong.extend(a_never_broadcast_row_is_let_go(kind, failed, links, word, n).await);
+            let c = Never {
+                kind,
+                failed,
+                // With no request and no `failed` row a proof is a candidate
+                // by the action's link alone.
+                links: links || (failed.is_none() && kind == Kind::LinkedNoRequest),
+                one_user,
+                word,
+            };
+            let off = a_never_broadcast_row_is_let_go(c, n).await;
+            cells += usize::from(!off.is_empty());
+            wrong.extend(off);
         }
     }
-    assert!(wrong.is_empty(), "off the rule:\n{}", wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{cells} of 20 cells off the rule:\n{}",
+        wrong.join("\n")
+    );
 }
 
 #[tokio::test]
@@ -547,15 +644,30 @@ async fn a_never_broadcast_row_is_let_go_beside_no_request() {
     never_broadcast_rows_are_let_go(Kind::LinkedNoRequest, false, 150).await;
 }
 
+#[tokio::test]
+async fn a_never_broadcast_row_is_let_go_beside_no_request_when_the_store_demotes() {
+    never_broadcast_rows_are_let_go(Kind::DemotedNoRequest, false, 170).await;
+}
+
 /// The same where the action links the refuted proof itself.
 #[tokio::test]
 async fn a_never_broadcast_row_that_links_the_proof_is_let_go_beside_a_completed_request() {
-    never_broadcast_rows_are_let_go(Kind::Check3, true, 170).await;
+    never_broadcast_rows_are_let_go(Kind::Check3, true, 110).await;
 }
 
 #[tokio::test]
 async fn a_never_broadcast_row_that_links_the_proof_is_let_go_beside_an_invalid_request() {
-    never_broadcast_rows_are_let_go(Kind::Linked, true, 190).await;
+    never_broadcast_rows_are_let_go(Kind::Linked, true, 130).await;
+}
+
+#[tokio::test]
+async fn a_never_broadcast_row_that_links_the_proof_is_let_go_beside_no_request() {
+    never_broadcast_rows_are_let_go(Kind::LinkedNoRequest, true, 150).await;
+}
+
+#[tokio::test]
+async fn a_never_broadcast_row_that_links_the_proof_is_let_go_when_the_store_demotes() {
+    never_broadcast_rows_are_let_go(Kind::DemotedNoRequest, true, 170).await;
 }
 
 /// The transaction whose output `mined`'s spend, the coinbase of block 9.

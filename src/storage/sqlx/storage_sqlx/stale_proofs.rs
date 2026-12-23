@@ -6,13 +6,15 @@ use crate::storage::entities::ProvenTxReqStatus as Word;
 use crate::storage::sqlx::request_words;
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
-/// condition on `transactions` that [`live_rows_on`] counts and the demotion
-/// turns `unproven`.
+/// condition on `transactions` that [`live_rows_on`] counts, the demotion
+/// turns `unproven` and the status review's check 1 fails beside an
+/// `invalid` request.
 macro_rules! may_be_taken {
     () => {
         "status IN ('unproven', 'sending', 'completed')"
     };
 }
+pub(super) use may_be_taken;
 
 /// Demote one stored proof on an open connection: REVERT TO THE PRE-PROOF
 /// STATE with the bytes preserved, inside the caller's transaction, in this
@@ -43,7 +45,10 @@ macro_rules! may_be_taken {
 ///    reads `unmined` only for a live row of the txid ([`live_rows_on`]);
 ///    else `unfail`, the unfail task's to ask a provider about, for the
 ///    wallet's own row released on no evidence, and `invalid` for any other,
-///    a row never broadcast included (`refuted_recovery`).
+///    a row never broadcast included (`refuted_recovery`). Where step 1
+///    made the request, the unfail task is not asked and the only rows that
+///    are not `failed` were never broadcast, the request goes again: the
+///    txid held none, and those rows have none to hold.
 ///
 /// Returns whether a proof row existed. The BEEF walk calls this only for a
 /// row that was never checked (no `proof_root_checks` record) and that the
@@ -70,12 +75,15 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     // A request is made only for a txid the store holds a transaction row
     // of: a competitor's proof row alone (the competitor ask's) is no
     // transaction of this store's to ask after.
-    let held: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ?)")
-            .bind(txid)
-            .fetch_one(&mut *conn)
-            .await?;
-    if updated == 0 && held {
+    let (rows, not_failed): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(CASE WHEN status <> 'failed' THEN 1 END) \
+         FROM transactions WHERE txid = ?",
+    )
+    .bind(txid)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mut created = updated == 0 && rows > 0;
+    if created {
         make_request_on(&mut *conn, txid, &raw_tx, now).await?;
     }
     // 2. the transactions: back to unproven, bytes restored.
@@ -106,12 +114,18 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     // 3 and 4. the mined memory, the proof row and its root-check record.
     let forgotten = remove_proof_row_on(&mut *conn, txid, proven_tx_id).await?;
     // 5. a `failed` row of the txid stays so; the unfail task may be asked.
-    crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(&mut *conn, txid, now)
-        .await?;
+    let asked =
+        crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(&mut *conn, txid, now)
+            .await?;
+    if created && !asked && not_failed > 0 && live_rows_on(&mut *conn, txid).await? == 0 {
+        // Only rows never broadcast beside the `failed` ones, if any.
+        remove_request_on(&mut *conn, txid).await?;
+        created = false;
+    }
     tracing::warn!(
         txid = %txid,
         proven_tx_id,
-        request_recreated = updated == 0 && held,
+        request_recreated = created,
         mined_rows_forgotten = forgotten,
         marker = "stale_proof_demoted",
         "demote_stale_proof: the stored proof is gone; the transaction is unproven again with its bytes in the request and will be re-proved"
@@ -155,6 +169,15 @@ async fn make_request_on(
     .bind(now)
     .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+/// Remove the request of `txid` that this write made: nothing asks.
+async fn remove_request_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<()> {
+    sqlx::query("DELETE FROM proven_tx_reqs WHERE txid = ?")
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -284,10 +307,7 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
         .await?;
     if word.is_none() && !asked && !live {
         // No live row, and the unfail task not asked: nothing asks.
-        sqlx::query("DELETE FROM proven_tx_reqs WHERE txid = ?")
-            .bind(txid)
-            .execute(&mut *conn)
-            .await?;
+        remove_request_on(&mut *conn, txid).await?;
     }
     tracing::warn!(
         txid = %txid,
