@@ -48,6 +48,10 @@
 --   offers, last_offer_at
 --                      how often it was offered to the network again
 --   asks               how often its proof was asked for once it had ended
+--
+-- writer_floor: one row, the lowest generation of this crate that may write
+-- to the store. The write that makes these tables fills it and puts on every
+-- table the triggers that read it (writer_floor.rs).
 
 CREATE TABLE IF NOT EXISTS tx_inputs (
     tx_input_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -120,4 +124,9 @@ CREATE TABLE IF NOT EXISTS action_records (
     asks INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS writer_floor (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation INTEGER NOT NULL
 );

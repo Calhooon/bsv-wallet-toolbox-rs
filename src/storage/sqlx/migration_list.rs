@@ -13,8 +13,8 @@ use crate::error::Result;
 ///
 /// The store keeps no record of a migration's name or number: whether one
 /// has run is read from what it leaves (the table or index is there, no row
-/// is left to move, 009's marker is present, 010's tables are
-/// there). `007_transactions_updated_at`
+/// is left to move, 009's marker is present, 010's writer floor and
+/// triggers are there). `007_transactions_updated_at`
 /// has run where its index is there, whichever line made it: a store the
 /// stable line opened keeps its own, and one this line made before the list
 /// held 007 gets it at the next open.

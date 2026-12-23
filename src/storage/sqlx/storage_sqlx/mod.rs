@@ -373,6 +373,10 @@ impl StorageSqlx {
             .pragma("journal_mode", "WAL")
             .pragma("busy_timeout", STORE_BUSY_CEILING_MS.to_string())
             .pragma("synchronous", "NORMAL")
+            .pragma(
+                super::writer_floor::WRITER_GENERATION_PRAGMA,
+                super::writer_floor::WRITER_GENERATION.to_string(),
+            )
             .create_if_missing(true);
         // The writer first: it creates the file and sets WAL before any
         // query-only reader opens it. Both pools share the one options value,

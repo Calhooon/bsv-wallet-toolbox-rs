@@ -109,6 +109,9 @@ mod sync_map;
 #[cfg(test)]
 mod void_lineage_tests;
 mod word_scope;
+mod writer_floor;
+#[cfg(test)]
+mod writer_floor_tests;
 
 #[cfg(feature = "bench-support")]
 pub(crate) use create_action::benchmark_allocate_change_input;
