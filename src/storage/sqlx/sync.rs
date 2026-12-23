@@ -821,6 +821,16 @@ async fn fetch_baskets_for_sync(
     Ok(baskets)
 }
 
+/// A proof row's block hash as it is sent: one that is not 64 hexadecimal
+/// characters names no block and is sent empty.
+fn sent_block_hash(held: String) -> String {
+    if held.len() == 64 && held.bytes().all(|b| b.is_ascii_hexdigit()) {
+        held
+    } else {
+        String::new()
+    }
+}
+
 /// The proofs the user's transactions are linked to, and no other's.
 async fn fetch_proven_txs_for_sync(
     storage: &StorageSqlx,
@@ -859,7 +869,7 @@ async fn fetch_proven_txs_for_sync(
             txid: row.get("txid"),
             height: row.get("height"),
             index: row.get("idx"),
-            block_hash: row.get("block_hash"),
+            block_hash: sent_block_hash(row.get("block_hash")),
             merkle_root: row.get("merkle_root"),
             merkle_path: row.get("merkle_path"),
             raw_tx: row.get("raw_tx"),
