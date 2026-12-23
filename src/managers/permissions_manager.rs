@@ -1637,7 +1637,8 @@ fn token_source(beef: &Beef, output: &WalletOutput, count: usize) -> Option<Push
 }
 
 /// The tail of `ProtoWallet`'s refusal of a call that needs outputs, after
-/// the call's name (bsv-rs `proto_wallet/interface.rs`): the underlying keeps no outputs.
+/// the call's name (bsv-rs `proto_wallet/interface.rs`): the underlying
+/// keeps no outputs.
 const PROTO_WALLET_REFUSAL_TAIL: &str =
     " requires a full wallet implementation with UTXO management";
 

@@ -48,16 +48,18 @@ async fn fund(scene: &Scene, tag: u8) {
         .unwrap();
     let basket = storage.find_or_create_default_basket(user).await.unwrap();
     let mut parent = Transaction::new();
-    let mut input = TransactionInput::new(format!("{tag:02x}").repeat(32), 0);
+    let mut input = TransactionInput::new(crate::tid(&format!("{tag:02x}").repeat(32)), 0);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
-    parent.inputs.push(input);
+    parent.inputs_mut().push(input);
     let coin = change_lock(scene).await;
     parent
-        .outputs
+        .outputs_mut()
         .push(TransactionOutput::new(100_000, coin.clone()));
     let (txid, raw) = (parent.id(), parent.to_binary());
     let height = bsv_rs::block::ChainParams::mainnet().genesis_height + 500 + u32::from(tag);
-    let proof = MerklePath::from_coinbase_txid(&txid, height).to_binary();
+    let proof = MerklePath::from_coinbase_txid(crate::tid(&txid), height)
+        .to_binary()
+        .unwrap();
     let proven = "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, \
                   merkle_path, raw_tx) VALUES (?1, ?2, 0, ?3, ?1, ?4, ?5)";
     let (hash, txid_ref) = ("cc".repeat(32), txid.as_str());
@@ -417,14 +419,14 @@ async fn a_proto_wallets_create_and_list_refusals_read_as_no_token_each_by_its_o
     let created = proto.create_action(serde_json::from_value(args).unwrap(), Some(ADMIN));
     let created = created.await.unwrap_err();
     let text = "createAction requires a full wallet implementation with UTXO management";
-    assert!(matches!(&created, bsv_rs::Error::WalletError(m) if m == text));
+    assert_eq!(created.to_string(), text);
     assert!(proto_wallet_refuses(&created, "createAction"));
     assert!(!proto_wallet_refuses(&created, "listOutputs"));
     let args = serde_json::json!({ "basket": "admin protocol-permission" });
     let listed = proto.list_outputs(serde_json::from_value(args).unwrap(), Some(ADMIN));
     let listed = listed.await.unwrap_err();
     let text = "listOutputs requires a full wallet implementation with UTXO management";
-    assert!(matches!(&listed, bsv_rs::Error::WalletError(m) if m == text));
+    assert_eq!(listed.to_string(), text);
     assert!(cannot_list(&listed));
     assert!(!proto_wallet_refuses(&listed, "createAction"));
 }
