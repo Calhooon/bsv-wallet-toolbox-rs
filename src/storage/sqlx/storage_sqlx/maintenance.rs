@@ -70,7 +70,7 @@ async fn update_by_ids_on(
     for ids in ids.chunks(400) {
         let placeholders = vec!["?"; ids.len()].join(",");
         let sql = format!("{update} WHERE transaction_id IN ({placeholders})");
-        let mut query = sqlx::query(&sql).bind(now);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(now);
         for id in ids {
             query = query.bind(id);
         }
@@ -129,7 +129,7 @@ impl StorageSqlx {
             taken = super::super::held_receipts::taken_condition("t.txid"),
         );
         let mismatches: Vec<(i64, String, String, String, Option<i64>)> =
-            sqlx::query_as(&mismatch_sql)
+            sqlx::query_as(sqlx::AssertSqlSafe(mismatch_sql))
                 .bind(user_id)
                 .fetch_all(self.pool())
                 .await?;

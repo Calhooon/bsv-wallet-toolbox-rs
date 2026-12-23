@@ -56,7 +56,7 @@ impl StorageSqlx {
                     placeholders
                 );
 
-                let mut query = sqlx::query(&query_str);
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(query_str));
                 for txid in chunk {
                     query = query.bind(txid);
                 }

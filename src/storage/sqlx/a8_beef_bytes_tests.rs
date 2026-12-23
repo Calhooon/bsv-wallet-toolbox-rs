@@ -169,7 +169,7 @@ pub(crate) async fn stored_rows(storage: &StorageSqlx, masked: &[&str]) -> Vec<S
     let mut rows = Vec::new();
     for table in tables {
         let query = format!("SELECT * FROM {table} ORDER BY 1");
-        for row in sqlx::query(&query)
+        for row in sqlx::query(sqlx::AssertSqlSafe(query))
             .fetch_all(storage.pool())
             .await
             .expect("rows")

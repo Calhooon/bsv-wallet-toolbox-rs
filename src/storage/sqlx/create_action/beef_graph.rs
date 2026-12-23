@@ -329,7 +329,7 @@ pub(in crate::storage::sqlx) async fn compact_stored_beef(
             placeholders
         );
 
-        let mut query = sqlx::query(&query_str);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(query_str));
         for txid in chunk {
             query = query.bind(txid);
         }

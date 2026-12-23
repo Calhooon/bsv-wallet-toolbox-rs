@@ -241,7 +241,7 @@ pub(crate) async fn checked_spenders_on(
         "SELECT p.txid, p.raw_tx FROM {} WHERE instr(p.raw_tx, ?) > 0",
         super::held_receipts::CHECKED_PROOF_JOIN
     );
-    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(&sql)
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(needle)
         .fetch_all(&mut *conn)
         .await?;

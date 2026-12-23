@@ -273,7 +273,7 @@ pub(super) async fn tx_word(s: &StorageSqlx, txid: &str) -> String {
 
 async fn word_of(s: &StorageSqlx, table: &str, txid: &str) -> String {
     let sql = format!("SELECT status FROM {table} WHERE txid = ?");
-    let (word,): (String,) = sqlx::query_as(&sql)
+    let (word,): (String,) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(txid)
         .fetch_one(s.pool())
         .await

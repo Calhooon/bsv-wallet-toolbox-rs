@@ -89,7 +89,7 @@ impl StorageSqlx {
                     placeholders.join(",")
                 );
 
-                let mut query = sqlx::query(&sql).bind(user_id);
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
                 for tag in tags {
                     query = query.bind(tag);
                 }
@@ -153,7 +153,7 @@ impl StorageSqlx {
                 order_by, limit, actual_offset
             ));
 
-            let query = sqlx::query(&sql).bind(user_id);
+            let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
             let rows = query.fetch_all(&self.reader).await?;
 
             // Get total count
@@ -170,7 +170,7 @@ impl StorageSqlx {
                 count_sql.push_str(&format!(" AND o.basket_id = {}", bid));
             }
 
-            let count_row = sqlx::query(&count_sql)
+            let count_row = sqlx::query(sqlx::AssertSqlSafe(count_sql))
                 .bind(user_id)
                 .fetch_one(&self.reader)
                 .await?;
@@ -216,7 +216,7 @@ impl StorageSqlx {
                 tag_id_list, listed_not_held, basket_filter, order_by
             );
 
-            let query = sqlx::query(&sql)
+            let query = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(user_id)
                 .bind(required_count as i32)
                 .bind(i64::from(limit))
@@ -242,7 +242,7 @@ impl StorageSqlx {
                 tag_id_list, listed_not_held, basket_filter
             );
 
-            let count_query = sqlx::query(&count_sql)
+            let count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql))
                 .bind(user_id)
                 .bind(required_count as i32);
             let count_row = count_query.fetch_one(&self.reader).await?;

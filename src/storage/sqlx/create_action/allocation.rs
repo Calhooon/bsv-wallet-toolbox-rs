@@ -85,7 +85,7 @@ pub(super) async fn count_change_inputs_under_rule(
         spendable_clause
     );
 
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(user_id)
         .bind(basket_id)
         .bind(allow_received)
@@ -416,7 +416,7 @@ pub(super) async fn allocate_change_input_by(
             spendable_clause, pick_clause
         );
 
-        let mut query = sqlx::query(&sql)
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(user_id)
             .bind(basket_id)
             .bind(pick.allows_received());

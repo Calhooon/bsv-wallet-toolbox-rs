@@ -173,7 +173,7 @@ impl StorageSqlx {
 
         for table in tables {
             let sql = format!("DROP TABLE IF EXISTS {}", table);
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .execute(&mut *self.writer_conn().await?)
                 .await?;
         }

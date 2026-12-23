@@ -43,7 +43,7 @@ use bsv_wallet_toolbox_rs::storage::PurgeParams;
 use bsv_wallet_toolbox_rs::{BroadcastOutcome, MonitorStorage, StorageSqlx, WalletStorageWriter};
 
 async fn word(store: &StorageSqlx, sql: &str, id: &str) -> Option<String> {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(store.pool())
         .await

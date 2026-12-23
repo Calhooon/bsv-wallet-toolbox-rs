@@ -79,7 +79,7 @@ impl StorageSqlx {
 
         // Build the query dynamically - we need to use a different approach
         // since sqlx doesn't support dynamic binding easily
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
 
         // Bind user_id first
         query = query.bind(user_id);
@@ -315,11 +315,13 @@ mod tests {
                 .map(|name| format!("\"{name}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let row = sqlx::query(&format!("SELECT {selected} FROM outputs WHERE txid = ?"))
-                .bind(&txid)
-                .fetch_one(storage.pool())
-                .await
-                .unwrap();
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {selected} FROM outputs WHERE txid = ?"
+            )))
+            .bind(&txid)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
             let error = super::output_from_row(&row).unwrap_err();
             assert!(
                 matches!(&error, sqlx::Error::ColumnNotFound(name) if name.as_str() == *missing),

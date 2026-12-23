@@ -83,7 +83,7 @@ fn insertion(tx: Vec<u8>, custom_instructions: String) -> InternalizeActionArgs 
 }
 
 async fn count(storage: &StorageSqlx, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
         .fetch_one(storage.pool())
         .await
         .unwrap()

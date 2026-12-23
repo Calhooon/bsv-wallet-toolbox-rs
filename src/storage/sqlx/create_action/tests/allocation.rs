@@ -703,7 +703,10 @@ mod managed_change_filters {
             .unwrap();
         seed_change_output_with_status(&storage, user.user_id, 10_000, "completed", "f295").await;
         if !plant.is_empty() {
-            sqlx::query(plant).execute(storage.writer()).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(plant))
+                .execute(storage.writer())
+                .await
+                .unwrap();
         }
         let spender: i64 = sqlx::query_scalar(
             "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \

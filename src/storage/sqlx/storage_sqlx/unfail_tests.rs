@@ -567,10 +567,10 @@ mod tests {
         // ============ LENS replay (not part of the lane) ============
 
         async fn age_memory(storage: &StorageSqlx, txid: &str, provider: &str, hours: i64) {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE broadcast_seen SET seen_at = datetime('now', '-{} hours') WHERE txid = ? AND provider = ?",
                 hours
-            ))
+            )))
             .bind(txid)
             .bind(provider)
             .execute(storage.writer())

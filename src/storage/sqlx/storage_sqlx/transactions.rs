@@ -35,9 +35,9 @@ impl StorageSqlx {
             return Ok(Some(raw_tx));
         }
 
-        let req: Option<(Vec<u8>,)> = sqlx::query_as(&format!(
+        let req: Option<(Vec<u8>,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND status IN ({RAW_TX_REQ_STATUSES})"
-        ))
+        )))
         .bind(txid)
         .fetch_optional(self.pool())
         .await?;
@@ -103,7 +103,7 @@ impl StorageSqlx {
                 placeholders.join(",")
             );
 
-            let mut query = sqlx::query(&sql).bind(user_id);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
             for label in &labels {
                 query = query.bind(label);
             }
@@ -146,7 +146,7 @@ impl StorageSqlx {
                 status_placeholders.join(",")
             );
 
-            let mut query = sqlx::query(&sql).bind(user_id);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
             for status in &valid_statuses {
                 query = query.bind(*status);
             }
@@ -162,7 +162,7 @@ impl StorageSqlx {
                 "#,
                 status_placeholders.join(",")
             );
-            let mut count_query = sqlx::query(&count_sql).bind(user_id);
+            let mut count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql)).bind(user_id);
             for status in &valid_statuses {
                 count_query = count_query.bind(*status);
             }
@@ -208,7 +208,7 @@ impl StorageSqlx {
                 label_id_list, status_placeholders
             );
 
-            let query = sqlx::query(&sql)
+            let query = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(user_id)
                 .bind(required_count as i32)
                 .bind(i64::from(limit))
@@ -232,7 +232,7 @@ impl StorageSqlx {
                 "#,
                 label_id_list, status_placeholders
             );
-            let count_query = sqlx::query(&count_sql)
+            let count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql))
                 .bind(user_id)
                 .bind(required_count as i32);
             let count_row = count_query.fetch_one(&self.reader).await?;

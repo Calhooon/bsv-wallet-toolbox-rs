@@ -106,10 +106,12 @@ impl Scene {
 
     async fn set_sending(&self) {
         for table in ["proven_tx_reqs", "transactions"] {
-            sqlx::query(&format!("UPDATE {table} SET status = 'sending'"))
-                .execute(self.storage.writer())
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET status = 'sending'"
+            )))
+            .execute(self.storage.writer())
+            .await
+            .unwrap();
         }
     }
 
@@ -196,11 +198,12 @@ async fn assert_completed(storage: &StorageSqlx) {
         .await
         .unwrap();
     for table in ["proven_tx_reqs", "transactions"] {
-        let row: (String, Option<i64>) =
-            sqlx::query_as(&format!("SELECT status, proven_tx_id FROM {table}"))
-                .fetch_one(storage.pool())
-                .await
-                .unwrap();
+        let row: (String, Option<i64>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT status, proven_tx_id FROM {table}"
+        )))
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
         assert_eq!(row, ("completed".to_string(), Some(proof_id)));
     }
 }
@@ -384,7 +387,7 @@ async fn status_words(storage: &StorageSqlx) -> Vec<String> {
     let mut words = Vec::new();
     for table in ["proven_tx_reqs", "transactions"] {
         words.push(
-            sqlx::query_scalar(&format!("SELECT status FROM {table}"))
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT status FROM {table}")))
                 .fetch_one(storage.pool())
                 .await
                 .unwrap(),
@@ -514,7 +517,7 @@ async fn unremembered_sending_scene() -> Scene {
 
 async fn status_fault_scene(trigger_sql: &str) -> Scene {
     let scene = unremembered_sending_scene().await;
-    sqlx::query(trigger_sql)
+    sqlx::query(sqlx::AssertSqlSafe(trigger_sql))
         .execute(scene.storage.writer())
         .await
         .unwrap();

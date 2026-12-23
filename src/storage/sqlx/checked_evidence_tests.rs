@@ -47,7 +47,7 @@ pub(super) async fn checked(c: &Cell, txid: &str) -> bool {
         "SELECT {}",
         super::held_receipts::checked_proof_condition("?1")
     );
-    sqlx::query_scalar(&sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(txid)
         .fetch_one(c.s.pool())
         .await

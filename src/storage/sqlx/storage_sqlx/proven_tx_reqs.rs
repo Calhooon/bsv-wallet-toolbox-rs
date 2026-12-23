@@ -74,7 +74,7 @@ impl StorageSqlx {
             }
         }
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
 
         if let Some(ref statuses) = args.status {
             for status in statuses {

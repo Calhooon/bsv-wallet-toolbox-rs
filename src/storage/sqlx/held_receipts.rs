@@ -66,7 +66,7 @@ pub(crate) fn taken_condition(txid_expr: &str) -> String {
 /// was not taken is held (`sending`).
 pub(crate) async fn was_taken(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
     let sql = format!("SELECT {}", taken_condition("?1"));
-    let taken: bool = sqlx::query_scalar(&sql)
+    let taken: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(txid)
         .fetch_one(&mut *conn)
         .await?;

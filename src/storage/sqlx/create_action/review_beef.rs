@@ -121,7 +121,7 @@ async fn stored_fragment(conn: &mut SqliteConnection, txid: &str) -> Result<Opti
     // The sources of getProvenOrRawTx (StorageKnex.ts:189-210), as the port's
     // get_proven_or_raw_tx reads them: proven_txs, else a request in the six
     // served statuses. transactions.raw_tx is not read (#351).
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT raw_tx, input_beef, merkle_path FROM (
            SELECT raw_tx, NULL AS input_beef, merkle_path, 0 AS priority
              FROM proven_txs WHERE txid = ?
@@ -129,7 +129,7 @@ async fn stored_fragment(conn: &mut SqliteConnection, txid: &str) -> Result<Opti
            SELECT raw_tx, input_beef, NULL, 1 FROM proven_tx_reqs WHERE txid = ?
              AND status IN ({RAW_TX_REQ_STATUSES})
          ) WHERE raw_tx IS NOT NULL ORDER BY priority LIMIT 1"
-    ))
+    )))
     .bind(txid)
     .bind(txid)
     .fetch_optional(&mut *conn)

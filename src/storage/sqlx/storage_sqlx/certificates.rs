@@ -66,7 +66,7 @@ impl StorageSqlx {
             }
         }
 
-        let mut query = sqlx::query(&sql).bind(user_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
 
         if let Some(ref certifiers) = args.certifiers {
             for certifier in certifiers {
@@ -193,7 +193,7 @@ impl StorageSqlx {
 
         sql.push_str(" ORDER BY certificate_id ASC LIMIT ? OFFSET ?");
 
-        let mut query = sqlx::query(&sql).bind(user_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
 
         for certifier in &args.certifiers {
             query = query.bind(certifier);
@@ -224,7 +224,7 @@ impl StorageSqlx {
             count_sql.push_str(&format!(" AND type IN ({})", placeholders.join(",")));
         }
 
-        let mut count_query = sqlx::query(&count_sql).bind(user_id);
+        let mut count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql)).bind(user_id);
         for certifier in &args.certifiers {
             count_query = count_query.bind(certifier);
         }

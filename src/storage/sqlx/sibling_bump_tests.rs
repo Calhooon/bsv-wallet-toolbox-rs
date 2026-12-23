@@ -306,9 +306,9 @@ async fn replay_p0_1d_soak_walk() {
             .execute(&mut *conn)
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ATTACH DATABASE 'file:{db}?mode=ro&immutable=1' AS src"
-        ))
+        )))
         .execute(&mut *conn)
         .await
         .unwrap();
@@ -327,13 +327,13 @@ async fn replay_p0_1d_soak_walk() {
                 "proven_tx_req_id, proven_tx_id, status, attempts, notified, txid, batch, history, notify, raw_tx, input_beef, created_at, updated_at",
             ),
         ] {
-            sqlx::query(&format!("DELETE FROM main.{table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM main.{table}")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO main.{table} ({cols}) SELECT {cols} FROM src.{table}"
-            ))
+            )))
             .execute(&mut *conn)
             .await
             .unwrap();

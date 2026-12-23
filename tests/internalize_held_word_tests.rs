@@ -95,7 +95,7 @@ async fn tx_status(wallet: &TestWallet, txid: &str) -> String {
 }
 
 async fn sql(wallet: &TestWallet, statement: &str, txid: &str) {
-    sqlx::query(statement)
+    sqlx::query(sqlx::AssertSqlSafe(statement))
         .bind(txid)
         .execute(wallet.storage().writer())
         .await

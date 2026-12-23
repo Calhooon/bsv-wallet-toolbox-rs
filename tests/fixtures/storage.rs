@@ -60,7 +60,10 @@ async fn rows(storage: &StorageSqlx) -> Result<Value> {
     for &(table, order) in TABLES {
         let query = format!("SELECT * FROM {table} ORDER BY {order}");
         let mut records = Vec::new();
-        for row in sqlx::query(&query).fetch_all(storage.pool()).await? {
+        for row in sqlx::query(sqlx::AssertSqlSafe(query))
+            .fetch_all(storage.pool())
+            .await?
+        {
             let mut record = serde_json::Map::new();
             for column in row.columns() {
                 let key = column.name();

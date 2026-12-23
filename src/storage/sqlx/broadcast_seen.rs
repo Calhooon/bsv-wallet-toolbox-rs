@@ -74,7 +74,7 @@ pub(crate) async fn apply_migration_sql(pool: &Pool<Sqlite>, name: &str, sql: &s
     let mut conn = super::storage_sqlx::acquire_writer(pool).await?;
     for statement in migration_statements(sql) {
         if let Some(guard) = data_statement_guard(&statement) {
-            let pending: bool = sqlx::query_scalar(&guard)
+            let pending: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(guard.as_str()))
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| migration_error(name, &e, &guard))?;
@@ -82,7 +82,7 @@ pub(crate) async fn apply_migration_sql(pool: &Pool<Sqlite>, name: &str, sql: &s
                 continue;
             }
         }
-        sqlx::query(&statement)
+        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
             .execute(&mut *conn)
             .await
             .map_err(|e| migration_error(name, &e, &statement))?;
@@ -295,7 +295,7 @@ impl SqlxBroadcastMemory {
                     placeholders
                 ),
             };
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
             if let Some(provider) = provider {
                 query = query
                     .bind(provider)
