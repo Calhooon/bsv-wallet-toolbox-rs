@@ -8,7 +8,8 @@
 //! until released, or never answer `make_available`; count its
 //! `make_available` calls, wait inside one `make_available` or one user
 //! read until released, and record the reader and writer of each chunk it
-//! takes as a writer. Shared by the sync manager tests.
+//! takes as a writer. It records every `MonitorStorage` call with its
+//! answer. Shared by the sync manager tests.
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -96,6 +97,9 @@ pub struct Double {
     /// `(reader, writer)` storage identity keys of each chunk handed to
     /// this store as a writer.
     pub syncs: Mutex<Vec<(String, String)>>,
+    /// Every `MonitorStorage` call this store took, in order: the method
+    /// and its arguments, and the answer it gave.
+    pub monitor_calls: Mutex<Vec<(String, String)>>,
 }
 
 impl Double {
@@ -132,7 +136,20 @@ impl Double {
             user_read_entered: tokio::sync::Notify::new(),
             user_read_release: tokio::sync::Notify::new(),
             syncs: Mutex::new(Vec::new()),
+            monitor_calls: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Records a `MonitorStorage` call and its answer, and gives the answer.
+    fn heard<R: std::fmt::Debug>(
+        &self,
+        method: &str,
+        args: impl std::fmt::Debug,
+        answer: Result<R>,
+    ) -> Result<R> {
+        let call = (format!("{method}{args:?}"), format!("{answer:?}"));
+        self.monitor_calls.lock().unwrap().push(call);
+        answer
     }
 }
 
@@ -459,26 +476,175 @@ impl WalletStorageProvider for Double {
 #[async_trait]
 impl MonitorStorage for Double {
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
-        self.inner.synchronize_transaction_statuses().await
+        let answer = MonitorStorage::synchronize_transaction_statuses(&self.inner).await;
+        self.heard("synchronize_transaction_statuses", (), answer)
+    }
+    async fn max_acceptable_proof_height(&self) -> Result<u32> {
+        let answer = MonitorStorage::max_acceptable_proof_height(&self.inner).await;
+        self.heard("max_acceptable_proof_height", (), answer)
+    }
+    async fn set_max_acceptable_proof_height(&self, height: u32) -> Result<()> {
+        let answer = MonitorStorage::set_max_acceptable_proof_height(&self.inner, height).await;
+        self.heard("set_max_acceptable_proof_height", (height,), answer)
+    }
+    async fn load_header_tracker_state(&self) -> Result<Option<HeaderTrackerState>> {
+        let answer = MonitorStorage::load_header_tracker_state(&self.inner).await;
+        self.heard("load_header_tracker_state", (), answer)
+    }
+    async fn save_header_tracker_state(&self, state: &HeaderTrackerState) -> Result<()> {
+        let answer = MonitorStorage::save_header_tracker_state(&self.inner, state).await;
+        self.heard("save_header_tracker_state", (state,), answer)
+    }
+    async fn find_proven_txs_by_block_hash(&self, block_hash: &str) -> Result<Vec<ProvenTxAnchor>> {
+        let answer = MonitorStorage::find_proven_txs_by_block_hash(&self.inner, block_hash).await;
+        self.heard("find_proven_txs_by_block_hash", (block_hash,), answer)
+    }
+    async fn find_proven_txs_in_heights(
+        &self,
+        min_height: u32,
+        max_height: u32,
+    ) -> Result<Vec<ProvenTxAnchor>> {
+        let answer =
+            MonitorStorage::find_proven_txs_in_heights(&self.inner, min_height, max_height).await;
+        self.heard(
+            "find_proven_txs_in_heights",
+            (min_height, max_height),
+            answer,
+        )
+    }
+    async fn demote_stale_proof(&self, txid: &str) -> Result<bool> {
+        let answer = MonitorStorage::demote_stale_proof(&self.inner, txid).await;
+        self.heard("demote_stale_proof", (txid,), answer)
+    }
+    async fn announce_lost_proof(&self, txid: &str) -> Result<BroadcastOutcome> {
+        let answer = MonitorStorage::announce_lost_proof(&self.inner, txid).await;
+        self.heard("announce_lost_proof", (txid,), answer)
+    }
+    async fn note_lost_proof_refusal(&self, txid: &str, verdict: &str) -> Result<()> {
+        let answer = MonitorStorage::note_lost_proof_refusal(&self.inner, txid, verdict).await;
+        self.heard("note_lost_proof_refusal", (txid, verdict), answer)
+    }
+    async fn set_proven_tx_block_hash_if_empty(
+        &self,
+        txid: &str,
+        block_hash: &str,
+    ) -> Result<bool> {
+        let answer =
+            MonitorStorage::set_proven_tx_block_hash_if_empty(&self.inner, txid, block_hash).await;
+        self.heard(
+            "set_proven_tx_block_hash_if_empty",
+            (txid, block_hash),
+            answer,
+        )
     }
     async fn send_waiting_transactions(
         &self,
         min_transaction_age: std::time::Duration,
     ) -> Result<Option<StorageProcessActionResults>> {
-        self.inner
-            .send_waiting_transactions(min_transaction_age)
-            .await
+        let answer =
+            MonitorStorage::send_waiting_transactions(&self.inner, min_transaction_age).await;
+        self.heard("send_waiting_transactions", (min_transaction_age,), answer)
     }
     async fn abort_abandoned(&self, timeout: std::time::Duration) -> Result<()> {
-        self.inner.abort_abandoned(timeout).await
+        let answer = MonitorStorage::abort_abandoned(&self.inner, timeout).await;
+        self.heard("abort_abandoned", (timeout,), answer)
     }
     async fn un_fail(&self) -> Result<()> {
-        self.inner.un_fail().await
+        let answer = MonitorStorage::un_fail(&self.inner).await;
+        self.heard("un_fail", (), answer)
     }
     async fn review_status(&self) -> Result<ReviewStatusResult> {
-        MonitorStorage::review_status(&self.inner).await
+        let answer = MonitorStorage::review_status(&self.inner).await;
+        self.heard("review_status", (), answer)
     }
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {
-        MonitorStorage::purge_data(&self.inner, params).await
+        let args = format!("{:?}", (&params,));
+        let answer = MonitorStorage::purge_data(&self.inner, params).await;
+        self.heard("purge_data", format_args!("{args}"), answer)
+    }
+    async fn compact_input_beefs(&self) -> Result<u32> {
+        let answer = MonitorStorage::compact_input_beefs(&self.inner).await;
+        self.heard("compact_input_beefs", (), answer)
+    }
+    async fn try_acquire_task_lock(
+        &self,
+        task_name: &str,
+        instance_id: &str,
+        ttl: std::time::Duration,
+    ) -> Result<bool> {
+        let answer =
+            MonitorStorage::try_acquire_task_lock(&self.inner, task_name, instance_id, ttl).await;
+        self.heard(
+            "try_acquire_task_lock",
+            (task_name, instance_id, ttl),
+            answer,
+        )
+    }
+    async fn release_task_lock(&self, task_name: &str, instance_id: &str) -> Result<()> {
+        let answer = MonitorStorage::release_task_lock(&self.inner, task_name, instance_id).await;
+        self.heard("release_task_lock", (task_name, instance_id), answer)
+    }
+    async fn mark_transaction_seen_on_network(&self, txid: &str) -> Result<bool> {
+        let answer = MonitorStorage::mark_transaction_seen_on_network(&self.inner, txid).await;
+        self.heard("mark_transaction_seen_on_network", (txid,), answer)
+    }
+    async fn mark_transaction_seen_on_network_by(
+        &self,
+        txid: &str,
+        provider: &str,
+    ) -> Result<bool> {
+        let answer =
+            MonitorStorage::mark_transaction_seen_on_network_by(&self.inner, txid, provider).await;
+        self.heard(
+            "mark_transaction_seen_on_network_by",
+            (txid, provider),
+            answer,
+        )
+    }
+    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
+        let answer =
+            MonitorStorage::mark_transaction_rejected(&self.inner, txid, double_spend).await;
+        self.heard("mark_transaction_rejected", (txid, double_spend), answer)
+    }
+    async fn mark_transaction_rejected_by(
+        &self,
+        txid: &str,
+        provider: &str,
+        double_spend: bool,
+    ) -> Result<bool> {
+        let answer =
+            MonitorStorage::mark_transaction_rejected_by(&self.inner, txid, provider, double_spend)
+                .await;
+        self.heard(
+            "mark_transaction_rejected_by",
+            (txid, provider, double_spend),
+            answer,
+        )
+    }
+    async fn queue_competitor_proof_asks(&self, txid: &str, competitors: &[String]) -> Result<()> {
+        let answer =
+            MonitorStorage::queue_competitor_proof_asks(&self.inner, txid, competitors).await;
+        self.heard("queue_competitor_proof_asks", (txid, competitors), answer)
+    }
+    async fn ingest_push_proof(
+        &self,
+        txid: &str,
+        merkle_path: &[u8],
+        block_height: u32,
+        block_hash: &str,
+    ) -> Result<Option<ProofIngestOutcome>> {
+        let answer = MonitorStorage::ingest_push_proof(
+            &self.inner,
+            txid,
+            merkle_path,
+            block_height,
+            block_hash,
+        )
+        .await;
+        self.heard(
+            "ingest_push_proof",
+            (txid, merkle_path, block_height, block_hash),
+            answer,
+        )
     }
 }

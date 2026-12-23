@@ -218,6 +218,13 @@
   into its integer column, a foreign key failure), so update the receiving
   store first (`tests/sync_rows_tests.rs`).
 
+- A `Monitor` over a `WalletStorageManager` works as one over its active store
+  (#839): the manager passes `mark_transaction_seen_on_network`,
+  `mark_transaction_rejected`, the `_by` form of each,
+  `queue_competitor_proof_asks` and `ingest_push_proof` to it, where the
+  trait's defaults answered, so a status frame is taken and a proof it
+  carries is checked and stored (`tests/manager_monitor_calls_tests.rs`).
+
 - `WalletStorageManager` answers as 0.13.10 does (#839), and in seven places
   where 0.13.10 does not:
   - After `set_active` the running manager acts on the new active at once:

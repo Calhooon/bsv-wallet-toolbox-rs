@@ -28,7 +28,7 @@ This module provides manager components that sit above the core storage, service
 | File | Lines | Purpose |
 |------|-------|---------|
 | `mod.rs` | 319 | Module declarations, re-exports, `WalletLogger`, `SetupWalletOptions`, `setup_wallet()` |
-| `storage_manager.rs` | 2319 | Multi-storage orchestration with active/backup semantics, lock queues, MonitorStorage impl with task locking, sync-safe cached settings/services |
+| `storage_manager.rs` | 2479 | Multi-storage orchestration with active/backup semantics, lock queues, MonitorStorage impl with task locking, sync-safe cached settings/services |
 | `cwi_style_wallet_manager.rs` | 800 | CWI-compatible multi-profile manager: the v3 key file, the v1 read and migration, JSON import/export (tests in `cwi_style_wallet_manager_tests.rs`, the KDF bound's in `cwi_kdf_permits_tests.rs`) |
 | `ump_token.rs` | 656 | The reference's UMP token and snapshot layouts, the key-file records (tests in `ump_token_tests.rs`) |
 | `ump_kdf.rs` | 284 | The token's password KDF, a child module of `ump_token.rs`: `PasswordKdf`, `KdfAlgorithm`, pbkdf2-sha512 and argon2id (#593), `kdf_permits` and `off_worker` (the blocking pool under the `with_kdf_in_flight` permits, #624, #631) |
@@ -207,7 +207,7 @@ These use `std::sync::RwLock` (not `tokio::sync::RwLock`) because the trait meth
 - `WalletStorageWriter` - Delegates writes to active storage with writer lock (includes `review_status`, `purge_data`, `update_transaction_status_after_broadcast`, `begin_transaction`, `commit_transaction`, `rollback_transaction`)
 - `WalletStorageSync` - Delegates sync operations with sync lock
 - `WalletStorageProvider` - Partial implementation (`storage_identity_key()` and `storage_name()` panic with "use async method" message)
-- `MonitorStorage` - Delegates monitor operations (`synchronize_transaction_statuses`, `send_waiting_transactions`, `abort_abandoned`, `un_fail`, `review_status`, `purge_data`, `try_acquire_task_lock`, `release_task_lock`) with writer lock
+- `MonitorStorage` - Passes every method but `update_proven_tx_req_status` to the active store under the writer lock (reader and writer permits, held for the whole call; a switch of the active takes both). `tests/manager_monitor_calls_tests.rs` holds the list to the trait's source
 
 ## SimpleWalletManager Authentication Flow
 
