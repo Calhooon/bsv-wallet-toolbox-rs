@@ -148,7 +148,9 @@
   still reads `unsent`, `sending` or `unprocessed`: a word another write
   sets meanwhile stands. So does one set beside the note `internalizeAction`
   leaves for a post no instance took, and a history note another write
-  adds beside either, or beside the send-waiting task's hint, is kept.
+  adds beside either, or beside the send-waiting task's hint, is kept, as
+  is one added while a named competitor is queued or a broadcaster's
+  refusal is noted.
 - An event-stream seen frame recovers a `failed` outgoing row released on
   no evidence (`unproven` again, its free inputs spent by it) also where
   the transaction has no live row and its request is `unmined`, `completed`
