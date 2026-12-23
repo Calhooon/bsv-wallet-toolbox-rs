@@ -12,14 +12,14 @@
 //!
 //! - RELEASED (no output spent by it, no evidence): recovered by the one
 //!   recovery (`abort_recovery::recover_released_on`): the row `unproven`,
-//!   each free input marked spent by it again, an input another action
-//!   spent meanwhile left with that action and the txid queued as that
-//!   action's competitor, its own outputs as that recovery leaves them, the
-//!   cause `recoveredOnRefutedProof` on the request's history, the request
-//!   `unmined`, asking for its proof.
-//! - LOCKED (an input still spent by it, all of them or some): it stays
-//!   ended and keeps them; every input of it still free is marked spent by
-//!   it again; the request reads `invalid`, the ended row's word, unless a
+//!   each free input marked spent by it again, its own outputs as that
+//!   recovery leaves them, the cause `recoveredOnRefutedProof` on the
+//!   request's history, the request `unmined`, asking for its proof.
+//! - LOCKED (an input still spent by it, all of them or some), or RELEASED
+//!   with an input spent by another action the store holds that is not
+//!   `failed` ([`input_taken_on`]: a refuted proof is no ground to stand a
+//!   second spend of a coin beside the first): it stays ended; every input
+//!   of it still free is marked spent by it again; the request reads `invalid`, the ended row's word, unless a
 //!   live row of the txid needs it asking (`unmined`).
 //! - EVIDENCE (a competitor's checked proof on record against it): not
 //!   recovered; that evidence is this store's own and outranks the word.
@@ -84,6 +84,32 @@ async fn end_request_on(
     Ok(())
 }
 
+/// Does a transaction the store holds, not `txid` and not `failed`, spend an
+/// output row at one of `outpoints`? One with no txid yet counts.
+async fn input_taken_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    outpoints: &[(String, u32)],
+) -> Result<bool> {
+    for (source_txid, vout) in outpoints {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM outputs o \
+             JOIN transactions t ON t.transaction_id = o.spent_by \
+             WHERE lower(o.txid) = lower(?) AND o.vout = ? \
+               AND t.txid IS NOT ? AND t.status <> 'failed')",
+        )
+        .bind(source_txid)
+        .bind(i64::from(*vout))
+        .bind(txid)
+        .fetch_one(&mut *conn)
+        .await?;
+        if taken {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The rule of the module, on the demotion's write, after its own steps
 /// (the request `unmined` with no link, the proof row gone).
 pub(crate) async fn recover_beside_refuted_proof_on(
@@ -104,7 +130,7 @@ pub(crate) async fn recover_beside_refuted_proof_on(
         return not_recovered_on(conn, txid, "noHeldBytesHashToTxid", &[], now).await;
     };
     let outpoints = super::internalize_action::extract_input_outpoints(&tx);
-    let failed = failed_outgoing_rows(conn, txid, &outpoints).await?;
+    let mut failed = failed_outgoing_rows(conn, txid, &outpoints).await?;
     let evidence: Vec<i64> = failed
         .iter()
         .filter(|r| r.state == FailedState::Evidence)
@@ -112,6 +138,12 @@ pub(crate) async fn recover_beside_refuted_proof_on(
         .collect();
     if !evidence.is_empty() {
         return not_recovered_on(conn, txid, "evidenceOnRecord", &evidence, now).await;
+    }
+    if input_taken_on(conn, txid, &outpoints).await? {
+        // Ended as a row with an input still locked is: nothing reopened.
+        for row in &mut failed {
+            row.state = FailedState::Locked;
+        }
     }
     recover_released_on(conn, txid, &failed, RecoveryCause::RefutedProof, now).await?;
     if failed.iter().any(|r| r.state == FailedState::Locked) {
