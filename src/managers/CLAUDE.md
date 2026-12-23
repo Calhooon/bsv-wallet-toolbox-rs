@@ -28,7 +28,7 @@ This module provides manager components that sit above the core storage, service
 | File | Lines | Purpose |
 |------|-------|---------|
 | `mod.rs` | 319 | Module declarations, re-exports, `WalletLogger`, `SetupWalletOptions`, `setup_wallet()` |
-| `storage_manager.rs` | 1392 | Multi-storage orchestration with active/backup semantics, lock queues, MonitorStorage impl with task locking, sync-safe cached settings/services |
+| `storage_manager.rs` | 2146 | Multi-storage orchestration with active/backup semantics, lock queues, MonitorStorage impl with task locking, sync-safe cached settings/services |
 | `cwi_style_wallet_manager.rs` | 800 | CWI-compatible multi-profile manager: the v3 key file, the v1 read and migration, JSON import/export (tests in `cwi_style_wallet_manager_tests.rs`, the KDF bound's in `cwi_kdf_permits_tests.rs`) |
 | `ump_token.rs` | 656 | The reference's UMP token and snapshot layouts, the key-file records (tests in `ump_token_tests.rs`) |
 | `ump_kdf.rs` | 284 | The token's password KDF, a child module of `ump_token.rs`: `PasswordKdf`, `KdfAlgorithm`, pbkdf2-sha512 and argon2id (#593), `kdf_permits` and `off_worker` (the blocking pool under the `with_kdf_in_flight` permits, #624, #631) |
@@ -169,6 +169,19 @@ get_conflicting_stores() -> Vec<String>
 set_services(services) / get_services() -> Result<Arc<dyn WalletServices>>
 ```
 
+### Sync rules
+
+- **A drain** (`drain_sync_chunks`: `sync_from_reader`, `sync_to_writer`, `update_backups`, `set_active`'s backups) refuses two stores whose `settings.chain` are not one chain (`same_chain`), then makes the writer's user before any chunk. It asks by `ENTITY_NAMES`, the order the reference's reader takes. A writer's `error` fails it ahead of `done`; `done = false` to a chunk of no rows is refused. It runs inside `storage::sync_scope::scope`.
+- **The user row.** A pull (`sync_from_reader`) hands the active store its own active storage, never the reader's, and no user row at all while the manager could not read the active's row. A push carries the reader's.
+- **Identity.** Every sync entry that takes an identity calls `check_sync_identity` before anything else.
+- **The caller's auth.** Stores number their users apart, so every call that carries an auth acts under the active store's number of the manager's user (`auth_on`), and a row or filter that names the caller's number is renumbered with it (`renumber`): a `Wallet` keeps the number of the store it was built on.
+- **`set_active`**, one at a time: answers `unchanged` only when the key is the active and every store's row, read again, names it. Otherwise it backs up the active, writes the key to each store whose row does not name it by that store's own user id, and partitions from the rows: the next call is on the new active. A failure part way leaves the manager on the active it had, `is_active_enabled` false while the rows disagree or are in doubt (a dropped call, a store's panic); the same call again, or a call back, completes it. A host gates its writes on `is_active_enabled`, not on `get_auth(true)`, which does not read the doubt.
+- **`partition`** is the one place the roles change: all or nothing, from the rows held. An open (`make_available`, one at a time) changes them only at its end, so a store being added, or one whose open failed, takes no role and stops nothing.
+- **Locks**, in their one order: `set_active_lock`, the queues' permits (reader, writer, sync), `open_lock`, then the state locks (`stores`, `active_index`, `backup_indices`, `conflicting_indices`, `auth_id`, `is_available`). The first three are held across store calls; a state lock never is, nor across a call that takes one again. The detail is on `partition`.
+- **Services** (`set_services`) wait on std locks alone, so a `Wallet` over a manager is built on any runtime; `service_stores` lists the stores they go to.
+
+Tests: `tests/sync_trust_tests.rs`, `sync_lock_tests.rs`, `sync_set_active_tests.rs` (the failure matrix), `sync_held_rows_tests.rs`, `manager_open_roles_tests.rs`, `manager_running_tests.rs`, and `storage_manager_partition_tests.rs` beside the module.
+
 ### SyncResult
 
 ```rust
@@ -179,9 +192,9 @@ Returned by `sync_from_reader` and `sync_to_writer`. Contains counts and a human
 
 ### Sync-Safe Cached State
 
-The manager maintains two `std::sync::RwLock` caches for synchronous trait methods:
+The manager keeps two values behind a `std::sync::RwLock` for synchronous trait methods:
 - `cached_settings` - Populated by `make_available()`, used by `WalletStorageReader::get_settings()` (returns an owned `TableSettings`)
-- `services_sync` - Populated by `set_services()`, used by `WalletStorageReader::get_services()` (returns `Result<Arc<dyn WalletServices>>`)
+- `services_sync` - Populated by `set_services()`, the one copy both `get_services()` read (the trait's returns `Result<Arc<dyn WalletServices>>`)
 
 These use `std::sync::RwLock` (not `tokio::sync::RwLock`) because the trait methods are synchronous. Before `make_available()` is called, `get_settings()` returns `TableSettings::default()`.
 
@@ -609,7 +622,7 @@ These managers match the TypeScript `@bsv/wallet-toolbox` implementations:
 
 ### Concurrency Model
 
-All managers use `tokio::sync::RwLock` for async-safe interior mutability. The storage manager's lock queue system prevents deadlocks through ordered acquisition (reader -> writer -> sync). Lock timeout is 30 seconds.
+All managers use `tokio::sync::RwLock` for async-safe interior mutability. The storage manager's lock queue system prevents deadlocks through ordered acquisition (reader -> writer -> sync). Lock timeout is 30 seconds. Its other locks and their order: Sync rules.
 
 ### Encryption
 
