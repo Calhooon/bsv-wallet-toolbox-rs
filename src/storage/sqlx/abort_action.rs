@@ -40,7 +40,7 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
-use super::storage_sqlx::{end_request_beside_on, request_need_on, Beside, RequestNeed};
+use super::storage_sqlx::{end_request_beside_on, request_need_on, Beside, EndedOn, RequestNeed};
 use super::StorageSqlx;
 
 // =============================================================================
@@ -248,7 +248,15 @@ async fn abort_broadcast(
     // The req is invalid: nothing re-sends it, the proof fetcher stops
     // asking for it. Beside another row of the txid it keeps the word that
     // row needs.
-    let ended = end_request_beside_on(&mut db_tx, txid, tx.transaction_id, "invalid", now).await?;
+    let ended = end_request_beside_on(
+        &mut db_tx,
+        txid,
+        tx.transaction_id,
+        "invalid",
+        EndedOn::TheUsersWord,
+        now,
+    )
+    .await?;
     super::abort_recovery::write_abort_mark(&mut db_tx, txid, tx.transaction_id, &closed, now)
         .await?;
 
@@ -270,7 +278,7 @@ async fn abort_broadcast(
     // review-status pass, which retires the unproven descendants of a
     // failed root with an `invalid` req and no chain evidence.
     let (restored, kept) = match storage
-        .retire_poisoned_descendants(None, txid, tx.transaction_id, now)
+        .retire_poisoned_descendants(None, EndedOn::TheUsersWord, txid, tx.transaction_id, now)
         .await
     {
         Ok(counts) => counts,
@@ -1569,11 +1577,12 @@ mod tests {
         assert!(is_output_spent_by_null(&storage, c.coin_a).await);
         assert!(!is_output_spendable(&storage, c.change_a).await);
 
-        // The descendant: failed, req invalid, its own change dead, the
+        // The descendant: failed, its own change dead, its req as it was (a
+        // broadcaster took it: a proof of it may still come), the
         // poisoned input left as it was, and the outside coin KEPT locked
         // (no chain call on the abort path) with a re-check scheduled.
         assert_eq!(get_transaction_status(&storage, c.d).await, "failed");
-        assert_eq!(req_status(&storage, &c.d_txid).await, "invalid");
+        assert_eq!(req_status(&storage, &c.d_txid).await, "unmined");
         assert!(!is_output_spendable(&storage, c.change_d).await);
         assert!(!is_output_spent_by_null(&storage, c.change_a).await);
         assert!(!is_output_spendable(&storage, c.coin_d).await);
@@ -1583,7 +1592,7 @@ mod tests {
             Some("unknown")
         );
 
-        // The memory forgets both: every row rejected, plus the network's.
+        // The memory of the root reads rejected; the descendant's take stands.
         assert_eq!(
             memory_statuses(&storage, &c.a_txid).await,
             vec![
@@ -1599,16 +1608,10 @@ mod tests {
         );
         assert_eq!(
             memory_statuses(&storage, &c.d_txid).await,
-            vec![
-                (
-                    PROVIDER_ARCADE_V2.to_string(),
-                    BROADCAST_STATUS_REJECTED.to_string()
-                ),
-                (
-                    BROADCAST_PROVIDER_NETWORK.to_string(),
-                    BROADCAST_STATUS_REJECTED.to_string()
-                ),
-            ]
+            vec![(
+                PROVIDER_ARCADE_V2.to_string(),
+                BROADCAST_STATUS_ACCEPTED.to_string()
+            )]
         );
         assert_eq!(services.total_calls(), 0, "no explorer or header call");
     }

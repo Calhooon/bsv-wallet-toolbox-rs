@@ -27,7 +27,7 @@ use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 
 use super::competitor_proof::waits_for_another_on;
-use super::storage_sqlx::{request_need_on, Beside, RequestNeed};
+use super::storage_sqlx::{is_past_the_post, request_need_on, Beside, RequestNeed};
 use super::StorageSqlx;
 use crate::services::PostBeefResult;
 #[cfg(test)]
@@ -446,9 +446,10 @@ async fn update_change_output_with_locking_script(
 /// The proof request of a transaction this write signs. The users of a txid
 /// share one request, so one that stands is united with: the ids it notifies
 /// gain this row's, and its word, bytes and clock stay while another row of
-/// the txid needs them ([`request_need_on`]), or once it is `completed`. A
-/// word that asks nothing (`nosend`, or an ended one) gives way to a send,
-/// and to a `noSend` only beside rows that are kept from sending too.
+/// the txid needs them ([`request_need_on`]), or once a broadcaster took it.
+/// A word that asks nothing (`nosend`, or an ended one) gives way to a send,
+/// and to a `noSend` only beside rows that are kept from sending too: beside
+/// one that needs it asked it is sent.
 async fn create_or_update_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -479,12 +480,13 @@ async fn create_or_update_proven_tx_req(
         "nosend" | "invalid" | "doubleSpend" | "failed"
     );
     let need = request_need_on(&mut *conn, txid, Beside::Row(transaction_id)).await?;
-    let stands = word == "completed"
-        || match need {
-            RequestNeed::Nothing => false,
-            RequestNeed::Kept => !asks_nothing,
-            RequestNeed::Asked => status == proven_tx_req_status::NOSEND || !asks_nothing,
-        };
+    let stands = is_past_the_post(&word) || (need != RequestNeed::Nothing && !asks_nothing);
+    let status = match need {
+        RequestNeed::Asked if status == proven_tx_req_status::NOSEND => {
+            proven_tx_req_status::UNSENT
+        }
+        _ => status,
+    };
     if stands {
         sqlx::query(
             "UPDATE proven_tx_reqs SET notify = ?, input_beef = COALESCE(input_beef, ?) WHERE proven_tx_req_id = ?",

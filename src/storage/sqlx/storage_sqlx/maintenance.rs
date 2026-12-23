@@ -498,8 +498,14 @@ impl StorageSqlx {
                     );
                     continue;
                 }
-                self.retire_poisoned_descendants(services.as_deref(), txid, *transaction_id, now)
-                    .await?;
+                self.retire_poisoned_descendants(
+                    services.as_deref(),
+                    super::EndedOn::TheUsersWord,
+                    txid,
+                    *transaction_id,
+                    now,
+                )
+                .await?;
                 retired += 1;
             }
             if retired > 0 {

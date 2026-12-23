@@ -52,7 +52,7 @@ use crate::services::broadcast_memory::{
 use crate::services::WalletServices;
 
 use super::locked_inputs::locked_verdict_label;
-use super::storage_sqlx::{end_request_beside_on, StorageSqlx};
+use super::storage_sqlx::{end_request_beside_on, EndedOn, StorageSqlx};
 
 /// Transaction statuses a poisoned descendant may be in to be retired.
 /// `completed` refuses the whole retire; creation-time statuses
@@ -613,6 +613,7 @@ impl StorageSqlx {
             let status = if tx.depth == 0 { req_status } else { "invalid" };
             self.retire_one_poisoned(
                 Some(services),
+                EndedOn::Evidence,
                 tx,
                 &poisoned_ids,
                 root_txid,
@@ -644,15 +645,17 @@ impl StorageSqlx {
     /// `(restored, kept)` over the descendants' outside inputs; nothing
     /// happens when a descendant is proven. Without `services` no chain
     /// oracle is available: every outside input stays locked and is
-    /// scheduled for the re-checks (an unknown never releases money).
-    pub(crate) async fn retire_poisoned_descendants(
+    /// scheduled for the re-checks (an unknown never releases money). `on`
+    /// says on whose word the root ended.
+    pub(in crate::storage::sqlx) async fn retire_poisoned_descendants(
         &self,
         services: Option<&dyn WalletServices>,
+        on: EndedOn,
         root_txid: &str,
         root_transaction_id: i64,
         now: DateTime<Utc>,
     ) -> Result<(u32, u32)> {
-        self.retire_poisoned_descendants_of(services, root_txid, root_transaction_id, &[], now)
+        self.retire_poisoned_descendants_of(services, on, root_txid, root_transaction_id, &[], now)
             .await
     }
 
@@ -660,9 +663,10 @@ impl StorageSqlx {
     /// row of `ended` (every row of the root's txid a competitor's checked
     /// proof ended, the received ones included), so each one's own
     /// descendants are retired with it.
-    pub(crate) async fn retire_poisoned_descendants_of(
+    pub(in crate::storage::sqlx) async fn retire_poisoned_descendants_of(
         &self,
         services: Option<&dyn WalletServices>,
+        on: EndedOn,
         root_txid: &str,
         root_transaction_id: i64,
         ended: &[i64],
@@ -695,6 +699,7 @@ impl StorageSqlx {
         for tx in &descendants {
             self.retire_one_poisoned(
                 services,
+                on,
                 tx,
                 &poisoned_ids,
                 root_txid,
@@ -731,6 +736,7 @@ impl StorageSqlx {
     async fn retire_one_poisoned(
         &self,
         services: Option<&dyn WalletServices>,
+        on: EndedOn,
         tx: &PoisonedTx,
         poisoned_ids: &HashSet<i64>,
         root_txid: &str,
@@ -895,7 +901,15 @@ impl StorageSqlx {
         // needs, and then no provider is told to skip it.
         let mut writer = self.writer_conn().await?;
         let ended = if tx.depth > 0 {
-            end_request_beside_on(&mut writer, &tx.txid, tx.transaction_id, req_status, now).await?
+            end_request_beside_on(
+                &mut writer,
+                &tx.txid,
+                tx.transaction_id,
+                req_status,
+                on,
+                now,
+            )
+            .await?
         } else {
             sqlx::query(
                 "UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? \
