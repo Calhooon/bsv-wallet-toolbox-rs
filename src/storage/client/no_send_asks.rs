@@ -26,18 +26,15 @@ struct Read {
 
 impl NoSendAsks {
     /// Put the asks kept here in the `history` of `reqs`, the server's answer
-    /// to `args`, unless the server's is newer; and forget those of requests
-    /// it holds no more, once `reqs` is the last page of them.
+    /// to `args`, in place of any the server keeps; and forget those of
+    /// requests it holds no more, once `reqs` is the last page of them.
     pub(super) fn answer(
         &mut self,
         args: &FindProvenTxReqsArgs,
         reqs: &mut [TableProvenTxReq],
     ) -> Result<()> {
         for req in reqs.iter_mut() {
-            let Some(ask) = self.asks.get(&req.txid) else {
-                continue;
-            };
-            if NoSendAsk::of(&req.history).is_none_or(|kept| kept.at < ask.at) {
+            if let Some(ask) = self.asks.get(&req.txid) {
                 let ask = serde_json::to_value(ask)?;
                 req.history = with_history_key(&req.history, NoSendAsk::KEY, ask);
             }
@@ -82,15 +79,16 @@ impl NoSendAsks {
         }
     }
 
-    /// Keep `ask` in place of `last`, the one the caller read. `false`:
+    /// Keep `ask` in place of `last`, the one the caller read: the one kept
+    /// here or, with none, whatever the server's `history` held. `false`:
     /// another run has asked since, and nothing is kept.
     pub(super) fn note(&mut self, txid: &str, last: Option<&NoSendAsk>, ask: &NoSendAsk) -> bool {
-        let last = last.map(|last| last.at);
-        if self.asks.get(txid).is_some_and(|held| Some(held.at) > last) {
-            return false;
+        let held = self.asks.get(txid);
+        let unmoved = held.is_none() || held == last;
+        if unmoved {
+            self.asks.insert(txid.to_string(), ask.clone());
         }
-        self.asks.insert(txid.to_string(), ask.clone());
-        true
+        unmoved
     }
 
     #[cfg(all(test, feature = "sqlite"))]

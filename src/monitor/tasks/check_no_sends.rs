@@ -38,10 +38,9 @@ const PAGE: u32 = 100;
 /// The time by which a request's age and its last ask are read.
 fn now() -> DateTime<Utc> {
     #[cfg(all(test, feature = "sqlite"))]
-    let ahead = one_shot_tests::AHEAD.get();
+    return one_shot_tests::now();
     #[cfg(not(all(test, feature = "sqlite")))]
-    let ahead = TimeDelta::zero();
-    Utc::now() + ahead
+    Utc::now()
 }
 
 /// Whether a request made at `made` and last asked about at `last` is due at

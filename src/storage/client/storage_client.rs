@@ -746,7 +746,7 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
     }
 
     /// The server's requests, each with the last ask this client keeps of it
-    /// (`note_no_send_ask`) in its `history`, unless the server's is newer.
+    /// (`note_no_send_ask`) in its `history`, in place of any of the server's.
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,
@@ -1247,8 +1247,8 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
     /// Kept in this client's memory, for as long as it lives, and answered in
     /// the `history` of the requests it reads. It is not sent to the server:
     /// the wire is the reference's, which has no method for it, and a server
-    /// that runs its own monitor keeps its own record. `last` may be the
-    /// server's, so an ask of this client's is in the way only when newer.
+    /// that runs its own monitor keeps its own record. `last` is compared
+    /// with the ask kept here and written over it under one lock; no time is.
     async fn note_no_send_ask(
         &self,
         txid: &str,

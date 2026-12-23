@@ -9,7 +9,7 @@ use std::sync::{atomic::AtomicU32, Mutex};
 
 #[cfg(feature = "remote")]
 use bsv_rs::wallet::ProtoWallet;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 #[cfg(feature = "remote")]
 use serde_json::{json, Value};
 #[cfg(feature = "remote")]
@@ -32,9 +32,16 @@ use crate::storage::{MonitorStorage, NoSendAsk, StorageSqlx, WalletStorageWriter
 
 thread_local! {
     /// How far the task's clock runs ahead (a test runs on one thread).
-    pub(super) static AHEAD: Cell<Duration> = const { Cell::new(Duration::zero()) };
+    static AHEAD: Cell<Duration> = const { Cell::new(Duration::zero()) };
+    /// The one time the task's clock reads, where set.
+    static STOPPED: Cell<Option<DateTime<Utc>>> = const { Cell::new(None) };
     /// The asks a pass has time for, as a provider's pace sets it.
     pub(super) static ASKS_A_PASS: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// The task's clock.
+pub(super) fn now() -> DateTime<Utc> {
+    STOPPED.get().unwrap_or_else(|| Utc::now() + AHEAD.get())
 }
 
 const TIP: u32 = 880_000;
@@ -280,6 +287,55 @@ async fn every_request_of_a_large_remote_store_is_asked_about() {
     one_shot(&client, &services, TIP).run().await.unwrap();
     assert_eq!(client.no_send_asks_kept(), 250, "those the store has left");
     assert_eq!(services.call_count("get_merkle_path"), REQUESTS, "once");
+}
+
+/// Two runs at once over a remote store ask once, whatever the clocks say:
+/// one claims each request, also where the ask both read is later than now
+/// (the clock was set back, or the server's is ahead) or is of this instant.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn two_runs_at_once_over_a_remote_store_ask_once() {
+    const REQUESTS: usize = 150; // two pages
+    let now = Utc::now();
+    STOPPED.set(Some(now));
+    let last = |ahead| NoSendAsk {
+        at: now + ahead,
+        height: TIP - 1,
+        answered: true,
+    };
+    let mut asked = Vec::new();
+    for (clock, clients, servers) in [
+        ("no last ask", None, None),
+        ("set back", Some(last(Duration::hours(1))), None),
+        ("the server's ahead", None, Some(last(Duration::hours(1)))),
+        ("one tick", Some(last(Duration::zero())), None),
+    ] {
+        // Both have read the first page before either has read the second.
+        let meet = Some(Barrier::new(2));
+        let ages = [30; REQUESTS];
+        let (_remote, client) = Remote::serve(ages, servers.as_ref(), meet).await;
+        for n in 0..REQUESTS {
+            if let Some(last) = &clients {
+                let kept = client.note_no_send_ask(&txid(n), None, last).await;
+                assert_eq!(kept.unwrap(), Some(true));
+            }
+        }
+        let services = Arc::new(MockWalletServices::new());
+        let (one, other) = (
+            one_shot(&client, &services, TIP),
+            one_shot(&client, &services, TIP),
+        );
+
+        let (one, other) = tokio::join!(one.run(), other.run());
+
+        one.unwrap();
+        other.unwrap();
+        let calls = services.call_count("get_merkle_path");
+        asked.push((clock, asks(&services).len(), calls));
+    }
+    let once = |clock| (clock, REQUESTS, REQUESTS);
+    let clocks = ["no last ask", "set back", "the server's ahead", "one tick"];
+    assert_eq!(asked, clocks.map(once));
 }
 
 /// A daemon's task and one-shot runs beside it ask no more than one of them:
