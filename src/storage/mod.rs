@@ -28,6 +28,14 @@ mod traits;
 // Broadcast classification + BEEF validation (feature-independent)
 pub mod broadcast;
 
+// The received-BEEF check both `internalizeAction` doors call; the rest of
+// it serves a local store alone.
+#[cfg_attr(
+    not(any(feature = "sqlite", feature = "mysql")),
+    allow(dead_code, unused_imports)
+)]
+pub(crate) mod beef_verification;
+
 // SQLx storage (SQLite/MySQL)
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub mod sqlx;

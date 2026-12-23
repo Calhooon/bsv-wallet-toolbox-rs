@@ -283,6 +283,6 @@ pub(super) fn verify_selected(
 #[path = "own_word_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "sqlite", feature = "mysql")))]
 #[path = "own_word_signing_tests.rs"]
 mod signing_tests;

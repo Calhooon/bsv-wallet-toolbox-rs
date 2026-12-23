@@ -277,6 +277,27 @@ pub fn proven_beef_paying(lock: LockingScript) -> (Vec<u8>, String) {
     spend_beef_with(5, lock, true)
 }
 
+/// [`beef_paying`] with its proven parent carried by txid alone beside the
+/// parent's BUMP; the paying transaction proven by a BUMP of its own when
+/// `proven`, so nothing in the BEEF is run against the entry.
+pub fn parent_by_txid_alone(lock: LockingScript, proven: bool) -> Vec<u8> {
+    let parts = beef_paying_parts(lock.clone());
+    let mut beef = Beef::from_binary(&parts.beef).unwrap();
+    beef.make_txid_only(bsv_rs::Txid::from_hex(&parts.parent_txid).unwrap());
+    if proven {
+        let proven = Beef::from_binary(&proven_beef_paying(lock).0).unwrap();
+        beef.merge_beef(&proven).unwrap();
+    }
+    // Written whole: `to_binary_atomic` leaves out what a proven subject
+    // does not need.
+    let mut atomic = vec![1, 1, 1, 1];
+    atomic.extend(hex::decode(parts.txid).unwrap().iter().rev());
+    atomic.extend(beef.to_binary().unwrap());
+    let read = Beef::from_binary(&atomic).unwrap();
+    assert!(read.txs().iter().any(|entry| entry.is_txid_only()));
+    atomic
+}
+
 /// THE ONE READER of the internalize call's answer as a host reads it:
 /// `accepted` for `accepted: true`, else the review-actions refusal's
 /// review statuses and send statuses (`review [InvalidTx] [Sending]`). Any

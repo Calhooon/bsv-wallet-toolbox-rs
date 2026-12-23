@@ -121,7 +121,7 @@
       "src/services/providers/bananablocks.rs": 1475,
       "src/wallet/certificate_issuance.rs": 1442,
       "src/services/providers/whatsonchain.rs": 1382,
-      "src/storage/sqlx/beef_verification.rs": 1350,
+      "src/storage/beef_verification.rs": 1350,
       "src/services/providers/bitails.rs": 1152,
       "src/wallet/signer.rs": 1102,
       "src/services/broadcast_memory.rs": 1060,

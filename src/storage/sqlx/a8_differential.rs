@@ -6,8 +6,10 @@
 //! the answer. The unit tests (`a8_beef_bytes_tests.rs`) and, with the
 //! feature, the fuzz target `a8_beef_bytes` call it.
 
-use super::{read_incoming_once, read_incoming_payment, IncomingPayment};
-use crate::storage::sqlx::beef_verification::{verify_beef_spends_with_verifier, verify_spends};
+use crate::storage::beef_verification::{
+    read_incoming_once, read_incoming_payment, verify_beef_spends_with_verifier, verify_spends,
+    IncomingPayment,
+};
 use bsv_rs::transaction::beef_stream::ChainTip;
 use bsv_rs::transaction::{ChainTracker, ChainTrackerError};
 use std::collections::HashSet;
@@ -120,7 +122,7 @@ async fn read_once_path(bytes: &[u8], headers: &Headers, network: &str) -> Answe
         async {
             let (mut incoming, read, subject_at) = read_incoming_once(bytes)?;
             let roots = &incoming.roots;
-            verify_spends(bytes, Some(&read), roots, headers, network, None).await?;
+            verify_spends(bytes, Some(&read), roots, None, headers, network, None).await?;
             incoming.body = subject_at.and_then(|index| read.into_body(index));
             Ok(incoming)
         }

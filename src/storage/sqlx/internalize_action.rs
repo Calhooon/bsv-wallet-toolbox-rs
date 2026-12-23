@@ -20,8 +20,8 @@ pub(super) use crate::wallet::internalize_args::{
 use crate::wallet::internalize_args::{
     validate_internalize_action_args, BASKET_INSERTION_PROTOCOL, WALLET_PAYMENT_PROTOCOL,
 };
-use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32, TxBody};
-use bsv_rs::transaction::{BeefStream, MerklePath, Transaction};
+use bsv_rs::transaction::beef_stream::display_hex;
+use bsv_rs::transaction::{MerklePath, Transaction};
 use bsv_rs::wallet::{
     BasketInsertion, InternalizeActionArgs, InternalizeActionResult, WalletPayment,
 };
@@ -29,9 +29,9 @@ use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 use std::collections::HashMap;
 
-use super::beef_verification::{
-    a8_beef_bytes, proofs_tracker, read_once, stream_error, verify_spends, ReadOnce,
-};
+use super::beef_verification::check_received_beef;
+#[cfg(test)]
+use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer::{self, DoorAnswer};
 use super::storage_sqlx::{
     store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
@@ -85,44 +85,21 @@ pub async fn internalize_action_internal(
     // wallet payment stores its validated sender (#453).
     let senders = validate_internalize_action_args(&args)?;
 
-    // Scan one element at a time, keeping the subject and BUMP locations only.
-    // No parsed copy of the ancestor graph survives the scan. Under
-    // `a8-beef-bytes` (#556) the one reading is kept for the verification.
-    let (mut incoming, read) = if a8_beef_bytes() {
-        let (incoming, read, subject_at) = read_incoming_once(&args.tx)?;
-        (incoming, Some((read, subject_at)))
-    } else {
-        (read_incoming_payment(&args.tx)?, None)
-    };
-    // A 64-byte SUBJECT is refused by name, before any verdict, row,
-    // reservation or post (BRC-237, `proof_leaf`): no merkle path is ever
-    // taken as its proof, so the receipt could never complete. An ANCESTOR
-    // of that length is not refused: the word pass reads it as unproven.
-    let subject_raw = match (&incoming.body, &read) {
-        (Some(body), _) => Some(body.raw.as_slice()),
-        (None, Some((read, Some(at)))) => match read.elements.get(*at) {
-            Some(Element::Tx { body, .. }) => Some(body.raw.as_slice()),
-            _ => None,
-        },
-        _ => None,
-    };
-    if subject_raw.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
-        return Err(Error::ValidationError(SIXTY_FOUR_BYTE_SUBJECT.into()));
-    }
+    // A valid verdict is required even for an unproven payment, before any
+    // basket, transaction, coin, request or broadcast can be created. The
+    // check is the one the wallet runs itself for a storage outside its
+    // process (`beef_verification::received`); the incoming BEEF's proofs
+    // need headers (T2, #509): with no header source it holds.
     let configured_tracker = storage.get_chain_tracker().await;
     let services = storage.get_services().ok();
-    // The incoming BEEF's proofs need headers (T2, #509): with no header
-    // source the door holds whatever the era.
-    let tracker = proofs_tracker(configured_tracker.as_deref(), services.as_deref()).await?;
-    // A valid verdict is required even for an unproven payment, before any
-    // basket, transaction, coin, request or broadcast can be created.
-    let (chain, script_verifier) = (&storage.get_settings().chain, storage.script_verifier());
-    let reading = read.as_ref().map(|(read, _)| read);
-    let roots = &incoming.roots;
-    verify_spends(&args.tx, reading, roots, tracker, chain, script_verifier).await?;
-    if let Some((read, subject_at)) = read {
-        incoming.body = subject_at.and_then(|index| read.into_body(index));
-    }
+    let incoming = check_received_beef(
+        &args.tx,
+        configured_tracker.as_deref(),
+        services.as_deref(),
+        &storage.get_settings().chain,
+        storage.script_verifier(),
+    )
+    .await?;
     let txid = incoming.txid;
     let body = incoming
         .body
@@ -1117,118 +1094,6 @@ async fn add_tag_to_output(
 // Proof linkage (proof-bearing internalize)
 // =============================================================================
 
-struct IncomingPayment {
-    txid: String,
-    body: Option<TxBody>,
-    roots: Vec<(u64, Hash32)>,
-    bump_claim: Option<BumpClaim>,
-}
-
-/// Retain the subject alone, and offsets into the caller's bytes for BUMPs.
-/// Ancestor bodies and BUMP trees are dropped after each element. The verifier
-/// subsequently checks the graph, roots and spends before these fields are used.
-fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
-    let mut stream = BeefStream::new(bytes);
-    let mut bumps = Vec::new();
-    let mut roots = Vec::new();
-    let mut body = None;
-    let mut subject_bump = None;
-    while let Some(element) = stream.next_element().map_err(stream_error)? {
-        match element {
-            Element::Bump(bump) => {
-                bumps.push((bump.offset, bump.wire_len));
-                roots.push((bump.block_height, bump.root));
-            }
-            Element::Tx {
-                txid,
-                bump_index,
-                body: tx,
-                ..
-            } if Some(txid) == stream.subject() => {
-                body = Some(tx);
-                subject_bump = bump_index;
-            }
-            _ => {}
-        }
-    }
-    let subject = stream.subject();
-    incoming_payment(bytes, subject, &bumps, roots, body, subject_bump)
-}
-
-/// The receive door's refusal of a subject that serializes to exactly 64
-/// bytes.
-pub(crate) const SIXTY_FOUR_BYTE_SUBJECT: &str =
-    "a transaction of exactly 64 bytes cannot be received: a merkle path can never complete it";
-
-/// The subject's txid, its BUMP's claim and the roots, from the scan of
-/// `bytes`: the BUMPs' offsets and lengths, the subject's body and BUMP index.
-fn incoming_payment(
-    bytes: &[u8],
-    subject: Option<Hash32>,
-    bumps: &[(u64, u64)],
-    roots: Vec<(u64, Hash32)>,
-    body: Option<TxBody>,
-    subject_bump: Option<u64>,
-) -> Result<IncomingPayment> {
-    let txid = subject.map(|id| display_hex(&id)).ok_or_else(|| {
-        Error::ValidationError("BEEF is not AtomicBEEF (missing atomic_txid)".into())
-    })?;
-    let bump = subject_bump
-        .and_then(|index| usize::try_from(index).ok())
-        .and_then(|index| bumps.get(index))
-        .and_then(|&(offset, length)| bytes.get(offset as usize..(offset + length) as usize))
-        .map(MerklePath::from_binary)
-        .transpose()?;
-    let bump_claim = extract_bump_claim(bump.as_ref(), &txid);
-    Ok(IncomingPayment {
-        txid,
-        body,
-        roots,
-        bump_claim,
-    })
-}
-
-/// `read_incoming_payment` on one reading of `bytes` kept for the
-/// verification (the `a8-beef-bytes` path, #556): the subject's body stays
-/// in the reading, at the index returned, until the verification is done.
-fn read_incoming_once(bytes: &[u8]) -> Result<(IncomingPayment, ReadOnce, Option<usize>)> {
-    let read = read_once(bytes)?;
-    let in_hand = read.elements.iter().filter_map(|element| match element {
-        Element::Bump(bump) => Some(bump),
-        _ => None,
-    });
-    let bumps: Vec<_> = in_hand.clone().map(|b| (b.offset, b.wire_len)).collect();
-    let roots = in_hand.map(|b| (b.block_height, b.root)).collect();
-    // The scan keeps the subject's last element, as the stream's does.
-    let subject_at = read.elements.iter().rposition(
-        |element| matches!(element, Element::Tx { txid, .. } if Some(*txid) == read.subject),
-    );
-    let subject_bump = match subject_at.map(|index| &read.elements[index]) {
-        Some(Element::Tx { bump_index, .. }) => *bump_index,
-        _ => None,
-    };
-    let incoming = incoming_payment(bytes, read.subject, &bumps, roots, None, subject_bump)?;
-    Ok((incoming, read, subject_at))
-}
-
-/// An unverified merkle-proof claim lifted out of an incoming BEEF's BUMP.
-///
-/// "Claim" is deliberate: nothing here has been checked against a block header
-/// yet. Only a successful spend verification may turn one into a
-/// [`ValidatedBump`].
-struct BumpClaim {
-    /// Block height the BUMP asserts.
-    height: u32,
-    /// Position of `txid` in the block's transaction order, taken from the
-    /// BUMP's level-0 leaf (TS parity: `bump.path[0].find(p => p.hash === txid).offset`).
-    idx: i64,
-    /// Merkle root computed from the BUMP for this txid — the value the
-    /// ChainTracker must confirm.
-    computed_root: String,
-    /// Canonical BUMP binary, stored verbatim once validated.
-    merkle_path: Vec<u8>,
-}
-
 /// A merkle proof that a ChainTracker has CONFIRMED for its claimed height,
 /// and is therefore safe to persist as a `proven_txs` row.
 struct ValidatedBump {
@@ -1256,41 +1121,6 @@ async fn block_hash_at_height(storage: &StorageSqlx, height: u32) -> String {
             String::new()
         }
     }
-}
-
-/// Lifts the BUMP proving `txid` out of a BEEF, if it carries one.
-///
-/// Synchronous by design: `Beef` owns `RefCell`-bearing transactions and must
-/// not be held across an await point, so every field is copied out here.
-/// Returns `None` when there is no BUMP for `txid`, when the root cannot be
-/// computed from it, or when `txid` is absent from the BUMP's level-0 leaves.
-fn extract_bump_claim(bump: Option<&MerklePath>, txid: &str) -> Option<BumpClaim> {
-    let bump = bump?;
-
-    // compute_root(Some(txid)) fails unless txid is actually in the path, so a
-    // malformed or unrelated BUMP is rejected right here.
-    let computed_root = bsv_rs::Txid::from_hex(txid)
-        .and_then(|t| bump.compute_root(Some(t)))
-        .ok()?;
-
-    // TS parity: internalizeAction.ts:465-472 — the leaf index comes from the
-    // level-0 entry whose hash IS the txid; TS throws when it is missing.
-    let idx = bump
-        .path
-        .first()?
-        .iter()
-        .find(|leaf| {
-            leaf.hash()
-                .is_some_and(|h| h.to_string().eq_ignore_ascii_case(txid))
-        })?
-        .offset as i64;
-
-    Some(BumpClaim {
-        height: bump.block_height,
-        idx,
-        computed_root: computed_root.to_string(),
-        merkle_path: bump.to_binary().ok()?,
-    })
 }
 
 /// Stores the `proven_txs` row for a ChainTracker-validated BUMP through the
