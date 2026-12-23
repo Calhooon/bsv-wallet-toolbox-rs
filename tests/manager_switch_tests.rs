@@ -1,7 +1,8 @@
 //! `WalletStorageManager::set_active` beside a wallet that is receiving and
 //! spending: every action accepted beside the switch is on the new active,
 //! which offers no coin the old one spent; a switch whose backup did not end
-//! leaves the manager on the store that holds everything. File stores and
+//! leaves the manager on the store that holds everything; the shared
+//! services' broadcast memory is the active store's. File stores and
 //! loopback mocks; nothing touches the network.
 #![cfg(feature = "sqlite")]
 
@@ -21,9 +22,10 @@ use bsv_rs::wallet::{
     WalletInterface,
 };
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
+use bsv_wallet_toolbox_rs::services::{Services, ServicesOptions};
 use bsv_wallet_toolbox_rs::{
-    AuthId, MonitorStorage, StorageSqlx, Wallet, WalletStorageManager, WalletStorageSync,
-    WalletStorageWriter,
+    AuthId, Chain, MonitorStorage, StorageSqlx, Wallet, WalletServices, WalletStorageManager,
+    WalletStorageProvider, WalletStorageSync, WalletStorageWriter,
 };
 
 use common::{other_lock, paying_derived, payment, wallet_on_manager};
@@ -386,4 +388,75 @@ async fn a_store_added_in_conflict_is_resolved_by_naming_the_active_on_it() {
     assert_eq!(before, (denied.to_string(), denied.to_string(), false));
     assert_eq!([added, pulled, own], ["ok"; 3].map(str::to_string));
     assert_eq!(after, ("ok".to_string(), true, 1));
+}
+
+/// Where the services' record of a broadcast lands, among `stores`.
+async fn lands(services: &Services, stores: &[&Arc<StorageSqlx>], names: &str) -> String {
+    let (beef, txid) = common::beef_paying(other_lock());
+    let answers = services
+        .post_beef(&beef, std::slice::from_ref(&txid))
+        .await
+        .unwrap();
+    assert!(answers.iter().any(|a| a.is_success()), "{answers:?}");
+    let mut on = String::new();
+    for (s, name) in stores.iter().zip(names.chars()) {
+        let sql = "SELECT COUNT(*) FROM broadcast_seen";
+        if count(s, sql).await > 0 {
+            on.push(name);
+        }
+        exec(s, "DELETE FROM broadcast_seen").await;
+    }
+    on
+}
+
+/// The services shared by the manager's stores record a broadcast in the
+/// active store's memory: with A active, after a switch to B, after a store
+/// is added, and after a call back to A.
+#[tokio::test]
+async fn a_broadcast_is_recorded_in_the_active_stores_memory() {
+    let mut server = mockito::Server::new_async().await;
+    let (_, txid) = common::beef_paying(other_lock());
+    let _mock = server
+        .mock("POST", mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"txid":"{txid}","txStatus":"SEEN_ON_NETWORK","extraInfo":""}}"#
+        ))
+        .create_async()
+        .await;
+    let options = ServicesOptions::mainnet()
+        .with_arcade(server.url(), None)
+        .with_gorillapool(server.url(), None);
+    let services = Arc::new(Services::with_options(Chain::Main, options).unwrap());
+
+    let [a, b, c] = [
+        named(SRC, SRC).await,
+        named(DST, SRC).await,
+        named(THIRD, DST).await,
+    ];
+    let mgr = WalletStorageManager::new(
+        ALICE.to_string(),
+        Some(a.clone() as Arc<dyn MonitorStorage>),
+        Some(vec![b.clone() as Arc<dyn MonitorStorage>]),
+    );
+    mgr.make_available().await.unwrap();
+    let stores = [&a, &b, &c];
+
+    mgr.set_services(services.clone()).await;
+    let first = lands(&services, &stores, "ABC").await;
+    mgr.set_active(DST).await.unwrap();
+    let switched = lands(&services, &stores, "ABC").await;
+    mgr.add_wallet_storage_provider(c.clone() as Arc<dyn MonitorStorage>)
+        .await
+        .unwrap();
+    let added = lands(&services, &stores, "ABC").await;
+    mgr.set_active(SRC).await.unwrap();
+    let back = lands(&services, &stores, "ABC").await;
+    println!("WITNESS a broadcast is recorded on: A active {first}; switched to B {switched}; C added {added}; back to A {back}");
+    assert_eq!(
+        [first, switched, added, back],
+        ["A", "B", "B", "A"].map(str::to_string)
+    );
+    assert!(WalletStorageProvider::broadcast_memory(&mgr).is_some());
 }
