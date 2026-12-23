@@ -266,6 +266,8 @@
     call back, the active answered as not enabled meanwhile; no state lock is
     held while a store answers, stores are opened once, and a store being
     added takes no role from the others until it is open.
+  - For hosts: `set_active` chooses by storage identity key, so each store a
+    manager holds needs a key of its own; a key two of them carry is refused.
   - For hosts: gate writes on `is_active_enabled`; a call that failed part
     way or was dropped may have moved some stores' rows. A store added then
     leaves the manager on the active it had, not enabled, until `set_active`;

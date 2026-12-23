@@ -561,6 +561,41 @@ impl WalletStorageManager {
         })
     }
 
+    /// Refuses a key more than one listed store carries: `set_active` could
+    /// not tell which is meant. A store not open answers by the settings it
+    /// holds in memory (its open may have failed after it read them), so the
+    /// look awaits no store.
+    async fn refuse_shared_key(&self, key: &str) -> Result<()> {
+        let stores = self.stores.read().await;
+        let active_idx = *self.active_index.read().await;
+        let names: Vec<String> = stores
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let settings = s
+                    .settings
+                    .clone()
+                    .unwrap_or_else(|| s.storage.get_settings());
+                let active = if active_idx == Some(i) {
+                    " (active)"
+                } else {
+                    ""
+                };
+                (settings.storage_identity_key == key)
+                    .then(|| format!("{:?}{active}", settings.storage_name))
+            })
+            .collect();
+        if names.len() < 2 {
+            return Ok(());
+        }
+        Err(Error::InvalidArgument(format!(
+            "Storage {key} is the key of {} managed stores: {}. set_active chooses a store by \
+             its storage identity key: give each store a key of its own",
+            names.len(),
+            names.join(", ")
+        )))
+    }
+
     /// Whether every open store's cached row of the wallet's user names `key`.
     async fn every_row_names(&self, key: &str) -> bool {
         self.stores
@@ -1355,7 +1390,9 @@ impl WalletStorageManager {
         })
     }
 
-    /// Sets a new active storage from among the current stores.
+    /// Sets a new active storage from among the current stores, chosen by its
+    /// storage identity key. A key more than one listed store carries is
+    /// refused, `Error::InvalidArgument`, and no store's row or role changes.
     ///
     /// One transition at a time: a second call waits for the one running, on a
     /// lock no other operation of the manager takes. The call answers
@@ -1407,6 +1444,8 @@ impl WalletStorageManager {
                 )));
             }
         }
+
+        self.refuse_shared_key(storage_identity_key).await?;
 
         // The no-op is decided from the stores' rows, read again, and not
         // from the manager's own view of its active alone.

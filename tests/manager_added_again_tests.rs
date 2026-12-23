@@ -97,8 +97,9 @@ async fn wrong(mgr: &WalletStorageManager, stores: &[&Arc<Double>]) -> Vec<Strin
 }
 
 /// What the manager whose stores are `names`, in that order and A ahead,
-/// answers wrong: nothing when each holds one role and each backup is written
-/// once.
+/// answers wrong: nothing when each holds one role, each backup is written
+/// once and `set_active` moves to a key one store carries and refuses a key
+/// two carry.
 async fn wrong_listing(
     mgr: &WalletStorageManager,
     stores: &[&Arc<Double>],
@@ -125,13 +126,25 @@ async fn wrong_listing(
         backup(mgr).await.to_string(),
         syncs.clone(),
     );
+    let mut on = "A";
     for to in [THIRD, SRC] {
-        let on = name(to);
-        check(
-            &format!("set_active({on})"),
-            word(&mgr.set_active(to).await),
-            "ok".into(),
-        );
+        let (to, answer) = (name(to), word(&mgr.set_active(to).await));
+        let carry = names.iter().filter(|n| **n == to).count();
+        let want = if carry > 1 {
+            "refused"
+        } else if to == on {
+            "unchanged"
+        } else {
+            on = to;
+            "ok"
+        };
+        let shared = format!("is the key of {carry} managed stores");
+        let answer = if answer.contains(&shared) {
+            "refused".into()
+        } else {
+            answer
+        };
+        check(&format!("set_active({to})"), answer, want.into());
         check(
             &format!("state on {on}"),
             format!("{:?}", state(mgr).await),
@@ -290,8 +303,8 @@ async fn fill(s: &StorageSqlx, tag: &str, n: usize, day: usize) {
 
 /// Two databases with one storage identity key, 40 rows and 7, given to `new`
 /// or added: both are listed, each with its role, and a backup copies the
-/// active's rows to the other. So it does on either side of a `set_active`
-/// to a third store and one back.
+/// active's rows to the other. After a `set_active` to a third store a backup
+/// copies to both, and so it does after a call back, refused.
 #[tokio::test]
 async fn two_databases_with_one_key_are_two_stores_and_the_backup_copies() {
     let mut seen = Vec::new();
@@ -332,17 +345,18 @@ async fn two_databases_with_one_key_are_two_stores_and_the_backup_copies() {
         fill(&c, "c", 3, 2).await;
         let on_c = (backup(&mgr).await, rows().await);
         let to_a = word(&mgr.set_active(SRC).await);
-        fill(&a, "d", 2, 3).await;
-        let on_a = (backup(&mgr).await, rows().await);
-        println!("WITNESS add {add}: {held:?}; backups and rows {first:?}; set_active(C) {to_c} {on_c:?}; set_active(A) {to_a} {on_a:?}");
-        seen.push((held, first, to_c, on_c, to_a, on_a));
+        fill(&c, "d", 2, 3).await;
+        let still_c = (backup(&mgr).await, rows().await);
+        println!("WITNESS add {add}: {held:?}; backups and rows {first:?}; set_active(C) {to_c} {on_c:?}; set_active(A) {to_a} {still_c:?}");
+        seen.push((held, first, to_c, on_c, to_a, still_c));
     }
-    for (held, first, to_c, on_c, to_a, on_a) in seen {
+    for (held, first, to_c, on_c, to_a, still_c) in seen {
         assert_eq!(held, [("A", true, false), ("A", false, true)]);
         assert_eq!(first, (1, vec![40, 47, 0]));
-        assert_eq!((to_c.as_str(), to_a.as_str()), ("ok", "ok"));
+        assert_eq!(to_c, "ok");
+        assert!(to_a.contains("is the key of 2 managed stores"));
         assert_eq!(on_c, (2, vec![43, 50, 43]));
-        assert_eq!(on_a, (2, vec![45, 52, 45]));
+        assert_eq!(still_c, (2, vec![45, 52, 45]));
     }
 }
 
@@ -535,4 +549,82 @@ async fn an_add_beside_the_first_open_lists_each_store_once() {
         );
         assert!(open.is_ok() && add.is_ok() && wrong.is_empty());
     }
+}
+
+/// A store of that name and key whose row names A.
+async fn named(name: &str, sik: &str) -> Arc<Double> {
+    let s = StorageSqlx::in_memory().await.unwrap();
+    s.migrate(name, sik).await.unwrap();
+    s.make_available().await.unwrap();
+    let (u, _) = s.find_or_insert_user(ALICE).await.unwrap();
+    s.update_user_active_storage(u.user_id, SRC).await.unwrap();
+    Arc::new(Double::new(s))
+}
+
+/// The places of the active and of the stores a backup writes, whether the
+/// active is enabled, the stores' rows and the syncs each took.
+async fn held(mgr: &WalletStorageManager, stores: &[Arc<Double>]) -> String {
+    let listed = mgr.get_stores().await;
+    let places = |held: fn(&WalletStorageInfo) -> bool| {
+        let places = listed.iter().enumerate().filter(|(_, s)| held(s));
+        places.map(|(i, _)| i).collect::<Vec<_>>()
+    };
+    let syncs: Vec<_> = stores
+        .iter()
+        .map(|d| d.syncs.lock().unwrap().len())
+        .collect();
+    format!(
+        "active {:?}, backups {:?}, enabled {}, rows {:?}, syncs {syncs:?}",
+        places(|s| s.is_active),
+        places(|s| s.is_backup),
+        mgr.is_active_enabled().await,
+        rows(stores).await,
+    )
+}
+
+/// `set_active` with a key two listed stores carry is refused and changes
+/// nothing: the active one of them, neither the active, or the second listed
+/// and not open. The key one store carries moves the manager, before and
+/// after a refusal.
+#[tokio::test]
+async fn set_active_refuses_a_key_two_stores_carry() {
+    let names = r#""first" (active), "second""#;
+    let mut bad = Vec::new();
+    for (case, refusal_names) in [
+        ("one of them active", names),
+        ("the third active", r#""first", "second""#),
+        ("the second not open", names),
+    ] {
+        let stores = [
+            named("first", SRC).await,
+            named("third", THIRD).await,
+            named("second", SRC).await,
+        ];
+        let mgr = manager_over(&stores[..2]);
+        mgr.make_available().await.unwrap();
+        let not_open = case == "the second not open";
+        stores[2]
+            .refuse_user_reads
+            .store(not_open, Ordering::SeqCst);
+        let add = mgr.add_wallet_storage_provider(stores[2].clone()).await;
+        assert_eq!(add.is_err(), not_open);
+        if case == "the third active" {
+            mgr.set_active(THIRD).await.unwrap();
+        }
+        let before = held(&mgr, &stores).await;
+        let answer = word(&mgr.set_active(SRC).await);
+        let after = held(&mgr, &stores).await;
+        stores[2].refuse_user_reads.store(false, Ordering::SeqCst);
+        let third = word(&mgr.set_active(THIRD).await);
+        let on = mgr.get_active_store().await.unwrap();
+        println!("WITNESS {case}: {before}; set_active(A) {answer}; {after}; set_active(C) {third}, on {}", name(&on));
+        let want = format!(
+            "Invalid argument: Storage {SRC} is the key of 2 managed stores: {refusal_names}. \
+             set_active chooses a store by its storage identity key: give each store a key of its own"
+        );
+        if answer != want || after != before || on != THIRD {
+            bad.push(case);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
 }
