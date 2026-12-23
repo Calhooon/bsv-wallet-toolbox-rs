@@ -5,6 +5,7 @@ use super::outputs::validate_and_extend_outputs;
 use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::contested_change::UNCONTESTED_CHANGE_CLAUSE;
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -75,6 +76,7 @@ pub(super) async fn count_change_inputs_under_rule(
           AND t.status IN ('completed', 'unproven')
           {MANAGED_CHANGE_CLAUSE}
           {RECEIVED_COIN_CLAUSE}
+          {UNCONTESTED_CHANGE_CLAUSE}
         "#
     );
 
@@ -386,6 +388,7 @@ pub(super) async fn allocate_change_input_by(
               AND t.status IN ('completed', 'unproven')
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
+              {UNCONTESTED_CHANGE_CLAUSE}
               {pick_clause}
             ORDER BY
                 CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,

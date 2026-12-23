@@ -1,7 +1,9 @@
 //! ONE COIN, TWO TRANSACTIONS OF THE WALLET, no sync anywhere: a `noSend`
 //! action the wallet gave up is taken by the network after its coin went to
 //! another. The coin's row names the second; when that one is aborted the
-//! first still spends the coin, and the coin is not offered.
+//! first still spends the coin, and the coin is not offered. While both
+//! stand only one can be mined: the change of the one that came back is not
+//! offered beside the other's.
 #![cfg(feature = "sqlite")]
 
 #[path = "common/received_spend.rs"]
@@ -10,6 +12,7 @@ mod common;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::wallet::*;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet, WalletStorageWriter};
 use common::*;
 use std::time::Duration;
@@ -265,6 +268,170 @@ async fn a_recovery_opens_no_output_a_standing_transaction_spends() {
         .unwrap();
         assert_eq!(change, (false, Some(child)), "given up {given_up}");
     }
+}
+
+/// The change `listOutputs` lists, by its transaction, and its total.
+async fn listed(w: &W) -> (Vec<String>, u64) {
+    let args = ListOutputsArgs {
+        basket: "default".into(),
+        ..serde_json::from_str(r#"{"basket":"default"}"#).unwrap()
+    };
+    let listed = w.list_outputs(args, APP).await.unwrap();
+    let ids = listed
+        .outputs
+        .iter()
+        .map(|o| o.outpoint.txid.to_string())
+        .collect();
+    (ids, listed.total_outputs)
+}
+
+/// The change coins a payment of `satoshis` would take: made unsigned, read,
+/// aborted.
+async fn taken_by(store: &StorageSqlx, w: &W, satoshis: u64) -> Result<Vec<String>, String> {
+    let made = try_pay(w, satoshis, false, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let taken = sqlx::query_scalar(
+        "SELECT txid FROM outputs WHERE spent_by = (SELECT MAX(transaction_id) FROM transactions)",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    let reference = bsv_rs::primitives::to_base64(&made.signable_transaction.unwrap().reference);
+    abort(w, &reference).await;
+    Ok(taken)
+}
+
+/// X (change near 8500) is given up, E (change near 4500) takes its coin, X
+/// is back by `late`: a status frame, or the answer to its own post.
+async fn contested(late: bool) -> (StorageSqlx, W, String, String) {
+    let (store, w) = funded().await;
+    let x = id(pay(&w, 1000, !late, true).await);
+    abort(&w, &x).await;
+    let e = id(pay(&w, 5000, true, true).await);
+    if late {
+        store
+            .update_transaction_status_after_broadcast(&x, &BroadcastOutcome::Success)
+            .await
+            .unwrap();
+    } else {
+        seen(&store, &x).await;
+    }
+    assert_eq!(coin(&store).await, (false, Some(e.clone())));
+    (store, w, x, e)
+}
+
+/// One coin, two standing transactions: the coin's worth is offered once,
+/// from the change of the one that holds it.
+#[tokio::test]
+async fn the_change_of_a_recovered_action_is_not_offered_beside_its_competitors() {
+    for late in [false, true] {
+        let (store, w, x, e) = contested(late).await;
+        seen(&store, &e).await;
+        let answer = (
+            listed(&w).await,
+            taken_by(&store, &w, 6000).await,
+            taken_by(&store, &w, 3000).await,
+        );
+        assert_eq!(answer.0, (vec![e.clone()], 1), "late {late}");
+        let refused = answer.1.unwrap_err();
+        assert!(refused.contains("nsufficient"), "late {late}: {refused}");
+        assert_eq!(answer.2, Ok(vec![e.clone()]), "late {late}");
+        assert_eq!(
+            w.balance().await.unwrap().total,
+            change_of(&store, &e).await
+        );
+
+        // Named by the host, X's change is refused; the offer of it covers
+        // nothing.
+        let output_id: i64 =
+            sqlx::query_scalar("SELECT output_id FROM outputs WHERE change = 1 AND txid = ?")
+                .bind(&x)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        for (named, text) in [
+            (vec![output_id], "another action of the wallet spends"),
+            (vec![], "nsufficient"),
+        ] {
+            let refused = w
+                .create_action_offering(payment_of(100, false, false), APP, &[output_id], &named)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains(text), "late {late}: {refused}");
+        }
+
+        // No purge forgets it.
+        store.cleanup_monitor_events(Duration::ZERO).await.unwrap();
+        assert_eq!(listed(&w).await.1, 1, "late {late}");
+
+        // X is mined: its change is offered.
+        sql(
+            &store,
+            "UPDATE transactions SET status = 'completed' WHERE txid = ?",
+            &x,
+        )
+        .await;
+        let taken = taken_by(&store, &w, 6000).await.unwrap();
+        assert!(taken.contains(&x), "late {late}: {taken:?}");
+    }
+}
+
+async fn change_of(store: &StorageSqlx, txid: &str) -> u64 {
+    let sum: i64 =
+        sqlx::query_scalar("SELECT SUM(satoshis) FROM outputs WHERE change = 1 AND txid = ?")
+            .bind(txid)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    sum as u64
+}
+
+/// The other action's abort gives the recovered one its coin and its change.
+#[tokio::test]
+async fn the_change_of_a_recovered_action_is_offered_once_its_competitor_is_dead() {
+    let (store, w, x, e) = contested(false).await;
+    assert_eq!(listed(&w).await, (vec![e.clone()], 1));
+    abort(&w, &e).await;
+    assert_eq!(coin(&store).await, (false, Some(x.clone())));
+    assert_eq!(listed(&w).await, (vec![x.clone()], 1));
+    assert_eq!(taken_by(&store, &w, 6000).await, Ok(vec![x]));
+}
+
+/// A child that stands on the recovered action's change stands or falls with
+/// it: its change is withheld too, and comes back with it.
+#[tokio::test]
+async fn the_change_of_a_child_of_a_recovered_action_is_withheld_with_it() {
+    let (store, w) = funded().await;
+    let x = id(pay(&w, 1000, true, true).await);
+    seen(&store, &x).await;
+    let child = id(pay(&w, 1000, true, true).await);
+    seen(&store, &child).await;
+    sql(
+        &store,
+        "UPDATE transactions SET status = 'failed' WHERE txid = ?",
+        &x,
+    )
+    .await;
+    sql(&store, FREE_THE_COINS_OF, &x).await;
+    sql(
+        &store,
+        "UPDATE outputs SET spendable = 0 WHERE txid = ?",
+        &child,
+    )
+    .await;
+    let e = id(pay(&w, 5000, true, true).await);
+    sql(
+        &store,
+        "UPDATE outputs SET spendable = 1 WHERE txid = ?",
+        &child,
+    )
+    .await;
+    seen(&store, &x).await;
+    assert_eq!(listed(&w).await, (vec![e.clone()], 1));
+    abort(&w, &e).await;
+    assert_eq!(listed(&w).await, (vec![child], 1));
 }
 
 /// What an abort costs on a wallet with 20 payments in flight, by the

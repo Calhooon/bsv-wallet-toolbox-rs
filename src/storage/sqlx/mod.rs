@@ -53,6 +53,7 @@ mod checked_word_ask_tests;
 #[cfg(test)]
 mod checked_word_route_tests;
 mod competitor_proof;
+mod contested_change;
 mod create_action;
 mod handed_pass;
 #[cfg(test)]

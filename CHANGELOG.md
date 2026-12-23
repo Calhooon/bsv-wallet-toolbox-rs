@@ -96,8 +96,10 @@
   no `abortAction` and no release. Where the network takes a transaction the
   wallet had aborted, after the coin went to another action, and that other
   one is aborted, the coin is now recorded as spent by the first, which the
-  store finds by its bytes; it was offered again. An abort reads the user's
-  transactions that are not `failed` once for it.
+  store finds by its bytes; it was offered again. While both stand only one
+  can be mined, so the change of the one that came back, and of any action
+  that stands on it, is not listed by `listOutputs` nor offered to a payment
+  until the other is dead or it is mined itself; both were offered.
 - A closed coin comes back by the `Monitor` alone, and only while its
   transaction stands:
   - For hosts: the Monitor now runs the re-check of the inputs a failed

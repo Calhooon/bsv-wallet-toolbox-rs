@@ -126,9 +126,14 @@ impl StorageSqlx {
         // 2026-11-17, DECISIONS 29.1): every output it gives the wallet, a
         // payment or a basket insertion, is not listed and not counted. The
         // wallet's own `sending` action (`is_outgoing = 1`) is listed with
-        // every output it carries, a payment merged into it among them.
-        let listed_not_held = "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
-             AND NOT (t.status = 'sending' AND t.is_outgoing = 0)";
+        // every output it carries, a payment merged into it among them. The
+        // change of an action whose input another action holds is not listed
+        // either (`contested_change`).
+        let listed = format!(
+            "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
+             AND NOT (t.status = 'sending' AND t.is_outgoing = 0) {}",
+            crate::storage::sqlx::contested_change::UNCONTESTED_CHANGE_CLAUSE
+        );
 
         // Build the main query
         let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
@@ -141,7 +146,7 @@ impl StorageSqlx {
                 JOIN transactions t ON o.transaction_id = t.transaction_id
                 WHERE o.user_id = ? AND o.spendable = 1 AND {}
                 "#,
-                listed_not_held
+                listed
             );
 
             if basket_id.is_some() {
@@ -166,7 +171,7 @@ impl StorageSqlx {
                 JOIN transactions t ON o.transaction_id = t.transaction_id
                 WHERE o.user_id = ? AND o.spendable = 1 AND {}
                 "#,
-                listed_not_held
+                listed
             );
 
             if basket_id.is_some() {
@@ -212,7 +217,7 @@ impl StorageSqlx {
                 SELECT * FROM outputs_with_tags WHERE tag_count >= ?
                 ORDER BY output_id {} LIMIT ? OFFSET ?
                 "#,
-                tag_id_list, listed_not_held, basket_filter, order_by
+                tag_id_list, listed, basket_filter, order_by
             );
 
             let query = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), tag_ids.clone());
@@ -238,7 +243,7 @@ impl StorageSqlx {
                 )
                 SELECT COUNT(*) as total FROM outputs_with_tags WHERE tag_count >= ?
                 "#,
-                tag_id_list, listed_not_held, basket_filter
+                tag_id_list, listed, basket_filter
             );
 
             let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), tag_ids);

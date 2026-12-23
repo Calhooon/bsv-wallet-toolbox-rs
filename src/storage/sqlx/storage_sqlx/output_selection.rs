@@ -1,4 +1,5 @@
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
+use crate::storage::sqlx::contested_change::UNCONTESTED_CHANGE_CLAUSE;
 use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE};
 
 /// The received rule (R1 (d)) the public allocator binds: off. Its signature
@@ -60,6 +61,7 @@ impl StorageSqlx {
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
+              {UNCONTESTED_CHANGE_CLAUSE}
             ORDER BY
               CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
               CASE WHEN o.satoshis >= ? THEN o.satoshis ELSE -o.satoshis END
@@ -178,6 +180,7 @@ impl StorageSqlx {
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
+              {UNCONTESTED_CHANGE_CLAUSE}
             "#
         )))
         .bind(user_id)

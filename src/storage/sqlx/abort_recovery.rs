@@ -48,7 +48,8 @@
 //! on that action's request as its competitor (`competitorsQueued`), so the
 //! competitor proof ask settles the two by a proof: one ask of the
 //! recovered transaction's bytes and path per pass while that action's
-//! request is live. The recovered transaction reads `unproven` meanwhile.
+//! request is live. The recovered transaction reads `unproven` meanwhile,
+//! and its change is neither offered nor listed (`contested_change`).
 //!
 //! THE ONE RECOVERY OF INPUTS ([`remark_inputs_spent_on`]) has four
 //! callers: the take after a release, the take beside a locked row, the
@@ -687,6 +688,12 @@ async fn remark_outpoint(
         let taken = spent_by.is_some_and(|existing| own != Some(existing));
         let skipped = own.is_some_and(|r| skip.contains(&r));
         let settled = !spendable && (spent_by.is_some() || own.is_none());
+        // Two transactions of the wallet spend it: while the other stands,
+        // this one's change is not offered (`contested_change`).
+        if let (true, Some(own)) = (taken, own) {
+            super::contested_change::record_contested_input(conn, own, row.get("output_id"), now)
+                .await?;
+        }
         if taken || skipped || settled {
             continue;
         }

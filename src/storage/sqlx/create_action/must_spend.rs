@@ -7,6 +7,7 @@
 
 use super::allocation::{AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::contested_change::UNCONTESTED_CHANGE_CLAUSE;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::Row;
@@ -95,7 +96,8 @@ impl NamedCoin {
                    o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
                    o.spendable, o.spent_by, t.status AS tx_status,
                    COALESCE(o.purpose, '') AS purpose,
-                   COALESCE((o.change = 1 AND o.basket_id = ? {MANAGED_CHANGE_CLAUSE}), 0) AS managed
+                   COALESCE((o.change = 1 AND o.basket_id = ? {MANAGED_CHANGE_CLAUSE}), 0) AS managed,
+                   (1 {UNCONTESTED_CHANGE_CLAUSE}) AS uncontested
             FROM outputs o
             JOIN transactions t ON o.transaction_id = t.transaction_id
             WHERE o.output_id = ?
@@ -106,8 +108,8 @@ impl NamedCoin {
     /// Reads the coin, refusing by name one that is not this user's, not
     /// wallet-managed change of the default basket, spent or reserved, a
     /// received coin whose transaction is not `completed` when the action
-    /// does not name the rule, or one whose transaction is neither
-    /// `completed` nor `unproven` (the pick's own set).
+    /// does not name the rule, one whose transaction is neither
+    /// `completed` nor `unproven`, or contested change (the pick's own set).
     async fn read(&self, conn: &mut SqliteConnection) -> Result<AllocatedChangeInput> {
         let row = sqlx::query(sqlx::AssertSqlSafe(Self::sql()))
             .bind(self.basket_id)
@@ -146,6 +148,13 @@ impl NamedCoin {
                 index,
                 outpoint,
                 format!("is not spendable: its transaction is {status}"),
+            ));
+        }
+        if !row.get::<bool, _>("uncontested") {
+            return Err(refusal(
+                index,
+                outpoint,
+                "is not spendable: another action of the wallet spends an input its transaction spends",
             ));
         }
         let satoshis: i64 = row.get("satoshis");
