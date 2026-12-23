@@ -4,7 +4,7 @@ Current state, as of 2026-12-22. This page is one screen: it is replaced, never 
 
 ## The lines
 
-- `beta` is the line under work. It is `0.14.0-beta.10` plus what has landed since, on `bsv-rs` `"0.9"` from crates.io, and it becomes `main` at the cut of 0.14.0.
+- `beta` is the line under work. It is `0.14.0-beta.10` plus what has landed since, on `bsv-rs` `"0.10"` from crates.io, and it becomes `main` at the cut of 0.14.0.
 - `main` is the published stable line, `v0.13.10`. It is closed but for an emergency.
 
 ## The plan

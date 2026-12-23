@@ -22,7 +22,7 @@ A coin is an output the wallet can spend. p50 is the middle time of the runs; 99
 | Create from the coins a host offers: 1,000 coins, 100 offered | p50 0.78 ms | the same |
 | Create from the coins a host offers: 10,000 coins, all offered | p50 7.9 ms | the same; the newer SQLite that comes with the sqlx move makes it about 12% slower |
 | Peak memory of receiving a 10 MB bundle | not measured yet | [#908](https://github.com/Calhooon/bsv-wallet-toolbox-rs/issues/908) |
-| A small code change, from its last edit to merged | about 10 minutes: 5.5 before the push, 4 of checks, then the merge queue | 2026-12-23, a build host and GitHub's CI |
+| A small code change, from its last edit to merged | about 17 minutes: 5.5 before the push, 4 to 5 of checks, about 7 in the merge queue | 2026-12-23, a build host and GitHub's CI (#917, #918) |
 
 ## The plan
 
