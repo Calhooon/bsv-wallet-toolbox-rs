@@ -557,11 +557,10 @@ async fn queue_request(
 
 /// The signed transaction spends the inputs its action recorded when it was
 /// made: those of the `template` in the create step's own write; else every
-/// coin the store holds for the action, and beside them the inputs it named
-/// from its input BEEF. An input so named was no coin of the caller's then;
-/// one that has become a coin since is the action's, and is closed here with
-/// the action its spender. A coin the caller held before the action
-/// ([`take_named_coin`]), or that another action spends, is refused. The
+/// coin the store holds for the action, and beside them outputs of the
+/// transactions its input BEEF carries. One that is a coin of the caller's
+/// is the action's only while it is free, and becomes it in this write
+/// ([`take_free_coin`]); any other spend is refused, nothing written. The
 /// references check no input here (ts-stack 4d0ea63c8 `processAction.ts`
 /// carries a TODO).
 async fn take_recorded_inputs(
@@ -612,50 +611,63 @@ async fn take_recorded_inputs(
     let beef = beef.transpose()?;
     for (txid, vout) in &others {
         let source = beef.as_ref().and_then(|beef| beef.find_txid_text(txid));
-        if source.is_none() || !take_named_coin(&mut *conn, action, txid, *vout).await? {
+        if source.is_none() || !take_free_coin(&mut *conn, action, txid, *vout).await? {
             return Err(not_its_actions(txid, *vout));
         }
     }
     Ok(())
 }
 
-/// The caller's coin at `txid:vout`, an input `action` named, closed with
-/// the action its spender. `false` for a coin that is not the action's to
-/// take: one that another transaction spends, or one the caller held when
-/// the action was made (its row is older than the action's own outputs'),
-/// which the create step reserves where the action names it. A coin closed
-/// with no spender stays so, and no coin at all is an outside input.
-async fn take_named_coin(
+/// The caller's coin at `txid:vout`, which `action` spends and did not
+/// reserve, made the action's: closed with the action its spender, its value
+/// out of the action's amount, so that the amount is what was signed. `false`,
+/// nothing written, for one that is not free: not spendable, or spent by a
+/// transaction of the caller's, on record or by its bytes. An outpoint that
+/// is no coin of the caller's is an outside input.
+async fn take_free_coin(
     conn: &mut SqliteConnection,
     action: &TransactionRecord,
     txid: &str,
     vout: u32,
 ) -> Result<bool> {
-    let coins: Vec<(i64, bool, Option<i64>, bool)> = sqlx::query_as(
-        "SELECT output_id, spendable, spent_by, output_id > COALESCE( \
-           (SELECT MAX(own.output_id) FROM outputs own WHERE own.transaction_id = ?), output_id) \
-         FROM outputs WHERE user_id = ? AND txid = ? AND vout = ?",
+    let coins: Vec<(i64, i64, bool)> = sqlx::query_as(
+        "SELECT o.output_id, o.satoshis, o.spendable = 1 AND o.spent_by IS NULL \
+         FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+         WHERE o.user_id = ? AND COALESCE(NULLIF(o.txid, ''), t.txid) = ? AND o.vout = ?",
     )
-    .bind(action.transaction_id)
     .bind(action.user_id)
     .bind(txid)
     .bind(vout)
     .fetch_all(&mut *conn)
     .await?;
-    for (output_id, spendable, spent_by, since) in coins {
-        if !since || spent_by.is_some() {
-            return Ok(false);
-        }
-        if spendable {
-            sqlx::query(
-                "UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ? WHERE output_id = ?",
-            )
-            .bind(action.transaction_id)
-            .bind(Utc::now())
-            .bind(output_id)
-            .execute(&mut *conn)
-            .await?;
-        }
+    if coins.is_empty() {
+        return Ok(true);
+    }
+    let outpoint = (txid.to_string(), vout);
+    let spender = (action.user_id, action.transaction_id);
+    if coins.iter().any(|(.., free)| !free)
+        || super::stored_spenders::another_spends(&mut *conn, spender, &outpoint).await?
+    {
+        return Ok(false);
+    }
+    let now = Utc::now();
+    for (output_id, satoshis, _) in coins {
+        sqlx::query(
+            "UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ? WHERE output_id = ?",
+        )
+        .bind(action.transaction_id)
+        .bind(now)
+        .bind(output_id)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE transactions SET satoshis = satoshis - ?, updated_at = ? WHERE transaction_id = ?",
+        )
+        .bind(satoshis)
+        .bind(now)
+        .bind(action.transaction_id)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(true)
 }

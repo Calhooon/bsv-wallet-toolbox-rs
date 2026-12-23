@@ -101,6 +101,33 @@ fn bytes_spend(raw: &[u8], outpoint: &(String, u32)) -> Option<bool> {
     Some(super::internalize_action::extract_input_outpoints(&tx).contains(outpoint))
 }
 
+/// Whether a transaction of the user's that is not failed, other than
+/// `action`, spends `outpoint` by its bytes. Bytes that carry the outpoint
+/// and do not parse cannot be ruled out and count as a spend.
+pub(crate) async fn another_spends(
+    conn: &mut SqliteConnection,
+    (user_id, action): (i64, i64),
+    outpoint: &(String, u32),
+) -> Result<bool> {
+    let needle = super::competitor_proof::outpoint_bytes(outpoint).ok_or_else(|| {
+        Error::ValidationError(format!("txid {} is not 32 bytes of hex", outpoint.0))
+    })?;
+    let candidates: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) FROM transactions t \
+         LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+         WHERE t.user_id = ? AND t.transaction_id <> ? AND t.status <> 'failed' \
+           AND instr(COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx), ?) > 0",
+    )
+    .bind(user_id)
+    .bind(action)
+    .bind(&needle)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(candidates
+        .iter()
+        .any(|raw| bytes_spend(raw, outpoint) != Some(false)))
+}
+
 /// Which transactions of this store that are not failed spend `txid`.`vout`,
 /// by their bytes (`transactions.raw_tx`, else the linked `proven_txs.raw_tx`)
 /// or recorded as `spent_by` on a row of the outpoint, and how many

@@ -8,180 +8,18 @@
 #[path = "common/two_users.rs"]
 mod two_users;
 
+#[path = "common/roads.rs"]
+mod roads;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use bsv_rs::primitives::PrivateKey;
-use bsv_rs::transaction::{Beef, MockChainTracker};
-use bsv_rs::wallet::{
-    AbortActionArgs, BasketInsertion, CreateActionInput, InternalizeActionArgs, InternalizeOutput,
-    Outpoint, ProtoWallet,
-};
+use bsv_rs::transaction::Beef;
+use bsv_rs::wallet::{AbortActionArgs, Outpoint};
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
-use bsv_wallet_toolbox_rs::storage::client::StorageClient;
 use bsv_wallet_toolbox_rs::storage::*;
-use bsv_wallet_toolbox_rs::{Error, StorageSqlx, WalletStorageManager};
+use roads::*;
 use two_users::*;
-
-const ROADS: [&str; 3] = ["store", "manager", "client"];
-/// The height every proof of these tests is under.
-const TIP: u32 = 900_100;
-
-/// The storage one road gives user A, the pair to call it with, and the
-/// server behind it.
-struct Road {
-    storage: Arc<dyn WalletStorageProvider>,
-    auth: AuthId,
-    _server: Option<mockito::ServerGuard>,
-}
-
-async fn road(f: &Fixture, name: &str) -> Road {
-    let (storage, auth, _server): (Arc<dyn WalletStorageProvider>, _, _) = match name {
-        "store" => (Arc::new(f.store.clone()), f.auth_a(), None),
-        "manager" => {
-            let store = Arc::new(f.store.clone());
-            let manager = WalletStorageManager::new(key("aa"), Some(store), None);
-            manager.make_available().await.unwrap();
-            let auth = manager.get_auth(false).await.unwrap();
-            (Arc::new(manager), auth, None)
-        }
-        _ => {
-            let (store, auth) = (f.store.clone(), f.auth_a());
-            let server = tokio::task::spawn_blocking(move || serve(store, auth));
-            let server = server.await.unwrap();
-            let wallet = ProtoWallet::new(Some(PrivateKey::random()));
-            let client = StorageClient::new_unauthenticated(wallet, server.url());
-            (Arc::new(client), f.auth_a(), Some(server))
-        }
-    };
-    Road {
-        storage,
-        auth,
-        _server,
-    }
-}
-
-/// A storage server of one connection: every call's caller is `auth`,
-/// whatever the parameters name.
-fn serve(store: StorageSqlx, auth: AuthId) -> mockito::ServerGuard {
-    let mut server = mockito::Server::new();
-    server
-        .mock("POST", "/")
-        .with_body_from_request(move |request| {
-            let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
-            let (store, auth, id) = (store.clone(), auth.clone(), body["id"].clone());
-            let answer = std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                runtime.block_on(answer(store, auth, body))
-            });
-            let mut body = serde_json::json!({"jsonrpc": "2.0", "id": id});
-            match answer.join().unwrap() {
-                Ok(result) => body["result"] = result,
-                Err(e) => {
-                    body["error"] = serde_json::json!({"code": -32000, "message": e.to_string()});
-                }
-            }
-            serde_json::to_vec(&body).unwrap()
-        })
-        .expect_at_least(0)
-        .create();
-    server
-}
-
-async fn answer(
-    store: StorageSqlx,
-    auth: AuthId,
-    body: serde_json::Value,
-) -> Result<serde_json::Value, Error> {
-    /// The parameter at `at`; the reference's `partial` lies flat here.
-    fn param<T: serde::de::DeserializeOwned>(body: &serde_json::Value, at: usize) -> T {
-        let mut value = body["params"][at].clone();
-        if let Some(object) = value.as_object_mut() {
-            if let Some(serde_json::Value::Object(partial)) = object.remove("partial") {
-                object.extend(partial);
-            }
-        }
-        serde_json::from_value(value).unwrap()
-    }
-    let auth = &auth;
-    let result = match body["method"].as_str().unwrap() {
-        "abortAction" => serde_json::to_value(store.abort_action(auth, param(&body, 1)).await?),
-        "processAction" => serde_json::to_value(store.process_action(auth, param(&body, 1)).await?),
-        "internalizeAction" => {
-            serde_json::to_value(store.internalize_action(auth, param(&body, 1)).await?)
-        }
-        "findProvenTxReqs" => {
-            serde_json::to_value(store.find_proven_tx_reqs(auth, param(&body, 0)).await?)
-        }
-        other => panic!("{other} is not served here"),
-    };
-    Ok(result.unwrap())
-}
-
-impl Fixture {
-    async fn with_tracker() -> Self {
-        let f = Self::new().await;
-        let tracker = Arc::new(MockChainTracker::always_valid(TIP));
-        f.store.set_chain_tracker(tracker).await;
-        f
-    }
-
-    /// A user's row of the coin `txid:vout`: may it be spent, by what is it.
-    async fn coin(&self, user: i64, txid: &str, vout: u32) -> (bool, Option<i64>) {
-        ::sqlx::query_as(
-            "SELECT spendable, spent_by FROM outputs WHERE user_id = ? AND txid = ? AND vout = ?",
-        )
-        .bind(user)
-        .bind(txid)
-        .bind(vout)
-        .fetch_one(self.store.writer())
-        .await
-        .unwrap()
-    }
-}
-
-/// A transaction anyone may spend (`OP_NOP`), its outputs of `sats`.
-fn open(source: &str, sats: &[u64]) -> Tx {
-    let outputs: Vec<_> = sats.iter().map(|sats| (*sats, vec![0x61])).collect();
-    signed(&[(source.to_string(), 0)], &outputs, 0x51)
-}
-
-/// `parents` (each with the height of its proof) and `t`.
-fn beef(parents: &[(&Tx, Option<u32>)], t: Option<&Tx>) -> Beef {
-    let mut beef = Beef::new();
-    for (parent, height) in parents {
-        let at = height.map(|height| beef.merge_bump(bump(&parent.0, height)));
-        beef.merge_raw_tx(parent.1.clone(), at).unwrap();
-    }
-    if let Some(t) = t {
-        beef.merge_raw_tx(t.1.clone(), None).unwrap();
-    }
-    beef
-}
-
-/// The receipt of output `vout` of `subject`, carried by `beef`.
-fn receipt(mut beef: Beef, subject: &str, vout: u32) -> InternalizeActionArgs {
-    let subject = bsv_rs::Txid::from_hex(subject).unwrap();
-    InternalizeActionArgs {
-        tx: beef.to_binary_atomic(subject).unwrap(),
-        outputs: vec![InternalizeOutput {
-            output_index: vout,
-            protocol: "basket insertion".into(),
-            payment_remittance: None,
-            insertion_remittance: Some(BasketInsertion {
-                basket: "a-basket".into(),
-                custom_instructions: None,
-                tags: None,
-            }),
-        }],
-        description: "a receipt".into(),
-        labels: None,
-        seek_permission: None,
-    }
-}
 
 // --- processAction ---------------------------------------------------------
 
@@ -265,77 +103,178 @@ async fn a_named_input_received_before_the_signature_is_the_actions() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A coin the caller held when the action was made, and the action did not
-/// reserve, is none of its inputs, though its input BEEF carries the coin's
-/// transaction.
-#[tokio::test]
-async fn a_coin_held_before_the_action_is_not_its_input() {
-    let f = Fixture::with_tracker().await;
-    let coin = open(&"77".repeat(32), &[50_000, 40_000]);
-    let named = beef(&[(&coin, Some(900_001))], None);
-    let args = receipt(named.clone(), &coin.0, 1);
-    f.store.internalize_action(&f.auth_a(), args).await.unwrap();
-    let (made, both, _) = action_naming(&f, &coin, named, &[0, 1]).await;
-    let before = f.rows().await;
-    let args = sign(&made, &both);
-    let refused = f.store.process_action(&f.auth_a(), args).await;
-    let refused = refused.unwrap_err().to_string();
-    assert!(
-        refused.contains(&format!("it spends {}.1", coin.0)),
-        "{refused}"
-    );
-    assert_eq!(f.rows().await, before);
+/// What is done to a coin before the action that spends it is signed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ids {
+    AsWritten,
+    /// Every output of the store renumbered, the newest first, as a store
+    /// filled by a sync numbers them in its own order.
+    Renumbered,
 }
 
-/// A's action that names output 0 of `coin`, and a transaction of it that
-/// spends the outputs `spends` of `coin` beside the coins A's store gave.
-async fn action_naming(
-    f: &Fixture,
-    coin: &Tx,
-    mut named: Beef,
-    spends: &[u32],
-) -> (StorageCreateActionResult, Tx, i64) {
-    let input = CreateActionInput {
-        outpoint: Outpoint::from_string(&format!("{}.0", coin.0)).unwrap(),
-        input_description: "an input".into(),
-        unlocking_script: None,
-        unlocking_script_length: Some(1),
-        sequence_number: None,
-    };
-    let args = create(Some(vec![input]), Some(named.to_binary().unwrap()), None);
-    let made = f.store.create_action(&f.auth_a(), args).await.unwrap();
-    let mut inputs: Vec<_> = spends.iter().map(|vout| (coin.0.clone(), *vout)).collect();
-    let given = made.inputs.iter().filter(|i| i.source_txid != coin.0);
-    inputs.extend(given.map(|i| (i.source_txid.clone(), i.source_vout)));
-    let mut outputs: Vec<_> = made.outputs.iter().collect();
-    outputs.sort_by_key(|o| o.vout);
-    let outputs: Vec<_> = outputs
-        .iter()
-        .map(|o| match o.locking_script.as_str() {
-            "" => (o.satoshis, hex::decode(LOCK).unwrap()),
-            script => (o.satoshis, hex::decode(script).unwrap()),
-        })
-        .collect();
-    let id = ::sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE reference = ?")
-        .bind(&made.reference)
-        .fetch_one(f.store.writer())
+/// A spend beside the coins the action reserved is judged on what it is: an
+/// output of a transaction the input BEEF carries, whose coin, where the
+/// caller holds one, is free. The action then closes it and its amount is
+/// what was signed. When it was received, and the store's row ids, decide
+/// nothing.
+#[tokio::test]
+async fn a_free_coin_the_action_spends_becomes_the_actions() {
+    let mut wrong = Vec::new();
+    for name in ROADS {
+        for before_the_action in [false, true] {
+            for spends in [&[0][..], &[0, 1]] {
+                for ids in [Ids::AsWritten, Ids::Renumbered] {
+                    let f = Fixture::with_tracker().await;
+                    let coin = open(&"77".repeat(32), &[50_000, 40_000]);
+                    let named = beef(&[(&coin, Some(900_001))], None);
+                    // Output 0 is named, output 1 is not: received either way.
+                    let received = *spends.last().unwrap();
+                    let args = receipt(named.clone(), &coin.0, received);
+                    if before_the_action && received == 1 {
+                        let args = args.clone();
+                        f.store.internalize_action(&f.auth_a(), args).await.unwrap();
+                    }
+                    let (made, t, id) = action_naming(&f, &coin, named, spends).await;
+                    if !(before_the_action && received == 1) {
+                        f.store.internalize_action(&f.auth_a(), args).await.unwrap();
+                    }
+                    if ids == Ids::Renumbered {
+                        for sql in [
+                            "UPDATE outputs SET output_id = -output_id",
+                            "UPDATE outputs SET output_id = output_id + 1000",
+                        ] {
+                            ::sqlx::query(sql).execute(f.store.writer()).await.unwrap();
+                        }
+                    }
+                    let amount = f.amount(id).await;
+                    let road = road(&f, name).await;
+                    let answer = road.storage.process_action(&road.auth, sign(&made, &t));
+                    let answer = answer.await.map(|_| ()).map_err(|e| e.to_string());
+                    let now = (f.coin(f.a, &coin.0, received).await, f.amount(id).await);
+                    let worth = [50_000, 40_000][received as usize];
+                    if answer.is_err() || now != ((false, Some(id)), amount - worth) {
+                        wrong.push(format!(
+                            "{name}, before {before_the_action}, {spends:?}, {ids:?}: {answer:?}, {amount} then {now:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two actions name one input and the first is signed. Once the output is a
+/// coin of the caller's, that spend stands: the second is refused and
+/// nothing is written, and it is signed once the first is given up.
+#[tokio::test]
+async fn a_coin_with_a_standing_spender_is_refused() {
+    let mut wrong = Vec::new();
+    for name in ROADS {
+        let f = Fixture::with_tracker().await;
+        let coin = open(&"77".repeat(32), &[50_000]);
+        let named = beef(&[(&coin, Some(900_001))], None);
+        let (first, t1, _) = action_naming(&f, &coin, named.clone(), &[0]).await;
+        let (second, t2, id2) = action_naming(&f, &coin, named.clone(), &[0]).await;
+        let road = road(&f, name).await;
+        let sent = road.storage.process_action(&road.auth, sign(&first, &t1));
+        sent.await.unwrap();
+        let args = receipt(named, &coin.0, 0);
+        f.store.internalize_action(&f.auth_a(), args).await.unwrap();
+        let before = f.rows().await;
+        let answer = road.storage.process_action(&road.auth, sign(&second, &t2));
+        let answer = answer.await.map(|_| ()).map_err(|e| e.to_string());
+        let named = format!("it spends {}.0", coin.0);
+        if !matches!(&answer, Err(e) if e.contains(&named)) || f.rows().await != before {
+            wrong.push(format!("{name}: {answer:?}"));
+        }
+        let args = AbortActionArgs {
+            reference: first.reference.clone(),
+        };
+        f.store.abort_action(&f.auth_a(), args).await.unwrap();
+        let answer = road.storage.process_action(&road.auth, sign(&second, &t2));
+        let answer = answer.await.map(|_| ()).map_err(|e| e.to_string());
+        let now = f.coin(f.a, &coin.0, 0).await;
+        if answer.is_err() || now != (false, Some(id2)) {
+            wrong.push(format!("{name}, the first given up: {answer:?}, {now:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An action with no output of its own takes the input it named, received
+/// before the signature.
+#[tokio::test]
+async fn an_action_with_no_output_takes_its_named_input() {
+    let f = Fixture::with_tracker().await;
+    let coin = open(&"77".repeat(32), &[50_000]);
+    let named = beef(&[(&coin, Some(900_001))], None);
+    let (made, _, id) = action_naming(&f, &coin, named.clone(), &[0]).await;
+    ::sqlx::query("DELETE FROM outputs WHERE transaction_id = ?")
+        .bind(id)
+        .execute(f.store.writer())
         .await
         .unwrap();
-    (made, signed(&inputs, &outputs, 0x51), id)
+    let reserved = made.inputs.iter().filter(|i| i.source_txid != coin.0);
+    let mut inputs: Vec<_> = reserved
+        .map(|i| (i.source_txid.clone(), i.source_vout))
+        .collect();
+    inputs.push((coin.0.clone(), 0));
+    let t = signed(&inputs, &[(0, vec![0x6a])], 0x51);
+    let args = receipt(named, &coin.0, 0);
+    f.store.internalize_action(&f.auth_a(), args).await.unwrap();
+    let mut args = sign(&made, &t);
+    args.reference = Some(made.reference.clone());
+    f.store.process_action(&f.auth_a(), args).await.unwrap();
+    assert_eq!(f.coin(f.a, &coin.0, 0).await, (false, Some(id)));
 }
 
-/// The arguments that hand `t` in as the action's, `noSend`.
-fn sign(made: &StorageCreateActionResult, t: &Tx) -> StorageProcessActionArgs {
-    StorageProcessActionArgs {
-        is_new_tx: true,
-        is_send_with: false,
-        is_no_send: true,
-        is_delayed: false,
-        reference: Some(made.reference.clone()),
-        txid: Some(t.0.clone()),
-        raw_tx: Some(t.1.clone()),
-        send_with: vec![],
+/// A signed transaction is judged on what the caller holds and what is
+/// proven: the answer is the same beside another user's transaction.
+#[tokio::test]
+async fn a_signature_is_judged_on_what_the_caller_holds() {
+    let mut wrong = Vec::new();
+    for name in ROADS {
+        let mut answers = Vec::new();
+        for b_word in [
+            None,
+            Some("nosend"),
+            Some("sending"),
+            Some("unproven"),
+            Some("failed"),
+        ] {
+            let f = Fixture::with_tracker().await;
+            let coin = open(&"77".repeat(32), &[50_000]);
+            // Its script fails whatever unlocks it.
+            let source = [("79".repeat(32), 0)];
+            let shut = signed(&source, &[(60_000, vec![0x00])], 0x51);
+            if let Some(word) = b_word {
+                f.tx(f.b, &shut, word, "b-shut", true).await;
+            }
+            let named = beef(&[(&coin, Some(900_001))], None);
+            let (made, t, _) = action_naming(&f, &coin, named, &[0]).await;
+            let parsed = bsv_rs::transaction::Transaction::from_binary(&t.1).unwrap();
+            let mut inputs: Vec<_> = parsed
+                .inputs()
+                .iter()
+                .map(|i| {
+                    (
+                        i.get_source_txid().unwrap().to_string(),
+                        i.source_output_index,
+                    )
+                })
+                .collect();
+            inputs.push((shut.0.clone(), 0));
+            let t = signed(&inputs, &[(1_000, vec![0x61])], 0x51);
+            let road = road(&f, name).await;
+            let answer = road.storage.process_action(&road.auth, sign(&made, &t));
+            answers.push(answer.await.map(|_| ()).map_err(|e| e.to_string()));
+        }
+        if answers[0].is_ok() || answers.iter().any(|a| *a != answers[0]) {
+            wrong.push(format!("{name}: {answers:#?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 // --- internalizeAction -----------------------------------------------------
