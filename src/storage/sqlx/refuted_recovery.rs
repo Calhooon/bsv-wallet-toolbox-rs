@@ -26,6 +26,9 @@
 //!   The request reads `invalid` and a `refutedProofNotRecovered` note
 //!   names the rows.
 //!
+//! Only the coins of the row's own user are marked: another user's output
+//! row at the same outpoint is left as it is.
+//!
 //! With no held copy of the transaction that hashes to its txid the inputs
 //! cannot be read: nothing is recovered, the request reads `invalid` and
 //! the note says why.
@@ -40,7 +43,7 @@ use sqlx::SqliteConnection;
 
 use super::abort_recovery::{
     failed_outgoing_rows, held_transaction_on, note_request_on, recover_released_on,
-    remark_inputs_spent_on, FailedState, RecoveryCause,
+    remark_inputs_spent_on, CoinsOf, FailedState, RecoveryCause,
 };
 use crate::Result;
 
@@ -147,7 +150,12 @@ pub(crate) async fn recover_beside_refuted_proof_on(
     }
     recover_released_on(conn, txid, &failed, RecoveryCause::RefutedProof, now).await?;
     if failed.iter().any(|r| r.state == FailedState::Locked) {
-        remark_inputs_spent_on(conn, txid, &[], now).await?;
+        let ended: Vec<i64> = failed
+            .iter()
+            .filter(|r| r.state == FailedState::Locked)
+            .map(|r| r.transaction_id)
+            .collect();
+        remark_inputs_spent_on(conn, txid, CoinsOf::Only(&ended), now).await?;
         let live: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM transactions WHERE txid = ? AND status NOT IN ('failed', 'completed')",
         )

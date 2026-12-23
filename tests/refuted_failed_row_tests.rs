@@ -8,7 +8,8 @@
 //! `doubleSpend`, an input is still spent by it, or an input is spent by
 //! another action the store holds that is not `failed`. Then the row stays
 //! `failed`, its output closed, and its request does not ask: `invalid`
-//! beside a `completed` one, else its own word, or none.
+//! beside a `completed` one, else its own word, or none. Another user's
+//! coin at the same outpoint is left in every cell.
 //!
 //! Where 0.13.10 answers otherwise: the recovered row's output
 //! stays closed there; a row whose own bytes do not hash to its txid stays
@@ -62,9 +63,11 @@ enum Row {
     /// An outgoing row with a released input; another user of the store
     /// holds a free output row at the same outpoint.
     TwoUsers,
+    /// The same, the outgoing row's input still spent by it.
+    TwoUsersLocked,
 }
 
-const ROWS: [Row; 10] = [
+const ROWS: [Row; 11] = [
     Row::Released,
     Row::Locked,
     Row::Taken,
@@ -75,6 +78,7 @@ const ROWS: [Row; 10] = [
     Row::NoBytes,
     Row::OtherBytes,
     Row::TwoUsers,
+    Row::TwoUsersLocked,
 ];
 
 /// The outpoint `n`'s bytes spend.
@@ -141,12 +145,12 @@ async fn shape(
             Row::Released | Row::Received | Row::NoBytes | Row::OtherBytes | Row::TwoUsers => {
                 ("1", "NULL".to_string())
             }
-            Row::Locked => ("0", t.to_string()),
+            Row::Locked | Row::TwoUsersLocked => ("0", t.to_string()),
             Row::Taken | Row::TakenNoTxid | Row::TakenProven | Row::TakenFailed => {
                 ("0", taker(&w, row, n + 100).await.to_string())
             }
         };
-        if row == Row::TwoUsers {
+        if matches!(row, Row::TwoUsers | Row::TwoUsersLocked) {
             let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
             let b = bob.user_id;
             let bs = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES ({b},'completed','bsrc',0,2000,1,0,'in','{src}',{NOW},{NOW})")).await;
@@ -221,10 +225,15 @@ async fn state(w: &StorageSqlx, t: i64, coin: Option<i64>) -> String {
 fn expected(kind: Kind, row: Row) -> String {
     let stays = matches!(
         row,
-        Row::Locked | Row::Taken | Row::TakenNoTxid | Row::TakenProven | Row::Received
+        Row::Locked
+            | Row::TwoUsersLocked
+            | Row::Taken
+            | Row::TakenNoTxid
+            | Row::TakenProven
+            | Row::Received
     );
     let input = match row {
-        Row::Locked => "spendable 0 spent_by it",
+        Row::Locked | Row::TwoUsersLocked => "spendable 0 spent_by it",
         Row::Taken | Row::TakenNoTxid | Row::TakenProven | Row::TakenFailed => {
             "spendable 0 spent_by other"
         }
@@ -267,7 +276,14 @@ async fn a_refuted_proof_recovers_only_a_released_row_no_other_action_holds() {
                     wrong.push(format!("{kind:?} {row:?}: got {after}, want {want}"));
                 }
             }
-            let _ = other_user_coin;
+            if let Some(c) = other_user_coin {
+                let other = coin_state(&w, c, t).await;
+                if other != "spendable 1 spent_by none" {
+                    wrong.push(format!(
+                        "{kind:?} {row:?}: the other user's coin reads {other}"
+                    ));
+                }
+            }
             if headers.reads() != 1 || proof_state(&w, n).await != "proof rows 0 record none" {
                 wrong.push(format!(
                     "{kind:?} {row:?}: {} header reads, {}",
