@@ -23,6 +23,8 @@ thread_local! {
 const TIP: u32 = 880_000;
 const HOUR: i64 = 60;
 const DAY: i64 = 24 * HOUR;
+/// The mixed ages, in minutes, of the hour's fifty requests, ten of each.
+const AGES: [i64; 5] = [2, 30, 5 * HOUR, 3 * DAY, 30 * DAY];
 
 /// A store with one `nosend` request made each of `ages` minutes ago; its
 /// txid is its place in the list.
@@ -96,8 +98,7 @@ fn asks(services: &MockWalletServices) -> HashMap<String, usize> {
 /// run would be 3,000.
 #[tokio::test]
 async fn an_hour_of_one_shot_runs_asks_only_what_is_due() {
-    let ages = [2, 30, 5 * HOUR, 3 * DAY, 30 * DAY];
-    let store = store((0..50).map(|n| ages[n / 10])).await;
+    let store = store((0..50).map(|n| AGES[n / 10])).await;
     let services = Arc::new(MockWalletServices::new());
 
     for minute in 0..60 {
@@ -107,7 +108,12 @@ async fn an_hour_of_one_shot_runs_asks_only_what_is_due() {
         monitor(&store, &services).run_once().await.unwrap();
     }
 
-    let asks = asks(&services);
+    assert_only_the_due_were_asked(&services);
+}
+
+/// The hour's asks, of [`AGES`]' requests, ten of each age.
+fn assert_only_the_due_were_asked(services: &MockWalletServices) {
+    let asks = asks(services);
     let of_age = |age: usize| -> Vec<usize> {
         (age * 10..age * 10 + 10)
             .map(|n| asks.get(&txid(n)).copied().unwrap_or(0))
@@ -116,9 +122,63 @@ async fn an_hour_of_one_shot_runs_asks_only_what_is_due() {
     assert_eq!(asks.values().sum::<usize>(), 120, "the asks of the hour");
     assert_eq!(of_age(0), [6; 10], "each block from its fifth minute");
     assert_eq!(of_age(1), [3; 10], "each block until it is an hour old");
-    for (age, minutes) in ages.iter().enumerate().skip(2) {
+    for (age, minutes) in AGES.iter().enumerate().skip(2) {
         assert_eq!(of_age(age), [1; 10], "{minutes} minutes old");
     }
+}
+
+/// The same hour over a remote store: each run is a new task on the one
+/// `StorageClient`, which keeps the last asks itself and sends none of them.
+/// The server is asked for the requests and for nothing else.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn an_hour_of_one_shot_runs_over_a_remote_store_asks_only_what_is_due() {
+    use crate::storage::client::StorageClient;
+    use serde_json::{json, Value};
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Mutex;
+
+    let made = |n: usize| Utc::now() - Duration::minutes(AGES[n / 10]);
+    let requests: Value = (0..50)
+        .map(|n| {
+            json!({
+                "provenTxReqId": n + 1, "txid": txid(n), "status": "nosend",
+                "history": "{\"notes\":[]}", "createdAt": made(n), "updatedAt": made(n)
+            })
+        })
+        .collect();
+    let called = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let calls = called.clone();
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("POST", "/")
+        .expect_at_least(1)
+        .with_body_from_request(move |r| {
+            let body: Value = serde_json::from_slice(r.body().unwrap()).unwrap();
+            let method = body["method"].as_str().unwrap().to_string();
+            *calls.lock().unwrap().entry(method).or_default() += 1;
+            let reply = json!({"jsonrpc": "2.0", "id": body["id"], "result": requests});
+            serde_json::to_vec(&reply).unwrap()
+        })
+        .create_async()
+        .await;
+    let key = bsv_rs::primitives::PrivateKey::random();
+    let wallet = bsv_rs::wallet::ProtoWallet::new(Some(key));
+    let client = Arc::new(StorageClient::new_unauthenticated(wallet, server.url()));
+    let services = Arc::new(MockWalletServices::new());
+
+    for minute in 0..60 {
+        AHEAD.set(Duration::minutes(minute));
+        let height = Arc::new(AtomicU32::new(TIP + minute as u32 / 10));
+        CheckNoSendsTask::with_processed_height(client.clone(), services.clone(), height)
+            .run()
+            .await
+            .unwrap();
+    }
+
+    let called = called.lock().unwrap().clone();
+    assert_eq!(called, HashMap::from([("findProvenTxReqs".into(), 60)]));
+    assert_only_the_due_were_asked(&services);
 }
 
 /// A daemon's task and one-shot runs beside it ask no more than one of them:

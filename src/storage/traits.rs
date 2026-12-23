@@ -1154,7 +1154,7 @@ pub struct HeaderTrackerState {
 
 /// When the no-sends task last asked a provider about a `nosend` request.
 /// `StorageSqlx` keeps it on the request, under [`NoSendAsk::KEY`] of its
-/// `history`.
+/// `history`; `StorageClient` keeps it in memory and answers it there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoSendAsk {
     /// When it was asked.
@@ -1175,6 +1175,23 @@ impl NoSendAsk {
         let mut history: serde_json::Value = serde_json::from_str(history).ok()?;
         serde_json::from_value(history.get_mut(Self::KEY)?.take()).ok()
     }
+}
+
+/// `history` with `value` under `key`, its notes untouched. A history that is
+/// not a JSON object is kept whole under `previous`.
+#[cfg(any(feature = "sqlite", feature = "remote"))]
+pub(crate) fn with_history_key(history: &str, key: &str, value: serde_json::Value) -> String {
+    let mut object = match serde_json::from_str::<serde_json::Value>(history) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ if history.trim().is_empty() => serde_json::Map::new(),
+        _ => {
+            let mut map = serde_json::Map::new();
+            map.insert("previous".to_string(), serde_json::Value::from(history));
+            map
+        }
+    };
+    object.insert(key.to_string(), value);
+    serde_json::Value::Object(object).to_string()
 }
 
 /// Storage operations used by the monitor daemon.
@@ -1605,10 +1622,11 @@ pub trait MonitorStorage: WalletStorageProvider {
 
     /// Keep `ask` on `txid`'s request in place of the one before it, so that
     /// every process on the store asks only what is due. Answers whether it
-    /// is kept.
+    /// is kept; a kept one is read back in the request's `history`
+    /// ([`NoSendAsk::of`]).
     ///
-    /// The default keeps nothing (a remote store): the task then remembers
-    /// its own asks for as long as it lives.
+    /// The default keeps nothing, for a storage outside this crate: the task
+    /// then remembers its own asks for as long as it lives.
     async fn note_no_send_ask(&self, txid: &str, ask: &NoSendAsk) -> Result<bool> {
         let _ = (txid, ask);
         Ok(false)

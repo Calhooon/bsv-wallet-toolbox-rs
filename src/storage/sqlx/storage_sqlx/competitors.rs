@@ -3,6 +3,7 @@ use super::{
     ProvenTxReqStatus, Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus,
     WalletServices, WalletStorageReader,
 };
+use crate::storage::traits::with_history_key;
 
 /// The key of a request's history that holds the competitors queued for a
 /// proof ask (bsv-stack-lean #66).
@@ -33,22 +34,6 @@ fn with_competitors_queued(history: &str, queued: &[String]) -> String {
         COMPETITORS_QUEUED,
         serde_json::Value::from(queued.to_vec()),
     )
-}
-
-/// `history` with `value` under `key`, its notes untouched. A history that is
-/// not a JSON object is kept whole under `previous`.
-fn with_history_key(history: &str, key: &str, value: serde_json::Value) -> String {
-    let mut object = match serde_json::from_str::<serde_json::Value>(history) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ if history.trim().is_empty() => serde_json::Map::new(),
-        _ => {
-            let mut map = serde_json::Map::new();
-            map.insert("previous".to_string(), serde_json::Value::from(history));
-            map
-        }
-    };
-    object.insert(key.to_string(), value);
-    serde_json::Value::Object(object).to_string()
 }
 
 /// The competitor's checked proof as the ask found it: its bytes (hashing

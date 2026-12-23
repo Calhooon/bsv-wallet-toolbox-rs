@@ -172,7 +172,8 @@ StorageClient<W: WalletInterface>
 ├── next_id: AtomicU64                # Request ID counter
 ├── settings: Arc<RwLock<...>>        # Cached TableSettings
 ├── use_auth: bool                     # Enable/disable BRC-104 auth
-└── server_identity_key: Arc<RwLock<..>> # Cached server identity key
+├── server_identity_key: Arc<RwLock<..>> # Cached server identity key
+└── no_send_asks: Mutex<HashMap<..>>  # When the no-sends task last asked, by txid (10,000 at most); never sent
 ```
 
 ### Trait Implementation Hierarchy
