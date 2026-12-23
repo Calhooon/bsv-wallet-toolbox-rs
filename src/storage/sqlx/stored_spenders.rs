@@ -65,6 +65,7 @@
 
 use sqlx::{Row, SqliteConnection};
 
+use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
 
 /// A transaction this store holds that spends the outpoint, read from its
@@ -233,6 +234,110 @@ pub(crate) async fn stored_spenders_of_output(
     .get("n");
     answer.unreadable += bare as u64;
     Ok(answer)
+}
+
+/// A closed output a pass would open: its row, its outpoint, and the spender
+/// its row records (none, or the `failed` transaction that still holds it).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClosedOutput<'a> {
+    pub output_id: i64,
+    pub txid: &'a str,
+    pub vout: u32,
+    pub spent_by: Option<i64>,
+}
+
+/// What [`StorageSqlx::open_if_unspent_here`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Opening {
+    /// Set spendable, no spender on its row.
+    Opened,
+    /// Left as it is: it is spendable, its row records another spender than
+    /// the caller read, it is gone, or its transaction is `failed`.
+    NotClosed,
+    /// Left closed: the store holds a spender, or an unread row that could
+    /// hide one.
+    Held(StoredSpenders),
+    /// Left closed: the store's transactions moved under the search twice.
+    StoreMoved,
+}
+
+impl StorageSqlx {
+    /// [`stored_spenders_of_output`] of `output`, on a reader.
+    pub(crate) async fn stored_spenders_of(
+        &self,
+        output: &ClosedOutput<'_>,
+    ) -> Result<StoredSpenders> {
+        let mut reader = self.pool().acquire().await?;
+        stored_spenders_of_output(&mut reader, output.output_id, output.txid, output.vout).await
+    }
+
+    /// THE ONE OPENING of a closed output on a provider's unspent word (the
+    /// unfail task's withheld outputs, the locked inputs' re-check): set
+    /// spendable only when no transaction this store holds that is not
+    /// failed spends it, by its bytes or as a recorded spender, with none
+    /// unread. The search runs on a reader, outside the writer; inside one
+    /// `BEGIN IMMEDIATE` the row is read again (still not spendable, the
+    /// spender still the one the caller read, its own transaction not
+    /// `failed` while the provider was asked) and the store's transactions
+    /// must be as the search read them (the highest id and the newest
+    /// stamp), else the search runs once more and, moved again, the output
+    /// is left closed: a coin withheld, never a coin offered on a guess. The
+    /// withheld record `event_id`, where one is given, goes in the same
+    /// write.
+    pub(crate) async fn open_if_unspent_here(
+        &self,
+        output: &ClosedOutput<'_>,
+        event_id: Option<i64>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Opening> {
+        for _ in 0..2 {
+            let before = mark_of(&mut *self.pool().acquire().await?).await?;
+            let held = self.stored_spenders_of(output).await?;
+            if !held.none_held() {
+                tracing::info!(
+                    "output {}:{} is spent by {:?} this store holds ({} unread), left unspendable",
+                    output.txid,
+                    output.vout,
+                    held.spenders,
+                    held.unreadable
+                );
+                return Ok(Opening::Held(held));
+            }
+            let mut w = self.write_tx().await?;
+            if mark_of(&mut w).await? != before {
+                drop(w);
+                continue;
+            }
+            let opened = sqlx::query(
+                "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? \
+                 WHERE output_id = ? AND spendable = 0 AND spent_by IS ? \
+                   AND transaction_id IN \
+                       (SELECT transaction_id FROM transactions WHERE status <> 'failed')",
+            )
+            .bind(now)
+            .bind(output.output_id)
+            .bind(output.spent_by)
+            .execute(&mut *w)
+            .await?
+            .rows_affected()
+                == 1;
+            if let Some(event_id) = event_id {
+                drop_withheld(&mut w, event_id).await?;
+            }
+            super::storage_sqlx::commit(w).await?;
+            return Ok(if opened {
+                Opening::Opened
+            } else {
+                Opening::NotClosed
+            });
+        }
+        tracing::warn!(
+            "output {}:{}: the store's transactions moved under the search twice, left unspendable",
+            output.txid,
+            output.vout
+        );
+        Ok(Opening::StoreMoved)
+    }
 }
 
 /// The `monitor_events` name of an output the unfail task's recovery left
