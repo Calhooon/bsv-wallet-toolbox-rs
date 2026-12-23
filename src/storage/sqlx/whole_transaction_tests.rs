@@ -1,7 +1,11 @@
 //! Bytes that are not one whole transaction: `processAction` refuses them
-//! before it looks anything up.
+//! before it looks anything up, the send-waiting pass ends their request and
+//! goes on to the next one, and `createAction` answers an error for the
+//! chain they are in.
 
 use super::*;
+use crate::monitor::tasks::{MonitorTask, SendWaitingTask};
+use crate::services::mock::success_post_beef_result;
 use crate::storage::{AuthId, StorageProcessActionArgs};
 
 /// Bytes with a number past what is there, or with too few or too many.
@@ -92,4 +96,187 @@ async fn process_action_takes_only_one_whole_transaction() {
     let txid = txid_of(&raw);
     s.process_action(&auth, process(raw, "open")).await.unwrap();
     assert_eq!(words(&s, &txid).await.0, "nosend");
+}
+
+/// Writes `raw` over the stored bytes of P: its request's and its row's.
+async fn damage(s: &StorageSqlx, l: &Lineage, raw: &[u8]) {
+    for table in ["proven_tx_reqs", "transactions"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET raw_tx = ? WHERE txid = ?"
+        )))
+        .bind(raw)
+        .bind(&l.p)
+        .execute(s.writer())
+        .await
+        .unwrap();
+    }
+}
+
+/// A second request, after P's, whose bytes are whole.
+async fn another(s: &StorageSqlx, l: &Lineage) -> String {
+    let raw = competitor_spending(COINBASE_TXID);
+    let txid = txid_of(&raw);
+    insert_tx(s, l.user_id, &txid, "sending", &raw).await;
+    let mut beef = Beef::new();
+    beef.merge_raw_tx(hex::decode(COINBASE_HEX).unwrap(), None)
+        .unwrap();
+    insert_req(s, &txid, "unsent", &raw, &mut beef).await;
+    txid
+}
+
+fn takes(txids: &[&str]) -> MockWalletServicesBuilder {
+    MockWalletServicesBuilder::default().post_beef_response(MockResponse::Success(vec![
+        success_post_beef_result("ARC", txids),
+    ]))
+}
+
+fn posts(mock: &MockWalletServices) -> usize {
+    mock.call_count("post_beef")
+}
+
+#[tokio::test]
+async fn a_request_whose_bytes_are_no_transaction_ends_and_the_next_one_is_sent() {
+    for (what, raw) in not_transactions() {
+        let s = Arc::new(storage().await);
+        let l = seed(&s, None).await;
+        damage(&s, &l, &raw).await;
+        let next = another(&s, &l).await;
+        let mock = set(
+            &s,
+            takes(&[&next]).get_status_for_txids_response(status_source(&l.p, "unknown")),
+        );
+        let task = SendWaitingTask::new(s.clone(), mock.clone());
+
+        let told = task.run().await.unwrap();
+        assert_eq!(told.errors.len(), 1, "{what}: {:?}", told.errors);
+        assert_eq!(
+            told.errors[0],
+            format!(
+                "{}: the stored bytes are not a transaction; not sent again",
+                l.p
+            ),
+        );
+        // By the rule of a transaction that never reached the network: ended,
+        // its change dead, its input still locked by it.
+        assert_eq!(
+            words(&s, &l.p).await,
+            ("failed".into(), "invalid".into()),
+            "{what}"
+        );
+        assert!(!output(&s, l.p0).await.0, "{what}");
+        assert_eq!(output(&s, l.c).await, (false, Some(l.p_id)), "{what}");
+        assert_eq!(
+            words(&s, &next).await,
+            ("unproven".into(), "unmined".into()),
+            "{what}"
+        );
+        assert_eq!(posts(&mock), 1, "{what}");
+
+        let again = task.run().await.unwrap();
+        assert!(again.errors.is_empty(), "{what}: {:?}", again.errors);
+        assert_eq!(posts(&mock), 1, "{what}");
+    }
+}
+
+/// The request's copy is damaged and the transaction's row holds the bytes
+/// that hash to the txid: those are sent.
+#[tokio::test]
+async fn another_stored_copy_that_hashes_to_the_txid_is_sent_in_place_of_damaged_bytes() {
+    let s = storage().await;
+    let l = seed(&s, None).await;
+    damage(&s, &l, &[1, 2, 3]).await;
+    sqlx::query("UPDATE transactions SET raw_tx = ? WHERE txid = ?")
+        .bind(child_spending(COINBASE_TXID))
+        .bind(&l.p)
+        .execute(s.writer())
+        .await
+        .unwrap();
+    let mock = set(&s, takes(&[&l.p]));
+    s.send_waiting_transactions(std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(posts(&mock), 1);
+    assert_eq!(words(&s, &l.p).await, ("unproven".into(), "unmined".into()));
+}
+
+/// The network holds the transaction whose stored bytes are damaged: it is
+/// promoted. No status source to ask: nothing ends, and it is told.
+#[tokio::test]
+async fn a_damaged_request_ends_only_when_a_status_source_does_not_know_it() {
+    let s = storage().await;
+    let l = seed(&s, None).await;
+    damage(&s, &l, &[1, 2, 3]).await;
+    set(
+        &s,
+        MockWalletServicesBuilder::default().get_status_for_txids_response(MockResponse::Error(
+            crate::services::mock::MockErrorKind::NetworkError,
+            "down".to_string(),
+        )),
+    );
+    let told = s
+        .send_waiting_transactions(std::time::Duration::ZERO)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(told.log.unwrap().contains("ask again"));
+    assert_eq!(words(&s, &l.p).await, ("sending".into(), "unsent".into()));
+
+    sqlx::query("UPDATE proven_tx_reqs SET updated_at = created_at")
+        .execute(s.writer())
+        .await
+        .unwrap();
+    set(
+        &s,
+        MockWalletServicesBuilder::default()
+            .get_status_for_txids_response(status_source(&l.p, "known")),
+    );
+    s.send_waiting_transactions(std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(words(&s, &l.p).await, ("unproven".into(), "unmined".into()));
+}
+
+/// The walk over the ancestors of a coin comes to P, whose stored bytes are
+/// damaged: an error that names P, nothing written, and a coin of another
+/// chain is spent as before.
+#[tokio::test]
+async fn create_action_answers_an_error_for_a_chain_with_damaged_bytes_and_goes_on() {
+    for (what, raw) in not_transactions() {
+        let s = storage().await;
+        let l = seed(&s, Some("unproven")).await;
+        prove_coinbase(&s).await;
+        let (d, d_id, _) = l.d.clone().unwrap();
+        damage(&s, &l, &raw).await;
+        sqlx::query("UPDATE proven_tx_reqs SET input_beef = NULL")
+            .execute(s.writer())
+            .await
+            .unwrap();
+        insert_pot(&s, &l, d_id, &d, 1).await;
+        let coinbase_id: i64 =
+            sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+                .bind(COINBASE_TXID)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+        insert_pot(&s, &l, coinbase_id, COINBASE_TXID, 1).await;
+        set(&s, MockWalletServicesBuilder::default());
+        let (_, auth) = seed_user(&s).await;
+
+        let refused = WalletStorageWriter::create_action(&s, &auth, spend_args(&d, 1)).await;
+        match refused {
+            Err(Error::TransactionError(why)) => assert!(
+                why.starts_with(&format!(
+                    "the stored bytes of {} are not a transaction",
+                    l.p
+                )),
+                "{what}: {why}"
+            ),
+            other => panic!("{what}: expected a transaction error, got {other:?}"),
+        }
+        assert_eq!(action_rows(&s).await, 0, "{what}");
+
+        WalletStorageWriter::create_action(&s, &auth, spend_args(COINBASE_TXID, 1))
+            .await
+            .unwrap_or_else(|e| panic!("{what}: another chain's coin: {e}"));
+    }
 }
