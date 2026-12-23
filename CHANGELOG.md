@@ -217,7 +217,7 @@
   into its integer column, a foreign key failure), so update the receiving
   store first (`tests/sync_rows_tests.rs`).
 
-- `WalletStorageManager` answers as 0.13.10 does (#839), and in six places
+- `WalletStorageManager` answers as 0.13.10 does (#839), and in seven places
   where 0.13.10 does not:
   - After `set_active` the running manager acts on the new active at once:
     `get_active_store` names it and the next `createAction` writes there.
@@ -237,6 +237,13 @@
     no role until the next `make_available`, or a `set_active` to it, opens
     it and gives it one; that `set_active` then copies the active's rows to
     it before it moves there.
+  - A store is listed once, by its storage identity key: adding one the
+    manager already lists finishes what an earlier add left (opens it, gives
+    it its role) and answers as that add would have, where a second add
+    listed it twice. Another handle with a listed store's key is answered the
+    same, `Ok` once that store is open: the manager keeps the handle it
+    listed, and the one given is not used
+    (`tests/manager_added_again_tests.rs`).
   - The manager acts for its own identity alone: a call whose `AuthId` names
     another is refused, `Access denied: Identity key mismatch`. For its own
     it sets the user number the active store holds, whatever number the

@@ -361,3 +361,32 @@ async fn an_add_dropped_at_any_await_leaves_the_store_with_a_role_or_not_added()
     );
     assert!(unlisted_drops > 0 && listed_drops > 0);
 }
+
+/// The add dropped at each await in turn, then the store added again: the
+/// manager's list and the services' list hold it once, in one order.
+#[tokio::test]
+async fn a_store_added_again_after_a_dropped_add_is_in_each_list_once() {
+    let mut wrong = Vec::new();
+    for polls in 1.. {
+        let (c, mgr) = before_an_add(1).await;
+        let ended = dropped_after(polls, mgr.add_wallet_storage_provider(c.clone())).await;
+        tokio::task::yield_now().await;
+        let lists = || async {
+            (
+                mgr.stores.read().await.len(),
+                mgr.lock_service_stores().all.len(),
+            )
+        };
+        let dropped = lists().await;
+        mgr.add_wallet_storage_provider(c.clone()).await.unwrap();
+        let again = lists().await;
+        if dropped.0 != dropped.1 || again != (3, 3) {
+            wrong.push((polls, dropped, again));
+        }
+        if ended {
+            break;
+        }
+    }
+    eprintln!("WITNESS (poll, lists after the drop, after the second add) {wrong:?}");
+    assert!(wrong.is_empty());
+}
