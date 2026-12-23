@@ -14,24 +14,24 @@ fn structure(bytes: &[u8], headers: &VerificationHeaders) -> Verdict {
 }
 
 /// Review probe 1: a stream whose input 1 carries the transaction's total
-/// past 600. The structure pass returns `Valid` whatever the budgets and
-/// whatever the scripts say; the word pass alone refuses input 1 at 600, and
+/// past 900. The structure pass returns `Valid` whatever the budgets and
+/// whatever the scripts say; the word pass alone refuses input 1 at 900, and
 /// an input past its own budget or with a failing script at its input.
 #[tokio::test]
 async fn the_structure_pass_judges_no_script_and_the_word_pass_refuses() {
     let (parent, child) = p2pkh_spends(2);
     let (bytes, _, headers) = frame(&parent, &child);
-    with_work((u64::MAX, 600), || {
+    with_work((u64::MAX, 900), || {
         assert!(matches!(structure(&bytes, &headers), Verdict::Valid { .. }));
     });
-    WORK_OVERRIDE.with(|cell| cell.set(Some(budget((u64::MAX, 600)))));
+    WORK_OVERRIDE.with(|cell| cell.set(Some(budget((u64::MAX, 900)))));
     let result = door(&parent, &child).await;
     WORK_OVERRIDE.with(|cell| cell.set(None));
     assert!(matches!(
         work_cause(result, 1),
         NotJudgedCause::TransactionWorkBudgetExceeded {
             input: 1,
-            limit: 600,
+            limit: 900,
             ..
         }
     ));
@@ -57,7 +57,7 @@ async fn the_structure_pass_judges_no_script_and_the_word_pass_refuses() {
         ),
         "{refused:?}"
     );
-    eprintln!("structure pass: Valid at budget 600, at 3 and on a failing script");
+    eprintln!("structure pass: Valid at budget 900, at 3 and on a failing script");
 }
 
 /// Review probe 2: a mainnet spend below Genesis. bsv-rs's verifier under
