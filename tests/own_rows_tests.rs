@@ -516,3 +516,133 @@ async fn a_purge_deletes_what_is_the_callers_alone() {
     before.retain(|(table, _), _| table != "proven_tx_reqs" && table != "monitor_events");
     assert_eq!(f.not_a(f.rows().await), before);
 }
+
+// --- processAction ---------------------------------------------------------
+
+/// The signed transaction spends the coins the action holds: one that
+/// leaves a held coin out, or spends another, is refused and writes nothing.
+#[tokio::test]
+async fn a_signed_transaction_spends_the_coins_its_action_holds() {
+    let f = Fixture::new().await;
+    let (made, right, id) = f.action_of_a().await;
+    let outputs: Vec<_> = Transaction::from_binary(&right.1)
+        .unwrap()
+        .outputs()
+        .iter()
+        .map(|o| (o.satoshis.unwrap(), o.locking_script.to_binary()))
+        .collect();
+    let held = (f.coin_a.0.clone(), 0);
+    let other = (f.coin_b.0.clone(), 0);
+    let before = f.rows().await;
+    for inputs in [vec![other.clone()], vec![held.clone(), other]] {
+        let wrong = signed(&inputs, &outputs, 0x41);
+        let refused = f.process(&made.reference, &wrong, false, true).await;
+        assert!(
+            matches!(refused, Err(Error::ValidationError(_))),
+            "{refused:?}"
+        );
+        assert_eq!(f.rows().await, before);
+    }
+    f.process(&made.reference, &right, false, true)
+        .await
+        .unwrap();
+    assert_eq!(f.word(id).await, "sending");
+}
+
+/// Processing a transaction another user's live row already names keeps the
+/// request's word and unites the ids it notifies; the caller's row reads
+/// what the request says.
+#[tokio::test]
+async fn processing_a_shared_txid_unites_the_request() {
+    for (word, b_word) in [
+        ("unsent", "sending"),
+        ("sending", "sending"),
+        ("unmined", "unproven"),
+        ("callback", "unproven"),
+        ("completed", "completed"),
+    ] {
+        for (no_send, delayed) in [(true, false), (false, true), (false, false)] {
+            let case = format!("{word} beside {b_word}, noSend {no_send}, delayed {delayed}");
+            let f = Fixture::new().await;
+            let (made, t, ours) = f.action_of_a().await;
+            let theirs = f.tx(f.b, &t, b_word, "b-received", false).await;
+            f.out(f.b, theirs, &t.0, 1_000, true, None).await;
+            f.req(&t, word, &[theirs], 0).await;
+            let before = f.of_b().await;
+            let answer = f.process(&made.reference, &t, no_send, delayed).await;
+            let answer = answer.unwrap().send_with_results.unwrap();
+            assert_eq!(f.of_b().await, before, "{case}");
+            assert_eq!(
+                f.request(&t.0).await,
+                (word.into(), 0, vec![theirs, ours]),
+                "{case}"
+            );
+            let sent = matches!(word, "unmined" | "callback" | "completed");
+            let expected = match (no_send, sent) {
+                (true, _) => "nosend",
+                (false, true) => "unproven",
+                (false, false) => "sending",
+            };
+            assert_eq!(f.word(ours).await, expected, "{case}");
+            let answered: Vec<_> = answer.iter().map(|r| r.status.as_str()).collect();
+            let expected: &[&str] = if no_send { &[] } else { &[expected] };
+            assert_eq!(answered, expected, "{case}");
+        }
+    }
+}
+
+/// A caller's `noSend` action named in a later `sendWith`: beside a request
+/// another user's live row has asking, nothing goes back, and the caller's
+/// row follows the request.
+#[tokio::test]
+async fn sending_a_stored_action_never_takes_a_shared_request_back() {
+    for (word, b_word, expected) in [
+        ("sending", "sending", "sending"),
+        ("unmined", "unproven", "unproven"),
+        ("completed", "completed", "unproven"),
+    ] {
+        for beside_new in [false, true] {
+            let case = format!("{word} beside {b_word}, with a new action {beside_new}");
+            let f = Fixture::new().await;
+            let t = raw(Some(&f.coin_b.0), 0x51, 1_000);
+            let ours = f.tx(f.a, &t, "nosend", "a-kept", true).await;
+            let theirs = f.tx(f.b, &t, b_word, "b-row", false).await;
+            f.req(&t, word, &[ours, theirs], 0).await;
+            ::sqlx::query("UPDATE proven_tx_reqs SET input_beef = ?")
+                .bind(Beef::new().to_binary().unwrap())
+                .execute(f.store.writer())
+                .await
+                .unwrap();
+            let before = f.of_b().await;
+            if beside_new {
+                let (made, own, _) = f.action_of_a().await;
+                let args = StorageProcessActionArgs {
+                    is_new_tx: true,
+                    is_send_with: true,
+                    is_no_send: false,
+                    is_delayed: true,
+                    reference: Some(made.reference),
+                    txid: Some(own.0),
+                    raw_tx: Some(own.1),
+                    send_with: vec![t.0.clone()],
+                };
+                f.store.process_action(&f.auth_a(), args).await.unwrap();
+            } else {
+                let args = StorageProcessActionArgs {
+                    is_new_tx: false,
+                    is_send_with: true,
+                    is_no_send: false,
+                    is_delayed: true,
+                    reference: None,
+                    txid: None,
+                    raw_tx: None,
+                    send_with: vec![t.0.clone()],
+                };
+                f.store.process_action(&f.auth_a(), args).await.unwrap();
+            }
+            assert_eq!(f.request(&t.0).await.0, word, "{case}");
+            assert_eq!(f.word(ours).await, expected, "{case}");
+            assert_eq!(f.of_b().await, before, "{case}");
+        }
+    }
+}

@@ -26,12 +26,16 @@ use bsv_rs::primitives::sha256d;
 use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 
+use super::storage_sqlx::{may_be_taken, other_live_rows_on};
 use super::StorageSqlx;
 use crate::services::PostBeefResult;
 #[cfg(test)]
 use crate::storage::broadcast::classify_broadcast_results;
 use crate::storage::broadcast::BroadcastOutcome;
+use crate::storage::traits::StorageCreateTransactionInput;
+use crate::txid_text::BeefText;
 use bsv_rs::transaction::{Beef, BeefTx};
+use std::collections::HashSet;
 
 // =============================================================================
 // Constants
@@ -41,7 +45,6 @@ mod proven_tx_req_status {
     pub const NOSEND: &str = "nosend";
     pub const UNSENT: &str = "unsent";
     pub const UNPROCESSED: &str = "unprocessed";
-    pub const UNMINED: &str = "unmined";
     #[allow(dead_code)]
     pub const SENDING: &str = "sending";
 }
@@ -439,6 +442,12 @@ async fn update_change_output_with_locking_script(
     Ok(())
 }
 
+/// The proof request of a transaction this write signs. The users of a txid
+/// share one request, so one that stands is united with: the ids it notifies
+/// gain this row's, and its word, bytes and clock stay while another live
+/// row of the txid needs them, or once it is `completed`. A word that asks
+/// nothing (`nosend`, or an ended one) gives way to a send, never to a
+/// `noSend`.
 async fn create_or_update_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -446,31 +455,61 @@ async fn create_or_update_proven_tx_req(
     input_beef: Option<&[u8]>,
     status: &str,
     transaction_id: i64,
-) -> Result<i64> {
+) -> Result<()> {
     let now = Utc::now();
-    let notify = format!(r#"{{"transactionIds":[{}]}}"#, transaction_id);
-
-    let existing = sqlx::query("SELECT proven_tx_req_id FROM proven_tx_reqs WHERE txid = ?")
-        .bind(txid)
-        .fetch_optional(&mut *conn)
-        .await?;
-
-    if let Some(row) = existing {
-        let id: i64 = row.get("proven_tx_req_id");
+    let existing: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT proven_tx_req_id, status, notify FROM proven_tx_reqs WHERE txid = ?",
+    )
+    .bind(txid)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((id, word, notify)) = existing else {
+        sqlx::query(
+            "INSERT INTO proven_tx_reqs (txid, status, raw_tx, input_beef, history, notify, created_at, updated_at) VALUES (?, ?, ?, ?, '{}', ?, ?, ?)",
+        )
+        .bind(txid).bind(status).bind(raw_tx).bind(input_beef)
+        .bind(notify_with("{}", transaction_id)).bind(now).bind(now)
+        .execute(&mut *conn).await?;
+        return Ok(());
+    };
+    let notify = notify_with(&notify, transaction_id);
+    let asks_nothing = matches!(
+        word.as_str(),
+        "nosend" | "invalid" | "doubleSpend" | "failed"
+    );
+    let stands = word == "completed"
+        || (other_live_rows_on(&mut *conn, txid, transaction_id).await?
+            && (status == proven_tx_req_status::NOSEND || !asks_nothing));
+    if stands {
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET notify = ?, input_beef = COALESCE(input_beef, ?) WHERE proven_tx_req_id = ?",
+        )
+        .bind(&notify).bind(input_beef).bind(id)
+        .execute(&mut *conn).await?;
+    } else {
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = ?, notify = ?, updated_at = ? WHERE proven_tx_req_id = ?",
         )
         .bind(status).bind(raw_tx).bind(input_beef).bind(&notify).bind(now).bind(id)
         .execute(&mut *conn).await?;
-        Ok(id)
-    } else {
-        let result = sqlx::query(
-            "INSERT INTO proven_tx_reqs (txid, status, raw_tx, input_beef, history, notify, created_at, updated_at) VALUES (?, ?, ?, ?, '{}', ?, ?, ?)",
-        )
-        .bind(txid).bind(status).bind(raw_tx).bind(input_beef).bind(&notify).bind(now).bind(now)
-        .execute(&mut *conn).await?;
-        Ok(result.last_insert_rowid())
     }
+    Ok(())
+}
+
+/// A request's `notify` with `transaction_id` among its `transactionIds`,
+/// everything else in it kept. A text that is no object holds nothing.
+fn notify_with(notify: &str, transaction_id: i64) -> String {
+    let mut notify: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(notify).unwrap_or_default();
+    let ids = notify
+        .entry("transactionIds")
+        .or_insert_with(|| serde_json::json!([]));
+    match ids {
+        serde_json::Value::Array(ids) if ids.contains(&transaction_id.into()) => {}
+        serde_json::Value::Array(ids) => ids.push(transaction_id.into()),
+        other => *other = serde_json::json!([transaction_id]),
+    }
+    serde_json::Value::Object(notify).to_string()
 }
 
 async fn find_proven_tx_req_by_txid(
@@ -488,23 +527,108 @@ async fn find_proven_tx_req_by_txid(
     }
 }
 
-async fn update_proven_tx_req_status(
+/// A request queued for the post, `unsent`. One already on its way for a
+/// live row of another user is left to that send.
+async fn queue_request(
     conn: &mut SqliteConnection,
     proven_tx_req_id: i64,
-    status: &str,
+    user_id: i64,
     batch: Option<&str>,
 ) -> Result<()> {
-    let now = Utc::now();
-    if let Some(batch) = batch {
-        sqlx::query("UPDATE proven_tx_reqs SET status = ?, batch = ?, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?")
-            .bind(status).bind(batch).bind(now).bind(proven_tx_req_id)
-            .execute(&mut *conn).await?;
-    } else {
-        sqlx::query("UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?")
-            .bind(status).bind(now).bind(proven_tx_req_id)
-            .execute(&mut *conn).await?;
+    sqlx::query(concat!(
+        "UPDATE proven_tx_reqs SET status = 'unsent', batch = COALESCE(?, batch), \
+         attempts = attempts + 1, updated_at = ? \
+         WHERE proven_tx_req_id = ? AND NOT (status IN ('unsent', 'sending') AND EXISTS ( \
+           SELECT 1 FROM transactions t WHERE t.txid = proven_tx_reqs.txid AND t.user_id <> ? AND t.",
+        may_be_taken!(),
+        "))",
+    ))
+    .bind(batch)
+    .bind(Utc::now())
+    .bind(proven_tx_req_id)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The signed transaction spends what its action does: the inputs of the
+/// `template` in the create step's own write; else every coin the store holds
+/// for the action, no other coin of the caller's, and beside them only
+/// outputs of transactions in the action's input BEEF. The references check
+/// no input here (ts-stack 4d0ea63c8 `processAction.ts` carries a TODO).
+async fn refuse_other_inputs(
+    conn: &mut SqliteConnection,
+    action: &TransactionRecord,
+    raw_tx: &[u8],
+    template: Option<&[StorageCreateTransactionInput]>,
+) -> Result<()> {
+    let spends = {
+        let tx = bsv_rs::transaction::Transaction::from_binary(raw_tx)?;
+        super::internalize_action::extract_input_outpoints(&tx)
+    };
+    let mut held: HashSet<(String, u32)> = match template {
+        Some(inputs) => inputs
+            .iter()
+            .map(|input| (input.source_txid.clone(), input.source_vout))
+            .collect(),
+        // No index leads to a spender's coins: read once for a transaction
+        // signed after its create step, never at the create door.
+        None => sqlx::query_as(
+            "SELECT COALESCE(NULLIF(o.txid, ''), t.txid), o.vout FROM outputs o \
+             JOIN transactions t ON t.transaction_id = o.transaction_id WHERE o.spent_by = ?",
+        )
+        .bind(action.transaction_id)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect(),
+    };
+    let mut others = Vec::new();
+    for spend in spends {
+        if !held.remove(&spend) {
+            others.push(spend);
+        }
+    }
+    if let Some((txid, vout)) = held.into_iter().next() {
+        return Err(Error::ValidationError(format!(
+            "The rawTx parameter must be the transaction of its action: it does not spend {txid}.{vout}, which the action holds"
+        )));
+    }
+    if let (Some(_), Some((txid, vout))) = (template, others.first()) {
+        return Err(not_its_actions(txid, *vout));
+    }
+    if others.is_empty() {
+        return Ok(());
+    }
+    for (txid, vout) in &others {
+        let coin: Option<i64> = sqlx::query_scalar(
+            "SELECT output_id FROM outputs WHERE user_id = ? AND txid = ? AND vout = ?",
+        )
+        .bind(action.user_id)
+        .bind(txid)
+        .bind(vout)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if coin.is_some() {
+            return Err(not_its_actions(txid, *vout));
+        }
+    }
+    let beef = action.input_beef.as_deref().map(Beef::from_binary);
+    let beef = beef.transpose()?;
+    for (txid, vout) in &others {
+        let source = beef.as_ref().and_then(|beef| beef.find_txid_text(txid));
+        if source.is_none() {
+            return Err(not_its_actions(txid, *vout));
+        }
     }
     Ok(())
+}
+
+fn not_its_actions(txid: &str, vout: u32) -> Error {
+    Error::ValidationError(format!(
+        "The rawTx parameter must be the transaction of its action: it spends {txid}.{vout}, which the action does not"
+    ))
 }
 
 /// The caller's own rows of `txid` to `status`: the caller's send moves
@@ -576,7 +700,7 @@ pub async fn process_action_internal(
     // Begin SQL transaction - all DB mutations go through `tx`.
     // On drop without commit, sqlx automatically rolls back.
     let mut tx = storage.write_tx().await?;
-    let results = process_action_writes(storage, &mut tx, user_id, &args).await?;
+    let results = process_action_writes(storage, &mut tx, user_id, &args, None).await?;
     super::storage_sqlx::commit(tx).await?;
     Ok(results)
 }
@@ -636,6 +760,8 @@ struct StoredPost {
     transaction_id: Option<i64>,
     request_id: Option<i64>,
     status: &'static str,
+    /// The caller's row reads `nosend`.
+    kept: bool,
     raw_tx: Option<Vec<u8>>,
     input_beef: Option<Vec<u8>>,
 }
@@ -662,6 +788,7 @@ async fn find_stored_post(
             transaction_id: None,
             request_id: None,
             status: "failed",
+            kept: false,
             raw_tx: None,
             input_beef: None,
         });
@@ -693,6 +820,7 @@ async fn find_stored_post(
         transaction_id: row.try_get("transaction_id")?,
         request_id: row.try_get("proven_tx_req_id")?,
         status,
+        kept: transaction_status == TransactionStatus::NoSend.as_str(),
         raw_tx,
         input_beef,
     })
@@ -704,7 +832,7 @@ async fn resolve_stored_posts(
     handles: &[String],
 ) -> Result<Vec<StoredPost>> {
     let mut posts = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for handle in handles {
         let post = find_stored_post(conn, user_id, handle).await?;
         if seen.insert(post.txid.clone()) {
@@ -754,12 +882,31 @@ async fn prepare_stored_posts(
         let request_id = post
             .request_id
             .ok_or_else(|| Error::Internal("missing post request".into()))?;
-        update_proven_tx_req_status(&mut tx, request_id, "unsent", batch.as_deref()).await?;
+        queue_request(&mut tx, request_id, user_id, batch.as_deref()).await?;
         sqlx::query("UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND user_id = ?")
             .bind(Utc::now()).bind(post.transaction_id).bind(user_id).execute(&mut *tx).await?;
     }
     super::storage_sqlx::commit(tx).await?;
     Ok(posts)
+}
+
+/// The caller's `nosend` rows named here whose request was already posted
+/// (for another user's row of the txid) follow it: `unproven`. A set with a
+/// `failed` member sends nothing and moves nothing.
+async fn follow_sent_requests(
+    storage: &StorageSqlx,
+    user_id: i64,
+    posts: &[StoredPost],
+) -> Result<()> {
+    if posts.iter().any(|post| post.status == "failed") {
+        return Ok(());
+    }
+    for post in posts.iter().filter(|p| p.kept && p.status == "unproven") {
+        sqlx::query("UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ? AND user_id = ? AND status = 'nosend'")
+            .bind(Utc::now()).bind(post.transaction_id).bind(user_id)
+            .execute(&mut *storage.writer_conn().await?).await?;
+    }
+    Ok(())
 }
 
 async fn stored_post_beef(storage: &StorageSqlx, posts: &[StoredPost]) -> Result<Vec<u8>> {
@@ -826,7 +973,7 @@ async fn verify_stored_post_beef(storage: &StorageSqlx, beef: &mut Beef) -> Resu
         beef,
         tracker,
         crate::storage::BeefVerificationMode::Strict,
-        &std::collections::HashSet::new(),
+        &HashSet::new(),
     )
     .await?;
     // No script is judged here: under the one-door rule (#454, the judged
@@ -852,6 +999,7 @@ async fn post_stored_actions(
         let mut conn = storage.pool().acquire().await?;
         resolve_stored_posts(&mut conn, user_id, &handles).await?
     };
+    follow_sent_requests(storage, user_id, &posts).await?;
     if !posts.iter().any(|post| post.status == "sending") {
         return Ok(stored_post_result(&posts));
     }
@@ -1014,13 +1162,15 @@ pub(crate) const SIXTY_FOUR_BYTE_ACTION: &str =
 /// processAction's writes on `conn`, a connection inside a write transaction
 /// the caller opened and commits: `process_action_internal`'s own, or
 /// `createAction`'s one transaction when it signs and processes in the same
-/// step (bsv-wallet-cli #44). Nothing here begins, commits or awaits anything
+/// step (bsv-wallet-cli #44), which passes the `template` it had signed.
+/// Nothing here begins, commits or awaits anything
 /// but the database.
 pub(super) async fn process_action_writes(
     storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     user_id: i64,
     args: &StorageProcessActionArgs,
+    template: Option<&[StorageCreateTransactionInput]>,
 ) -> Result<StorageProcessActionResults> {
     validate_process_action_args(args)?;
 
@@ -1109,6 +1259,8 @@ pub(super) async fn process_action_writes(
                 }
             }
         }
+
+        refuse_other_inputs(&mut *tx, &found_tx, raw_tx, template).await?;
 
         let (tx_status, req_status) = determine_statuses(args);
         update_transaction_with_signed_data(
@@ -1238,64 +1390,27 @@ async fn queue_sends(
         let req = find_proven_tx_req_by_txid(&mut *tx, txid).await?;
 
         if let Some((req_id, current_status)) = req {
-            let already_sent = current_status == proven_tx_req_status::UNMINED
-                || current_status == "completed"
-                || current_status == "unproven";
-
-            if already_sent {
-                send_with_results.push(SendWithResult {
-                    txid: txid.clone(),
-                    status: "unproven".to_string(),
-                });
-            } else if args.is_delayed {
-                update_proven_tx_req_status(
-                    &mut *tx,
-                    req_id,
-                    proven_tx_req_status::UNSENT,
-                    batch.as_deref(),
-                )
-                .await?;
-                update_transaction_status_by_txid(
-                    &mut *tx,
-                    txid,
-                    user_id,
-                    TransactionStatus::Sending.as_str(),
-                )
-                .await?;
-                send_with_results.push(SendWithResult {
-                    txid: txid.clone(),
-                    status: "sending".to_string(),
-                });
+            // A request already posted: this caller's rows follow it. The
+            // monitor completes them beside a proof.
+            let already_sent = matches!(
+                current_status.as_str(),
+                "unmined" | "callback" | "unconfirmed" | "unproven" | "completed"
+            );
+            let word = if already_sent {
+                TransactionStatus::Unproven
             } else {
-                // BUG-003 FIX: For immediate broadcast, don't set status to 'unproven' here.
-                // The wallet layer will call update_transaction_status_after_broadcast()
-                // AFTER the broadcast succeeds or fails. Until then, keep status as 'sending'.
-                //
-                // BUG-004 FIX: Use 'unsent' instead of 'unprocessed' so that
-                // send_waiting_transactions() can retry if the immediate broadcast
-                // fails and update_transaction_status_after_broadcast() never runs.
-                // With 'unprocessed', the proven_tx_req was invisible to the retry
-                // loop, leaving inputs permanently locked on broadcast failure.
-                // Matches Go reference: proven_tx_reqs start as 'unsent'.
-                update_proven_tx_req_status(
-                    &mut *tx,
-                    req_id,
-                    proven_tx_req_status::UNSENT,
-                    batch.as_deref(),
-                )
-                .await?;
-                update_transaction_status_by_txid(
-                    &mut *tx,
-                    txid,
-                    user_id,
-                    TransactionStatus::Sending.as_str(),
-                )
-                .await?;
-                send_with_results.push(SendWithResult {
-                    txid: txid.clone(),
-                    status: "sending".to_string(),
-                });
-            }
+                // `unsent`, not `unprocessed`, and the rows `sending`, not
+                // `unproven`: the wallet's own post records its outcome
+                // after it, and the send-waiting task retries one that never
+                // does.
+                queue_request(&mut *tx, req_id, user_id, batch.as_deref()).await?;
+                TransactionStatus::Sending
+            };
+            update_transaction_status_by_txid(&mut *tx, txid, user_id, word.as_str()).await?;
+            send_with_results.push(SendWithResult {
+                txid: txid.clone(),
+                status: word.as_str().to_string(),
+            });
         } else {
             send_with_results.push(SendWithResult {
                 txid: txid.clone(),
@@ -1857,10 +1972,19 @@ mod tests {
     use crate::storage::traits::WalletStorageWriter;
     use bsv_rs::wallet::CreateActionOutput;
 
+    /// The coin `seed_change_output` stores, which every action of these
+    /// tests holds.
+    const SEED_TXID: &str = "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098";
+
     fn create_raw_transaction(output_scripts: &[&[u8]]) -> Vec<u8> {
         let mut tx = Vec::new();
         tx.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
-        tx.push(0x00);
+        tx.push(0x01);
+        let mut source = hex::decode(SEED_TXID).unwrap();
+        source.reverse();
+        tx.extend_from_slice(&source);
+        tx.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+        tx.extend_from_slice(&[0xff; 4]);
         tx.push(output_scripts.len() as u8);
         for script in output_scripts {
             tx.extend_from_slice(&[0xe8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);

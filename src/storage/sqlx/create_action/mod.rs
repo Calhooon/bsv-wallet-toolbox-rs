@@ -739,6 +739,7 @@ impl Door<'_> {
                     &mut tx,
                     user_id,
                     &process,
+                    Some(&created.inputs),
                 )
                 .await
                 .map_err(DoorRefusal::Process)?;
