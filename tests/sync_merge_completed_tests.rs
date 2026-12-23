@@ -150,21 +150,23 @@ async fn a_drain_leaves_the_held_status_and_a_confirming_tracker_completes_both(
 }
 
 #[tokio::test]
-async fn a_refuting_tracker_demotes_and_recovers_the_released_failed_row() {
+async fn a_refuting_tracker_clears_both_links_and_leaves_the_failed_row_failed() {
     for shape in SHAPES {
         let v = cell(shape, Tracker::Refutes, false).await;
         assert_drain_leaves_status(shape, &v);
-        // The request says the network may hold X, so the released failed
-        // row is recovered, its link cleared, and the request asks.
-        assert!(v[2].contains("wx:unproven:-"), "{}", v[2]);
-        assert!(v[2].contains("req unmined"), "{}", v[2]);
-        assert!(v[2].contains("wy:unproven:-"), "{}", v[2]);
+        // A refuted proof brings no failed row back: its request is asked of
+        // a provider by the unfail task. The live row's goes on asking.
+        assert!(
+            v[2].contains("X wx:failed:- | req unfail | checked 0 | spendable 0 ||"),
+            "{}",
+            v[2]
+        );
+        assert!(v[2].contains("Y wy:unproven:- | req unmined |"), "{}", v[2]);
         assert!(
             !v[2].contains("wx:completed") && !v[2].contains("wy:completed"),
             "{}",
             v[2]
         );
-        assert!(v[2].contains("checked 0"), "{}", v[2]);
     }
 }
 
@@ -201,8 +203,9 @@ async fn beside_a_proof_this_store_had_checked_an_older_row_leaves_it_to_the_rev
 
 /// W holds X `failed` beside its own request `invalid` and Y `nosend` beside
 /// a `nosend` request. The drain keeps both words of both and links both rows
-/// to an unchecked proof. The review asks beside a `completed` request, or
-/// where there is none, so it leaves these as they are.
+/// to an unchecked proof, reading no header. The review then asks about each
+/// linked proof: confirmed, the row completes; refuted, its link goes and it
+/// keeps its status; with no tracker nothing moves.
 #[tokio::test]
 async fn a_held_request_keeps_its_word_beside_the_link_the_drain_brings() {
     let (x, y) = (21u8, 22u8);
@@ -221,6 +224,7 @@ async fn a_held_request_keeps_its_word_beside_the_link_the_drain_brings() {
         }
         drain(&w, r).await;
         let drained = format!("X {} || Y {}", seen(&w, x).await, seen(&w, y).await);
+        assert_eq!(headers.reads(), 0, "the drain read no header");
         MonitorStorage::review_status(&*w).await.unwrap();
         let reviewed = format!("X {} || Y {}", seen(&w, x).await, seen(&w, y).await);
         println!("WITNESS linked {tracker:?}\n  after the drain: {drained}\n  after the review: {reviewed}");
@@ -232,7 +236,30 @@ async fn a_held_request_keeps_its_word_beside_the_link_the_drain_brings() {
             drained.contains("w22:nosend:linked | req nosend |"),
             "{drained}"
         );
-        assert_eq!(drained, reviewed);
-        assert_eq!(headers.reads(), 0);
+        let (reads, words) = match tracker {
+            Tracker::Confirms => (
+                2,
+                [
+                    "w21:completed:linked | req completed+link |",
+                    "w22:completed:linked | req completed+link |",
+                ],
+            ),
+            Tracker::Refutes => (
+                2,
+                ["w21:failed:- | req unfail |", "w22:nosend:- | req nosend |"],
+            ),
+            Tracker::None => (
+                0,
+                [
+                    "w21:failed:linked | req invalid |",
+                    "w22:nosend:linked | req nosend |",
+                ],
+            ),
+        };
+        assert!(
+            words.iter().all(|word| reviewed.contains(word)),
+            "{reviewed}"
+        );
+        assert_eq!(headers.reads(), reads);
     }
 }
