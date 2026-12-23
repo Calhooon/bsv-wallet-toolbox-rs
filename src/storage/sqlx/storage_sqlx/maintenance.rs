@@ -22,7 +22,9 @@ async fn invalid_word_rows_on(
 }
 
 /// Check 1's candidates: every row not `failed` of a txid whose request
-/// reads `invalid` (`transaction_id`, `txid`, `is_outgoing`).
+/// reads `invalid` and that has no proof row (`transaction_id`, `txid`,
+/// `is_outgoing`). A proof row is judged by the pass over held proofs
+/// (`review_proofs`), never overruled by the word.
 async fn invalid_word_candidates_on(
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<Vec<(i64, String, bool)>> {
@@ -33,6 +35,7 @@ async fn invalid_word_candidates_on(
           AND txid IN (
             SELECT ptr.txid FROM proven_tx_reqs ptr
             WHERE ptr.status = 'invalid'
+              AND NOT EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = ptr.txid)
           )
         ORDER BY transaction_id
         "#,
@@ -321,8 +324,8 @@ impl StorageSqlx {
 
         // Check 1: Mark transactions as failed if their proven_tx_req is 'invalid'.
         // TS reference uses: WHERE status != 'failed' (includes 'completed').
-        // If the proven_tx_req is 'invalid', the tx was never confirmed on-chain,
-        // so even 'completed' transactions must be demoted to 'failed'.
+        // With no proof row held, an 'invalid' request says the tx was never
+        // confirmed on-chain, so even 'completed' transactions are 'failed'.
         // The request's word ends the rows of the user whose word it is
         // (`word_scope`): the outgoing rows of the txid; a received row
         // only on evidence against the transaction.
@@ -405,15 +408,22 @@ impl StorageSqlx {
         // paths in: update_transaction_status_after_broadcast (process_action.rs),
         // send_waiting_transactions, and abort_abandoned.
 
-        // Check 3: a request `completed` with a proof linked completes the
-        // rows of its txid only on a proof this store has checked
-        // (`review_proofs`).
-        let check3 = self.complete_checked_proofs(now, &mut log).await?;
-        if check3.completed > 0 {
-            log.push_str(&format!(
-                "Updated {} transaction statuses to completed\n",
-                check3.completed
-            ));
+        // Check 3, the pass over held proofs: a word beside a proof row moves
+        // only on a proof this store has checked (`review_proofs`).
+        let proofs = self.review_held_proofs(now, &mut log).await?;
+        if proofs.invalid_stood > 0 {
+            let _ = writeln!(
+                log,
+                "Completed {} invalid proven_tx_reqs whose transaction holds a checked proof",
+                proofs.invalid_stood
+            );
+        }
+        if proofs.completed > 0 {
+            let _ = writeln!(
+                log,
+                "Updated {} transaction statuses to completed",
+                proofs.completed
+            );
         }
 
         // Check 4: the unproven descendants of a retired root (bsv-wallet-cli

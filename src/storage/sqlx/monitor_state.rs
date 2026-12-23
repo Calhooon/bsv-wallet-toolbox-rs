@@ -39,6 +39,11 @@ pub const MONITOR_STATE_KEY_PROOF_ATTEMPT_HEIGHT: &str = "proof_attempt_height";
 /// The header tracker's row key (JSON in `text_value`).
 pub const MONITOR_STATE_KEY_HEADER_TRACKER: &str = "header_tracker";
 
+/// Where the status review's pass over held proofs stopped when it met a
+/// bound: the proof row number it looked at last (`value`). The next pass
+/// starts after it and comes round. The key is the stable line's.
+pub(crate) const MONITOR_STATE_KEY_REVIEW_CURSOR: &str = "invalid_beside_proof_cursor";
+
 /// Make sure the `monitor_state` table exists (migration 004; idempotent).
 pub(crate) async fn ensure_monitor_state_schema(pool: &Pool<Sqlite>) -> Result<()> {
     super::broadcast_seen::apply_migration_sql(
@@ -79,6 +84,32 @@ pub(crate) async fn write_proof_attempt_height_on(
     )
     .bind(MONITOR_STATE_KEY_PROOF_ATTEMPT_HEIGHT)
     .bind(height as i64)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The status review's cursor: `0` when absent (the pass starts at the
+/// lowest proof row number).
+pub(crate) async fn read_review_cursor_on(conn: &mut SqliteConnection) -> Result<i64> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT value FROM monitor_state WHERE key = ?")
+        .bind(MONITOR_STATE_KEY_REVIEW_CURSOR)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(row.map_or(0, |(v,)| v))
+}
+
+/// Record where the status review's pass over held proofs stopped.
+pub(crate) async fn write_review_cursor_on(
+    conn: &mut SqliteConnection,
+    proven_tx_id: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO monitor_state (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(MONITOR_STATE_KEY_REVIEW_CURSOR)
+    .bind(proven_tx_id)
     .execute(&mut *conn)
     .await?;
     Ok(())
