@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bsv_rs::transaction::MerklePath;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -28,7 +28,8 @@ use crate::storage::{
 };
 use crate::Result;
 
-/// The task's interval.
+/// The task's interval, and the longest a pass goes on asking unless
+/// [`CheckNoSendsTask::with_pass_limit`] says otherwise.
 const INTERVAL: Duration = Duration::from_secs(60);
 
 /// Requests read at a time: each row carries its transaction's bytes.
@@ -84,6 +85,8 @@ where
     processed_height: Arc<AtomicU32>,
     /// The height the last pass was made at, 0 before one.
     last_pass: AtomicU32,
+    /// How long a pass goes on asking.
+    pass_limit: Duration,
     /// The last asks the storage did not keep, by txid.
     not_kept: Mutex<HashMap<String, NoSendAsk>>,
 }
@@ -112,8 +115,16 @@ where
             check_now: AtomicBool::new(false),
             processed_height,
             last_pass: AtomicU32::new(0),
+            pass_limit: INTERVAL,
             not_kept: Mutex::default(),
         }
+    }
+
+    /// Let a pass ask for `limit`; the next run goes on with what is left.
+    /// The daemon gives its interval, half the life of the task's lock.
+    pub fn with_pass_limit(mut self, limit: Duration) -> Self {
+        self.pass_limit = limit;
+        self
     }
 
     /// Look for due requests at the next run, with no new block.
@@ -264,7 +275,18 @@ where
             "Asking about nosend transactions"
         );
 
-        for txid in &due {
+        let began = Instant::now();
+        for (asked, txid) in due.iter().enumerate() {
+            if asked > 0 && began.elapsed() >= self.pass_limit {
+                self.trigger_check(); // the rest, at the next run
+                tracing::debug!(
+                    task = "check_no_sends",
+                    asked,
+                    left = due.len() - asked,
+                    "The pass is at its limit: the next run goes on"
+                );
+                break;
+            }
             let answer = match self.services.get_merkle_path(txid, false).await {
                 Ok(found) => self.complete(txid, &found).await,
                 Err(e) => Err(e.to_string()),

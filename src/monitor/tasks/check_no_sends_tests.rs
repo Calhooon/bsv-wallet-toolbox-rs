@@ -163,6 +163,26 @@ async fn the_last_ask_is_kept_on_the_request() {
     assert_eq!(after.1, before.1);
 }
 
+/// A pass stops at its limit and the next run goes on where it stopped: each
+/// due request is asked about once, by one-shot runs and by a daemon's task.
+#[tokio::test]
+async fn a_pass_stops_at_its_limit_and_the_next_goes_on() {
+    let limit = std::time::Duration::ZERO; // one ask a pass
+    for one_shot in [true, false] {
+        let store = store([30 * DAY; 5]).await;
+        let services = Arc::new(MockWalletServices::new());
+        let new = || CheckNoSendsTask::new(store.clone(), services.clone()).with_pass_limit(limit);
+        let task = new();
+        for run in 1..=7 {
+            let fresh = new();
+            let task = if one_shot { &fresh } else { &task };
+            task.run().await.unwrap();
+            assert_eq!(services.call_count("get_merkle_path"), run.min(5));
+        }
+        assert_eq!(asks(&services).len(), 5, "each once");
+    }
+}
+
 /// A provider that fails has not answered: an old request is asked about
 /// again after an hour, not after a week.
 #[tokio::test]

@@ -311,7 +311,8 @@ where
                 self.storage.clone(),
                 self.services.clone(),
                 height,
-            );
+            )
+            .with_pass_limit(self.options.tasks.check_no_sends.interval);
             let handle = self.spawn_task(
                 TaskType::CheckNoSends,
                 Arc::new(task),
@@ -493,7 +494,8 @@ where
         }
 
         if self.options.tasks.check_no_sends.enabled {
-            let task = CheckNoSendsTask::new(self.storage.clone(), self.services.clone());
+            let task = CheckNoSendsTask::new(self.storage.clone(), self.services.clone())
+                .with_pass_limit(self.options.tasks.check_no_sends.interval);
             let result = task.run().await?;
             results.insert(TaskType::CheckNoSends, result);
         }
