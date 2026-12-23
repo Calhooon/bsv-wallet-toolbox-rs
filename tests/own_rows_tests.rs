@@ -519,6 +519,91 @@ async fn a_purge_deletes_what_is_the_callers_alone() {
     assert_eq!(f.not_a(f.rows().await), before);
 }
 
+// --- reviewStatus ----------------------------------------------------------
+
+/// A user's status review names that user's transactions: the count of aged
+/// requests is of those the caller has a transaction of, and a line of a row
+/// it moved is of the caller's row.
+#[tokio::test]
+async fn a_status_review_counts_the_callers_requests() {
+    let f = Fixture::new().await;
+    let none = f.store.find_or_insert_user(&key("ee")).await.unwrap().0;
+    let [own, shared, theirs, more, nobodys] =
+        [0x35, 0x36, 0x37, 0x38, 0x39].map(|tag| raw(None, tag, 1_000));
+    for (n, (user, t)) in [
+        (f.a, &own),
+        (f.a, &shared),
+        (f.b, &shared),
+        (f.b, &theirs),
+        (f.b, &more),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.tx(user, t, "sending", &format!("aged-{n}"), true).await;
+    }
+    for t in [&own, &shared, &theirs, &more, &nobodys] {
+        f.req(t, "sending", &[], 10).await;
+    }
+    let aged = Utc::now() - chrono::Duration::days(1);
+    let review = |auth: AuthId| {
+        let store = &f.store;
+        async move {
+            WalletStorageWriter::review_status(store, &auth, aged)
+                .await
+                .unwrap()
+                .log
+        }
+    };
+    let auth_b = AuthId::with_user_id(key("bb"), f.b);
+    let auth_none = AuthId::with_user_id(none.identity_key, none.user_id);
+    let line = |n| format!("Found {n} aged proven_tx_reqs needing attention.\n");
+    assert_eq!(review(f.auth_a()).await, line(2));
+    assert_eq!(review(auth_b.clone()).await, line(3));
+    assert_eq!(review(auth_none.clone()).await, "No issues found.\n");
+
+    // Each user's own transaction, its request taken: the caller's review
+    // moves and names the caller's row, and no other.
+    for t in [&own, &theirs] {
+        ::sqlx::query("UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?")
+            .bind(&t.0)
+            .execute(f.store.writer())
+            .await
+            .unwrap();
+    }
+    let fixed = |n, t: &Tx| {
+        format!(
+            "{}Fixed tx {}: sending -> unproven (req=unmined).\nFixed 1 status mismatches.\n",
+            line(n),
+            t.0
+        )
+    };
+    assert_eq!(review(auth_none).await, "No issues found.\n");
+    assert_eq!(review(f.auth_a()).await, fixed(2, &own));
+    assert_eq!(review(auth_b).await, fixed(3, &theirs));
+}
+
+/// The monitor's status review is the store's: it counts every user's rows.
+#[tokio::test]
+async fn the_monitors_status_review_counts_the_stores_rows() {
+    let f = Fixture::new().await;
+    let mut ids = Vec::new();
+    for (n, user) in [f.a, f.a, f.b, f.b, f.b].into_iter().enumerate() {
+        let t = raw(None, 0x51 + u8::try_from(n).unwrap(), 1_000);
+        let id = f.tx(user, &t, "sending", &format!("ended-{n}"), true).await;
+        f.req(&t, "invalid", &[id], 10).await;
+        ids.push(id);
+    }
+    let log = MonitorStorage::review_status(&f.store).await.unwrap().log;
+    assert!(
+        log.contains("Marked 5 transactions as failed (proven_tx_req invalid)\n"),
+        "{log}"
+    );
+    for id in ids {
+        assert_eq!(f.word(id).await, "failed");
+    }
+}
+
 // --- processAction ---------------------------------------------------------
 
 /// The signed transaction spends the coins the action holds: one that

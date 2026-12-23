@@ -93,24 +93,25 @@ impl StorageSqlx {
         let user_id = self.user_id_of(auth).await?;
         let mut log = String::new();
 
-        // 1. Find aged proven_tx_reqs that may need attention
-        let aged_reqs: Vec<(i64, String, String)> = sqlx::query_as(
+        // 1. Count the aged proven_tx_reqs that may need attention, of the
+        // txids this user has a transaction of.
+        let aged: i64 = sqlx::query_scalar(
             r#"
-            SELECT proven_tx_req_id, txid, status
-            FROM proven_tx_reqs
-            WHERE updated_at < ?
-              AND status IN ('unmined', 'sending', 'unknown', 'unconfirmed', 'callback')
+            SELECT COUNT(*)
+            FROM proven_tx_reqs r
+            WHERE r.updated_at < ?
+              AND r.status IN ('unmined', 'sending', 'unknown', 'unconfirmed', 'callback')
+              AND EXISTS (SELECT 1 FROM transactions t
+                          WHERE t.txid = r.txid AND t.user_id = ?)
             "#,
         )
         .bind(aged_limit)
-        .fetch_all(self.pool())
+        .bind(user_id)
+        .fetch_one(self.pool())
         .await?;
 
-        if !aged_reqs.is_empty() {
-            log.push_str(&format!(
-                "Found {} aged proven_tx_reqs needing attention.\n",
-                aged_reqs.len()
-            ));
+        if aged > 0 {
+            let _ = writeln!(log, "Found {aged} aged proven_tx_reqs needing attention.");
         }
 
         // 2. Find transactions where status doesn't match proven_tx_req status.
