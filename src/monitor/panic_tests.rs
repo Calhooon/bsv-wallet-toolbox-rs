@@ -373,3 +373,73 @@ async fn an_arcade_event_that_panics_does_not_keep_the_ones_after_it() {
     }
     assert_eq!(status_of(&storage, &good).await, "unmined");
 }
+
+/// What the health tells of the Arcade task: its error, and healthy or not.
+async fn told_of_arcade(monitor: &TestMonitor) -> (Option<String>, bool) {
+    let health = monitor.health().await;
+    let task = &health.tasks[&TaskType::ArcadeEvents];
+    (task.last_error.clone(), health.all_tasks_healthy())
+}
+
+/// One cycle of the task, recorded as the daemon records it.
+async fn a_cycle(monitor: &TestMonitor, task: &ArcadeEventsTask<StorageSqlx>) {
+    let outcome = task.run().await;
+    record_run(&monitor.task_health, TaskType::ArcadeEvents, &outcome).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panicking_arcade_event_is_told_until_an_event_is_handled() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = store(&dir).await;
+    let bad = crate::monitor::tasks::PANICS_TXID.to_string();
+    let good = "cd".repeat(32);
+    a_request(&storage, &good, "sending").await;
+    let monitor = monitor(&storage, MonitorOptions::default());
+
+    // The good event is ahead of the one that panics: the cycle after them
+    // handled an event, and the panic is still the latest word.
+    let (server, config) = arcade(&[good.clone(), bad.clone()]).await;
+    let task = events_task(&monitor, &storage, &config);
+    task.setup().await.unwrap();
+    until(&monitor, "the event is told", |h| {
+        h.tasks.contains_key(&TaskType::ArcadeEvents)
+    })
+    .await;
+    assert_eq!(task.events_processed(), 1);
+    drop(server);
+    for cycle in 1..=3 {
+        a_cycle(&monitor, &task).await;
+        let (error, healthy) = told_of_arcade(&monitor).await;
+        assert!(!healthy, "cycle {cycle}");
+        let error = error.unwrap();
+        assert!(
+            error.contains(&bad) && error.contains("panicked: "),
+            "cycle {cycle}: {error}"
+        );
+    }
+
+    drop(task);
+
+    // An event handled after it: the next cycle clears it, and a cycle with
+    // no event leaves the health good.
+    let (_server, config) = arcade(&[bad, good]).await;
+    let task = events_task(&monitor, &storage, &config);
+    task.setup().await.unwrap();
+    let started = Instant::now();
+    while task.events_processed() == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the good event"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!told_of_arcade(&monitor).await.1, "no cycle has run yet");
+    for cycle in 1..=2 {
+        a_cycle(&monitor, &task).await;
+        assert_eq!(
+            told_of_arcade(&monitor).await,
+            (None, true),
+            "cycle {cycle}"
+        );
+    }
+}

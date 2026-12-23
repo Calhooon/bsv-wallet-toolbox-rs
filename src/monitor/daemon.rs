@@ -38,7 +38,10 @@ pub struct TaskHealth {
 /// The health of each task, shared by the daemon and what reports to it.
 pub(super) type HealthMap = Arc<RwLock<HashMap<TaskType, TaskHealth>>>;
 
-/// Writes the outcome of one run of a task into its health.
+/// Writes the outcome of one run of a task into its health: an `Ok` clears the
+/// error that stands there, so a task answers `Ok` only when what it last told
+/// is over. The Arcade task, whose work is its events and not its runs, answers
+/// an event's panic at every run until a later event is applied.
 pub(super) async fn record_run(health: &HealthMap, task: TaskType, outcome: &Result<TaskResult>) {
     let mut health = health.write().await;
     let entry = health.entry(task).or_default();
