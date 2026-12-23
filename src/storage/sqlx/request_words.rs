@@ -34,7 +34,7 @@ pub(crate) const fn stored(status: Status) -> &'static str {
 }
 
 /// Every status, for [`read`].
-const ALL: [Status; 17] = [
+pub(crate) const ALL: [Status; 17] = [
     Status::Pending,
     Status::InProgress,
     Status::Completed,
