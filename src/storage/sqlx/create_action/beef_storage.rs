@@ -141,7 +141,8 @@ pub(in crate::storage::sqlx) fn read_var_int_for_beef(
 /// A transaction this wallet holds as `failed` with no proof is refused
 /// (`Error::FailedAncestor`): its bytes never enter a BEEF, so nothing
 /// built on a dead lineage is assembled or broadcast (bsv-wallet-toolbox-rs
-/// #42 point 4). A proof in `proven_txs` outranks the word.
+/// #42 point 4). A proof in `proven_txs` outranks the word, except the row
+/// of a 64-byte transaction, which no path proves.
 ///
 /// # Returns
 /// * `Ok(Some(BeefTxData))` - Transaction data if found
@@ -167,6 +168,13 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
         let raw_tx: Vec<u8> = row.get("raw_tx");
         let merkle_path: Vec<u8> = row.get("merkle_path");
 
+        // A held row of a 64-byte transaction is no proof (BRC-237,
+        // `crate::proof_leaf`): it does not outrank the word `failed`.
+        if !crate::proof_leaf::path_can_prove(&raw_tx) && reads_failed(&mut *conn, txid).await? {
+            return Err(Error::FailedAncestor {
+                txid: txid.to_string(),
+            });
+        }
         return Ok(Some(BeefTxData {
             raw_tx,
             merkle_path: Some(merkle_path),
@@ -292,6 +300,17 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     }
 
     Ok(None)
+}
+
+/// Does this store hold `txid` as `failed`, with no row of it that is not?
+async fn reads_failed(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM transactions WHERE txid = ? ORDER BY status = 'failed' LIMIT 1",
+    )
+    .bind(txid)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(status.as_deref() == Some("failed"))
 }
 
 /// Retrieves a stored BEEF for a transaction if available.

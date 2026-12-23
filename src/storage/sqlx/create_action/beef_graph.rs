@@ -319,8 +319,6 @@ pub(in crate::storage::sqlx) async fn compact_stored_beef(
     beef: &mut Beef,
     chain_tracker: Option<&dyn ChainTracker>,
 ) -> Result<()> {
-    // A stored bundle may name a path no path proves.
-    crate::proof_leaf::unlink_unprovable(beef);
     // Collect unproven txids in the BEEF
     let unproven_txids: Vec<String> = beef
         .txs()
@@ -390,6 +388,9 @@ pub(in crate::storage::sqlx) async fn compact_stored_beef(
     // it walks from whichever transactions nothing else spends, so an unproven
     // input can be dropped merely because a proven sibling descends from it.
 
+    // Last: the stored bundle or a merge above may name a path on an entry
+    // no path proves. (With nothing unproven, above, there is no such entry.)
+    crate::proof_leaf::unlink_unprovable(beef);
     Ok(())
 }
 #[cfg(test)]
