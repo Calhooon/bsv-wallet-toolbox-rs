@@ -107,7 +107,7 @@ and defers the comparison; after the captain's CI run, copy the logged Linux
 profile into `baseline.json`, preserve the other profiles, and review and
 commit it. Keep `bench` out of required branch-protection contexts. The epic's
 3 ms signed-door, 2 ms allocation-and-sign and 1 ms ladder targets are targets,
-not asserted results. Publish actual Linux numbers to the scoreboard after CI.
+not asserted results.
 
 The job runs with `DOOR_BENCH_SAMPLES=10`. At ten samples a p99 is close to
 the maximum of ten batches, so a 5 percent gate on a shared runner will flap.
