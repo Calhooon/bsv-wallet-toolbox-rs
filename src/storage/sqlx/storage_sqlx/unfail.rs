@@ -4,8 +4,8 @@ use super::{
 };
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::storage::sqlx::stored_spenders::{
-    drop_withheld, mark_of, parse_withheld, record_withheld_of, renew_withheld,
-    stored_spenders_of_output, withheld_of, withheld_to_try,
+    drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_of,
+    withheld_to_try, ClosedOutput, Opening,
 };
 
 /// How long a broadcast-memory row counts as another source holding a
@@ -16,18 +16,6 @@ const MEMORY_EVIDENCE_MAX_AGE_SECS: i64 = 2 * 60 * 60;
 /// output is two WhatsOnChain requests (its unspent set, the outpoint's
 /// spender), so two lookup paces keep them under its three a second.
 const WITHHELD_ASK_PACE: std::time::Duration = STRANGER_SPEND_LOOKUP_PACE.saturating_mul(2);
-
-/// What the unfail task's reopen of an output did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reopen {
-    /// Set spendable.
-    Reopened,
-    /// Withheld: the store holds a spender, or the row moved under the write.
-    SpenderHeld,
-    /// Withheld for an unread row that could hide a spender, or for
-    /// transactions that moved under the search twice: tried again later.
-    Unread,
-}
 
 /// Private helpers for the `MonitorStorage::un_fail` recovery path.
 impl StorageSqlx {
@@ -191,87 +179,13 @@ impl StorageSqlx {
         Ok(())
     }
 
-    /// Set an output of an unfailed transaction spendable, a provider having
-    /// answered it unspent, only when its row records no spender and no
-    /// transaction this store holds that is not failed spends it by its
-    /// bytes (`stored_spenders`), with none unread. The search runs on a
-    /// reader, outside the writer; inside one `BEGIN IMMEDIATE` the row is
-    /// read again (still not spendable, still no spender, its transaction
-    /// not `failed` while the provider was asked) and the store's
-    /// transactions must be as the search read them (the highest id and
-    /// the newest stamp), else the search runs once more and, moved again,
-    /// the output is left unspendable: a coin withheld, never a coin
-    /// offered on a guess. The withheld record `event_id` goes in the write
-    /// that opens the output. Answers whether the output was reopened, or
-    /// withheld for a spender held or for an unread row only (the case a
-    /// later pass tries again).
-    async fn reopen_output_if_unspent_here(
-        &self,
-        event_id: i64,
-        output_id: i64,
-        txid: &str,
-        vout: u32,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Reopen> {
-        for _ in 0..2 {
-            let mut reader = self.pool().acquire().await?;
-            let before = mark_of(&mut reader).await?;
-            let held = stored_spenders_of_output(&mut reader, output_id, txid, vout).await?;
-            drop(reader);
-            if !held.none_held() {
-                tracing::info!(
-                    "un_fail: output {}:{} is spent by {:?} this store holds ({} unread), left unspendable",
-                    txid,
-                    vout,
-                    held.spenders,
-                    held.unreadable
-                );
-                return Ok(if held.spenders.is_empty() {
-                    Reopen::Unread
-                } else {
-                    Reopen::SpenderHeld
-                });
-            }
-            let mut w = self.write_tx().await?;
-            if mark_of(&mut w).await? != before {
-                drop(w);
-                continue;
-            }
-            let reopened = sqlx::query(
-                "UPDATE outputs SET spendable = 1, updated_at = ? \
-                 WHERE output_id = ? AND spendable = 0 AND spent_by IS NULL \
-                   AND transaction_id IN \
-                       (SELECT transaction_id FROM transactions WHERE status <> 'failed')",
-            )
-            .bind(now)
-            .bind(output_id)
-            .execute(&mut *w)
-            .await?
-            .rows_affected()
-                == 1;
-            drop_withheld(&mut w, event_id).await?;
-            super::commit(w).await?;
-            return Ok(if reopened {
-                Reopen::Reopened
-            } else {
-                Reopen::SpenderHeld
-            });
-        }
-        tracing::warn!(
-            "un_fail: output {}:{}: the store's transactions moved under the search twice, left unspendable",
-            txid,
-            vout
-        );
-        Ok(Reopen::Unread)
-    }
-
     /// The outputs withheld (`stored_spenders::WITHHELD_EVENT` records),
     /// tried: those a recovery just recorded, and at each pass at most
     /// `WITHHELD_PER_PASS`, the longest untried leading. An output opens, and
     /// its record goes in the same write, when a provider answers it
     /// unspent, its row records no spender and no transaction this store
     /// holds that is not failed spends it by its bytes, with none unread
-    /// (`reopen_output_if_unspent_here`): a provider's unspent is a word
+    /// (`stored_spenders`, `open_if_unspent_here`): a provider's unspent is a word
     /// about the chain it sees, not about a spend this wallet made that is
     /// not mined or not yet seen there. A record is dropped, its output left
     /// as it is, once the output is spendable, records a spender, is gone or
@@ -322,13 +236,13 @@ impl StorageSqlx {
                 drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
                 continue;
             }
-            let held = stored_spenders_of_output(
-                &mut *self.pool().acquire().await?,
+            let output = ClosedOutput {
                 output_id,
-                &txid,
-                vout as u32,
-            )
-            .await?;
+                txid: &txid,
+                vout: vout as u32,
+                spent_by: None,
+            };
+            let held = self.stored_spenders_of(&output).await?;
             if !held.spenders.is_empty() {
                 drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
                 continue;
@@ -348,20 +262,16 @@ impl StorageSqlx {
             {
                 UtxoVerdict::UnspentHint => {
                     match self
-                        .reopen_output_if_unspent_here(
-                            *event_id,
-                            output_id,
-                            &txid,
-                            vout as u32,
-                            now,
-                        )
+                        .open_if_unspent_here(&output, Some(*event_id), now)
                         .await?
                     {
-                        Reopen::Reopened => opened += 1,
-                        Reopen::SpenderHeld => {
+                        Opening::Opened => opened += 1,
+                        // The record went in the opening's write.
+                        Opening::NotClosed => {}
+                        Opening::Held(held) if !held.spenders.is_empty() => {
                             drop_withheld(&mut *self.writer_conn().await?, *event_id).await?
                         }
-                        Reopen::Unread => {
+                        Opening::Held(_) | Opening::StoreMoved => {
                             renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?
                         }
                     }

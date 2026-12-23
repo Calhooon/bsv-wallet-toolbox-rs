@@ -15,7 +15,10 @@
 //! [`StorageSqlx::recheck_locked_inputs`] re-examines the due rows with
 //! the backoff of `crate::services::cadence` (the one place the cadence of
 //! this check is named) until the chain answers:
-//! in an unspent set, and the coin goes back to coin selection; spent on
+//! in an unspent set, and the coin goes back to coin selection, where no
+//! transaction this store holds that is not failed spends it
+//! (`stored_spenders`, the unfail task's rule; while one does the row waits
+//! on the backoff); spent on
 //! chain by proof (the spending transaction's bytes name the outpoint and
 //! its merkle path meets the header service's header), and it is left
 //! locked, terminal; a source this wallet retired as a phantom, and the row
@@ -31,6 +34,7 @@ use crate::services::WalletServices;
 
 use super::poisoned_chain::{utxo_verdict, UtxoVerdict};
 use super::storage_sqlx::StorageSqlx;
+use super::stored_spenders::{ClosedOutput, Opening};
 
 /// Migration `003_locked_input_checks` (additive, idempotent).
 pub const MIGRATION_003_LOCKED_INPUT_CHECKS_SQL: &str =
@@ -85,7 +89,9 @@ pub enum LockedInputVerdict {
     /// Two explorers agree it is not in the unspent set, or a spender is
     /// named without a proof: a hint, re-checked later with backoff.
     SpentHint,
-    /// The chain could not say: re-checked later with backoff.
+    /// The chain could not say, or a provider answered unspent while a
+    /// transaction this store holds spends the coin: re-checked later with
+    /// backoff.
     Unknown,
     /// The coin's source transaction is a phantom this wallet retired: the
     /// coin never existed, the row is dropped.
@@ -380,20 +386,26 @@ impl StorageSqlx {
             }
             let script = row.locking_script.as_deref().unwrap_or(&[]);
             let verdict = utxo_verdict(services, &source_txid, check.vout, script).await;
+            // A provider's unspent word returns the coin only where the store
+            // holds no spender of it.
+            let output = ClosedOutput {
+                output_id: row.output_id,
+                txid: &source_txid,
+                vout: check.vout,
+                spent_by: row.spent_by,
+            };
+            let returns = verdict.is_unspent_hint()
+                && if execute {
+                    self.open_if_unspent_here(&output, None, now).await? == Opening::Opened
+                } else {
+                    self.stored_spenders_of(&output).await?.none_held()
+                };
             match verdict {
-                UtxoVerdict::UnspentHint => {
+                UtxoVerdict::UnspentHint if returns => {
                     check.verdict = LockedInputVerdict::Restored;
                     report.restored += 1;
                     report.restored_sats += row.satoshis.max(0);
                     if execute {
-                        sqlx::query(
-                            "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? \
-                             WHERE output_id = ? AND spendable = 0",
-                        )
-                        .bind(now)
-                        .bind(row.output_id)
-                        .execute(&mut *self.writer_conn().await?)
-                        .await?;
                         self.drop_locked_input_check(row.output_id).await?;
                     }
                     tracing::warn!(
@@ -428,7 +440,9 @@ impl StorageSqlx {
                         "locked input: SPENT on chain, proven (the spender's bytes name it and its merkle path meets our headers), left locked (terminal)"
                     );
                 }
-                undecided @ (UtxoVerdict::SpentHint | UtxoVerdict::Unknown) => {
+                undecided @ (UtxoVerdict::SpentHint
+                | UtxoVerdict::Unknown
+                | UtxoVerdict::UnspentHint) => {
                     // A hint is never written as a spend: the input stays
                     // locked and is asked about again on the cadence.
                     let minutes = locked_input_backoff_minutes(check.attempts);

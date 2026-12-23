@@ -24,9 +24,10 @@ use bsv_wallet_toolbox_rs::services::{GetBeefResult, UtxoVerdict};
 use bsv_wallet_toolbox_rs::storage::PurgeParams;
 use bsv_wallet_toolbox_rs::{
     AuthId, BlockHeader, FiatCurrency, GetMerklePathResult, GetRawTxResult,
-    GetStatusForTxidsResult, GetUtxoStatusOutputFormat, GetUtxoStatusResult, MonitorStorage,
-    NLockTimeInput, PostBeefResult, Result as ToolboxResult, StorageSqlx, TxStatusDetail, Wallet,
-    WalletServices, WalletStorageManager, WalletStorageProvider, WalletStorageWriter,
+    GetStatusForTxidsResult, GetUtxoStatusOutputFormat, GetUtxoStatusResult, LockedInputVerdict,
+    Monitor, MonitorStorage, NLockTimeInput, PostBeefResult, Result as ToolboxResult, StorageSqlx,
+    TxStatusDetail, Wallet, WalletServices, WalletStorageManager, WalletStorageProvider,
+    WalletStorageWriter,
 };
 
 use common::{other_lock, paying_derived, payment, wallet_on_manager};
@@ -740,6 +741,8 @@ enum WhileAsked {
     NoAnswerComes { asked: tokio::sync::Notify },
     /// The store is written: `sql` runs on it.
     TheStoreMoves { store: StorageSqlx, sql: String },
+    /// Nothing: the hour of each ask is kept.
+    Kept(std::sync::Mutex<Vec<std::time::Instant>>),
 }
 
 /// `inner`'s answers, with [`WhileAsked`] at an ask about an output.
@@ -771,6 +774,7 @@ impl WalletServices for Interrupted {
                 std::future::pending::<()>().await;
             }
             WhileAsked::TheStoreMoves { store, sql } => run(store, sql).await,
+            WhileAsked::Kept(asks) => asks.lock().unwrap().push(std::time::Instant::now()),
         }
         self.inner.is_utxo(txid, vout, script).await
     }
@@ -974,6 +978,136 @@ fn nothing_known() -> MockWalletServices {
         .is_utxo_response(MockResponse::Success(true))
         .post_beef_success()
         .build()
+}
+
+/// A wallet whose action one failed with its input still marked spent by it,
+/// as a retire leaves it, and no request: `(store, the coin it holds, action
+/// one's txid)`.
+async fn a_failed_action_holds_its_input() -> (Arc<StorageSqlx>, String, String) {
+    let root = PrivateKey::random();
+    let s = store(A, &root.public_key().to_hex()).await;
+    let wallet = wallet_on(&root, &s).await;
+    receive(&wallet, &root).await;
+    let coin = create(&wallet, pay(1_000, &[RULE])).await.unwrap()[0].clone();
+    let one: String = ::sqlx::query_scalar(
+        "SELECT t.txid FROM transactions t JOIN outputs o ON o.spent_by = t.transaction_id",
+    )
+    .fetch_one(s.pool())
+    .await
+    .unwrap();
+    for sql in [
+        format!("UPDATE transactions SET status = 'failed' WHERE txid = '{one}'"),
+        format!("UPDATE outputs SET spendable = 0 WHERE txid = '{one}'"),
+        format!("DELETE FROM proven_tx_reqs WHERE txid = '{one}'"),
+    ] {
+        run(&s, &sql).await;
+    }
+    assert!(row(&s, &coin)
+        .await
+        .starts_with("spendable=0 spent_by=Some("));
+    (s, coin, one)
+}
+
+/// A transaction of the wallet's user, `status`, whose bytes spend
+/// `outpoint`; no output row names it as the spender. Its txid.
+async fn a_spender_by_bytes(s: &StorageSqlx, outpoint: &str, status: &str) -> String {
+    let (txid, vout) = outpoint.split_once('.').unwrap();
+    let mut tx = Transaction::new();
+    let mut input = bsv_rs::transaction::TransactionInput::new(
+        bsv_rs::Txid::from_hex(txid).unwrap(),
+        vout.parse().unwrap(),
+    );
+    input.unlocking_script = Some(bsv_rs::script::UnlockingScript::from_hex("00").unwrap());
+    tx.inputs_mut().push(input);
+    tx.outputs_mut()
+        .push(bsv_rs::transaction::TransactionOutput {
+            satoshis: Some(1),
+            locking_script: other_lock(),
+            change: false,
+        });
+    let spender = tx.id().to_string();
+    let now = chrono::Utc::now();
+    ::sqlx::query(
+        "INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, \
+         version, lock_time, is_outgoing, raw_tx, created_at, updated_at) \
+         VALUES ((SELECT MIN(user_id) FROM users), ?, ?, 'by-bytes', 'a spender', 0, 1, 0, 1, ?, ?, ?)",
+    )
+    .bind(&spender)
+    .bind(status)
+    .bind(tx.to_binary())
+    .bind(now)
+    .bind(now)
+    .execute(s.writer())
+    .await
+    .unwrap();
+    spender
+}
+
+/// A coin two transactions of the wallet spend: its row names the failed one,
+/// and the other, not failed, spends it by its bytes. A provider answers it
+/// unspent: the re-check, a dry run too, leaves it closed and keeps it on the
+/// back-off; once the other fails too, it comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_recheck_leaves_an_input_another_held_transaction_spends() {
+    let (s, coin, _) = a_failed_action_holds_its_input().await;
+    let before = row(&s, &coin).await;
+    let other = a_spender_by_bytes(&s, &coin, "unproven").await;
+    let services = nothing_known();
+    for execute in [false, true] {
+        let report = s
+            .recheck_locked_inputs(&services, 20, execute)
+            .await
+            .unwrap();
+        assert_eq!(row(&s, &coin).await, before);
+        assert_eq!((report.due, report.restored, report.unknown), (1, 0, 1));
+        assert_eq!(report.checks[0].verdict, LockedInputVerdict::Unknown);
+    }
+    assert_eq!(s.locked_inputs_pending().await.unwrap(), 1);
+
+    for sql in [
+        format!("UPDATE transactions SET status = 'failed' WHERE txid = '{other}'"),
+        "UPDATE locked_input_checks SET next_check_at = datetime('now', '-1 minute')".to_string(),
+    ] {
+        run(&s, &sql).await;
+    }
+    let report = s.recheck_locked_inputs(&services, 20, true).await.unwrap();
+    assert_eq!(report.restored, 1);
+    assert_eq!(row(&s, &coin).await, "spendable=1 spent_by=None");
+}
+
+/// The row of an output closed and spent by `txid`.
+async fn spent_by(s: &StorageSqlx, txid: &str) -> String {
+    let id: i64 = ::sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    format!("spendable=0 spent_by=Some({id})")
+}
+
+/// While the re-check asks a provider, the store moves: the coin's own
+/// transaction fails, or a transaction that spends it is recovered. The
+/// unspent answer opens nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_recheck_opens_nothing_when_the_store_moved_while_it_asked() {
+    for case in ["the source failed", "the holder was recovered"] {
+        let (s, coin, one) = a_failed_action_holds_its_input().await;
+        let before = row(&s, &coin).await;
+        let (txid, status) = match case {
+            "the source failed" => (coin.split_once('.').unwrap().0, "failed"),
+            _ => (one.as_str(), "unproven"),
+        };
+        let services = Interrupted {
+            inner: nothing_known(),
+            while_asked: WhileAsked::TheStoreMoves {
+                store: (*s).clone(),
+                sql: format!("UPDATE transactions SET status = '{status}' WHERE txid = '{txid}'"),
+            },
+        };
+        let report = s.recheck_locked_inputs(&services, 20, true).await.unwrap();
+        assert_eq!(report.restored, 0, "{case}");
+        assert_eq!(row(&s, &coin).await, before, "{case}");
+    }
 }
 
 /// The recovered transaction fails again while a provider is asked about its
