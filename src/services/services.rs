@@ -3338,6 +3338,10 @@ impl WalletServices for Services {
 mod rule_28_tests;
 
 #[cfg(test)]
+#[path = "whatsonchain_pace_tests.rs"]
+mod whatsonchain_pace_tests;
+
+#[cfg(test)]
 #[path = "three_explorer_tests.rs"]
 mod three_explorer_tests;
 

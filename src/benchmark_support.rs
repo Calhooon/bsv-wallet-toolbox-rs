@@ -41,7 +41,7 @@ pub fn local_explorer_services(
     Services::with_explorers(
         Chain::Main,
         options,
-        Arc::new(WhatsOnChain::with_base_url(Chain::Main, whatsonchain)),
+        Arc::new(WhatsOnChain::with_base_url(Chain::Main, whatsonchain).unpaced()),
         Arc::new(Bitails::with_base_url(Chain::Main, bitails)),
         Some(Arc::new(BananaBlocks::with_gate(
             bananablocks,

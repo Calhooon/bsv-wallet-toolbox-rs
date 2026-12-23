@@ -36,7 +36,8 @@
 //! - **When it ends.** A proven spend (terminal), an unspent hint (the
 //!   input is released), or the source retired as a phantom (dropped).
 //! - **How fast, within a pass.** [`STRANGER_SPEND_LOOKUP_PACE`] between
-//!   two outpoints, a courtesy to the explorers' public rate.
+//!   two outpoints, a courtesy to the explorers' public rate. The rate
+//!   itself is held where the requests leave (the provider's `RateGate`).
 //! - **Who starts a pass.** The `Monitor`'s unfail task, at most twenty
 //!   outpoints a pass, the longest due first, and a host that
 //!   calls `StorageSqlx::recheck_locked_inputs` itself, with its own limit;
@@ -60,7 +61,7 @@ pub const STRANGER_SPEND_RECHECK_FIRST_MINUTES: i64 = 1;
 pub const STRANGER_SPEND_RECHECK_CAP_MINUTES: i64 = 64;
 
 /// Pause between two outpoints of one pass.
-pub const STRANGER_SPEND_LOOKUP_PACE: Duration = Duration::from_millis(350);
+pub const STRANGER_SPEND_LOOKUP_PACE: Duration = Duration::from_millis(700);
 
 /// Minutes until the next re-check after `attempts` undecided ones: 1, 2,
 /// 4, 8, 16, 32, then [`STRANGER_SPEND_RECHECK_CAP_MINUTES`].

@@ -21,13 +21,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use bsv_rs::primitives::sha256;
 use tokio::time::sleep;
 
 use crate::lock_utils::{lock_read, lock_write};
 #[cfg(test)]
 use crate::services::providers::pace::Clock;
-use crate::services::providers::pace::RateGate;
+use crate::services::providers::pace::{shared_key, RateGate};
 use crate::services::traits::{
     query_value, validate_txid, BlockHeader, BsvExchangeRate, GetMerklePathResult, GetRawTxResult,
     GetStatusForTxidsResult, GetUtxoStatusOutputFormat, GetUtxoStatusResult, PostBeefResult,
@@ -47,6 +46,9 @@ pub const WOC_TESTNET_URL: &str = "https://api.whatsonchain.com/v1/bsv/test";
 /// How long a 429 without a Retry-After closes the WhatsOnChain rung: the
 /// free tier's budget is 3 requests a second.
 const WOC_DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// The requests a second WhatsOnChain serves a caller with no API key.
+const WOC_KEYLESS_PER_SECOND: usize = 3;
 
 /// The header WhatsOnChain reads an API key from (its docs; the overlay's
 /// production reads send it). `Authorization` is sent as well, as before.
@@ -118,27 +120,35 @@ impl WhatsOnChain {
             http_client::TX_ANSWER_MAX_BYTES,
         )?;
 
-        // One gate per host and key in the process: a key is its own
-        // budget, so the key's fingerprint (never the key) is in the name.
-        let gate_key = match config.api_key.as_deref().filter(|k| !k.is_empty()) {
-            Some(key) => format!(
-                "WhatsOnChain {base_url} key:{}",
-                hex::encode(&sha256(key.as_bytes())[..8])
-            ),
-            None => format!("WhatsOnChain {base_url}"),
-        };
+        let gate = Self::shared_gate(&base_url, config.api_key.as_deref());
         Ok(Self {
             client,
             base_url,
             chain,
             api_key: config.api_key,
             exchange_rate: RwLock::new(None),
-            gate: RateGate::shared(&gate_key, Self::gate),
+            gate,
         })
     }
 
-    fn gate() -> RateGate {
-        RateGate::new("WhatsOnChain", WOC_DEFAULT_RETRY_AFTER)
+    /// A gate of its own. With no API key it gives the requests turns, three
+    /// a second; a key's rate is its plan's, which this crate does not know,
+    /// so a keyed gate only closes on a 429.
+    fn gate(api_key: Option<&str>) -> RateGate {
+        let gate = RateGate::new("WhatsOnChain", WOC_DEFAULT_RETRY_AFTER);
+        match api_key {
+            Some(key) if !key.is_empty() => gate,
+            _ => gate.with_per_second(WOC_KEYLESS_PER_SECOND),
+        }
+    }
+
+    /// The process's gate for a base and key: a key is its own budget. Every
+    /// request this crate sends WhatsOnChain passes it, the provider's and
+    /// the break-glass root read's (`fallback_chain_tracker`).
+    pub(crate) fn shared_gate(base_url: &str, api_key: Option<&str>) -> Arc<RateGate> {
+        RateGate::shared(&shared_key("WhatsOnChain", base_url, api_key), || {
+            Self::gate(api_key)
+        })
     }
 
     /// The gate this provider's requests pass (the process's for its base
@@ -170,14 +180,21 @@ impl WhatsOnChain {
         // by their URL would carry one test's 429 into the next.
         let mut woc = Self::new(chain, config).expect("client");
         woc.base_url = base_url.trim_end_matches('/').to_string();
-        woc.gate = Arc::new(Self::gate());
+        woc.gate = Arc::new(Self::gate(woc.api_key.as_deref()));
         woc
+    }
+
+    /// This fixture provider with no pace, for a bench of the ladders.
+    #[cfg(feature = "bench-support")]
+    pub(crate) fn unpaced(mut self) -> Self {
+        self.gate = Arc::new(RateGate::new("WhatsOnChain", WOC_DEFAULT_RETRY_AFTER));
+        self
     }
 
     /// This test provider with a gate of its own reading now from `clock`.
     #[cfg(test)]
     pub(crate) fn with_clock(mut self, clock: Clock) -> Self {
-        self.gate = Arc::new(Self::gate().with_clock(clock));
+        self.gate = Arc::new(Self::gate(self.api_key.as_deref()).with_clock(clock));
         self
     }
 
@@ -201,13 +218,13 @@ impl WhatsOnChain {
         headers
     }
 
-    /// One GET through the rate gate. A 429 is not slept on: it is
+    /// One GET through the rate gate, in its turn. A 429 is not slept on: it is
     /// [`Error::RateLimited`] at once, carrying its Retry-After, and the
     /// rung is skipped without a request until that passes, so the ladder
     /// moves to the next explorer (the owner's word of 2026-10-22,
     /// bsv-wallet-cli#50). Before 0.12.0 this slept 2 s and retried twice.
     async fn get_once(&self, url: &str) -> Result<http_client::Response> {
-        self.gate.admit()?;
+        self.gate.turn().await?;
         let response = self
             .client
             .get(url)
@@ -400,7 +417,7 @@ impl WhatsOnChain {
             block_height: None,
             notes: vec![make_note("postRawTxRateLimited")],
         };
-        if let Err(e) = self.gate.admit() {
+        if let Err(e) = self.gate.turn().await {
             return Ok(rate_limited(e));
         }
 
@@ -863,7 +880,7 @@ impl WhatsOnChain {
     /// non-success status or a body that is not the status list is a fault.
     async fn status_chunk(&self, url: &str, chunk: &[String]) -> Result<Vec<WocTxStatus>> {
         let body = serde_json::json!({ "txids": chunk });
-        self.gate.admit()?;
+        self.gate.turn().await?;
         let response = self
             .client
             .post(url)

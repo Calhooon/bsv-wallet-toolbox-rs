@@ -111,7 +111,7 @@ fn the_cadence_is_named_in_one_place_in_the_rules_words() {
 fn the_cadence_is_one_to_sixty_four_minutes_doubling() {
     assert_eq!(STRANGER_SPEND_RECHECK_FIRST_MINUTES, 1);
     assert_eq!(STRANGER_SPEND_RECHECK_CAP_MINUTES, 64);
-    assert_eq!(STRANGER_SPEND_LOOKUP_PACE.as_millis(), 350);
+    assert_eq!(STRANGER_SPEND_LOOKUP_PACE.as_millis(), 700);
     let minutes: Vec<i64> = (0..=9).map(stranger_spend_recheck_minutes).collect();
     assert_eq!(minutes, vec![1, 1, 2, 4, 8, 16, 32, 64, 64, 64]);
     // The names 0.5.0 exported are the same numbers, defined here; the

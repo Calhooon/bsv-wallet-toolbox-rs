@@ -12,11 +12,6 @@ use crate::storage::sqlx::stored_spenders::{
 /// transaction one broadcaster refused (Calgooon/zanaadu-v2#357).
 const MEMORY_EVIDENCE_MAX_AGE_SECS: i64 = 2 * 60 * 60;
 
-/// The pause between two withheld outputs' asks: an ask about an unspent
-/// output is two WhatsOnChain requests (its unspent set, the outpoint's
-/// spender), so two lookup paces keep them under its three a second.
-const WITHHELD_ASK_PACE: std::time::Duration = STRANGER_SPEND_LOOKUP_PACE.saturating_mul(2);
-
 /// The most locked inputs one pass re-checks, of those due.
 const LOCKED_INPUTS_PER_PASS: usize = 20;
 
@@ -187,7 +182,7 @@ impl StorageSqlx {
     /// leave the event out), so a record ends only so, and an error here (a
     /// store busy) leaves it for the next pass. The store's reads come
     /// before the provider: one is asked only when the store holds no
-    /// spender and no unread row, `WITHHELD_ASK_PACE` after the ask before
+    /// spender and no unread row, `STRANGER_SPEND_LOOKUP_PACE` after the ask before
     /// it. Answers whether a provider was asked.
     async fn try_withheld_outputs(
         &self,
@@ -238,7 +233,7 @@ impl StorageSqlx {
                 continue;
             }
             if asked {
-                tokio::time::sleep(WITHHELD_ASK_PACE).await;
+                tokio::time::sleep(STRANGER_SPEND_LOOKUP_PACE).await;
             }
             asked = true;
             let script: Option<Vec<u8>> = row.get("locking_script");
@@ -320,7 +315,7 @@ impl StorageSqlx {
 
     /// A pass's asks about closed coins, all of them: at most
     /// `WITHHELD_PER_PASS` withheld outputs, those this pass recorded
-    /// included, `WITHHELD_ASK_PACE` apart, then at most
+    /// included, `STRANGER_SPEND_LOOKUP_PACE` apart, then at most
     /// `LOCKED_INPUTS_PER_PASS` locked inputs due by their own
     /// back-off, at the re-check's pace (`locked_inputs`). An error in one
     /// leaves the other its turn. A store with no services set has no one to
@@ -336,7 +331,7 @@ impl StorageSqlx {
             .try_withheld_outputs(services.as_ref(), &withheld, now)
             .await;
         if !matches!(tried, Ok(false)) {
-            tokio::time::sleep(WITHHELD_ASK_PACE).await;
+            tokio::time::sleep(STRANGER_SPEND_LOOKUP_PACE).await;
         }
         let rechecked = self
             .recheck_locked_inputs(services.as_ref(), LOCKED_INPUTS_PER_PASS, true)

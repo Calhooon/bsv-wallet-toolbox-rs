@@ -2,7 +2,7 @@
 //! 2026-10-22, bsv-wallet-cli#50): each chain scanner has its own rate
 //! limits, so when one fails the ladder goes to the next.
 //!
-//! A provider never sleeps on a rate limit. A 429 is a fault returned at
+//! A provider never sleeps on a 429. A 429 is a fault returned at
 //! once ([`Error::RateLimited`], carrying the Retry-After seconds) and the
 //! rung is closed until Retry-After passes: a call inside that window is
 //! the same fault without a request. A provider with a published request
@@ -10,6 +10,13 @@
 //! the first minute and 30 a minute sustained, under BananaBlocks' 80) also
 //! paces itself with a token bucket, and a call with no token left is that
 //! fault too.
+//!
+//! WhatsOnChain with no API key serves three requests a second. Its gate
+//! gives each request a turn ([`RateGate::turn`]): at most three leave in any
+//! [`PACE_WINDOW`], in the order they came, and a call beyond them waits for
+//! its turn, since the wait is a second or so and the answer worth it. A
+//! call whose turn is more than [`MAX_TURN_WAIT`] away is the rate-limit
+//! fault at once, so the ladder goes to the next explorer.
 //!
 //! A gate is the process's, not a `Services`'s: [`RateGate::shared`] hands
 //! every provider built for one host (one base URL, one key) the same gate,
@@ -23,7 +30,7 @@
 //! of wall clock when the host sends no Retry-After, and a slow runner can
 //! spend that second between two calls (bsv-wallet-toolbox-rs#53).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -35,6 +42,14 @@ use crate::{Error, Result};
 /// The longest a Retry-After closes a rung: a larger or garbled value from
 /// the host is held to this.
 pub const MAX_RETRY_AFTER_SECS: u64 = 600;
+
+/// The span a gate's turns are counted over: one second, and a tenth for the
+/// spread between when two requests leave and when they arrive.
+const PACE_WINDOW: Duration = Duration::from_millis(1100);
+
+/// The longest a call waits for its turn; one whose turn is further away is
+/// the rate-limit fault at once.
+pub(crate) const MAX_TURN_WAIT: Duration = Duration::from_secs(3);
 
 /// The process's gates, one per host key (see [`RateGate::shared`]).
 static GATES: LazyLock<Mutex<HashMap<String, Arc<RateGate>>>> =
@@ -112,6 +127,35 @@ impl TokenBucket {
     }
 }
 
+/// Turns: at most `each` requests in any [`PACE_WINDOW`], first come first
+/// served.
+#[derive(Debug)]
+struct Turns {
+    each: usize,
+    /// When the last `each` turns were given for, oldest first.
+    given: VecDeque<Instant>,
+}
+
+impl Turns {
+    /// Take the next turn and say how long until it comes, or, where that is
+    /// longer than [`MAX_TURN_WAIT`], take none and say how long it was.
+    fn take(&mut self, now: Instant) -> std::result::Result<Duration, Duration> {
+        let turn = match self.given.front() {
+            Some(first) if self.given.len() == self.each => now.max(*first + PACE_WINDOW),
+            _ => now,
+        };
+        let wait = turn.saturating_duration_since(now);
+        if wait > MAX_TURN_WAIT {
+            return Err(wait);
+        }
+        if self.given.len() == self.each {
+            self.given.pop_front();
+        }
+        self.given.push_back(turn);
+        Ok(wait)
+    }
+}
+
 /// One provider's gate: the Retry-After window and the optional pace.
 #[derive(Debug)]
 pub struct RateGate {
@@ -119,6 +163,7 @@ pub struct RateGate {
     default_retry_after: Duration,
     blocked_until: Mutex<Option<Instant>>,
     bucket: Option<Mutex<TokenBucket>>,
+    turns: Option<Mutex<Turns>>,
     clock: Clock,
 }
 
@@ -131,17 +176,20 @@ impl RateGate {
             default_retry_after,
             blocked_until: Mutex::new(None),
             bucket: None,
+            turns: None,
             clock: Clock::default(),
         }
     }
 
-    /// The gate reading now from `clock` instead of the wall clock.
+    /// The gate reading now from `clock` instead of the wall clock. It gives
+    /// no turns: no wait passes on a clock held still.
     #[cfg(test)]
     pub(crate) fn with_clock(mut self, clock: Clock) -> Self {
         if let Some(bucket) = &self.bucket {
             lock(bucket).last = clock.now();
         }
         self.clock = clock;
+        self.turns = None;
         self
     }
 
@@ -167,18 +215,51 @@ impl RateGate {
         self
     }
 
+    /// Give the provider's requests turns, at most `each` a second.
+    pub(crate) fn with_per_second(mut self, each: usize) -> Self {
+        self.turns = Some(Mutex::new(Turns {
+            each: each.max(1),
+            given: VecDeque::new(),
+        }));
+        self
+    }
+
+    /// Before a request: [`RateGate::admit`], then the wait for the call's
+    /// turn where the gate gives turns. A 429 that closed the rung meanwhile
+    /// is the fault, without a request.
+    pub(crate) async fn turn(&self) -> Result<()> {
+        self.admit()?;
+        let Some(turns) = &self.turns else {
+            return Ok(());
+        };
+        let wait = lock(turns)
+            .take(self.clock.now())
+            .map_err(|wait| self.limited(wait))?;
+        if wait.is_zero() {
+            return Ok(());
+        }
+        tokio::time::sleep(wait).await;
+        self.open_at(self.clock.now())
+    }
+
     /// Before a request: inside a Retry-After window, or with no token
     /// left, the call is [`Error::RateLimited`] and no request is made.
     pub fn admit(&self) -> Result<()> {
         self.admit_at(self.clock.now())
     }
 
-    fn admit_at(&self, now: Instant) -> Result<()> {
+    /// Whether the rung is open: no Retry-After window holds it closed.
+    fn open_at(&self, now: Instant) -> Result<()> {
         if let Some(until) = *lock(&self.blocked_until) {
             if now < until {
                 return Err(self.limited(until - now));
             }
         }
+        Ok(())
+    }
+
+    fn admit_at(&self, now: Instant) -> Result<()> {
+        self.open_at(now)?;
         if let Some(bucket) = &self.bucket {
             if let Err(wait) = lock(bucket).take(now) {
                 return Err(self.limited(wait));
@@ -379,6 +460,51 @@ mod tests {
         }
         // And it is not starved: about a minute's budget per minute.
         assert!(admitted.len() >= 30 + 85, "{}", admitted.len());
+    }
+
+    /// Asked every 10 ms for ten seconds, three a second: no second holds a
+    /// fourth turn, no wait is longer than the bound, a turn too far away
+    /// takes none, and the turns come at the window's rate.
+    #[test]
+    fn turns_are_three_a_window_and_a_far_one_is_refused() {
+        let start = Instant::now();
+        let mut turns = Turns {
+            each: 3,
+            given: VecDeque::new(),
+        };
+        let (mut given, mut refused) = (Vec::new(), 0);
+        for tick in 0..1000u64 {
+            let now = start + Duration::from_millis(tick * 10);
+            match turns.take(now) {
+                Ok(wait) => {
+                    assert!(wait <= MAX_TURN_WAIT);
+                    given.push(now + wait);
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(given.windows(4).all(|w| w[3] - w[0] >= PACE_WINDOW));
+        assert!(given.is_sorted());
+        assert!(refused > 0);
+        // Ten seconds and the longest wait, three a window.
+        assert!((33..=39).contains(&given.len()), "{}", given.len());
+    }
+
+    /// A call waiting for its turn when a 429 closes the rung is the fault.
+    #[tokio::test]
+    async fn a_429_met_while_waiting_for_a_turn_is_the_fault() {
+        let gate = Arc::new(RateGate::new("Test", Duration::from_secs(60)).with_per_second(1));
+        gate.turn().await.unwrap();
+        let waiting = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.turn().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        gate.close(&HeaderMap::new());
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Err(Error::RateLimited { .. })
+        ));
     }
 
     #[test]

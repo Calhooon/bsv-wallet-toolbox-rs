@@ -223,6 +223,11 @@ impl FallbackChainTracker {
     /// for the merkle root at a height only when the header service, which
     /// holds it, gave no answer. Its word alone is never a verified root.
     async fn woc_root_for_height(&self, woc_base_url: &str, height: u32) -> Result<String, String> {
+        // No key is sent, so the turn is the keyless gate's.
+        super::WhatsOnChain::shared_gate(woc_base_url, None)
+            .turn()
+            .await
+            .map_err(|e| e.to_string())?;
         let url = format!("{}/block/height/{}", woc_base_url, height);
         let response = self
             .client

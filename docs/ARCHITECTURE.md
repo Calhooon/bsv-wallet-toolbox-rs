@@ -467,14 +467,18 @@ two unspent answers. `is_utxo_with_spender` returns the bound name beside the
 verdict (`BoundSpender { txid, confirmed }`).
 
 **The `RateGate` and its clock** (`src/services/providers/pace.rs`). A provider
-never sleeps on a rate limit. A 429 is `Error::RateLimited` at once, carrying
+never sleeps on a 429. It is `Error::RateLimited` at once, carrying
 the Retry-After seconds (delta-seconds or an HTTP date; the provider's default
 when absent: one second for WhatsOnChain and Bitails, sixty for BananaBlocks;
 held to `MAX_RETRY_AFTER_SECS`, 600), and the rung is closed until it passes: a
 call inside the window is the same fault without a request. BananaBlocks also
 paces itself with a token bucket (`BANANABLOCKS_PER_MINUTE`, 60: a burst of 30
 refilled at 0.5 a second, so 60 in the opening minute and 30 a minute
-sustained); an empty bucket is the fault too. A gate is the process's, not a
+sustained); an empty bucket is the fault too. WhatsOnChain with no API key
+sends at most three requests a second: its gate gives each its turn
+(`RateGate::turn`, three in any 1.1 s, first come first served), a call waits
+for its turn up to three seconds, and one further away is the fault at once,
+without a request; a keyed provider has no pace. A gate is the process's, not a
 `Services`'s: `RateGate::shared` hands every provider built for one host key
 the same gate, so several `Services` in one process spend one budget and a 429
 one of them met closes the rung for all. The gate reads now from its `Clock`:
@@ -551,6 +555,7 @@ proof checked against our headers writes `doubleSpend`.
 | a proven spend answers its spender confirmed | `storage.md section 2 S3` | `a_proven_spend_answers_its_spender_confirmed` |
 | a header-service fault names the bound spender unconfirmed | `tracker.md section 2` (fail closed) | `a_header_service_fault_names_the_bound_spender_unconfirmed` |
 | no site names an explorer's unspent as a verdict | `wallet.md section 2` | `no_site_names_an_explorers_unspent_as_a_verdict` (`--test rule_28_unspent_hint_tests`) |
+| WhatsOnChain gets at most three keyless requests in any one second, a pass of the unfail task and a door's own read together | (no charter; #927) | `a_pass_sends_whatsonchain_at_most_three_requests_a_second` |
 | a 429 closes the rung for its Retry-After and is the fault returned | `wallet.md section 4` (the re-ask is the tracker's, never a sleep) | `a_429_closes_the_rung_for_its_retry_after` |
 | a 429 without Retry-After uses the default; huge values are held | `wallet.md section 4` | `a_429_without_retry_after_uses_the_default_and_huge_values_are_held` |
 | a 429 is a fault at once and the rung is skipped until Retry-After | `wallet.md section 4` | `a_429_is_a_fault_at_once_and_the_rung_is_skipped_until_retry_after` |
