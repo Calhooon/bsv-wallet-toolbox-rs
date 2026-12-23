@@ -151,6 +151,12 @@ pub async fn internalize_action_internal(
     // NOTE: This uses its own connection (known limitation).
     let change_basket = storage.find_or_create_default_basket(user_id).await?;
 
+    // The proof of a transaction this store holds as `failed` is kept before
+    // the merge is judged: mined, it is `completed` and merges as any other.
+    if let Some(ref vb) = validated_bump {
+        keep_proof_of_failed(storage, &txid, &raw_tx, vb).await?;
+    }
+
     // Begin a SQL transaction to ensure atomicity of all subsequent DB operations.
     // If any step fails or the function returns early, sqlx will auto-rollback on drop.
     let mut tx = storage.write_tx().await?;
@@ -822,7 +828,9 @@ fn parse_transaction_status(status: &str) -> TransactionStatus {
 /// Validates that a pre-existing transaction may be merged into.
 ///
 /// TS parity: wallet-toolbox storage/methods/internalizeAction.ts:327-332 —
-/// statuses outside completed/unproven/sending/nosend are rejected.
+/// statuses outside completed/unproven/sending/nosend are rejected. A
+/// `failed` transaction whose checked proof the call brings no longer reads
+/// `failed` here (`keep_proof_of_failed`), where the reference refuses it.
 fn validate_merge_status(status: &TransactionStatus) -> Result<()> {
     match status {
         TransactionStatus::Completed
@@ -1185,6 +1193,44 @@ async fn insert_proven_tx_from_bump(
             );
             Ok(None)
         }
+    }
+}
+
+/// A checked proof of a `txid` this store holds a `failed` row of (any
+/// user's), kept in a write of its own: the proof row, and the request and
+/// every row of the txid completed on it (`proof_completion`), its outputs
+/// left to the unfail task. The proof stays kept when the call that brought
+/// it is then refused. Nothing is written with no `failed` row, nor for a
+/// proof the LAG gate defers: the merge is then refused, and the unfail
+/// task asks for the proof again.
+async fn keep_proof_of_failed(
+    storage: &StorageSqlx,
+    txid: &str,
+    raw_tx: &[u8],
+    vb: &ValidatedBump,
+) -> Result<()> {
+    const HELD_AS_FAILED: &str =
+        "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ? AND status = 'failed')";
+    let failed: bool = sqlx::query_scalar(HELD_AS_FAILED)
+        .bind(txid)
+        .fetch_one(storage.pool())
+        .await?;
+    if !failed {
+        return Ok(());
+    }
+    let mut tx = storage.write_tx().await?;
+    let kept = match insert_proven_tx_from_bump(&mut tx, txid, raw_tx, vb).await? {
+        Some(proven_tx_id) => {
+            super::proof_completion::complete_txid_on(&mut tx, txid, proven_tx_id, Utc::now())
+                .await?
+        }
+        None => false,
+    };
+    if kept {
+        super::storage_sqlx::commit(tx).await
+    } else {
+        tx.rollback().await?;
+        Ok(())
     }
 }
 

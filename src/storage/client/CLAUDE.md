@@ -172,7 +172,8 @@ StorageClient<W: WalletInterface>
 ├── next_id: AtomicU64                # Request ID counter
 ├── settings: Arc<RwLock<...>>        # Cached TableSettings
 ├── use_auth: bool                     # Enable/disable BRC-104 auth
-└── server_identity_key: Arc<RwLock<..>> # Cached server identity key
+├── server_identity_key: Arc<RwLock<..>> # Cached server identity key
+└── no_send_asks: Mutex<HashMap<..>>  # When the no-sends task last asked, by txid (10,000 at most); never sent
 ```
 
 ### Trait Implementation Hierarchy
@@ -227,6 +228,7 @@ The client calls these remote methods via `rpc_call()`:
 | `getSyncChunk` | Sync | Get sync data chunk |
 | `processSyncChunk` | Sync | Apply sync data chunk |
 | `synchronizeTransactionStatuses` | Monitor | Synchronize tx statuses across storages |
+| `ingestPushProof` | Monitor | Hand the server a proof to check and store |
 | `sendWaitingTransactions` | Monitor | Send transactions waiting to be broadcast |
 | `abortAbandoned` | Monitor | Abort transactions abandoned beyond timeout |
 | `unFail` | Monitor | Reset failed transactions for retry |

@@ -22,7 +22,7 @@ The monitor module provides a daemon-based task scheduler for running recurring 
 │  Core Tasks     │  Extended Tasks │  Maintenance Tasks          │
 ├─────────────────┼─────────────────┼─────────────────────────────┤
 │ CheckForProofs  │ CheckNoSends    │ Purge (1 hour)              │
-│   (1 min)       │   (24 hours)    │ ReviewStatus (15 min)       │
+│   (1 min)       │   (1 min)       │ ReviewStatus (15 min)       │
 │ SendWaiting     │ NewHeader       │ MonitorCallHistory (12 min) │
 │   (5 min)       │   (1 min)       │ SyncWhenIdle (1 min)        │
 │ FailAbandoned   │ Reorg           │                             │
@@ -172,7 +172,7 @@ pub struct TasksConfig {
     pub clock: TaskConfig,                // Default: 1 sec, starts immediately
     pub new_header: TaskConfig,           // Default: 1 min, not immediate
     pub reorg: TaskConfig,                // Default: 1 min, not immediate
-    pub check_no_sends: TaskConfig,       // Default: 24 hours, not immediate
+    pub check_no_sends: TaskConfig,       // Default: 1 min, not immediate
     pub review_status: TaskConfig,        // Default: 15 min, not immediate
     pub purge: TaskConfig,                // Default: 1 hour, not immediate
     pub monitor_call_history: TaskConfig, // Default: 12 min, not immediate
@@ -356,9 +356,10 @@ Recovers transactions that were incorrectly marked as failed.
 **Workflow:**
 1. Query proven_tx_reqs with 'unfail' status
 2. For each transaction, check if it has a merkle path on chain
-3. If proof found: update status to 'unmined', restore UTXOs
-4. If not found: mark as 'invalid'
-5. Re-check the inputs a failed transaction still holds, each on its own 1 to 64 minute back-off; one a provider answers unspent, and nothing the store holds spends, is spendable again
+3. If proof found: keep it, checked against the store's own headers, the transaction 'completed'; one that cannot be stored now (above the proof gate) sets 'unmined' and the proofs task goes on
+4. If not found: mark as 'invalid'; an 'invalid' or 'doubleSpend' request of a failed transaction is asked about again hourly, then daily
+5. Ask about the outputs a recovered or proven transaction holds closed, at most 20 a pass: each opens once a provider answers it unspent
+6. Re-check the inputs a failed transaction still holds, each on its own 1 to 64 minute back-off; one a provider answers unspent, and nothing the store holds spends, is spendable again
 
 ### Extended Tasks
 
@@ -405,16 +406,12 @@ Retrieves proofs for 'nosend' transactions (not broadcast by wallet but may be m
 
 | Property | Value |
 |----------|-------|
-| Default interval | 24 hours |
-| Storage queries | `find_proven_tx_reqs` with status: nosend |
-| Service calls | `get_merkle_path()` for each txid |
-| State | `check_now: AtomicBool` flag for immediate trigger |
+| Default interval | 1 minute, the look for a new block |
+| Storage calls | `find_proven_tx_reqs` with status: nosend, 100 at a time; `ingest_push_proof`; `note_no_send_ask` |
+| Service calls | `get_merkle_path()` for each request due, at the provider's own pace |
+| State | the processed height, shared with `NewHeaderTask`; each request's last ask, on the request |
 
-**Workflow:**
-1. Query proven_tx_reqs with 'nosend' status
-2. For each transaction, check if it has been mined externally
-3. If proof found, update status accordingly
-4. Continue on errors, collecting them in result
+**Workflow:** see `tasks/CLAUDE.md`.
 
 #### ReorgTask
 
@@ -623,7 +620,7 @@ for (task_type, result) in results {
 | monitor_call_history | 12 minutes | No |
 | review_status | 15 minutes | No |
 | purge | 1 hour | No |
-| check_no_sends | 24 hours | No |
+| check_no_sends | 1 minute (at each block, those due by their age) | No |
 
 ## Dependencies
 
@@ -688,6 +685,7 @@ This allows the monitor to continue operating even when individual transactions 
 
 Some tasks coordinate via shared flags:
 - `NewHeaderTask.new_header_received` - Signals proof checking tasks that new blocks arrived
+- `NewHeaderTask::processed_height()` - The processed block's height, at which `CheckNoSendsTask` makes a pass
 - `PurgeTask.check_now` / `ReviewStatusTask.check_now` / `CheckNoSendsTask.check_now` - Allow external triggering
 
 ## Related Documentation

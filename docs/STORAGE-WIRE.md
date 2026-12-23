@@ -95,6 +95,7 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `getSyncChunk` | `[SyncArgs]` | same core C849-884, optional transfer fields | same I596-660 | `SyncChunk`; Y1, entity groups |
 | `processSyncChunk` | `[SyncArgs,SyncChunk]` | same C825-840, binary conversion per `syncChunkBinary.ts` | same I687-723, S1061-1065 | `{done:F,maxUpdated_at:D?,updates:N,inserts:N,error:O?}`; Y2-Y3 and entity groups |
 | `synchronizeTransactionStatuses` | `[]` | absent | absent | `{txid:H,status:S,blockHeight:N?,blockHash:H?,merkleRoot:H?,merklePath:A?}[]`; toolbox-only |
+| `ingestPushProof` | `[txid:H,merklePath:A,blockHeight:N,blockHash:H]` | absent | absent | one of `{ingested:{txid:H,status:S,blockHeight:N?,blockHash:H?,merkleRoot:H?,merklePath:A?}}`, `{invalidMerkleRoot:{computedRoot:H}}`, `{deferredAboveProcessedHeight:{blockHeight:N,processedHeight:N}}`, `{invalidProof:S}`, `{trackerError:S}`, `"trackerUnavailable"`, or null; toolbox-only |
 | `sendWaitingTransactions` | `[minTransactionAge:N milliseconds]` | absent | absent | `ProcessResult?`; toolbox-only |
 | `abortAbandoned` | `[timeout:N milliseconds]` | absent | absent | null; toolbox-only |
 | `unFail` | `[]` | absent | absent | null; toolbox-only |

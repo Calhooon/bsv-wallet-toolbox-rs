@@ -1,8 +1,9 @@
 use super::{
-    FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, UtxoVerdict, WalletServices,
-    WalletStorageReader,
+    FindProvenTxReqsArgs, ProofIngestOutcome, ProvenTxReqStatus, Result, Row, StorageSqlx,
+    UtxoVerdict, WalletServices, WalletStorageReader,
 };
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
+use crate::services::GetMerklePathResult;
 use crate::storage::sqlx::stored_spenders::{
     drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_to_try,
     ClosedOutput, Opening, StoredSpenders,
@@ -68,21 +69,13 @@ impl StorageSqlx {
     /// (`get_status_for_txids`, a `known` / `mined` answer under its merge
     /// rule). Always: every broadcaster's own status read
     /// (`get_broadcaster_statuses`, `seen` / `mined` only; a broadcaster's
-    /// "accepted" is not the network's word). `ask_proof`: a merkle path,
-    /// which `Services` serves only after the chain tracker accepted its
-    /// root. A source that cannot answer is no evidence either way.
-    ///
-    /// The path read here speaks of a TXID alone and makes nothing proven:
-    /// it lifts a failed row to `unproven` (a take), no proof row is
-    /// written. A proof row comes only through the funnel
-    /// (`store_validated_proof_on`), which binds the bytes
-    /// (`crate::proof_leaf`).
+    /// "accepted" is not the network's word). A source that cannot answer
+    /// is no evidence either way.
     pub(super) async fn network_holds(
         services: &dyn WalletServices,
         txid: &str,
         refusing: Option<&str>,
         ask_status: bool,
-        ask_proof: bool,
     ) -> Option<String> {
         let txids = [txid.to_string()];
         if ask_status {
@@ -101,14 +94,39 @@ impl StorageSqlx {
                 return Some(format!("{} {}", provider, status.as_str()));
             }
         }
-        if ask_proof {
-            if let Ok(result) = services.get_merkle_path(txid, false).await {
-                if result.merkle_path.is_some() {
-                    return Some("a merkle path the chain tracker accepted".to_string());
-                }
-            }
-        }
         None
+    }
+
+    /// The path a provider answered for `txid`, kept: through the one road
+    /// of a proof (`ingest_merkle_proof`), which checks its root against
+    /// this store's own headers and completes the transaction. A verdict on
+    /// record that refuses a take refuses no proof. `None`: no path was
+    /// answered. `Some(false)`: one was, not stored now (above the proof
+    /// gate, no header source answering, or refused); it is then a word
+    /// that the network holds the transaction, no more.
+    async fn keep_found_proof(
+        &self,
+        txid: &str,
+        found: &GetMerklePathResult,
+    ) -> Result<Option<bool>> {
+        let Some(path) = found.merkle_path.as_deref() else {
+            return Ok(None);
+        };
+        let Ok(bytes) = hex::decode(path) else {
+            return Ok(Some(false));
+        };
+        let Ok(parsed) = bsv_rs::transaction::MerklePath::from_binary(&bytes) else {
+            return Ok(Some(false));
+        };
+        let block_hash = found.header.as_ref().map_or("", |h| h.hash.as_str());
+        let outcome = self
+            .ingest_merkle_proof(txid, &bytes, parsed.block_height, block_hash, None)
+            .await?;
+        if matches!(outcome, ProofIngestOutcome::Ingested(_)) {
+            return Ok(Some(true));
+        }
+        tracing::info!(txid = %txid, outcome = ?outcome, "un_fail: the proof found is not stored now");
+        Ok(Some(false))
     }
 
     /// Restore a false-failed transaction whose chain evidence says it is
@@ -120,7 +138,9 @@ impl StorageSqlx {
     /// tries the recorded outputs after its recoveries
     /// (`return_closed_coins`).
     /// Shared by the Phase A canary and Phase B explicit-'unfail' requests.
-    async fn recover_false_failed_req(&self, req_id: i64, txid: &str) -> Result<()> {
+    /// Answers whether it was applied: a take is refused beside a
+    /// competitor's checked proof or a verdict on record.
+    async fn recover_false_failed_req(&self, req_id: i64, txid: &str) -> Result<bool> {
         // The chain evidence that recovered it, through the one write that
         // applies a take (`competitor_proof::apply_take_on`, the rows rule
         // that lifts `failed`; 'completed' rows never move backward), the
@@ -143,7 +163,7 @@ impl StorageSqlx {
         .await?;
         if !applied.applied() {
             super::commit(tx).await?;
-            return Ok(());
+            return Ok(false);
         }
         sqlx::query(
             "UPDATE proven_tx_reqs SET attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
@@ -162,7 +182,7 @@ impl StorageSqlx {
         super::commit(tx).await?;
 
         tracing::info!("un_fail: restored transaction {}", txid);
-        Ok(())
+        Ok(true)
     }
 
     /// The outputs withheld (`stored_spenders::WITHHELD_EVENT` records),
@@ -405,8 +425,7 @@ impl StorageSqlx {
             }
             // EVERY status source, not only the one that refused it
             // (Calgooon/zanaadu-v2#357): the status sources first, then each
-            // broadcaster's own status read and a tracker-checked merkle
-            // path. A failed transaction is usually failed on ONE
+            // broadcaster's own status read, then a merkle path. A failed transaction is usually failed on ONE
             // broadcaster's word; the one that accepted it is the likeliest
             // to know better.
             let status_word = match services
@@ -423,23 +442,38 @@ impl StorageSqlx {
             };
             let evidence = match status_word {
                 Some(word) => Some(word),
-                None => Self::network_holds(services.as_ref(), &txid, None, false, true).await,
+                None => Self::network_holds(services.as_ref(), &txid, None, false).await,
             };
-            match evidence {
-                Some(evidence) => {
-                    self.recover_false_failed_req(req_id, &txid).await?;
-                    tracing::warn!(
-                        "un_fail canary: false-failed tx is on network ({}) — recovered txid={}",
-                        evidence,
-                        txid
-                    );
-                }
-                None => {
-                    // No source holds it — factually failed (so far).
-                    // Re-stamp for the backoff; stays invalid, stays
-                    // watched, forever.
-                    self.restamp_false_fail_candidate(req_id, now).await?;
-                }
+            let mut recovered = match &evidence {
+                Some(_) => self.recover_false_failed_req(req_id, &txid).await?,
+                None => false,
+            };
+            // With no word, or a word refused beside a verdict on record,
+            // the proof itself is asked for and kept.
+            if !recovered {
+                let kept = match services.get_merkle_path(&txid, false).await {
+                    Ok(found) => self.keep_found_proof(&txid, &found).await?,
+                    Err(_) => None,
+                };
+                recovered = match kept {
+                    Some(true) => true,
+                    Some(false) if evidence.is_none() => {
+                        self.recover_false_failed_req(req_id, &txid).await?
+                    }
+                    _ => false,
+                };
+            }
+            if recovered {
+                tracing::warn!(
+                    "un_fail canary: false-failed tx is on network ({}): recovered txid={}",
+                    evidence.as_deref().unwrap_or("a merkle path"),
+                    txid
+                );
+            } else {
+                // No source holds it, or nothing that lifts it was heard.
+                // Re-stamp for the backoff; stays invalid, stays watched,
+                // forever.
+                self.restamp_false_fail_candidate(req_id, now).await?;
             }
         }
 
@@ -458,9 +492,11 @@ impl StorageSqlx {
         for req in &reqs {
             // Check if transaction has a merkle path on-chain
             match services.get_merkle_path(&req.txid, false).await {
-                Ok(result) if result.merkle_path.is_some() => {
-                    self.recover_false_failed_req(req.proven_tx_req_id, &req.txid)
-                        .await?;
+                Ok(found) if found.merkle_path.is_some() => {
+                    if self.keep_found_proof(&req.txid, &found).await? != Some(true) {
+                        self.recover_false_failed_req(req.proven_tx_req_id, &req.txid)
+                            .await?;
+                    }
                 }
                 Ok(_) => {
                     // Positive network answer, no proof — back to 'invalid'.

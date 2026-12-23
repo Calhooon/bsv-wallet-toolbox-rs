@@ -4,6 +4,7 @@ use super::{
 
 use super::super::competitor_proof::TakeRows;
 use super::super::process_action::{could_not_look, AliveCheck};
+use super::proven_txs::StoreProofOutcome;
 
 /// Outcome of `StorageSqlx::retire_undeliverable_tx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,8 +259,9 @@ impl StorageSqlx {
         // and this store's root-check record for it, the records a checked
         // proof is read from, so every mark this retire writes has its
         // spender on record.
+        let mut kept_proof = None;
         if let Some((competitor, proof)) = rows.competitor {
-            super::proven_txs::store_validated_proof_on(
+            let stored = super::proven_txs::store_validated_proof_on(
                 &mut db_tx,
                 &super::proven_txs::ValidatedProofRow {
                     txid: competitor,
@@ -273,6 +275,11 @@ impl StorageSqlx {
                 },
             )
             .await?;
+            if let StoreProofOutcome::Stored { proven_tx_id, .. }
+            | StoreProofOutcome::Unchanged { proven_tx_id } = stored
+            {
+                kept_proof = Some((competitor, proven_tx_id));
+            }
         }
         let ended = retired_rows_on(
             &mut db_tx,
@@ -281,16 +288,29 @@ impl StorageSqlx {
             rows.now,
         )
         .await?;
-        let [transaction_id, ..] = ended[..] else {
-            super::commit(db_tx).await?;
-            return Ok(None);
+        let retired = match ended[..] {
+            [] => None,
+            [transaction_id, ..] => {
+                let inputs = retire_inputs(&mut db_tx, transaction_id).await?;
+                // Their own outputs never fund anything again.
+                fail_rows_on(&mut db_tx, &ended, "AND spent_by IS NULL", rows.now).await?;
+                Some((ended, inputs))
+            }
         };
-
-        let inputs = retire_inputs(&mut db_tx, transaction_id).await?;
-        // Their own outputs never fund anything again.
-        fail_rows_on(&mut db_tx, &ended, "AND spent_by IS NULL", rows.now).await?;
+        // The proof is the competitor's own too: where this store holds a
+        // row of it (one it gave up, say), that row is completed on it.
+        // After the loser is ended, so it is no live loser to queue.
+        if let Some((competitor, proven_tx_id)) = kept_proof {
+            super::super::proof_completion::complete_txid_on(
+                &mut db_tx,
+                competitor,
+                proven_tx_id,
+                rows.now,
+            )
+            .await?;
+        }
         super::commit(db_tx).await?;
-        Ok(Some((ended, inputs)))
+        Ok(retired)
     }
 
     /// If a status source holds `txid` (known or mined), promote it: the

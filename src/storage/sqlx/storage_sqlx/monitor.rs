@@ -5,8 +5,8 @@
 use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
 
 use super::{
-    async_trait, Duration, HeaderTrackerState, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor,
-    ProvenTxReqStatus, PurgeParams, PurgeResults, Result, ReviewStatusResult,
+    async_trait, Duration, HeaderTrackerState, MonitorStorage, NoSendAsk, ProofIngestOutcome,
+    ProvenTxAnchor, ProvenTxReqStatus, PurgeParams, PurgeResults, Result, ReviewStatusResult,
     StorageProcessActionResults, StorageSqlx, TxSynchronizedStatus,
 };
 
@@ -279,6 +279,15 @@ impl MonitorStorage for StorageSqlx {
     ) -> Result<Option<ProofIngestOutcome>> {
         self.ingest_push_proof_impl(txid, merkle_path, block_height, block_hash)
             .await
+    }
+
+    async fn note_no_send_ask(
+        &self,
+        txid: &str,
+        last: Option<&NoSendAsk>,
+        ask: &NoSendAsk,
+    ) -> Result<Option<bool>> {
+        self.note_no_send_ask_impl(txid, last, ask).await.map(Some)
     }
 }
 /// Of `txid`: its rows a take would lift, its requests a take would raise,

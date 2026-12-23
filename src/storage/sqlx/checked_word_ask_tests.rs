@@ -12,7 +12,7 @@ use std::sync::Arc;
 use bsv_rs::transaction::MockChainTracker;
 
 use super::checked_evidence_tests::{
-    checked, p_proven, take, y_counted, z_r_proven_unrecorded, ErringTracker,
+    checked, p_proven, take, y_withheld, z_r_proven_unrecorded, ErringTracker,
 };
 use super::competitor_proof::TakeApplied;
 use super::held_receipt_scope_tests::{
@@ -132,7 +132,7 @@ async fn a_word_beside_an_unrecorded_proof_the_tracker_refutes_keeps_the_row() {
 /// row `failed`), recorded on the request as a proof this store had not
 /// checked, under its keys; no root-check record and no `spent-proven`
 /// mark written on its account. P's own checked proof then completes Y's
-/// row.
+/// row, its payment withheld until a provider answers it unspent.
 #[tokio::test]
 async fn a_word_beside_an_unrecorded_proof_no_tracker_answers_ends_the_row_unchecked() {
     for asked in [Asked::None, Asked::Errs] {
@@ -161,14 +161,14 @@ async fn a_word_beside_an_unrecorded_proof_no_tracker_answers_ends_the_row_unche
         tracker.add_root(P_HEIGHT, c.p.clone());
         c.s.set_chain_tracker(Arc::new(tracker)).await;
         p_proven(&c).await;
-        y_counted(&c).await;
+        y_withheld(&c).await;
     }
 }
 
 /// (h4) A received row failed beside a word before its own proof arrives
 /// (P retired as undelivered, its coin marked spent with no spender on
 /// record, then a broadcaster's word), then P's own proof arrives: the row
-/// completes, its payment counts, and X's coin reads spent by P.
+/// completes, its payment withheld until a provider answers it unspent, and X's coin reads spent by P.
 #[tokio::test]
 async fn a_row_failed_on_a_word_completes_on_its_own_proof() {
     let c = seed("sending").await;
@@ -179,6 +179,6 @@ async fn a_row_failed_on_a_word_completes_on_its_own_proof() {
     assert_eq!(read(&c).await.y_row, "failed");
     p_proven(&c).await;
     assert!(checked(&c, &c.p).await);
-    y_counted(&c).await;
+    y_withheld(&c).await;
     assert_eq!(x_coin(&c).await, (false, Some(c.x_row)));
 }

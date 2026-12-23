@@ -13,18 +13,20 @@ use super::{MonitorTask, TaskResult};
 
 /// Task that recovers transactions that were incorrectly marked as failed.
 ///
-/// Delegates to `MonitorStorage::un_fail`, which runs three phases:
+/// Delegates to `MonitorStorage::un_fail`, which runs four phases:
 ///
 /// 1. The auto-unfail canary (producer): re-verifies failed transactions
 ///    whose reqs are terminal 'invalid'/'doubleSpend' against the chain
-///    (hourly backoff, never abandoned) and recovers any the network
-///    reports known/mined — the false-fail incident class where a
+///    (hourly backoff, never abandoned), recovers any the network
+///    reports known/mined and keeps a proof it is served — the false-fail incident class where a
 ///    broadcast reject during an index-disagreement window wedged a
 ///    mined tx at 'failed' forever.
 /// 2. The explicit-'unfail' consumer: recovers reqs manually set to
-///    'unfail' when a merkle path exists; holds them through provider
+///    'unfail' when a merkle path exists, which it keeps; holds them through provider
 ///    outages instead of terminalizing.
-/// 3. The re-check of the inputs a failed transaction still holds, each on
+/// 3. The outputs a recovered or proven transaction holds closed: each
+///    opens once a provider answers it unspent.
+/// 4. The re-check of the inputs a failed transaction still holds, each on
 ///    its own back-off (1 to 64 minutes): one a provider answers unspent,
 ///    and nothing the store holds spends, is spendable again.
 pub struct UnfailTask<S, V>

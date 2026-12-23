@@ -58,6 +58,8 @@ where
     /// Flag indicating a header was PROCESSED (for proof checking).
     /// Arc-wrapped so it can be shared with CheckForProofsTask (TS pattern: checkNow).
     pub new_header_received: Arc<AtomicBool>,
+    /// The height of the last header PROCESSED by this task; 0 before one.
+    processed_height: Arc<AtomicU32>,
 }
 
 impl<S, V> NewHeaderTask<S, V>
@@ -80,6 +82,7 @@ where
             queue,
             last_height: AtomicU32::new(0),
             new_header_received: Arc::new(AtomicBool::new(false)),
+            processed_height: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -107,6 +110,13 @@ where
     /// TS pattern: Monitor.processNewBlockHeader sets TaskCheckForProofs.checkNow.
     pub fn new_header_received_flag(&self) -> Arc<AtomicBool> {
         self.new_header_received.clone()
+    }
+
+    /// The height of the last processed header, for
+    /// `CheckNoSendsTask::with_processed_height` (the reference's
+    /// `Monitor.processNewBlockHeader` sets `TaskCheckNoSends.checkNow`).
+    pub fn processed_height(&self) -> Arc<AtomicU32> {
+        self.processed_height.clone()
     }
 
     async fn tracker(&self) -> HeaderTracker {
@@ -230,6 +240,8 @@ where
                 }
                 Err(e) => result.add_error(format!("could not read the proof gate: {e}")),
             }
+            // Written after the gate, so the pass it starts finds it open.
+            self.processed_height.store(*h, Ordering::SeqCst);
         }
 
         if let Err(e) = self

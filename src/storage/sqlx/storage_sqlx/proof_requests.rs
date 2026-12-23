@@ -308,9 +308,7 @@ impl StorageSqlx {
                 // nothing now; they say which case the log line is.
                 let evidence = match self.memory_holds(&req.txid, None, false).await {
                     Some(e) => Some(e),
-                    None => {
-                        Self::network_holds(services.as_ref(), &req.txid, None, false, false).await
-                    }
+                    None => Self::network_holds(services.as_ref(), &req.txid, None, false).await,
                 };
                 match evidence {
                     Some(evidence) => tracing::info!(

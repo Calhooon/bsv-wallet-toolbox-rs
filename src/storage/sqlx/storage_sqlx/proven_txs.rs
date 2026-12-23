@@ -514,30 +514,15 @@ impl StorageSqlx {
         };
         let now = chrono::Utc::now();
 
-        // Update proven_tx_req to completed
-        sqlx::query(
-            r#"
-            UPDATE proven_tx_reqs
-            SET status = 'completed', proven_tx_id = ?, updated_at = ?
-            WHERE txid = ?
-            "#,
-        )
-        .bind(proven_tx_id)
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *tx)
-        .await?;
-
-        // Every row of the txid completed and linked, a `failed` one
-        // included: its inputs marked spent by it, its outputs counted
-        // (`proof_completion`).
+        // The request and every row of the txid completed and linked, a
+        // `failed` one included: its inputs marked spent by it, its outputs
+        // left to the unfail task (`proof_completion`).
         // The root was checked above and recorded by the funnel in this
         // write; a stored row whose own path is not the one checked (an
         // unchanged anchor over another path) completes nothing.
-        let Some(proof) =
-            super::super::proof_completion::CheckedProof::read_on(&mut tx, txid, proven_tx_id)
-                .await?
-        else {
+        if !super::super::proof_completion::complete_txid_on(&mut tx, txid, proven_tx_id, now)
+            .await?
+        {
             tx.rollback().await?;
             tracing::warn!(
                 txid = %txid,
@@ -548,8 +533,7 @@ impl StorageSqlx {
             return Ok(ProofIngestOutcome::InvalidProof(format!(
                 "the stored proof of {txid} is not the one checked"
             )));
-        };
-        super::super::proof_completion::complete_on_proof(&mut tx, &proof, now).await?;
+        }
         commit(tx).await?;
 
         Ok(ProofIngestOutcome::Ingested(TxSynchronizedStatus {

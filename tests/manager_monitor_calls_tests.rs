@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
-use bsv_wallet_toolbox_rs::storage::{HeaderTrackerState, PurgeParams};
+use bsv_wallet_toolbox_rs::storage::{HeaderTrackerState, NoSendAsk, PurgeParams};
 use bsv_wallet_toolbox_rs::{
     ArcadeMonitorConfig, Monitor, MonitorOptions, MonitorStorage, StorageSqlx, TaskConfig,
     WalletStorageManager, WalletStorageWriter,
@@ -105,6 +105,15 @@ async fn every_call(
         purge_completed: true,
         purge_failed: false,
     };
+    let ask = NoSendAsk {
+        at: chrono::DateTime::UNIX_EPOCH,
+        height: 800_000,
+        answered: true,
+    };
+    let last = NoSendAsk {
+        height: 799_999,
+        ..ask.clone()
+    };
     let age = Duration::from_secs(61);
     let mut missed = Vec::new();
     let mut called = call_each! { mgr, active, backup, missed;
@@ -133,6 +142,7 @@ async fn every_call(
         mark_transaction_rejected_by(txid, "a_provider", true);
         queue_competitor_proof_asks(txid, &competitors[..]);
         ingest_push_proof(txid, &[1u8, 2, 3][..], 800_000, hash);
+        note_no_send_ask(txid, Some(&last), &ask);
     };
     called.sort_unstable();
     (called, missed)
