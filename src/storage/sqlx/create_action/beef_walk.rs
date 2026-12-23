@@ -115,29 +115,35 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
         // Of two BUMPs holding the txid the LAST is the proof, as the
         // reference's index answers (ts-stack@edf6e03 `Beef.ts:576-585`) and
         // bsv-rs's merge takes it since 0.9.0-beta.7 (#732, #765).
+        //
+        // Not for a transaction of exactly 64 bytes (BRC-237,
+        // `crate::proof_leaf`): no path proves it, so it is never linked
+        // here and takes the legs below, as an unproven one does.
         if let Some(bump_idx) = beef
             .bumps()
             .iter()
             .rposition(|b| crate::txid_text::path_contains(b, &txid))
         {
-            if let Some(id) = crate::txid_text::txid_of(&txid) {
-                let _ = beef.edit_bump(bump_idx, |b| b.contains_and_mark(id));
-            }
             // Decide from a copy: no borrow of `beef` may live across the await.
             let existing = beef
                 .find_txid_text(&txid)
                 .map(|e| (e.bump_index().is_some(), e.raw_tx().map(<[u8]>::to_vec)));
+            let linked_already = existing.as_ref().is_some_and(|(linked, _)| *linked);
             let raw = match existing {
-                Some((true, _)) => None,
-                Some((false, raw)) => raw,
+                Some((_, raw)) => raw,
                 None => get_tx_with_proof(&mut *conn, &txid)
                     .await?
                     .map(|data| data.raw_tx),
             };
-            if let Some(raw) = raw {
-                beef.merge_raw_tx(raw, Some(bump_idx))?;
+            if raw.as_deref().is_none_or(crate::proof_leaf::path_can_prove) {
+                if let Some(id) = crate::txid_text::txid_of(&txid) {
+                    let _ = beef.edit_bump(bump_idx, |b| b.contains_and_mark(id));
+                }
+                if let (false, Some(raw)) = (linked_already, raw) {
+                    beef.merge_raw_tx(raw, Some(bump_idx))?;
+                }
+                continue;
             }
-            continue;
         }
 
         // Check if already in BEEF (from user inputBEEF or previously merged)

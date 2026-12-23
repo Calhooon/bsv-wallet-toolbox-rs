@@ -72,6 +72,8 @@ mod proof_copy_tests;
 mod proof_fetch_tests;
 #[cfg(test)]
 mod proof_leaf_tests;
+#[cfg(test)]
+mod proof_leaf_walk_tests;
 mod proof_root_checks;
 #[cfg(test)]
 mod proof_root_tests;
