@@ -410,3 +410,14 @@ async fn a_backup_to_a_fresh_store_completes() {
     assert!(r.is_ok());
     assert_eq!(rows, 1);
 }
+
+/// A block hash travels in lower case, whatever case it is held in.
+#[tokio::test]
+async fn a_held_block_hash_travels_in_lower_case() {
+    let s = store(SRC).await;
+    let (u, _) = s.find_or_insert_user(ALICE).await.unwrap();
+    seed_all(&s, u.user_id, 'a', true, true).await;
+    exec(&s, "UPDATE proven_txs SET block_hash = upper(block_hash)").await;
+    let chunk = s.get_sync_chunk(args_for(ALICE)).await.unwrap();
+    assert_eq!(chunk.proven_txs.unwrap()[0].block_hash, "e".repeat(64));
+}
