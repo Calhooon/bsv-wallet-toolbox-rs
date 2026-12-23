@@ -3,7 +3,7 @@
 //! listActionsKnex.ts:127-140. Existing rows retain their stored spelling.
 
 use super::tests::{
-    create_test_atomic_beef, create_test_storage, create_test_user, wallet_payment_args,
+    create_test_atomic_beef, create_test_auth, create_test_storage, wallet_payment_args,
 };
 use super::*;
 use crate::storage::AuthId;
@@ -27,18 +27,14 @@ async fn stored_labels(storage: &StorageSqlx) -> Vec<String> {
 
 async fn receive(labels: &[&str]) -> (StorageSqlx, AuthId, InternalizeActionArgs) {
     let storage = create_test_storage().await;
-    let user_id = create_test_user(&storage).await;
+    let auth = create_test_auth(&storage).await;
     let (bytes, _, _) = create_test_atomic_beef();
     let mut args = wallet_payment_args(bytes, "Stored label fixture");
     args.labels = Some(labels.iter().map(ToString::to_string).collect());
-    internalize_action_internal(&storage, user_id, args.clone())
+    internalize_action_internal(&storage, auth.user_id.unwrap(), args.clone())
         .await
         .unwrap();
-    (
-        storage,
-        AuthId::with_user_id("label-fixture", user_id),
-        args,
-    )
+    (storage, auth, args)
 }
 
 #[tokio::test]
