@@ -338,6 +338,37 @@ impl StorageSqlx {
         );
         Ok(Opening::StoreMoved)
     }
+
+    /// Records on `output`'s row, still as the caller read it, the
+    /// `completed` transaction among `spenders` that spends it, where that is
+    /// its own user's: from then on the coin follows that transaction, as any
+    /// input does. Answers whether the row names it now.
+    pub(crate) async fn record_completed_spender(
+        &self,
+        output: &ClosedOutput<'_>,
+        spenders: &[StoredSpender],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        for spender in spenders.iter().filter(|s| s.status == "completed") {
+            let recorded = sqlx::query(
+                "UPDATE outputs SET spent_by = ?1, updated_at = ?2 \
+                 WHERE output_id = ?3 AND spendable = 0 AND spent_by IS ?4 \
+                   AND user_id = (SELECT user_id FROM transactions \
+                                  WHERE transaction_id = ?1 AND status = 'completed')",
+            )
+            .bind(spender.transaction_id)
+            .bind(now)
+            .bind(output.output_id)
+            .bind(output.spent_by)
+            .execute(&mut *self.writer_conn().await?)
+            .await?
+            .rows_affected();
+            if recorded == 1 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// The `monitor_events` name of an output the unfail task's recovery left

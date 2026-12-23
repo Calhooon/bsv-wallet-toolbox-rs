@@ -1178,3 +1178,36 @@ async fn an_output_whose_transaction_failed_while_asked_is_not_opened() {
     }
     assert!(withheld(&s).await.is_empty(), "a failed one's is over");
 }
+
+/// The change of a recovered action is spent, by its bytes, by a transaction
+/// the store holds that no row names: it stays closed. That transaction then
+/// fails: the next pass opens the change, on a provider's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_withheld_for_a_spender_comes_back_when_the_spender_fails() {
+    let (s, one_txid, change, _dir) = failed_action_in_a_file().await;
+    let spender = a_spender_by_bytes(&s, &change, "unproven").await;
+    unfail(&s, &one_txid).await;
+    assert_eq!(row(&s, &change).await, "spendable=0 spent_by=None");
+
+    run(
+        &s,
+        &format!("UPDATE transactions SET status = 'failed' WHERE txid = '{spender}'"),
+    )
+    .await;
+    unfail_answering(&s, &one_txid, MockResponse::Success(false)).await;
+    assert_eq!(row(&s, &change).await, "spendable=0 spent_by=None");
+    unfail(&s, &one_txid).await;
+    assert_eq!(row(&s, &change).await, "spendable=1 spent_by=None");
+    assert!(withheld(&s).await.is_empty());
+}
+
+/// As above, the spender `completed`: the change's row names it from then on
+/// and the record goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_a_completed_transaction_spends_is_recorded_as_spent_by_it() {
+    let (s, one_txid, change, _dir) = failed_action_in_a_file().await;
+    let spender = a_spender_by_bytes(&s, &change, "completed").await;
+    unfail(&s, &one_txid).await;
+    assert_eq!(row(&s, &change).await, spent_by(&s, &spender).await);
+    assert!(withheld(&s).await.is_empty());
+}
