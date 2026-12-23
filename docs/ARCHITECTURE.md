@@ -366,7 +366,8 @@ broadcast abort) is logged and the call answers its success.
 The Arcade SEEN, IN_BLOCK and MINED status paths all use
 `mark_transaction_seen_on_network_by` in `storage_sqlx/monitor.rs`, a take
 through the one take write (`competitor_proof::apply_take_on`): the
-competitor lookup before the writer, then the request, the rows and the
+competitor lookup (`recorded_check_on`, on the writer's own connection, no
+tracker asked), the request, the rows and the
 provider's take record in one `write_tx()`: one writer acquisition and one
 `busy_timeout` (#205), with rollback on a write error or cancellation
 before commit, the record included. Previously the hint write's wait was

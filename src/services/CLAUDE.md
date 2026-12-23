@@ -656,7 +656,10 @@ A `PostBeefResult`'s entry (`PostTxResultForTxid`) under a txid is what the
 broadcaster said of that txid, and nothing else: every caller reads a take
 only from an entry that names the txid with an accepting word
 (`internalize_answer::accepting_instances`, `broadcast::classify_for_txid`),
-and a txid with no entry has its own status read once. Per provider:
+and a txid with no entry has its own status read once. An entry of any
+instance that names the txid a double spend stands against every acceptance
+of the same post (`broadcast::named_double_spend`, the reference's rule):
+the txid's own status is read once and decides. Per provider:
 
 - **Arcade** (`arcade.rs`): `POST /tx` answers with one `txid` and its
   `txStatus`; the entry is written under the txid the answer names (the
@@ -664,16 +667,22 @@ and a txid with no entry has its own status read once. Per provider:
   a summary of the batch (`submitted`, `duplicates`, `total`) and no status
   per transaction: an accepted batch has the summary in its notes, and
   right after it the provider reads each posted member's own status from
-  Arcade (`member_entry`: `GET /tx/{txid}`, one read a member, no retry, n
-  serial reads for a batch of n, each bounded by the client's timeout) and
+  Arcade (`read_members`, `member_entry`: `GET /tx/{txid}`, one read a
+  member, no retry, `ARCADE_STATUS_CONCURRENCY` (8) at once, all of them
+  ended at `ARCADE_MEMBER_READ_DEADLINE` (5 s), so a caller waits at most
+  five seconds after Arcade took the batch; an ancestor the memory holds as
+  this Arcade's `accepted` is not read again) and
   writes an entry under that txid from that word by the submit word table
   (`submit_outcome_for_word`): accepting `success`, `REJECTED` /
   `DOUBLE_SPEND_ATTEMPTED` `rejected` (and the result's `status` `error`),
   an orphan word an orphan fault, a word Arcade does not define a fault. A
-  member whose read fails, that Arcade does not hold (404), or whose
+  member whose read fails or is not answered by the deadline, that Arcade
+  does not hold (404), or whose
   document names another txid has NO entry, and the caller reads its status
-  once. A BEEF whose every transaction carries a proof submits nothing and
-  has no entry (note `postBeefAllProven`; the caller's proof road decides).
+  once. A BEEF whose every transaction carries a proof submits nothing: the
+  result's status is `nothingSent` (`PostBeefResult::sent_nothing`), no
+  success and no failure, with no entry, no memory row and no sticky
+  provider (note `postBeefAllProven`; the caller's proof road decides).
   A refused `/tx` carried one
   transaction: its refusal, by its code. A refused `/txs` batch does not say
   which transaction it refuses: one entry for the subject, a fault
@@ -709,7 +718,7 @@ conflict and a script or policy failure stay refusals.
 |----------|-----------------------------------------------|---------|
 | Arcade | `POST /tx` 2xx with the current word (`SEEN_ON_NETWORK`, `MINED`, ...); `POST /txs` 202 counts it in `duplicates` | `/tx`: a take under the named txid; `/txs`: the member's own status read (above) |
 | Classic ARC | `POST /v1/tx` 200 with the current word | a take |
-| WhatsOnChain | non-2xx, body `unexpected response code 500: Transaction already in the mempool`; the node's `257: txn-already-known`; `Transaction already in block chain` | a take (`data` `already-in-mempool` or `already-known`), read after `mempool-conflict` (double spend) and `Missing inputs` (orphan) |
+| WhatsOnChain | non-2xx, body `unexpected response code 500: Transaction already in the mempool`; `Transaction already in block chain`. The node's `257: txn-already-known` is a fault, as at the reference | a take (`data` `already-in-mempool` or `already-known`), read after `mempool-conflict` (double spend) and `Missing inputs` (orphan) |
 | Bitails | 201 with `[{"error":{"code":-27,"message":"already-in-mempool"}}]`, the code a JSON number or a string | a take (`data` `already-in-mempool`); `-25` a double spend or an orphan by its message |
 
 Witnesses: `already_known_tests.rs`.
