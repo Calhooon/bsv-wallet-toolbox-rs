@@ -1,6 +1,6 @@
 use super::{
     beef_bfs_walk, prune_beef_to_roots, AuthId, Beef, Error, HashSet, ListOutputsArgs,
-    ListOutputsResult, Result, Row, StorageSqlx,
+    ListOutputsResult, Paged, Result, Row, StorageSqlx,
 };
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
@@ -144,17 +144,20 @@ impl StorageSqlx {
                 listed_not_held
             );
 
-            if let Some(bid) = basket_id {
-                sql.push_str(&format!(" AND o.basket_id = {}", bid));
+            if basket_id.is_some() {
+                sql.push_str(" AND o.basket_id = ?");
             }
 
             sql.push_str(&format!(
-                " ORDER BY o.output_id {} LIMIT {} OFFSET {}",
-                order_by, limit, actual_offset
+                " ORDER BY o.output_id {order_by} LIMIT ? OFFSET ?"
             ));
 
             let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
-            let rows = query.fetch_all(&self.reader).await?;
+            let rows = bind_all(query, basket_id)
+                .bind(i64::from(limit))
+                .bind(i64::from(actual_offset))
+                .fetch_all(&self.reader)
+                .await?;
 
             // Get total count
             let mut count_sql = format!(
@@ -166,12 +169,12 @@ impl StorageSqlx {
                 listed_not_held
             );
 
-            if let Some(bid) = basket_id {
-                count_sql.push_str(&format!(" AND o.basket_id = {}", bid));
+            if basket_id.is_some() {
+                count_sql.push_str(" AND o.basket_id = ?");
             }
 
-            let count_row = sqlx::query(sqlx::AssertSqlSafe(count_sql))
-                .bind(user_id)
+            let count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql)).bind(user_id);
+            let count_row = bind_all(count_query, basket_id)
                 .fetch_one(&self.reader)
                 .await?;
             let total: i64 = count_row.get("total");
@@ -179,11 +182,7 @@ impl StorageSqlx {
             (rows, total as u32)
         } else {
             // Tag filtering with CTE
-            let tag_id_list: String = tag_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
+            let tag_id_list = vec!["?"; tag_ids.len()].join(",");
 
             let required_count = if tag_query_mode == QueryMode::All {
                 tag_ids.len()
@@ -191,10 +190,10 @@ impl StorageSqlx {
                 1
             };
 
-            let basket_filter = if let Some(bid) = basket_id {
-                format!(" AND o.basket_id = {}", bid)
+            let basket_filter = if basket_id.is_some() {
+                " AND o.basket_id = ?"
             } else {
-                String::new()
+                ""
             };
 
             let sql = format!(
@@ -216,8 +215,8 @@ impl StorageSqlx {
                 tag_id_list, listed_not_held, basket_filter, order_by
             );
 
-            let query = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(user_id)
+            let query = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), tag_ids.clone());
+            let query = bind_all(query.bind(user_id), basket_id)
                 .bind(required_count as i32)
                 .bind(i64::from(limit))
                 .bind(i64::from(actual_offset));
@@ -242,10 +241,11 @@ impl StorageSqlx {
                 tag_id_list, listed_not_held, basket_filter
             );
 
-            let count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql))
-                .bind(user_id)
-                .bind(required_count as i32);
-            let count_row = count_query.fetch_one(&self.reader).await?;
+            let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), tag_ids);
+            let count_row = bind_all(count_query.bind(user_id), basket_id)
+                .bind(required_count as i32)
+                .fetch_one(&self.reader)
+                .await?;
             let total: i64 = count_row.get("total");
 
             (rows, total as u32)
@@ -393,6 +393,33 @@ impl StorageSqlx {
             outputs,
         })
     }
+}
+
+type SqliteQuery<'q> = sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>;
+
+/// Binds each of `values` in turn.
+pub(super) fn bind_all(
+    query: SqliteQuery<'_>,
+    values: impl IntoIterator<Item = i64>,
+) -> SqliteQuery<'_> {
+    values
+        .into_iter()
+        .fold(query, |query, value| query.bind(value))
+}
+
+/// Writes a finder's page onto `sql`, the statement's last text, and returns
+/// the values it asks for in their order, for [`bind_all`] after the rest.
+pub(super) fn push_page(sql: &mut String, paged: Option<&Paged>) -> Vec<i64> {
+    let mut values = Vec::new();
+    if let Some(limit) = paged.and_then(|paged| paged.limit) {
+        sql.push_str(" LIMIT ?");
+        values.push(i64::from(limit));
+    }
+    if let Some(offset) = paged.and_then(|paged| paged.offset) {
+        sql.push_str(" OFFSET ?");
+        values.push(i64::from(offset));
+    }
+    values
 }
 
 /// listOutputs' total (ts-stack@edf6e03 listOutputsKnex.ts

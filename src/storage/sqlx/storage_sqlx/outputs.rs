@@ -1,3 +1,4 @@
+use super::list_outputs::{bind_all, push_page};
 use super::{
     AuthId, Error, FindOutputsArgs, RelinquishOutputArgs, Result, Row, StorageSqlx, TableOutput,
     Utc,
@@ -68,14 +69,7 @@ impl StorageSqlx {
         }
 
         // Pagination
-        if let Some(ref paged) = args.base.paged {
-            if let Some(limit) = paged.limit {
-                sql.push_str(&format!(" LIMIT {}", limit));
-            }
-            if let Some(offset) = paged.offset {
-                sql.push_str(&format!(" OFFSET {}", offset));
-            }
-        }
+        let page = push_page(&mut sql, args.base.paged.as_ref());
 
         // Build the query dynamically - we need to use a different approach
         // since sqlx doesn't support dynamic binding easily
@@ -102,8 +96,7 @@ impl StorageSqlx {
         if let Some(ref since) = args.base.since {
             query = query.bind(since);
         }
-
-        let rows = query.fetch_all(&self.reader).await?;
+        let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
         let mut outputs = Vec::new();
         for row in rows {
