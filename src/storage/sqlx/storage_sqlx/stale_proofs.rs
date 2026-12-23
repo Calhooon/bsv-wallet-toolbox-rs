@@ -1,3 +1,4 @@
+use super::history_off_schedule;
 use super::{commit, Error, Result, StorageSqlx, WalletStorageReader};
 use crate::storage::entities::ProvenTxReqStatus as Word;
 use crate::storage::sqlx::request_words;
@@ -139,7 +140,8 @@ async fn ask_again_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<u64> {
     Ok(sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ? WHERE txid = ?",
+        concat!("UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ?, history = ",
+            history_off_schedule!(), " WHERE txid = ?"),
     )
     .bind(raw_tx)
     .bind(now)

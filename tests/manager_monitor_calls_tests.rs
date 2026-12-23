@@ -11,6 +11,7 @@ mod sync_support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bsv_wallet_toolbox_rs::services::cadence::OfferPace;
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::storage::{HeaderTrackerState, PurgeParams};
 use bsv_wallet_toolbox_rs::{
@@ -133,7 +134,23 @@ async fn every_call(
         mark_transaction_rejected_by(txid, "a_provider", true);
         queue_competitor_proof_asks(txid, &competitors[..]);
         ingest_push_proof(txid, &[1u8, 2, 3][..], 800_000, hash);
+        ask_for_proof_next(txid);
     };
+    // The two that are no future. The pace is every store's, for whichever
+    // is active next.
+    called.push("set_offer_pace");
+    let pace = OfferPace::default();
+    mgr.set_offer_pace(pace).unwrap();
+    let paced = vec![(format!("set_offer_pace{:?}", (pace,)), "Ok(())".to_string())];
+    if taken(active) != paced || taken(backup) != paced {
+        missed.push("set_offer_pace");
+    }
+    called.push("reask_is_due");
+    let due = MonitorStorage::reask_is_due(mgr);
+    let asked = vec![("reask_is_due()".to_string(), format!("Ok({due:?})"))];
+    if taken(active) != asked || !taken(backup).is_empty() {
+        missed.push("reask_is_due");
+    }
     called.sort_unstable();
     (called, missed)
 }

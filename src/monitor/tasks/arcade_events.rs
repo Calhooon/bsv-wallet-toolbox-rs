@@ -200,6 +200,7 @@ where
         // replaces the stored anchor.
         if arcade_reorg_marker(ev.extra_info.as_deref()) == Some(ArcadeReorgMarker::Unmined) {
             proof_trigger.store(true, Ordering::SeqCst);
+            storage.ask_for_proof_next(txid).await?;
             tracing::info!(
                 txid = %txid,
                 status = %ev.tx_status,
@@ -220,6 +221,7 @@ where
                     .mark_transaction_seen_on_network_by(txid, PROVIDER_ARCADE_V2)
                     .await?;
                 proof_trigger.store(true, Ordering::SeqCst);
+                storage.ask_for_proof_next(txid).await?;
                 Ok(updated)
             }
             ArcadeVerdict::Mined => {
@@ -284,6 +286,7 @@ where
                 }
 
                 proof_trigger.store(true, Ordering::SeqCst);
+                storage.ask_for_proof_next(txid).await?;
                 tracing::info!(txid = %txid, "Arcade MINED event — triggering immediate proof fetch");
                 Ok(updated)
             }

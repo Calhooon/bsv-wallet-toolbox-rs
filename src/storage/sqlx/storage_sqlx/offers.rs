@@ -1,34 +1,32 @@
-//! Offering a payment to the broadcasters again: the state the schedule
-//! (`services::cadence::next_offer`) is asked with, and the offer of a
-//! payment a broadcaster once took that no status source knows any more.
+//! Offering a payment no broadcaster has taken again: the state the schedule
+//! (`services::cadence::next_act`) is asked with, the end of a received
+//! payment's hold, and how long silent broadcasters are left alone.
 //!
 //! What is kept, with no column of its own:
 //!
 //! - on the payment's request, in its history under [`OFFERS_KEY`]: how many
 //!   answered posts it had, when the last one was, and when it was last
-//!   tried ([`Offers`]). The request's own `attempts` and `updated_at` move
-//!   at every block and cannot say it.
+//!   tried ([`Offers`]). Counted there and not in `attempts`, which silence
+//!   moves too.
 //! - for the broadcasters together, in `monitor_state`: how many tries in a
 //!   row none of them answered, and when the last was. Silence is theirs,
 //!   not a payment's: while they are left alone nothing is offered but a
 //!   payment never yet tried, and one payment is tried after each pause.
 //!
-//! An offer changes no status but upward. Taken, the one write that applies
-//! a take is made again and names the taker. Refused, the payment keeps its
-//! word and the record that a broadcaster took it; the refusal is a note.
+//! A payment a broadcaster took is `reasks.rs`'s.
 
 use chrono::{DateTime, Utc};
 
-use super::send_waiting::{append_req_history_note, history_object, post_beef_words};
+use super::retirement::fail_rows_on;
+use super::send_waiting::{append_req_history_note, history_object};
 use super::{
-    parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx, TableProvenTxReq,
-    WalletServices,
+    commit, parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx,
+    TableProvenTxReq, WalletServices,
 };
-use crate::services::broadcast_memory::BROADCAST_STATUS_ACCEPTED;
-use crate::services::cadence::{next_offer, send_waiting_reask_minutes, NextOffer, Standing};
-use crate::services::GetStatusForTxidsResult;
-use crate::storage::sqlx::internalize_answer::{accepting_instances, answered, named_competitors};
-use crate::storage::sqlx::process_action::AliveCheck;
+use crate::services::cadence::{
+    next_act, send_waiting_reask_minutes, NextAct, OfferPace, Standing, Whose,
+};
+use crate::storage::sqlx::competitor_proof::TakeRows;
 
 /// The key of a request's history that holds its [`Offers`].
 const OFFERS_KEY: &str = "offers";
@@ -37,19 +35,31 @@ const OFFERS_KEY: &str = "offers";
 /// replaces the one before.
 pub(crate) const OFFERED_AGAIN_NOTE: &str = "offeredAgain";
 
+/// The `what` of the note that says why a received payment ended.
+pub(crate) const HOLD_ENDED_NOTE: &str = "holdEnded";
+/// Its `why`: every offer was made and no broadcaster took it.
+const WHY_NOBODY_TOOK_IT: &str = "noBroadcasterTookIt";
+
 /// The row of `monitor_state` that says how long the broadcasters have been
 /// silent: `value` the tries in a row, `updated_at` the time of the last.
 const SILENCE_KEY: &str = "broadcasters_silent";
 
-/// What the schedule knows of one payment.
+/// Has `wait` passed at `now` since `last`?
+pub(super) fn has_waited(
+    last: DateTime<Utc>,
+    wait: std::time::Duration,
+    now: DateTime<Utc>,
+) -> bool {
+    (now - last).to_std().is_ok_and(|passed| passed >= wait)
+}
+
+/// What the schedule knows of one payment no broadcaster has taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Offers {
-    /// Kept for a payment a broadcaster took (else for one none has): the
-    /// two are counted apart, and a take starts afresh.
-    taken: bool,
-    /// Posts some broadcaster answered (`next_offer`'s `posts`).
+    /// Posts some broadcaster answered and none took, the opening one among
+    /// them.
     posts: u32,
-    /// When the last of them was; with none, when a node last held it.
+    /// When the last of them was; with none, when the request was written.
     #[serde(rename = "lastAt")]
     last: DateTime<Utc>,
     /// The last post, answered or not: whose turn it is.
@@ -58,18 +68,13 @@ pub(super) struct Offers {
 }
 
 impl Offers {
-    fn read(history: &str, taken: bool) -> Option<Self> {
-        let history: serde_json::Value = serde_json::from_str(history).ok()?;
-        serde_json::from_value::<Self>(history.get(OFFERS_KEY)?.clone())
-            .ok()
-            .filter(|o| o.taken == taken)
+    fn read(history: &str) -> Option<Self> {
+        serde_json::from_value(history_object(history).remove(OFFERS_KEY)?).ok()
     }
 
-    /// A payment no broadcaster has taken, its request first written or last
-    /// posted by a door at `at`.
+    /// The state kept for `req`, or that of one never posted.
     fn waiting(req: &TableProvenTxReq) -> Self {
-        Self::read(&req.history, false).unwrap_or(Self {
-            taken: false,
+        Self::read(&req.history).unwrap_or(Self {
             posts: 0,
             last: req.updated_at,
             tried: None,
@@ -82,12 +87,29 @@ impl Offers {
             posts: self.posts.saturating_add(u32::from(answered)),
             last: if answered { now } else { self.last },
             tried: Some(now),
-            ..self
         }
     }
 
-    fn next(&self, standing: Standing, now: DateTime<Utc>) -> NextOffer {
-        next_offer(standing, self.posts, (now - self.last).num_minutes())
+    /// The offers since the opening post.
+    fn offers_nobody_took(&self) -> u32 {
+        self.posts.saturating_sub(1)
+    }
+
+    /// What is next. One whose opening post nobody answered is offered as
+    /// soon as the broadcasters may be asked.
+    fn next(&self, pace: &OfferPace, whose: Whose) -> NextAct {
+        if self.posts == 0 {
+            return NextAct::OfferAgain {
+                wait: std::time::Duration::ZERO,
+            };
+        }
+        next_act(
+            pace,
+            whose,
+            Standing::Untaken {
+                offers_nobody_took: self.offers_nobody_took(),
+            },
+        )
     }
 
     /// Least recently tried first.
@@ -106,20 +128,21 @@ impl Offers {
 pub(super) struct WaitingAfterPost {
     /// The history with the post counted.
     pub(super) history: String,
-    /// Minutes to the payment's own next offer; `None` when there is none.
-    pub(super) next_minutes: Option<i64>,
+    /// Minutes to the payment's own next offer, a begun one whole; `None`
+    /// when there is none: its hold is over.
+    pub(super) next_minutes: Option<u64>,
 }
 
 /// `history` after a post at `now` that some broadcaster `answered` and none
-/// took. `standing` is whose payment it is.
+/// took. `whose` is whose payment it is.
 pub(super) fn waiting_after_post(
     history: &str,
-    standing: Standing,
+    pace: &OfferPace,
+    whose: Whose,
     answered: bool,
     now: DateTime<Utc>,
 ) -> WaitingAfterPost {
-    let before = Offers::read(history, false).unwrap_or(Offers {
-        taken: false,
+    let before = Offers::read(history).unwrap_or(Offers {
         posts: 0,
         last: now,
         tried: None,
@@ -127,20 +150,18 @@ pub(super) fn waiting_after_post(
     let after = before.after(answered, now);
     WaitingAfterPost {
         history: after.write(history),
-        next_minutes: match after.next(standing, now) {
-            NextOffer::Now => Some(0),
-            NextOffer::InMinutes(minutes) => Some(minutes),
-            NextOffer::NotAgain => None,
+        next_minutes: match after.next(pace, whose) {
+            NextAct::OfferAgain { wait }
+            | NextAct::Reask { wait }
+            | NextAct::ReadStatusAtNextBlockOrReask { wait } => Some(wait.as_secs().div_ceil(60)),
+            NextAct::EndHold => None,
         },
     }
 }
 
 /// Whose payment `txid` is while no broadcaster has taken it: received when
 /// every live row of it is one a payer gave the wallet.
-pub(super) async fn waiting_standing_on(
-    conn: &mut sqlx::SqliteConnection,
-    txid: &str,
-) -> Result<Standing> {
+pub(super) async fn whose_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<Whose> {
     let received: Option<bool> = sqlx::query_scalar(
         "SELECT MAX(is_outgoing) = 0 FROM transactions WHERE txid = ? AND status <> 'failed'",
     )
@@ -148,10 +169,16 @@ pub(super) async fn waiting_standing_on(
     .fetch_one(&mut *conn)
     .await?;
     Ok(if received == Some(true) {
-        Standing::ReceivedUntaken
+        Whose::Received
     } else {
-        Standing::OwnUntaken
+        Whose::Own
     })
+}
+
+/// One payment the send-waiting pass acts on now.
+pub(super) enum WaitingAct {
+    Offer(TableProvenTxReq),
+    EndHold(TableProvenTxReq),
 }
 
 /// The broadcasters' own back-off.
@@ -167,7 +194,7 @@ impl StorageSqlx {
     }
 
     /// May the broadcasters be asked at `now`, or are they left alone?
-    async fn broadcasters_due(&self, now: DateTime<Utc>) -> Result<bool> {
+    pub(super) async fn broadcasters_due(&self, now: DateTime<Utc>) -> Result<bool> {
         Ok(match self.broadcasters_silence().await? {
             None => true,
             Some((silences, at)) => {
@@ -202,16 +229,19 @@ impl StorageSqlx {
         Ok(())
     }
 
-    /// Of `reqs`, the payments no broadcaster has taken, those due at `now`,
-    /// least recently tried first. One never tried by this pass is due a
-    /// minute after a door last wrote it (its own post may still be out),
-    /// also while the broadcasters are left alone.
+    /// Of `reqs`, the payments no broadcaster has taken, what is due at
+    /// `now`: the holds that are over, whether or not the broadcasters are
+    /// left alone, then the offers, least recently tried first. One never
+    /// tried by this pass is due a minute after a door last wrote it (its own
+    /// post may still be out), also while the broadcasters are left alone.
     pub(super) async fn waiting_due(
         &self,
         reqs: Vec<TableProvenTxReq>,
         now: DateTime<Utc>,
-    ) -> Result<Vec<TableProvenTxReq>> {
+    ) -> Result<Vec<WaitingAct>> {
         let open = self.broadcasters_due(now).await?;
+        let pace = self.offer_pace()?;
+        let mut ended = Vec::new();
         let mut due = Vec::new();
         for req in reqs {
             let offers = Offers::waiting(&req);
@@ -219,167 +249,96 @@ impl StorageSqlx {
                 let doors = send_waiting_reask_minutes(u32::from(req.attempts > 0));
                 req.updated_at + chrono::Duration::minutes(doors) <= now
             } else {
-                let standing = {
+                let whose = {
                     let mut conn = self.pool().acquire().await?;
-                    waiting_standing_on(&mut conn, &req.txid).await?
+                    whose_on(&mut conn, &req.txid).await?
                 };
-                open && offers.next(standing, now) == NextOffer::Now
+                match offers.next(&pace, whose) {
+                    NextAct::EndHold => {
+                        ended.push(WaitingAct::EndHold(req));
+                        continue;
+                    }
+                    NextAct::OfferAgain { wait }
+                    | NextAct::Reask { wait }
+                    | NextAct::ReadStatusAtNextBlockOrReask { wait } => {
+                        open && has_waited(offers.last, wait, now)
+                    }
+                }
             };
             if is_due {
                 due.push((offers.turn(), req));
             }
         }
         due.sort_by_key(|(turn, _)| *turn);
-        Ok(due.into_iter().map(|(_, req)| req).collect())
-    }
-}
-
-/// The offer of a payment a broadcaster took and no node holds.
-impl StorageSqlx {
-    /// The check made at each block, read for the payments a broadcaster
-    /// took: one a status source holds starts its schedule afresh, one that
-    /// is absent ([`AliveCheck::of`]) and due is offered again. `reqs` and
-    /// `answer` are the pass's own: nothing more is asked of a status source.
-    pub(super) async fn offer_forgotten(
-        &self,
-        reqs: &[TableProvenTxReq],
-        answer: &Result<GetStatusForTxidsResult>,
-        services: &dyn WalletServices,
-    ) -> Result<()> {
-        let now = Utc::now();
-        let mut due = Vec::new();
-        for req in reqs {
-            match AliveCheck::of(answer, &req.txid) {
-                AliveCheck::CouldNotLook => {}
-                AliveCheck::Alive => self.forget_offers(req).await?,
-                AliveCheck::NotAlive => {
-                    if !self.is_taken_and_unproven(&req.txid).await? {
-                        continue;
-                    }
-                    let offers = match Offers::read(&req.history, true) {
-                        Some(offers) => offers,
-                        // The pass before this one wrote the request while a
-                        // node still held it, or the take did.
-                        None => {
-                            let first = Offers {
-                                taken: true,
-                                posts: 0,
-                                last: req.updated_at,
-                                tried: None,
-                            };
-                            self.write_offers(&req.txid, first, None).await?;
-                            first
-                        }
-                    };
-                    if offers.next(Standing::Taken, now) == NextOffer::Now {
-                        due.push((req.txid.as_str(), offers));
-                    }
-                }
-            }
-        }
-        if due.is_empty() || !self.broadcasters_due(now).await? {
-            return Ok(());
-        }
-        due.sort_by_key(|(_, offers)| offers.turn());
-
-        let mut heard = false;
-        for (txid, offers) in due {
-            let beef = match self.beef_to_announce(txid).await {
-                Ok(beef) => beef,
-                Err(e) => {
-                    // Nothing to post. Paced as an offer that was made, so
-                    // its ancestors are not looked for at every block.
-                    tracing::warn!(txid = %txid, error = %e, "a forgotten payment could not be put together to be offered again");
-                    self.write_offers(txid, offers.after(true, now), None)
-                        .await?;
-                    continue;
-                }
-            };
-            let words = services.post_beef(&beef, &[txid.to_string()]).await;
-            let words = words.unwrap_or_else(|e| {
-                tracing::warn!(txid = %txid, error = %e, "the offer of a forgotten payment reached no broadcaster");
-                Vec::new()
-            });
-            let was_answered = answered(&words, txid);
-            if was_answered && !heard {
-                self.broadcasters_answered().await?;
-                heard = true;
-            }
-            // With another payment answered in this same pass, silence is
-            // about this one: it takes its place in the schedule.
-            let after = offers.after(was_answered || heard, now);
-            let takers = accepting_instances(&words, txid);
-            if !takers.is_empty() {
-                self.write_offers(txid, after, None).await?;
-                self.promote_taken(txid, &takers, BROADCAST_STATUS_ACCEPTED)
-                    .await?;
-                tracing::info!(txid = %txid, takers = ?takers, offers = after.posts, marker = "forgotten_payment_taken_again", "a payment no node held was offered again and taken");
-            } else if was_answered {
-                let note = serde_json::json!({
-                    "when": now.to_rfc3339(),
-                    "what": OFFERED_AGAIN_NOTE,
-                    "words": post_beef_words(&words),
-                });
-                self.write_offers(txid, after, Some(note)).await?;
-                self.queue_competitors(txid, &named_competitors(&words))
-                    .await?;
-                tracing::warn!(txid = %txid, offers = after.posts, marker = "forgotten_payment_refused", "a payment no node holds was offered again and refused: it keeps its word, and the next offer stands");
-            } else {
-                self.write_offers(txid, after, None).await?;
-                if !heard {
-                    self.broadcasters_were_silent(now).await?;
-                    break;
-                }
-            }
-        }
-        Ok(())
+        ended.extend(due.into_iter().map(|(_, req)| WaitingAct::Offer(req)));
+        Ok(ended)
     }
 
-    /// Does the store hold `txid` as a payment a broadcaster took, waiting
-    /// for its proof? One no broadcaster has taken is the send-waiting
-    /// pass's.
-    async fn is_taken_and_unproven(&self, txid: &str) -> Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM proven_tx_reqs r JOIN transactions t ON t.txid = r.txid \
-             WHERE r.txid = ? AND r.status NOT IN ('unsent', 'sending') AND t.status = 'unproven')",
-        )
-        .bind(txid)
-        .fetch_one(self.pool())
-        .await?)
-    }
-
-    /// Write `offers` on `txid`'s request, with `note` in place of the
-    /// offers' older one.
-    async fn write_offers(
+    /// The hold of the received payment `txid` is over: no broadcaster took
+    /// it. Where a status source holds it all the same it is taken; else its
+    /// rows are `failed` and no longer listed, and its request is `invalid`
+    /// with the reason on its history. Answers the payment's word then.
+    ///
+    /// Nothing of the wallet's own is released: a received payment spends
+    /// none of its coins. Its bytes stay, so one that is mined after all is
+    /// recovered as any `failed` transaction is.
+    pub(super) async fn end_hold(
         &self,
         txid: &str,
-        offers: Offers,
-        note: Option<serde_json::Value>,
-    ) -> Result<()> {
-        self.rewrite_req_history(txid, |history| {
-            let history = offers.write(history);
-            match note {
-                None => history,
-                Some(note) => append_req_history_note(&without_offer_note(&history), note),
-            }
-        })
-        .await?;
-        Ok(())
-    }
-
-    /// A node holds it: the schedule starts afresh, for a payment nobody
-    /// had taken too.
-    async fn forget_offers(&self, req: &TableProvenTxReq) -> Result<()> {
-        if !history_object(&req.history).contains_key(OFFERS_KEY) {
-            return Ok(());
+        services: &dyn WalletServices,
+    ) -> Result<&'static str> {
+        if self
+            .promote_if_alive(services, txid, TakeRows::HeldAndOpen)
+            .await?
+            .is_alive()
+        {
+            return Ok("unproven");
         }
-        self.rewrite_req_history(&req.txid, |history| {
-            let mut object = history_object(history);
-            object.remove(OFFERS_KEY);
-            serde_json::Value::Object(object).to_string()
-        })
+        let now = Utc::now();
+        let mut tx = self.write_tx().await?;
+        // Read again in this write: a take or an own row written meanwhile
+        // keeps the payment.
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT history FROM proven_tx_reqs WHERE txid = ? AND status IN ('unsent', 'sending')",
+        )
+        .bind(txid)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(())
+        let Some(history) = current else {
+            return Ok("sending");
+        };
+        if whose_on(&mut tx, txid).await? == Whose::Own {
+            return Ok("sending");
+        }
+        let offers = Offers::read(&history).map_or(0, |o| o.offers_nobody_took());
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT transaction_id FROM transactions \
+             WHERE txid = ? AND status = 'sending' AND is_outgoing = 0",
+        )
+        .bind(txid)
+        .fetch_all(&mut *tx)
+        .await?;
+        fail_rows_on(&mut tx, &ids, "AND spent_by IS NULL", now).await?;
+        let history = append_req_history_note(
+            &history,
+            serde_json::json!({
+                "when": now.to_rfc3339(),
+                "what": HOLD_ENDED_NOTE,
+                "why": WHY_NOBODY_TOOK_IT,
+                "offers": offers,
+            }),
+        );
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'invalid', history = ?, updated_at = ? WHERE txid = ?",
+        )
+        .bind(history)
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *tx)
+        .await?;
+        commit(tx).await?;
+        tracing::warn!(txid = %txid, offers, marker = "received_hold_ended", "a received payment no broadcaster took: its hold is over and it is no longer listed");
+        Ok("failed")
     }
 
     /// `txid`'s stored bytes with the unproven ancestors the store holds, as
@@ -411,7 +370,7 @@ impl StorageSqlx {
 }
 
 /// `history` without the note of the last refused offer.
-fn without_offer_note(history: &str) -> String {
+pub(super) fn without_offer_note(history: &str) -> String {
     let mut object = history_object(history);
     if let Some(serde_json::Value::Array(notes)) = object.get_mut("notes") {
         notes.retain(|n| n.get("what").and_then(|w| w.as_str()) != Some(OFFERED_AGAIN_NOTE));

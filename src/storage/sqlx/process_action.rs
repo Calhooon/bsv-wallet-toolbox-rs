@@ -1364,10 +1364,22 @@ impl AliveCheck {
         answer: &Result<crate::services::GetStatusForTxidsResult>,
         txid: &str,
     ) -> Self {
+        let detail = answer
+            .iter()
+            .flat_map(|a| &a.results)
+            .find(|d| d.txid == txid);
+        Self::from_detail(answer, detail)
+    }
+
+    /// [`Self::of`] with the transaction's own detail in hand: a pass over
+    /// many finds each in a map, not in the list.
+    pub(crate) fn from_detail(
+        answer: &Result<crate::services::GetStatusForTxidsResult>,
+        detail: Option<&crate::services::TxStatusDetail>,
+    ) -> Self {
         let Ok(answer) = answer else {
             return Self::CouldNotLook;
         };
-        let detail = answer.results.iter().find(|d| d.txid == txid);
         match detail.map(|d| d.status.as_str()) {
             Some("known" | "mined") => Self::Alive,
             Some("unknown") if answer.status == "success" => Self::NotAlive,

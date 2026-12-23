@@ -1,5 +1,5 @@
 //! The toolbox's cadences, named in one place: the stranger's-spend check,
-//! when a payment is offered to the broadcasters again ([`next_offer`]) and
+//! what is done next about a payment no proof has settled ([`next_act`]) and
 //! how long broadcasters that do not answer are left alone
 //! ([`send_waiting_reask_minutes`]).
 //!
@@ -71,70 +71,141 @@ pub fn stranger_spend_recheck_minutes(attempts: u32) -> i64 {
         .min(STRANGER_SPEND_RECHECK_CAP_MINUTES)
 }
 
-/// Minutes until a payment is first offered to the broadcasters again: after
-/// the take or the last word that a node held it, for one a broadcaster
-/// took; after the last answered post, for one none has taken.
-pub const OFFER_FIRST_MINUTES: i64 = 60;
+/// How many new blocks after a take a payment's status is read at, where no
+/// broadcaster pushes its word to this host.
+pub const OPENING_BLOCKS: u32 = 6;
 
-/// The longest pause between two offers of one payment: a day.
-pub const OFFER_CAP_MINUTES: i64 = 24 * 60;
+/// A host's three figures for [`next_act`]. A monitor takes them with
+/// `Monitor::with_offer_pace`; the default is an hour, a day, and eight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferPace {
+    /// The first wait, doubled after each act that settled nothing.
+    pub threshold: Duration,
+    /// No wait is longer.
+    pub cap: Duration,
+    /// How often a received payment no broadcaster takes is offered again
+    /// after its opening post; then its hold ends.
+    pub received_offers: u32,
+}
 
-/// How often a received payment no broadcaster ever took is offered again
-/// after its first post.
-pub const RECEIVED_OFFERS_MAX: u32 = 8;
+impl Default for OfferPace {
+    fn default() -> Self {
+        Self {
+            threshold: Duration::from_secs(60 * 60),
+            cap: Duration::from_secs(24 * 60 * 60),
+            received_offers: 8,
+        }
+    }
+}
 
-/// What a payment is to the broadcasters, for [`next_offer`].
+impl OfferPace {
+    /// Refuse a threshold or a cap below one second: every pass would then
+    /// post every payment again.
+    pub fn check(&self) -> crate::Result<()> {
+        for (name, wait) in [("threshold", self.threshold), ("cap", self.cap)] {
+            if wait < Duration::from_secs(1) {
+                return Err(crate::Error::InvalidArgument(format!(
+                    "OfferPace names a {name} of {wait:?}: it is at least one second"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The wait after `settled_nothing` acts: the threshold doubled that
+    /// often, the doubling stopped at the cap.
+    fn wait(&self, settled_nothing: u32) -> Duration {
+        let doubled = 1u32.checked_shl(settled_nothing).unwrap_or(u32::MAX);
+        self.threshold.saturating_mul(doubled).min(self.cap)
+    }
+}
+
+/// Whose payment it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    /// One this wallet made.
+    Own,
+    /// One a payer gave it.
+    Received,
+}
+
+/// What a payment is to the broadcasters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
-    /// A broadcaster took it once; no status source knows it now.
-    Taken,
-    /// A payment of the wallet's own that no broadcaster ever took.
-    OwnUntaken,
-    /// A payment received that no broadcaster ever took.
-    ReceivedUntaken,
+    /// No broadcaster has taken it.
+    Untaken {
+        /// The offers since its opening post, that one not counted, which
+        /// were answered and which nobody took.
+        offers_nobody_took: u32,
+    },
+    /// A broadcaster took it once, whatever any has said since.
+    Taken {
+        /// A broadcaster pushes its word on it to this host.
+        pushes: bool,
+        /// New blocks since the take.
+        blocks_since_take: u32,
+        /// The re-asks that settled nothing, a refused one among them.
+        reasks_made: u32,
+    },
 }
 
-/// When a payment is offered to the broadcasters again.
+/// What is done next about a payment. A wait runs from the last act on it
+/// or, for a taken one, from a later hint that the network holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NextOffer {
-    /// It is due.
-    Now,
-    /// In this many minutes.
-    InMinutes(i64),
-    /// Not again. The payment keeps its word: nothing ends here.
-    NotAgain,
+pub enum NextAct {
+    /// After the wait, offer it to the broadcasters again.
+    OfferAgain {
+        /// The wait.
+        wait: Duration,
+    },
+    /// Read its status at the next new block, or re-ask after the wait,
+    /// whichever comes first.
+    ReadStatusAtNextBlockOrReask {
+        /// The re-ask's wait; the read has none.
+        wait: Duration,
+    },
+    /// After the wait, ask for its proof, and offer it again where every
+    /// status source answers that it is absent.
+    Reask {
+        /// The wait.
+        wait: Duration,
+    },
+    /// End the hold of a received payment now.
+    EndHold,
 }
 
-/// When a payment is offered again: the whole schedule, in one function that
-/// reads no clock and asks nobody.
+/// What is done next about a payment no proof has settled: the whole
+/// schedule, in one function that reads no clock and asks nobody.
 ///
-/// `posts` is how often it was offered and answered: the offers since a node
-/// last held it for a [`Standing::Taken`] one, every post, the first
-/// included, for the others. `minutes` is the time since the last of them
-/// (since the take, or the last word that a node held it, when there was
-/// none). A post no broadcaster answered is not one of them: it is the
-/// broadcasters that are left alone then ([`send_waiting_reask_minutes`]).
+/// Every wait is the threshold doubled to the cap ([`OfferPace`]). A payment
+/// of the wallet's own, and any a broadcaster took, has no end; a received
+/// one nobody took ends after [`OfferPace::received_offers`]. A try that no
+/// broadcaster answered counts for neither: it is the broadcasters that are
+/// left alone then ([`send_waiting_reask_minutes`]).
 ///
-/// The pause is [`OFFER_FIRST_MINUTES`], doubling to [`OFFER_CAP_MINUTES`].
-/// It has no end for a payment a broadcaster took, nor for one of the
-/// wallet's own. A received one that nobody ever took is offered
-/// [`RECEIVED_OFFERS_MAX`] times more.
-pub fn next_offer(standing: Standing, posts: u32, minutes: i64) -> NextOffer {
-    let again = match standing {
-        Standing::Taken => posts,
-        Standing::OwnUntaken | Standing::ReceivedUntaken => match posts.checked_sub(1) {
-            None => return NextOffer::Now,
-            Some(again) => again,
+/// Held to the shared rows of `tests/vectors/reoffer_pace_vectors.json`.
+pub fn next_act(pace: &OfferPace, whose: Whose, standing: Standing) -> NextAct {
+    match standing {
+        Standing::Untaken { offers_nobody_took }
+            if whose == Whose::Received && offers_nobody_took >= pace.received_offers =>
+        {
+            NextAct::EndHold
+        }
+        Standing::Untaken { offers_nobody_took } => NextAct::OfferAgain {
+            wait: pace.wait(offers_nobody_took),
         },
-    };
-    if standing == Standing::ReceivedUntaken && again >= RECEIVED_OFFERS_MAX {
-        return NextOffer::NotAgain;
-    }
-    let pause = (OFFER_FIRST_MINUTES << again.min(5)).min(OFFER_CAP_MINUTES);
-    if minutes >= pause {
-        NextOffer::Now
-    } else {
-        NextOffer::InMinutes(pause - minutes)
+        Standing::Taken {
+            pushes,
+            blocks_since_take,
+            reasks_made,
+        } => {
+            let wait = pace.wait(reasks_made);
+            if !pushes && blocks_since_take < OPENING_BLOCKS {
+                NextAct::ReadStatusAtNextBlockOrReask { wait }
+            } else {
+                NextAct::Reask { wait }
+            }
+        }
     }
 }
 
@@ -172,63 +243,93 @@ mod tests {
         assert_eq!(send_waiting_reask_minutes(u32::MAX), 64);
     }
 
-    /// The pauses of the first `n` offers, each waited out to the minute.
-    fn pauses(standing: Standing, from: u32, n: u32) -> Vec<i64> {
-        (from..from + n)
-            .map(|posts| match next_offer(standing, posts, 0) {
-                NextOffer::InMinutes(m) => {
-                    assert_eq!(next_offer(standing, posts, m - 1), NextOffer::InMinutes(1));
-                    assert_eq!(next_offer(standing, posts, m), NextOffer::Now);
-                    m
+    /// The stack's shared rows (`reoffer-pace-vectors/2`): each row's act and
+    /// wait are this function's.
+    #[test]
+    fn the_schedule_answers_every_shared_row() {
+        let file: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/vectors/reoffer_pace_vectors.json"
+        ))
+        .unwrap();
+        let rows = file["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 53);
+        let mut wrong = Vec::new();
+        for row in rows {
+            let number = |key: &str| row[key].as_u64().unwrap_or_else(|| panic!("{key}: {row}"));
+            let count = |key: &str| u32::try_from(number(key)).unwrap();
+            let pace = OfferPace {
+                threshold: Duration::from_secs(number("threshold_seconds")),
+                cap: Duration::from_secs(number("cap_seconds")),
+                received_offers: count("ends_after"),
+            };
+            let whose = match row["whose"].as_str().unwrap() {
+                "own" => Whose::Own,
+                "received" => Whose::Received,
+                other => panic!("{other}"),
+            };
+            let standing = match row["standing"].as_str().unwrap() {
+                "untaken" => Standing::Untaken {
+                    offers_nobody_took: count("offers_nobody_took"),
+                },
+                "taken" => Standing::Taken {
+                    pushes: row["instance_pushes"].as_bool().unwrap(),
+                    blocks_since_take: count("blocks_since_take"),
+                    reasks_made: count("reasks_made"),
+                },
+                other => panic!("{other}"),
+            };
+            let (does, wait) = match next_act(&pace, whose, standing) {
+                NextAct::OfferAgain { wait } => ("offer_again", Some(wait)),
+                NextAct::ReadStatusAtNextBlockOrReask { wait } => {
+                    ("read_status_at_next_block_or_reask", Some(wait))
                 }
-                other => panic!("offer {posts}: {other:?}"),
-            })
-            .collect()
-    }
-
-    const HOUR_TO_A_DAY: [i64; 8] = [60, 120, 240, 480, 960, 1440, 1440, 1440];
-
-    #[test]
-    fn a_taken_payment_is_offered_after_an_hour_doubling_to_a_day_without_end() {
-        assert_eq!(pauses(Standing::Taken, 0, 8), HOUR_TO_A_DAY);
-        let late = next_offer(Standing::Taken, u32::MAX, 1439);
-        assert_eq!(late, NextOffer::InMinutes(1));
-        assert_eq!(next_offer(Standing::Taken, u32::MAX, 1440), NextOffer::Now);
-    }
-
-    #[test]
-    fn an_own_payment_nobody_took_keeps_the_same_pace_without_end() {
-        assert_eq!(next_offer(Standing::OwnUntaken, 0, 0), NextOffer::Now);
-        assert_eq!(pauses(Standing::OwnUntaken, 1, 8), HOUR_TO_A_DAY);
-        let late = next_offer(Standing::OwnUntaken, u32::MAX, 1440);
-        assert_eq!(late, NextOffer::Now);
-    }
-
-    #[test]
-    fn a_received_payment_nobody_took_is_offered_eight_times_more() {
-        assert_eq!(next_offer(Standing::ReceivedUntaken, 0, 0), NextOffer::Now);
-        assert_eq!(pauses(Standing::ReceivedUntaken, 1, 8), HOUR_TO_A_DAY);
-        for posts in [9, 10, u32::MAX] {
-            let late = next_offer(Standing::ReceivedUntaken, posts, i64::MAX);
-            assert_eq!(late, NextOffer::NotAgain);
-        }
-    }
-
-    /// The cost of one payment no node holds, as posts to each broadcaster.
-    #[test]
-    fn one_forgotten_payment_costs_four_posts_the_first_day_and_ten_in_a_week() {
-        let offers_in = |minutes: i64| {
-            let (mut at, mut offers) = (0, 0);
-            while let NextOffer::InMinutes(m) = next_offer(Standing::Taken, offers, 0) {
-                at += m;
-                if at > minutes {
-                    break;
-                }
-                offers += 1;
+                NextAct::Reask { wait } => ("reask", Some(wait)),
+                NextAct::EndHold => ("end_hold", None),
+            };
+            let answer = serde_json::json!({
+                "does": does,
+                "wait_seconds": wait.map(|w| w.as_secs()),
+            });
+            if answer != row["next"] {
+                wrong.push(format!(
+                    "{}: {} expected, {answer}",
+                    row["name"], row["next"]
+                ));
             }
-            offers
-        };
-        assert_eq!(offers_in(24 * 60), 4);
-        assert_eq!(offers_in(7 * 24 * 60), 10);
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn the_defaults_are_the_shared_file_s() {
+        let file: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/vectors/reoffer_pace_vectors.json"
+        ))
+        .unwrap();
+        let pace = OfferPace::default();
+        let ours = serde_json::json!({
+            "threshold_seconds": pace.threshold.as_secs(),
+            "cap_seconds": pace.cap.as_secs(),
+            "ends_after": pace.received_offers,
+            "opening_blocks": OPENING_BLOCKS,
+        });
+        assert_eq!(ours, file["defaults"]);
+    }
+
+    #[test]
+    fn a_pace_with_no_wait_is_refused() {
+        assert!(OfferPace::default().check().is_ok());
+        for wait in [Duration::ZERO, Duration::from_millis(999)] {
+            let threshold = OfferPace {
+                threshold: wait,
+                ..OfferPace::default()
+            };
+            let cap = OfferPace {
+                cap: wait,
+                ..OfferPace::default()
+            };
+            assert!(threshold.check().is_err(), "threshold {wait:?}");
+            assert!(cap.check().is_err(), "cap {wait:?}");
+        }
     }
 }

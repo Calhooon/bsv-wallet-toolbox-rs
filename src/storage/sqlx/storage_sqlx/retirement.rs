@@ -451,7 +451,7 @@ async fn retired_rows_on(
 /// `ids` `failed`, each one's own outputs unspendable (`outputs_clause`
 /// narrows which: `AND spent_by IS NULL` for the retire), on the caller's
 /// write.
-async fn fail_rows_on(
+pub(super) async fn fail_rows_on(
     conn: &mut sqlx::SqliteConnection,
     ids: &[i64],
     outputs_clause: &str,

@@ -16,10 +16,12 @@ use bsv_rs::primitives::PrivateKey;
 use bsv_rs::wallet::{
     AbortActionArgs, CreateActionArgs, CreateActionOptions, CreateActionOutput, WalletInterface,
 };
+use bsv_wallet_toolbox_rs::services::cadence::OfferPace;
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::{
-    GetStatusForTxidsResult, MonitorStorage, PostBeefResult, PostTxResultForTxid, StorageSqlx,
-    TxStatusDetail, Wallet, WalletServices, WalletStorageProvider, WalletStorageWriter,
+    GetStatusForTxidsResult, Monitor, MonitorOptions, MonitorStorage, PostBeefResult,
+    PostTxResultForTxid, StorageSqlx, TxStatusDetail, Wallet, WalletServices,
+    WalletStorageProvider, WalletStorageWriter,
 };
 use offer_clock::last_post_at;
 
@@ -183,19 +185,47 @@ impl World {
         mock
     }
 
-    /// The check made at a new block, `txids` answered `status` and offers
-    /// `post`. How many posts it made; it asks the status sources once.
-    async fn block(&mut self, post: Post, status: Status, txids: &[String]) -> usize {
-        let mock = self.answering(post, status, txids);
+    /// The pass at a new block, `txids` answered `status` and offers `post`:
+    /// how often it read their status, and how many posts it made.
+    async fn pass_at_block(
+        &mut self,
+        post: Post,
+        status: Status,
+        txids: &[String],
+    ) -> (usize, usize) {
         self.height += 1;
+        let height = self.height;
         let store = self.store();
-        store
-            .set_max_acceptable_proof_height(self.height)
+        store.set_max_acceptable_proof_height(height).await.unwrap();
+        self.pass(post, status, txids).await
+    }
+
+    /// The pass with no new block.
+    async fn pass(&self, post: Post, status: Status, txids: &[String]) -> (usize, usize) {
+        let mock = self.answering(post, status, txids);
+        let store = self.store();
+        store.synchronize_transaction_statuses().await.unwrap();
+        // The seed's own parents are asked after at every pass.
+        let read = mock
+            .call_history()
+            .iter()
+            .filter(|c| c.method == "get_status_for_txids" && c.args[0].contains(&txids[0]))
+            .count();
+        (read, mock.call_count("post_beef"))
+    }
+
+    /// The posts of [`Self::pass_at_block`].
+    async fn block(&mut self, post: Post, status: Status, txids: &[String]) -> usize {
+        self.pass_at_block(post, status, txids).await.1
+    }
+
+    /// Every row of `txid` as one a payer gave the wallet.
+    async fn received(&self, txid: &str) {
+        sqlx::query("UPDATE transactions SET is_outgoing = 0 WHERE txid = ?")
+            .bind(txid)
+            .execute(self.store().writer())
             .await
             .unwrap();
-        store.synchronize_transaction_statuses().await.unwrap();
-        assert_eq!(mock.call_count("get_status_for_txids"), 1, "asked once");
-        mock.call_count("post_beef")
     }
 
     /// The send-waiting pass; how many posts it made.
@@ -311,24 +341,27 @@ async fn could_not_look_is_never_absent() {
     for status in [Status::Fault, Status::Gap] {
         w.after(10_000, &t[0]).await;
         assert_eq!(w.block(Post::Takes, status, &t).await, 0, "{status:?}");
-        assert!(w.history(&t[0]).await.get("offers").is_none(), "{status:?}");
     }
     w.after(60, &t[0]).await;
     assert_eq!(w.block(Post::Takes, Status::Absent, &t).await, 1);
 }
 
-/// A node that holds it again ends the run; the next one starts at an hour.
+/// A node that holds it starts the wait again and never the count: after two
+/// re-asks the next one is four hours from the node's word.
 #[tokio::test]
-async fn a_payment_a_node_holds_starts_its_schedule_afresh() {
+async fn a_node_that_holds_it_starts_the_wait_again_and_not_the_count() {
     let mut w = World::new(Post::Takes).await;
     let t = [w.pay().await];
     for pause in [60, 120] {
         w.after(pause, &t[0]).await;
         assert_eq!(w.block(Post::Takes, Status::Absent, &t).await, 1);
     }
+    w.after(200, &t[0]).await;
     assert_eq!(w.block(Post::Takes, Status::Held, &t).await, 0);
-    assert!(w.history(&t[0]).await.get("offers").is_none());
-    w.after(60, &t[0]).await;
+    assert_eq!(w.pass(Post::Takes, Status::Absent, &t).await, (0, 0));
+    w.after(239, &t[0]).await;
+    assert_eq!(w.block(Post::Takes, Status::Absent, &t).await, 0);
+    w.after(240, &t[0]).await;
     assert_eq!(w.block(Post::Takes, Status::Absent, &t).await, 1);
 }
 
@@ -337,10 +370,13 @@ async fn a_payment_a_node_holds_starts_its_schedule_afresh() {
 async fn an_offer_taken_names_the_taker() {
     let mut w = World::new(Post::Takes).await;
     let t = [w.pay().await];
-    sqlx::query("DELETE FROM broadcast_seen")
-        .execute(w.store().writer())
-        .await
-        .unwrap();
+    // Of a take no provider recorded, the wait runs from the request.
+    for sql in [
+        "DELETE FROM broadcast_seen",
+        "UPDATE proven_tx_reqs SET created_at = '2020-01-01T00:00:00+00:00'",
+    ] {
+        sqlx::query(sql).execute(w.store().writer()).await.unwrap();
+    }
     w.after(60, &t[0]).await;
     assert_eq!(w.block(Post::Takes, Status::Absent, &t).await, 1);
     assert_eq!(w.words(&t[0]).await, taken());
@@ -400,6 +436,7 @@ async fn the_ways_out_answer_as_before_at_every_step() {
         ("a rival named", 120, Post::NamesRival, Status::Absent, 1),
         ("taken again", 240, Post::Takes, Status::Absent, 1),
         ("held", 10, Post::Takes, Status::Held, 0),
+        ("asked again", 480, Post::Takes, Status::Held, 0),
     ];
     for (step, minutes, post, status, posts) in steps {
         w.after(minutes, &t[0]).await;
@@ -430,7 +467,8 @@ async fn silent_broadcasters_are_left_alone_together() {
         assert_eq!(paused, 0, "{post:?}: left alone");
         for txid in &t {
             assert_eq!(w.words(txid).await, taken(), "{post:?}");
-            assert_eq!(w.history(txid).await["offers"]["posts"], 0, "{post:?}");
+            let counted = w.history(txid).await["reasks"]["reasks"].as_u64();
+            assert_eq!(counted.unwrap_or(0), 0, "{post:?}");
             w.after(60, txid).await;
         }
         let back = w.block(Post::Orphan, Status::Absent, &t).await;
@@ -457,31 +495,229 @@ async fn an_own_payment_nobody_took_keeps_the_pace_without_end() {
     }
 }
 
-/// A received payment nobody took: one post and eight offers. It keeps
-/// `sending`; nothing is ended; the check at each block still reads it, and a
-/// node that holds it has it offered and taken.
+/// A received payment nobody took: one post and eight offers, and with the
+/// eighth its hold ends in the same pass, with the reason: the row `failed`,
+/// its outputs no longer listed, the request `invalid`, nothing posted after.
+/// RED before, where it stayed `sending` for ever.
 #[tokio::test]
-async fn a_received_payment_nobody_took_is_offered_eight_times() {
+async fn a_received_payment_nobody_took_ends_at_its_eighth_offer() {
     let mut w = World::new(Post::Refuses).await;
     let t = [w.pay().await];
-    sqlx::query("UPDATE transactions SET is_outgoing = 0 WHERE txid = ?")
-        .bind(&t[0])
-        .execute(w.store().writer())
+    w.received(&t[0]).await;
+    for (offer, pause) in [60, 120, 240, 480, 960, 1440, 1440, 1440]
+        .into_iter()
+        .enumerate()
+    {
+        let words = w.words(&t[0]).await;
+        assert_eq!(words, ("sending".to_string(), "unsent".to_string()));
+        w.after(pause - 1, &t[0]).await;
+        assert_eq!(w.send_waiting(Post::Refuses, &t).await, 0, "{offer}");
+        w.after(pause, &t[0]).await;
+        assert_eq!(w.send_waiting(Post::Refuses, &t).await, 1, "{offer}");
+    }
+    let words = w.words(&t[0]).await;
+    assert_eq!(words, ("failed".to_string(), "invalid".to_string()));
+    let listed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outputs o JOIN transactions t USING (transaction_id) \
+         WHERE t.txid = ? AND o.spendable = 1",
+    )
+    .bind(&t[0])
+    .fetch_one(w.store().pool())
+    .await
+    .unwrap();
+    assert_eq!(listed, 0);
+    let history = w.history(&t[0]).await;
+    let last = history["notes"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["what"], "holdEnded", "{history}");
+    assert_eq!(last["why"], "noBroadcasterTookIt");
+    assert_eq!(last["offers"], 8);
+    w.after(10_000, &t[0]).await;
+    assert_eq!(w.send_waiting(Post::Refuses, &t).await, 0);
+    assert_eq!(w.block(Post::Refuses, Status::Absent, &t).await, 0);
+}
+
+/// The hold is not ended over a source that holds the payment: it is taken.
+#[tokio::test]
+async fn a_received_payment_a_source_holds_is_taken_and_not_ended() {
+    let w = World::new(Post::Refuses).await;
+    let t = [w.pay().await];
+    w.received(&t[0]).await;
+    for _ in 0..7 {
+        w.after(10_000, &t[0]).await;
+        assert_eq!(w.send_waiting(Post::Refuses, &t).await, 1);
+    }
+    w.after(10_000, &t[0]).await;
+    w.answering(Post::Unavailable, Status::Held, &t);
+    w.answering(Post::Refuses, Status::Held, &t);
+    w.store()
+        .send_waiting_transactions(Duration::ZERO)
         .await
         .unwrap();
-    let mut offers = 0;
-    for _ in 0..20 {
-        w.after(10_000, &t[0]).await;
-        offers += w.send_waiting(Post::Refuses, &t).await;
-    }
-    assert_eq!(offers, 8);
-    let words = w.words(&t[0]).await;
-    assert_eq!(words, ("sending".to_string(), "sending".to_string()));
-    assert_eq!(w.block(Post::Refuses, Status::Absent, &t).await, 0);
-    assert_eq!(w.block(Post::Refuses, Status::Held, &t).await, 0);
-    w.after(1, &t[0]).await;
-    assert_eq!(w.send_waiting(Post::Takes, &t).await, 1);
     assert_eq!(w.words(&t[0]).await, taken());
+}
+
+/// Taken and with no push: its status is read at each of the first six new
+/// blocks, at no later one, and asked after when the wait has passed, block
+/// or none. RED before, where every block read it and nothing else did.
+#[tokio::test]
+async fn a_taken_payment_is_read_at_six_blocks_and_then_asked_after() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    for block in 1..=6 {
+        let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+        assert_eq!(read, (1, 0), "block {block}");
+        assert_eq!(w.pass(Post::Takes, Status::Held, &t).await, (0, 0));
+    }
+    for block in 7..=12 {
+        let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+        assert_eq!(read, (0, 0), "block {block}");
+    }
+    for pause in [60, 120, 240, 480, 960, 1440, 1440] {
+        w.after(pause - 1, &t[0]).await;
+        assert_eq!(w.pass(Post::Takes, Status::Held, &t).await, (0, 0));
+        w.after(pause, &t[0]).await;
+        assert_eq!(w.pass(Post::Takes, Status::Held, &t).await, (1, 0));
+    }
+}
+
+/// Whichever comes first: the wait of a payment still in its first blocks
+/// passes with no block, and it is asked after then.
+#[tokio::test]
+async fn a_wait_that_passes_before_the_next_block_is_a_reask() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    assert_eq!(w.block(Post::Takes, Status::Absent, &t).await, 0);
+    w.after(60, &t[0]).await;
+    assert_eq!(w.pass(Post::Orphan, Status::Absent, &t).await, (1, 1));
+    w.after(119, &t[0]).await;
+    assert_eq!(w.pass(Post::Orphan, Status::Absent, &t).await, (0, 0));
+    w.after(120, &t[0]).await;
+    assert_eq!(w.pass(Post::Orphan, Status::Absent, &t).await, (1, 1));
+}
+
+/// Taken by a broadcaster that pushes: no block reads it, the wait does,
+/// and a pushed word starts the wait again. RED before.
+#[tokio::test]
+async fn a_payment_whose_broadcaster_pushes_is_never_read_at_a_block() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    let seen = || {
+        w.store()
+            .mark_transaction_seen_on_network_by(&t[0], "ArcadeV2")
+    };
+    seen().await.unwrap();
+    for block in 1..=3 {
+        let read = w.pass_at_block(Post::Takes, Status::Absent, &t).await;
+        assert_eq!(read, (0, 0), "block {block}");
+    }
+    w.after(60, &t[0]).await;
+    w.store()
+        .mark_transaction_seen_on_network_by(&t[0], "ArcadeV2")
+        .await
+        .unwrap();
+    assert_eq!(w.pass(Post::Takes, Status::Absent, &t).await, (0, 0));
+    w.after(60, &t[0]).await;
+    assert_eq!(w.pass(Post::Orphan, Status::Absent, &t).await, (1, 1));
+}
+
+/// A word that it is in a block, with no proof stored: every pass asks for
+/// the proof, far past the first blocks, until every source calls it absent.
+#[tokio::test]
+async fn a_payment_said_to_be_in_a_block_is_asked_for_its_proof_at_every_pass() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    for _ in 0..8 {
+        w.pass_at_block(Post::Takes, Status::Held, &t).await;
+    }
+    assert_eq!(w.pass(Post::Takes, Status::Held, &t).await, (0, 0));
+    w.store().ask_for_proof_next(&t[0]).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(w.pass(Post::Takes, Status::Held, &t).await, (1, 0));
+    }
+    assert_eq!(w.pass(Post::Takes, Status::Absent, &t).await, (1, 0));
+    assert_eq!(w.pass(Post::Takes, Status::Absent, &t).await, (0, 0));
+}
+
+/// The counts go when the payment leaves the schedule, and only then: a
+/// stored proof that is refuted later starts at an hour again.
+#[tokio::test]
+async fn a_proof_that_is_refuted_starts_the_count_at_nothing() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    for pause in [60, 120, 240] {
+        w.after(pause, &t[0]).await;
+        assert_eq!(w.block(Post::Takes, Status::Absent, &t).await, 1);
+    }
+    assert_eq!(w.history(&t[0]).await["reasks"]["reasks"], 3);
+    for sql in [
+        "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at) \
+         SELECT txid, 1, 0, 'aa', 'bb', x'00', raw_tx, created_at, updated_at FROM proven_tx_reqs WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = (SELECT MAX(proven_tx_id) FROM proven_txs) WHERE txid = ?",
+        "UPDATE transactions SET status = 'completed', proven_tx_id = (SELECT MAX(proven_tx_id) FROM proven_txs) WHERE txid = ?",
+    ] {
+        sqlx::query(sql).bind(&t[0]).execute(w.store().writer()).await.unwrap();
+    }
+    assert!(w.store().demote_stale_proof(&t[0]).await.unwrap());
+    assert_eq!(w.words(&t[0]).await, taken());
+    assert!(w.history(&t[0]).await.get("reasks").is_none());
+}
+
+/// The host's three settings: its own threshold, cap and count are the ones
+/// kept, and a threshold of zero is no monitor.
+#[tokio::test]
+async fn a_host_names_its_threshold_its_cap_and_its_count() {
+    let w = World::new(Post::Refuses).await;
+    let t = [w.pay().await];
+    w.received(&t[0]).await;
+    let monitor = |threshold, cap, received_offers| {
+        Monitor::with_offer_pace(
+            Arc::new(w.store().clone()),
+            Arc::new(MockWalletServices::new()),
+            MonitorOptions::default(),
+            OfferPace {
+                threshold: Duration::from_secs(threshold),
+                cap: Duration::from_secs(cap),
+                received_offers,
+            },
+        )
+    };
+    let refused = monitor(0, 86_400, 8).err().unwrap().to_string();
+    assert!(refused.contains("threshold"), "{refused}");
+    assert!(monitor(3_600, 0, 8).is_err());
+    // Refused, it changed nothing.
+    w.after(59, &t[0]).await;
+    assert_eq!(w.send_waiting(Post::Refuses, &t).await, 0);
+    monitor(600, 1_500, 3).unwrap();
+    for pause in [10, 20, 25] {
+        w.after(pause - 1, &t[0]).await;
+        assert_eq!(w.send_waiting(Post::Refuses, &t).await, 0, "{pause}");
+        assert_eq!(w.words(&t[0]).await.0, "sending");
+        w.after(pause, &t[0]).await;
+        assert_eq!(w.send_waiting(Post::Refuses, &t).await, 1, "{pause}");
+    }
+    assert_eq!(w.words(&t[0]).await.0, "failed", "the third was the last");
+}
+
+/// The check-for-proofs task runs its pass when a re-ask is due, with no new
+/// block and no two hours gone by, and not a minute before.
+#[tokio::test]
+async fn the_proof_task_runs_when_a_reask_is_due() {
+    let w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    let store = Arc::new(w.store().clone());
+    assert!(store.reask_is_due(), "no pass has looked yet");
+    assert_eq!(w.pass(Post::Takes, Status::Held, &t).await, (0, 0));
+    assert!(!store.reask_is_due());
+    // A minute of the hour is left when the pass looks.
+    let pace = |secs| OfferPace {
+        threshold: Duration::from_secs(secs),
+        ..OfferPace::default()
+    };
+    store.set_offer_pace(pace(1)).unwrap();
+    w.pass(Post::Takes, Status::Held, &t).await;
+    assert!(!store.reask_is_due());
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert!(store.reask_is_due());
 }
 
 /// One payment that draws no answer while others are answered is its own

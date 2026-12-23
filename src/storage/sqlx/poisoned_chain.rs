@@ -39,6 +39,7 @@
 //! that reaches a proven transaction is refused: a proven descendant means
 //! the root is on chain and the verdict was wrong.
 
+use super::storage_sqlx::history_when_taken;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -594,8 +595,11 @@ impl StorageSqlx {
             .await;
             if execute {
                 sqlx::query(
-                    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
-                     WHERE txid = ? AND status IN ('unsent', 'sending', 'unknown', 'callback', 'unconfirmed', 'invalid')",
+                    concat!(
+                        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ?, history = ",
+                        history_when_taken!(),
+                        " WHERE txid = ? AND status IN ('unsent', 'sending', 'unknown', 'callback', 'unconfirmed', 'invalid')"
+                    ),
                 )
                 .bind(now)
                 .bind(root_txid)

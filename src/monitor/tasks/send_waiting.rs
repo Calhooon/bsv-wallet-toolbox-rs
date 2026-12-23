@@ -29,7 +29,7 @@ const DEFAULT_MIN_AGE_SECS: u64 = 30;
 /// 5. On success: updates status to 'unmined'
 /// 6. On any other word (a transient word, a fault, a 465 or any other
 ///    definitive rejection, a double spend): records it on the request and
-///    offers it again by the schedule (`services::cadence::next_offer`),
+///    offers it again by the schedule (`services::cadence::next_act`),
 ///    never retiring the transaction for a word or a count of them
 ///    (bsv-stack-lean #65 and #66); a competitor the word names is queued
 ///    for a proof ask, and its checked proof alone writes `doubleSpend`

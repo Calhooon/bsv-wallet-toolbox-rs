@@ -8,7 +8,7 @@ use crate::services::broadcast_memory::{
 };
 
 use super::super::competitor_proof::TakeRows;
-use super::offers::{waiting_after_post, waiting_standing_on};
+use super::offers::{waiting_after_post, whose_on, WaitingAct};
 
 /// How many notes a request's history keeps, the newest.
 pub(in crate::storage::sqlx) const REQ_HISTORY_NOTES_KEPT: usize = 32;
@@ -73,18 +73,17 @@ pub(in crate::storage::sqlx) fn append_req_history_note(
 impl StorageSqlx {
     /// A post drew no accepting word, or never reached a broadcaster: the
     /// words are recorded on the request's history, and one some broadcaster
-    /// `answered` counts for its schedule (`services::cadence::next_offer`).
-    /// The transaction's word, its inputs and its outputs do not move. The
-    /// request stays `unsent`; one the schedule offers no more is left
-    /// `sending`, the word the check made at each block reads, so a payment
-    /// that reaches a block after all is still learnt.
+    /// `answered` counts for its schedule (`services::cadence::next_act`).
+    /// The transaction's word, its inputs and its outputs do not move and the
+    /// request stays `unsent`. Answers whether the payment has offers left;
+    /// one that has none is the caller's to end ([`Self::end_hold`]).
     pub(in crate::storage::sqlx) async fn record_send_waiting_hint(
         &self,
         req: &TableProvenTxReq,
         answered: bool,
         words: serde_json::Value,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let attempts = req.attempts.saturating_add(1);
         // The request as it stands in this write, not as this pass read it:
         // a note written since (a take that counted for nothing) is kept,
@@ -97,14 +96,10 @@ impl StorageSqlx {
             .fetch_optional(&mut *tx)
             .await?;
         let Some(current) = current else {
-            return Ok(());
+            return Ok(true);
         };
-        let standing = waiting_standing_on(&mut tx, &req.txid).await?;
-        let after = waiting_after_post(&current, standing, answered, now);
-        let status = match after.next_minutes {
-            Some(_) => "unsent",
-            None => "sending",
-        };
+        let whose = whose_on(&mut tx, &req.txid).await?;
+        let after = waiting_after_post(&current, &self.offer_pace()?, whose, answered, now);
         let history = append_req_history_note(
             &after.history,
             serde_json::json!({
@@ -115,15 +110,39 @@ impl StorageSqlx {
                 "nextReaskMinutes": after.next_minutes,
             }),
         );
-        sqlx::query("UPDATE proven_tx_reqs SET status = ?, attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
-            .bind(status)
+        sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
             .bind(i64::from(attempts))
             .bind(history)
             .bind(now)
             .bind(req.proven_tx_req_id)
             .execute(&mut *tx)
             .await?;
-        commit(tx).await
+        commit(tx).await?;
+        Ok(after.next_minutes.is_some())
+    }
+
+    /// [`Self::record_send_waiting_hint`], and the end of the payment's hold
+    /// where that was its last offer. The answer for `req` after it.
+    async fn after_no_take(
+        &self,
+        req: &TableProvenTxReq,
+        answered: bool,
+        words: serde_json::Value,
+        now: chrono::DateTime<chrono::Utc>,
+        services: &dyn crate::services::WalletServices,
+    ) -> Result<SendWithResult> {
+        let stays = self
+            .record_send_waiting_hint(req, answered, words, now)
+            .await?;
+        let word = if stays {
+            "sending"
+        } else {
+            self.end_hold(&req.txid, services).await?
+        };
+        Ok(SendWithResult {
+            txid: req.txid.clone(),
+            status: word.to_string(),
+        })
     }
 
     /// The answer for `req` after a take, from what the store holds then:
@@ -154,6 +173,7 @@ impl StorageSqlx {
             _ => "failed",
         };
         if !applied || word == "failed" {
+            // The end of a hold is the next pass's here: a take was heard.
             self.record_send_waiting_hint(req, true, post_beef_words(results), now)
                 .await?;
         }
@@ -201,11 +221,11 @@ impl StorageSqlx {
         let (history, next) = if outcome == "serviceError" {
             (
                 history,
-                Some(crate::services::cadence::SEND_WAITING_REASK_FIRST_MINUTES),
+                Some(crate::services::cadence::SEND_WAITING_REASK_FIRST_MINUTES.unsigned_abs()),
             )
         } else {
-            let standing = waiting_standing_on(&mut tx, txid).await?;
-            let after = waiting_after_post(&history, standing, true, now);
+            let whose = whose_on(&mut tx, txid).await?;
+            let after = waiting_after_post(&history, &self.offer_pace()?, whose, true, now);
             (after.history, after.next_minutes)
         };
         let history = append_req_history_note(
@@ -259,9 +279,9 @@ impl StorageSqlx {
         // Only the payments due by their schedule, and none while the
         // broadcasters are left alone.
         let now = chrono::Utc::now();
-        let reqs = self.waiting_due(reqs, now).await?;
+        let acts = self.waiting_due(reqs, now).await?;
 
-        if reqs.is_empty() {
+        if acts.is_empty() {
             return Ok(None);
         }
 
@@ -269,14 +289,25 @@ impl StorageSqlx {
 
         tracing::debug!(
             "send_waiting_transactions: broadcasting {} transactions",
-            reqs.len()
+            acts.len()
         );
 
         let mut send_with_results = Vec::new();
         // Has a broadcaster answered in this pass?
         let mut heard = false;
 
-        for req in &reqs {
+        for act in &acts {
+            let req = match act {
+                WaitingAct::Offer(req) => req,
+                WaitingAct::EndHold(req) => {
+                    let word = self.end_hold(&req.txid, &*services).await?;
+                    send_with_results.push(SendWithResult {
+                        txid: req.txid.clone(),
+                        status: word.to_string(),
+                    });
+                    continue;
+                }
+            };
             // Get raw_tx for this proven_tx_req
             let raw_tx = match &req.raw_tx {
                 Some(tx) if !tx.is_empty() => tx.clone(),
@@ -542,22 +573,21 @@ impl StorageSqlx {
                             // (the parent may land any time) and abandonment belongs to a
                             // corroborated, multi-source reconcile — never to a retry
                             // counter.
-                            self.record_send_waiting_hint(
-                                req,
-                                was_answered || heard,
-                                post_beef_words(&results_vec),
-                                now,
-                            )
-                            .await?;
+                            let answer = self
+                                .after_no_take(
+                                    req,
+                                    was_answered || heard,
+                                    post_beef_words(&results_vec),
+                                    now,
+                                    &*services,
+                                )
+                                .await?;
                             tracing::warn!(
                                 "send_waiting: tx {} orphan mempool (attempt {}): stays announced, inputs locked, re-asked on the cadence",
                                 req.txid,
                                 attempts
                             );
-                            send_with_results.push(SendWithResult {
-                                txid: req.txid.clone(),
-                                status: "sending".to_string(),
-                            });
+                            send_with_results.push(answer);
                             continue;
                         }
 
@@ -594,13 +624,15 @@ impl StorageSqlx {
                                     .push(self.after_take(req, true, &results_vec, now).await?);
                                 continue;
                             }
-                            self.record_send_waiting_hint(
-                                req,
-                                true,
-                                post_beef_words(&results_vec),
-                                now,
-                            )
-                            .await?;
+                            let answer = self
+                                .after_no_take(
+                                    req,
+                                    true,
+                                    post_beef_words(&results_vec),
+                                    now,
+                                    &*services,
+                                )
+                                .await?;
                             let competitors: Vec<String> = results_vec
                                 .iter()
                                 .flat_map(|r| r.txid_results.iter())
@@ -614,10 +646,7 @@ impl StorageSqlx {
                                 is_double_spend,
                                 attempts
                             );
-                            send_with_results.push(SendWithResult {
-                                txid: req.txid.clone(),
-                                status: "sending".to_string(),
-                            });
+                            send_with_results.push(answer);
                             continue;
                         } else {
                             // A transient word (a 5xx, a 429, ARC's 400 for a
@@ -627,22 +656,21 @@ impl StorageSqlx {
                             // is about this one, which takes its place in the
                             // schedule; else the broadcasters are left alone
                             // and the pass ends.
-                            self.record_send_waiting_hint(
-                                req,
-                                heard,
-                                post_beef_words(&results_vec),
-                                now,
-                            )
-                            .await?;
+                            let answer = self
+                                .after_no_take(
+                                    req,
+                                    heard,
+                                    post_beef_words(&results_vec),
+                                    now,
+                                    &*services,
+                                )
+                                .await?;
                             tracing::warn!(
                                 "send_waiting: tx {} drew no accepting word (attempt {}): stays announced, re-asked on the cadence",
                                 req.txid,
                                 attempts
                             );
-                            send_with_results.push(SendWithResult {
-                                txid: req.txid.clone(),
-                                status: "sending".to_string(),
-                            });
+                            send_with_results.push(answer);
                             if !heard {
                                 self.broadcasters_were_silent(now).await?;
                                 break;
@@ -662,18 +690,17 @@ impl StorageSqlx {
                     // A fault reaching the broadcasters is no word about the
                     // transaction: recorded, never a retire however many
                     // there have been (bsv-stack-lean #65).
-                    self.record_send_waiting_hint(
-                        req,
-                        heard,
-                        serde_json::json!([{ "error": e.to_string() }]),
-                        now,
-                    )
-                    .await?;
+                    let answer = self
+                        .after_no_take(
+                            req,
+                            heard,
+                            serde_json::json!([{ "error": e.to_string() }]),
+                            now,
+                            &*services,
+                        )
+                        .await?;
 
-                    send_with_results.push(SendWithResult {
-                        txid: req.txid.clone(),
-                        status: "sending".to_string(),
-                    });
+                    send_with_results.push(answer);
                     if !heard {
                         self.broadcasters_were_silent(now).await?;
                         break;

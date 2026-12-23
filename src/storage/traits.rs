@@ -1274,6 +1274,31 @@ pub trait MonitorStorage: WalletStorageProvider {
         ))
     }
 
+    /// Set the host's pace for offering a payment again
+    /// (`Monitor::with_offer_pace`). Refused where
+    /// [`crate::services::cadence::OfferPace::check`] refuses it, and by a
+    /// store that paces nothing itself.
+    fn set_offer_pace(&self, pace: crate::services::cadence::OfferPace) -> Result<()> {
+        let _ = pace;
+        Err(Error::InvalidOperation(
+            "this storage takes no offer pace: the host that keeps the store sets it".to_string(),
+        ))
+    }
+
+    /// Is a payment a broadcaster took due to be asked after again, with no
+    /// new block? Answered from memory; the check-for-proofs task asks each
+    /// minute.
+    fn reask_is_due(&self) -> bool {
+        false
+    }
+
+    /// A word pushed to this host says `txid` is in a block and brought no
+    /// proof that could be stored: every pass asks for its proof from now on.
+    async fn ask_for_proof_next(&self, txid: &str) -> Result<()> {
+        let _ = txid;
+        Ok(())
+    }
+
     /// Synchronize transaction statuses by fetching merkle proofs.
     ///
     /// This method:
@@ -1303,7 +1328,8 @@ pub trait MonitorStorage: WalletStorageProvider {
     ///    request it could not read, an orphan-mempool hold, a transport
     ///    error): the request stays unsent with the words recorded on its
     ///    history, and the next offer waits for
-    ///    [`crate::services::cadence::next_offer`]; when no broadcaster
+    ///    [`crate::services::cadence::next_act`], which also ends the hold
+    ///    of a received payment nobody took; when no broadcaster
     ///    answered, all of them wait for
     ///    [`crate::services::cadence::send_waiting_reask_minutes`]. No count
     ///    of them retires the transaction; the one retire is the host's

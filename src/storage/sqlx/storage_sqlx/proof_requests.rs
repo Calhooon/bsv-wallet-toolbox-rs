@@ -101,9 +101,19 @@ impl StorageSqlx {
         };
 
         let reqs = self.find_proven_tx_reqs(args).await?;
+        let gate = self.max_acceptable_proof_height().await?;
+        let new_block = {
+            let mut conn = self.pool().acquire().await?;
+            gate > super::monitor_state::read_proof_attempt_height_on(&mut conn).await?
+        };
+        let (reqs, pass) = self.on_schedule(reqs, gate, new_block).await?;
         let reqs = self.without_unprovable(reqs).await?;
 
         if reqs.is_empty() {
+            if new_block {
+                self.count_block_asked(gate).await?;
+            }
+            self.set_next_reask(&pass, chrono::Utc::now())?;
             return Ok(Vec::new());
         }
 
@@ -127,15 +137,26 @@ impl StorageSqlx {
             .prove_triaged(&reqs, &triage_result, services.as_ref())
             .await?;
         // After the proofs, so an offer never keeps one waiting, and never
-        // an error of theirs: what is not offered now is due at the next
-        // block.
+        // an error of theirs: what is not offered now stays due.
         if let Err(e) = self
-            .offer_forgotten(&reqs, &triage_result, services.as_ref())
+            .follow_schedule(pass, &reqs, &triage_result, services.as_ref())
             .await
         {
-            tracing::warn!(error = %e, "synchronize_transaction_statuses: the offer of forgotten payments ended early");
+            tracing::warn!(error = %e, "synchronize_transaction_statuses: the re-asks of taken payments ended early");
         }
         Ok(results)
+    }
+
+    /// The pass asked at the processed height `gate`: whether it was the
+    /// first to.
+    async fn count_block_asked(&self, gate: u32) -> Result<bool> {
+        let mut tx = self.write_tx().await?;
+        let counted = super::monitor_state::read_proof_attempt_height_on(&mut tx).await?;
+        if gate > counted {
+            super::monitor_state::write_proof_attempt_height_on(&mut tx, gate).await?;
+        }
+        commit(tx).await?;
+        Ok(gate > counted)
     }
 
     /// The proofs of the requests the triage calls mined, and the attempt
@@ -273,15 +294,7 @@ impl StorageSqlx {
         // TaskCheckForProofs.ts:49), so its 144 is about a day of blocks. A
         // pass at a gate already counted (an Arcade MINED word, the 2-hour
         // fallback, a `tick`, a nosend proof) asks but counts nothing.
-        let counts_as_attempt = {
-            let mut tx = self.write_tx().await?;
-            let counted = super::monitor_state::read_proof_attempt_height_on(&mut tx).await?;
-            if proof_gate > counted {
-                super::monitor_state::write_proof_attempt_height_on(&mut tx, proof_gate).await?;
-            }
-            commit(tx).await?;
-            proof_gate > counted
-        };
+        let counts_as_attempt = self.count_block_asked(proof_gate).await?;
 
         let mut results = Vec::new();
 

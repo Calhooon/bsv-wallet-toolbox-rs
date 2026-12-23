@@ -258,7 +258,8 @@ async fn assert_fetch_fallback(storage: &StorageSqlx, ev: &ArcadeStatusEvent) {
         .await
         .unwrap());
     assert!(trigger.load(Ordering::SeqCst));
-    assert_pending(storage, writes_before).await;
+    // The one row: the request, asked for its proof by every pass from here.
+    assert_pending(storage, writes_before + 1).await;
 }
 
 #[tokio::test]
@@ -550,7 +551,11 @@ async fn status_delivery_commits_statuses_and_hint_once() {
         assert!(ArcadeEventsTask::apply_event(&scene.storage, &ev, &trigger)
             .await
             .unwrap());
-        assert_eq!(commits.load(Ordering::SeqCst), 1, "{status}");
+        // A word that it is in a block is a second write, after the word's
+        // own: every pass asks for its proof from here.
+        let in_block = !status.starts_with("SEEN");
+        let expected = 1 + u64::from(in_block);
+        assert_eq!(commits.load(Ordering::SeqCst), expected, "{status}");
         assert_eq!(status_words(&scene.storage).await, ["unmined", "unproven"]);
         let memory = scene
             .storage

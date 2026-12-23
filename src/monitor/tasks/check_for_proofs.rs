@@ -1,7 +1,7 @@
 //! CheckForProofs task - fetches merkle proofs for unconfirmed transactions.
 //!
 //! Event-driven: runs when a new block header is detected (via shared trigger flag)
-//! or on a 2-hour fallback timer. Matches TS pattern: `TaskCheckForProofs.checkNow`.
+//! when a payment is due to be asked after again, or on a 2-hour fallback timer. Matches TS pattern: `TaskCheckForProofs.checkNow`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,8 @@ const FALLBACK_INTERVAL_SECS: u64 = 2 * 60 * 60;
 /// Task that checks for merkle proofs for transactions that need confirmation.
 ///
 /// This task:
-/// 1. Only runs when triggered by a new block header OR on a 2-hour fallback
+/// 1. Only runs when triggered by a new block header, when a payment is due
+///    to be asked after again, OR on a 2-hour fallback
 /// 2. Calls storage.synchronize_transaction_statuses() which:
 ///    a. Triages transactions via batch status check (Go pattern)
 ///    b. Fetches merkle proofs for confirmed txs with 500ms throttle (TS pattern)
@@ -105,12 +106,16 @@ where
             }
         };
 
-        if !triggered && !fallback_due {
-            return Ok(TaskResult::new()); // Skip — no new block and fallback not due
+        let reask_due = self.storage.reask_is_due();
+
+        if !triggered && !fallback_due && !reask_due {
+            return Ok(TaskResult::new()); // Skip — nothing to ask after
         }
 
         if triggered {
             tracing::debug!("check_for_proofs: triggered by new block header");
+        } else if reask_due {
+            tracing::debug!("check_for_proofs: a payment is due to be asked after again");
         } else {
             tracing::debug!("check_for_proofs: running on 2-hour fallback timer");
         }

@@ -18,6 +18,7 @@
 
 mod config;
 mod daemon;
+mod offer_pace;
 pub mod reorg_ops;
 pub mod tasks;
 
