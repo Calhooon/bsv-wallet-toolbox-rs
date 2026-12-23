@@ -114,8 +114,7 @@ fn active_enabled(
 /// wallet's user.
 type Opened = (Arc<dyn MonitorStorage>, TableSettings, TableUser);
 
-/// Marks the stores that answered open, each found by its object: a listing
-/// `take_key` dropped meanwhile is passed over.
+/// Marks the stores that answered open, each found by its object.
 fn mark_open(stores: &mut [ManagedStorage], opened: Vec<Opened>) {
     for (storage, settings, user) in opened {
         if let Some(store) = stores
@@ -168,10 +167,9 @@ type LockQueue = Arc<tokio::sync::Semaphore>;
 /// ```
 pub struct WalletStorageManager {
     /// All configured stores including active, backups, and conflicting,
-    /// each listed once: `new` by the object, `take_key` and `list_once` by
-    /// the storage identity key. A listing is dropped only by `take_key`,
-    /// ahead of the end of the earliest open, when no role is held; after it
-    /// stores are only appended, so an index names one store.
+    /// each object listed once (`new`, `list_once`); two objects are two
+    /// stores, whatever their storage identity keys. Stores are only
+    /// appended, so an index names one store.
     stores: RwLock<Vec<ManagedStorage>>,
 
     /// Whether makeAvailable has been called and storage is ready.
@@ -237,17 +235,10 @@ pub struct WalletStorageManager {
 /// use.
 struct ServiceStores {
     /// Every store, in the order of the manager's `stores`: a store joins
-    /// both, or leaves both, in one step.
-    all: Vec<Listed>,
+    /// both in one step.
+    all: Vec<Arc<dyn MonitorStorage>>,
     /// The active; before the earliest open, the store ahead in the order.
     active: Option<Arc<dyn MonitorStorage>>,
-}
-
-/// A store of `ServiceStores`, with its storage identity key: none for a
-/// store given to `new` that no open and no add has asked for it.
-struct Listed {
-    storage: Arc<dyn MonitorStorage>,
-    key: Option<String>,
 }
 
 /// The synced entities in the order the reference's reader takes their
@@ -442,10 +433,9 @@ impl WalletStorageManager {
     /// * `active` - Optional active storage provider
     /// * `backups` - Optional list of backup storage providers
     ///
-    /// A store given twice is listed once, at its earliest place: the same
-    /// object from here on, another handle with its storage identity key once
-    /// the stores have been asked for their keys (`make_available`, or an
-    /// add ahead of it). The later handle is then no longer used.
+    /// Stores are told apart by the object: one given twice is listed once,
+    /// at its earliest place, and two objects are two stores, whatever their
+    /// storage identity keys. Give each store once.
     pub fn new(
         identity_key: String,
         active: Option<Arc<dyn MonitorStorage>>,
@@ -461,13 +451,7 @@ impl WalletStorageManager {
 
         let service_stores = ServiceStores {
             active: stores.first().map(|s| s.storage.clone()),
-            all: stores
-                .iter()
-                .map(|s| Listed {
-                    storage: s.storage.clone(),
-                    key: None,
-                })
-                .collect(),
+            all: stores.iter().map(|s| s.storage.clone()).collect(),
         };
         Self {
             stores: RwLock::new(stores),
@@ -654,8 +638,7 @@ impl WalletStorageManager {
         };
 
         // Initialize each store and find/create its user; the answers of the
-        // stores that answered are kept even when a later store fails. A
-        // store listed ahead by another handle is not asked for its user.
+        // stores that answered are kept even when a later store fails.
         let mut answered = Vec::with_capacity(pending.len());
         let mut outcome = Ok(());
         for storage in pending {
@@ -666,12 +649,6 @@ impl WalletStorageManager {
                     break;
                 }
             };
-            if !self
-                .take_key(&storage, &settings.storage_identity_key)
-                .await
-            {
-                continue;
-            }
             match storage.find_or_insert_user(&identity_key).await {
                 Ok((user, _)) => answered.push((storage, settings, user)),
                 Err(e) => {
@@ -1072,17 +1049,17 @@ impl WalletStorageManager {
     /// A call dropped or failed part way leaves the store out, or listed and
     /// not open: the next `make_available`, or `set_active` to it, opens it.
     ///
-    /// A store is listed once, by its storage identity key: an add of one
-    /// already listed finishes what an earlier add left (opens it, gives it
-    /// its role) and answers as that add would have. So does an add of
-    /// another handle with a listed store's key: the manager keeps the handle
-    /// it listed, and the one given is neither held nor given the services.
+    /// Stores are told apart by the object: an add of one already listed
+    /// lists nothing, finishes what an earlier add left (opens it, gives it
+    /// its role) and answers as that add would have. Another object is
+    /// another store, whatever its storage identity key. Give each store
+    /// once.
     pub async fn add_wallet_storage_provider(
         &self,
         provider: Arc<dyn MonitorStorage>,
     ) -> Result<()> {
-        let key = provider.make_available().await?.storage_identity_key;
-        self.list_once(provider, key).await?;
+        provider.make_available().await?;
+        self.list_once(provider).await?;
 
         // A store listed not open holds no role until this open ends with a
         // partition that takes it in. The manager stays available on the
@@ -1092,68 +1069,24 @@ impl WalletStorageManager {
         Ok(())
     }
 
-    /// Lists the store whose storage identity key is `key`, and hands it the
-    /// services, unless a store of that key is listed. The look and the
-    /// writes of both lists are one step under the stores write lock, with no
-    /// await: two adds of one store list it once, and a dropped add leaves it
-    /// in both lists or in neither.
-    async fn list_once(&self, provider: Arc<dyn MonitorStorage>, key: String) -> Result<()> {
-        loop {
-            let unread = {
-                let mut stores = self.stores.write().await;
-                let mut service_stores = self.lock_service_stores();
-                let all = &mut service_stores.all;
-                if all.iter().any(|s| s.key.as_ref() == Some(&key)) {
-                    return Ok(());
-                }
-                let unread = all.iter().find(|s| s.key.is_none());
-                let Some(unread) = unread.map(|s| s.storage.clone()) else {
-                    let services = lock_read(&self.services_sync)?.clone();
-                    if let Some(services) = services {
-                        provider.set_services(services);
-                    }
-                    all.push(Listed {
-                        storage: provider.clone(),
-                        key: Some(key),
-                    });
-                    stores.push(ManagedStorage::new(provider));
-                    self.attach_active_memory(&service_stores);
-                    return Ok(());
-                };
-                unread
-            };
-            // A store given to `new` and not yet opened: its key is asked
-            // with no lock held, then the list is looked at again.
-            let settings = unread.make_available().await?;
-            self.take_key(&unread, &settings.storage_identity_key).await;
-        }
-    }
-
-    /// Holds the storage identity key a listed store answered. When two
-    /// listings then have that key the later one leaves both lists, in one
-    /// step under the stores write lock, with no await. Answers whether
-    /// `storage` is still listed.
-    ///
-    /// Only stores given to `new` can share a key (`list_once` reads every
-    /// key ahead of a push), and the earliest open ends after it has asked
-    /// each of them: no index is held yet when a listing is dropped.
-    async fn take_key(&self, storage: &Arc<dyn MonitorStorage>, key: &str) -> bool {
+    /// Lists the store and hands it the services, unless the object is
+    /// listed. The look and the writes of both lists are one step under the
+    /// stores write lock, with no await: two adds of one store list it once,
+    /// and a dropped add leaves it in both lists or in neither.
+    async fn list_once(&self, provider: Arc<dyn MonitorStorage>) -> Result<()> {
         let mut stores = self.stores.write().await;
-        let all = &mut self.lock_service_stores().all;
-        let Some(at) = all.iter().position(|s| Arc::ptr_eq(&s.storage, storage)) else {
-            return false;
-        };
-        all[at].key = Some(key.to_string());
-        let twin = all
-            .iter()
-            .enumerate()
-            .position(|(i, s)| i != at && s.key.as_deref() == Some(key));
-        if let Some(twin) = twin {
-            let later = at.max(twin);
-            all.remove(later);
-            stores.remove(later);
+        if stores.iter().any(|s| Arc::ptr_eq(&s.storage, &provider)) {
+            return Ok(());
         }
-        twin.is_none_or(|twin| at < twin)
+        let mut service_stores = self.lock_service_stores();
+        let services = lock_read(&self.services_sync)?.clone();
+        if let Some(services) = services {
+            provider.set_services(services);
+        }
+        service_stores.all.push(provider.clone());
+        stores.push(ManagedStorage::new(provider));
+        self.attach_active_memory(&service_stores);
+        Ok(())
     }
 
     /// Gets information about all configured stores.
@@ -2173,7 +2106,7 @@ impl WalletStorageProvider for WalletStorageManager {
         if let Ok(mut guard) = lock_write(&self.services_sync) {
             *guard = Some(services.clone());
         }
-        for Listed { storage, .. } in &service_stores.all {
+        for storage in &service_stores.all {
             storage.set_services(services.clone());
         }
         self.attach_active_memory(&service_stores);
