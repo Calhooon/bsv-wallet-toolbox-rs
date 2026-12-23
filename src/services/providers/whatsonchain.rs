@@ -75,8 +75,8 @@ impl WhatsOnChainConfig {
 /// The word a refused broadcast's body gives for a transaction the node
 /// already holds: `already-in-mempool` for "already in the mempool" (the
 /// reference's `postRawTxSuccessAlreadyInMempool` body), `already-known`
-/// for the node's `txn-already-known` reject reason and for "already in
-/// block chain". `None` for every other body.
+/// for "already in block chain". `None` for every other body, the node's
+/// `txn-already-known` reject reason included.
 fn already_known_word(body: &str) -> Option<&'static str> {
     ALREADY_KNOWN_BODIES
         .iter()
@@ -85,10 +85,9 @@ fn already_known_word(body: &str) -> Option<&'static str> {
 }
 
 /// The texts of [`already_known_word`], each with the word it gives.
-const ALREADY_KNOWN_BODIES: [(&str, &str); 4] = [
+const ALREADY_KNOWN_BODIES: [(&str, &str); 3] = [
     ("already-in-mempool", "already-in-mempool"),
     ("already in the mempool", "already-in-mempool"),
-    ("txn-already-known", "already-known"),
     ("already in block chain", "already-known"),
 ];
 
