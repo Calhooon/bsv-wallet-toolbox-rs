@@ -2,6 +2,47 @@
 
 ## [Unreleased]
 
+### Added
+
+- A lasting permission is kept on chain (#751): an app the user granted
+  lasting access to a protocol, a basket or a certificate is not asked
+  again after five minutes or a restart, on any device over the same
+  wallet. The grant is the reference's permission token (BRC-116), one
+  1-satoshi output in the wallet's own admin basket.
+  What it costs the user: one transaction for each lasting grant, 1
+  satoshi for the token and the fee (67 to 94 satoshis measured at the
+  default rate, by kind and by how the change splits), taken when the
+  grant is made and sent by the monitor's next send. Until that send,
+  up to about five and a half minutes at the default intervals, the
+  change of the mint cannot be spent (#807): a wallet whose money is one
+  coin answers `Insufficient funds` to its next action, the one that
+  asked for the permission included. A refused request, an ephemeral
+  grant, a grant whose expiry is past and a spending grant spend nothing;
+  a mint that fails or is cancelled is rolled back whole and locks no
+  coin (over a remote store, whose create is several calls, a failure
+  aborts the action, and a cancelled one waits for the monitor's
+  clean-up); the same grant made twice, at once or later, mints once.
+  What a host sees: `WalletPermissionsManager::grant_permission(request_id,
+  expiry, ephemeral, amount)` and `deny_permission(request_id)`, as the
+  reference has them; the handler's request carries the `request_id`. A
+  handler that answers with a token, as today's do, now makes a lasting
+  grant and so spends; one that wants a grant for this call alone answers
+  `grant_permission` with `ephemeral`. A mint that fails (no coin to
+  spend, say) still admits the callers waiting and is returned by
+  `grant_permission`, or logged for a handler that answered with a token;
+  nothing is cached, so the next call asks again, where a grant used to
+  hold for five minutes. A key that cannot be read while minting is
+  reported as that failure, not as an invalid locking key (#809).
+  Breaking: `PermissionRequest` gains `request_id`, `renewal` and
+  `previous_token`, and `PermissionToken` gains `raw_originator`; code
+  that builds either by its fields names them.
+  Not here yet: an expired grant is asked for again and minted anew, its
+  old token left in the basket (no renewal); there is no list and no
+  revocation of grants; a spending grant lives in the five-minute cache,
+  as before. Where this differs from the reference: a live token answers
+  ahead of an expired one, and a grant looks for a live token before it
+  mints.
+
 ### Changed
 
 - `bsv-rs` is required as `"0.10"` from crates.io, a caret range (0.10.0 resolved), where this line's last prerelease pinned `=0.9.0-beta.10` exactly; built and tested at 0.10.0. A finite script work budget now also counts the bytes a script writes onto its stacks, so the same script spends more of it. The doors' own budget stays 2^31 units an input and 2^31 a transaction: the costliest spend the test corpus accepts, a stack of 99.9 MB, uses 4.7% of it, and a P2PKH input of a 10 MB transaction 0.5%, as before. What a host does: its own `bsv-rs` requirement moves to `"0.10"`, and a host that sets a finite script work budget of its own measures and tunes it again.
@@ -1128,46 +1169,6 @@ the output in the default basket as `custom`, `change = 0`
 Never tagged or published: the line paused on 2026-11-04 before its tag. Its entries ship in 0.14.0-beta.8.
 
 ### Added
-- #751 step 2a (the owner's word of 2026-11-04 13:5xZ, api-break): a
-  persistent permission grant mints the reference's token, and the host can
-  answer a request by its id. `WalletPermissionsManager::grant_permission(
-  request_id, expiry, ephemeral, amount)` and `deny_permission(request_id)`,
-  the reference's `grantPermission` and `denyPermission` (ts-stack@edf6e03
-  `WalletPermissionsManager.ts:1160-1205`): every caller waiting on the
-  request admitted or refused with `Permission denied.`, an ephemeral grant
-  ending there with nothing cached or minted (`:1179`), an unknown id
-  `Request ID not found.`. The handler stays and receives the request with
-  its `request_id`; it may answer through either method while it runs
-  (a persistent grant inside the handler's own future runs to its mint's
-  end) or stay pending, and a token it returns unanswered reads as a persistent
-  grant with the token's expiry. A persistent grant mints, as
-  `grantPersistentPermission` and `createPermissionOnChain` do
-  (`:1104-1149`, `:3349-3392`): the kind's fields encrypted to the wallet
-  under `[2, 'admin permission token encryption']`, the PushDrop lock with
-  its signature, the kind's tags, one 1-satoshi output in `admin
-  protocol-permission`, `admin basket-access` or `admin certificate-access`,
-  through the underlying wallet's
-  `create_action` as the admin originator under `acceptDelayedBroadcast`;
-  a duplicate mint is skipped while the grant is cached, inside its
-  15-second cover or in flight, and the protocol,
-  basket and certificate checks read the cover and an in-flight mint beside
-  the cache. So #751's case closes: a seek-false call is admitted from the
-  token after the five-minute cache and across a restart. An underlying
-  that cannot create actions (a `ProtoWallet`) mints nothing and the grant
-  stands on the cache, as before. `PermissionRequest` gains `request_id`,
-  `renewal` and `previous_token`; `PermissionToken` gains `raw_originator`
-  (a MAJOR change to `cargo semver-checks`: both are constructible public
-  structs). Renewal, revocation, the lists and the token input signer are
-  lane b's; the spending token, its lookup and monthly tally lane c's: until
-  then a spending grant is cached as before and mints nothing. Host
-  note (bsv-wallet-cli#386): a persistent grant now spends from the
-  wallet's balance, one transaction per grant (a 1-satoshi token output and
-  its fee, under acceptDelayedBroadcast, sent by the monitor), and a grant
-  older than five minutes or from before a restart now admits where it
-  prompted or refused; a mint that fails (no spendable coin) admits the
-  caller, logs and caches nothing, so the next call prompts again; a
-  handler that constructs a `PermissionRequest` or a `PermissionToken`
-  literal must name the new fields.
 - #725 (the keeper's 2026-11-03 19:0xZ reading under 23.5 (c)):
   `WalletPermissionsManager::with_whitelisted_counterparties(map) -> Self`,
   the reference's `whitelistedCounterparties` (ts-stack@edf6e03

@@ -341,7 +341,7 @@ parity-safe on its own, so the decision on the public shape (step 2) can wait wi
 cheaper of the two (C) forms, as a builder method, with step 1's read of the admin baskets
 beside it so that tokens are still honoured.
 
-**Status (2026-11-04).** Step 1 landed (PR #767). Step 2a landed on the owner's word of
+**Status (2026-12-22).** Step 1 landed (PR #767). Step 2a is PR #808, on the owner's word of
 2026-11-04 13:5xZ: (P), the answer shape `grant_permission(request_id, ..)` and
 `deny_permission` beside the handler, the mint on a persistent grant
 (`src/managers/permission_grant.rs`, `:1104-1149`, `:3349-3392`), the grant rule as a
