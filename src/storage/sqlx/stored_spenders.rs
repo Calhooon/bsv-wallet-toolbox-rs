@@ -101,31 +101,95 @@ fn bytes_spend(raw: &[u8], outpoint: &(String, u32)) -> Option<bool> {
     Some(super::internalize_action::extract_input_outpoints(&tx).contains(outpoint))
 }
 
+/// The transactions of the user's that are not failed, other than `except`,
+/// whose bytes carry `needle` (an outpoint's 36 bytes, or a txid's 32), a
+/// `completed` one first. One scan of the bytes of that user's transactions.
+async fn own_carrying(
+    conn: &mut SqliteConnection,
+    (user_id, except): (i64, i64),
+    needle: &[u8],
+) -> Result<Vec<(i64, Vec<u8>)>> {
+    Ok(sqlx::query_as(
+        "SELECT t.transaction_id, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) FROM transactions t \
+         LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+         WHERE t.user_id = ? AND t.transaction_id <> ? AND t.status <> 'failed' \
+           AND instr(COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx), ?) > 0 \
+         ORDER BY t.status <> 'completed', t.transaction_id",
+    )
+    .bind(user_id)
+    .bind(except)
+    .bind(needle)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// The 36 bytes an input carries for `outpoint`.
+fn needle_of(outpoint: &(String, u32)) -> Result<Vec<u8>> {
+    super::competitor_proof::outpoint_bytes(outpoint).ok_or_else(|| {
+        Error::ValidationError(format!("txid {} is not 32 bytes of hex", outpoint.0))
+    })
+}
+
 /// Whether a transaction of the user's that is not failed, other than
 /// `action`, spends `outpoint` by its bytes. Bytes that carry the outpoint
 /// and do not parse cannot be ruled out and count as a spend.
 pub(crate) async fn another_spends(
     conn: &mut SqliteConnection,
-    (user_id, action): (i64, i64),
+    of: (i64, i64),
     outpoint: &(String, u32),
 ) -> Result<bool> {
-    let needle = super::competitor_proof::outpoint_bytes(outpoint).ok_or_else(|| {
-        Error::ValidationError(format!("txid {} is not 32 bytes of hex", outpoint.0))
-    })?;
-    let candidates: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) FROM transactions t \
-         LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
-         WHERE t.user_id = ? AND t.transaction_id <> ? AND t.status <> 'failed' \
-           AND instr(COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx), ?) > 0",
-    )
-    .bind(user_id)
-    .bind(action)
-    .bind(&needle)
-    .fetch_all(&mut *conn)
-    .await?;
+    let candidates = own_carrying(conn, of, &needle_of(outpoint)?).await?;
     Ok(candidates
         .iter()
-        .any(|raw| bytes_spend(raw, outpoint) != Some(false)))
+        .any(|(_, raw)| bytes_spend(raw, outpoint) != Some(false)))
+}
+
+/// Closes each free coin of `transaction_id`, the user's own row of `txid`,
+/// that another transaction of the user's which stands (not `failed`) spends
+/// by its bytes, that one its spender: the coins the receive door writes and
+/// those a signature gives their outpoint, in the same write. One scan,
+/// whatever the number of coins.
+pub(crate) async fn close_spent_coins(
+    conn: &mut SqliteConnection,
+    (user_id, transaction_id): (i64, i64),
+    txid: &str,
+) -> Result<()> {
+    let needle = needle_of(&(txid.to_ascii_lowercase(), 0))?;
+    let spenders = own_carrying(&mut *conn, (user_id, transaction_id), &needle[..32]).await?;
+    if spenders.is_empty() {
+        return Ok(());
+    }
+    let coins: Vec<(i64, u32)> = sqlx::query_as(
+        "SELECT output_id, vout FROM outputs \
+         WHERE transaction_id = ? AND user_id = ? AND spendable = 1 AND spent_by IS NULL",
+    )
+    .bind(transaction_id)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (output_id, vout) in coins {
+        let outpoint = (txid.to_ascii_lowercase(), vout);
+        let needle = needle_of(&outpoint)?;
+        let spender = spenders.iter().find(|(_, raw)| {
+            raw.windows(36).any(|w| w == needle.as_slice())
+                && bytes_spend(raw, &outpoint) != Some(false)
+        });
+        let Some((spender, _)) = spender else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ? WHERE output_id = ?",
+        )
+        .bind(spender)
+        .bind(chrono::Utc::now())
+        .bind(output_id)
+        .execute(&mut *conn)
+        .await?;
+        tracing::info!(
+            "output {txid}:{vout} is spent by transaction {spender} of its user, stored closed"
+        );
+    }
+    Ok(())
 }
 
 /// Which transactions of this store that are not failed spend `txid`.`vout`,

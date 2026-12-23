@@ -1365,6 +1365,14 @@ pub(super) async fn process_action_writes(
             }
         }
 
+        // The outputs have their outpoint from here on. One another action of
+        // the caller's, signed first, already spends is that action's. At the
+        // create door (`template`) the txid is this write's own.
+        if template.is_none() {
+            let own = (user_id, found_tx.transaction_id);
+            super::stored_spenders::close_spent_coins(&mut *tx, own, txid).await?;
+        }
+
         create_or_update_proven_tx_req(
             &mut *tx,
             txid,

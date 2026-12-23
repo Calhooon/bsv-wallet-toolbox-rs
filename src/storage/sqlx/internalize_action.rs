@@ -638,6 +638,12 @@ pub async fn internalize_action_internal(
         }
     }
 
+    // Step 9a: a coin this call wrote that a transaction of the caller's
+    // already spends is that transaction's (an action may name an output
+    // from outside the store, received later). The reference stores it
+    // spendable.
+    super::stored_spenders::close_spent_coins(&mut tx, (user_id, transaction_id), &txid).await?;
+
     // Step 9b: Mark the wallet coins consumed by this transaction's INPUTS as
     // spent, inside the ambient SQL transaction.
     // TS parity: wallet-toolbox storage/methods/internalizeAction.ts:589-595
