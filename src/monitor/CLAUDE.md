@@ -356,9 +356,10 @@ Recovers transactions that were incorrectly marked as failed.
 **Workflow:**
 1. Query proven_tx_reqs with 'unfail' status
 2. For each transaction, check if it has a merkle path on chain
-3. If proof found: update status to 'unmined', restore UTXOs
-4. If not found: mark as 'invalid'
-5. Re-check the inputs a failed transaction still holds, each on its own 1 to 64 minute back-off; one a provider answers unspent, and nothing the store holds spends, is spendable again
+3. If proof found: keep it, checked against the store's own headers, the transaction 'completed'; one that cannot be stored now (above the proof gate) sets 'unmined' and the proofs task goes on
+4. If not found: mark as 'invalid'; an 'invalid' or 'doubleSpend' request of a failed transaction is asked about again hourly, then daily
+5. Ask about the outputs a recovered or proven transaction holds closed, at most 20 a pass: each opens once a provider answers it unspent
+6. Re-check the inputs a failed transaction still holds, each on its own 1 to 64 minute back-off; one a provider answers unspent, and nothing the store holds spends, is spendable again
 
 ### Extended Tasks
 

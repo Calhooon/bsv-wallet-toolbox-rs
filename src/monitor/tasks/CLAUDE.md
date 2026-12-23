@@ -288,7 +288,7 @@ CheckNoSendsTask::new(storage: Arc<S>, services: Arc<V>) -> Self
 1. A run makes a pass when the processed height is not the last pass's. While no header is processed (the proof gate closed) nothing is asked.
 2. A pass asks what is due (`is_due`) by the request's age (`created_at`) and its last ask: none under 5 minutes, at each block up to an hour, then hourly (to a day), daily (to a week), weekly; never twice at one height. An ask that was not answered (any provider asked failed or served a proof the headers refute, even where another answered "not found", or the store could not take the proof) is made again after an hour.
 3. The last ask (`NoSendAsk`: when, the height, whether answered) is claimed on the request just before it is made, as not answered, and marked answered after it; of two runs at once one claims and the other leaves the request, and one the store cannot claim is not asked. It is kept, under `noSendAsk` in its `history`, by `MonitorStorage::note_no_send_ask`; the request's `updated_at` stays. So `run_once`, which makes a new task, asks no more than a daemon. `StorageClient` keeps it in its own memory (10,000 at most) and answers it in the same place. Where a storage keeps none the task holds it.
-4. `get_merkle_path` for each, one after another (the provider's own gate paces it); a path goes to `MonitorStorage::ingest_push_proof`, the one proof funnel: its root is checked by the store's own tracker, then the proof stored and the request and transaction `completed`. A refuted proof, or no tracker, is an error in the result and changes nothing.
+4. `get_merkle_path` for each, one after another (the provider's own gate paces it); a path goes to `MonitorStorage::ingest_push_proof`, the one proof funnel: its root is checked by the store's own tracker, then the proof stored and the request and transaction `completed`. A transaction the store holds as `failed` (one aborted, then broadcast) is completed too; its outputs open at the unfail task's next pass, each once a provider answers it unspent. A refuted proof, or no tracker, is an error in the result and changes nothing.
 5. The pass stops at its limit, half the life of the task's lock, and the next run goes on with what is left. It takes the never asked first, then the longest since their last ask, so a new block does not start the list again from its front. 1,000 due requests take about six minutes of asks at WhatsOnChain's keyless rate (111 in 40 s, measured), so seven passes.
 
 #### SendWaitingTask (send_waiting.rs)
@@ -356,7 +356,7 @@ UnfailTask::new(storage: Arc<S>, services: Arc<V>) -> Self
 ```
 
 **Behavior:**
-1. Delegates to `storage.un_fail()` which handles the full unfail logic: querying unfail reqs, checking merkle paths, updating statuses, then re-checking the inputs a failed transaction still holds (each on its own 1 to 64 minute back-off)
+1. Delegates to `storage.un_fail()` which handles the full unfail logic: querying unfail reqs, keeping the merkle paths found (checked, the transaction `completed`), updating statuses, asking about the withheld outputs, then re-checking the inputs a failed transaction still holds (each on its own 1 to 64 minute back-off)
 2. On error: records error in result
 
 ### Maintenance Tasks
@@ -522,7 +522,7 @@ SyncWhenIdleTask::default() -> Self           // Implements Default (same as new
 | `CheckNoSendsTask` | `NoSend` | `Completed`, through `ingest_push_proof()` |
 | `SendWaitingTask` | via `send_waiting_transactions()` | `Unmined` (success), `Failed` (double-spend) |
 | `FailAbandonedTask` | via `abort_abandoned()` | Calls `abort_action` on stale unsigned/unprocessed txs |
-| `UnfailTask` | via `un_fail()` | `Unmined` (on-chain), `Invalid` (not found) |
+| `UnfailTask` | via `un_fail()` | `Completed` (its proof kept), `Unmined` (on-chain), `Invalid` (not found) |
 | `PurgeTask` | via `purge_data()` | Deletes/clears data |
 | `ReviewStatusTask` | via `review_status()` | Syncs transaction status |
 | `ReorgTask` | `Completed`, `Unmined` | Demotes to `Unmined` via `update_proven_tx_req_status()` if proof invalidated |
