@@ -217,12 +217,27 @@
   into its integer column, a foreign key failure), so update the receiving
   store first (`tests/sync_rows_tests.rs`).
 
-- `WalletStorageManager` answers as 0.13.10 does (#839), and in three places
+- `WalletStorageManager` answers as 0.13.10 does (#839), and in five places
   where 0.13.10 does not:
   - After `set_active` the running manager acts on the new active at once:
     `get_active_store` names it and the next `createAction` writes there.
-    Each call acts for the manager's user as the active store numbers it, so
-    a `Wallet` built before the switch keeps working after it.
+    `set_active` holds the sync lock from its backup to its end, as the
+    reference does: an action accepted beside it is on the new active, and a
+    call made meanwhile waits for it (30 seconds at most, then
+    `Error::LockTimeout`; the lock is held about 6 seconds on a store of
+    10,000 transactions with one empty backup, and 3.5 with one that holds
+    them). A switch whose backup did not end leaves the manager on the active
+    it had.
+  - The manager acts for its own identity alone: a call whose `AuthId` names
+    another is refused, `Access denied: Identity key mismatch`. For its own
+    it sets the user number the active store holds, whatever number the
+    caller gives or none, so a `Wallet` built before the switch keeps working
+    after it; a certificate row that names another user is refused. A held
+    payment's refusal quotes the words of this wallet's own post after a
+    switch too.
+  - The services the stores share record broadcasts in the active store's
+    memory, after a switch and after a store is added too; they used the last
+    store's. A backup holds the services alone.
   - `Wallet::new` over a manager runs on a tokio runtime of either flavour,
     where it panicked (#855).
   - A sync asks its reader by the offsets in the reference's order, the only
@@ -239,7 +254,8 @@
     added takes no role from the others until it is open.
   - For hosts: gate writes on `is_active_enabled`; a call that failed part
     way or was dropped may have moved some stores' rows
-    (`tests/sync_set_active_tests.rs`, `tests/manager_running_tests.rs`).
+    (`tests/sync_set_active_tests.rs`, `tests/manager_running_tests.rs`,
+    `tests/manager_switch_tests.rs`, `tests/manager_identity_tests.rs`).
 
 - Opening a store that needs no migration takes no write: a migration's
   data statement (006's `UPDATE`) runs only after a read built from its own
