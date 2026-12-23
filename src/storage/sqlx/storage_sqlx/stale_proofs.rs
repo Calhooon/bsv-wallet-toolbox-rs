@@ -2,6 +2,8 @@ use super::{
     commit, parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx,
     WalletStorageReader,
 };
+use crate::storage::entities::ProvenTxReqStatus as Word;
+use crate::storage::sqlx::request_words;
 
 /// Demote one stored proof on an open connection: REVERT TO THE PRE-PROOF
 /// STATE with the bytes preserved, inside the caller's transaction, in this
@@ -173,6 +175,30 @@ async fn live_rows_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<i
     .await?)
 }
 
+/// Does a request reading `word` take the unfail task's word beside a
+/// refuted proof a `failed` row links? Only one that asks nothing and holds
+/// no verdict.
+const fn gives_way_to_unfail(word: Word) -> bool {
+    match word {
+        // Ended by this store: asks nothing, names no cause.
+        Word::Invalid => true,
+        // Verdicts: a proven competitor, a source's answer, a failure.
+        Word::DoubleSpend | Word::NotFound | Word::Failed => false,
+        // A host is still to send it.
+        Word::NoSend | Word::NonFinal | Word::Unprocessed => false,
+        // Another writer's work not ended.
+        Word::Pending | Word::InProgress => false,
+        // The send task's.
+        Word::Unsent | Word::Sending => false,
+        // The proof task's.
+        Word::Unmined | Word::Unknown | Word::Callback | Word::Unconfirmed => false,
+        // Proven: its own demotion is `demote_stale_proof_on`.
+        Word::Completed => false,
+        // The unfail task's already.
+        Word::Unfail => false,
+    }
+}
+
 /// The demotion of a refuted proof that a row links beside a request no
 /// task asks, or beside none (the status review's LINKED kind,
 /// `review_proofs`), in the caller's write. The proof row and its record go,
@@ -182,8 +208,8 @@ async fn live_rows_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<i
 /// holds keeps its word; where it holds none, one that asks (`unmined`) is
 /// made for a row that is not `failed`. The wallet's own `failed` row stays
 /// `failed`; released on no evidence, its request reads `unfail`, the unfail
-/// task's to ask a provider about (`refuted_recovery`), unless the request
-/// reads `doubleSpend`, which that task asks about as it reads.
+/// task's to ask a provider about (`refuted_recovery`), where its word
+/// gives way to that one ([`gives_way_to_unfail`]) or none was held.
 pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
@@ -227,7 +253,9 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
         // Made ahead of the question, which is written on it.
         make_request_on(&mut *conn, txid, &raw_tx, now).await?;
     }
-    let asked = word.as_deref() != Some("doubleSpend")
+    let asked = word
+        .as_deref()
+        .is_none_or(|w| gives_way_to_unfail(request_words::read(w)))
         && crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(
             &mut *conn, txid, now,
         )
@@ -353,5 +381,90 @@ impl StorageSqlx {
             "lost proof: a broadcaster refuses the transaction; written, no status moves, a competitor's checked proof decides"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::sqlx::request_words::{spellings, ALL};
+    use crate::storage::WalletStorageWriter;
+
+    const RAW: &str = "0100000001c997a5e56e104102fa209c6a852dd90660a20b2d9c352423edce25857fcd3704000000004847304402204e45e16932b8af514961a1d3a1a25fdf3f4f7732e9d624c6c61548ab5fb8cd410220181522ec8eca07de4860a4acdd12909d831cc56cbbac4622082221a8768d1d0901ffffffff0200ca9a3b00000000434104ae1a62fe09c5f51b13905f07f06b99a2f7159b2225f374cd378d71302fa28414e7aab37397f554a7df5f142c21c1b7303b8a0626f1baded5c72a704f7e6cd84cac00286bee0000000043410411db93e1dcdb8a016b49840f8c53bc1eb68a382e97b1482ecad7b148a6909a5cb2e0eaddfb84ccf9744464f82e160bfa9b8b64f9d4c03f999b8643f656b412a3ac00000000";
+
+    /// The request's word after a linked proof is demoted beside the
+    /// wallet's own `failed` row, released on no evidence; `word` before.
+    async fn after(word: Option<&str>) -> String {
+        let raw = hex::decode(RAW).unwrap();
+        let txid = bsv_rs::transaction::Transaction::from_binary(&raw)
+            .unwrap()
+            .id();
+        let store = StorageSqlx::in_memory().await.unwrap();
+        store.migrate("words", &"0".repeat(64)).await.unwrap();
+        store.make_available().await.unwrap();
+        let (user, _) = store.find_or_insert_user(&"a".repeat(66)).await.unwrap();
+        let mut tx = store.write_tx().await.unwrap();
+        let proof = sqlx::query(
+            "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
+             VALUES (?, 100, 0, '', '', X'00', ?)",
+        )
+        .bind(&txid)
+        .bind(&raw)
+        .execute(&mut *tx)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, \
+               lock_time, description, txid, raw_tx, proven_tx_id, created_at, updated_at) \
+             VALUES (?, 'failed', 'r', 1, -1, 1, 0, 'a payment', ?, ?, ?, \
+               CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        )
+        .bind(user.user_id)
+        .bind(&txid)
+        .bind(&raw)
+        .bind(proof)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        if let Some(word) = word {
+            make_request_on(&mut tx, &txid, &raw, chrono::Utc::now())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE proven_tx_reqs SET status = ?")
+                .bind(word)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        assert!(demote_linked_proof_on(&mut tx, &txid).await.unwrap());
+        sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
+            .bind(&txid)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+    }
+
+    /// Every request word, in each spelling a store may hold, beside a
+    /// `failed` row whose linked proof is refuted: `invalid` alone is put to
+    /// the unfail task, as a request made there is; every other stands.
+    #[tokio::test]
+    async fn only_an_ended_request_takes_the_unfail_tasks_word() {
+        let mut wrong = Vec::new();
+        for status in ALL {
+            for word in spellings(status) {
+                let want = if status == Word::Invalid {
+                    "unfail"
+                } else {
+                    word
+                };
+                let got = after(Some(word)).await;
+                if got != want {
+                    wrong.push(format!("{word}: got {got}, want {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(after(None).await, "unfail", "a request made for the row");
     }
 }
