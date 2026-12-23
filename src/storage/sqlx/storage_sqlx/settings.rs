@@ -107,6 +107,8 @@ impl StorageSqlx {
             crate::storage::sqlx::handed_pass::run_handed_pass(self.writer()).await?;
             // Held receipts written `unproven` before 006 move to `sending`.
             crate::storage::sqlx::held_receipts::move_held_receipts(self.writer()).await?;
+            // 010's tables.
+            crate::storage::sqlx::recovery_records::run(self.writer()).await?;
             self.cache_settings(&settings)?;
             Ok(settings)
         } else {
@@ -154,6 +156,11 @@ impl StorageSqlx {
     pub(super) async fn destroy_impl(&self) -> Result<()> {
         // Drop all tables in reverse dependency order
         let tables = [
+            "tx_inputs",
+            "spenders",
+            "action_relations",
+            "output_marks",
+            "action_records",
             "broadcast_seen",
             "broadcast_prefs",
             "sync_states",
@@ -263,7 +270,7 @@ mod tests {
             .migrate("test-storage", "0".repeat(64).as_str())
             .await
             .unwrap();
-        assert_eq!(version, "009_broadcast_memory_handed");
+        assert_eq!(version, "010_recovery_records");
 
         // Make available
         let settings = storage.make_available().await.unwrap();
