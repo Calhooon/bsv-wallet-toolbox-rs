@@ -14,8 +14,8 @@
 //!   closed, and the end of the run queues it for the locked-input re-check
 //!   (`locked_inputs`), which returns it on a provider's unspent word.
 //! - A coin a row offers that is new here, or was closed with no spender, is
-//!   stored spent where the bytes of a transaction held here and not `failed`
-//!   spend it ([`settle_opened`]).
+//!   stored spent where the bytes of a pending transaction held here (neither
+//!   `failed` nor `completed`) spend it ([`settle_opened`]).
 //! - A coin the sender holds closed (not spendable) may come before the
 //!   transaction that spends it, or from a sender that names no spender. It is
 //!   stored closed and AWAITS its spender: the sync's stored map keeps it
@@ -25,13 +25,15 @@
 //!   ([`settle_waiting`]), and until then nothing here that opens a
 //!   transaction's own outputs opens it ([`awaited_outputs`]).
 
+#[cfg(test)]
+#[path = "sync_spends_tests.rs"]
+mod tests;
+
 use std::collections::{HashMap, HashSet};
 
 use sqlx::SqliteConnection;
 
-use super::competitor_proof::outpoint_bytes;
 use super::internalize_action::extract_input_outpoints;
-use super::stored_spenders::stored_spenders_of_output;
 use crate::error::Result;
 use crate::storage::entities::{TableTransaction, TransactionStatus};
 
@@ -241,30 +243,50 @@ pub(super) async fn settle_spends(
 }
 
 /// The coins a chunk's rows opened (`opened`, each output here with its
-/// outpoint), asked once the chunk's rows are in: one that a transaction of
-/// the user held here and not `failed` spends is spent by it.
+/// outpoint), asked once the chunk's rows are in: one that a pending
+/// transaction of the user held here spends by its bytes is spent by it.
+/// Pending is neither `failed` nor `completed`, the words listed so that the
+/// status index finds them: one read a chunk, matched in memory. A
+/// `completed` spender is named by the sender's row, or matched when its own
+/// transaction arrives ([`settle_spends`]).
 pub(super) async fn settle_opened(
     conn: &mut SqliteConnection,
     user_id: i64,
     opened: &[(i64, &str, u32)],
 ) -> Result<()> {
+    if opened.is_empty() {
+        return Ok(());
+    }
+    let mut coins: HashMap<(String, u32), Vec<i64>> = HashMap::new();
     for &(output, txid, vout) in opened {
-        if outpoint_bytes(&(txid.to_string(), vout)).is_none() {
+        (coins.entry((txid.to_ascii_lowercase(), vout)).or_default()).push(output);
+    }
+    let pending: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT t.transaction_id, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) AS raw \
+         FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+         WHERE t.status IN ('unprocessed', 'sending', 'unproven', 'unsigned', 'nosend', \
+                            'nonfinal', 'unfail') \
+           AND t.user_id = ? AND raw IS NOT NULL \
+         ORDER BY t.transaction_id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (here, raw) in &pending {
+        let Ok(tx) = bsv_rs::transaction::Transaction::from_binary(raw) else {
             continue;
-        }
-        let held = stored_spenders_of_output(&mut *conn, output, txid, vout).await?;
-        for spender in held.spenders {
-            sqlx::query(
-                "UPDATE outputs SET spendable = 0, spent_by = ?1 \
-                 WHERE output_id = ?2 AND spendable = 1 \
-                   AND EXISTS (SELECT 1 FROM transactions \
-                               WHERE transaction_id = ?1 AND user_id = ?3)",
-            )
-            .bind(spender.transaction_id)
-            .bind(output)
-            .bind(user_id)
-            .execute(&mut *conn)
-            .await?;
+        };
+        for outpoint in extract_input_outpoints(&tx) {
+            for output in coins.get(&outpoint).into_iter().flatten() {
+                sqlx::query(
+                    "UPDATE outputs SET spendable = 0, spent_by = ? \
+                     WHERE output_id = ? AND spendable = 1",
+                )
+                .bind(here)
+                .bind(output)
+                .execute(&mut *conn)
+                .await?;
+            }
         }
     }
     Ok(())
