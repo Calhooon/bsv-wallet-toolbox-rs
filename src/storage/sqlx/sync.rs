@@ -415,8 +415,12 @@ pub async fn process_sync_chunk_internal(
     sync_map: &mut crate::storage::SyncMap,
 ) -> Result<ProcessSyncChunkResult> {
     let checked = check_chunk(&args, chunk)?;
-    // Find or create the user
-    let (user, user_is_new) = storage.find_or_insert_user(&args.identity_key).await?;
+    // A chunk never creates its user, as in the reference: who syncs to a
+    // store calls `find_or_insert_user` there first.
+    let user = storage
+        .find_user(&args.identity_key)
+        .await?
+        .ok_or_else(|| Error::UserNotFound(args.identity_key.clone()))?;
 
     let mut write = storage.write_tx().await?;
     let (state, _) = super::storage_sqlx::find_or_insert_sync_state_on(
@@ -427,7 +431,7 @@ pub async fn process_sync_chunk_internal(
     )
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
-    let mut result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
+    let result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
     let stored = super::sync_map::stored_after(ids.clone(), &args, &checked.chunk, result.done)?;
     sqlx::query("UPDATE sync_states SET sync_map = ?, updated_at = ? WHERE sync_state_id = ?")
         .bind(stored)
@@ -437,9 +441,6 @@ pub async fn process_sync_chunk_internal(
         .await?;
     super::storage_sqlx::commit(write).await?;
     *sync_map = ids;
-    if user_is_new {
-        result.inserts += 1;
-    }
     Ok(result)
 }
 
@@ -453,12 +454,21 @@ struct CheckedChunk {
 
 /// What can be judged of a chunk without the store.
 fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedChunk> {
-    // Verify identity keys match
-    if chunk.user_identity_key != args.identity_key {
-        return Err(Error::SyncError(format!(
-            "Chunk user identity key {} does not match args identity key {}",
-            chunk.user_identity_key, args.identity_key
-        )));
+    // A chunk is bound to its request: its source, its destination, its user.
+    if chunk.from_storage_identity_key != args.from_storage_identity_key
+        || chunk.to_storage_identity_key != args.to_storage_identity_key
+        || chunk.user_identity_key != args.identity_key
+    {
+        return Err(Error::SyncError(
+            "The chunk parameter must be bound to this sync source, destination and wallet identity"
+                .to_string(),
+        ));
+    }
+    // Its user row is merged into that user's, so it is no other's.
+    if (chunk.user.as_ref()).is_some_and(|user| user.identity_key != args.identity_key) {
+        return Err(Error::SyncError(
+            "sync chunk user row names an identity other than the chunk's".to_string(),
+        ));
     }
     let proves = chunk
         .proven_txs
@@ -479,6 +489,17 @@ fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedC
         })
         .collect();
     Ok(CheckedChunk { chunk, proves })
+}
+
+/// Records that the source's row `from` of `entity` is this store's row `to`.
+/// One id for two rows is refused, as the reference's `updateSyncMap` does.
+fn remap(map: &mut HashMap<i64, i64>, entity: &str, from: i64, to: i64) -> Result<()> {
+    match map.insert(from, to) {
+        Some(held) if held != to => Err(Error::SyncError(format!(
+            "sync chunk {entity} id {from} maps to local id {held} and {to}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Writes a checked chunk on `conn`, the caller's open write. For each row:
@@ -507,6 +528,9 @@ async fn apply_chunk(
     let transaction_id_map = &mut sync_map.transaction;
     let output_id_map = &mut sync_map.output;
     let certificate_id_map = &mut sync_map.certificate;
+    // Rows link to a proof by txid, not by these ids: they only refuse a
+    // chunk that gives two proofs one id.
+    let mut proof_id_map = HashMap::new();
 
     // Check if chunk is empty (sync complete)
     let chunk_is_empty = super::sync_map::row_counts(chunk)
@@ -531,7 +555,12 @@ async fn apply_chunk(
     if let Some(baskets) = &chunk.output_baskets {
         for basket in baskets {
             let upsert_result = upsert_basket(&mut *conn, user_id, basket).await?;
-            basket_id_map.insert(basket.basket_id, upsert_result.local_id);
+            remap(
+                basket_id_map,
+                entity_names::OUTPUT_BASKET,
+                basket.basket_id,
+                upsert_result.local_id,
+            )?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -546,6 +575,12 @@ async fn apply_chunk(
         for (ptx, proves) in proven_txs.iter().zip(&checked.proves) {
             if *proves {
                 let upsert_result = upsert_proven_tx(&mut *conn, ptx).await?;
+                remap(
+                    &mut proof_id_map,
+                    entity_names::PROVEN_TX,
+                    ptx.proven_tx_id,
+                    upsert_result.local_id,
+                )?;
                 if upsert_result.is_new {
                     result.inserts += 1;
                 } else {
@@ -560,7 +595,12 @@ async fn apply_chunk(
     if let Some(labels) = &chunk.tx_labels {
         for label in labels {
             let upsert_result = upsert_tx_label(&mut *conn, user_id, label).await?;
-            label_id_map.insert(label.label_id, upsert_result.local_id);
+            remap(
+                label_id_map,
+                entity_names::TX_LABEL,
+                label.label_id,
+                upsert_result.local_id,
+            )?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -574,7 +614,12 @@ async fn apply_chunk(
     if let Some(tags) = &chunk.output_tags {
         for tag in tags {
             let upsert_result = upsert_output_tag(&mut *conn, user_id, tag).await?;
-            tag_id_map.insert(tag.tag_id, upsert_result.local_id);
+            remap(
+                tag_id_map,
+                entity_names::OUTPUT_TAG,
+                tag.tag_id,
+                upsert_result.local_id,
+            )?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -601,7 +646,12 @@ async fn apply_chunk(
             }
             let tx = &tx;
             let upsert_result = upsert_transaction(&mut *conn, user_id, tx).await?;
-            transaction_id_map.insert(tx.transaction_id, upsert_result.local_id);
+            remap(
+                transaction_id_map,
+                entity_names::TRANSACTION,
+                tx.transaction_id,
+                upsert_result.local_id,
+            )?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -638,14 +688,21 @@ async fn apply_chunk(
     // at the call site makes that substitution structurally impossible.
     if let Some(outputs) = &chunk.outputs {
         for output in outputs {
+            // An output is never stored without the basket it names.
+            let local_basket_id = match output.basket_id {
+                None => None,
+                Some(bid) => Some(basket_id_map.get(&bid).copied().ok_or_else(|| {
+                    Error::SyncError(format!(
+                        "sync chunk output {} names basket {bid}, which the chunk does not map",
+                        output.output_id
+                    ))
+                })?),
+            };
             let local_tx_id = match transaction_id_map.get(&output.transaction_id).copied() {
                 Some(tid) => Some(tid),
                 None => find_transaction_id_for_sync(&mut *conn, user_id, &output.txid).await?,
             };
             let Some(tx_id) = local_tx_id else { continue };
-            let local_basket_id = output
-                .basket_id
-                .and_then(|bid| basket_id_map.get(&bid).copied());
             // Like EntityOutput.mergeNew/mergeExisting, a spend references the
             // receiving store's transaction ID, including earlier chunks.
             let local_spent_by = output
@@ -660,7 +717,12 @@ async fn apply_chunk(
                 local_spent_by,
             )
             .await?;
-            output_id_map.insert(output.output_id, upsert_result.local_id);
+            remap(
+                output_id_map,
+                entity_names::OUTPUT,
+                output.output_id,
+                upsert_result.local_id,
+            )?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -709,7 +771,12 @@ async fn apply_chunk(
     if let Some(certs) = &chunk.certificates {
         for cert in certs {
             let upsert_result = upsert_certificate(&mut *conn, user_id, cert).await?;
-            certificate_id_map.insert(cert.certificate_id, upsert_result.local_id);
+            remap(
+                certificate_id_map,
+                entity_names::CERTIFICATE,
+                cert.certificate_id,
+                upsert_result.local_id,
+            )?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -2703,6 +2770,7 @@ mod tests {
         storage.make_available().await.unwrap();
 
         let identity_key = "b".repeat(66);
+        storage.find_or_insert_user(&identity_key).await.unwrap();
 
         let args = RequestSyncChunkArgs {
             from_storage_identity_key: "a".repeat(66),
@@ -2726,7 +2794,7 @@ mod tests {
             .unwrap();
 
         assert!(result.done); // Empty chunk = sync complete
-        assert_eq!(result.inserts, 1); // User was created
+        assert_eq!(result.inserts, 0);
         assert_eq!(result.updates, 0);
     }
 
@@ -2740,6 +2808,7 @@ mod tests {
         storage.make_available().await.unwrap();
 
         let identity_key = "b".repeat(66);
+        storage.find_or_insert_user(&identity_key).await.unwrap();
         let now = Utc::now();
 
         let args = RequestSyncChunkArgs {
@@ -2773,7 +2842,7 @@ mod tests {
             .unwrap();
 
         assert!(!result.done); // Not empty chunk
-        assert_eq!(result.inserts, 2); // User + basket
+        assert_eq!(result.inserts, 1);
         assert_eq!(result.updates, 0);
     }
 
@@ -2859,6 +2928,7 @@ mod tests {
         storage.make_available().await.unwrap();
 
         let identity_key = "b".repeat(66);
+        storage.find_or_insert_user(&identity_key).await.unwrap();
         let now = Utc::now();
 
         let args = RequestSyncChunkArgs {
@@ -2928,7 +2998,7 @@ mod tests {
             .unwrap();
 
         // User + transaction + output = 3 inserts
-        assert_eq!(result.inserts, 3);
+        assert_eq!(result.inserts, 2);
 
         // Verify output was created with correct local transaction_id
         let auth = AuthId::with_user_id(&identity_key, 1);
@@ -2980,6 +3050,7 @@ mod tests {
         storage.make_available().await.unwrap();
 
         let identity_key = "b".repeat(66);
+        storage.find_or_insert_user(&identity_key).await.unwrap();
         let now = Utc::now();
         let later = now + chrono::Duration::seconds(10);
         let txid_hex = "a".repeat(64);
@@ -3203,6 +3274,7 @@ mod tests {
         let dest = StorageSqlx::in_memory().await.unwrap();
         dest.migrate("dest-storage", &"c".repeat(66)).await.unwrap();
         dest.make_available().await.unwrap();
+        dest.find_or_insert_user(&identity_key).await.unwrap();
 
         // Process chunk on destination
         let process_args = RequestSyncChunkArgs {
@@ -3220,14 +3292,8 @@ mod tests {
                 .await
                 .unwrap();
 
-        // Should have synced user + baskets (inserts + updates)
-        let total_changes = result.inserts + result.updates;
-        assert!(
-            total_changes >= 3,
-            "Expected at least 3 changes (user + 2 baskets), got {} inserts + {} updates",
-            result.inserts,
-            result.updates
-        );
+        // The payments basket is new; the default one came with the user.
+        assert_eq!((result.inserts, result.updates), (1, 1));
 
         // Verify destination has the data
         let dest_auth = AuthId::with_user_id(&identity_key, 1);

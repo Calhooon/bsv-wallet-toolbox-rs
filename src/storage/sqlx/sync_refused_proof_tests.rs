@@ -81,6 +81,7 @@ async fn synced_as(len: usize, word: fn(&str) -> String, split: bool) -> String 
         chunks.push(proof);
     }
     chunks.push(chunk);
+    storage.find_or_insert_user(&identity_key).await.unwrap();
     let mut answer = String::new();
     for chunk in chunks {
         answer = match process_sync_chunk_internal(

@@ -150,6 +150,9 @@ async fn synced_r(c: &Cell) {
     .await
     .unwrap();
     let identity = "c".repeat(66);
+    crate::storage::WalletStorageWriter::find_or_insert_user(&c.s, &identity)
+        .await
+        .unwrap();
     let args = RequestSyncChunkArgs {
         from_storage_identity_key: "0".repeat(64),
         to_storage_identity_key: "0".repeat(64),
