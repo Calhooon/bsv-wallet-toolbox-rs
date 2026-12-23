@@ -196,7 +196,8 @@ impl StorageSqlx {
     /// transaction this store holds that is not failed spends it by its
     /// bytes (`stored_spenders`), with none unread. The search runs on a
     /// reader, outside the writer; inside one `BEGIN IMMEDIATE` the row is
-    /// read again (still not spendable, still no spender) and the store's
+    /// read again (still not spendable, still no spender, its transaction
+    /// not `failed` while the provider was asked) and the store's
     /// transactions must be as the search read them (the highest id and
     /// the newest stamp), else the search runs once more and, moved again,
     /// the output is left unspendable: a coin withheld, never a coin
@@ -238,7 +239,9 @@ impl StorageSqlx {
             }
             let reopened = sqlx::query(
                 "UPDATE outputs SET spendable = 1, updated_at = ? \
-                 WHERE output_id = ? AND spendable = 0 AND spent_by IS NULL",
+                 WHERE output_id = ? AND spendable = 0 AND spent_by IS NULL \
+                   AND transaction_id IN \
+                       (SELECT transaction_id FROM transactions WHERE status <> 'failed')",
             )
             .bind(now)
             .bind(output_id)
