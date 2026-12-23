@@ -140,3 +140,106 @@ async fn a_transaction_two_users_hold_sends_its_proof_and_request_to_each() {
         assert_eq!((&proofs[0].txid, &reqs[0].txid), (&txid, &txid));
     }
 }
+
+/// How many rows of `entity` the chunk carries.
+fn rows_of(chunk: &SyncChunk, entity: &str) -> u32 {
+    fn n<T>(rows: &Option<Vec<T>>) -> u32 {
+        rows.as_ref().map_or(0, |r| r.len() as u32)
+    }
+    match entity {
+        "provenTx" => n(&chunk.proven_txs),
+        "outputBasket" => n(&chunk.output_baskets),
+        "outputTag" => n(&chunk.output_tags),
+        "txLabel" => n(&chunk.tx_labels),
+        "transaction" => n(&chunk.transactions),
+        "output" => n(&chunk.outputs),
+        "txLabelMap" => n(&chunk.tx_label_maps),
+        "outputTagMap" => n(&chunk.output_tag_maps),
+        "certificate" => n(&chunk.certificates),
+        "certificateField" => n(&chunk.certificate_fields),
+        "commission" => n(&chunk.commissions),
+        "provenTxReq" => n(&chunk.proven_tx_reqs),
+        other => panic!("no entity {other}"),
+    }
+}
+
+/// Every chunk of a whole sync of Alice's rows, one row a chunk, the
+/// offsets asked in the order `names` gives.
+async fn drained(s: &StorageSqlx, names: &[&str]) -> Vec<SyncChunk> {
+    let mut args = args_for(ALICE);
+    args.max_items = 1;
+    args.offsets = names
+        .iter()
+        .map(|n| SyncOffset {
+            name: n.to_string(),
+            offset: 0,
+        })
+        .collect();
+    let mut chunks = Vec::new();
+    loop {
+        let chunk = s.get_sync_chunk(args.clone()).await.unwrap();
+        let mut rows = 0;
+        for o in &mut args.offsets {
+            let sent = rows_of(&chunk, &o.name);
+            o.offset += sent;
+            rows += sent;
+        }
+        if rows == 0 {
+            return chunks;
+        }
+        chunks.push(chunk);
+    }
+}
+
+/// The rows travel in the reference's order, proofs first and requests
+/// last, whatever order the caller lists the offsets in.
+#[tokio::test]
+async fn the_rows_travel_in_the_references_order() {
+    let s = store(SRC).await;
+    let (u, _) = s.find_or_insert_user(ALICE).await.unwrap();
+    seed_all(&s, u.user_id, 'a', true, true).await;
+    let mut reversed = ENTITIES;
+    reversed.reverse();
+    for names in [ENTITIES, reversed] {
+        let sent: Vec<&str> = drained(&s, &names)
+            .await
+            .iter()
+            .flat_map(|c| ENTITIES.into_iter().filter(|e| rows_of(c, e) > 0))
+            .collect();
+        // The store holds one more basket than the seeded one: the default.
+        let mut expected = ENTITIES.to_vec();
+        expected.insert(1, "outputBasket");
+        assert_eq!(sent, expected);
+    }
+}
+
+/// A request names its transactions by id (`notify`): in a sync of several
+/// chunks each of them has been sent by the time the request is.
+#[tokio::test]
+async fn a_requests_notify_ids_name_transactions_already_sent() {
+    let s = store(SRC).await;
+    let (u, _) = s.find_or_insert_user(ALICE).await.unwrap();
+    for tag in ['a', 'b', 'c'] {
+        let txid = seed_all(&s, u.user_id, tag, true, true).await;
+        exec(&s, &format!("UPDATE proven_tx_reqs SET notify = (SELECT '{{\"transactionIds\":[' || transaction_id || ']}}' FROM transactions WHERE txid = '{txid}') WHERE txid = '{txid}'")).await;
+    }
+    let mut sent = std::collections::HashSet::new();
+    let mut named = 0;
+    for chunk in drained(&s, &ENTITIES).await {
+        for t in chunk.transactions.unwrap_or_default() {
+            sent.insert(t.transaction_id);
+        }
+        for r in chunk.proven_tx_reqs.unwrap_or_default() {
+            let notify: serde_json::Value = serde_json::from_str(&r.notify).unwrap();
+            for id in notify["transactionIds"].as_array().unwrap() {
+                named += 1;
+                assert!(
+                    sent.contains(&id.as_i64().unwrap()),
+                    "request of {} names transaction {id}, not sent yet",
+                    r.txid
+                );
+            }
+        }
+    }
+    assert_eq!(named, 3);
+}
