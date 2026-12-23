@@ -4,9 +4,9 @@
 //! (1052) and `labels` (1054), and validateBasketInsertion (937-951) for an
 //! insertion's `tags` (948), each ahead of its items.
 
+use super::tests::{create_test_auth, create_test_storage};
 use super::*;
 use crate::storage::traits::WalletStorageWriter;
-use crate::storage::AuthId;
 use bsv_rs::wallet::InternalizeOutput;
 
 const LIMIT: usize = 100_000;
@@ -81,9 +81,9 @@ fn outputs_bound_runs_ahead_of_an_output() {
 
 #[tokio::test]
 async fn outputs_over_the_bound_are_refused_at_the_storage_door() {
-    // Step 0 of internalize_action_internal: nothing is read or written.
-    let storage = StorageSqlx::in_memory().await.unwrap();
-    let auth = AuthId::with_user_id("a".repeat(66), 1);
+    // Step 0 of internalize_action_internal, once the caller's user is read.
+    let storage = create_test_storage().await;
+    let auth = create_test_auth(&storage).await;
     let args = args((0..=LIMIT).map(insertion_output).collect());
     match storage.internalize_action(&auth, args).await {
         Err(Error::ValidationError(text)) => assert_eq!(text, bound_text("outputs")),

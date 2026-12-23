@@ -6,9 +6,9 @@
 //! the string as given, untrimmed, in `WERR_INVALID_PARAMETER`'s text.
 
 use super::bounds_tests::{args, refusal};
+use super::tests::{create_test_auth, create_test_storage};
 use super::*;
 use crate::storage::traits::WalletStorageWriter;
-use crate::storage::AuthId;
 use bsv_rs::wallet::InternalizeOutput;
 
 const TOO_SHORT: &str = "The description parameter must be at least 5 length.";
@@ -89,9 +89,9 @@ fn an_output_runs_ahead_of_the_description() {
 
 #[tokio::test]
 async fn short_description_is_refused_at_the_storage_door() {
-    // Step 0 of internalize_action_internal: nothing is read or written.
-    let storage = StorageSqlx::in_memory().await.unwrap();
-    let auth = AuthId::with_user_id("a".repeat(66), 1);
+    // Step 0 of internalize_action_internal, once the caller's user is read.
+    let storage = create_test_storage().await;
+    let auth = create_test_auth(&storage).await;
     match storage.internalize_action(&auth, described("abcd")).await {
         Err(Error::ValidationError(text)) => assert_eq!(text, TOO_SHORT),
         other => panic!("expected the description bound, got {other:?}"),

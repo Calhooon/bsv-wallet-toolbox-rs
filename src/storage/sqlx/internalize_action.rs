@@ -1724,13 +1724,18 @@ mod tests {
 
     /// Helper to create a test user.
     pub(super) async fn create_test_user(storage: &StorageSqlx) -> i64 {
+        create_test_auth(storage).await.user_id.unwrap()
+    }
+
+    /// The test user as the pair the store gave.
+    pub(super) async fn create_test_auth(storage: &StorageSqlx) -> crate::storage::AuthId {
         let (user, _) = storage
             .find_or_insert_user(
                 "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
             )
             .await
             .unwrap();
-        user.user_id
+        crate::storage::AuthId::with_user_id(user.identity_key, user.user_id)
     }
 
     /// Helper to create a simple test transaction and AtomicBEEF.
