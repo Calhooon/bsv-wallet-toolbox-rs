@@ -31,11 +31,6 @@ const FULL_PASS_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Requests read at a time: each row carries its transaction's bytes.
 const PAGE: u32 = 100;
 
-/// The time from one provider ask to the next, as in the proof pass (the reference's
-/// `msecsWaitPerMerkleProofServiceReq`): two a second, under the three a
-/// second WhatsOnChain allows.
-const ASK_INTERVAL: Duration = Duration::from_millis(500);
-
 /// Whether a request of this age is asked about at the block `height`: none
 /// under five minutes (a batch may still be in the making), every block up to
 /// an hour, then one block in 6 up to a day, in 144 up to a week, in 1008
@@ -241,10 +236,7 @@ where
             "Asking about nosend transactions"
         );
 
-        let mut pace = tokio::time::interval(ASK_INTERVAL);
-        pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         for txid in &due {
-            pace.tick().await;
             let answer = match self.services.get_merkle_path(txid, false).await {
                 Ok(found) => self.complete(txid, &found).await,
                 Err(e) => Err(e.to_string()),
@@ -297,7 +289,7 @@ mod tests {
     }
 
     /// 1,000 requests, 200 of each age: 234 to 237 asks in a block's
-    /// pass, two minutes at two a second.
+    /// pass.
     #[test]
     fn a_blocks_pass_over_a_thousand_mixed_ages_is_bounded() {
         let ages = [2, 30, 5 * 60, 3 * 24 * 60, 30 * 24 * 60];

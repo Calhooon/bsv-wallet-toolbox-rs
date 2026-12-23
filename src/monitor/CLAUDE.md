@@ -407,7 +407,7 @@ Retrieves proofs for 'nosend' transactions (not broadcast by wallet but may be m
 |----------|-------|
 | Default interval | 1 minute, the look for a new block |
 | Storage calls | `find_proven_tx_reqs` with status: nosend, 100 at a time; `ingest_push_proof` |
-| Service calls | `get_merkle_path()` for each request due, two a second |
+| Service calls | `get_merkle_path()` for each request due, at the provider's own pace |
 | State | `check_now` and the processed height, shared with `NewHeaderTask`; when the last pass over all began |
 
 **Workflow:** see `tasks/CLAUDE.md`.

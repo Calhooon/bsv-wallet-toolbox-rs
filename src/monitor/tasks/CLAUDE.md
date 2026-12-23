@@ -287,7 +287,7 @@ CheckNoSendsTask::new(storage: Arc<S>, services: Arc<V>) -> Self
 **Behavior** (the reference's `TaskCheckNoSends`):
 1. A run does nothing without a new processed block unless the daily pass is due; the first pass is due at once. While no header is processed (the proof gate closed) nothing is asked and the pass stays due.
 2. A block's pass asks by the request's age: none under 5 minutes, all up to an hour, then one block in 6 (to a day), 144 (to a week), 1008. The daily pass asks about every request. (The reference's daily timer restarts at every run, so it rarely comes due there.)
-3. `get_merkle_path` for each, 500 ms apart; a path goes to `MonitorStorage::ingest_push_proof`, the one proof funnel: its root is checked by the store's own tracker, then the proof stored and the request and transaction `completed`. A refuted proof, or no tracker, is an error in the result and changes nothing.
+3. `get_merkle_path` for each, one after another (the provider's own gate paces it); a path goes to `MonitorStorage::ingest_push_proof`, the one proof funnel: its root is checked by the store's own tracker, then the proof stored and the request and transaction `completed`. A refuted proof, or no tracker, is an error in the result and changes nothing.
 4. `run_once` makes a new task, so each of its runs is a pass over every request.
 
 #### SendWaitingTask (send_waiting.rs)

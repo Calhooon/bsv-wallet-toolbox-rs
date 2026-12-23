@@ -1294,8 +1294,10 @@ async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_s
 /// the writer taken through the monitor's handle is the wallet's too. Then
 /// 60 rounds of the monitor's pass beside the wallet's `createAction`:
 /// never `WalletBusy`, every action done. Each round joins the two, so
-/// each round meets the one writer, and a writer that cannot wait for the
-/// other refuses in the opening rounds.
+/// each round meets the one writer; the pass reads every `nosend` action
+/// the rounds before it left, so the rounds cost grows as their square
+/// (300 took 55 s on the ubuntu runner, #634), and a writer that cannot
+/// wait for the other refuses in the opening rounds.
 #[tokio::test]
 async fn a_wallet_and_a_monitor_over_one_store_share_the_writer() {
     const ROUNDS: u32 = 60;
@@ -1312,14 +1314,9 @@ async fn a_wallet_and_a_monitor_over_one_store_share_the_writer() {
     let wallet = Wallet::new(Some(root), store, MockWalletServices::new())
         .await
         .unwrap();
-    // The no-sends task asks a provider about every action the rounds leave,
-    // at a provider's pace; it takes the writer only for a mined one.
-    let mut options = crate::monitor::MonitorOptions::default();
-    options.tasks.check_no_sends = crate::monitor::TaskConfig::disabled();
-    let monitor = crate::Monitor::with_options(
+    let monitor = crate::Monitor::new(
         monitor_store.clone(),
         std::sync::Arc::new(MockWalletServices::new()),
-        options,
     );
 
     {
