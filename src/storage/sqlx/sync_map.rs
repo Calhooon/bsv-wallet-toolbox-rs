@@ -32,8 +32,8 @@ type Stored = BTreeMap<String, StoredEntity>;
 const USER: &str = "user";
 /// The stored entry of [`Waits::awaited`], which the reference passes over too.
 pub(super) const AWAITED: &str = "awaitedSpender";
-/// The stored entry of [`Ids::failed`], the same.
-const FAILED: &str = "failedTransaction";
+/// The stored entry of [`Ids::closing`], the same.
+const CLOSING: &str = "closingTransaction";
 
 /// What a sync has mapped so far.
 #[derive(Clone)]
@@ -44,9 +44,9 @@ pub(super) struct Ids {
     pub(super) sender: Option<i64>,
     /// The coins that await their spender (`sync_spends`).
     pub(super) waits: Waits,
-    /// The sender's transactions whose own rows read `failed`, each with
-    /// this store's row.
-    pub(super) failed: HashMap<i64, i64>,
+    /// The sender's transactions that close their own coins, `failed` or not
+    /// signed, each with this store's row.
+    pub(super) closing: HashMap<i64, i64>,
 }
 
 /// The ids a chunk starts with. A run that starts over, no `since` and every
@@ -67,7 +67,7 @@ pub(super) fn ids_before(stored: &str, args: &RequestSyncChunkArgs, held: &SyncM
     let mut entry = |name: &str| stored.remove(name).map(|entity| entity.id_map);
     let mut ids = SyncMap::default();
     let mut awaited = entry(AWAITED).unwrap_or_default();
-    let mut failed = HashMap::new();
+    let mut closing = HashMap::new();
     let mut sender = None;
     if starts_over {
         awaited.values_mut().for_each(|spender| *spender = 0);
@@ -75,7 +75,7 @@ pub(super) fn ids_before(stored: &str, args: &RequestSyncChunkArgs, held: &SyncM
         for (name, map) in mapped(&mut ids) {
             *map = entry(name).unwrap_or_default();
         }
-        failed = entry(FAILED).unwrap_or_default();
+        closing = entry(CLOSING).unwrap_or_default();
         sender = entry(USER).and_then(|user| user.into_keys().next());
     }
     let mut held = held.clone();
@@ -89,7 +89,7 @@ pub(super) fn ids_before(stored: &str, args: &RequestSyncChunkArgs, held: &SyncM
             awaited,
             ..Waits::default()
         },
-        failed,
+        closing,
     })
 }
 
@@ -123,7 +123,7 @@ pub(super) fn stored_after(
     for (name, id_map) in [
         (USER, sender.into_iter().collect()),
         (AWAITED, ids.waits.awaited),
-        (FAILED, ids.failed),
+        (CLOSING, ids.closing),
     ] {
         if !id_map.is_empty() {
             let entity = StoredEntity {

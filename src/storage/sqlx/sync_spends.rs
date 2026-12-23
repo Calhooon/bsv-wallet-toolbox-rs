@@ -19,12 +19,16 @@
 //!   never changes the result. Until then a coin that a transaction of the
 //!   chunk or a pending one spends is only closed ([`close_spent`]), so that a
 //!   run cut short does not offer it.
-//! - A coin the sender holds closed (not spendable) may come before the
-//!   transaction that spends it, or from a sender that names no spender. It is
-//!   stored closed and AWAITS its spender: the sync's stored map keeps it
-//!   ([`Waits`]), the spender is set when it arrives ([`settle_named`]) or at
-//!   the end of the run, and until then nothing here that opens a
+//! - A coin the sender holds closed (not spendable) is stored closed. It
+//!   AWAITS a spender its sender's row names and this store does not hold yet:
+//!   the sync's stored map keeps it ([`Waits`]), the spender is set when it
+//!   arrives ([`settle_named`]), and until then nothing here that opens a
 //!   transaction's own outputs opens it ([`awaited_outputs`]).
+//! - A closed coin with no spender named waits only where its own transaction
+//!   is signed and not `failed` at the sender: something spent it there, and
+//!   the sender does not say what. A coin that is closed because its own
+//!   transaction is not signed, or `failed`, waits for nothing: its own
+//!   transaction's state opens it.
 //! - A newer output row's `txid` is written by the merge (`sync.rs`).
 
 #[cfg(test)]
@@ -146,8 +150,8 @@ pub(super) fn merged(held: Option<Held>, newer: bool, spendable: bool, named: Na
 }
 
 /// Keeps or drops the output `id` among the coins that await their spender
-/// (`waits`), after `merged`. `void`: the coin's transaction is `failed`
-/// at the sender, which closes the coin unspent.
+/// (`waits`), after `merged`. `void`: the coin's transaction is `failed` or not
+/// signed at the sender, which closes the coin unspent.
 pub(super) fn keep_awaited(waits: &mut Waits, id: i64, merged: Merged, void: bool) {
     match merged.awaits {
         Awaits::Nothing => waits.resolve(id),

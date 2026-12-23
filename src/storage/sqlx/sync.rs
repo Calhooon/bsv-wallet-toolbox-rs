@@ -656,10 +656,10 @@ async fn apply_chunk(
             let named = tx.proof_txid.is_some();
             let link = held_proof_link(&mut *conn, named, said_txid(tx), raw).await?;
             let (upsert_result, status) = upsert_transaction(&mut *conn, user_id, tx, link).await?;
-            if tx.status == TransactionStatus::Failed {
-                (ids.failed).insert(tx.transaction_id, upsert_result.local_id);
+            if tx.status == TransactionStatus::Failed || said_txid(tx).is_none() {
+                (ids.closing).insert(tx.transaction_id, upsert_result.local_id);
             } else {
-                ids.failed.remove(&tx.transaction_id);
+                ids.closing.remove(&tx.transaction_id);
             }
             super::sync_spends::settle_named(
                 &mut *conn,
@@ -749,7 +749,7 @@ async fn apply_chunk(
                 &mut ids.waits,
                 upsert_result.local_id,
                 spending,
-                ids.failed.contains_key(&output.transaction_id),
+                ids.closing.contains_key(&output.transaction_id),
             );
             remap(
                 output_id_map,

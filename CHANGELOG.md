@@ -361,7 +361,10 @@
     store does not hold `failed`.
     Until the spender arrives nothing opens the coin: not the status review
     completing a `failed` transaction, nor a take or the unfail task
-    recovering one, nor the locked-input re-check, whose dry run says so.
+    recovering one, nor the locked-input re-check, whose dry run says so. A
+    coin closed because its own transaction is not signed, or `failed`, waits
+    for no spender: once that transaction is signed and stands, its change is
+    the wallet's.
   - Spends are settled when all of a sync's rows are in, so the size of a chunk
     never changes which transaction a coin is spent by. Within the sync a coin
     that a transaction held here spends by its bytes is only closed.
@@ -395,8 +398,8 @@
   - A coin the re-check found spent, with proof, stays closed. The merge leaves
     this store's row its own date. The coins that wait are kept in
     `sync_states.sync_map` under `awaitedSpender`, until any sender offers the
-    coin or brings its spender, beside `failedTransaction`, the sender's
-    transactions that read `failed`.
+    coin or brings its spender, beside `closingTransaction`,
+    the sender's transactions that are `failed` or not signed.
   - Every note that arrives is kept, where one with a property more than a
     held note was left out, and so was every note beside a held history of
     empty text.
