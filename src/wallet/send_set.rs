@@ -143,6 +143,8 @@ fn the_set(
         return alone();
     }
     txids.push(txid.to_string());
+    // The merges name a path on an entry no path proves (BRC-237).
+    crate::proof_leaf::unlink_unprovable(&mut beef);
     keep_ancestor_closure(&mut beef, &txids);
     beef.sort_txs();
     if beef.txs().iter().all(|tx| !tx.is_txid_only()) {
@@ -254,7 +256,7 @@ fn action_last(beef: &mut Beef, txid: &str) -> bsv_rs::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::action_last;
+    use super::{action_last, the_set};
     use bsv_rs::script::{LockingScript, UnlockingScript};
     use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
 
@@ -313,5 +315,38 @@ mod tests {
         action_last(&mut beef, v["txids"]["S"].as_str().unwrap()).unwrap();
         let written = hex::encode(beef.to_binary().unwrap());
         assert_eq!(written, v["written"]["send_set/send"].as_str().unwrap());
+    }
+
+    /// The set names no path for an ancestor of exactly 64 bytes that a
+    /// named transaction's stored bundle carries with one (BRC-237), read as
+    /// the bytes are written; its 65-byte twin keeps its path.
+    #[test]
+    fn the_set_names_no_path_for_a_64_byte_ancestor() {
+        for (len, proven) in [(64, false), (65, true)] {
+            let ancestor = crate::proof_leaf::tx_of_len(len, 0x71);
+            let id = crate::tid(&crate::proof_leaf::txid_of(&ancestor));
+            let mut input = Beef::new();
+            let path = bsv_rs::transaction::MerklePath::from_coinbase_txid(id, 850_000);
+            let index = input.merge_bump(path);
+            input.merge_raw_tx(ancestor, Some(index)).unwrap();
+            let payment = spending(&id.to_string());
+            let action = spending(&"11".repeat(32));
+            let mut beef = Beef::new();
+            beef.merge_raw_tx(action.to_binary(), None).unwrap();
+            let (bytes, txids) = the_set(
+                &action.id(),
+                &beef.to_binary().unwrap(),
+                vec![(
+                    payment.id(),
+                    payment.to_binary(),
+                    input.to_binary().unwrap(),
+                )],
+            );
+            assert_eq!(txids, vec![payment.id(), action.id()]);
+            let written = Beef::from_binary(&bytes).unwrap();
+            let named = written.find_txid(id).unwrap().bump_index_as_written();
+            println!("PLACE 3 send set, {len} bytes: names a path {named:?}");
+            assert_eq!(named.is_some(), proven, "{len} bytes");
+        }
     }
 }
