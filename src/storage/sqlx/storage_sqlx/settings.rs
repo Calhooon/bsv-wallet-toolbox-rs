@@ -195,6 +195,11 @@ impl StorageSqlx {
 
 #[async_trait]
 impl WalletStorageProvider for StorageSqlx {
+    /// This store's own `internalize_action` is the check, in this process.
+    async fn checks_received_beef_in_process(&self) -> bool {
+        true
+    }
+
     fn storage_identity_key(&self) -> String {
         // Empty on a poisoned lock.
         lock_read(&self.storage_identity_key)

@@ -952,6 +952,23 @@ pub trait WalletStorageProvider: WalletStorageSync {
         true
     }
 
+    /// Whether this storage's own `internalize_action` checks a received
+    /// AtomicBEEF (its bytes, its structure, every transaction whole, every
+    /// merkle root against a chain tracker and every unproven input's
+    /// script) in the wallet's own process, before anything is stored. The
+    /// wallet's `internalizeAction` checks the BEEF itself, with its
+    /// services' chain tracker, before it calls a storage that answers
+    /// false.
+    ///
+    /// The default is false: the wallet checks. `StorageSqlx` answers true;
+    /// a storage client's door is a server's and takes the default;
+    /// `WalletStorageManager` answers for its active store. A host's own
+    /// storage type answers true only when its `internalize_action` runs
+    /// that check, as a `StorageSqlx` it forwards to does.
+    async fn checks_received_beef_in_process(&self) -> bool {
+        false
+    }
+
     /// Get the storage identity key (owned, as `get_settings`).
     fn storage_identity_key(&self) -> String;
 
