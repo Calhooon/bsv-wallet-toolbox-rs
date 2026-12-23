@@ -12,6 +12,43 @@
 
 ### Hosts
 
+- The take per transaction, closed at seven places. What a host sees:
+  - After an accepted Arcade `/txs` batch the caller waits at most five
+    seconds more for the members' own statuses: eight are read at once
+    (`ARCADE_STATUS_CONCURRENCY`) under one deadline for the whole batch
+    (`ARCADE_MEMBER_READ_DEADLINE`). A member not answered by then has no
+    entry, as one whose read failed. An ancestor the broadcast memory holds
+    as `accepted` by this Arcade is not read again; a caller's own txids
+    always are.
+  - A bundle whose every transaction carries its merkle path is answered by
+    Arcade with `status: "nothingSent"` (`POST_BEEF_NOTHING_SENT`,
+    `PostBeefResult::sent_nothing`), where it answered `"success"`: it is no
+    success, it does not make Arcade the provider asked ahead of the others,
+    and no memory row is written. A host that matches on `status` reads the
+    new word.
+  - `WhatsOnChain`'s body `txn-already-known` is a fault again, so the
+    transaction waits for another word; `already in the mempool` and
+    `already in block chain` stay acceptances.
+  - A transaction one instance accepts by name and another names a double
+    spend is not taken on that answer: its own status is read once, and it
+    is `unproven` only where a status source holds it. The broadcast memory
+    records such an acceptance as `handed`.
+  - A `WhatsOnChain` status entry with an error word and no confirmations,
+    and a Bitails document about another txid, read `unknown` where they
+    read `known` or `mined`.
+  - The send-waiting pass posts a request only while it still reads `unsent`
+    or `sending`. Its take never reopens a `completed` request, and reopens
+    an `invalid` or `doubleSpend` one only where a row of the transaction is
+    live.
+    `sendWithResults` of `send_waiting_transactions` answers `failed` or
+    `completed` for a row the take left alone, where it answered `unproven`.
+    A row released on no evidence is still recovered by a take, as before.
+  - `find_proven_tx_reqs` returns each request's stored word as its status
+    and filters by it. It answered `Pending` for every word but five, and a
+    filter by `InProgress`, `NotFound` or `DoubleSpend` missed the rows this
+    crate wrote. A synced request is stored in the spelling every query
+    reads (`inProgress`, `notFound`, `doubleSpend`); rows an earlier sync
+    left in lower case are found too. No variant was added.
 - sqlx is required as `"0.9.1"`, a caret range, where this line asked `"0.8"`; it takes the bundled SQLite that RUSTSEC-2026-0459 asks for (`libsqlite3-sys` 0.39.0 or later). A host that names sqlx's types (`StorageSqlx::pool()`, `writer()` and `write_tx()` hand them out) moves its own sqlx to 0.9, and builds with Rust 1.94 or later. A host that keeps a lock runs `cargo update -p libsqlite3-sys` as well: a lock made before the move can keep the older SQLite, which sqlx 0.9.1 still accepts. A store written before the move opens unchanged.
 - Nothing is pinned exactly: a host of this line builds against `bsv-rs` 0.10.x from the registry, and `cargo update -p bsv-rs` takes the library's patches. A host built on this crate's published prerelease moves its own `bsv-rs` requirement to `"0.10"`: a host still asking `=0.9.0-beta.10`, any other 0.9.0 prerelease or `"0.9"` does not share this crate's `bsv-rs`. The key library's types this crate hands out changed with it: `Outpoint::txid` and the action and output txids are `Txid`, `ListOutputsResult::total_outputs` is a `u64`, `ReviewActionResult::txid` is an `Option<Txid>`, and the certificate field maps are `SeededIndexMap`. The library's `docs/MIGRATION-0.9.md`, then its `docs/MIGRATION-0.10.md`, is the guide to each and to a host's own call sites; two of its answers a host of this crate may meet: the default BEEF link bound takes a plain single-parent sweep of 616 outputs (587 was refused at `=0.9.0-beta.10`), and `Transaction::from_ef` holds each input's spent output aside (`input.spent_output()`) rather than linking a source transaction.
 - The storage client reads a remote store's double-spend review whose result names no txid (the empty text, the reference's `''`, as this crate's own create door now writes it) as the review, `ReviewActions` (`WalletReviewActions` at the boundary), in the reference's bounded case: one `doubleSpend` result with its competing txids and competing BEEF, no send results and no transaction beside it. It answered the generic storage error. A result of 64 zeros, as a store on the 0.9.0 prereleases writes it, still reads as the review, its txid 32 zero bytes; a txid neither empty nor 64 hex digits, or the empty text outside that case, is refused as before.
@@ -44,15 +81,16 @@
 - A `PostBeefResult` entry under a txid is the broadcaster's answer for
   that txid. Right after an accepted Arcade `/txs` batch (its summary is
   in the result's notes), the provider reads each posted member's own
-  status from Arcade (`GET /tx/{txid}`: one read a member, no retry, n
-  reads for a batch of n) and writes an entry under that txid from that
+  status from Arcade (`GET /tx/{txid}`: one read a member, no retry)
+  and writes an entry under that txid from that
   word: accepting, `rejected` (the result's `status` is then `error`), or
   a fault for a word Arcade does not define; a member whose read fails or
   that Arcade does not hold has no entry, and its status is read as
   before. Its `/tx` answer is an entry under the txid it names; a refused
   `/txs` batch is one fault entry for the subject (`service_error`), not a
   rejection; a BEEF whose every transaction carries a proof submits
-  nothing and carries no entry (the note `postBeefAllProven`). Classic ARC
+  nothing and carries no entry (`nothingSent`, the note
+  `postBeefAllProven`). Classic ARC
   reads the status of every posted txid its submit did not answer, and an
   item of its `/v1/txs` answer that names no txid is no entry.
 - At its next open a store turns every broadcast-memory row that reads
@@ -110,9 +148,8 @@
 - A broadcaster's own answer that it already holds the transaction is a
   take. Bitails' error code is read as a JSON number or a string, so its
   `-27` (already in the mempool) is the accepting entry and its `-25`
-  the double spend or orphan it names; WhatsOnChain's `txn-already-known`
-  and `already in block chain` bodies are accepting entries beside
-  `already in the mempool`.
+  the double spend or orphan it names; WhatsOnChain's `already in block
+  chain` body is an accepting entry beside `already in the mempool`.
 - A question that could not be asked is not an answer: the alive check
   answers alive, not alive (a status source that answered does not know
   the transaction) or could not look (no source answered, or the call
@@ -241,7 +278,7 @@
   `accepted`), and a status source holding it at the door, at send-waiting,
   at the retire path and in the unfail task (`chain`, `seen`). The push
   path (an Arcade SEEN frame) writes its record beside its row in the same
-  write, and a failure of that record is logged while the row commits.
+  write, and a failure of that record rolls the row back with it.
 - Migration 006 (`006_held_receipts`, one data statement, no schema
   change), applied on `migrate()` and on `make_available()`, so on every
   open and not once: a store of any release is read by the same rule each
