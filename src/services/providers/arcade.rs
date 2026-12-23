@@ -50,7 +50,7 @@ use std::time::Duration;
 
 use crate::services::traits::{
     BlockHeader, GetMerklePathResult, GetStatusForTxidsResult, PostBeefDelivery, PostBeefResult,
-    PostTxResultForTxid, TxStatusDetail,
+    PostTxResultForTxid, TxStatusDetail, POST_BEEF_NOTHING_SENT,
 };
 use crate::{Error, Result};
 
@@ -475,6 +475,10 @@ impl Arcade {
             // Every transaction in the BEEF carries a proof: nothing is
             // submitted, so no broadcaster answers and no entry is written
             // under a requested txid. The caller's own proof road decides.
+            result.status = POST_BEEF_NOTHING_SENT.to_string();
+            result.error = Some(
+                "nothing sent: every transaction of the bundle carries its merkle path".to_string(),
+            );
             result
                 .notes
                 .push(make_note(&self.name, "postBeefAllProven"));

@@ -483,7 +483,8 @@ mod arcade_submit {
             .post_beef(&beef.to_binary().unwrap(), std::slice::from_ref(&txid))
             .await
             .unwrap();
-        assert_eq!(result.status, "success");
+        assert_eq!(result.status, "nothingSent");
+        assert!(!result.is_success());
         // No broadcaster answered: no entry under the requested txid (the
         // caller's own proof road decides).
         assert!(result.txid_results.is_empty(), "{:?}", result.txid_results);

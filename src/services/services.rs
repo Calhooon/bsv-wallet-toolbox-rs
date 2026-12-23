@@ -2533,7 +2533,7 @@ impl WalletServices for Services {
                                     )
                                     .await;
                                 }
-                            } else {
+                            } else if !result.sent_nothing() {
                                 call.mark_failure(Some(result.status.clone()));
                                 lock_write(&self.post_beef_services)?
                                     .add_call_failure(&provider_name, call);
@@ -2544,8 +2544,10 @@ impl WalletServices for Services {
                                         .move_to_last(&provider_name);
                                 }
                             }
+                            // Nothing to send is nothing to send elsewhere.
+                            let done = is_success || result.sent_nothing();
                             results.push(result);
-                            if is_success {
+                            if done {
                                 break;
                             }
                         }
@@ -2611,7 +2613,7 @@ impl WalletServices for Services {
                                     )
                                     .await;
                                 }
-                            } else {
+                            } else if !r.sent_nothing() {
                                 call.mark_failure(Some(r.status.clone()));
                                 lock_write(&self.post_beef_services)?
                                     .add_call_failure(provider_name, call);
