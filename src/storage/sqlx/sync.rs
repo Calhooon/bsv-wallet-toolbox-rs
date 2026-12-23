@@ -821,11 +821,11 @@ async fn fetch_baskets_for_sync(
     Ok(baskets)
 }
 
-/// A proof row's block hash as it is sent: one that is not 64 hexadecimal
-/// characters names no block and is sent empty.
+/// A proof row's block hash as it is sent, in lower case: one that is not 64
+/// hexadecimal characters names no block and is sent empty.
 fn sent_block_hash(held: String) -> String {
     if held.len() == 64 && held.bytes().all(|b| b.is_ascii_hexdigit()) {
-        held
+        held.to_ascii_lowercase()
     } else {
         String::new()
     }
