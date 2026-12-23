@@ -8,7 +8,7 @@ use crate::services::broadcast_memory::{
 };
 
 use super::super::competitor_proof::TakeRows;
-use super::super::recovery_records::{record_leaving_on, Leaving};
+use super::super::recovery_records::{carried_whole, record_posted_on};
 
 /// How many notes a request's history keeps, the newest.
 pub(in crate::storage::sqlx) const REQ_HISTORY_NOTES_KEPT: usize = 32;
@@ -295,7 +295,7 @@ impl StorageSqlx {
             //   - Ancestors that were missing when input_beef was first built
             //   - Merkle proofs that arrived after create_action
             //   - Transactions internalized from other actions
-            let beef_bytes = {
+            let (beef_bytes, carried) = {
                 // Extract input txids from the raw transaction
                 let input_txids = match parse_input_txids(&raw_tx) {
                     Ok(txids) => txids,
@@ -400,7 +400,7 @@ impl StorageSqlx {
                 // compaction ended early (BRC-237).
                 crate::proof_leaf::unlink_unprovable(&mut beef);
                 match beef.to_binary() {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => (bytes, carried_whole(&beef)),
                     Err(e) => {
                         tracing::warn!(
                             "send_waiting: the BEEF for {} is not writable: {e}",
@@ -422,8 +422,7 @@ impl StorageSqlx {
                 .await?
                 .rows_affected();
             if waiting > 0 {
-                record_leaving_on(&mut tx, std::slice::from_ref(&req.txid), Leaving::POSTED)
-                    .await?;
+                record_posted_on(&mut tx, &carried).await?;
                 commit(tx).await?;
             } else {
                 tracing::debug!(

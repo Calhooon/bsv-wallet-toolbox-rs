@@ -106,6 +106,8 @@ pub use label::{normalize_label, trim_ecmascript};
 pub use lookup::{
     dedup_certificates, HttpLookupResolver, OverlayCertificate, OverlayLookupResolver,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use send_set::keep_ancestor_closure;
 pub use signer::{ScriptType, SignerInput, UnlockingScriptTemplate, WalletSigner};
 pub use wallet::{
     PendingTransaction, PrivilegedKeyManager, StoredCertificateReverification, UtxoInfo, Wallet,

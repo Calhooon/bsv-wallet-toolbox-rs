@@ -71,6 +71,8 @@ pub(crate) struct IncomingPayment {
     pub(crate) txid: String,
     pub(crate) body: Option<TxBody>,
     pub(crate) roots: Vec<(u64, Hash32)>,
+    /// The entries that carry their bytes, the subject among them.
+    pub(crate) whole: Vec<Hash32>,
     /// The first entry carried by txid alone.
     pub(crate) by_txid_alone: Option<Hash32>,
     pub(crate) bump_claim: Option<BumpClaim>,
@@ -85,6 +87,7 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
     let mut roots = Vec::new();
     let mut body = None;
     let mut subject_bump = None;
+    let mut whole = Vec::new();
     let mut alone = None;
     while let Some(element) = stream.next_element().map_err(stream_error)? {
         match element {
@@ -97,16 +100,19 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
                 bump_index,
                 body: tx,
                 ..
-            } if Some(txid) == stream.subject() => {
-                body = Some(tx);
-                subject_bump = bump_index;
+            } => {
+                whole.push(txid);
+                if Some(txid) == stream.subject() {
+                    body = Some(tx);
+                    subject_bump = bump_index;
+                }
             }
             Element::TxidOnly { txid, .. } => alone = alone.or(Some(txid)),
-            _ => {}
         }
     }
     let subject = stream.subject();
     let mut incoming = incoming_payment(bytes, subject, &bumps, roots, body, subject_bump)?;
+    incoming.whole = whole;
     incoming.by_txid_alone = alone;
     Ok(incoming)
 }
@@ -140,6 +146,7 @@ fn incoming_payment(
         txid,
         body,
         roots,
+        whole: Vec::new(),
         by_txid_alone: None,
         bump_claim,
     })
@@ -167,6 +174,11 @@ pub(crate) fn read_incoming_once(
         _ => None,
     };
     let mut incoming = incoming_payment(bytes, read.subject, &bumps, roots, None, subject_bump)?;
+    let whole = read.elements.iter().filter_map(|element| match element {
+        Element::Tx { txid, .. } => Some(*txid),
+        _ => None,
+    });
+    incoming.whole = whole.collect();
     incoming.by_txid_alone = read.elements.iter().find_map(|element| match element {
         Element::TxidOnly { txid, .. } => Some(*txid),
         _ => None,

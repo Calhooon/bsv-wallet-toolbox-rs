@@ -1,14 +1,13 @@
 //! Each record of migration 010 answers one of three: the yes and the no that
-//! were written, and not known for everything else.
+//! were written, and not known for everything else. A fact of an action is
+//! never a "no".
 
 use sqlx::{AssertSqlSafe, SqliteConnection};
 
 use super::recovery_reads::{
     action_fact, held_out, related, spender_proven, spends, ActionFact, Recorded,
 };
-use super::recovery_records::{
-    record_created_on, record_inputs_on, record_signed_on, stamp_request_on, unsettled_no_on,
-};
+use super::recovery_records::{record_inputs_on, record_posted_on};
 use super::StorageSqlx;
 use crate::storage::traits::WalletStorageWriter;
 use Recorded::{No, Unknown, Yes};
@@ -163,7 +162,17 @@ async fn each_fact_of_an_action() {
     let mut c = storage.writer().acquire().await.unwrap();
     let unrecorded = action(&mut c, "older").await;
     let id = action(&mut c, "ours").await;
-    record_created_on(&mut c, id).await.unwrap();
+    let (_, txid) = spending(&"ab".repeat(32));
+    run(
+        &mut c,
+        &format!("UPDATE transactions SET txid = '{txid}' WHERE transaction_id = {id}"),
+    )
+    .await;
+    run(
+        &mut c,
+        &format!("INSERT INTO action_records (transaction_id, txid) VALUES ({id}, '{txid}')"),
+    )
+    .await;
     for (fact, column) in ActionFact::ALL.into_iter().zip([
         "posted",
         "bytes_returned",
@@ -179,7 +188,8 @@ async fn each_fact_of_an_action() {
             action_fact(&mut c, unrecorded, fact).await.unwrap(),
             Unknown
         );
-        for (written, answer) in [("NULL", Unknown), ("0", No), ("1", Yes)] {
+        // A 0 is not known too: an earlier version acts and writes none.
+        for (written, answer) in [("NULL", Unknown), ("0", Unknown), ("1", Yes)] {
             run(
                 &mut c,
                 &format!("UPDATE action_records SET {column} = {written}"),
@@ -194,70 +204,83 @@ async fn each_fact_of_an_action() {
     }
 }
 
-/// What an earlier version leaves when it acts on an action of this one: a
-/// "no" beside it is not known, and a "yes" stands. A write of this version
-/// to the request keeps a "no" that stood and makes none of one that did not.
+/// The "yes" is the transaction's, not the row's: a row deleted and made again
+/// with the same txid reads it, whatever the case the txid is stored in, and
+/// so does another user's row of it. A row of another transaction does not.
 #[tokio::test]
-async fn a_no_beside_the_marks_of_an_earlier_version_is_not_known() {
-    let (raw, txid) = spending(&"ab".repeat(32));
-    let later = "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = '2099-01-01'";
-    let posted = format!(
-        "INSERT INTO broadcast_seen (txid, provider, status) VALUES ('{txid}', 'arc', 'accepted')"
-    );
-    let another = format!("UPDATE transactions SET txid = '{}'", "cd".repeat(32));
-    for (left, answer) in [
-        ("SELECT 1", No),
-        (later, Unknown),
-        ("DELETE FROM proven_tx_reqs", Unknown),
-        (
-            r#"UPDATE proven_tx_reqs SET history = '{"notes":[{"what":"sendWaitingHint"}]}'"#,
-            Unknown,
-        ),
-        (&posted, Unknown),
-        (&another, Unknown),
-    ] {
-        let storage = store().await;
-        let mut c = storage.writer().acquire().await.unwrap();
-        let id = action(&mut c, "ours").await;
-        record_created_on(&mut c, id).await.unwrap();
-        record_signed_on(&mut c, id, &txid, &raw).await.unwrap();
-        run(
-            &mut c,
-            &format!("UPDATE transactions SET status = 'nosend', txid = '{txid}'"),
-        )
-        .await;
-        run(&mut c, &format!("INSERT INTO proven_tx_reqs (txid, status, raw_tx, history, notify, created_at, updated_at) VALUES ('{txid}', 'nosend', X'00', '{{}}', '{{}}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")).await;
-        stamp_request_on(&mut c, &txid).await.unwrap();
-        run(&mut c, left).await;
-        for writes_again in [false, true] {
-            if writes_again {
-                unsettled_no_on(&mut c, &txid).await.unwrap();
-                run(
-                    &mut c,
-                    "UPDATE proven_tx_reqs SET updated_at = '2100-01-01'",
-                )
-                .await;
-                stamp_request_on(&mut c, &txid).await.unwrap();
-            }
-            for fact in [ActionFact::Posted, ActionFact::BytesReturned] {
-                let read = action_fact(&mut c, id, fact).await.unwrap();
-                assert_eq!(read, answer, "{left}, written again: {writes_again}");
-            }
+async fn a_row_made_again_with_the_same_txid_still_reads_yes() {
+    let storage = store().await;
+    let mut c = storage.writer().acquire().await.unwrap();
+    let (_, txid) = spending(&"ab".repeat(32));
+    let id = action(&mut c, "ours").await;
+    let name = |id: i64, txid: &str| {
+        format!("UPDATE transactions SET txid = '{txid}' WHERE transaction_id = {id}")
+    };
+    run(&mut c, &name(id, &txid)).await;
+    run(&mut c, &format!("INSERT INTO action_records (transaction_id, txid, posted, bytes_returned) VALUES ({id}, '{txid}', 1, 1)")).await;
+    run(
+        &mut c,
+        &format!("DELETE FROM transactions WHERE transaction_id = {id}"),
+    )
+    .await;
+
+    let again = action(&mut c, "again").await;
+    assert_ne!(again, id);
+    for fact in [ActionFact::Posted, ActionFact::BytesReturned] {
+        for (named, answer) in [
+            ("cd".repeat(32), Unknown),
+            (txid.clone(), Yes),
+            (txid.to_uppercase(), Yes),
+        ] {
+            run(&mut c, &name(again, &named)).await;
+            let read = action_fact(&mut c, again, fact).await.unwrap();
+            assert_eq!(read, answer, "{fact:?} {named}");
         }
-        run(&mut c, "UPDATE action_records SET posted = 1").await;
-        assert_eq!(
-            action_fact(&mut c, id, ActionFact::Posted).await.unwrap(),
-            Yes
-        );
     }
 }
 
-/// Two stores this version migrated, and made two `noSend` actions on whose
-/// bytes stayed inside, and an earlier release then opened and drove through
-/// its own wallet: it kept one action, aborted one and posted two, the second
-/// of them with ours beside it, and aborted our other. Every record of an
-/// action of its own reads unknown, and so do ours of the one it posted.
-/// The files were rebuilt at the 512-byte page, for their size alone.
+/// A post writes its "yes" on every row of the txid, each once, in lower case,
+/// and on no other.
+#[tokio::test]
+async fn a_post_is_recorded_on_every_row_of_its_txid() {
+    let storage = store().await;
+    storage
+        .find_or_insert_user(&format!("03{}", "bb".repeat(32)))
+        .await
+        .unwrap();
+    let mut c = storage.writer().acquire().await.unwrap();
+    let (_, txid) = spending(&"ab".repeat(32));
+    let mut rows = Vec::new();
+    for (reference, user, named) in [
+        ("one", 1, txid.clone()),
+        ("two", 2, txid.to_uppercase()),
+        ("other", 1, "cd".repeat(32)),
+    ] {
+        let id = action(&mut c, reference).await;
+        run(&mut c, &format!("UPDATE transactions SET txid = '{named}', user_id = {user} WHERE transaction_id = {id}")).await;
+        rows.push(id);
+    }
+    for _ in 0..2 {
+        record_posted_on(&mut c, &[txid.clone(), "ef".repeat(32)])
+            .await
+            .unwrap();
+    }
+    let written: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT transaction_id, txid, posted FROM action_records ORDER BY transaction_id",
+    )
+    .fetch_all(&mut *c)
+    .await
+    .unwrap();
+    assert_eq!(written, [(rows[0], txid.clone(), 1), (rows[1], txid, 1)]);
+}
+
+/// Two stores migration 010 was run on, with two `noSend` actions made on them,
+/// and an earlier release then opened and drove through its own wallet: it
+/// kept one action, aborted one and posted two, the second of them with ours
+/// beside it, and aborted our other. Every record of an action of its own
+/// reads unknown, and so does what was done with the bytes of ours.
+/// The files hold no row of `action_records`, as this version writes none for
+/// a `noSend` action, and were rebuilt at the 512-byte page for their size.
 #[tokio::test]
 async fn what_an_earlier_release_wrote_reads_unknown() {
     let stores: [(&str, &[u8]); 2] = [
@@ -322,7 +345,8 @@ async fn what_an_earlier_release_wrote_reads_unknown() {
             let posted = action_fact(&mut c, actions[0].0, fact).await.unwrap();
             assert_eq!(posted, Unknown, "{release} {fact:?}, ours that it posted");
             let aborted = action_fact(&mut c, actions[1].0, fact).await.unwrap();
-            assert_eq!(aborted, No, "{release} {fact:?}, ours that it aborted");
+            // Not a "no": this version writes none.
+            assert_eq!(aborted, Unknown, "{release} {fact:?}, ours that it aborted");
         }
     }
 }

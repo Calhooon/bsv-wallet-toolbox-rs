@@ -3,7 +3,7 @@ use super::{
     WalletStorageReader,
 };
 use crate::storage::entities::ProvenTxReqStatus as Word;
-use crate::storage::sqlx::recovery_records::{record_leaving_on, Leaving};
+use crate::storage::sqlx::recovery_records::{carried_whole, record_posted_on};
 use crate::storage::sqlx::request_words;
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
@@ -368,12 +368,11 @@ impl StorageSqlx {
             rebuild_beef_for_broadcast(&mut conn, self.writer(), &input_txids, Some(self)).await?
         };
         beef.merge_raw_tx(raw_tx, None)?;
+        let beef_bytes = beef.to_binary()?;
         let mut tx = self.write_tx().await?;
-        record_leaving_on(&mut tx, &[txid.to_string()], Leaving::POSTED).await?;
+        record_posted_on(&mut tx, &carried_whole(&beef)).await?;
         commit(tx).await?;
-        let results = services
-            .post_beef(&beef.to_binary()?, &[txid.to_string()])
-            .await?;
+        let results = services.post_beef(&beef_bytes, &[txid.to_string()]).await?;
         let outcome = classify_broadcast_results(&results);
         let word = match &outcome {
             BroadcastOutcome::Success => "accepted",

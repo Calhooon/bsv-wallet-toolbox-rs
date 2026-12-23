@@ -2,15 +2,13 @@
 //! No rule of this version calls one: they are what a rule asks, so that none
 //! reads the tables itself and takes a missing row for a "no".
 //!
-//! What a "no" cannot tell: an earlier version of this crate, run on the store
-//! after this one, writes none of these records. What it signs or posts leaves
-//! marks the read of an action looks for ([`action_fact`]); bytes it gives to
-//! a caller again leave none.
+//! A fact of an action ([`action_fact`]) is a "yes" or not known, never a
+//! "no": an earlier version of this crate, run on the store after this one,
+//! acts on an action and writes none of these records.
 #![allow(dead_code)]
 
 use sqlx::SqliteConnection;
 
-use super::abort_recovery::{post_record_on, PostRecord};
 use crate::error::Result;
 
 /// What a record answers.
@@ -143,39 +141,30 @@ impl ActionFact {
     }
 }
 
-/// Is `fact` so of the action? A written "no" is answered only while nothing
-/// says an earlier version, which keeps no records, acted on it since: the row
-/// has the txid the record was written for, its request is as this version last
-/// wrote it (`request_at`: every version writes the request before it posts),
-/// and the request's history and the broadcast memory read whole and show no
-/// post (`post_record_on`). So a "no" is not known, too, once this version
-/// moves the request on; by then the action was posted.
+/// Is `fact` so of the action? Yes where it was written, else not known.
+/// Whether its bytes left is asked of its txid, so a row made again for the
+/// same transaction answers what the one before it did.
 pub(crate) async fn action_fact(
     conn: &mut SqliteConnection,
     transaction_id: i64,
     fact: ActionFact,
 ) -> Result<Recorded> {
-    let row: Option<(Option<i64>, bool, Option<String>)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT r.{}, lower(t.txid) IS r.txid AND r.request_at IS \
-                 (SELECT updated_at FROM proven_tx_reqs q WHERE q.txid = t.txid), t.txid \
-             FROM action_records r JOIN transactions t ON t.transaction_id = r.transaction_id \
-             WHERE r.transaction_id = ?",
-            fact.column()
-        )))
-        .bind(transaction_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let Some((column, as_recorded, txid)) = row else {
-        return Ok(Recorded::Unknown);
+    let of_the_action = match fact {
+        ActionFact::Posted | ActionFact::BytesReturned => {
+            "r.txid = (SELECT lower(txid) FROM transactions WHERE transaction_id = ?)"
+        }
+        _ => "r.transaction_id = ?",
     };
-    let recorded = Recorded::of(column);
-    if recorded == Recorded::No
-        && !(as_recorded
-            && post_record_on(conn, transaction_id, txid.as_deref()).await?
-                == PostRecord::NeverPosted)
-    {
-        return Ok(Recorded::Unknown);
-    }
-    Ok(recorded)
+    let written: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM action_records r WHERE {of_the_action} AND r.{} <> 0)",
+        fact.column()
+    )))
+    .bind(transaction_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(if written {
+        Recorded::Yes
+    } else {
+        Recorded::Unknown
+    })
 }

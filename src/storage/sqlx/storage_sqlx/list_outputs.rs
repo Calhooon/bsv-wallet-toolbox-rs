@@ -376,11 +376,6 @@ impl StorageSqlx {
 
             prune_beef_to_roots(&mut beef_struct, &unique_txids)?;
 
-            drop(conn);
-            self.record_returned(&crate::storage::sqlx::recovery_records::carried_whole(
-                &beef_struct,
-            ))
-            .await?;
             let beef_bytes = beef_struct.to_binary()?;
             // Only return BEEF if it contains data beyond the 4-byte header
             if beef_bytes.len() > 4 {

@@ -180,7 +180,6 @@ async fn abort_pending(
     // takes it for a transaction still to send. Left as it is while another
     // row of the txid that is not failed stands beside it.
     if let Some(txid) = tx.txid.as_deref().filter(|t| !t.is_empty()) {
-        super::recovery_records::unsettled_no_on(&mut db_tx, txid).await?;
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
              WHERE txid = ? AND status = 'nosend' AND NOT EXISTS \
@@ -193,7 +192,6 @@ async fn abort_pending(
         .bind(tx.transaction_id)
         .execute(&mut *db_tx)
         .await?;
-        super::recovery_records::stamp_request_on(&mut db_tx, txid).await?;
     }
 
     // Commit the transaction to make all changes durable.
@@ -249,7 +247,6 @@ async fn abort_broadcast(
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
     // asking for it.
-    super::recovery_records::unsettled_no_on(&mut db_tx, txid).await?;
     sqlx::query(
         "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
          WHERE txid = ? AND status NOT IN ('completed')",
@@ -258,7 +255,6 @@ async fn abort_broadcast(
     .bind(txid)
     .execute(&mut *db_tx)
     .await?;
-    super::recovery_records::stamp_request_on(&mut db_tx, txid).await?;
     super::abort_recovery::write_abort_mark(&mut db_tx, txid, tx.transaction_id, &closed, now)
         .await?;
 
