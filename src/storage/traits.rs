@@ -1347,6 +1347,10 @@ pub trait MonitorStorage: WalletStorageProvider {
     ///    positive no-proof answer → back to 'invalid' (the canary keeps
     ///    watching it); provider error → held at 'unfail' (an outage must
     ///    not terminalize a recovery request).
+    /// 3. **Inputs a failed transaction still holds**: those due by their
+    ///    back-off (1 to 64 minutes) are asked about, and one a provider
+    ///    answers unspent, with no transaction the store holds that is not
+    ///    failed spending it, is spendable again.
     async fn un_fail(&self) -> Result<()>;
 
     /// Review and synchronize transaction statuses.

@@ -357,7 +357,7 @@ UnfailTask::new(storage: Arc<S>, services: Arc<V>) -> Self
 ```
 
 **Behavior:**
-1. Delegates to `storage.un_fail()` which handles the full unfail logic: querying unfail reqs, checking merkle paths, updating statuses
+1. Delegates to `storage.un_fail()` which handles the full unfail logic: querying unfail reqs, checking merkle paths, updating statuses, then re-checking the inputs a failed transaction still holds (each on its own 1 to 64 minute back-off)
 2. On error: records error in result
 
 ### Maintenance Tasks

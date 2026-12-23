@@ -358,6 +358,7 @@ Recovers transactions that were incorrectly marked as failed.
 2. For each transaction, check if it has a merkle path on chain
 3. If proof found: update status to 'unmined', restore UTXOs
 4. If not found: mark as 'invalid'
+5. Re-check the inputs a failed transaction still holds, each on its own 1 to 64 minute back-off; one a provider answers unspent, and nothing the store holds spends, is spendable again
 
 ### Extended Tasks
 

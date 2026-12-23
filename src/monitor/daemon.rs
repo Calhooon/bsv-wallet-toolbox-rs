@@ -69,7 +69,7 @@ impl MonitorHealth {
 /// | `reorg` | 1 minute | Handle blockchain reorganizations |
 /// | `send_waiting` | 5 minutes | Broadcast pending transactions |
 /// | `fail_abandoned` | 5 minutes | Mark stale transactions as failed |
-/// | `unfail` | 10 minutes | Recover incorrectly failed transactions |
+/// | `unfail` | 10 minutes | Recover incorrectly failed transactions, re-check the inputs failed ones hold |
 /// | `monitor_call_history` | 12 minutes | Log service call diagnostics |
 /// | `review_status` | 15 minutes | Synchronize transaction and proof status |
 /// | `purge` | 1 hour | Delete expired data |
