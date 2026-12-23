@@ -333,11 +333,11 @@ impl StorageSqlx {
         .await?
         .into_iter()
         .collect();
+        let mut attempted = Vec::new();
         for req in reqs {
             if sending_ids.contains(&req.proven_tx_req_id) {
                 continue;
             }
-            let now = chrono::Utc::now();
             if i64::from(req.attempts) > attempts_limit && !held_txids.contains(&req.txid) {
                 // #357's hold checks, no refusing provider: a fresh seen/mined
                 // memory row, or a broadcaster's own status read. They decide
@@ -365,11 +365,15 @@ impl StorageSqlx {
             if confirmed_txids.contains(&req.txid) || !counts_as_attempt {
                 continue;
             }
+            attempted.push(req.proven_tx_req_id);
+        }
+        if !attempted.is_empty() {
             sqlx::query(
-                "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?",
+                "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? \
+                 WHERE proven_tx_req_id IN (SELECT value FROM json_each(?))",
             )
-            .bind(now)
-            .bind(req.proven_tx_req_id)
+            .bind(chrono::Utc::now())
+            .bind(serde_json::to_string(&attempted)?)
             .execute(&mut *self.writer_conn().await?)
             .await?;
         }
