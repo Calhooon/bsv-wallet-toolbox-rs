@@ -40,6 +40,7 @@
 //! (which sets `arcade_v2 = true`) to register the Arcade broadcaster as the
 //! first postBeef provider.
 
+use crate::services::broadcast_memory::HeldAncestors;
 use crate::services::providers::http_client::{self, AnswerRead, Client};
 use bsv_rs::transaction::MerklePath;
 use futures::StreamExt;
@@ -59,6 +60,16 @@ use crate::{Error, Result};
 /// there to keep a several-hundred-txid wallet from opening a connection per
 /// transaction, not because Arcade is fragile.
 pub const ARCADE_STATUS_CONCURRENCY: usize = 8;
+
+/// How long the member reads after one accepted `/txs` batch may take, all
+/// of them together ([`ARCADE_STATUS_CONCURRENCY`] at once): the longest a
+/// caller waits after Arcade took the batch.
+///
+/// A status answer takes milliseconds, so five seconds is room for a slow
+/// one (and is the shortest timeout the adaptive ladder allows), while the
+/// caller holds the wallet's spend lock for no longer than that. A member
+/// not read in time has no entry; its status is read on the usual roads.
+pub const ARCADE_MEMBER_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Live Arcade V2 mainnet endpoint (verified 2026-07-10).
 pub const ARCADE_V2_MAINNET: &str = "https://arcade-v2-us-1.bsvblockchain.tech";
@@ -405,6 +416,22 @@ impl Arcade {
         txids: &[String],
         seen: &HashSet<String>,
     ) -> Result<(PostBeefResult, PostBeefDelivery)> {
+        let held = HeldAncestors {
+            seen: seen.clone(),
+            ..HeldAncestors::default()
+        };
+        self.post_beef_held(beef, txids, &held).await
+    }
+
+    /// [`Arcade::post_beef_seen`] with the ancestors this Arcade already
+    /// accepted by name (`held.accepted`): they are sent, and their status
+    /// is not read again after the batch.
+    pub(crate) async fn post_beef_held(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+        held: &HeldAncestors,
+    ) -> Result<(PostBeefResult, PostBeefDelivery)> {
         let mut result = PostBeefResult {
             name: self.name.clone(),
             status: "success".to_string(),
@@ -418,7 +445,7 @@ impl Arcade {
         // (EF conversion vs the Arcade round trip) is the number a caller
         // waits on, so it must be observable without a debugger.
         let submit_started = std::time::Instant::now();
-        let batch = match beef_to_ef_batch_skipping(beef, seen) {
+        let batch = match beef_to_ef_batch_skipping(beef, &held.seen) {
             Ok(b) => b,
             Err(e) => {
                 // Can't convert: report a service error so the caller can fail
@@ -513,7 +540,19 @@ impl Arcade {
                         notes: vec![make_note(&self.name, &note)],
                     });
                 } else {
-                    self.read_members(&delivered, &mut result).await;
+                    // A caller's own txids are always read; after a full
+                    // resend so is every member, the memory being in doubt.
+                    let read: Vec<String> = delivered
+                        .entries
+                        .iter()
+                        .map(|e| e.txid.clone())
+                        .filter(|txid| {
+                            delivery.fallback_full
+                                || !held.accepted.contains(txid)
+                                || txids.contains(txid)
+                        })
+                        .collect();
+                    self.read_members(read, &mut result).await;
                 }
             }
             Ok(SubmitOutcome::Fatal {
@@ -634,17 +673,41 @@ impl Arcade {
         Ok((result, delivery))
     }
 
-    /// Each posted member's entry after an accepted `/txs` batch
-    /// ([`Self::member_entry`]); a member's refusal makes the result an
-    /// error.
-    async fn read_members(&self, delivered: &EfBatch, result: &mut PostBeefResult) {
-        for member in &delivered.entries {
-            if let Some(entry) = self.member_entry(&member.txid).await {
-                if !entry.is_success() {
-                    result.status = "error".to_string();
-                }
-                result.txid_results.push(entry);
+    /// An entry for each of `members` after an accepted `/txs` batch
+    /// ([`Self::member_entry`]), in the batch's order; a member's refusal
+    /// makes the result an error.
+    ///
+    /// [`ARCADE_STATUS_CONCURRENCY`] reads run at once and all of them end
+    /// at [`ARCADE_MEMBER_READ_DEADLINE`]: a member not answered by then has
+    /// no entry, as one whose read failed. The subject, last in the batch,
+    /// is asked ahead of its ancestors, so slow ancestors do not use up its
+    /// time.
+    async fn read_members(&self, members: Vec<String>, result: &mut PostBeefResult) {
+        let deadline = tokio::time::Instant::now() + ARCADE_MEMBER_READ_DEADLINE;
+        let mut unread = members.len();
+        let mut reads = futures::stream::iter(members.into_iter().enumerate().rev())
+            .map(|(place, txid)| async move { (place, self.member_entry(&txid).await) })
+            .buffer_unordered(ARCADE_STATUS_CONCURRENCY);
+        let mut entries = Vec::new();
+        while unread > 0 {
+            let Ok(Some((place, entry))) = tokio::time::timeout_at(deadline, reads.next()).await
+            else {
+                tracing::warn!(
+                    name = %self.name,
+                    unread,
+                    "Arcade batch member status reads ended at the deadline"
+                );
+                break;
+            };
+            unread -= 1;
+            entries.extend(entry.map(|e| (place, e)));
+        }
+        entries.sort_by_key(|(place, _)| *place);
+        for (_, entry) in entries {
+            if !entry.is_success() {
+                result.status = "error".to_string();
             }
+            result.txid_results.push(entry);
         }
     }
 

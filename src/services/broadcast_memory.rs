@@ -115,6 +115,25 @@ pub(crate) fn accepted_and_handed(
     })
 }
 
+/// What the memory holds, for one provider, of a send's unproven ancestors.
+#[derive(Debug, Default)]
+pub(crate) struct HeldAncestors {
+    /// On network evidence: left out of the send
+    /// ([`seen_set_from_records`]).
+    pub seen: HashSet<String>,
+    /// On this provider's own `accepted`: sent, and not asked about again.
+    pub accepted: HashSet<String>,
+}
+
+/// The transactions `provider` itself accepted by name in `records`.
+pub(crate) fn accepted_by(provider: &str, records: &[BroadcastSeenRecord]) -> HashSet<String> {
+    records
+        .iter()
+        .filter(|r| r.provider == provider && r.status == BROADCAST_STATUS_ACCEPTED)
+        .map(|r| r.txid.clone())
+        .collect()
+}
+
 /// A `seen` record older than this (seconds) is re-checked against the
 /// provider before an ancestor is skipped on its strength.
 pub const BROADCAST_SEEN_STALE_SECS: i64 = 600;

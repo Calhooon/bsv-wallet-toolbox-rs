@@ -184,8 +184,8 @@ pub use providers::{
     missing_parent_hint, Arc, ArcConfig, Arcade, ArcadeConfig, ArcadeSseClient, ArcadeStatusEvent,
     ArcadeTxInfo, BananaBlocks, BhsConfig, Bitails, BitailsConfig, BlockHeaderService,
     ChaintracksConfig, ChaintracksServiceClient, EfBatch, EfBatchEntry, FallbackChainTracker,
-    SseEvent, SseFrameParser, WhatsOnChain, WhatsOnChainConfig, ARCADE_STATUS_CONCURRENCY,
-    ARCADE_V2_MAINNET,
+    SseEvent, SseFrameParser, WhatsOnChain, WhatsOnChainConfig, ARCADE_MEMBER_READ_DEADLINE,
+    ARCADE_STATUS_CONCURRENCY, ARCADE_V2_MAINNET,
 };
 pub use services::Services;
 
