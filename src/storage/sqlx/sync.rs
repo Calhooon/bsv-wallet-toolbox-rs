@@ -5,7 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 use std::collections::HashMap;
 
 use crate::error::{Error, Result};
@@ -400,20 +400,82 @@ pub async fn get_sync_chunk_internal(
 // process_sync_chunk Implementation
 // =============================================================================
 
-/// Process a received sync chunk.
+/// Process a received sync chunk: the checks ([`check_chunk`]), then every row
+/// in one write ([`apply_chunk`]) with the sync state, so a chunk is stored
+/// whole or not at all and no other write lands between two of its rows.
 ///
-/// Applies chunk data with upsert logic:
-/// - For each entity in chunk: check if exists by primary key
-/// - If exists and chunk.updated_at > local.updated_at: UPDATE
-/// - If not exists: INSERT
-/// - Track inserts and updates
-/// - Return max_updated_at seen
+/// Whatever asks a service or a tracker belongs to the checks, ahead of the
+/// writer. `sync_map` moves only with the commit.
 pub async fn process_sync_chunk_internal(
     storage: &StorageSqlx,
     args: RequestSyncChunkArgs,
     chunk: SyncChunk,
     sync_map: &mut crate::storage::SyncMap,
 ) -> Result<ProcessSyncChunkResult> {
+    let checked = check_chunk(&args, chunk)?;
+    // Find or create the user
+    let (user, user_is_new) = storage.find_or_insert_user(&args.identity_key).await?;
+
+    let mut ids = sync_map.clone();
+    let mut write = storage.write_tx().await?;
+    let mut result = apply_chunk(&mut write, user.user_id, &args, &checked, &mut ids).await?;
+    super::storage_sqlx::commit(write).await?;
+    *sync_map = ids;
+    if user_is_new {
+        result.inserts += 1;
+    }
+    Ok(result)
+}
+
+/// A chunk that passed its checks.
+struct CheckedChunk {
+    chunk: SyncChunk,
+    /// For each row of `chunk.proven_txs`, whether it proves its own bytes;
+    /// one that does not is not stored and not counted.
+    proves: Vec<bool>,
+}
+
+/// What can be judged of a chunk without the store.
+fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedChunk> {
+    // Verify identity keys match
+    if chunk.user_identity_key != args.identity_key {
+        return Err(Error::SyncError(format!(
+            "Chunk user identity key {} does not match args identity key {}",
+            chunk.user_identity_key, args.identity_key
+        )));
+    }
+    let proves = chunk
+        .proven_txs
+        .iter()
+        .flatten()
+        .map(|ptx| {
+            let proves = row_proves_its_bytes(ptx);
+            if !proves {
+                tracing::warn!(
+                    txid = %ptx.txid,
+                    height = ptx.height,
+                    raw_tx_len = ptx.raw_tx.len(),
+                    marker = "sync_proof_row_proves_nothing",
+                    "sync: a proof row whose path does not prove its own bytes is not stored"
+                );
+            }
+            proves
+        })
+        .collect();
+    Ok(CheckedChunk { chunk, proves })
+}
+
+/// Writes a checked chunk on `conn`, the caller's open write. For each row:
+/// inserted when this store holds none of its key, else updated when the
+/// chunk's `updated_at` is newer than the stored one.
+async fn apply_chunk(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    args: &RequestSyncChunkArgs,
+    checked: &CheckedChunk,
+    sync_map: &mut crate::storage::SyncMap,
+) -> Result<ProcessSyncChunkResult> {
+    let chunk = &checked.chunk;
     let mut result = ProcessSyncChunkResult {
         done: false,
         max_updated_at: None,
@@ -422,27 +484,14 @@ pub async fn process_sync_chunk_internal(
         error: None,
     };
 
-    // Verify identity keys match
-    if chunk.user_identity_key != args.identity_key {
-        return Err(Error::SyncError(format!(
-            "Chunk user identity key {} does not match args identity key {}",
-            chunk.user_identity_key, args.identity_key
-        )));
-    }
-
-    // Find or create the user
-    let (user, user_is_new) = storage.find_or_insert_user(&args.identity_key).await?;
-    let user_id = user.user_id;
-
-    if user_is_new {
-        result.inserts += 1;
-    }
-
     // Find or create sync state for tracking
-    let auth = AuthId::with_user_id(&args.identity_key, user_id);
-    let (mut _sync_state, _) = storage
-        .find_or_insert_sync_state(&auth, &args.from_storage_identity_key, "sync")
-        .await?;
+    super::storage_sqlx::find_or_insert_sync_state_on(
+        &mut *conn,
+        user_id,
+        &args.from_storage_identity_key,
+        "sync",
+    )
+    .await?;
 
     // Track ID mappings from source to destination. Threaded across chunks via
     // `sync_map` (disjoint field borrows) so a child row resolves a parent that
@@ -471,32 +520,24 @@ pub async fn process_sync_chunk_internal(
             .is_none_or(|v| v.is_empty())
         && chunk.commissions.as_ref().is_none_or(|v| v.is_empty());
 
-    if chunk_is_empty {
-        result.done = true;
-        // Merge user if provided
-        if let Some(ref chunk_user) = chunk.user {
-            let merge_result = merge_user(storage, user_id, chunk_user).await?;
-            if merge_result.updated {
-                result.updates += 1;
-            }
-            update_max_updated_at(&mut result.max_updated_at, chunk_user.updated_at);
-        }
-        return Ok(result);
-    }
-
     // Process user if included
     if let Some(ref chunk_user) = chunk.user {
-        let merge_result = merge_user(storage, user_id, chunk_user).await?;
+        let merge_result = merge_user(&mut *conn, user_id, chunk_user).await?;
         if merge_result.updated {
             result.updates += 1;
         }
         update_max_updated_at(&mut result.max_updated_at, chunk_user.updated_at);
     }
 
+    if chunk_is_empty {
+        result.done = true;
+        return Ok(result);
+    }
+
     // Process output baskets
     if let Some(baskets) = &chunk.output_baskets {
         for basket in baskets {
-            let upsert_result = upsert_basket(storage, user_id, basket).await?;
+            let upsert_result = upsert_basket(&mut *conn, user_id, basket).await?;
             basket_id_map.insert(basket.basket_id, upsert_result.local_id);
             if upsert_result.is_new {
                 result.inserts += 1;
@@ -509,9 +550,9 @@ pub async fn process_sync_chunk_internal(
 
     // Process proven txs ahead of the rows that name them.
     if let Some(proven_txs) = &chunk.proven_txs {
-        for ptx in proven_txs {
-            // Not a proof of its own bytes: not stored, not counted.
-            if let Some(upsert_result) = upsert_proven_tx(storage, ptx).await? {
+        for (ptx, proves) in proven_txs.iter().zip(&checked.proves) {
+            if *proves {
+                let upsert_result = upsert_proven_tx(&mut *conn, ptx).await?;
                 if upsert_result.is_new {
                     result.inserts += 1;
                 } else {
@@ -528,7 +569,7 @@ pub async fn process_sync_chunk_internal(
             let mut req = req.clone();
             let raw = req.raw_tx.as_deref();
             let named = req.proven_tx_id.is_some();
-            match held_proof_link(storage, named, Some(&req.txid), raw).await? {
+            match held_proof_link(&mut *conn, named, Some(&req.txid), raw).await? {
                 ProofLink::Held(id) => req.proven_tx_id = id,
                 ProofLink::NotHeld => {
                     req.proven_tx_id = None;
@@ -537,7 +578,7 @@ pub async fn process_sync_chunk_internal(
                     }
                 }
             }
-            let upsert_result = upsert_proven_tx_req(storage, &req).await?;
+            let upsert_result = upsert_proven_tx_req(&mut *conn, &req).await?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -550,7 +591,7 @@ pub async fn process_sync_chunk_internal(
     // Process tx labels
     if let Some(labels) = &chunk.tx_labels {
         for label in labels {
-            let upsert_result = upsert_tx_label(storage, user_id, label).await?;
+            let upsert_result = upsert_tx_label(&mut *conn, user_id, label).await?;
             label_id_map.insert(label.label_id, upsert_result.local_id);
             if upsert_result.is_new {
                 result.inserts += 1;
@@ -564,7 +605,7 @@ pub async fn process_sync_chunk_internal(
     // Process output tags
     if let Some(tags) = &chunk.output_tags {
         for tag in tags {
-            let upsert_result = upsert_output_tag(storage, user_id, tag).await?;
+            let upsert_result = upsert_output_tag(&mut *conn, user_id, tag).await?;
             tag_id_map.insert(tag.tag_id, upsert_result.local_id);
             if upsert_result.is_new {
                 result.inserts += 1;
@@ -581,7 +622,7 @@ pub async fn process_sync_chunk_internal(
             let mut tx = tx.clone();
             let raw = tx.raw_tx.as_deref();
             let named = tx.proof_txid.is_some();
-            match held_proof_link(storage, named, tx.txid.as_deref(), raw).await? {
+            match held_proof_link(&mut *conn, named, tx.txid.as_deref(), raw).await? {
                 ProofLink::Held(id) => tx.proof_txid = id.map(|id| id.to_string()),
                 ProofLink::NotHeld => {
                     tx.proof_txid = None;
@@ -591,7 +632,7 @@ pub async fn process_sync_chunk_internal(
                 }
             }
             let tx = &tx;
-            let upsert_result = upsert_transaction(storage, user_id, tx).await?;
+            let upsert_result = upsert_transaction(&mut *conn, user_id, tx).await?;
             transaction_id_map.insert(tx.transaction_id, upsert_result.local_id);
             if upsert_result.is_new {
                 result.inserts += 1;
@@ -631,7 +672,7 @@ pub async fn process_sync_chunk_internal(
         for output in outputs {
             let local_tx_id = match transaction_id_map.get(&output.transaction_id).copied() {
                 Some(tid) => Some(tid),
-                None => find_transaction_id_for_sync(storage, user_id, &output.txid).await?,
+                None => find_transaction_id_for_sync(&mut *conn, user_id, &output.txid).await?,
             };
             let Some(tx_id) = local_tx_id else { continue };
             let local_basket_id = output
@@ -643,7 +684,7 @@ pub async fn process_sync_chunk_internal(
                 .spent_by
                 .and_then(|id| transaction_id_map.get(&id).copied());
             let upsert_result = upsert_output(
-                storage,
+                &mut *conn,
                 user_id,
                 output,
                 tx_id,
@@ -667,7 +708,7 @@ pub async fn process_sync_chunk_internal(
             let local_tx_id = transaction_id_map.get(&map.transaction_id).copied();
             let local_label_id = label_id_map.get(&map.label_id).copied();
             if let (Some(tx_id), Some(label_id)) = (local_tx_id, local_label_id) {
-                let upsert_result = upsert_tx_label_map(storage, map, tx_id, label_id).await?;
+                let upsert_result = upsert_tx_label_map(&mut *conn, map, tx_id, label_id).await?;
                 if upsert_result.is_new {
                     result.inserts += 1;
                 } else {
@@ -684,7 +725,8 @@ pub async fn process_sync_chunk_internal(
             let local_output_id = output_id_map.get(&map.output_id).copied();
             let local_tag_id = tag_id_map.get(&map.tag_id).copied();
             if let (Some(output_id), Some(tag_id)) = (local_output_id, local_tag_id) {
-                let upsert_result = upsert_output_tag_map(storage, map, output_id, tag_id).await?;
+                let upsert_result =
+                    upsert_output_tag_map(&mut *conn, map, output_id, tag_id).await?;
                 if upsert_result.is_new {
                     result.inserts += 1;
                 } else {
@@ -698,7 +740,7 @@ pub async fn process_sync_chunk_internal(
     // Process certificates
     if let Some(certs) = &chunk.certificates {
         for cert in certs {
-            let upsert_result = upsert_certificate(storage, user_id, cert).await?;
+            let upsert_result = upsert_certificate(&mut *conn, user_id, cert).await?;
             certificate_id_map.insert(cert.certificate_id, upsert_result.local_id);
             if upsert_result.is_new {
                 result.inserts += 1;
@@ -715,7 +757,7 @@ pub async fn process_sync_chunk_internal(
             let local_cert_id = certificate_id_map.get(&field.certificate_id).copied();
             if let Some(cert_id) = local_cert_id {
                 let upsert_result =
-                    upsert_certificate_field(storage, user_id, field, cert_id).await?;
+                    upsert_certificate_field(&mut *conn, user_id, field, cert_id).await?;
                 if upsert_result.is_new {
                     result.inserts += 1;
                 } else {
@@ -731,7 +773,7 @@ pub async fn process_sync_chunk_internal(
         for comm in commissions {
             let local_tx_id = transaction_id_map.get(&comm.transaction_id).copied();
             if let Some(tx_id) = local_tx_id {
-                let upsert_result = upsert_commission(storage, user_id, comm, tx_id).await?;
+                let upsert_result = upsert_commission(&mut *conn, user_id, comm, tx_id).await?;
                 if upsert_result.is_new {
                     result.inserts += 1;
                 } else {
@@ -1416,21 +1458,24 @@ struct MergeResult {
 }
 
 async fn merge_user(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     chunk_user: &TableUser,
 ) -> Result<MergeResult> {
-    // Get current user
-    let current = storage
-        .find_user_by_id(user_id)
+    let held: DateTime<Utc> = sqlx::query_scalar("SELECT updated_at FROM users WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| Error::UserNotFound(user_id.to_string()))?;
 
     // Only update if chunk is newer
-    if chunk_user.updated_at > current.updated_at {
+    if chunk_user.updated_at > held {
         if let Some(ref active_storage) = chunk_user.active_storage {
-            storage
-                .update_user_active_storage(user_id, active_storage)
+            sqlx::query("UPDATE users SET active_storage = ?, updated_at = ? WHERE user_id = ?")
+                .bind(active_storage)
+                .bind(Utc::now())
+                .bind(user_id)
+                .execute(&mut *conn)
                 .await?;
         }
         return Ok(MergeResult { updated: true });
@@ -1440,7 +1485,7 @@ async fn merge_user(
 }
 
 async fn upsert_basket(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     basket: &TableOutputBasket,
 ) -> Result<UpsertResult> {
@@ -1453,7 +1498,7 @@ async fn upsert_basket(
     )
     .bind(user_id)
     .bind(&basket.name)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -1473,7 +1518,7 @@ async fn upsert_basket(
             .bind(basket.minimum_desired_utxo_value)
             .bind(basket.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1495,7 +1540,7 @@ async fn upsert_basket(
         .bind(basket.minimum_desired_utxo_value)
         .bind(basket.created_at)
         .bind(basket.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -1544,7 +1589,7 @@ enum ProofLink {
 /// is its own store's; the row is found here by its txid, whichever chunk or
 /// session brought it.
 async fn held_proof_link(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     named: bool,
     txid: Option<&str>,
     raw_tx: Option<&[u8]>,
@@ -1553,8 +1598,7 @@ async fn held_proof_link(
         return Ok(ProofLink::NotHeld);
     }
     if let Some(txid) = txid {
-        let mut conn = storage.pool().acquire().await?;
-        let copy = super::storage_sqlx::hashing_copy_on(&mut conn, txid, raw_tx).await?;
+        let copy = super::storage_sqlx::hashing_copy_on(&mut *conn, txid, raw_tx).await?;
         if copy.is_some_and(|copy| !crate::proof_leaf::path_can_prove(&copy.raw_tx)) {
             return Ok(ProofLink::NotHeld);
         }
@@ -1565,7 +1609,7 @@ async fn held_proof_link(
     let held: Option<i64> =
         sqlx::query_scalar("SELECT proven_tx_id FROM proven_txs WHERE txid = ?")
             .bind(txid)
-            .fetch_optional(storage.pool())
+            .fetch_optional(&mut *conn)
             .await?;
     Ok(match held {
         Some(id) => ProofLink::Held(Some(id)),
@@ -1573,25 +1617,14 @@ async fn held_proof_link(
     })
 }
 
-/// A synced proof row is stored only when it proves its own bytes
-/// ([`row_proves_its_bytes`]); `None` when it does not, nothing written.
+/// Writes a synced proof row [`check_chunk`] found to prove its own bytes.
 /// The chain's answer for the root is not asked here: a row stored by sync
 /// carries no root-check record and is checked by the stored-proof read
 /// check when it is used (`proof_root_checks`).
 async fn upsert_proven_tx(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     ptx: &TableProvenTx,
-) -> Result<Option<UpsertResult>> {
-    if !row_proves_its_bytes(ptx) {
-        tracing::warn!(
-            txid = %ptx.txid,
-            height = ptx.height,
-            raw_tx_len = ptx.raw_tx.len(),
-            marker = "sync_proof_row_proves_nothing",
-            "sync: a proof row whose path does not prove its own bytes is not stored"
-        );
-        return Ok(None);
-    }
+) -> Result<UpsertResult> {
     // Check if exists by txid
     let existing = sqlx::query(
         r#"
@@ -1600,7 +1633,7 @@ async fn upsert_proven_tx(
         "#,
     )
     .bind(&ptx.txid)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -1624,14 +1657,14 @@ async fn upsert_proven_tx(
             .bind(&ptx.raw_tx)
             .bind(ptx.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
-        Ok(Some(UpsertResult {
+        Ok(UpsertResult {
             local_id,
             is_new: false,
-        }))
+        })
     } else {
         // Insert new
         let result = sqlx::query(
@@ -1649,18 +1682,18 @@ async fn upsert_proven_tx(
         .bind(&ptx.raw_tx)
         .bind(ptx.created_at)
         .bind(ptx.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
-        Ok(Some(UpsertResult {
+        Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
             is_new: true,
-        }))
+        })
     }
 }
 
 async fn upsert_proven_tx_req(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     req: &TableProvenTxReq,
 ) -> Result<UpsertResult> {
     // Check if exists by txid
@@ -1671,7 +1704,7 @@ async fn upsert_proven_tx_req(
         "#,
     )
     .bind(&req.txid)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     let status_str = super::request_words::stored(req.status);
@@ -1709,7 +1742,7 @@ async fn upsert_proven_tx_req(
             .bind(&req.batch)
             .bind(req.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1743,7 +1776,7 @@ async fn upsert_proven_tx_req(
         .bind(&req.batch)
         .bind(req.created_at)
         .bind(req.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -1754,7 +1787,7 @@ async fn upsert_proven_tx_req(
 }
 
 async fn upsert_tx_label(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     label: &TableTxLabel,
 ) -> Result<UpsertResult> {
@@ -1767,7 +1800,7 @@ async fn upsert_tx_label(
     )
     .bind(user_id)
     .bind(&label.label)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -1783,7 +1816,7 @@ async fn upsert_tx_label(
             )
             .bind(label.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1803,7 +1836,7 @@ async fn upsert_tx_label(
         .bind(&label.label)
         .bind(label.created_at)
         .bind(label.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -1814,7 +1847,7 @@ async fn upsert_tx_label(
 }
 
 async fn upsert_output_tag(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     tag: &TableOutputTag,
 ) -> Result<UpsertResult> {
@@ -1827,7 +1860,7 @@ async fn upsert_output_tag(
     )
     .bind(user_id)
     .bind(&tag.tag)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -1843,7 +1876,7 @@ async fn upsert_output_tag(
             )
             .bind(tag.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1863,7 +1896,7 @@ async fn upsert_output_tag(
         .bind(&tag.tag)
         .bind(tag.created_at)
         .bind(tag.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -1874,7 +1907,7 @@ async fn upsert_output_tag(
 }
 
 async fn upsert_transaction(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     tx: &TableTransaction,
 ) -> Result<UpsertResult> {
@@ -1887,7 +1920,7 @@ async fn upsert_transaction(
     )
     .bind(user_id)
     .bind(&tx.reference)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     let status_str = tx.status.as_str();
@@ -1918,7 +1951,7 @@ async fn upsert_transaction(
             .bind(&tx.proof_txid)
             .bind(tx.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1948,7 +1981,7 @@ async fn upsert_transaction(
         .bind(&tx.proof_txid)
         .bind(tx.created_at)
         .bind(tx.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -1972,7 +2005,7 @@ async fn upsert_transaction(
 /// `tx_label_maps`, `output_tag_maps`, `commissions`, and
 /// `certificate_fields`.
 async fn find_transaction_id_for_sync(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     txid: &str,
 ) -> Result<Option<i64>> {
@@ -1985,13 +2018,13 @@ async fn find_transaction_id_for_sync(
     )
     .bind(user_id)
     .bind(txid)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
     Ok(row.map(|r| r.get::<i64, _>("transaction_id")))
 }
 
 async fn upsert_output(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     output: &TableOutput,
     tx_id: i64,
@@ -2030,7 +2063,7 @@ async fn upsert_output(
     .bind(user_id)
     .bind(tx_id)
     .bind(output.vout)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -2069,7 +2102,7 @@ async fn upsert_output(
             .bind(&output.spending_description)
             .bind(output.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -2118,7 +2151,7 @@ async fn upsert_output(
         .bind(&output.spending_description)
         .bind(output.created_at)
         .bind(output.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -2129,7 +2162,7 @@ async fn upsert_output(
 }
 
 async fn upsert_tx_label_map(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     map: &TableTxLabelMap,
     local_tx_id: i64,
     local_label_id: i64,
@@ -2143,7 +2176,7 @@ async fn upsert_tx_label_map(
     )
     .bind(local_tx_id)
     .bind(local_label_id)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -2159,7 +2192,7 @@ async fn upsert_tx_label_map(
             )
             .bind(map.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -2179,7 +2212,7 @@ async fn upsert_tx_label_map(
         .bind(local_label_id)
         .bind(map.created_at)
         .bind(map.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -2190,7 +2223,7 @@ async fn upsert_tx_label_map(
 }
 
 async fn upsert_output_tag_map(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     map: &TableOutputTagMap,
     local_output_id: i64,
     local_tag_id: i64,
@@ -2204,7 +2237,7 @@ async fn upsert_output_tag_map(
     )
     .bind(local_output_id)
     .bind(local_tag_id)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -2220,7 +2253,7 @@ async fn upsert_output_tag_map(
             )
             .bind(map.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -2240,7 +2273,7 @@ async fn upsert_output_tag_map(
         .bind(local_tag_id)
         .bind(map.created_at)
         .bind(map.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -2251,7 +2284,7 @@ async fn upsert_output_tag_map(
 }
 
 async fn upsert_certificate(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     cert: &TableCertificate,
 ) -> Result<UpsertResult> {
@@ -2266,7 +2299,7 @@ async fn upsert_certificate(
     .bind(&cert.cert_type)
     .bind(&cert.certifier)
     .bind(&cert.serial_number)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -2288,7 +2321,7 @@ async fn upsert_certificate(
             .bind(&cert.signature)
             .bind(cert.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -2314,7 +2347,7 @@ async fn upsert_certificate(
         .bind(&cert.signature)
         .bind(cert.created_at)
         .bind(cert.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -2325,7 +2358,7 @@ async fn upsert_certificate(
 }
 
 async fn upsert_certificate_field(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     field: &TableCertificateField,
     local_cert_id: i64,
@@ -2339,7 +2372,7 @@ async fn upsert_certificate_field(
     )
     .bind(local_cert_id)
     .bind(&field.field_name)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -2359,7 +2392,7 @@ async fn upsert_certificate_field(
             .bind(&field.master_key)
             .bind(field.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -2382,7 +2415,7 @@ async fn upsert_certificate_field(
         .bind(&field.master_key)
         .bind(field.created_at)
         .bind(field.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {
@@ -2393,7 +2426,7 @@ async fn upsert_certificate_field(
 }
 
 async fn upsert_commission(
-    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
     user_id: i64,
     comm: &TableCommission,
     local_tx_id: i64,
@@ -2407,7 +2440,7 @@ async fn upsert_commission(
     )
     .bind(user_id)
     .bind(local_tx_id)
-    .fetch_optional(storage.pool())
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some(row) = existing {
@@ -2429,7 +2462,7 @@ async fn upsert_commission(
             .bind(comm.is_redeemed)
             .bind(comm.updated_at)
             .bind(local_id)
-            .execute(&mut *storage.writer_conn().await?)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -2453,7 +2486,7 @@ async fn upsert_commission(
         .bind(comm.is_redeemed)
         .bind(comm.created_at)
         .bind(comm.updated_at)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *conn)
         .await?;
 
         Ok(UpsertResult {

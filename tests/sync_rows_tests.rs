@@ -1,11 +1,14 @@
-//! Sync rows: what a store's sync reader sends, and what the manager's sync
-//! checks and writes of the wallet's user. Each test is one rule; the
-//! rule is named in its doc line.
+//! Sync rows: what a store's sync reader sends, what its sync writer takes
+//! from a chunk, and what the manager's sync checks and writes of the wallet's
+//! user. Each test is one rule; the rule is named in its doc line.
 #![cfg(feature = "sqlite")]
 
 use std::sync::Arc;
 
+use bsv_wallet_toolbox_rs::storage::entities::*;
 use bsv_wallet_toolbox_rs::storage::*;
+use bsv_wallet_toolbox_rs::StorageSqlx;
+use chrono::{Duration, Utc};
 
 mod sync_support;
 use sync_support::*;
@@ -385,6 +388,42 @@ async fn sync_from_a_reader_keeps_the_active_storage() {
     assert_eq!(active, Some(SRC.to_string()));
 }
 
+/// One chunk, one transaction: a chunk whose transaction row fails leaves none
+/// of the rows it wrote before it.
+#[tokio::test]
+async fn a_failing_chunk_leaves_none_of_its_rows() {
+    let s = store(DST).await;
+    let (bob, _) = s.find_or_insert_user(BOB).await.unwrap();
+    s.find_or_insert_user(ALICE).await.unwrap();
+    exec(
+        &s,
+        &format!(
+            "INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,created_at,updated_at) \
+             VALUES ({},'unproven','clash',0,0,'bob''s',datetime('now'),datetime('now'))",
+            bob.user_id
+        ),
+    )
+    .await;
+    let mut chunk = chunk_for(ALICE);
+    chunk.output_baskets = Some(vec![basket(7, "left-behind")]);
+    chunk.transactions = Some(vec![transaction(9, "clash", None)]);
+    let r = s.process_sync_chunk(args_for(ALICE), chunk).await;
+    println!("WITNESS B20 refusal: {}", refusal(&r));
+    // The chunk fails on its transaction row, after its basket row.
+    assert!(
+        refusal(&r).ends_with("UNIQUE constraint failed: transactions.reference"),
+        "{r:?}"
+    );
+    let left = count(
+        &s,
+        "SELECT COUNT(*) FROM output_baskets WHERE name = 'left-behind'",
+    )
+    .await;
+    let states = count(&s, "SELECT COUNT(*) FROM sync_states").await;
+    println!("WITNESS B20 rows left by the failed chunk: baskets={left} sync_states={states}");
+    assert_eq!((left, states), (0, 0));
+}
+
 /// A backup of a wallet to a fresh store completes: the manager makes the
 /// store's user before any chunk.
 #[tokio::test]
@@ -409,6 +448,195 @@ async fn a_backup_to_a_fresh_store_completes() {
     );
     assert!(r.is_ok());
     assert_eq!(rows, 1);
+}
+
+/// A transaction's and a request's proof link name the proof of the row's
+/// own txid, by the id this store gave it; a link to a proof this store does
+/// not hold is stored empty.
+#[tokio::test]
+async fn a_proof_link_is_mapped_through_the_chunks_proof_rows() {
+    let s = store(DST).await;
+    s.find_or_insert_user(ALICE).await.unwrap();
+    // Another transaction's proof takes local id 1 ahead of the chunk's.
+    hold(&s, &proof(0, 'c')).await;
+    let mined = proof(7, 'd');
+    let pending = proof(99, 'f').txid;
+    let mut chunk = chunk_for(ALICE);
+    chunk.proven_txs = Some(vec![mined.clone()]);
+    chunk.proven_tx_reqs = Some(vec![
+        request(3, &mined.txid, Some(7)),
+        request(4, &pending, Some(99)),
+    ]);
+    let mut t_mined = transaction(5, "r-mined", Some(&mined.txid));
+    t_mined.proof_txid = Some(mined.txid.clone());
+    let mut t_numbered = transaction(6, "r-numbered", Some(&pending));
+    t_numbered.proof_txid = Some("1".to_string());
+    chunk.transactions = Some(vec![t_mined, t_numbered]);
+    let r = s.process_sync_chunk(args_for(ALICE), chunk).await;
+    assert_eq!(refusal(&r), "ok");
+    let links = (
+        stored_link(&s, "proven_tx_reqs", &mined.txid).await,
+        stored_link(&s, "proven_tx_reqs", &pending).await,
+        stored_link(&s, "transactions", &mined.txid).await,
+        stored_link(&s, "transactions", &pending).await,
+    );
+    let own = Some(mined.txid);
+    assert_eq!(links, (own.clone(), None, own, None));
+}
+
+/// A transaction's proof is the proof of its own txid: a row whose link names
+/// another transaction's proof is linked to its own where this store holds
+/// it, and to none, `unproven`, where it does not.
+#[tokio::test]
+async fn a_proof_link_naming_another_txid_is_the_rows_own_or_none() {
+    let s = store(DST).await;
+    s.find_or_insert_user(ALICE).await.unwrap();
+    let other = proof(0, 'c');
+    let own = proof(0, 'd');
+    hold(&s, &other).await;
+    hold(&s, &own).await;
+    let bare = proof(0, 'f').txid;
+    let mut chunk = chunk_for(ALICE);
+    chunk.transactions = Some(
+        [(5, "r-own", &own.txid), (6, "r-bare", &bare)]
+            .map(|(id, reference, txid)| {
+                let mut t = transaction(id, reference, Some(txid));
+                t.status = TransactionStatus::Completed;
+                t.proof_txid = Some(other.txid.clone());
+                t
+            })
+            .to_vec(),
+    );
+    let r = s.process_sync_chunk(args_for(ALICE), chunk).await;
+    assert_eq!(refusal(&r), "ok");
+    let stored = [&own.txid, &bare].map(|txid| {
+        let s = s.clone();
+        let txid = txid.clone();
+        async move {
+            let status: String =
+                ::sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+                    .bind(&txid)
+                    .fetch_one(s.pool())
+                    .await
+                    .unwrap();
+            (stored_link(&s, "transactions", &txid).await, status)
+        }
+    });
+    let [own_row, bare_row] = stored;
+    assert_eq!(own_row.await, (Some(own.txid), "completed".to_string()));
+    assert_eq!(bare_row.await, (None, "unproven".to_string()));
+}
+
+/// Every row of every table of the store, as text.
+async fn every_row(s: &StorageSqlx) -> Vec<String> {
+    let tables: Vec<String> =
+        ::sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+    let mut rows = Vec::new();
+    for table in tables {
+        let columns: Vec<String> = ::sqlx::query_scalar(
+            "SELECT 'quote(\"' || name || '\")' FROM pragma_table_info(?) ORDER BY cid",
+        )
+        .bind(&table)
+        .fetch_all(s.pool())
+        .await
+        .unwrap();
+        let sql = format!(
+            "SELECT '{table}: ' || {} FROM \"{table}\" ORDER BY rowid",
+            columns.join(" || ',' || ")
+        );
+        let held: Vec<String> = ::sqlx::query_scalar(::sqlx::AssertSqlSafe(sql))
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+        rows.extend(held);
+    }
+    rows
+}
+
+/// A chunk of every entity whose last row fails leaves every table as it
+/// was, its sync state and id map with them; sent again it is stored whole.
+#[tokio::test]
+async fn a_chunk_whose_last_row_fails_leaves_every_table_as_it_was() {
+    let src = store(SRC).await;
+    let (u, _) = src.find_or_insert_user(ALICE).await.unwrap();
+    seed_all(&src, u.user_id, 'a', true, true).await;
+    let mut chunk = src.get_sync_chunk(args_for(ALICE)).await.unwrap();
+    for e in ENTITIES {
+        assert!(rows_of(&chunk, e) > 0, "{e}");
+    }
+    let dst = store(DST).await;
+    dst.find_or_insert_user(ALICE).await.unwrap();
+    if let Some(user) = &mut chunk.user {
+        user.active_storage = Some("f".repeat(64));
+        user.updated_at = Utc::now() + Duration::days(1);
+    }
+    exec(&dst, "CREATE TRIGGER late BEFORE INSERT ON proven_tx_reqs BEGIN SELECT RAISE(ABORT, 'the last row'); END").await;
+    let before = every_row(&dst).await;
+    let r = dst.process_sync_chunk(args_for(ALICE), chunk.clone()).await;
+    assert!(refusal(&r).ends_with("the last row"), "{r:?}");
+    assert_eq!(every_row(&dst).await, before);
+
+    exec(&dst, "DROP TRIGGER late").await;
+    let r = dst.process_sync_chunk(args_for(ALICE), chunk).await;
+    assert_eq!(refusal(&r), "ok");
+    for table in ["proven_tx_reqs", "outputs", "commissions"] {
+        assert_eq!(
+            count(&dst, &format!("SELECT COUNT(*) FROM {table}")).await,
+            1
+        );
+    }
+}
+
+/// A request's word that another write sets while a chunk waits for the
+/// writer stands: the chunk compares its row with the one stored when it
+/// writes.
+#[tokio::test]
+async fn a_word_written_while_a_chunk_waits_for_the_writer_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = StorageSqlx::open(dir.path().join("w.db").to_str().unwrap())
+        .await
+        .unwrap();
+    s.migrate("rows", DST).await.unwrap();
+    s.make_available().await.unwrap();
+    let (u, _) = s.find_or_insert_user(ALICE).await.unwrap();
+    let auth = AuthId::with_user_id(ALICE, u.user_id);
+    s.find_or_insert_sync_state(&auth, SRC, "sync")
+        .await
+        .unwrap();
+    let txid = proof(0, 'a').txid;
+    let mut held = chunk_for(ALICE);
+    held.proven_tx_reqs = Some(vec![request(3, &txid, None)]);
+    s.process_sync_chunk(args_for(ALICE), held).await.unwrap();
+
+    let mut newer = request(3, &txid, None);
+    newer.status = ProvenTxReqStatus::Unsent;
+    newer.updated_at = at(1);
+    let mut chunk = chunk_for(ALICE);
+    chunk.proven_tx_reqs = Some(vec![newer]);
+    let mut write = s.write_tx().await.unwrap();
+    let waiting = tokio::spawn({
+        let s = s.clone();
+        async move { s.process_sync_chunk(args_for(ALICE), chunk).await }
+    });
+    // Time for the chunk to reach the writer this test holds. A chunk that
+    // is not there yet reads the row later still, so the answer below does
+    // not turn on the wait.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    ::sqlx::query(
+        "UPDATE proven_tx_reqs SET status = 'doubleSpend', updated_at = ? WHERE txid = ?",
+    )
+    .bind(at(2))
+    .bind(&txid)
+    .execute(&mut *write)
+    .await
+    .unwrap();
+    write.commit().await.unwrap();
+    let r = bounded("the waiting chunk", waiting).await.unwrap();
+    assert_eq!(refusal(&r), "ok");
+    assert_eq!(req_row(&s, &txid).await.0, "doubleSpend");
 }
 
 /// A block hash travels in lower case, whatever case it is held in.
