@@ -24,10 +24,12 @@ impl StorageSqlx {
     /// `getRawTxOfKnownValidTransaction` reads it without a slice
     /// (ts-stack@edf6e03 `StorageKnex.ts:507-508`, through `getProvenOrRawTx`
     /// at 189-211): the `proven_txs` row, else a `proven_tx_reqs` row in one
-    /// of the six served statuses. `transactions.raw_tx` is not read.
+    /// of the six served statuses. `transactions.raw_tx` is not read. A row
+    /// of empty bytes (a sync writes a request that came without its bytes
+    /// so) holds none.
     pub async fn get_proven_or_raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>> {
         let proven: Option<(Vec<u8>,)> =
-            sqlx::query_as("SELECT raw_tx FROM proven_txs WHERE txid = ?")
+            sqlx::query_as("SELECT raw_tx FROM proven_txs WHERE txid = ? AND length(raw_tx) > 0")
                 .bind(txid)
                 .fetch_optional(self.pool())
                 .await?;
@@ -37,7 +39,8 @@ impl StorageSqlx {
         }
 
         let req: Option<(Vec<u8>,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND status IN ({RAW_TX_REQ_STATUSES})"
+            "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND length(raw_tx) > 0
+               AND status IN ({RAW_TX_REQ_STATUSES})"
         )))
         .bind(txid)
         .fetch_optional(self.pool())
