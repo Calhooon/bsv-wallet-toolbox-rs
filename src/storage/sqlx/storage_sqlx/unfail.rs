@@ -5,7 +5,7 @@ use super::{
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::storage::sqlx::stored_spenders::{
     drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_of,
-    withheld_to_try, ClosedOutput, Opening,
+    withheld_to_try, ClosedOutput, Opening, StoredSpenders,
 };
 
 /// How long a broadcast-memory row counts as another source holding a
@@ -192,10 +192,10 @@ impl StorageSqlx {
     /// about the chain it sees, not about a spend this wallet made that is
     /// not mined or not yet seen there. A record is dropped, its output left
     /// as it is, once the output is spendable, records a spender, is gone or
-    /// belongs to a failed transaction, once the store holds a spender of
-    /// it, or once a provider answers it spent with proof
-    /// (`UtxoVerdict::Spent`); it is renewed while an unread row is still
-    /// held, or the provider answers a hint (`SpentHint`) or nothing. No
+    /// belongs to a failed transaction, once a `completed` transaction the
+    /// store holds spends it, or once a provider answers it spent with proof
+    /// (`UtxoVerdict::Spent`); it is renewed while any other spender or an
+    /// unread row is held (`keep_withheld`), or the provider answers a hint (`SpentHint`) or nothing. No
     /// purge deletes a record (`purge_data` and `cleanup_monitor_events`
     /// leave the event out), so a record ends only so, and an error here (a
     /// store busy) leaves it for the next pass. The store's reads come
@@ -246,12 +246,8 @@ impl StorageSqlx {
                 spent_by: None,
             };
             let held = self.stored_spenders_of(&output).await?;
-            if !held.spenders.is_empty() {
-                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
-                continue;
-            }
-            if held.unreadable > 0 {
-                renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?;
+            if !held.none_held() {
+                self.keep_withheld(*event_id, &output, &held, now).await?;
                 continue;
             }
             if asked {
@@ -271,10 +267,10 @@ impl StorageSqlx {
                         Opening::Opened => opened += 1,
                         // The record went in the opening's write.
                         Opening::NotClosed => {}
-                        Opening::Held(held) if !held.spenders.is_empty() => {
-                            drop_withheld(&mut *self.writer_conn().await?, *event_id).await?
+                        Opening::Held(held) => {
+                            self.keep_withheld(*event_id, &output, &held, now).await?
                         }
-                        Opening::Held(_) | Opening::StoreMoved => {
+                        Opening::StoreMoved => {
                             renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?
                         }
                     }
@@ -291,6 +287,27 @@ impl StorageSqlx {
             }
         }
         Ok(opened)
+    }
+
+    /// A withheld output the store holds a spender of, or an unread row
+    /// that could hide one: its record is renewed, so the output is tried
+    /// again and comes back if that spender fails (no row names the spender,
+    /// so its failing gives back nothing by itself). A `completed` spender
+    /// is recorded on the output's row (`record_completed_spender`) and the
+    /// record dropped.
+    async fn keep_withheld(
+        &self,
+        event_id: i64,
+        output: &ClosedOutput<'_>,
+        held: &StoredSpenders,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        if held.spenders.iter().any(|s| s.status == "completed") {
+            self.record_completed_spender(output, &held.spenders, now)
+                .await?;
+            return drop_withheld(&mut *self.writer_conn().await?, event_id).await;
+        }
+        renew_withheld(&mut *self.writer_conn().await?, event_id, now).await
     }
 
     /// Backoff re-stamp for a canary candidate with no chain evidence:
