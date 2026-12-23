@@ -901,56 +901,7 @@ async fn fetch_proven_tx_reqs_for_sync(
         .iter()
         .map(|row| {
             let status_str: String = row.get("status");
-            // Map all 17 canonical ProvenTxReqStatus variants. The
-            // pre-PR mapping collapsed the 12 broadcast-lifecycle
-            // variants (sending / unmined / unsent / callback /
-            // unconfirmed / unfail / nosend / invalid / doubleSpend /
-            // nonfinal / unprocessed / unknown) into `Pending`, which
-            // silently broke `TaskSendWaiting` + `TaskCheckForProofs`
-            // when an L2-restored row landed in the wrong bucket
-            // (Calhoon PR #2 review item 3, 2026-05-30).
-            //
-            // Mirrors the write side at
-            // `storage_sqlx.rs::update_proven_tx_req_status` exactly,
-            // including the mixed-case forms ("inProgress",
-            // "notFound", "doubleSpend") emitted by serde-camelCase
-            // + the explicit serde renames to "nosend" / "nonfinal".
-            // Snake-case + ALL-lowercase aliases preserved for forward
-            // compat with any older writer that may have produced
-            // them.
-            let status = match status_str.as_str() {
-                "pending" => ProvenTxReqStatus::Pending,
-                "inProgress" | "inprogress" | "in_progress" => ProvenTxReqStatus::InProgress,
-                "completed" => ProvenTxReqStatus::Completed,
-                "failed" => ProvenTxReqStatus::Failed,
-                "notFound" | "notfound" | "not_found" => ProvenTxReqStatus::NotFound,
-                "unsent" => ProvenTxReqStatus::Unsent,
-                "sending" => ProvenTxReqStatus::Sending,
-                "unmined" => ProvenTxReqStatus::Unmined,
-                "unknown" => ProvenTxReqStatus::Unknown,
-                "callback" => ProvenTxReqStatus::Callback,
-                "unconfirmed" => ProvenTxReqStatus::Unconfirmed,
-                "unfail" => ProvenTxReqStatus::Unfail,
-                "nosend" | "noSend" => ProvenTxReqStatus::NoSend,
-                "invalid" => ProvenTxReqStatus::Invalid,
-                "doubleSpend" | "doublespend" | "double_spend" => ProvenTxReqStatus::DoubleSpend,
-                "nonfinal" | "nonFinal" | "non_final" => ProvenTxReqStatus::NonFinal,
-                "unprocessed" => ProvenTxReqStatus::Unprocessed,
-                other => {
-                    // Unrecognised status — surface a warning instead
-                    // of silently collapsing to `Pending` (which
-                    // misroutes downstream Monitor tasks). The closest
-                    // canonical "no signal" state is `Unknown`; the
-                    // log line is the breadcrumb that lets us track
-                    // a writer drift if one ever lands.
-                    tracing::warn!(
-                        status = other,
-                        "fetch_proven_tx_reqs_for_sync: unrecognised \
-                         ProvenTxReqStatus, mapping to Unknown"
-                    );
-                    ProvenTxReqStatus::Unknown
-                }
-            };
+            let status = super::request_words::read(&status_str);
             let notified_val: i32 = row.get("notified");
 
             TableProvenTxReq {
@@ -1705,7 +1656,7 @@ async fn upsert_proven_tx_req(
     .fetch_optional(storage.pool())
     .await?;
 
-    let status_str = format!("{:?}", req.status).to_lowercase();
+    let status_str = super::request_words::stored(req.status);
 
     if let Some(row) = existing {
         let local_id: i64 = row.get("proven_tx_req_id");
@@ -1729,7 +1680,7 @@ async fn upsert_proven_tx_req(
                 WHERE proven_tx_req_id = ?
                 "#,
             )
-            .bind(&status_str)
+            .bind(status_str)
             .bind(req.attempts)
             .bind(&req.history)
             .bind(req.notified as i32)
@@ -1763,7 +1714,7 @@ async fn upsert_proven_tx_req(
             "#,
         )
         .bind(&req.txid)
-        .bind(&status_str)
+        .bind(status_str)
         .bind(req.attempts)
         .bind(&req.history)
         .bind(req.notified as i32)
