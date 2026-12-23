@@ -249,10 +249,11 @@ async fn snapshot(scene: &Scene) -> Vec<String> {
         "tx_labels",
         "tx_labels_map",
     ] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(storage.pool())
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
         rows.push(format!("{table}={count}"));
     }
     let locks: Vec<(i64, bool, Option<i64>)> =

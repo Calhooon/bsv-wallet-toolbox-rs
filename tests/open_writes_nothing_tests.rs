@@ -410,7 +410,9 @@ async fn each_migration_statement_on_a_current_store_takes_the_lock_or_not() {
                 .collect::<Vec<_>>()
                 .join(" ");
             let schema = statement.to_ascii_uppercase().starts_with("CREATE");
-            let outcome = sqlx::query(statement).execute(&mut c).await;
+            let outcome = sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut c)
+                .await;
             let locked = outcome
                 .as_ref()
                 .is_err_and(|e| e.to_string().contains("code: 5"));
@@ -422,7 +424,10 @@ async fn each_migration_statement_on_a_current_store_takes_the_lock_or_not() {
             if !schema {
                 let condition = statement.split_once("\nWHERE ").unwrap().1;
                 let read = format!("SELECT EXISTS (SELECT 1 FROM transactions WHERE {condition})");
-                let pending: bool = sqlx::query_scalar(&read).fetch_one(&mut c).await.unwrap();
+                let pending: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(read))
+                    .fetch_one(&mut c)
+                    .await
+                    .unwrap();
                 println!("| {name} | its read ahead | read | lock: false, pending: {pending} |");
                 assert!(!pending);
             }

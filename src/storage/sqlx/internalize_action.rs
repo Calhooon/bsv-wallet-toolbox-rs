@@ -4296,10 +4296,12 @@ mod tests {
             let mut before = Vec::new();
             for table in tables {
                 before.push(
-                    sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
-                        .fetch_one(storage.pool())
-                        .await
-                        .unwrap(),
+                    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                        "SELECT COUNT(*) FROM {table}"
+                    )))
+                    .fetch_one(storage.pool())
+                    .await
+                    .unwrap(),
                 );
             }
             let result = internalize_action_internal(
@@ -4336,10 +4338,12 @@ mod tests {
             assert_eq!(tx_status(&storage, user_id, &txid).await, None);
             assert_eq!(req_status(&storage, &txid).await, None);
             for (table, expected) in tables.into_iter().zip(before) {
-                let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-                    .fetch_one(storage.pool())
-                    .await
-                    .unwrap();
+                let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT COUNT(*) FROM {table}"
+                )))
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
                 assert_eq!(count, expected, "{table} unchanged on header fault {fault}");
             }
             assert_eq!(services.total_calls(), 0, "no broadcaster or tracker word");

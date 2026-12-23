@@ -525,10 +525,11 @@ pub(super) async fn store_snapshot(
         "proven_tx_reqs",
         "commissions",
     ] {
-        let (n,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(wallet.storage().pool())
-            .await
-            .unwrap();
+        let (n,): (i64,) =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(wallet.storage().pool())
+                .await
+                .unwrap();
         snapshot.push(format!("{table}={n}"));
     }
     let locks: Vec<(i64, bool, Option<i64>)> =

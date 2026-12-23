@@ -70,7 +70,7 @@ impl StorageSqlx {
         loop {
             #[allow(clippy::type_complexity)]
             let row: Option<(i64, i64, i64, Option<String>, Option<Vec<u8>>)> =
-                sqlx::query_as(&base_query)
+                sqlx::query_as(sqlx::AssertSqlSafe(base_query.as_str()))
                     .bind(user_id)
                     .bind(basket_id)
                     .bind(transaction_id)
@@ -165,7 +165,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
-        let count: (i64,) = sqlx::query_as(&format!(
+        let count: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*)
             FROM outputs o
@@ -179,7 +179,7 @@ impl StorageSqlx {
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
             "#
-        ))
+        )))
         .bind(user_id)
         .bind(basket_id)
         .bind(ALLOW_RECEIVED)

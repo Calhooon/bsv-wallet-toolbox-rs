@@ -199,7 +199,7 @@ pub(crate) async fn spent_proven_against_on(
         "SELECT {}",
         super::held_receipts::checked_proof_condition("?1")
     );
-    let checked: bool = sqlx::query_scalar(&sql)
+    let checked: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(txid)
         .fetch_one(&mut *conn)
         .await?;

@@ -75,12 +75,14 @@ async fn coin_two(f: &Fixture, spent_by: Option<i64>) -> i64 {
 /// Every copy of the txid's transaction the store holds becomes `bytes`.
 async fn hold(f: &Fixture, bytes: &[u8]) {
     for table in ["proven_tx_reqs", "transactions"] {
-        sqlx::query(&format!("UPDATE {table} SET raw_tx = ? WHERE txid = ?"))
-            .bind(bytes)
-            .bind(&f.txid)
-            .execute(f.store.writer())
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET raw_tx = ? WHERE txid = ?"
+        )))
+        .bind(bytes)
+        .bind(&f.txid)
+        .execute(f.store.writer())
+        .await
+        .unwrap();
     }
 }
 

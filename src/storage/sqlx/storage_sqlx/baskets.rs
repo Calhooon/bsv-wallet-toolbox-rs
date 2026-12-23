@@ -45,7 +45,7 @@ impl StorageSqlx {
             }
         }
 
-        let mut query = sqlx::query(&sql).bind(user_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
 
         if let Some(ref name) = args.name {
             query = query.bind(name);

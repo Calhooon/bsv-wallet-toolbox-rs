@@ -18,10 +18,11 @@ const REFUSAL: &str =
 async fn rows(storage: &StorageSqlx) -> Vec<i64> {
     let mut counts = Vec::new();
     for table in ["transactions", "outputs", "tx_labels", "tx_labels_map"] {
-        let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(storage.pool())
-            .await
-            .unwrap();
+        let n: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
         counts.push(n);
     }
     counts

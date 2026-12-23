@@ -108,7 +108,7 @@ struct Reading {
 }
 
 async fn scalar(wallet: &TestWallet, sql: &str, txid: &str) -> Option<String> {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(txid)
         .fetch_optional(wallet.storage().pool())
         .await

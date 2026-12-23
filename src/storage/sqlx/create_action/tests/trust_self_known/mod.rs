@@ -151,7 +151,7 @@ fn caller_beef(proven: &Transaction, txid_only: &[String]) -> Vec<u8> {
 }
 
 async fn count(storage: &StorageSqlx, sql: &str) -> i64 {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .fetch_one(storage.pool())
         .await
         .unwrap()

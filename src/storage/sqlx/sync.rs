@@ -764,7 +764,7 @@ async fn fetch_baskets_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -810,7 +810,7 @@ async fn fetch_proven_txs_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -859,7 +859,7 @@ async fn fetch_proven_tx_reqs_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -965,7 +965,7 @@ async fn fetch_tx_labels_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1008,7 +1008,7 @@ async fn fetch_output_tags_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1053,7 +1053,7 @@ async fn fetch_transactions_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1126,7 +1126,7 @@ async fn fetch_outputs_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1192,7 +1192,7 @@ async fn fetch_tx_label_maps_for_sync(
 
     sql.push_str(" ORDER BY m.updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1236,7 +1236,7 @@ async fn fetch_output_tag_maps_for_sync(
 
     sql.push_str(" ORDER BY m.updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1280,7 +1280,7 @@ async fn fetch_certificates_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1330,7 +1330,7 @@ async fn fetch_certificate_fields_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1377,7 +1377,7 @@ async fn fetch_commissions_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(&sql).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }

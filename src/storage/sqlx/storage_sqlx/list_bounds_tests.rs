@@ -189,7 +189,7 @@ const ROWS: &str =
 async fn seeded(inserts: &[&str]) -> (StorageSqlx, AuthId) {
     let (storage, auth) = store().await;
     for insert in inserts {
-        sqlx::query(insert)
+        sqlx::query(sqlx::AssertSqlSafe(*insert))
             .bind(auth.user_id)
             .execute(storage.writer())
             .await

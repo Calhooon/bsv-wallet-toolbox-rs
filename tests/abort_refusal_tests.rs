@@ -176,10 +176,12 @@ impl Seeded {
                 .map(|column| format!("quote(\"{column}\")"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let rows = sqlx::query(&format!("SELECT {projection} FROM {table} ORDER BY rowid"))
-                .fetch_all(self.storage.pool())
-                .await
-                .unwrap();
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {projection} FROM {table} ORDER BY rowid"
+            )))
+            .fetch_all(self.storage.pool())
+            .await
+            .unwrap();
             snapshot.push(
                 rows.iter()
                     .map(|row| row.columns().iter().map(|c| row.get(c.ordinal())).collect())

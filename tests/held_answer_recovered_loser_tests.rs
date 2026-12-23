@@ -28,7 +28,7 @@ use bsv_wallet_toolbox_rs::{
 };
 
 async fn word(store: &StorageSqlx, sql: &str, id: &str) -> Option<String> {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(store.pool())
         .await

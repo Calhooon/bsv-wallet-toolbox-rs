@@ -451,7 +451,7 @@ async fn fail_rows_on(
         "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? {outputs_clause}"
     );
     for id in ids {
-        sqlx::query(&outputs)
+        sqlx::query(sqlx::AssertSqlSafe(outputs.as_str()))
             .bind(now)
             .bind(id)
             .execute(&mut *conn)

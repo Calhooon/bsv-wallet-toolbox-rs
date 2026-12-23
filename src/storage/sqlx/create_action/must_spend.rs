@@ -112,7 +112,7 @@ impl NamedCoin {
     /// does not name the rule, or one whose transaction is neither
     /// `completed` nor `unproven` (the pick's own set).
     async fn read(&self, conn: &mut SqliteConnection) -> Result<AllocatedChangeInput> {
-        let row = sqlx::query(&Self::sql())
+        let row = sqlx::query(sqlx::AssertSqlSafe(Self::sql()))
             .bind(self.basket_id)
             .bind(self.output_id)
             .fetch_optional(&mut *conn)
