@@ -350,7 +350,8 @@
     spent is stored closed and takes its spender when that transaction
     arrives, in the same chunk or a later one, by its id or by the coin its
     bytes spend. The bytes are read once a chunk's rows are in and again at
-    the end of a sync, and only where they hash to the row's txid. An older
+    the end of a sync, and only where they hash to the row's txid; a row
+    whose own were purged is read by its proof row's. An older
     row closes a coin offered here only where it names a spender, one this
     store does not hold `failed`.
     Until the spender arrives nothing opens the coin: not the status review

@@ -488,6 +488,26 @@ async fn a_coin_whose_spender_arrives_failed_returns_on_the_chains_word() {
     assert_eq!(coins(&s).await, [(true, None)]);
 }
 
+/// A completed spender whose own bytes were purged is matched to its coin by
+/// those of its proof row.
+#[tokio::test]
+async fn a_held_coin_takes_a_spender_whose_bytes_only_its_proof_row_has() {
+    let (s, u) = alices(DST).await;
+    received(&s, u, 1, "r", D9).await;
+    let mut spend = spend_of(1, 6, "spend", TransactionStatus::Completed);
+    let txid = spend.txid.clone().unwrap();
+    let (path, merkle_root) = sixty_four::path_of(&txid);
+    let mut p = proof(7, 'a');
+    (p.merkle_path, p.merkle_root) = (path.to_binary().unwrap(), merkle_root);
+    p.raw_tx = spend.raw_tx.take().unwrap();
+    p.txid = txid.clone();
+    spend.proof_txid = Some(txid);
+    let mut chunk = transactions(vec![spend]);
+    chunk.proven_txs = Some(vec![p]);
+    apply(&s, chunk).await;
+    assert_eq!(coins(&s).await, [(false, Some("spend".to_string()))]);
+}
+
 /// A sender that names no spender (0.13.10) still sends the spending
 /// transaction's bytes: the held coin it spends takes it.
 #[tokio::test]

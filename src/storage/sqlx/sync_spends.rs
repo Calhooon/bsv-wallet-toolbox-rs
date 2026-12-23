@@ -181,8 +181,9 @@ pub(super) async fn settle_named(
 /// The held coins that the bytes of `tx`, a chunk's row of this store's
 /// transaction `here`, spend, where no spender that is not `failed` is
 /// recorded, are spent by it. Asked once every row of the chunk is in, for
-/// a chunk brings a transaction ahead of the coins. The bytes are read only
-/// where they hash to the row's txid; a `failed` row spends nothing.
+/// a chunk brings a transaction ahead of the coins. The bytes are the row's,
+/// or those held here, its proof row's where a purge cleared its own, and are
+/// read only where they hash to its txid; a `failed` row spends nothing.
 pub(super) async fn settle_spends(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -190,18 +191,22 @@ pub(super) async fn settle_spends(
     tx: &TableTransaction,
     waits: &mut Waits,
 ) -> Result<()> {
-    let Some(raw) = tx.raw_tx.as_deref() else {
-        return Ok(());
-    };
-    let txid: Option<String> = sqlx::query_scalar(
-        "SELECT txid FROM transactions \
-         WHERE transaction_id = ? AND status <> 'failed' AND txid IS NOT NULL",
+    type Held = (String, Option<Vec<u8>>, Option<Vec<u8>>);
+    let held: Option<Held> = sqlx::query_as(
+        "SELECT t.txid, t.raw_tx, p.raw_tx \
+         FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+         WHERE t.transaction_id = ? AND t.status <> 'failed' AND t.txid IS NOT NULL",
     )
     .bind(here)
     .fetch_optional(&mut *conn)
     .await?;
-    let spends = txid
-        .and_then(|txid| super::abort_recovery::transaction_of(&txid, raw))
+    let Some((txid, own, proven)) = held else {
+        return Ok(());
+    };
+    let spends = [tx.raw_tx.as_deref(), own.as_deref(), proven.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|raw| super::abort_recovery::transaction_of(&txid, raw))
         .map(|tx| extract_input_outpoints(&tx));
     for outpoint in spends.into_iter().flatten() {
         spend(&mut *conn, user_id, here, &outpoint, waits).await?;
