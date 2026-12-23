@@ -14,18 +14,23 @@
 -- A txid here is lower case, checked by the table, so a read is a plain "="
 -- on the index whichever way another table spells its own: lower() goes on the
 -- other side. Words (kind, state, status, cause) are open text: a new one
--- needs no migration.
+-- needs no migration. No row carries the time it was made or changed: no read
+-- asks it, and it would cost every payment. An index on a column that is empty
+-- for nearly every row holds the rows that have it.
 --
 -- tx_inputs: what a transaction spends, one row an input, keyed by the coin
--- ("who else spends this coin", any number of them) and found by txid ("what
--- does this transaction spend"). vin is the input's place in the
--- transaction's own bytes. The rows of a transaction are written when its
--- bytes are stored, all in one write, and only from bytes that hash to the
--- txid; so one row with a vin says every input is here, and a coin that is
--- not among them is a "no". An action with no bytes yet has no row: its coins
--- are outputs.spent_by, and nothing is guessed. A NULL vin is a transaction
--- somebody NAMED as the coin's spender and whose bytes are not held: a coin
--- holds as many of those as were named, and none is a "yes".
+-- ("who else spends this coin", any number of them). There is no index by
+-- txid: what a transaction spends is in its own bytes, and a read that starts
+-- from the transaction takes its inputs from them and comes here by the key
+-- (a store that no longer holds the bytes answers "not known" where the coin
+-- has no row). vin is the input's place in the transaction's own bytes. The
+-- rows of a transaction are written when its bytes are stored, all in one
+-- write, and only from bytes that hash to the txid; so one row with a vin says
+-- every input is here, and a coin that is not among them is a "no". An action
+-- with no bytes yet has no row: its coins are outputs.spent_by, and nothing is
+-- guessed. A NULL vin is a transaction somebody NAMED as the coin's spender
+-- and whose bytes are not held: a coin holds as many of those as were named,
+-- and none is a "yes".
 --
 -- spenders: a transaction that is not the wallet's own and spends one of its
 -- coins, or is said to. raw_tx is NULL where its bytes are not held here.
@@ -83,8 +88,6 @@ CREATE TABLE IF NOT EXISTS tx_inputs (
     PRIMARY KEY (source_txid, source_vout, txid)
 ) WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS idx_tx_inputs_txid ON tx_inputs(txid);
-
 CREATE TABLE IF NOT EXISTS spenders (
     txid TEXT PRIMARY KEY CHECK (txid = lower(txid)),
     raw_tx BLOB,
@@ -92,9 +95,7 @@ CREATE TABLE IF NOT EXISTS spenders (
     prior_status TEXT,
     proven INTEGER,
     height INTEGER,
-    merkle_root TEXT,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    merkle_root TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_spenders_status ON spenders(status);
@@ -105,9 +106,8 @@ CREATE TABLE IF NOT EXISTS action_relations (
     kind TEXT NOT NULL,
     holds INTEGER NOT NULL,
     caller_word TEXT,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (transaction_id, other_txid, kind)
-);
+) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_action_relations_other ON action_relations(other_txid);
 
@@ -119,12 +119,11 @@ CREATE TABLE IF NOT EXISTS output_marks (
     spender_txid TEXT CHECK (spender_txid = lower(spender_txid)),
     height INTEGER,
     asks INTEGER,
-    refusals INTEGER,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    refusals INTEGER
 );
 
-CREATE INDEX IF NOT EXISTS idx_output_marks_spender ON output_marks(spender_txid);
+CREATE INDEX IF NOT EXISTS idx_output_marks_spender ON output_marks(spender_txid)
+    WHERE spender_txid IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_output_marks_state ON output_marks(state);
 
@@ -147,14 +146,13 @@ CREATE TABLE IF NOT EXISTS action_records (
     ended_at DATETIME,
     offers INTEGER,
     last_offer_at DATETIME,
-    asks INTEGER,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    asks INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_action_records_txid ON action_records(txid);
 
-CREATE INDEX IF NOT EXISTS idx_action_records_ended_by ON action_records(ended_by_txid);
+CREATE INDEX IF NOT EXISTS idx_action_records_ended_by ON action_records(ended_by_txid)
+    WHERE ended_by_txid IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS writer_floor (
     id INTEGER PRIMARY KEY CHECK (id = 1),

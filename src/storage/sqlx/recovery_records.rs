@@ -110,8 +110,7 @@ pub(crate) async fn record_posted_on(conn: &mut SqliteConnection, txids: &[Strin
          SELECT t.transaction_id, lower(t.txid), 1 FROM json_each(?) carried \
          CROSS JOIN transactions t ON t.txid IN (carried.value, upper(carried.value)) \
          WHERE true \
-         ON CONFLICT(transaction_id) DO UPDATE SET txid = excluded.txid, posted = 1, \
-             updated_at = CURRENT_TIMESTAMP \
+         ON CONFLICT(transaction_id) DO UPDATE SET txid = excluded.txid, posted = 1 \
          WHERE posted IS NOT 1 OR txid IS NOT excluded.txid",
     )
     .bind(serde_json::to_string(txids)?)
