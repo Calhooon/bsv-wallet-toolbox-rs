@@ -23,9 +23,9 @@ fn one() -> (Vec<u8>, String, Vec<u8>) {
 }
 
 /// `WhatsOnChain` relays its node's refusal as text under a non-2xx code:
-/// "already in the mempool", the node's `txn-already-known` and "already
-/// in block chain" are takes, under either outer code; a conflict stays a
-/// double spend and a script failure is no take.
+/// "already in the mempool" and "already in block chain" are takes, under
+/// either outer code; the node's `txn-already-known` is a fault, a conflict
+/// a double spend and a script failure no take.
 #[tokio::test]
 async fn whatsonchain_already_known_is_a_take() {
     let (_, txid, raw) = one();
@@ -46,7 +46,7 @@ async fn whatsonchain_already_known_is_a_take() {
         (
             400,
             "unexpected response code 500: 257: txn-already-known",
-            true,
+            false,
             false,
         ),
         (
