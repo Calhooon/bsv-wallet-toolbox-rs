@@ -1211,3 +1211,67 @@ async fn an_output_a_completed_transaction_spends_is_recorded_as_spent_by_it() {
     assert_eq!(row(&s, &change).await, spent_by(&s, &spender).await);
     assert!(withheld(&s).await.is_empty());
 }
+
+/// A pass that recovers two transactions pauses between any two asks, the
+/// first of the second transaction included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_that_recovers_two_transactions_pauses_between_all_its_asks() {
+    let root = PrivateKey::random();
+    let s = store(A, &root.public_key().to_hex()).await;
+    let wallet = wallet_on(&root, &s).await;
+    let (one, _) = change_held_not_spendable(&wallet, &root, &s).await;
+    receive_as(&wallet, &root, "cHJlZml4QQ==", "c3VmZml4QQ==").await;
+    create(&wallet, pay(1_000, &[RULE])).await.unwrap();
+    let two: String =
+        ::sqlx::query_scalar("SELECT txid FROM transactions ORDER BY transaction_id DESC LIMIT 1")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+    assert_ne!(one, two);
+    run(
+        &s,
+        &format!("UPDATE outputs SET spendable = 0 WHERE txid = '{two}'"),
+    )
+    .await;
+    fail(&s, &one).await;
+    fail(&s, &two).await;
+    // Every transaction the chain is asked about has a proof (the mock's
+    // default path), so both are recovered in one pass.
+    let services = Arc::new(Interrupted {
+        inner: nothing_known(),
+        while_asked: WhileAsked::Kept(Default::default()),
+    });
+    WalletStorageProvider::set_services(&*s, services.clone());
+    s.un_fail().await.expect("the unfail task");
+    let WhileAsked::Kept(asks) = &services.while_asked else {
+        unreachable!()
+    };
+    let asks = asks.lock().unwrap().clone();
+    assert_eq!(asks.len(), 4, "the payment and the change of each");
+    for pair in asks.windows(2) {
+        let pause = pair[1] - pair[0];
+        assert!(pause.as_millis() >= 700, "{pause:?}");
+    }
+    assert!(withheld(&s).await.is_empty());
+}
+
+/// The outputs of a transaction a pass recovers share that pass's twenty
+/// tries with the records already waiting, which lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovered_transactions_outputs_wait_behind_a_full_pass() {
+    let (s, one_txid, change, _dir) = failed_action_in_a_file().await;
+    // Twenty records that name no output: each takes a try and no ask.
+    for _ in 0..20 {
+        run(
+            &s,
+            "INSERT INTO monitor_events (event, details, updated_at) \
+             VALUES ('outputWithheld', 'none', datetime('now', '-1 hour'))",
+        )
+        .await;
+    }
+    let services = Arc::new(mined(&one_txid, MockResponse::Success(true), false));
+    WalletStorageProvider::set_services(&*s, services.clone());
+    s.un_fail().await.expect("the first pass");
+    assert_eq!(services.call_count("is_utxo"), 0);
+    withheld_then_opened(&s, &one_txid, &change).await;
+}

@@ -29,9 +29,10 @@
     transaction the store holds that is not failed spends it. The write that
     recovers the transaction records each output it leaves closed as an
     `outputWithheld` monitor event, which no purge deletes. The event goes
-    when the output opens, when the store holds a spender of it, or when a
-    provider answers it spent with proof. Until then each pass tries the
-    output again, at most 20 a pass: after a pass no provider answered,
+    when the output opens, when a completed transaction the store holds
+    spends it, or when a provider answers it spent with proof. Until then
+    each pass tries the output again, at most 20 a pass: after a pass no
+    provider answered,
     after one that found the store busy, and after a process that stopped
     before the output was opened. 0.13.10 and the reference try it once.
   - An `unfail` request the task finds no proof of goes back to `invalid`
@@ -90,6 +91,26 @@
     crate wrote. A synced request is stored in the spelling every query
     reads (`inProgress`, `notFound`, `doubleSpend`); rows an earlier sync
     left in lower case are found too. No variant was added.
+- A closed coin comes back by the `Monitor` alone, and only while its
+  transaction stands:
+  - For hosts: the Monitor now runs the re-check of the inputs a failed
+    transaction still holds (`recheck_locked_inputs`), as the last step of
+    the `unfail` task, at most 20 of those due a pass, on the re-check's own
+    back-off of 1 to 64 minutes. A host that calls it itself may stop or go
+    on: an input is asked about only when it is due. A host that had turned
+    the `unfail` task off keeps its own call.
+  - The re-check returns a coin only when no transaction the store holds
+    that is not failed spends it, the rule the unfail task has for an output
+    it opens. While one does, a provider's unspent answer reads `Unknown`
+    and the coin waits on the back-off.
+  - The write that opens a coin, in either, reads its transaction's status
+    again: none opens whose transaction failed while the provider was asked.
+  - An output withheld because the store holds a spender of it is tried
+    again until that spender completes, so it comes back, on a provider's
+    word, when the spender fails.
+  - A pass of the unfail task tries at most 20 withheld outputs, those of
+    the transactions it has just recovered included, 700 ms between any two
+    asks. The outputs of one large transaction may take several passes.
 - sqlx is required as `"0.9.1"`, a caret range, where this line asked `"0.8"`; it takes the bundled SQLite that RUSTSEC-2026-0459 asks for (`libsqlite3-sys` 0.39.0 or later). A host that names sqlx's types (`StorageSqlx::pool()`, `writer()` and `write_tx()` hand them out) moves its own sqlx to 0.9, and builds with Rust 1.94 or later. A host that keeps a lock runs `cargo update -p libsqlite3-sys` as well: a lock made before the move can keep the older SQLite, which sqlx 0.9.1 still accepts. A store written before the move opens unchanged.
 - Nothing is pinned exactly: a host of this line builds against `bsv-rs` 0.10.x from the registry, and `cargo update -p bsv-rs` takes the library's patches. A host built on this crate's published prerelease moves its own `bsv-rs` requirement to `"0.10"`: a host still asking `=0.9.0-beta.10`, any other 0.9.0 prerelease or `"0.9"` does not share this crate's `bsv-rs`. The key library's types this crate hands out changed with it: `Outpoint::txid` and the action and output txids are `Txid`, `ListOutputsResult::total_outputs` is a `u64`, `ReviewActionResult::txid` is an `Option<Txid>`, and the certificate field maps are `SeededIndexMap`. The library's `docs/MIGRATION-0.9.md`, then its `docs/MIGRATION-0.10.md`, is the guide to each and to a host's own call sites; two of its answers a host of this crate may meet: the default BEEF link bound takes a plain single-parent sweep of 616 outputs (587 was refused at `=0.9.0-beta.10`), and `Transaction::from_ef` holds each input's spent output aside (`input.spent_output()`) rather than linking a source transaction.
 - The storage client reads a remote store's double-spend review whose result names no txid (the empty text, the reference's `''`, as this crate's own create door now writes it) as the review, `ReviewActions` (`WalletReviewActions` at the boundary), in the reference's bounded case: one `doubleSpend` result with its competing txids and competing BEEF, no send results and no transaction beside it. It answered the generic storage error. A result of 64 zeros, as a store on the 0.9.0 prereleases writes it, still reads as the review, its txid 32 zero bytes; a txid neither empty nor 64 hex digits, or the empty text outside that case, is refused as before.

@@ -4,8 +4,8 @@ use super::{
 };
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::storage::sqlx::stored_spenders::{
-    drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_of,
-    withheld_to_try, ClosedOutput, Opening, StoredSpenders,
+    drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_to_try,
+    ClosedOutput, Opening, StoredSpenders,
 };
 
 /// How long a broadcast-memory row counts as another source holding a
@@ -121,8 +121,9 @@ impl StorageSqlx {
     /// `synchronize_transaction_statuses` re-polls it and completes it with
     /// a proof), tx → 'unproven', the tx's consumed inputs re-marked spent
     /// (they were released when the tx was wrongly failed), and each created
-    /// output left closed recorded as withheld, all in one write; then the
-    /// recorded outputs are tried (`try_withheld_outputs`).
+    /// output left closed recorded as withheld, all in one write; the pass
+    /// tries the recorded outputs after its recoveries
+    /// (`return_closed_coins`).
     /// Shared by the Phase A canary and Phase B explicit-'unfail' requests.
     async fn recover_false_failed_req(
         &self,
@@ -130,8 +131,6 @@ impl StorageSqlx {
         txid: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        let services = self.get_services()?;
-
         // The chain evidence that recovered it, through the one write that
         // applies a take (`competitor_proof::apply_take_on`, the rows rule
         // that lifts `failed`; 'completed' rows never move backward), the
@@ -164,29 +163,20 @@ impl StorageSqlx {
         // Every output this write leaves closed with no spender on its row
         // is recorded in it, so a pass that ends here (the store busy, no
         // provider answering, the process stopped) leaves the question to
-        // the next one. A row the take left `failed` (evidence on record
-        // against it, `abort_recovery`) keeps its outputs closed, unrecorded.
+        // the next one, as one that has tried its twenty does. A row the
+        // take left `failed` (evidence on record against it,
+        // `abort_recovery`) keeps its outputs closed, unrecorded.
         record_withheld_of(&mut tx, txid, now).await?;
         super::commit(tx).await?;
 
-        let withheld = withheld_of(self.pool(), txid).await?;
-        let opened = self
-            .try_withheld_outputs(services.as_ref(), &withheld, now)
-            .await?;
-        tracing::info!(
-            "un_fail: restored transaction {} ({}/{} outputs validated as UTXOs)",
-            txid,
-            opened,
-            withheld.len()
-        );
+        tracing::info!("un_fail: restored transaction {}", txid);
         Ok(())
     }
 
     /// The outputs withheld (`stored_spenders::WITHHELD_EVENT` records),
-    /// tried: those a recovery just recorded, and at each pass at most
-    /// `WITHHELD_PER_PASS`, the longest untried leading. An output opens, and
-    /// its record goes in the same write, when a provider answers it
-    /// unspent, its row records no spender and no transaction this store
+    /// tried, one call a pass: at most `WITHHELD_PER_PASS`, the longest
+    /// untried leading. An output opens, and its record goes in the same
+    /// write, when a provider answers it unspent, its row records no spender and no transaction this store
     /// holds that is not failed spends it by its bytes, with none unread
     /// (`stored_spenders`, `open_if_unspent_here`): a provider's unspent is a word
     /// about the chain it sees, not about a spend this wallet made that is
@@ -200,14 +190,14 @@ impl StorageSqlx {
     /// leave the event out), so a record ends only so, and an error here (a
     /// store busy) leaves it for the next pass. The store's reads come
     /// before the provider: one is asked only when the store holds no
-    /// spender and no unread row, `WITHHELD_ASK_PACE` after the ask before it. Answers how many outputs were opened.
+    /// spender and no unread row, `WITHHELD_ASK_PACE` after the ask before
+    /// it. Answers whether a provider was asked.
     async fn try_withheld_outputs(
         &self,
         services: &dyn WalletServices,
         records: &[(i64, String)],
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<u32> {
-        let mut opened = 0;
+    ) -> Result<bool> {
         let mut asked = false;
         for (event_id, details) in records {
             let Some(output_id) = parse_withheld(details) else {
@@ -264,9 +254,8 @@ impl StorageSqlx {
                         .open_if_unspent_here(&output, Some(*event_id), now)
                         .await?
                     {
-                        Opening::Opened => opened += 1,
                         // The record went in the opening's write.
-                        Opening::NotClosed => {}
+                        Opening::Opened | Opening::NotClosed => {}
                         Opening::Held(held) => {
                             self.keep_withheld(*event_id, &output, &held, now).await?
                         }
@@ -286,7 +275,7 @@ impl StorageSqlx {
                 }
             }
         }
-        Ok(opened)
+        Ok(asked)
     }
 
     /// A withheld output the store holds a spender of, or an unread row
@@ -330,29 +319,41 @@ impl StorageSqlx {
 
 impl StorageSqlx {
     /// One pass of the unfail task: the transactions failed on a false word
-    /// are recovered, then the inputs a `failed` transaction still holds are
-    /// re-checked, those due by their own back-off (`locked_inputs`). An
-    /// error in one leaves the other its turn.
+    /// are recovered, then the closed coins are asked about. An error in one
+    /// leaves the other its turn.
     pub(super) async fn un_fail_impl(&self) -> Result<()> {
-        let recovered = self.recover_false_failures().await;
-        recovered.and(self.recheck_locked_inputs_pass().await)
-    }
-
-    /// The re-check of the locked inputs, at most
-    /// `LOCKED_INPUTS_PER_PASS` of those due. A store with no
-    /// services set has no one to ask, and the rows wait.
-    async fn recheck_locked_inputs_pass(&self) -> Result<()> {
-        let Ok(services) = self.get_services() else {
-            return Ok(());
-        };
-        self.recheck_locked_inputs(services.as_ref(), LOCKED_INPUTS_PER_PASS, true)
-            .await?;
-        Ok(())
-    }
-
-    async fn recover_false_failures(&self) -> Result<()> {
         let now = chrono::Utc::now();
+        let recovered = self.recover_false_failures(now).await;
+        recovered.and(self.return_closed_coins(now).await)
+    }
 
+    /// A pass's asks about closed coins, all of them: at most
+    /// `WITHHELD_PER_PASS` withheld outputs, those this pass recorded
+    /// included, `WITHHELD_ASK_PACE` apart, then at most
+    /// `LOCKED_INPUTS_PER_PASS` locked inputs due by their own
+    /// back-off, at the re-check's pace (`locked_inputs`). An error in one
+    /// leaves the other its turn. A store with no services set has no one to
+    /// ask, an error only where an output waits.
+    async fn return_closed_coins(&self, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
+        let withheld = withheld_to_try(self.pool()).await?;
+        let services = match self.get_services() {
+            Ok(services) => services,
+            Err(_) if withheld.is_empty() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let tried = self
+            .try_withheld_outputs(services.as_ref(), &withheld, now)
+            .await;
+        if !matches!(tried, Ok(false)) {
+            tokio::time::sleep(WITHHELD_ASK_PACE).await;
+        }
+        let rechecked = self
+            .recheck_locked_inputs(services.as_ref(), LOCKED_INPUTS_PER_PASS, true)
+            .await;
+        tried.and(rechecked).map(|_| ())
+    }
+
+    async fn recover_false_failures(&self, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
         // ---- Phase A: auto-unfail canary (the producer) ----
         //
         // Canary invariant: `failed` means never-on-chain. Every failed
@@ -405,15 +406,10 @@ impl StorageSqlx {
                 ..Default::default()
             })
             .await?;
-        let withheld = withheld_to_try(self.pool()).await?;
-        if candidates.is_empty() && unfail_reqs.is_empty() && withheld.is_empty() {
+        if candidates.is_empty() && unfail_reqs.is_empty() {
             return Ok(());
         }
         let services = self.get_services()?;
-
-        // ---- The outputs an earlier pass left withheld ----
-        self.try_withheld_outputs(services.as_ref(), &withheld, now)
-            .await?;
 
         for row in &candidates {
             let req_id: i64 = row.get("proven_tx_req_id");
