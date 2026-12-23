@@ -62,6 +62,10 @@ const INPUTS_A_STATEMENT: usize = 200;
 
 /// Record what `txid` spends, read from `raw_tx`; nothing where the bytes are
 /// not that transaction's. A row somebody's word made (no `vin`) gets its place.
+///
+/// WHOLE OR NOT AT ALL. It is called in the write that stores the bytes, and
+/// its error ends that write: a part of the inputs is never committed, and nor
+/// are bytes whose inputs could not be.
 pub(crate) async fn record_inputs_on(
     conn: &mut SqliteConnection,
     txid: &str,

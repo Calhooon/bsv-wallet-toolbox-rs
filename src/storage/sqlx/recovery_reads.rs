@@ -35,9 +35,8 @@ impl Recorded {
 
 /// Does the transaction `txid` spend the coin? No only where its inputs are
 /// recorded and the coin is not among them; one only named as the coin's
-/// spender is unknown. Whether they are recorded is asked of its first input,
-/// taken from the bytes the store holds: the rows of a transaction are written
-/// all in one write, so one stands for the rest.
+/// spender is unknown. Whether they are recorded is asked of every one of its
+/// inputs, taken from the bytes the store holds.
 pub(crate) async fn spends(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -51,13 +50,31 @@ pub(crate) async fn spends(
         .bind(txid)
         .fetch_all(&mut *conn)
         .await?;
-    let first = copies
+    let Some(tx) = copies
         .iter()
         .find_map(|raw| super::abort_recovery::transaction_of(txid, raw))
-        .and_then(|tx| super::competitor_proof::inputs_of(&tx).into_iter().next());
-    Ok(match first {
-        Some((source, vout)) if input_recorded(conn, txid, &source, vout).await? => Recorded::No,
-        _ => Recorded::Unknown,
+    else {
+        return Ok(Recorded::Unknown);
+    };
+    let inputs = super::competitor_proof::inputs_of(&tx);
+    // An input that names no source is in no record, so not all are there.
+    if inputs.is_empty() || inputs.len() != tx.inputs().len() {
+        return Ok(Recorded::Unknown);
+    }
+    let whole: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM json_each(?1) i WHERE NOT EXISTS \
+             (SELECT 1 FROM tx_inputs WHERE source_txid = json_extract(i.value, '$[0]') \
+              AND source_vout = json_extract(i.value, '$[1]') AND txid = lower(?2) \
+              AND vin IS NOT NULL))",
+    )
+    .bind(serde_json::to_string(&inputs)?)
+    .bind(txid)
+    .fetch_one(conn)
+    .await?;
+    Ok(if whole {
+        Recorded::No
+    } else {
+        Recorded::Unknown
     })
 }
 
