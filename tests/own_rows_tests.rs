@@ -437,3 +437,36 @@ async fn an_abort_ends_the_callers_descendants_and_no_other_users_request() {
     assert_eq!(f.request(&alone.0).await.0, "invalid");
     assert_eq!(f.of_b().await, before);
 }
+
+// --- insertCertificateField ------------------------------------------------
+
+#[tokio::test]
+async fn a_certificate_field_goes_on_the_callers_certificate_alone() {
+    let f = Fixture::new().await;
+    let field = |certificate_id| TableCertificateField {
+        certificate_field_id: 0,
+        certificate_id,
+        user_id: f.a,
+        field_name: "email".into(),
+        field_value: "value".into(),
+        master_key: String::new(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let before = f.rows().await;
+    for certificate in [f.cert_b, 9_999] {
+        let refused = f
+            .store
+            .insert_certificate_field(&f.auth_a(), field(certificate))
+            .await;
+        assert!(
+            matches!(refused, Err(Error::AccessDenied(_))),
+            "{refused:?}"
+        );
+        assert_eq!(f.rows().await, before);
+    }
+    f.store
+        .insert_certificate_field(&f.auth_a(), field(f.cert_a))
+        .await
+        .unwrap();
+}
