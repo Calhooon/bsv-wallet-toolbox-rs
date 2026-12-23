@@ -2,6 +2,7 @@ use super::{
     async_trait, lock_read, lock_write, Arc, Error, Result, Row, StorageSqlx, TableSettings, Utc,
     WalletServices, WalletStorageProvider, DEFAULT_MAX_OUTPUT_SCRIPT,
 };
+use crate::storage::sqlx::writer_floor;
 
 impl StorageSqlx {
     // =========================================================================
@@ -93,6 +94,11 @@ impl StorageSqlx {
         let settings = self.read_settings().await?;
 
         if let Some(settings) = settings {
+            // A store a later build has shut to this one is read as it is.
+            if writer_floor::is_above_this_build(&self.reader).await? {
+                self.cache_settings(&settings)?;
+                return Ok(settings);
+            }
             // Additive schema (0.3.56): a database created before migration
             // 002 gets the broadcast tables on open, not only on `migrate`.
             self.ensure_broadcast_schema().await?;
@@ -107,7 +113,7 @@ impl StorageSqlx {
             crate::storage::sqlx::handed_pass::run_handed_pass(self.writer()).await?;
             // Held receipts written `unproven` before 006 move to `sending`.
             crate::storage::sqlx::held_receipts::move_held_receipts(self.writer()).await?;
-            // 010's tables.
+            // 010's tables and the writer floor.
             crate::storage::sqlx::recovery_records::run(self.writer()).await?;
             self.cache_settings(&settings)?;
             Ok(settings)
@@ -121,6 +127,11 @@ impl StorageSqlx {
         storage_name: &str,
         storage_identity_key: &str,
     ) -> Result<String> {
+        // It rewrites the settings row: a write, refused as every other is.
+        if writer_floor::is_above_this_build(&self.reader).await? {
+            return Err(writer_floor::refusal());
+        }
+
         // Run migrations
         self.run_migrations().await?;
 
@@ -154,6 +165,10 @@ impl StorageSqlx {
     }
 
     pub(super) async fn destroy_impl(&self) -> Result<()> {
+        if writer_floor::is_above_this_build(&self.reader).await? {
+            return Err(writer_floor::refusal());
+        }
+
         // Drop all tables in reverse dependency order
         let tables = [
             "tx_inputs",
