@@ -1,77 +1,100 @@
 -- 010: the records a wallet needs to get going again by itself
 --
--- Five tables of records, every one empty when this has run. Nothing of this version
--- reads or writes them, so no answer changes; a later version fills them
--- with no migration of its own. No existing table, column or row is touched.
+-- Five tables of records, every one empty when this has run, and the floor.
+-- No existing table, column or row is touched. There are no foreign keys, as
+-- in 002 to 005.
 --
--- An absent row and a NULL both mean "not recorded", never "no". Every
--- column of words is open text: a new word needs no migration. There are no
--- foreign keys, as in 002 to 005.
+-- EVERY RECORD ANSWERS ONE OF THREE: yes, a no THAT WAS WRITTEN, or not
+-- known. A missing row and a NULL are "not known", never "no": an earlier
+-- version of this crate that writes to the store leaves none of these rows.
+-- So no column of a fact has a default, a count's 0 is written, and a "no" is
+-- a row that says so. The reads: recovery_reads.rs. This version feeds
+-- tx_inputs and, of action_records, posted and bytes_returned
+-- (recovery_records.rs), in the write of the row they are about; no rule
+-- reads them yet.
 --
--- tx_inputs: what a transaction spends, one row an input, found by the
--- outpoint. A row is keyed by the transaction's txid when it was read from
--- its bytes, or by the action (transactions.transaction_id) while that
--- action has no txid yet: exactly one of the two is set, and the write that
--- signs the action replaces its rows by rows of the txid. The other txids
--- at the same outpoint are the transactions it competes with.
+-- A txid here is lower case, checked by the table, so a read is a plain "="
+-- on the index whichever way another table spells its own: lower() goes on the
+-- other side. Words (kind, state, status, cause) are open text: a new one
+-- needs no migration.
 --
--- spenders: a transaction that is not the wallet's own and spends one of
--- its coins, or is said to. raw_tx is NULL where the bytes are not held here:
--- proven_txs holds them, or they have not been fetched yet. status is its
--- word now, prior_status the word it returns to, height and merkle_root
--- where its proof stood when last checked.
+-- tx_inputs: what a transaction spends, one row an input, keyed by the coin
+-- ("who else spends this coin", any number of them) and found by txid ("what
+-- does this transaction spend"). vin is the input's place in the
+-- transaction's own bytes. The rows of a transaction are written when its
+-- bytes are stored, all in one write, and only from bytes that hash to the
+-- txid; so one row with a vin says every input is here, and a coin that is
+-- not among them is a "no". An action with no bytes yet has no row: its coins
+-- are outputs.spent_by, and nothing is guessed. A NULL vin is a transaction
+-- somebody NAMED as the coin's spender and whose bytes are not held: a coin
+-- holds as many of those as were named, and none is a "yes".
 --
--- action_relations: what an action was made to do to another transaction, or
--- another did to it, by the kind of the relation, with the word the caller
--- gave for it. The other side is a txid, which every store of a sync knows
--- alike.
+-- spenders: a transaction that is not the wallet's own and spends one of its
+-- coins, or is said to. raw_tx is NULL where its bytes are not held here.
+-- proven: 1 its proof met a header when last checked, 0 a check found that it
+-- does not. status is its word now, prior_status the word it returns to,
+-- height and merkle_root where its proof stood. The status index: the pass
+-- over the spenders that still wait.
 --
--- output_marks: why a coin is held out of offer. kind says how the mark was
--- written (by a proof, or by a word), state where it stands now, and
--- spender_txid and height name the spender and its block when known. asks
--- counts the searches made for a spender, refusals the refused spends since
--- the coin was offered again.
+-- action_relations: what an action was made to do to another transaction, by
+-- kind, with the word the caller gave. holds: 1 it does, 0 it does not. Found
+-- by the action, and by the other txid ("who replaces this").
 --
--- action_records: what is known of one action beside its row in
--- transactions.
---   post_record        whether its bytes were ever posted
---   bytes_returned_at  when its bytes were given to the caller
---   take_word          the word a broadcaster took it at
---   spends_received    1: it spends a received coin with no proof
---   over_unproven      1: it arrived over an ancestor with no proof
---   void_by_word       1: it was ended by a word, with no evidence
---   ended_from, end_cause, end_detail, ended_by_txid, ended_height, ended_at
---                      the status it had before it ended and returns to if
---                      what ended it is undone, why it ended, the
---                      transaction that ended it, the chain's height and the
---                      time; they outlive the request
+-- output_marks: whether a coin is held out of offer, one row a coin. held: 1
+-- it is, 0 it was let go. kind says how the mark was written (by a proof, or
+-- by a word), state where it stands, spender_txid and height the spender the
+-- mark rests on and its block; the other spenders named are rows of
+-- tx_inputs. asks counts the searches made for a spender, refusals the
+-- refused spends since the coin was offered again. Found by the coin, by the
+-- spender ("what did this proof close"), and by state (the marks that wait).
+--
+-- action_records: what is known of one action beside its row in transactions.
+--   txid             the txid the row's bytes had when this row was written,
+--                    NULL while it had none. Where transactions has another,
+--                    a version that keeps no records signed it since, and a
+--                    "no" here is not known.
+--   request_at       the updated_at of that txid's request when this version
+--                    last wrote it, NULL while there was none. Where the
+--                    request has another, or is gone, somebody else wrote it
+--                    since (every version does before it posts), and a "no"
+--                    here is not known.
+--   posted           its signed bytes went to a broadcaster, alone or inside
+--                    another's bundle; written before they leave
+--   bytes_returned   its signed bytes were given to a caller, alone or inside
+--                    another's bundle
+--   taken, take_word a broadcaster took it, and the word it was taken at
+--   spends_received  it spends a received coin with no proof
+--   over_unproven    it arrived over an ancestor with no proof
+--   void_by_word     it was ended by a word, with no evidence
+--   ended            it ended; then ended_from (the status it returns to if
+--                    what ended it is undone), end_cause, end_detail,
+--                    ended_by_txid, ended_height, ended_at. They outlive the
+--                    request. Found by ended_by_txid: "what did this
+--                    transaction end", when its block is reorganised out.
 --   offers, last_offer_at
---                      how often it was offered to the network again
---   asks               how often its proof was asked for once it had ended
+--                    how often it was offered to the network again
+--   asks             how often its proof was asked for once it had ended
 --
 -- writer_floor: one row, the lowest generation of this crate that may write
--- to the store. The write that makes these tables fills it and puts on every
--- table the triggers that read it (writer_floor.rs).
+-- to the store. A version from this one on reads it when it opens the store
+-- (writer_floor.rs); an earlier one does not know it.
 
 CREATE TABLE IF NOT EXISTS tx_inputs (
-    tx_input_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    txid TEXT,
-    transaction_id INTEGER,
-    vin INTEGER NOT NULL,
-    source_txid TEXT NOT NULL,
+    source_txid TEXT NOT NULL CHECK (source_txid = lower(source_txid)),
     source_vout INTEGER NOT NULL,
-    CHECK ((txid IS NULL) <> (transaction_id IS NULL)),
-    UNIQUE (txid, vin),
-    UNIQUE (transaction_id, vin)
-);
+    txid TEXT NOT NULL CHECK (txid = lower(txid)),
+    vin INTEGER,
+    PRIMARY KEY (source_txid, source_vout, txid)
+) WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS idx_tx_inputs_outpoint ON tx_inputs(source_txid, source_vout);
+CREATE INDEX IF NOT EXISTS idx_tx_inputs_txid ON tx_inputs(txid);
 
 CREATE TABLE IF NOT EXISTS spenders (
-    txid TEXT PRIMARY KEY,
+    txid TEXT PRIMARY KEY CHECK (txid = lower(txid)),
     raw_tx BLOB,
     status TEXT NOT NULL,
     prior_status TEXT,
+    proven INTEGER,
     height INTEGER,
     merkle_root TEXT,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -82,8 +105,9 @@ CREATE INDEX IF NOT EXISTS idx_spenders_status ON spenders(status);
 
 CREATE TABLE IF NOT EXISTS action_relations (
     transaction_id INTEGER NOT NULL,
-    other_txid TEXT NOT NULL,
+    other_txid TEXT NOT NULL CHECK (other_txid = lower(other_txid)),
     kind TEXT NOT NULL,
+    holds INTEGER NOT NULL,
     caller_word TEXT,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (transaction_id, other_txid, kind)
@@ -93,38 +117,47 @@ CREATE INDEX IF NOT EXISTS idx_action_relations_other ON action_relations(other_
 
 CREATE TABLE IF NOT EXISTS output_marks (
     output_id INTEGER PRIMARY KEY,
-    spender_txid TEXT,
+    held INTEGER NOT NULL,
     kind TEXT NOT NULL,
     state TEXT NOT NULL,
+    spender_txid TEXT CHECK (spender_txid = lower(spender_txid)),
     height INTEGER,
-    asks INTEGER NOT NULL DEFAULT 0,
-    refusals INTEGER NOT NULL DEFAULT 0,
+    asks INTEGER,
+    refusals INTEGER,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_output_marks_spender ON output_marks(spender_txid);
 
+CREATE INDEX IF NOT EXISTS idx_output_marks_state ON output_marks(state);
+
 CREATE TABLE IF NOT EXISTS action_records (
     transaction_id INTEGER PRIMARY KEY,
-    post_record TEXT,
-    bytes_returned_at DATETIME,
+    txid TEXT CHECK (txid = lower(txid)),
+    request_at DATETIME,
+    posted INTEGER,
+    bytes_returned INTEGER,
+    taken INTEGER,
     take_word TEXT,
     spends_received INTEGER,
     over_unproven INTEGER,
     void_by_word INTEGER,
+    ended INTEGER,
     ended_from TEXT,
     end_cause TEXT,
     end_detail TEXT,
-    ended_by_txid TEXT,
+    ended_by_txid TEXT CHECK (ended_by_txid = lower(ended_by_txid)),
     ended_height INTEGER,
     ended_at DATETIME,
-    offers INTEGER NOT NULL DEFAULT 0,
+    offers INTEGER,
     last_offer_at DATETIME,
-    asks INTEGER NOT NULL DEFAULT 0,
+    asks INTEGER,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE INDEX IF NOT EXISTS idx_action_records_ended_by ON action_records(ended_by_txid);
 
 CREATE TABLE IF NOT EXISTS writer_floor (
     id INTEGER PRIMARY KEY CHECK (id = 1),
