@@ -265,6 +265,20 @@ impl StorageSqlx {
     ) -> Result<crate::storage::BroadcastOutcome> {
         use crate::storage::{classify_broadcast_results, BroadcastOutcome};
         let services = self.get_services()?;
+        // A transaction whose every row is `failed` is not posted: its
+        // inputs are offered again, and only a provider's word brings it back.
+        let ended: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) > 0 AND COUNT(*) = COUNT(CASE WHEN status = 'failed' THEN 1 END) \
+             FROM transactions WHERE txid = ?",
+        )
+        .bind(txid)
+        .fetch_one(self.pool())
+        .await?;
+        if ended {
+            return Err(Error::InvalidOperation(format!(
+                "transaction {txid} is failed: not announced"
+            )));
+        }
         let raw: Option<(Vec<u8>,)> = sqlx::query_as(
             "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL \
              UNION ALL SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1",
