@@ -7,27 +7,13 @@ use super::broadcast::{
     fetch_held_ancestors_proof, local_record_age_secs, try_network_fallback,
     MIN_AGE_FOR_PROOF_LOOKUP_SECS,
 };
+use super::proof_asks::WalkAsks;
 use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::{Beef, ChainTracker, MerklePath};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use std::collections::HashSet;
-use std::time::Duration;
-use tokio::time::Instant;
-
-/// How many merkle paths one BEEF assembly may fetch from services.
-///
-/// The ancestor walk runs newest-first and stops at the first proven
-/// ancestor, so in practice one or two fetches settle a chain. The budget
-/// only caps the pathological case where nothing on the chain is mined yet.
-const MAX_PROOF_FETCHES_PER_WALK: usize = 8;
-
-/// How long one BEEF assembly asks services for the merkle paths of ancestors
-/// it holds, all its asks together. An ancestor not answered for by then
-/// travels without its proof, and its own ancestors with it: the BEEF is as
-/// valid, and the monitor's proof task asks for the proof on its schedule.
-const PROOF_FETCH_TIME_PER_WALK: Duration = Duration::from_secs(1);
 
 /// Core BFS ancestor walk for BEEF construction.
 ///
@@ -78,6 +64,54 @@ pub(in crate::storage::sqlx) async fn stored_bump_refuted(
     )
 }
 
+/// Ask first for the proofs an earlier walk's time did not reach, the longest
+/// waiting first. A proof found is stored, and the walk reads it when it comes
+/// to its transaction.
+async fn ask_for_the_waiting(
+    conn: &mut SqliteConnection,
+    roots: &[(String, usize)],
+    storage: &StorageSqlx,
+    asks: &mut WalkAsks,
+) {
+    let mut waiting = waiting_ancestors(conn, roots, storage).await.into_iter();
+    while let (true, Some(txid)) = (asks.any_left(), waiting.next()) {
+        let turn = asks.next();
+        let proof = fetch_held_ancestors_proof(storage, &txid, turn).await;
+        if proof.is_some() {
+            // The walk now ends there: what lies behind it is not needed.
+            waiting = waiting_ancestors(conn, roots, storage).await.into_iter();
+        }
+    }
+}
+
+/// Of the transactions waiting to be asked about, those the store leads to
+/// from `roots` through transactions without a proof, the longest waiting
+/// first. Reads the store only, and only when some wait. A row that cannot be
+/// read is passed over: the walk comes to it and answers for it.
+async fn waiting_ancestors(
+    conn: &mut SqliteConnection,
+    roots: &[(String, usize)],
+    storage: &StorageSqlx,
+) -> Vec<String> {
+    let mut waiting = storage.proof_asks().waiting();
+    let mut sought: HashSet<String> = waiting.iter().cloned().collect();
+    let mut seen = HashSet::new();
+    let mut next: Vec<String> = roots.iter().map(|(txid, _)| txid.clone()).collect();
+    while let (false, Some(txid)) = (sought.is_empty(), next.pop()) {
+        if !seen.insert(txid.clone()) {
+            continue;
+        }
+        if let Ok(Some(data)) = get_tx_with_proof(&mut *conn, &txid).await {
+            if data.merkle_path.is_none() {
+                sought.remove(&txid);
+                next.extend(parse_input_txids(&data.raw_tx).unwrap_or_default());
+            }
+        }
+    }
+    waiting.retain(|txid| !sought.contains(txid));
+    waiting
+}
+
 pub(in crate::storage::sqlx) async fn beef_bfs_walk(
     conn: &mut SqliteConnection,
     writer: Option<&SqlitePool>,
@@ -87,8 +121,10 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
     storage: Option<&StorageSqlx>,
     chain_tracker: Option<&dyn ChainTracker>,
 ) -> Result<()> {
-    let mut proof_fetch_budget = MAX_PROOF_FETCHES_PER_WALK;
-    let mut proof_fetch_deadline = None;
+    let mut proof_asks = WalkAsks::new();
+    if let Some(storage) = storage {
+        ask_for_the_waiting(conn, pending_txids, storage, &mut proof_asks).await;
+    }
     // The tracker for the one-time check of a stored proof that was never
     // checked (P0-1): the caller's, else the storage's own, so the broadcast
     // rebuild and the BEEF-for-txids path (which pass none) check it too.
@@ -174,7 +210,7 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
         // caller that passes `storage`, never the writer.
         if let (Some(data), Some(storage)) = (tx_data_opt.as_mut(), storage) {
             if data.merkle_path.is_none()
-                && proof_fetch_budget > 0
+                && proof_asks.any_left()
                 && storage.proof_asks().due(&txid)
             {
                 let old_enough = local_record_age_secs(&mut *conn, &txid)
@@ -182,12 +218,8 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
                     .map(|age| age >= MIN_AGE_FOR_PROOF_LOOKUP_SECS)
                     .unwrap_or(true);
                 if old_enough {
-                    let deadline = *proof_fetch_deadline
-                        .get_or_insert_with(|| Instant::now() + PROOF_FETCH_TIME_PER_WALK);
-                    if Instant::now() < deadline {
-                        proof_fetch_budget -= 1;
-                    }
-                    data.merkle_path = fetch_held_ancestors_proof(storage, &txid, deadline).await;
+                    let turn = proof_asks.next();
+                    data.merkle_path = fetch_held_ancestors_proof(storage, &txid, turn).await;
                 }
             }
         }

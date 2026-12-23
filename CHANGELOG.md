@@ -133,8 +133,11 @@
   its turn had not come, and the transaction travels without its proof, its
   ancestors with it, as when no provider has the proof. A transaction asked
   about is not asked about again by any such call for 90 seconds, unless its
-  proof was stored; the proof task keeps its own schedule and its proofs are
-  read from the store at once. `listOutputs` with eight transactions waiting
+  proof was stored; one the second did not reach waits as long, and the next
+  call after that begins with those, the longest waiting first, so eight that
+  wait for their block are all asked about within three such intervals. The
+  proof task keeps its own schedule and its proofs are read from the store at
+  once. `listOutputs` with eight transactions waiting
   for their block, beside a pass of the unfail task: the first call 1.0 s
   (4.0 s before), the next 3 ms with no request (4.4 s), three at once 1.0 s
   (9.0 to 10.1 s).

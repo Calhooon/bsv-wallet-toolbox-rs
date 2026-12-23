@@ -4,6 +4,7 @@ use super::super::storage_sqlx::{
 use super::beef_graph::prune_beef_to_roots;
 use super::beef_storage::BeefTxData;
 use super::beef_walk::beef_bfs_walk;
+use super::proof_asks::Turn;
 use super::StorageSqlx;
 use crate::error::Result;
 use crate::services::traits::{BlockHeader, WalletServices};
@@ -60,29 +61,30 @@ pub(super) async fn local_record_age_secs(conn: &mut SqliteConnection, txid: &st
 /// the gate DEFERS (the header has not aged one cycle) is not stored and the
 /// walk continues raw, exactly as before the fetch existed.
 ///
-/// For an ancestor the store holds the bytes of, the walk gives a `deadline`:
-/// the providers and the tracker are asked until then and no longer, an ask
-/// still waiting its turn at a provider's gate is dropped unsent, and one
-/// asked within the interval is not asked again (`ProofAsks`). One whose turn
-/// never came counts as asked: the next call would wait for it in vain too.
+/// For an ancestor the store holds the bytes of, the walk gives a `turn`: the
+/// providers and the tracker are asked until its deadline and no longer, an
+/// ask still waiting its turn at a provider's gate is dropped unsent, and one
+/// asked within the interval is not asked again (`ProofAsks`). One the walk's
+/// time did not reach is not asked about within the interval either, and is
+/// among the first after it.
 /// The store's write is outside the deadline, so a checked proof is kept.
 ///
 /// Returns the BUMP bytes only when the proof validated and was stored.
 pub(super) async fn fetch_held_ancestors_proof(
     storage: &StorageSqlx,
     txid: &str,
-    deadline: Instant,
+    turn: Turn,
 ) -> Option<Vec<u8>> {
-    fetch_and_store_merkle_path(storage, txid, Some(deadline)).await
+    fetch_and_store_merkle_path(storage, txid, Some(turn)).await
 }
 
-/// [`fetch_held_ancestors_proof`], with no `deadline` for an ancestor just
+/// [`fetch_held_ancestors_proof`], with no `turn` for an ancestor just
 /// fetched from the network: without its proof the walk would go on to fetch
 /// its parents, and theirs.
 async fn fetch_and_store_merkle_path(
     storage: &StorageSqlx,
     txid: &str,
-    deadline: Option<Instant>,
+    turn: Option<Turn>,
 ) -> Option<Vec<u8>> {
     // No tracker, no proof (P0-1): a path nobody can check is never stored,
     // so there is nothing to ask the providers for.
@@ -97,13 +99,21 @@ async fn fetch_and_store_merkle_path(
     let services = storage.get_services().ok()?;
 
     let ask = ask_for_checked_proof(services.as_ref(), tracker.as_ref(), txid);
-    let proof = match deadline {
+    let proof = match turn {
         None => ask.await,
-        Some(deadline) => {
-            if !storage.proof_asks().take(txid) || Instant::now() >= deadline {
+        Some(turn) => {
+            let asks = storage.proof_asks();
+            if !asks.take(txid, turn.began) || Instant::now() >= turn.deadline {
                 return None;
             }
-            tokio::time::timeout_at(deadline, ask).await.ok().flatten()
+            let answer = tokio::time::timeout_at(turn.deadline, ask).await;
+            // Cut short after a part of the walk's time, it may never have
+            // left the gate and waits on. With the whole of that time it had
+            // its turn: a slow provider does not keep it before the others.
+            if answer.is_ok() || turn.first {
+                asks.asked(txid);
+            }
+            answer.ok().flatten()
         }
     }?;
     let CheckedAnswer {
