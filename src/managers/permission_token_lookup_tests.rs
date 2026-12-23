@@ -13,7 +13,7 @@
 //! or broadcast. The manager reads through a full wallet over that store,
 //! wrapped in a double that counts its reads.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use bsv_rs::primitives::ec::{PrivateKey, PublicKey};
 use bsv_rs::script::{LockingScript, UnlockingScript};
@@ -38,7 +38,12 @@ pub(super) struct Counted {
     lists: AtomicUsize,
     decrypts: AtomicUsize,
     keys: AtomicUsize,
+    /// Set, the key read fails with [`KEY_FAULT`].
+    pub(super) key_fault: AtomicBool,
 }
+
+/// A key read's own fault.
+pub(super) const KEY_FAULT: &str = "the key store did not answer";
 
 impl Counted {
     /// The reads so far: `(list_outputs, decrypt, get_public_key)`.
@@ -58,6 +63,9 @@ macro_rules! counted_delegates {
         impl WalletInterface for Counted {
             async fn get_public_key(&self, args: GetPublicKeyArgs, by: Option<&str>) -> bsv_rs::Result<GetPublicKeyResult> {
                 self.keys.fetch_add(1, Ordering::SeqCst);
+                if self.key_fault.load(Ordering::SeqCst) {
+                    return Err(bsv_rs::Error::WalletError(KEY_FAULT.to_string()));
+                }
                 self.inner.get_public_key(args, by).await
             }
             async fn list_outputs(&self, args: ListOutputsArgs, by: Option<&str>) -> bsv_rs::Result<ListOutputsResult> {
@@ -128,6 +136,7 @@ pub(super) async fn scene() -> Scene {
         lists: AtomicUsize::new(0),
         decrypts: AtomicUsize::new(0),
         keys: AtomicUsize::new(0),
+        key_fault: AtomicBool::new(false),
     });
     let config = WalletPermissionsManagerConfig::all_enabled();
     let manager = WalletPermissionsManager::new(counted.clone(), ADMIN.to_string(), config);

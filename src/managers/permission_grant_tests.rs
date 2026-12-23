@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 use super::permission_token_lookup_tests::{
     basket_call, certificate_call, live, prompts, protocol_call, refusal, scene, seed_protocol,
-    strings, verifier, witness_protocol, Scene, ADMIN, APP, BASKET, CERT_TYPE,
+    strings, verifier, witness_protocol, Scene, ADMIN, APP, BASKET, CERT_TYPE, KEY_FAULT,
 };
 use super::*;
 
@@ -589,6 +589,24 @@ async fn money_a_mint_that_fails_spends_nothing_and_locks_no_coin() {
     let scene = self::scene().await;
     failed_grant(&scene).await;
     assert_eq!(purse(&scene).await, (0, 0, 0));
+}
+
+/// #809: the key read's own failure, not the refusal of an invalid key.
+#[tokio::test]
+async fn a_key_that_cannot_be_read_while_minting_is_reported_as_that_failure_809() {
+    use std::sync::atomic::Ordering;
+    let scene = funded().await;
+    scene.counted.key_fault.store(true, Ordering::SeqCst);
+    let error = failed_grant(&scene).await;
+    assert!(
+        matches!(&error, Error::SdkError(bsv_rs::Error::WalletError(m)) if m == KEY_FAULT),
+        "{error:?}"
+    );
+    assert_eq!(purse(&scene).await, (0, 2, 200_000));
+    // The failure is not kept: the next grant reads the key and mints.
+    scene.counted.key_fault.store(false, Ordering::SeqCst);
+    assert!(protocol_call(&scene, true).await.unwrap());
+    assert_eq!(minted(&scene).await, 1);
 }
 
 /// A grant dropped at any step leaves the whole mint or none of it, and the

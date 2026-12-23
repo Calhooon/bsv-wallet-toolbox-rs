@@ -358,7 +358,8 @@ impl WalletPermissionsManager {
     /// the store, minted while the host was deciding (another device, or a
     /// prompt answered past the cover). The reference makes the last read
     /// for a grouped grant alone (`:1256`) and would mint a second token
-    /// here.
+    /// here. The token key is read ahead of it, so a key that cannot be read
+    /// is that fault, never an absent token.
     async fn grant_needs_no_mint(
         &self,
         request: &PermissionRequest,
@@ -371,6 +372,7 @@ impl WalletPermissionsManager {
         {
             return Ok(true);
         }
+        self.token_locking_key().await?;
         let stored = self
             .find_stored_token(&request.originator, &token_query(request)?)
             .await?;
@@ -494,12 +496,7 @@ impl WalletPermissionsManager {
     /// true, the lock before the fields: the token protocol's key for
     /// `self`, the signature under it over the fields joined, pushed last.
     async fn token_lock(&self, mut fields: Vec<Vec<u8>>) -> Result<LockingScript> {
-        let key = self.token_locking_key().await.ok_or_else(|| {
-            Error::AccessDenied(
-                "Wallet returned an invalid permission-token locking key.".to_string(),
-            )
-        })?;
-        let key = PublicKey::from_hex(key)?;
+        let key = PublicKey::from_hex(self.token_locking_key().await?)?;
         let args = CreateSignatureArgs {
             data: Some(fields.concat()),
             protocol_id: permission_token_protocol(),

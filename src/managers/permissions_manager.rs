@@ -1802,7 +1802,7 @@ impl WalletPermissionsManager {
     /// over the data fields; the data fields, else `None`.
     async fn signed_token_fields(&self, source: PushDrop, count: usize) -> Option<Vec<Vec<u8>>> {
         let key = source.locking_public_key.to_hex().to_lowercase();
-        if self.token_locking_key().await? != key {
+        if self.token_locking_key().await.ok()? != key {
             return None;
         }
         let (fields, signature) = source.fields.split_at(count);
@@ -1813,8 +1813,9 @@ impl WalletPermissionsManager {
     }
 
     /// `permissionTokenLockingKey` (`:2770-2796`): the token protocol's key
-    /// for `self`, `forSelf`, read once; a failed read is read again.
-    async fn token_locking_key(&self) -> Option<&str> {
+    /// for `self`, `forSelf`, read once; a failed read is returned as that
+    /// failure and read again at the next call.
+    async fn token_locking_key(&self) -> Result<&str> {
         let read = || async {
             let args = GetPublicKeyArgs {
                 identity_key: false,
@@ -1844,7 +1845,7 @@ impl WalletPermissionsManager {
             .permission_token_locking_key
             .get_or_try_init(read)
             .await;
-        key.ok().map(String::as_str)
+        key.map(String::as_str)
     }
 
     /// `decryptPermissionTokenText` (`:2830-2854`): the field under the
