@@ -8,6 +8,8 @@
 //! - Callback invocation
 
 mod held_bytes;
+#[cfg(feature = "sqlite")]
+mod sixty_four;
 
 #[cfg(feature = "sqlite")]
 mod monitor_integration {
@@ -928,8 +930,8 @@ mod monitor_integration {
         assert!(link.is_some());
     }
 
-    /// A proof that is ALREADY stored (a `proven_txs` row exists) only needs
-    /// the link: no req is created and nothing is fetched — the services
+    /// A proof that is ALREADY stored and CHECKED (a `proven_txs` row whose
+    /// path proves its own bytes, its root on record) only needs the link: no req is created and nothing is fetched — the services
     /// here report the tx UNKNOWN, so a fetch could not have succeeded.
     #[tokio::test]
     async fn adoption_links_from_an_existing_proven_txs_row_without_fetching() {
@@ -937,7 +939,8 @@ mod monitor_integration {
         use bsv_wallet_toolbox_rs::services::TxStatusDetail;
         use bsv_wallet_toolbox_rs::GetStatusForTxidsResult;
 
-        let txid = "d".repeat(64);
+        let raw = super::sixty_four::tx_of_len(65, 0xdd);
+        let txid = super::sixty_four::txid_of(&raw);
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
                 name: "MockProvider".to_string(),
@@ -958,27 +961,14 @@ mod monitor_integration {
             .await
             .expect("user");
         insert_proofless_tx(&storage, user.user_id, &txid, "completed").await;
-        let now = chrono::Utc::now();
+        let proven_id = super::sixty_four::proof_row(&storage, &raw).await;
         sqlx::query(
-            r#"
-            INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at)
-            VALUES (?, 852003, 0, ?, ?, X'00', X'01000000', ?, ?)
-            "#,
+            "INSERT INTO proof_root_checks (txid, height, merkle_root, checked_at) \
+             SELECT txid, height, merkle_root, created_at FROM proven_txs",
         )
-        .bind(&txid)
-        .bind("b".repeat(64))
-        .bind("c".repeat(64))
-        .bind(now)
-        .bind(now)
         .execute(storage.writer())
         .await
-        .expect("insert proven_txs");
-        let proven_id: i64 =
-            sqlx::query_scalar("SELECT proven_tx_id FROM proven_txs WHERE txid = ?")
-                .bind(&txid)
-                .fetch_one(storage.pool())
-                .await
-                .expect("proven id");
+        .expect("record the root's check");
 
         let mut opts = all_tasks_disabled();
         opts.tasks.check_for_proofs.enabled = true;
