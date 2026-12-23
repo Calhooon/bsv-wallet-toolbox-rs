@@ -12,8 +12,8 @@ from the tree, on every run, so no committed table can go stale:
               runs (tools/docs-only's NOT_DOC_PREFIXES: tests/, fuzz/,
               test_vectors/, tools/, .github/; #644), and any path no rule
               below names (the conservative default)
-  none        docs/ and every other *.md: no cargo test (the architecture
-              doc gate still lists, the lint and checks jobs still run)
+  none        docs/ and every other *.md: no cargo test (the lint and
+              checks jobs still run)
   a module    src/<m>.rs or src/<m>/: the unit tests under <m>:: and under
               every module whose source names crate::<m> or one of <m>'s
               root re-exports (the closure), and every integration target
