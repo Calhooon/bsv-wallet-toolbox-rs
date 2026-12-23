@@ -470,3 +470,49 @@ async fn a_certificate_field_goes_on_the_callers_certificate_alone() {
         .await
         .unwrap();
 }
+
+// --- purgeData -------------------------------------------------------------
+
+/// Of the old ended requests a user's purge deletes the one only its own
+/// rows name; the monitor's events are the store's and stay.
+#[tokio::test]
+async fn a_purge_deletes_what_is_the_callers_alone() {
+    let f = Fixture::new().await;
+    let [own, shared, theirs, nobodys] = [0x31, 0x32, 0x33, 0x34].map(|tag| raw(None, tag, 1_000));
+    let mut ids = Vec::new();
+    for (n, (user, t)) in [(f.a, &own), (f.a, &shared), (f.b, &shared), (f.b, &theirs)]
+        .into_iter()
+        .enumerate()
+    {
+        ids.push(f.tx(user, t, "failed", &format!("ended-{n}"), true).await);
+    }
+    f.req(&own, "invalid", &ids[..1], 200).await;
+    f.req(&shared, "invalid", &ids[1..3], 200).await;
+    f.req(&theirs, "doubleSpend", &ids[3..], 200).await;
+    f.req(&nobodys, "invalid", &[], 200).await;
+    ::sqlx::query("INSERT INTO monitor_events (event, details, created_at) VALUES ('an-event', '', '2020-01-01T00:00:00Z')")
+        .execute(f.store.writer())
+        .await
+        .unwrap();
+    let mut before = f.not_a(f.rows().await);
+    let params = PurgeParams {
+        max_age_days: 1,
+        purge_completed: true,
+        purge_failed: true,
+    };
+    WalletStorageWriter::purge_data(&f.store, &f.auth_a(), params.clone())
+        .await
+        .unwrap();
+    let own_txid = format!("'{}'", own.0);
+    before.retain(|(table, _), row| table != "proven_tx_reqs" || row["txid"] != own_txid);
+    assert_eq!(f.not_a(f.rows().await), before);
+
+    // The monitor's own purge is the one that takes the rest.
+    let params = PurgeParams {
+        purge_completed: false,
+        ..params
+    };
+    MonitorStorage::purge_data(&f.store, params).await.unwrap();
+    before.retain(|(table, _), _| table != "proven_tx_reqs" && table != "monitor_events");
+    assert_eq!(f.not_a(f.rows().await), before);
+}

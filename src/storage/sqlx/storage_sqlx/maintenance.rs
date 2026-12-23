@@ -281,16 +281,24 @@ impl StorageSqlx {
             }
         }
 
-        // 2. Delete proven_tx_reqs for old failed transactions
+        // 2. Delete proven_tx_reqs for old failed transactions: the ones this
+        // user's rows alone name. One another user's row names, or none, is
+        // the monitor's purge's to delete.
         if params.purge_failed {
             let result = sqlx::query(
                 r#"
                 DELETE FROM proven_tx_reqs
                 WHERE status IN ('failed', 'invalid', 'doubleSpend')
                   AND updated_at < ?
+                  AND EXISTS (SELECT 1 FROM transactions t
+                              WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?)
+                  AND NOT EXISTS (SELECT 1 FROM transactions t
+                                  WHERE t.txid = proven_tx_reqs.txid AND t.user_id <> ?)
                 "#,
             )
             .bind(cutoff)
+            .bind(user_id)
+            .bind(user_id)
             .execute(&mut *self.writer_conn().await?)
             .await?;
             let rows = result.rows_affected() as u32;
@@ -298,19 +306,6 @@ impl StorageSqlx {
                 log.push_str(&format!("Deleted {} failed proven_tx_reqs.\n", rows));
                 count += rows;
             }
-        }
-
-        // 3. Clean up old monitor events, but for the outputs the unfail
-        // task has still to try again
-        let result = sqlx::query("DELETE FROM monitor_events WHERE created_at < ? AND event != ?")
-            .bind(cutoff)
-            .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
-            .execute(&mut *self.writer_conn().await?)
-            .await?;
-        let rows = result.rows_affected() as u32;
-        if rows > 0 {
-            log.push_str(&format!("Deleted {} old monitor events.\n", rows));
-            count += rows;
         }
 
         if log.is_empty() {
@@ -591,6 +586,17 @@ impl StorageSqlx {
                     "Cleaned raw data from {} completed transactions\n",
                     cleaned
                 ));
+            }
+        }
+
+        // The monitor's events are the store's, no user's: purged here alone,
+        // but for the outputs the unfail task has still to try again.
+        if params.purge_completed || params.purge_failed {
+            let age = std::time::Duration::from_secs(u64::from(params.max_age_days) * 86_400);
+            let deleted = self.cleanup_monitor_events(age).await? as u32;
+            count += deleted;
+            if deleted > 0 {
+                log.push_str(&format!("Deleted {deleted} old monitor events\n"));
             }
         }
 
