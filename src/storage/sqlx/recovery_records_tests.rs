@@ -89,7 +89,8 @@ async fn a_store_of_0_13_10_gets_the_tables_and_keeps_its_rows() {
         assert_eq!(&rows_of(&mut c, table).await, rows, "{table}");
     }
     for table in RECOVERY_TABLES {
-        assert_eq!(count(&mut c, table).await, 0, "{table}");
+        let floor = i64::from(table == "writer_floor");
+        assert_eq!(count(&mut c, table).await, floor, "{table}");
     }
 
     let version = data_version(&mut c).await;
