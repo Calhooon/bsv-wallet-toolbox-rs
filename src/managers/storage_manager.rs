@@ -685,10 +685,11 @@ impl WalletStorageManager {
     /// `stores` ahead of the five above and these in the order above
     /// (`is_active_enabled`, `get_stores`, `get_settings`, `get_active`,
     /// `get_backup_stores`, `get_conflicting_stores`, `auth_on`,
-    /// `make_available`'s answer when available, this function), and while it holds one awaits nothing but the next in that
-    /// order. So every holder of a state lock releases it without waiting on
-    /// a store or on a holder of an earlier lock in that order, a writer
-    /// queued on a lock included.
+    /// `make_available`'s answer when available,
+    /// `checks_received_beef_in_process`, this function), and while it holds
+    /// one awaits nothing but the next in that order. So every holder of a
+    /// state lock releases it without waiting on a store or on a holder of an
+    /// earlier lock in that order, a writer queued on a lock included.
     async fn partition(&self) -> Result<TableSettings> {
         let stores = self.stores.read().await;
         // Only the stores the manager has opened: a store pushed by
