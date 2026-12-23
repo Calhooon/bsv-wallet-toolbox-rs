@@ -243,6 +243,7 @@ impl StorageSqlx {
 
         // Convert rows to WalletAction
         let mut actions: Vec<WalletAction> = Vec::new();
+        let mut signed: Vec<String> = Vec::new();
         for row in &transactions {
             let transaction_id: i64 = row.get("transaction_id");
             let txid_str: Option<String> = row.get("txid");
@@ -451,11 +452,18 @@ impl StorageSqlx {
                         sequence_number: raw_input.map_or(0, |input| input.sequence),
                     });
                 }
+                // Every signature of the action goes with its unlocking
+                // scripts: the caller can put its bytes together.
+                if include_input_unlocking_scripts && !raw_inputs.is_empty() {
+                    signed.extend(txid_str.clone());
+                }
                 action.inputs = Some(wallet_inputs);
             }
 
             actions.push(action);
         }
+
+        self.record_returned(&signed).await?;
 
         let total_actions = list_actions_total(actions.len() as u32, limit, offset, total_count);
 

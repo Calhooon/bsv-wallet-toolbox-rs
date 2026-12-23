@@ -303,6 +303,20 @@ pub(crate) async fn store_validated_proof_on(
             }
         }
     };
+    // Bytes this write gave the row: what they spend goes with them.
+    if let Some(copy) = copy.as_ref().filter(|copy| {
+        copy.heals_proof_row
+            || matches!(
+                outcome,
+                StoreProofOutcome::Stored {
+                    replaced: false,
+                    ..
+                }
+            )
+    }) {
+        crate::storage::sqlx::recovery_records::record_inputs_on(&mut *conn, p.txid, &copy.raw_tx)
+            .await?;
+    }
     // The row now holds (or already held) a proof whose root the caller's
     // tracker confirmed. An Unchanged row keeps its stored path: when that
     // path computes a different root the record does not match it and the

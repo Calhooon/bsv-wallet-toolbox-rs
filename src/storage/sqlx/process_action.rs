@@ -26,6 +26,7 @@ use bsv_rs::primitives::sha256d;
 use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 
+use super::recovery_records::{self, Leaving};
 use super::StorageSqlx;
 use crate::services::PostBeefResult;
 #[cfg(test)]
@@ -351,11 +352,13 @@ async fn create_or_update_proven_tx_req(
 
     if let Some(row) = existing {
         let id: i64 = row.get("proven_tx_req_id");
+        recovery_records::unsettled_no_on(&mut *conn, txid).await?;
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = ?, notify = ?, updated_at = ? WHERE proven_tx_req_id = ?",
         )
         .bind(status).bind(raw_tx).bind(input_beef).bind(&notify).bind(now).bind(id)
         .execute(&mut *conn).await?;
+        recovery_records::stamp_request_on(conn, txid).await?;
         Ok(id)
     } else {
         let result = sqlx::query(
@@ -363,6 +366,7 @@ async fn create_or_update_proven_tx_req(
         )
         .bind(txid).bind(status).bind(raw_tx).bind(input_beef).bind(&notify).bind(now).bind(now)
         .execute(&mut *conn).await?;
+        recovery_records::stamp_request_on(conn, txid).await?;
         Ok(result.last_insert_rowid())
     }
 }
@@ -385,9 +389,11 @@ async fn find_proven_tx_req_by_txid(
 async fn update_proven_tx_req_status(
     conn: &mut SqliteConnection,
     proven_tx_req_id: i64,
+    txid: &str,
     status: &str,
     batch: Option<&str>,
 ) -> Result<()> {
+    recovery_records::unsettled_no_on(&mut *conn, txid).await?;
     let now = Utc::now();
     if let Some(batch) = batch {
         sqlx::query("UPDATE proven_tx_reqs SET status = ?, batch = ?, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?")
@@ -398,7 +404,7 @@ async fn update_proven_tx_req_status(
             .bind(status).bind(now).bind(proven_tx_req_id)
             .execute(&mut *conn).await?;
     }
-    Ok(())
+    recovery_records::stamp_request_on(conn, txid).await
 }
 
 /// The caller's own rows of `txid` to `status`: the caller's send moves
@@ -471,6 +477,11 @@ pub async fn process_action_internal(
     // On drop without commit, sqlx automatically rolls back.
     let mut tx = storage.write_tx().await?;
     let results = process_action_writes(storage, &mut tx, user_id, &args).await?;
+    // The caller handed the signed bytes in: it holds them.
+    if let Some(txid) = args.txid.as_ref().filter(|_| args.is_new_tx) {
+        recovery_records::record_leaving_on(&mut tx, std::slice::from_ref(txid), Leaving::RETURNED)
+            .await?;
+    }
     super::storage_sqlx::commit(tx).await?;
     Ok(results)
 }
@@ -637,6 +648,7 @@ async fn prepare_stored_posts(
     storage: &StorageSqlx,
     user_id: i64,
     handles: &[String],
+    leaving: Leaving,
 ) -> Result<Vec<StoredPost>> {
     let mut tx = storage.write_tx().await?;
     let posts = resolve_stored_posts(&mut tx, user_id, handles).await?;
@@ -648,9 +660,12 @@ async fn prepare_stored_posts(
         let request_id = post
             .request_id
             .ok_or_else(|| Error::Internal("missing post request".into()))?;
-        update_proven_tx_req_status(&mut tx, request_id, "unsent", batch.as_deref()).await?;
+        update_proven_tx_req_status(&mut tx, request_id, &post.txid, "unsent", batch.as_deref())
+            .await?;
         sqlx::query("UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND user_id = ?")
             .bind(Utc::now()).bind(post.transaction_id).bind(user_id).execute(&mut *tx).await?;
+        recovery_records::record_leaving_on(&mut tx, std::slice::from_ref(&post.txid), leaving)
+            .await?;
     }
     super::storage_sqlx::commit(tx).await?;
     Ok(posts)
@@ -751,12 +766,12 @@ async fn post_stored_actions(
     }
     if args.is_delayed {
         return Ok(stored_post_result(
-            &prepare_stored_posts(storage, user_id, &handles).await?,
+            &prepare_stored_posts(storage, user_id, &handles, Leaving::default()).await?,
         ));
     }
     let services = storage.get_services()?;
     let beef = stored_post_beef(storage, &posts).await?;
-    let posts = prepare_stored_posts(storage, user_id, &handles).await?;
+    let posts = prepare_stored_posts(storage, user_id, &handles, Leaving::POSTED).await?;
     if posts.iter().any(|post| post.status == "failed") {
         return Ok(stored_post_result(&posts));
     }
@@ -1009,6 +1024,7 @@ pub(super) async fn process_action_writes(
             raw_tx,
         )
         .await?;
+        recovery_records::record_signed_on(&mut *tx, found_tx.transaction_id, txid, raw_tx).await?;
 
         // The reference marks every signed output spendable, including noSend.
         // Its transaction status gates allocation until the action is posted.
@@ -1138,6 +1154,7 @@ async fn queue_sends(
                 update_proven_tx_req_status(
                     &mut *tx,
                     req_id,
+                    txid,
                     proven_tx_req_status::UNSENT,
                     batch.as_deref(),
                 )
@@ -1167,6 +1184,7 @@ async fn queue_sends(
                 update_proven_tx_req_status(
                     &mut *tx,
                     req_id,
+                    txid,
                     proven_tx_req_status::UNSENT,
                     batch.as_deref(),
                 )
@@ -1176,6 +1194,13 @@ async fn queue_sends(
                     txid,
                     user_id,
                     TransactionStatus::Sending.as_str(),
+                )
+                .await?;
+                // The caller posts it when this write has committed.
+                recovery_records::record_leaving_on(
+                    &mut *tx,
+                    std::slice::from_ref(txid),
+                    Leaving::POSTED,
                 )
                 .await?;
                 send_with_results.push(SendWithResult {

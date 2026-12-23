@@ -33,6 +33,7 @@ use super::beef_verification::check_received_beef;
 #[cfg(test)]
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer::{self, DoorAnswer};
+use super::recovery_records::{self, Leaving};
 use super::storage_sqlx::{
     store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
 };
@@ -693,6 +694,19 @@ pub async fn internalize_action_internal(
         // it is no verdict for this user's presentation (reading 11).
         own_request = create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, req_status).await?;
     }
+
+    if is_merge {
+        recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
+    } else {
+        recovery_records::record_signed_on(&mut tx, transaction_id, &txid, &raw_tx).await?;
+    }
+    // The caller holds the bytes it brought; the door's post follows the
+    // commit, where there are services to post with.
+    let leaving = Leaving {
+        posted: door_posts && storage.get_services().is_ok(),
+        returned: true,
+    };
+    recovery_records::record_leaving_on(&mut tx, std::slice::from_ref(&txid), leaving).await?;
 
     // Commit the SQL transaction. All DB operations above are now atomically persisted.
     super::storage_sqlx::commit(tx).await?;
