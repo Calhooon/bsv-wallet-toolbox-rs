@@ -2316,6 +2316,68 @@ impl MonitorStorage for WalletStorageManager {
             .await
     }
 
+    // What a status frame says of a transaction goes to the active storage,
+    // each form as itself, so the provider a `_by` form names is kept. The
+    // reader and writer permits are held for the whole call; a switch of the
+    // active takes both (`sync_permits`), so it lands before or after it.
+    async fn mark_transaction_seen_on_network(&self, txid: &str) -> Result<bool> {
+        let txid = txid.to_string();
+        self.run_as_writer(
+            |active| async move { active.mark_transaction_seen_on_network(&txid).await },
+        )
+        .await
+    }
+
+    async fn mark_transaction_seen_on_network_by(
+        &self,
+        txid: &str,
+        provider: &str,
+    ) -> Result<bool> {
+        let txid = txid.to_string();
+        let provider = provider.to_string();
+        self.run_as_writer(|active| async move {
+            active
+                .mark_transaction_seen_on_network_by(&txid, &provider)
+                .await
+        })
+        .await
+    }
+
+    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
+        let txid = txid.to_string();
+        self.run_as_writer(|active| async move {
+            active.mark_transaction_rejected(&txid, double_spend).await
+        })
+        .await
+    }
+
+    async fn mark_transaction_rejected_by(
+        &self,
+        txid: &str,
+        provider: &str,
+        double_spend: bool,
+    ) -> Result<bool> {
+        let txid = txid.to_string();
+        let provider = provider.to_string();
+        self.run_as_writer(|active| async move {
+            active
+                .mark_transaction_rejected_by(&txid, &provider, double_spend)
+                .await
+        })
+        .await
+    }
+
+    async fn queue_competitor_proof_asks(&self, txid: &str, competitors: &[String]) -> Result<()> {
+        let txid = txid.to_string();
+        let competitors = competitors.to_vec();
+        self.run_as_writer(|active| async move {
+            active
+                .queue_competitor_proof_asks(&txid, &competitors)
+                .await
+        })
+        .await
+    }
+
     async fn ingest_push_proof(
         &self,
         txid: &str,
