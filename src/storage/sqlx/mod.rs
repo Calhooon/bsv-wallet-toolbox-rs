@@ -102,6 +102,7 @@ mod sibling_bump_tests;
 mod storage_sqlx;
 mod stored_spenders;
 mod sync;
+mod sync_map;
 #[cfg(test)]
 mod void_lineage_tests;
 mod word_scope;
