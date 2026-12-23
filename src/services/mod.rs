@@ -480,6 +480,18 @@ impl ServicesOptions {
     }
 }
 
+/// A block hash a provider gave (a status answer, an event, a status
+/// document): 64 hexadecimal characters, lowercased, else empty (the review
+/// task fills an empty one from the header service).
+pub(crate) fn provider_block_hash(hash: Option<&str>) -> String {
+    match hash {
+        Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            h.to_ascii_lowercase()
+        }
+        _ => String::new(),
+    }
+}
+
 /// Test options in Arcade mode, the default (#317), against a loopback port
 /// nothing listens on: constructing `Services` makes no request, and a read
 /// Arcade is asked faults at once.
