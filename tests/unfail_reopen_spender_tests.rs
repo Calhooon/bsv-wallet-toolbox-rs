@@ -265,7 +265,7 @@ async fn an_output_the_other_store_spent_is_not_reopened_after_a_switch() {
     );
     manager.make_available().await.unwrap();
     let services = MockWalletServices::builder().post_beef_success().build();
-    let wallet = wallet_on_manager(&root, manager, services);
+    let wallet = wallet_on_manager(&root, manager, services).await;
     receive(&wallet, &root).await;
     create(&wallet, pay(1_000, &[RULE])).await.unwrap();
     let two = create(&wallet, pay(1_000, &[])).await.unwrap();
@@ -284,7 +284,7 @@ async fn an_output_the_other_store_spent_is_not_reopened_after_a_switch() {
     manager.make_available().await.unwrap();
     assert_eq!(manager.get_active_store().await.unwrap(), B);
     let services = MockWalletServices::builder().post_beef_success().build();
-    let wallet = wallet_on_manager(&root, manager, services);
+    let wallet = wallet_on_manager(&root, manager, services).await;
     // A peer that sends no spender (0.13.10, the reference) leaves the coin
     // on B not spendable with none recorded.
     ::sqlx::query("UPDATE outputs SET spent_by = NULL WHERE spendable = 0")

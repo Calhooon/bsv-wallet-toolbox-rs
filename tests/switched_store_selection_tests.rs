@@ -113,7 +113,7 @@ async fn a_coin_the_other_store_spent_is_offered_to_no_action() {
     );
     manager.make_available().await.unwrap();
     let services = MockWalletServices::builder().post_beef_success().build();
-    let wallet = wallet_on_manager(&root, manager, services);
+    let wallet = wallet_on_manager(&root, manager, services).await;
 
     let sender = PrivateKey::random().public_key();
     let (tx, _) = paying_derived(&root, &sender, PREFIX, SUFFIX);
@@ -157,7 +157,7 @@ async fn a_coin_the_other_store_spent_is_offered_to_no_action() {
     manager.make_available().await.unwrap();
     assert_eq!(manager.get_active_store().await.unwrap(), B);
     let services = MockWalletServices::builder().post_beef_success().build();
-    let wallet = wallet_on_manager(&root, manager, services);
+    let wallet = wallet_on_manager(&root, manager, services).await;
     // This line's sync carries an output's spender; a chunk of a store that
     // sends none (0.13.10, the reference) leaves the coin with none on B.
     ::sqlx::query("UPDATE outputs SET spent_by = NULL WHERE spendable = 0")

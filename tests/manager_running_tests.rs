@@ -1,5 +1,6 @@
-//! A wallet over a `WalletStorageManager` that is running: a `set_active`
-//! is acted on by the next call without a new manager. In-memory stores, a mock broadcaster; nothing
+//! A wallet over a `WalletStorageManager` that is running: the wallet is
+//! built on the runtime it runs on, and a `set_active` is acted on by the
+//! next call without a new manager. In-memory stores, a mock broadcaster; nothing
 //! touches the network.
 #![cfg(feature = "sqlite")]
 
@@ -17,7 +18,7 @@ use bsv_rs::wallet::{
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::storage::entities::{TableCertificate, TableCertificateField};
 use bsv_wallet_toolbox_rs::{
-    AuthId, MonitorStorage, StorageSqlx, WalletStorageManager, WalletStorageReader,
+    AuthId, MonitorStorage, StorageSqlx, Wallet, WalletStorageManager, WalletStorageReader,
     WalletStorageWriter,
 };
 
@@ -69,7 +70,7 @@ async fn a_switch_is_acted_on_by_the_next_action() {
     let mgr = manager(&identity, &stores);
     mgr.make_available().await.unwrap();
     let services = MockWalletServices::builder().post_beef_success().build();
-    let wallet = wallet_on_manager(&root, mgr, services);
+    let wallet = wallet_on_manager(&root, mgr, services).await;
     let sender = PrivateKey::random().public_key();
     let (tx, _) = paying_derived(&root, &sender, PREFIX, SUFFIX);
     wallet
@@ -185,4 +186,39 @@ async fn a_caller_keeps_its_auth_across_a_switch() {
     assert_eq!(stored, Ok(()));
     assert_eq!(owners, vec![ids[1]]);
     assert_eq!(on_a, 0);
+}
+
+/// `Wallet::new` over a manager, on the runtime the caller runs on: the
+/// wallet is built, and the manager and each of its stores hold the
+/// services the wallet handed them; so does a store added after.
+async fn built_on_this_runtime() {
+    let root = PrivateKey::random();
+    let identity = root.public_key().to_hex();
+    let (stores, _) = two(&identity).await;
+    let mgr = manager(&identity, &stores);
+    mgr.make_available().await.unwrap();
+    let wallet = Wallet::new(Some(root), mgr, MockWalletServices::new())
+        .await
+        .unwrap();
+    let added = store(sync_support::cells::THIRD).await;
+    wallet
+        .storage()
+        .add_wallet_storage_provider(added.clone() as Arc<dyn MonitorStorage>)
+        .await
+        .unwrap();
+    for s in stores.iter().chain([&added]) {
+        assert!(s.get_services().is_ok());
+    }
+    assert!(WalletStorageReader::get_services(wallet.storage()).is_ok());
+    assert!(wallet.storage().get_services().await.is_ok());
+}
+
+#[tokio::test]
+async fn a_wallet_over_a_manager_is_built_on_a_current_thread_runtime() {
+    built_on_this_runtime().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_over_a_manager_is_built_on_a_multi_thread_runtime() {
+    built_on_this_runtime().await;
 }

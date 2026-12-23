@@ -44,11 +44,8 @@ pub fn paying_derived(
     )
 }
 
-/// A wallet of `root` on `manager` with `services`. `Wallet::new` calls the
-/// manager's `set_services`, a sync method that takes its locks with a
-/// blocking read, which panics on a runtime thread: the wallet is built on a
-/// thread of its own (hence a multi-thread runtime).
-pub fn wallet_on_manager<V>(
+/// A wallet of `root` on `manager` with `services`.
+pub async fn wallet_on_manager<V>(
     root: &PrivateKey,
     manager: WalletStorageManager,
     services: V,
@@ -56,15 +53,9 @@ pub fn wallet_on_manager<V>(
 where
     V: WalletServices + Send + Sync + 'static,
 {
-    let handle = tokio::runtime::Handle::current();
-    let key = root.clone();
-    std::thread::spawn(move || {
-        let _entered = handle.enter();
-        futures::executor::block_on(Wallet::new(Some(key), manager, services))
-    })
-    .join()
-    .unwrap()
-    .unwrap()
+    Wallet::new(Some(root.clone()), manager, services)
+        .await
+        .unwrap()
 }
 
 /// A lock the input `00` spends under the node's word: push 20 bytes, drop
