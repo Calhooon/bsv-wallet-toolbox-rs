@@ -1363,3 +1363,59 @@ async fn a_recovery_and_an_opening_are_stamped_when_they_write() {
         assert!(stamp >= released, "{sql}: {stamp} before {released}");
     }
 }
+
+/// Another caller of the re-check writes the record while this one asks:
+/// its final verdict stands over an answer of nothing and over an unspent
+/// one, and its higher count of attempts is not lowered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recheck_writes_nothing_lesser_over_another_callers_record() {
+    let down = || MockResponse::Error(MockErrorKind::ServiceError, "no answer".to_string());
+    for (theirs, answer) in [
+        ("spent-proven", down()),
+        ("spent-proven", MockResponse::Success(true)),
+        ("spent-hint", down()),
+    ] {
+        let (s, coin, _) = a_failed_action_holds_its_input().await;
+        let before = row(&s, &coin).await;
+        let services = Interrupted {
+            inner: mined(A, answer, false),
+            while_asked: WhileAsked::TheStoreMoves {
+                store: (*s).clone(),
+                sql: format!(
+                    "UPDATE locked_input_checks SET attempts = 5, last_verdict = '{theirs}'"
+                ),
+            },
+        };
+        s.recheck_locked_inputs(&services, 20, true).await.unwrap();
+        let record: (i64, String) =
+            ::sqlx::query_as("SELECT attempts, last_verdict FROM locked_input_checks")
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(record, (5, theirs.to_string()));
+        assert_eq!(row(&s, &coin).await, before, "{theirs}");
+    }
+}
+
+/// A proven spend is final over a record another caller has counted
+/// further, whose count it keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proven_spend_is_written_over_a_further_counted_record() {
+    let (s, _, _) = a_failed_action_holds_its_input().await;
+    let services = Interrupted {
+        inner: mined(A, MockResponse::Success(false), true),
+        while_asked: WhileAsked::TheStoreMoves {
+            store: (*s).clone(),
+            sql: "UPDATE locked_input_checks SET attempts = 5, last_verdict = 'unknown'"
+                .to_string(),
+        },
+    };
+    let report = s.recheck_locked_inputs(&services, 20, true).await.unwrap();
+    assert_eq!(report.spent, 1);
+    let record: (i64, String) =
+        ::sqlx::query_as("SELECT attempts, last_verdict FROM locked_input_checks")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+    assert_eq!(record, (5, "spent-proven".to_string()));
+}

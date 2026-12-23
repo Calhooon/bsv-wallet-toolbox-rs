@@ -252,8 +252,8 @@ pub(crate) enum Opening {
     /// Set spendable, no spender on its row.
     Opened,
     /// Left as it is: it is spendable, its row records another spender than
-    /// the caller read or one not `failed`, it is gone, or its transaction is
-    /// `failed`.
+    /// the caller read or one not `failed`, it is gone, its transaction is
+    /// `failed`, or a proven spend is on record at it.
     NotClosed,
     /// Left closed: the store holds a spender, or an unread row that could
     /// hide one.
@@ -277,8 +277,8 @@ impl StorageSqlx {
     /// unread. All of it is read inside the one `BEGIN IMMEDIATE` that opens
     /// the output, so no other write comes between the reading and the
     /// opening: the row still not spendable, its spender still the one the
-    /// caller read and none or `failed`, its own transaction not `failed`.
-    /// The withheld
+    /// caller read and none or `failed`, its own transaction not `failed`,
+    /// no proven spend on record at it (`locked_input_checks`). The withheld
     /// record `event_id`, where one is given, goes in the same write. The
     /// search holds the writer for the time it takes to scan the bytes of
     /// the transactions not failed.
@@ -307,11 +307,14 @@ impl StorageSqlx {
                AND (spent_by IS NULL OR spent_by IN \
                    (SELECT transaction_id FROM transactions WHERE status = 'failed')) \
                AND transaction_id IN \
-                   (SELECT transaction_id FROM transactions WHERE status <> 'failed')",
+                   (SELECT transaction_id FROM transactions WHERE status <> 'failed') \
+               AND NOT EXISTS (SELECT 1 FROM locked_input_checks c \
+                               WHERE c.output_id = ?2 AND c.last_verdict = ?4)",
         )
         .bind(chrono::Utc::now())
         .bind(output.output_id)
         .bind(output.spent_by)
+        .bind(super::locked_inputs::LOCKED_VERDICT_SPENT_PROVEN)
         .execute(&mut *w)
         .await?
         .rows_affected()

@@ -105,8 +105,12 @@
     and the coin waits on the back-off.
   - The write that opens a coin, in either, reads the store itself: the
     coin's transaction has not failed, its row names no spender or a failed
-    one, and no transaction the store holds that is not failed spends it. A write that recovers or completes a
+    one, no transaction the store holds that is not failed spends it, and no
+    proven spend is on record at it. A write that recovers or completes a
     transaction is stamped with its own time, not the time its pass began.
+  - Two callers of the re-check at once keep one record right: a
+    `spent-proven` verdict is never written over by another, and a record's
+    count of attempts never goes down.
   - An output withheld because the store holds a spender of it is tried
     again until that spender completes, so it comes back, on a provider's
     word, when the spender fails.
