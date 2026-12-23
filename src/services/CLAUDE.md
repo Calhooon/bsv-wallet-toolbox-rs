@@ -510,6 +510,7 @@ Primary data provider for most operations:
 - **Testnet:** `https://api.whatsonchain.com/v1/bsv/test`
 - Optional API key for rate limit bypass (sent as `woc-api-key` and `Authorization`)
 - A 429 is `Error::RateLimited` at once, never slept on; the rung is skipped until Retry-After passes
+- With no API key, at most three requests a second: each waits for its turn (`RateGate::turn`, 3 s at most, further away `RateLimited` at once); a keyed provider has no pace. Witnesses: `whatsonchain_pace_tests.rs`
 - Exchange rate caching
 - Chain info for height queries
 
