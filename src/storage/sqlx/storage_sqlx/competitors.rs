@@ -1,6 +1,6 @@
 use super::{
-    append_req_history_note, GetRawTxResult, MerklePath, MonitorStorage, ProvenTxReqStatus, Result,
-    RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus, WalletServices,
+    append_req_history_note, commit, GetRawTxResult, MerklePath, MonitorStorage, ProvenTxReqStatus,
+    Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus, WalletServices,
     WalletStorageReader,
 };
 
@@ -24,6 +24,24 @@ pub(crate) fn queued_competitors(history: &str) -> Vec<String> {
             })
         })
         .unwrap_or_default()
+}
+
+/// `history` with `queued` as its queued competitors.
+fn with_competitors_queued(history: &str, queued: &[String]) -> String {
+    let mut object = match serde_json::from_str::<serde_json::Value>(history) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ if history.trim().is_empty() => serde_json::Map::new(),
+        _ => {
+            let mut map = serde_json::Map::new();
+            map.insert("previous".to_string(), serde_json::Value::from(history));
+            map
+        }
+    };
+    object.insert(
+        COMPETITORS_QUEUED.to_string(),
+        serde_json::Value::from(queued.to_vec()),
+    );
+    serde_json::Value::Object(object).to_string()
 }
 
 /// The competitor's checked proof as the ask found it: its bytes (hashing
@@ -70,24 +88,48 @@ async fn competitor_proof_meets_our_header(
 
 /// The competitor's word for our transaction: the proof path's evidence.
 impl StorageSqlx {
+    /// Rewrite the history of `txid`'s request, read and written in one
+    /// write transaction, so a note another write adds stands. Answers
+    /// whether there is a request; with none the writer is not taken.
+    async fn rewrite_req_history(
+        &self,
+        txid: &str,
+        rewrite: impl FnOnce(&str) -> String + Send,
+    ) -> Result<bool> {
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT proven_tx_req_id FROM proven_tx_reqs WHERE txid = ?")
+                .bind(txid)
+                .fetch_optional(self.pool())
+                .await?;
+        if held.is_none() {
+            return Ok(false);
+        }
+        let mut tx = self.write_tx().await?;
+        let row: Option<(i64, String)> =
+            sqlx::query_as("SELECT proven_tx_req_id, history FROM proven_tx_reqs WHERE txid = ?")
+                .bind(txid)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((proven_tx_req_id, history)) = row else {
+            return Ok(false);
+        };
+        sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
+            .bind(rewrite(&history))
+            .bind(proven_tx_req_id)
+            .execute(&mut *tx)
+            .await?;
+        commit(tx).await?;
+        Ok(true)
+    }
+
     /// Append `note` to the history of `txid`'s request (if it has one).
-    pub(super) async fn note_on_req_history(
+    pub(in crate::storage::sqlx) async fn note_on_req_history(
         &self,
         txid: &str,
         note: serde_json::Value,
     ) -> Result<()> {
-        let row: Option<(i64, String)> =
-            sqlx::query_as("SELECT proven_tx_req_id, history FROM proven_tx_reqs WHERE txid = ?")
-                .bind(txid)
-                .fetch_optional(self.pool())
-                .await?;
-        if let Some((proven_tx_req_id, history)) = row {
-            sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
-                .bind(append_req_history_note(&history, note))
-                .bind(proven_tx_req_id)
-                .execute(&mut *self.writer_conn().await?)
-                .await?;
-        }
+        self.rewrite_req_history(txid, |history| append_req_history_note(history, note))
+            .await?;
         Ok(())
     }
 
@@ -108,41 +150,21 @@ impl StorageSqlx {
         if fresh.is_empty() {
             return Ok(0);
         }
-        let row: Option<(i64, String)> =
-            sqlx::query_as("SELECT proven_tx_req_id, history FROM proven_tx_reqs WHERE txid = ?")
-                .bind(txid)
-                .fetch_optional(self.pool())
-                .await?;
-        let Some((proven_tx_req_id, history)) = row else {
-            return Ok(0);
-        };
-        let mut object = match serde_json::from_str::<serde_json::Value>(&history) {
-            Ok(serde_json::Value::Object(map)) => map,
-            _ if history.trim().is_empty() => serde_json::Map::new(),
-            _ => {
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "previous".to_string(),
-                    serde_json::Value::from(history.as_str()),
-                );
-                map
-            }
-        };
-        let mut queued = queued_competitors(&history);
-        for c in fresh {
-            if !queued.contains(&c) {
-                queued.push(c);
-            }
-        }
-        object.insert(
-            COMPETITORS_QUEUED.to_string(),
-            serde_json::Value::from(queued.clone()),
-        );
-        sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
-            .bind(serde_json::Value::Object(object).to_string())
-            .bind(proven_tx_req_id)
-            .execute(&mut *self.writer_conn().await?)
+        let mut queued = Vec::new();
+        let found = self
+            .rewrite_req_history(txid, |history| {
+                queued = queued_competitors(history);
+                for c in fresh {
+                    if !queued.contains(&c) {
+                        queued.push(c);
+                    }
+                }
+                with_competitors_queued(history, &queued)
+            })
             .await?;
+        if !found {
+            return Ok(0);
+        }
         tracing::info!(
             txid = %txid,
             competitors = ?queued,

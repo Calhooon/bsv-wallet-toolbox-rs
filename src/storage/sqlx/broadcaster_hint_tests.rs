@@ -660,3 +660,116 @@ async fn a_hint_keeps_a_note_written_while_it_waits() {
     }
     assert!(lost.is_empty(), "{lost:#?}");
 }
+
+/// A note and a word another write sets right behind a hint's own write are
+/// kept when the hint names a competitor: the competitor is queued on the
+/// history as it stands then.
+#[tokio::test]
+async fn queueing_a_competitor_keeps_a_note_written_behind_the_hint() {
+    let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+    let competitor = "ab".repeat(32);
+    let mut lost = Vec::new();
+    for hint in ["doorPost", "immediateBroadcastHint"] {
+        for competitors in [vec![], vec![competitor.clone()]] {
+            let s = storage().await;
+            let ours = seed_announced(&s).await;
+            let instance = [super::storage_sqlx::InstanceNote {
+                instance: "arcade".to_string(),
+                word: "no".to_string(),
+            }];
+            let held = s.write_tx().await.unwrap();
+            let hinted = async {
+                if hint == "doorPost" {
+                    s.record_door_post_note(
+                        &ours.txid,
+                        1,
+                        true,
+                        "doubleSpend",
+                        &instance,
+                        &competitors,
+                    )
+                    .await
+                } else {
+                    s.record_immediate_broadcast_hint(
+                        &ours.txid,
+                        "doubleSpend",
+                        serde_json::json!([]),
+                        &competitors,
+                    )
+                    .await
+                }
+            };
+            // Waits for the writer behind the hint, then reads and appends
+            // in its own write.
+            let other = async {
+                pause(50).await;
+                let mut tx = s.write_tx().await.unwrap();
+                pause(100).await;
+                let history: String =
+                    sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+                        .bind(&ours.txid)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .unwrap();
+                sqlx::query(
+                    "UPDATE proven_tx_reqs SET history = ?, status = 'invalid' WHERE txid = ?",
+                )
+                .bind(super::storage_sqlx::append_req_history_note(
+                    &history,
+                    serde_json::json!({"what": "another"}),
+                ))
+                .bind(&ours.txid)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                super::storage_sqlx::commit(tx).await.unwrap();
+            };
+            let release = async {
+                pause(100).await;
+                drop(held);
+            };
+            let (hinted, (), ()) = tokio::join!(hinted, other, release);
+            hinted.unwrap();
+            let history = history_of(&s, &ours.txid).await;
+            let notes: Vec<&str> = history["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|n| n["what"].as_str())
+                .collect();
+            if notes != [hint, "another"] || queued(&s, &ours.txid).await != competitors {
+                lost.push(format!("{hint}, {} named: {history}", competitors.len()));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// The same for a note written through `note_on_req_history` (a
+/// broadcaster's refusal) and for a competitor queued on its own: what
+/// another write adds while each waits for the writer is kept.
+#[tokio::test]
+async fn a_refusal_note_and_a_queued_competitor_keep_a_note_written_while_they_wait() {
+    const ANOTHER: &str = r#"{"notes":[{"what":"another"}]}"#;
+    const SQL: &str = "UPDATE proven_tx_reqs SET history = ? WHERE txid = ?";
+    let s = storage().await;
+    let ours = seed_announced(&s).await;
+    let refused = s.note_on_req_history(&ours.txid, serde_json::json!({"what": "refused"}));
+    beside_a_write(&s, &ours.txid, SQL, ANOTHER, refused)
+        .await
+        .unwrap();
+    let history = history_of(&s, &ours.txid).await;
+    assert_eq!(history["notes"][0]["what"], "another", "{history}");
+    assert_eq!(history["notes"][1]["what"], "refused", "{history}");
+
+    let s = storage().await;
+    let ours = seed_announced(&s).await;
+    let competitors = ["ab".repeat(32)];
+    let queueing = s.queue_competitor_proof_asks(&ours.txid, &competitors);
+    beside_a_write(&s, &ours.txid, SQL, ANOTHER, queueing)
+        .await
+        .unwrap();
+    let history = history_of(&s, &ours.txid).await;
+    assert_eq!(history["notes"][0]["what"], "another", "{history}");
+    assert_eq!(queued(&s, &ours.txid).await, competitors);
+}
