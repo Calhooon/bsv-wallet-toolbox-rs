@@ -85,7 +85,7 @@ async fn test_nosend_outputs_not_selected_for_spending() {
     let mut conn = storage.pool().acquire().await.unwrap();
 
     // count_change_inputs should see 0 available outputs
-    let count = count_change_inputs(&mut conn, user.user_id, basket.basket_id, true)
+    let count = count_change_inputs(&mut conn, user.user_id, basket.basket_id)
         .await
         .unwrap();
     assert_eq!(count, 0, "nosend outputs must not be counted as available");
@@ -97,7 +97,6 @@ async fn test_nosend_outputs_not_selected_for_spending() {
         basket.basket_id,
         9999, // dummy transaction_id for allocation
         50_000,
-        true,
     )
     .await
     .unwrap();
@@ -148,7 +147,7 @@ async fn test_completed_outputs_still_selected() {
     let mut conn = storage.writer().acquire().await.unwrap();
 
     // count_change_inputs should see 1 available output
-    let count = count_change_inputs(&mut conn, user.user_id, basket.basket_id, true)
+    let count = count_change_inputs(&mut conn, user.user_id, basket.basket_id)
         .await
         .unwrap();
     assert_eq!(count, 1, "completed outputs must be counted as available");
@@ -160,7 +159,6 @@ async fn test_completed_outputs_still_selected() {
         basket.basket_id,
         spending_tx_id,
         50_000,
-        true,
     )
     .await
     .unwrap();
@@ -209,7 +207,6 @@ async fn test_confirmed_utxo_preferred_over_unconfirmed() {
         basket.basket_id,
         spending_tx_id,
         5000,
-        true,
     )
     .await
     .unwrap();
@@ -270,7 +267,6 @@ async fn test_unconfirmed_utxo_used_when_no_confirmed_available() {
         basket.basket_id,
         spending_tx_id,
         5000,
-        true,
     )
     .await
     .unwrap();
@@ -324,7 +320,6 @@ async fn test_confirmed_preferred_even_if_worse_amount_fit() {
         basket.basket_id,
         spending_tx_id,
         4500,
-        true,
     )
     .await
     .unwrap();
@@ -378,7 +373,6 @@ async fn test_fallback_to_unproven_when_proven_insufficient() {
         basket.basket_id,
         spending_tx_id,
         270_000,
-        true,
     )
     .await
     .unwrap();
@@ -520,7 +514,7 @@ mod sync_received {
         let mut conn = storage.pool().acquire().await.unwrap();
         for allow_received in [false, true] {
             let count =
-                count_change_inputs_under_rule(&mut conn, user_id, basket_id, true, allow_received)
+                count_change_inputs_under_rule(&mut conn, user_id, basket_id, allow_received)
                     .await
                     .unwrap();
             let mut reserved = PickReservation::new(std::sync::Arc::default());
@@ -530,7 +524,6 @@ mod sync_received {
                 basket_id,
                 0,
                 1000,
-                true,
                 &mut ChangePick::DryRun {
                     reserved: &mut reserved,
                     skip: &[],
@@ -728,10 +721,10 @@ mod managed_change_filters {
         for &(case, plant, eligible) in CASES {
             let (storage, user_id, basket_id, spender) = one_coin(case, plant).await;
             let mut conn = storage.writer().acquire().await.unwrap();
-            let count = count_change_inputs(&mut conn, user_id, basket_id, true)
+            let count = count_change_inputs(&mut conn, user_id, basket_id)
                 .await
                 .unwrap();
-            let picked = allocate_change_input(&mut conn, user_id, basket_id, spender, 1000, true)
+            let picked = allocate_change_input(&mut conn, user_id, basket_id, spender, 1000)
                 .await
                 .unwrap();
             assert_eq!(

@@ -47,44 +47,30 @@ fn change_outputs(created: &StorageCreateActionResult) -> usize {
         .count()
 }
 
-/// The delayed route may take a change coin not yet marked spendable
-/// (the allocation's `require_spendable` is `!is_delayed`, the reference's
-/// `excludeSending = !isDelayed`).
+/// Both routes spend only a change coin marked spendable: an action that
+/// accepts delayed broadcast is refused the unmarked coin as an immediate
+/// one is.
 #[tokio::test]
-async fn the_delayed_route_may_spend_a_change_coin_not_marked_spendable() {
-    let (storage, user_id) = funded_store().await;
-    unmark_change(&storage).await;
+async fn each_route_spends_only_a_change_coin_marked_spendable() {
+    for accepts_delayed in [false, true] {
+        let (storage, user_id) = funded_store().await;
+        unmark_change(&storage).await;
 
-    let created = create_action_internal(&storage, None, user_id, payment(Some(delayed(true))))
-        .await
-        .expect("a delayed action spends the unmarked change coin");
-    assert_eq!(
-        created.inputs.len(),
-        1,
-        "the unmarked coin is the one input"
-    );
+        let args = payment(Some(delayed(accepts_delayed)));
+        let refused = create_action_internal(&storage, None, user_id, args).await;
+        assert!(
+            matches!(refused, Err(Error::InsufficientFunds { .. })),
+            "the unmarked coin is never picked, delayed={accepts_delayed}: {refused:?}"
+        );
+    }
 }
 
-/// The immediate route spends only a change coin marked spendable.
-#[tokio::test]
-async fn the_immediate_route_spends_only_a_change_coin_marked_spendable() {
-    let (storage, user_id) = funded_store().await;
-    unmark_change(&storage).await;
-
-    let refused =
-        create_action_internal(&storage, None, user_id, payment(Some(delayed(false)))).await;
-    assert!(
-        matches!(refused, Err(Error::InsufficientFunds { .. })),
-        "the unmarked coin is never picked on the immediate route: {refused:?}"
-    );
-}
-
-/// The write-locked step counts the change coins the immediate route may
-/// spend, the spendable ones only, as the pre-check does: a coin not marked
+/// The write-locked step counts the change coins each route may spend, the
+/// spendable ones only, as the pre-check does: a coin not marked
 /// spendable never stands in for a change output the basket still wants.
 #[tokio::test]
 async fn the_step_counts_only_the_change_coins_its_route_may_spend() {
-    async fn made(with_unmarked: bool) -> usize {
+    async fn made(with_unmarked: bool, accepts_delayed: bool) -> usize {
         let (storage, user_id) = funded_store().await;
         sqlx::query("UPDATE output_baskets SET number_of_desired_utxos = 2")
             .execute(storage.writer())
@@ -99,18 +85,24 @@ async fn the_step_counts_only_the_change_coins_its_route_may_spend() {
                 .await
                 .unwrap();
         }
-        let created =
-            create_action_internal(&storage, None, user_id, payment(Some(delayed(false))))
-                .await
-                .unwrap();
+        let created = create_action_internal(
+            &storage,
+            None,
+            user_id,
+            payment(Some(delayed(accepts_delayed))),
+        )
+        .await
+        .unwrap();
         change_outputs(&created)
     }
 
-    assert_eq!(
-        made(true).await,
-        made(false).await,
-        "an unmarked coin changes nothing on the immediate route"
-    );
+    for accepts_delayed in [false, true] {
+        assert_eq!(
+            made(true, accepts_delayed).await,
+            made(false, accepts_delayed).await,
+            "an unmarked coin changes nothing, delayed={accepts_delayed}"
+        );
+    }
 }
 
 /// With no caller tracker, the step's assembly reads every stored proof

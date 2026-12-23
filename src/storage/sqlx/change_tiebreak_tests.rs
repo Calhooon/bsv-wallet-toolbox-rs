@@ -68,17 +68,10 @@ async fn pick_with(a_len: usize, b_len: usize, target: u64) -> (i64, i64, i64) {
     .await
     .unwrap();
     let mut conn = s.writer().acquire().await.unwrap();
-    allocate_change_input(
-        &mut conn,
-        user.user_id,
-        basket.basket_id,
-        spender,
-        target,
-        true,
-    )
-    .await
-    .unwrap()
-    .expect("a coin is picked");
+    allocate_change_input(&mut conn, user.user_id, basket.basket_id, spender, target)
+        .await
+        .unwrap()
+        .expect("a coin is picked");
     // The pick is the coin the allocation marked spent by the spender.
     let picked: i64 = sqlx::query_scalar("SELECT output_id FROM outputs WHERE spent_by = ?")
         .bind(spender)

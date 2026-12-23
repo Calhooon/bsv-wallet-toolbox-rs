@@ -486,7 +486,7 @@ impl OutputSync {
             .unwrap();
         let mut conn = self.target.writer().acquire().await.unwrap();
         let door = super::super::create_action::allocate_change_input(
-            &mut conn, user_id, basket, spender, 1, true,
+            &mut conn, user_id, basket, spender, 1,
         )
         .await
         .unwrap()
