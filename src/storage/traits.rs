@@ -62,12 +62,15 @@ impl TrxToken {
 /// Authentication identifier for storage operations.
 ///
 /// Every storage operation is performed in the context of an authenticated user.
+/// It is the pair one store gave: a store numbers its own users, so a number is
+/// that store's alone. `StorageSqlx` refuses (`Error::AuthenticationRequired`)
+/// a number whose `users` row does not carry the identity key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthId {
     /// The identity public key (hex) of the authenticated user.
     pub identity_key: String,
-    /// The user's ID in the storage system (populated after lookup).
+    /// The user's number in this storage, from its own `find_or_insert_user`.
     pub user_id: Option<i64>,
     /// Whether this user is the active user for the storage.
     pub is_active: Option<bool>,

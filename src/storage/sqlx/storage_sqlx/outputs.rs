@@ -1,7 +1,6 @@
 use super::list_outputs::{bind_all, push_page};
 use super::{
-    AuthId, Error, FindOutputsArgs, RelinquishOutputArgs, Result, Row, StorageSqlx, TableOutput,
-    Utc,
+    AuthId, FindOutputsArgs, RelinquishOutputArgs, Result, Row, StorageSqlx, TableOutput, Utc,
 };
 
 impl StorageSqlx {
@@ -159,7 +158,7 @@ impl StorageSqlx {
         auth: &AuthId,
         args: RelinquishOutputArgs,
     ) -> Result<i64> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
 
         let now = Utc::now();
 

@@ -184,6 +184,8 @@ impl StorageSqlx {
         // Clear cached settings
         let mut cached = lock_write(&self.settings)?;
         *cached = None;
+        // The next store in this file numbers its users afresh.
+        lock_write(&self.known_users)?.clear();
 
         Ok(())
     }

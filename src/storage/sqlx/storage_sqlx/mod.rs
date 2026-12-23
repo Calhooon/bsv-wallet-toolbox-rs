@@ -224,6 +224,8 @@ pub struct StorageSqlx {
     storage_identity_key: Arc<std::sync::RwLock<String>>,
     /// Storage name (set during migration).
     storage_name: Arc<std::sync::RwLock<String>>,
+    /// The identity key of each user number read so far (`user_id_of`).
+    known_users: Arc<std::sync::RwLock<HashMap<i64, String>>>,
     /// Optional ChainTracker for BEEF and proof verification.
     /// When set, create_action will verify BEEF merkle roots against the chain.
     /// When NOT set, no merkle proof is ever stored as proven (P0-1).
@@ -289,6 +291,7 @@ impl Clone for StorageSqlx {
             settings: Arc::clone(&self.settings),
             storage_identity_key: Arc::clone(&self.storage_identity_key),
             storage_name: Arc::clone(&self.storage_name),
+            known_users: Arc::clone(&self.known_users),
             chain_tracker: Arc::clone(&self.chain_tracker),
             services: Arc::clone(&self.services),
             active_transactions: Arc::clone(&self.active_transactions),
@@ -422,6 +425,7 @@ impl StorageSqlx {
             settings: Default::default(),
             storage_identity_key: Default::default(),
             storage_name: Default::default(),
+            known_users: Default::default(),
             chain_tracker: Default::default(),
             services: Default::default(),
             active_transactions: Default::default(),

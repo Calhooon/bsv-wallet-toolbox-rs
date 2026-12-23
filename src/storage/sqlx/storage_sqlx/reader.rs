@@ -42,7 +42,7 @@ impl WalletStorageReader for StorageSqlx {
         auth: &AuthId,
         args: FindCertificatesArgs,
     ) -> Result<Vec<TableCertificate>> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
         self.find_certificates_internal(user_id, &args).await
     }
 
@@ -51,12 +51,12 @@ impl WalletStorageReader for StorageSqlx {
         auth: &AuthId,
         args: FindOutputBasketsArgs,
     ) -> Result<Vec<TableOutputBasket>> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
         self.find_output_baskets_internal(user_id, &args).await
     }
 
     async fn find_outputs(&self, auth: &AuthId, args: FindOutputsArgs) -> Result<Vec<TableOutput>> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
         self.find_outputs_internal(user_id, &args).await
     }
 

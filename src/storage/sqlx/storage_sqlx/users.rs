@@ -1,4 +1,11 @@
-use super::{Result, Row, StorageSqlx, TableUser, Utc, WalletStorageReader};
+use super::{
+    lock_read, lock_write, AuthId, Error, Result, Row, StorageSqlx, TableUser, Utc,
+    WalletStorageReader,
+};
+
+/// The most users whose identity key is held in memory; past it the held ones
+/// are let go and read again as they are asked for.
+const KNOWN_USERS_LIMIT: usize = 10_000;
 
 /// The `users` row as the entity.
 fn user_of(row: &sqlx::sqlite::SqliteRow) -> TableUser {
@@ -102,6 +109,42 @@ impl StorageSqlx {
 }
 
 impl StorageSqlx {
+    /// The user number `auth` carries, answered only when this store's `users`
+    /// row of that number carries `auth`'s identity key. Every door that takes
+    /// an `AuthId` reads its user here. No number, a number no row has and a
+    /// number of another identity are one refusal, `AuthenticationRequired`.
+    ///
+    /// A number's identity never changes while the store stands, so a row once
+    /// read is held in memory (`destroy` lets go of them). A number no row has
+    /// is not held: a user inserted later is read then.
+    pub(super) async fn user_id_of(&self, auth: &AuthId) -> Result<i64> {
+        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let known = lock_read(&self.known_users)?
+            .get(&user_id)
+            .map(|identity_key| *identity_key == auth.identity_key);
+        let is_theirs = match known {
+            Some(is_theirs) => is_theirs,
+            None => {
+                let user = self
+                    .find_user_by_id(user_id)
+                    .await?
+                    .ok_or(Error::AuthenticationRequired)?;
+                let is_theirs = user.identity_key == auth.identity_key;
+                let mut held = lock_write(&self.known_users)?;
+                if held.len() >= KNOWN_USERS_LIMIT {
+                    held.clear();
+                }
+                held.insert(user_id, user.identity_key);
+                is_theirs
+            }
+        };
+        if is_theirs {
+            Ok(user_id)
+        } else {
+            Err(Error::AuthenticationRequired)
+        }
+    }
+
     pub(super) async fn find_or_insert_user_impl(
         &self,
         identity_key: &str,

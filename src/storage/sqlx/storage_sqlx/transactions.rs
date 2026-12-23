@@ -1,7 +1,7 @@
 use super::list_outputs::bind_all;
 use super::{
-    AbortActionArgs, AuthId, Duration, Error, ListActionsArgs, ListActionsResult, Result, Row,
-    StorageSqlx, Utc, WalletStorageWriter,
+    AbortActionArgs, AuthId, Duration, ListActionsArgs, ListActionsResult, Result, Row,
+    StorageSqlx, Utc,
 };
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
@@ -60,7 +60,7 @@ impl StorageSqlx {
             ActionStatus, Outpoint, QueryMode, WalletAction, WalletActionInput, WalletActionOutput,
         };
 
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
 
         // validateListActionsArgs (ts-stack@edf6e03 validationHelpers.ts
         // 1683-1714): validateArray's bound (105-114) on labels at 1691 (#309).
@@ -497,14 +497,14 @@ impl StorageSqlx {
         .fetch_all(self.pool())
         .await?;
 
-        // Abort each abandoned transaction via normal abort_action path
+        // Abort each abandoned transaction as abort_action does, for the row's
+        // own user: the number is the row's, no caller gave it.
         for (tx_id, user_id, reference) in &rows {
-            let auth = AuthId::with_user_id("admin", *user_id);
             let args = AbortActionArgs {
                 reference: reference.clone(),
             };
 
-            match self.abort_action(&auth, args).await {
+            match super::abort_action::abort_action_internal(self, *user_id, args).await {
                 Ok(_) => {
                     tracing::debug!("abort_abandoned: aborted transaction {}", tx_id);
                 }
