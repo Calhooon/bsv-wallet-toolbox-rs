@@ -451,7 +451,10 @@ outpoint only: for a script's question it is neither asked nor counted.
 transaction; one fault makes the absence unknown (`could_not_look`).
 `get_status_for_txids` is `unknown` only when every configured source
 answered that it does not know the transaction; one that holds it makes it
-`known`, and one that could not look makes it could-not-look.
+`known`, and one that could not look makes it could-not-look. With every
+source answering and none placing it, Arcade's orphan word makes it `orphan`:
+held, so nothing is retired or ended on it, and not on the network, so nothing
+is raised; an offer may be made.
 
 **The spender words (#96).** `is_utxo` binds, then proves (`spend_evidence`):
 a provider names the spender (WhatsOnChain's spent route, BananaBlocks' txo
