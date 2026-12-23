@@ -254,3 +254,53 @@ async fn a_manager_answers_for_its_active_store() {
         assert_eq!(internalized.load(Ordering::SeqCst), calls);
     }
 }
+
+/// After `set_active` a manager answers for the new active store: switched
+/// from a local store to one that is not, the wallet checks the BEEF itself.
+#[tokio::test]
+async fn a_manager_switched_to_a_store_that_is_not_local_leaves_the_check_to_the_wallet() {
+    for roots_valid in [false, true] {
+        let (root, sender) = (PrivateKey::random(), PrivateKey::random().public_key());
+        let identity = root.public_key().to_hex();
+        let internalized = Arc::new(AtomicUsize::new(0));
+        let inner = StorageSqlx::in_memory().await.unwrap();
+        let other_key = PrivateKey::random().public_key().to_hex();
+        inner.migrate("not-local", &other_key).await.unwrap();
+        inner.make_available().await.unwrap();
+        let local = store(&root).await;
+        // Both stores' rows name the local one, the active before the switch.
+        for s in [&local, &inner] {
+            let (user, _) = s.find_or_insert_user(&identity).await.unwrap();
+            s.update_user_active_storage(user.user_id, &identity)
+                .await
+                .unwrap();
+        }
+        let other = Forwarding {
+            inner,
+            internalized: internalized.clone(),
+        };
+        let manager =
+            WalletStorageManager::new(identity, Some(Arc::new(local)), Some(vec![Arc::new(other)]));
+        manager.make_available().await.unwrap();
+        let wallet = Wallet::new(Some(root.clone()), manager, mock(roots_valid))
+            .await
+            .unwrap();
+        assert!(wallet.storage().checks_received_beef_in_process().await);
+
+        wallet.storage().set_active(&other_key).await.unwrap();
+        assert!(!wallet.storage().checks_received_beef_in_process().await);
+        let answer = call(&wallet, whole(lock(&root, &sender)), &sender).await;
+        println!("switched, roots {roots_valid}: {answer:?}");
+        if roots_valid {
+            assert_eq!(answer, Ok(true));
+        } else {
+            assert!(answer.is_err_and(|e| e.contains("Invalid BEEF at byte ")));
+        }
+        // The new active accepts whatever reaches it: the refusal above is
+        // the wallet's, made before the store was called.
+        assert_eq!(
+            internalized.load(Ordering::SeqCst),
+            usize::from(roots_valid)
+        );
+    }
+}
