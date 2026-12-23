@@ -36,6 +36,12 @@ pub mod broadcast;
 )]
 pub(crate) mod beef_verification;
 
+// What a manager's drain says of the chunk it hands its writer. The drain
+// opens it; the writer's proof preflight, its reader, comes with #839's
+// proof door, hence the allow.
+#[allow(dead_code)]
+pub(crate) mod sync_scope;
+
 // SQLx storage (SQLite/MySQL)
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub mod sqlx;

@@ -75,6 +75,39 @@ impl ManagedStorage {
             user: None,
         }
     }
+
+    /// Whether the manager has opened this store: it answered
+    /// `make_available` and the wallet's user row, both held here.
+    fn is_open(&self) -> bool {
+        self.is_available && self.settings.is_some() && self.user.is_some()
+    }
+}
+
+/// Whether the active is enabled, the one answer of `is_active_enabled` and
+/// of `is_enabled` in `get_stores`: an active is held, its row names it, no
+/// store conflicts, every open store's row names it (a store pushed and not
+/// yet open holds no row and no role), and no `set_active` transition is in
+/// doubt.
+fn active_enabled(
+    stores: &[ManagedStorage],
+    active_index: Option<usize>,
+    conflicting: &[usize],
+    in_doubt: bool,
+) -> bool {
+    let Some(key) = active_index
+        .and_then(|idx| stores.get(idx))
+        .filter(|s| s.is_open())
+        .and_then(|s| s.settings.as_ref())
+        .map(|settings| &settings.storage_identity_key)
+    else {
+        return false;
+    };
+    !in_doubt
+        && conflicting.is_empty()
+        && stores
+            .iter()
+            .filter(|s| s.is_open())
+            .all(|s| s.user.as_ref().and_then(|u| u.active_storage.as_ref()) == Some(key))
 }
 
 /// Default lock acquisition timeout in seconds.
@@ -156,6 +189,22 @@ pub struct WalletStorageManager {
     /// Lock queue for storage provider operations.
     #[allow(dead_code)]
     provider_locks: LockQueue,
+
+    /// One `set_active` transition at a time; no other operation waits on it.
+    set_active_lock: tokio::sync::Mutex<()>,
+
+    /// One open (`make_available` past its answer when every store is
+    /// open) at a time: a second open waits for the one running and then
+    /// finds the stores it opened open. Never taken while a state lock is
+    /// held; taken under the transition lock when a `set_active` opens.
+    open_lock: tokio::sync::Mutex<()>,
+
+    /// Set before any call of a `set_active` transition that can write a
+    /// store's row, cleared when the transition completes or when the rows
+    /// have been read again after its error: while set, the rows the manager
+    /// holds may not be the stores' rows (a call dropped at an await, or a
+    /// store's panic), so the manager answers its active as not enabled.
+    rows_in_doubt: std::sync::atomic::AtomicBool,
 }
 
 const ENTITY_NAMES: [&str; 12] = [
@@ -193,13 +242,63 @@ fn entity_row_count(chunk: &SyncChunk, entity: &str) -> u32 {
     .unwrap_or(0)
 }
 
+/// Which `active_storage` a drained chunk's user row carries to the writer.
+enum UserActiveStorage {
+    /// The reader's: a push from the active store (backups, set_active).
+    FromReader,
+    /// The writer's own: merging state from a reader cannot change which
+    /// store the wallet treats as active (the reference's syncFromReader).
+    /// `None` (the manager holds no active for the writer's row) hands the
+    /// writer no user row: the writer's row of the user is left as it was.
+    Keep(Option<String>),
+}
+
+/// Whether two declared chains are one chain: this crate's stores and the
+/// reference's declare `main` (or `test`), a store of 0.13 `mainnet` (or
+/// `testnet`) (ts-stack 11faa7d16 `storage/sync/syncFailure.ts` 6); every
+/// other word is one chain with itself alone.
+fn same_chain(a: &str, b: &str) -> bool {
+    fn canonical(chain: &str) -> &str {
+        match chain {
+            "mainnet" => "main",
+            "testnet" => "test",
+            other => other,
+        }
+    }
+    canonical(a) == canonical(b)
+}
+
 async fn drain_sync_chunks(
     reader: Arc<dyn MonitorStorage>,
     writer: Arc<dyn MonitorStorage>,
     identity_key: &str,
+    user_active: UserActiveStorage,
 ) -> Result<(u32, u32)> {
     let reader_settings = reader.make_available().await?;
+    let drain = drain_chunks(reader, reader_settings, writer, identity_key, user_active);
+    crate::storage::sync_scope::scope(drain).await
+}
+
+async fn drain_chunks(
+    reader: Arc<dyn MonitorStorage>,
+    reader_settings: TableSettings,
+    writer: Arc<dyn MonitorStorage>,
+    identity_key: &str,
+    user_active: UserActiveStorage,
+) -> Result<(u32, u32)> {
     let writer_settings = writer.make_available().await?;
+    // Stores of one chain alone, before the writer's user or any chunk (the
+    // reference's assertSyncNetwork).
+    if !same_chain(&reader_settings.chain, &writer_settings.chain) {
+        return Err(Error::SyncError(
+            "Live sync requires matching declared network chains on both storage providers."
+                .to_string(),
+        ));
+    }
+    // A chunk never creates its user on the writer: the manager makes the
+    // writer's user before any chunk, as the reference's
+    // loadSyncRequest does with findOrInsertUser.
+    writer.find_or_insert_user(identity_key).await?;
 
     let mut offsets: Vec<SyncOffset> = ENTITY_NAMES
         .iter()
@@ -224,15 +323,46 @@ async fn drain_sync_chunks(
             offsets: offsets.clone(),
         };
 
-        let chunk = reader.get_sync_chunk(args.clone()).await?;
+        let mut chunk = reader.get_sync_chunk(args.clone()).await?;
+        // A sync writes into the writer's user row only an active the
+        // manager itself holds. While it holds none (a row it could not
+        // read) the chunk goes with no user row: neither an empty active
+        // nor the reader's reaches the writer, and every other row of the
+        // chunk is merged as before.
+        match &user_active {
+            UserActiveStorage::Keep(Some(local)) => {
+                if let Some(user) = chunk.user.as_mut() {
+                    user.active_storage = Some(local.clone());
+                }
+            }
+            UserActiveStorage::Keep(None) => chunk.user = None,
+            UserActiveStorage::FromReader => {}
+        }
 
+        let mut carried = 0u32;
         for off in offsets.iter_mut() {
-            off.offset += entity_row_count(&chunk, &off.name);
+            let rows = entity_row_count(&chunk, &off.name);
+            off.offset += rows;
+            carried += rows;
         }
 
         let result = writer
             .process_sync_chunk_mapped(args, chunk, &mut sync_map)
             .await?;
+        // A failure the writer returns is read ahead of its counts and its
+        // `done` (the reference's throwSyncResultError).
+        if let Some(error) = result.error {
+            return Err(Error::SyncError(error));
+        }
+        // An unfinished answer must advance the offsets: a chunk that carried
+        // no row cannot be followed by another (the reference's
+        // assertSyncProgress).
+        if !result.done && carried == 0 {
+            return Err(Error::InvalidOperation(
+                "Sync provider reported an unfinished page without advancing its durable checkpoint."
+                    .to_string(),
+            ));
+        }
         inserts += result.inserts;
         updates += result.updates;
 
@@ -285,6 +415,9 @@ impl WalletStorageManager {
             writer_locks: Arc::new(tokio::sync::Semaphore::new(1)),
             sync_locks: Arc::new(tokio::sync::Semaphore::new(1)),
             provider_locks: Arc::new(tokio::sync::Semaphore::new(1)),
+            set_active_lock: tokio::sync::Mutex::new(()),
+            open_lock: tokio::sync::Mutex::new(()),
+            rows_in_doubt: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -306,24 +439,84 @@ impl WalletStorageManager {
     /// 1. An active storage is selected
     /// 2. Its storageIdentityKey matches the user's activeStorage selection
     /// 3. There are no conflicting actives
+    /// 4. Every store's row of the wallet's user, as the manager holds it,
+    ///    names it (a `set_active` that failed part way leaves them apart)
+    /// 5. No `set_active` transition has begun to write without completing
+    ///    or reading every store's row again (a call dropped at an await)
     pub async fn is_active_enabled(&self) -> bool {
+        let stores = self.stores.read().await;
         let active_index = self.active_index.read().await;
         let conflicting = self.conflicting_indices.read().await;
-        let stores = self.stores.read().await;
+        active_enabled(&stores, *active_index, &conflicting, self.rows_in_doubt())
+    }
 
-        if let Some(idx) = *active_index {
-            if let Some(store) = stores.get(idx) {
-                if let (Some(settings), Some(user)) = (&store.settings, &store.user) {
-                    return user
-                        .active_storage
-                        .as_ref()
-                        .map(|a| a == &settings.storage_identity_key)
-                        .unwrap_or(false)
-                        && conflicting.is_empty();
-                }
+    fn rows_in_doubt(&self) -> bool {
+        self.rows_in_doubt.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set_rows_in_doubt(&self, in_doubt: bool) {
+        self.rows_in_doubt
+            .store(in_doubt, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The stores that are open (`ManagedStorage::is_open`), each with its
+    /// index, copied out under the stores read lock: a store pushed by
+    /// `add_wallet_storage_provider` and not yet opened is not one of the
+    /// manager's stores for a transition, and its open calls it alone.
+    async fn open_storages(&self) -> Vec<(usize, Arc<dyn MonitorStorage>)> {
+        self.stores
+            .read()
+            .await
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_open())
+            .map(|(i, s)| (i, s.storage.clone()))
+            .collect()
+    }
+
+    /// Reads each open store's row of the wallet's user again into the
+    /// manager's cached rows: a sync may have moved a backup's row since the
+    /// manager read it.
+    async fn refresh_user_rows(&self) -> Result<()> {
+        let identity_key = self.auth_id.read().await.identity_key.clone();
+        let storages = self.open_storages().await;
+        let mut users = Vec::with_capacity(storages.len());
+        for (i, storage) in &storages {
+            users.push((*i, storage.find_or_insert_user(&identity_key).await?.0));
+        }
+        let mut stores = self.stores.write().await;
+        for (i, user) in users {
+            if let Some(store) = stores.get_mut(i) {
+                store.user = Some(user);
             }
         }
-        false
+        Ok(())
+    }
+
+    /// Whether every open store's cached row of the wallet's user names `key`.
+    async fn every_row_names(&self, key: &str) -> bool {
+        self.stores
+            .read()
+            .await
+            .iter()
+            .filter(|s| s.is_open())
+            .all(|s| s.user.as_ref().and_then(|u| u.active_storage.as_deref()) == Some(key))
+    }
+
+    /// The active's settings when the manager is available and every store
+    /// has been opened: `make_available` then calls no store.
+    async fn opened_settings(&self) -> Option<TableSettings> {
+        if !*self.is_available.read().await {
+            return None;
+        }
+        let stores = self.stores.read().await;
+        let active_idx = self.active_index.read().await;
+        if !stores.iter().all(ManagedStorage::is_open) {
+            return None;
+        }
+        (*active_idx)
+            .and_then(|idx| stores.get(idx))
+            .and_then(|store| store.settings.clone())
     }
 
     /// Initializes and makes the storage available.
@@ -337,98 +530,175 @@ impl WalletStorageManager {
     ///
     /// The settings from the active storage.
     pub async fn make_available(&self) -> Result<TableSettings> {
-        // Check if already available
-        if *self.is_available.read().await {
-            let stores = self.stores.read().await;
-            let active_idx = self.active_index.read().await;
-            if let Some(idx) = *active_idx {
-                if let Some(store) = stores.get(idx) {
-                    if let Some(settings) = &store.settings {
-                        return Ok(settings.clone());
-                    }
-                }
-            }
+        if let Some(settings) = self.opened_settings().await {
+            return Ok(settings);
+        }
+        // One open at a time: the open lock is held across the stores'
+        // calls (no state lock is), so a second open waits here and then
+        // finds every store the open ahead of it opened open.
+        let _open = self.open_lock.lock().await;
+        self.open_locked().await
+    }
+
+    /// The open's body, called with the open lock held (`make_available`):
+    /// answers at once when
+    /// every store is open, else opens the stores still to open.
+    async fn open_locked(&self) -> Result<TableSettings> {
+        if let Some(settings) = self.opened_settings().await {
+            return Ok(settings);
         }
 
-        // Reset state
-        *self.active_index.write().await = None;
-        *self.backup_indices.write().await = Vec::new();
-        *self.conflicting_indices.write().await = Vec::new();
-
-        let mut stores = self.stores.write().await;
-        // Read identity key upfront and release the read lock immediately,
-        // because we need a write lock on auth_id later (line ~364).
+        // No role is reset here: the roles change only through the
+        // partition at the open's end, from the rows it read, so every call
+        // meanwhile answers on the roles the manager had (none before its
+        // earliest open). Stores are only ever appended, so the indices held
+        // stay valid while a store is pushed.
         let identity_key = self.auth_id.read().await.identity_key.clone();
+        // The stores to initialize, copied out: no state lock is held while
+        // a store answers.
+        let pending: Vec<(usize, Arc<dyn MonitorStorage>)> = {
+            let stores = self.stores.read().await;
+            if stores.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "Must add at least one storage provider".to_string(),
+                ));
+            }
+            stores
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_open())
+                .map(|(i, s)| (i, s.storage.clone()))
+                .collect()
+        };
 
-        if stores.is_empty() {
-            return Err(Error::InvalidArgument(
-                "Must add at least one storage provider".to_string(),
-            ));
-        }
-
-        // Initialize all stores and find/create user
-        for store in stores.iter_mut() {
-            if !store.is_available || store.settings.is_none() || store.user.is_none() {
-                let settings = store.storage.make_available().await?;
-                let (user, _) = store.storage.find_or_insert_user(&identity_key).await?;
-                store.settings = Some(settings);
-                store.user = Some(user);
-                store.is_available = true;
+        // Initialize each store and find/create its user; the answers of the
+        // stores that answered are written even when a later store fails.
+        let mut answered = Vec::with_capacity(pending.len());
+        let mut outcome = Ok(());
+        for (i, storage) in pending {
+            let settings = match storage.make_available().await {
+                Ok(settings) => settings,
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            };
+            match storage.find_or_insert_user(&identity_key).await {
+                Ok((user, _)) => answered.push((i, storage, settings, user)),
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
             }
         }
+        {
+            // Stores are only ever appended, so an index names the store it
+            // was copied from while that store is the one at the index.
+            let mut stores = self.stores.write().await;
+            for (i, storage, settings, user) in answered {
+                if let Some(store) = stores
+                    .get_mut(i)
+                    .filter(|s| Arc::ptr_eq(&s.storage, &storage))
+                {
+                    store.settings = Some(settings);
+                    store.user = Some(user);
+                    store.is_available = true;
+                }
+            }
+        }
+        outcome?;
+        self.partition().await
+    }
 
-        // Partition stores into active, backups, and conflicting
-        let mut active_idx: Option<usize> = None;
-        let mut backups_temp: Vec<usize> = Vec::new();
+    /// Partitions the stores into active, backups and conflicting from the
+    /// rows of the wallet's user the manager holds, and answers the active's
+    /// settings: at open (`make_available`), after a completed `set_active`
+    /// transition, and after the rows are read again following its error
+    /// when every store was read and every row names one store.
+    ///
+    /// All or nothing against a dropped or panicking call: everything it
+    /// writes is computed under the stores read lock; then, that lock still
+    /// held, it takes, in this order, `active_index`, `backup_indices`,
+    /// `conflicting_indices`, `auth_id` and `is_available` (each for write)
+    /// and writes every field, `cached_settings` last, with no await between
+    /// its writes. A call dropped while it waits on a lock has changed none
+    /// of the manager's fields; once it holds them all it has no await left.
+    /// It holds the stores read lock from its read of the rows through its
+    /// last write: a cached row is written only under the stores write
+    /// lock, so no row moves between a partition's read and its writes, and
+    /// a partition that read older rows cannot write after one that read
+    /// newer. It cannot wait on itself: no caller holds a state lock when it
+    /// calls (`make_available` releases the stores before, `set_active` and
+    /// the transition hold only the transition lock), it takes the stores
+    /// ahead of the five as every other taker does, and a writer queued on
+    /// the stores holds no other state lock while it waits.
+    ///
+    /// The manager's locks, in their one order: the transition lock
+    /// (`set_active_lock`, one `set_active` at a time), then the queues'
+    /// permits (reader, then writer, then sync: `run_as_*`, a transition's
+    /// backup syncs included), then the open lock (`open_lock`, one open of
+    /// the stores at a time, taken by `make_available` only while the
+    /// manager is not available or a store is not yet open), then the state
+    /// locks. The transition lock, the permits and the open lock are held
+    /// across store calls, by design; none is ever taken while a state lock
+    /// is held, an open takes no permit and never the transition lock, and
+    /// an open changes the roles only through this partition. A state lock (`stores`, `active_index`, `backup_indices`,
+    /// `conflicting_indices`, `auth_id`, `is_available`, `services`) is held
+    /// only to copy out what a function needs (the stores it will call,
+    /// cloned; the indices; the auth) or to write the manager's own fields:
+    /// never across a store's call, and never across a call that takes one
+    /// of the manager's locks again. A taker of two state locks takes
+    /// `stores` ahead of the five above and these in the order above
+    /// (`is_active_enabled`, `get_stores`, `get_settings`, `get_active`,
+    /// `get_backup_stores`, `get_conflicting_stores`, `make_available`'s
+    /// answer when available, this function), and while it holds one awaits nothing but the next in that
+    /// order. So every holder of a state lock releases it without waiting on
+    /// a store or on a holder of an earlier lock in that order, a writer
+    /// queued on a lock included.
+    async fn partition(&self) -> Result<TableSettings> {
+        let stores = self.stores.read().await;
+        // Only the stores the manager has opened: a store pushed by
+        // `add_wallet_storage_provider` whose open has not ended is not yet
+        // one of the stores the partition answers for.
+        let open: Vec<(usize, &TableUser, &TableSettings)> = stores
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match (s.is_available, &s.user, &s.settings) {
+                (true, Some(user), Some(settings)) => Some((i, user, settings)),
+                _ => None,
+            })
+            .collect();
+        let names_itself = |user: &TableUser, settings: &TableSettings| {
+            user.active_storage.as_ref() == Some(&settings.storage_identity_key)
+        };
 
-        for (i, store) in stores.iter().enumerate() {
-            if active_idx.is_none() {
-                // First store becomes default active
-                active_idx = Some(i);
-            } else {
-                let user_active = store.user.as_ref().unwrap().active_storage.clone();
-                let store_identity = store
-                    .settings
-                    .as_ref()
-                    .unwrap()
-                    .storage_identity_key
-                    .clone();
-
-                // Check if this store's user record selects it as active
-                if user_active.as_ref() == Some(&store_identity) {
-                    // Check if current active is not enabled
-                    let current_active = &stores[active_idx.unwrap()];
-                    let current_settings = current_active.settings.as_ref().unwrap();
-                    let current_user = current_active.user.as_ref().unwrap();
-
-                    if current_user.active_storage.as_ref()
-                        != Some(&current_settings.storage_identity_key)
+        // Partition stores into active, backups, and conflicting: the
+        // store ahead in the order is the default active; a later store
+        // whose row names it becomes the active while the current one's
+        // row does not name the current one.
+        let mut active: Option<(usize, &TableUser, &TableSettings)> = None;
+        let mut backups_temp: Vec<(usize, &TableUser)> = Vec::new();
+        for &(i, user, settings) in &open {
+            match active {
+                None => active = Some((i, user, settings)),
+                Some((current, current_user, current_settings)) => {
+                    if names_itself(user, settings) && !names_itself(current_user, current_settings)
                     {
-                        // Swap: this store should be active
-                        backups_temp.push(active_idx.unwrap());
-                        active_idx = Some(i);
-                        continue;
+                        backups_temp.push((current, current_user));
+                        active = Some((i, user, settings));
+                    } else {
+                        backups_temp.push((i, user));
                     }
                 }
-                backups_temp.push(i);
             }
         }
 
         // Now partition backups into actual backups and conflicting
         let mut backups: Vec<usize> = Vec::new();
         let mut conflicting: Vec<usize> = Vec::new();
-
-        if let Some(active) = active_idx {
-            let active_storage_identity = stores[active]
-                .settings
-                .as_ref()
-                .unwrap()
-                .storage_identity_key
-                .clone();
-
-            for idx in backups_temp {
-                let user_active = stores[idx].user.as_ref().unwrap().active_storage.clone();
-                if user_active.as_ref() != Some(&active_storage_identity) {
+        if let Some((_, _, active_settings)) = active {
+            for (idx, user) in backups_temp {
+                if user.active_storage.as_ref() != Some(&active_settings.storage_identity_key) {
                     conflicting.push(idx);
                 } else {
                     backups.push(idx);
@@ -436,36 +706,37 @@ impl WalletStorageManager {
             }
         }
 
-        // Update state
-        drop(stores);
-        *self.active_index.write().await = active_idx;
-        *self.backup_indices.write().await = backups;
-        *self.conflicting_indices.write().await = conflicting;
+        let active_idx = active.map(|(idx, _, _)| idx);
+        let active = active.map(|(_, user, settings)| {
+            let is_active = names_itself(user, settings) && conflicting.is_empty();
+            (user.user_id, is_active, settings.clone())
+        });
 
-        // Update auth_id with user info
-        let stores = self.stores.read().await;
-        if let Some(idx) = active_idx {
-            let user = stores[idx].user.as_ref().unwrap();
-            let mut auth = self.auth_id.write().await;
-            auth.user_id = Some(user.user_id);
-            auth.is_active = Some(
-                user.active_storage.as_ref()
-                    == Some(&stores[idx].settings.as_ref().unwrap().storage_identity_key)
-                    && self.conflicting_indices.read().await.is_empty(),
-            );
+        // Every lock, in the order above, the stores still held; then every
+        // write, no await.
+        let mut active_index = self.active_index.write().await;
+        let mut backup_indices = self.backup_indices.write().await;
+        let mut conflicting_indices = self.conflicting_indices.write().await;
+        let mut auth = self.auth_id.write().await;
+        let mut is_available = self.is_available.write().await;
+        *active_index = active_idx;
+        *backup_indices = backups;
+        *conflicting_indices = conflicting;
+        if let Some((user_id, is_active, _)) = &active {
+            auth.user_id = Some(*user_id);
+            auth.is_active = Some(*is_active);
         }
-
-        *self.is_available.write().await = true;
+        *is_available = true;
 
         // Return active settings and update cached_settings for sync access
-        if let Some(idx) = active_idx {
-            let settings = stores[idx].settings.clone().unwrap();
-            if let Ok(mut guard) = lock_write(&self.cached_settings) {
-                *guard = Some(settings.clone());
+        match active {
+            Some((_, _, settings)) => {
+                if let Ok(mut guard) = lock_write(&self.cached_settings) {
+                    *guard = Some(settings.clone());
+                }
+                Ok(settings)
             }
-            Ok(settings)
-        } else {
-            Err(Error::StorageNotAvailable)
+            None => Err(Error::StorageNotAvailable),
         }
     }
 
@@ -488,8 +759,8 @@ impl WalletStorageManager {
 
     /// Gets a reference to the active storage provider.
     async fn get_active(&self) -> Result<Arc<dyn MonitorStorage>> {
-        let active_idx = self.active_index.read().await;
         let stores = self.stores.read().await;
+        let active_idx = self.active_index.read().await;
 
         if let Some(idx) = *active_idx {
             if *self.is_available.read().await {
@@ -583,9 +854,15 @@ impl WalletStorageManager {
 
     /// Sets the wallet services for all storage providers.
     pub async fn set_services(&self, services: Arc<dyn WalletServices>) {
-        let stores = self.stores.read().await;
-        for store in stores.iter() {
-            store.storage.set_services(services.clone());
+        let storages: Vec<_> = self
+            .stores
+            .read()
+            .await
+            .iter()
+            .map(|s| s.storage.clone())
+            .collect();
+        for storage in storages {
+            storage.set_services(services.clone());
         }
         // Update sync-accessible cache for WalletStorageReader::get_services()
         if let Ok(mut guard) = lock_write(&self.services_sync) {
@@ -610,15 +887,19 @@ impl WalletStorageManager {
     ) -> Result<()> {
         provider.make_available().await?;
 
-        if let Some(services) = self.services.read().await.as_ref() {
-            provider.set_services(services.clone());
+        let services = self.services.read().await.clone();
+        if let Some(services) = services {
+            provider.set_services(services);
         }
 
+        // The store is pushed not open: it holds no role until the open
+        // below ends with a partition that takes it in. The manager stays
+        // available on the roles it had meanwhile, and after an open that
+        // fails, which the next open (`make_available`) tries again.
         self.stores
             .write()
             .await
             .push(ManagedStorage::new(provider));
-        *self.is_available.write().await = false;
 
         self.make_available().await?;
         Ok(())
@@ -630,6 +911,12 @@ impl WalletStorageManager {
         let active_idx = self.active_index.read().await;
         let backup_indices = self.backup_indices.read().await;
         let conflicting_indices = self.conflicting_indices.read().await;
+        let enabled = active_enabled(
+            &stores,
+            *active_idx,
+            &conflicting_indices,
+            self.rows_in_doubt(),
+        );
 
         let mut result = Vec::new();
 
@@ -638,16 +925,7 @@ impl WalletStorageManager {
             let is_backup = backup_indices.contains(&i);
             let is_conflicting = conflicting_indices.contains(&i);
 
-            let is_enabled = if is_active {
-                if let (Some(settings), Some(user)) = (&store.settings, &store.user) {
-                    user.active_storage.as_ref() == Some(&settings.storage_identity_key)
-                        && conflicting_indices.is_empty()
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+            let is_enabled = is_active && enabled;
 
             result.push(WalletStorageInfo {
                 is_active,
@@ -724,19 +1002,35 @@ impl WalletStorageManager {
             .collect()
     }
 
+    /// The manager's sync entries serve its own identity alone, as the
+    /// reference's StorageSyncReader and syncToWriter refuse another
+    /// identity: every entry that takes an identity calls this before anything else.
+    async fn check_sync_identity(&self, identity_key: &str) -> Result<()> {
+        if identity_key != self.auth_id.read().await.identity_key {
+            return Err(Error::AccessDenied("Identity key mismatch".to_string()));
+        }
+        Ok(())
+    }
+
+    /// The active store's user row's `active_storage`, as this manager holds it.
+    async fn active_user_active_storage(&self) -> Option<String> {
+        let idx = (*self.active_index.read().await)?;
+        let stores = self.stores.read().await;
+        stores.get(idx)?.user.as_ref()?.active_storage.clone()
+    }
+
     /// Synchronizes from a reader storage to the active storage.
     pub async fn sync_from_reader(
         &self,
         identity_key: &str,
         reader: Arc<dyn MonitorStorage>,
     ) -> Result<SyncResult> {
-        let auth = self.get_auth(false).await?;
-        if identity_key != auth.identity_key {
-            return Err(Error::AccessDenied("Identity key mismatch".to_string()));
-        }
+        self.check_sync_identity(identity_key).await?;
+        self.get_auth(false).await?;
 
         let reader_settings = reader.make_available().await?;
         let mut log = String::new();
+        let local_active = self.active_user_active_storage().await;
 
         self.run_as_sync(|active| async move {
             let writer_settings = active.get_settings();
@@ -745,8 +1039,13 @@ impl WalletStorageManager {
                 reader_settings.storage_name, writer_settings.storage_name
             ));
 
-            let (inserts, updates) =
-                drain_sync_chunks(reader.clone(), active, identity_key).await?;
+            let (inserts, updates) = drain_sync_chunks(
+                reader.clone(),
+                active,
+                identity_key,
+                UserActiveStorage::Keep(local_active),
+            )
+            .await?;
 
             log.push_str(&format!(
                 "syncFromReader complete: {} inserts, {} updates\n",
@@ -768,19 +1067,34 @@ impl WalletStorageManager {
         let mut log = String::new();
 
         let backup_indices = self.backup_indices.read().await.clone();
-        let stores = self.stores.read().await;
+        // The backups, copied out: each sync takes the manager's locks
+        // again (`run_as_sync`, `get_active`), so none is held across it.
+        let backups: Vec<Arc<dyn MonitorStorage>> = {
+            let stores = self.stores.read().await;
+            backup_indices
+                .iter()
+                .filter_map(|&idx| stores.get(idx).map(|s| s.storage.clone()))
+                .collect()
+        };
 
         log.push_str(&format!(
             "BACKUP CURRENT ACTIVE TO {} STORES\n",
             backup_indices.len()
         ));
 
-        for idx in backup_indices {
-            if let Some(backup) = stores.get(idx) {
-                let sync_result = self
-                    .sync_to_writer(&auth.identity_key, backup.storage.clone())
-                    .await?;
-                log.push_str(&sync_result.log);
+        // A `set_active` from another task can run between two of these
+        // syncs: each backup is synced only while it is still one of the
+        // manager's stores and not its active, as read under the sync lock.
+        for backup in backups {
+            match self
+                .sync_to_writer_unless_active(&auth.identity_key, backup.clone())
+                .await?
+            {
+                Some(sync_result) => log.push_str(&sync_result.log),
+                None => log.push_str(&format!(
+                    "syncToWriter passes over {}: no longer a backup\n",
+                    backup.storage_name()
+                )),
             }
         }
 
@@ -793,35 +1107,102 @@ impl WalletStorageManager {
         identity_key: &str,
         writer: Arc<dyn MonitorStorage>,
     ) -> Result<SyncResult> {
+        self.sync_to_writer_from_active(identity_key, writer, false)
+            .await
+            .and_then(|synced| synced.ok_or(Error::StorageNotAvailable))
+    }
+
+    /// `sync_to_writer` for a backup: `None` (no sync) when the writer is
+    /// the manager's active, or no longer one of its stores, once the sync
+    /// lock is held.
+    async fn sync_to_writer_unless_active(
+        &self,
+        identity_key: &str,
+        writer: Arc<dyn MonitorStorage>,
+    ) -> Result<Option<SyncResult>> {
+        self.sync_to_writer_from_active(identity_key, writer, true)
+            .await
+    }
+
+    async fn sync_to_writer_from_active(
+        &self,
+        identity_key: &str,
+        writer: Arc<dyn MonitorStorage>,
+        backups_only: bool,
+    ) -> Result<Option<SyncResult>> {
+        self.check_sync_identity(identity_key).await?;
         let writer_settings = writer.make_available().await?;
         let mut log = String::new();
 
         self.run_as_sync(|active| async move {
+            if backups_only {
+                let managed = self
+                    .stores
+                    .read()
+                    .await
+                    .iter()
+                    .any(|s| Arc::ptr_eq(&s.storage, &writer));
+                if !managed || Arc::ptr_eq(&active, &writer) {
+                    return Ok(None);
+                }
+            }
             let reader_settings = active.get_settings();
             log.push_str(&format!(
                 "syncToWriter from {} to {}\n",
                 reader_settings.storage_name, writer_settings.storage_name
             ));
 
-            let (inserts, updates) =
-                drain_sync_chunks(active, writer.clone(), identity_key).await?;
+            let (inserts, updates) = drain_sync_chunks(
+                active,
+                writer.clone(),
+                identity_key,
+                UserActiveStorage::FromReader,
+            )
+            .await?;
 
             log.push_str(&format!(
                 "syncToWriter complete: {} inserts, {} updates\n",
                 inserts, updates
             ));
 
-            Ok(SyncResult {
+            Ok(Some(SyncResult {
                 inserts,
                 updates,
                 log,
-            })
+            }))
         })
         .await
     }
 
     /// Sets a new active storage from among the current stores.
+    ///
+    /// One transition at a time: a second call waits for the one running, on a
+    /// lock no other operation of the manager takes. The call answers
+    /// unchanged only when the store is the manager's active and every
+    /// store's row of the wallet's user, read again from the store, names
+    /// it; otherwise it backs up the active and writes the store's key to
+    /// every store whose row does not name it. A transition that fails part
+    /// way leaves the manager available on the active it had: the stores
+    /// whose call succeeded already name the new active, in their rows and
+    /// in the manager's cached rows, so while the rows disagree the manager
+    /// does not answer its active as enabled, and a retry of the call, or a
+    /// call back to the old active, runs the transition again. After an
+    /// error the manager reads every store's row again (a store may have
+    /// written its row and lost its answer); the row of a store that cannot
+    /// be read is held as naming no active until a later call reads it.
+    /// A call dropped once its transition has begun (a host's timeout), or
+    /// one whose store panics, leaves the manager answering not enabled
+    /// until a later call completes or reads every store's row again.
     pub async fn set_active(&self, storage_identity_key: &str) -> Result<String> {
+        let _transition = self.set_active_lock.lock().await;
+        // A call dropped or panicking once its transition had begun left the
+        // mark set; what it left of the manager's fields is not trusted.
+        let in_doubt_at_entry = self.rows_in_doubt();
+        // A manager not yet available is opened (the open lock, then the
+        // stores). An available one is not: no open changes its roles but
+        // through a partition, so the no-op is decided over the open stores
+        // without waiting for an add's open, and a store pushed meanwhile
+        // is not open and is not read.
         if !*self.is_available.read().await {
             self.make_available().await?;
         }
@@ -843,37 +1224,169 @@ impl WalletStorageManager {
                 ))
             })?;
 
-        let current_active = self.get_active_store().await?;
+        drop(stores);
 
-        // If already active and enabled, no-op
-        if storage_identity_key == current_active && self.is_active_enabled().await {
+        // The no-op is decided from the stores' rows, read again, and not
+        // from the manager's own view of its active alone.
+        self.refresh_user_rows().await?;
+        let current_active = self.get_active_store().await?;
+        if storage_identity_key == current_active
+            && self.every_row_names(storage_identity_key).await
+        {
+            // Every row names the active: a partition over those rows keeps
+            // it and answers it as enabled. With the mark set at entry the
+            // partition runs whatever the manager's fields say, so they are
+            // rebuilt from the rows just read before the mark is cleared.
+            if in_doubt_at_entry || !self.auth_id.read().await.is_active.unwrap_or(false) {
+                self.partition().await?;
+            }
+            // Every row was read back and names the active: nothing a
+            // dropped transition left is in doubt.
+            self.set_rows_in_doubt(false);
             return Ok(format!("setActive to {} unchanged\n", storage_identity_key));
         }
 
-        drop(stores);
+        // From here a store's row may be written (the backups' syncs carry
+        // the active's row): until the transition completes, or the rows are
+        // read again after its error, the manager answers not enabled. A
+        // call dropped at any await below, or a store's panic, leaves the
+        // mark set; the lock above is released with the dropped future.
+        self.set_rows_in_doubt(true);
+        let outcome = self.set_active_transition(storage_identity_key).await;
+        if outcome.is_err() {
+            // A store may have written its row and then failed to answer
+            // (a storage client whose reply was lost): no cached row is
+            // trusted after an error inside the transition. When every
+            // store was read and every row names one store, the manager is
+            // partitioned from those rows as at open: that store is its
+            // active (the target, when the switch in fact completed and one
+            // answer was lost; the old active, when nothing was written).
+            // Otherwise it stays on the active it had, not enabled. The
+            // condition that every store was read cannot by itself decide
+            // the outcome: the row of a store that cannot be read is held as
+            // naming no active, so `rows_name_one_store` is already false
+            // then. It is kept as a safety net, should that hold ever change.
+            if self.reread_user_rows_after_error().await && self.rows_name_one_store().await {
+                // The partition reads no store; it fails only without an
+                // active, which a manager with stores always has.
+                let _ = self.partition().await;
+            }
+        }
+        self.set_rows_in_doubt(false);
+        outcome
+    }
 
+    /// Reads each store's row of the wallet's user again into the manager's
+    /// cached rows, store by store; the row of a store that cannot be read
+    /// is held as naming no active, so the manager does not answer its
+    /// active as enabled until a later call reads it. Answers whether every
+    /// store was read.
+    async fn reread_user_rows_after_error(&self) -> bool {
+        let identity_key = self.auth_id.read().await.identity_key.clone();
+        let storages = self.open_storages().await;
+        let mut users = Vec::with_capacity(storages.len());
+        for (i, storage) in &storages {
+            users.push((*i, storage.find_or_insert_user(&identity_key).await.ok()));
+        }
+        let every_read = users.iter().all(|(_, user)| user.is_some());
+        let mut stores = self.stores.write().await;
+        for (i, user) in users {
+            let Some(store) = stores.get_mut(i) else {
+                continue;
+            };
+            match user {
+                Some((user, _)) => store.user = Some(user),
+                None => {
+                    if let Some(user) = store.user.as_mut() {
+                        user.active_storage = None;
+                    }
+                }
+            }
+        }
+        every_read
+    }
+
+    /// Whether every open store's held row names one store, and that store
+    /// is one of the manager's open stores.
+    async fn rows_name_one_store(&self) -> bool {
+        let stores = self.stores.read().await;
+        let Some(key) = stores
+            .iter()
+            .find(|s| s.is_open())
+            .and_then(|s| s.user.as_ref())
+            .and_then(|u| u.active_storage.clone())
+        else {
+            return false;
+        };
+        let managed = stores.iter().filter(|s| s.is_open()).any(|s| {
+            s.settings
+                .as_ref()
+                .is_some_and(|t| t.storage_identity_key == key)
+        });
+        drop(stores);
+        managed && self.every_row_names(&key).await
+    }
+
+    async fn set_active_transition(&self, storage_identity_key: &str) -> Result<String> {
         let mut log = format!("setActive to {}\n", storage_identity_key);
 
         // Update backups first, then switch active
         log.push_str("BACKUP CURRENT ACTIVE STATE THEN SET NEW ACTIVE\n");
         log.push_str(&self.update_backups().await?);
+        // The backups' rows as the backup left them.
+        self.refresh_user_rows().await?;
 
-        // Update user records in all stores
-        let auth = self.get_auth(false).await?;
-        let stores = self.stores.read().await;
-
-        for store in stores.iter() {
-            store
-                .storage
-                .set_active(&auth, storage_identity_key)
-                .await?;
+        // Update the user record of every store whose row does not name the
+        // new active, each by that store's own row of the wallet's user:
+        // stores number their users independently. Each store and its
+        // cached row are copied out under the stores read lock, which is
+        // released before any store answers; the cached rows of the stores
+        // whose call succeeded are written after, under the write lock, as
+        // the reference's setActive sets each store's cached row (the
+        // re-partition below reads them). Only the open stores: a store
+        // being added is opened by its own open, which `set_active` neither
+        // calls nor waits for, so the auth is the manager's own, made at the
+        // call's entry.
+        let auth = self.auth_id.read().await.clone();
+        let calls: Vec<(usize, Arc<dyn MonitorStorage>, Option<TableUser>)> = self
+            .stores
+            .read()
+            .await
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_open())
+            .map(|(i, s)| (i, s.storage.clone(), s.user.clone()))
+            .collect();
+        let mut done = Vec::with_capacity(calls.len());
+        let mut outcome = Ok(());
+        for (i, storage, row) in calls {
+            let Some(user) = row else {
+                outcome = Err(Error::StorageNotAvailable);
+                break;
+            };
+            if user.active_storage.as_deref() == Some(storage_identity_key) {
+                continue;
+            }
+            let store_auth = AuthId::with_user_id(&auth.identity_key, user.user_id);
+            if let Err(e) = storage.set_active(&store_auth, storage_identity_key).await {
+                outcome = Err(e);
+                break;
+            }
+            done.push(i);
         }
 
+        let mut stores = self.stores.write().await;
+        for i in done {
+            if let Some(user) = stores.get_mut(i).and_then(|s| s.user.as_mut()) {
+                user.active_storage = Some(storage_identity_key.to_string());
+            }
+        }
         drop(stores);
+        outcome?;
 
-        // Re-partition
-        *self.is_available.write().await = false;
-        self.make_available().await?;
+        // Re-partition from the rows held: every store's row now names the
+        // new active.
+        self.partition().await?;
 
         Ok(log)
     }
@@ -997,9 +1510,15 @@ impl WalletStorageWriter for WalletStorageManager {
 
     async fn destroy(&self) -> Result<()> {
         // Destroy all stores
-        let stores = self.stores.read().await;
-        for store in stores.iter() {
-            store.storage.destroy().await?;
+        let storages: Vec<_> = self
+            .stores
+            .read()
+            .await
+            .iter()
+            .map(|s| s.storage.clone())
+            .collect();
+        for storage in storages {
+            storage.destroy().await?;
         }
         Ok(())
     }
@@ -1203,6 +1722,7 @@ impl WalletStorageSync for WalletStorageManager {
         storage_identity_key: &str,
         storage_name: &str,
     ) -> Result<(TableSyncState, bool)> {
+        self.check_sync_identity(&auth.identity_key).await?;
         self.run_as_sync(|active| async move {
             active
                 .find_or_insert_sync_state(auth, storage_identity_key, storage_name)
@@ -1216,6 +1736,7 @@ impl WalletStorageSync for WalletStorageManager {
         auth: &AuthId,
         new_active_storage_identity_key: &str,
     ) -> Result<i64> {
+        self.check_sync_identity(&auth.identity_key).await?;
         self.run_as_sync(|active| async move {
             active
                 .set_active(auth, new_active_storage_identity_key)
@@ -1225,6 +1746,7 @@ impl WalletStorageSync for WalletStorageManager {
     }
 
     async fn get_sync_chunk(&self, args: RequestSyncChunkArgs) -> Result<SyncChunk> {
+        self.check_sync_identity(&args.identity_key).await?;
         self.run_as_sync(|active| async move { active.get_sync_chunk(args).await })
             .await
     }
@@ -1234,6 +1756,7 @@ impl WalletStorageSync for WalletStorageManager {
         args: RequestSyncChunkArgs,
         chunk: SyncChunk,
     ) -> Result<ProcessSyncChunkResult> {
+        self.check_sync_identity(&args.identity_key).await?;
         self.run_as_sync(|active| async move { active.process_sync_chunk(args, chunk).await })
             .await
     }
@@ -1284,9 +1807,14 @@ impl WalletStorageProvider for WalletStorageManager {
     fn set_services(&self, services: Arc<dyn WalletServices>) {
         // Use blocking write since this trait method is sync
         // Note: This may block if the lock is held by an async task
-        let stores_guard = self.stores.blocking_read();
-        for store in stores_guard.iter() {
-            store.storage.set_services(services.clone());
+        let storages: Vec<_> = self
+            .stores
+            .blocking_read()
+            .iter()
+            .map(|s| s.storage.clone())
+            .collect();
+        for storage in storages {
+            storage.set_services(services.clone());
         }
         // Update sync-accessible cache for WalletStorageReader::get_services()
         if let Ok(mut guard) = lock_write(&self.services_sync) {
@@ -1537,3 +2065,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "sqlite"))]
+#[path = "storage_manager_partition_tests.rs"]
+mod partition_tests;
