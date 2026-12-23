@@ -209,23 +209,26 @@ async fn keep_request_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Resul
 
 /// The end of a demotion: a request that reads `unmined` names its cause;
 /// with none, beside a live row, nobody took the transaction and the request
-/// is made one to send.
+/// is made one to send. Nor does one stay past its post, `completed` say, on
+/// a word nothing bears out.
 async fn rest_request_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     cause: Option<&UnminedCause>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    let word: Option<String> =
+        sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
+            .bind(txid)
+            .fetch_optional(&mut *conn)
+            .await?;
     if let Some(cause) = cause {
-        let word: Option<String> =
-            sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
-                .bind(txid)
-                .fetch_optional(&mut *conn)
-                .await?;
         if word.as_deref() == Some("unmined") {
             super::super::abort_recovery::note_request_on(conn, txid, cause.note(now)).await?;
         }
-    } else if live_rows_on(&mut *conn, txid).await? > 0 {
+    } else if word.as_deref().is_some_and(is_past_the_post)
+        || live_rows_on(&mut *conn, txid).await? > 0
+    {
         let input_beef: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT input_beef FROM transactions WHERE txid = ? AND input_beef IS NOT NULL LIMIT 1",
         )
@@ -360,7 +363,9 @@ pub(in crate::storage::sqlx) fn is_past_the_post(word: &str) -> bool {
     matches!(word, "unmined" | "callback" | "unconfirmed" | "completed")
 }
 
-/// The request of `txid` made to serve a row of it that needs it asked:
+/// The request of `txid` made to serve a row of it that needs it asked. Where
+/// transactions of more than one user name the txid it is written by the one
+/// rule of a shared request (`shared_request`). Else:
 /// `unsent`, for the monitor to send, `unmined` where a take is on record.
 /// Left as it is: one on its way or `completed`; one past its post beside a
 /// row that reads so too; and one ended (`invalid`, `doubleSpend`) with a
@@ -374,7 +379,11 @@ pub(in crate::storage::sqlx) async fn serve_request_on(
     input_beef: Option<&[u8]>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
+    use super::super::shared_request::{is_shared_on, settle_shared_request_on};
     use super::super::word_scope::{word_evidence_on, WordEvidence};
+    if is_shared_on(&mut *conn, txid).await? {
+        return settle_shared_request_on(conn, txid, input_beef, now).await;
+    }
     let word: Option<String> =
         sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
             .bind(txid)

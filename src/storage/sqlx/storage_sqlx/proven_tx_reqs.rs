@@ -1,6 +1,7 @@
 use super::super::abort_recovery::note_request_on;
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
+use super::super::shared_request::{is_shared_on, settle_shared_request_on};
 use super::super::unmined_cause::{row_read_on, UnminedCause};
 use super::list_outputs::{bind_all, push_page};
 use super::{
@@ -223,7 +224,9 @@ impl StorageSqlx {
     ///    held proof row's (with neither, none is created), the row's word
     ///    noted as what it rests on (`unmined_cause`) — "broadcast
     ///    externally, awaiting a proof", the same status the nosend-merge
-    ///    path uses for an externally-broadcast tx. From here the ordinary
+    ///    path uses for an externally-broadcast tx. One that transactions of
+    ///    more than one user name is written by the rule of a shared request
+    ///    instead (`shared_request`). From here the ordinary
     ///    triage → fetch → [`StorageSqlx::ingest_merkle_proof`] flow owns
     ///    it: a mined tx gets its BUMP and the link on a later pass; a tx
     ///    the chain never saw is triaged `missing` every pass, exactly as
@@ -350,7 +353,9 @@ impl StorageSqlx {
             .execute(&mut *wtx)
             .await?
             .rows_affected();
-            if asks > 0 {
+            if asks > 0 && is_shared_on(&mut wtx, &txid).await? {
+                settle_shared_request_on(&mut wtx, &txid, None, now).await?;
+            } else if asks > 0 {
                 if let Some(word) = row_read_on(&mut wtx, &txid).await? {
                     let note = UnminedCause::RowRead(word).note(now);
                     note_request_on(&mut wtx, &txid, note).await?;
@@ -386,6 +391,7 @@ impl StorageSqlx {
             // `txid` is UNIQUE on proven_tx_reqs, so OR IGNORE makes the
             // adoption atomic against any concurrent creator (a req that
             // appeared since the SELECT keeps its own owner/status).
+            let mut wtx = self.write_tx().await?;
             let created = sqlx::query(
                 r#"
                 INSERT OR IGNORE INTO proven_tx_reqs
@@ -402,9 +408,13 @@ impl StorageSqlx {
             .bind(now)
             .bind(transaction_id)
             .bind(&word)
-            .execute(&mut *self.writer_conn().await?)
+            .execute(&mut *wtx)
             .await?
             .rows_affected();
+            if created > 0 && is_shared_on(&mut wtx, &txid).await? {
+                settle_shared_request_on(&mut wtx, &txid, None, now).await?;
+            }
+            commit(wtx).await?;
             if created > 0 {
                 out.reqs_created += 1;
                 tracing::debug!(

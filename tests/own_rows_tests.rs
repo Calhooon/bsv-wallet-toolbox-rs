@@ -308,8 +308,9 @@ async fn signed_with_the_held_coins(readable: bool) {
 }
 
 /// Processing a transaction another user's live row already names keeps the
-/// request's word and unites the ids it notifies; the caller's row reads
-/// what the request says.
+/// request's word (one being sent is one to send) and unites the ids it
+/// notifies; the caller's row reads what the request says. A request past its
+/// post has the store's own ground: a take on record, or a checked proof.
 #[tokio::test]
 async fn processing_a_shared_txid_unites_the_request() {
     for (word, b_word) in [
@@ -326,13 +327,32 @@ async fn processing_a_shared_txid_unites_the_request() {
             let theirs = f.tx(f.b, &t, b_word, "b-received", false).await;
             f.out(f.b, theirs, &t.0, 1_000, true, None).await;
             f.req(&t, word, &[theirs], 0).await;
+            let ground = match word {
+                "unmined" | "callback" => {
+                    "INSERT INTO broadcast_seen (txid, provider, status) \
+                     VALUES (?, 'an-instance', 'accepted')"
+                }
+                "completed" => {
+                    f.proven(&t, 900).await;
+                    "INSERT INTO proof_root_checks (txid, height, merkle_root) \
+                     SELECT txid, height, merkle_root FROM proven_txs WHERE txid = ?"
+                }
+                _ => "DELETE FROM broadcast_seen WHERE txid = ?",
+            };
+            let ground = ::sqlx::query(ground).bind(&t.0);
+            ground.execute(f.store.writer()).await.unwrap();
             let before = f.of_b().await;
             let answer = f.process(&made.reference, &t, no_send, delayed).await;
             let answer = answer.unwrap().send_with_results.unwrap();
             assert_eq!(f.of_b().await, before, "{case}");
+            let kept = match word {
+                "sending" => "unsent",
+                "callback" => "unmined",
+                word => word,
+            };
             assert_eq!(
                 f.request(&t.0).await,
-                (word.into(), 0, vec![theirs, ours]),
+                (kept.into(), 0, vec![theirs, ours]),
                 "{case}"
             );
             let sent = matches!(word, "unmined" | "callback" | "completed");

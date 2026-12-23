@@ -2890,15 +2890,15 @@ mod tests {
             .unwrap();
     }
 
-    /// The merge into a taken 'nosend' transaction moves the caller's row alone: a
-    /// request another user's live row has under way keeps its word, and one
-    /// reading 'nosend' only goes on to 'unmined'.
+    /// The merge into a taken `nosend` transaction moves the caller's row alone. A
+    /// take is on record, so the request they share asks for the proof whatever
+    /// it read: here no checked proof bears out a `completed` one.
     #[tokio::test]
     async fn test_merge_nosend_beside_another_users_row() {
         for (theirs, request, after) in [
-            ("sending", "unsent", "unsent"),
+            ("sending", "unsent", "unmined"),
             ("unproven", "unmined", "unmined"),
-            ("completed", "completed", "completed"),
+            ("completed", "completed", "unmined"),
             ("nosend", "nosend", "unmined"),
         ] {
             let storage = create_test_storage().await;

@@ -1,6 +1,6 @@
 //! A sync chunk on a store that holds two users writes its own user's rows.
 //! The request and the proof of a txid another user's transaction names are
-//! the store's: the chunk leaves them, and joins its user's transactions to
+//! the store's to write, and the chunk's user's transactions are joined to
 //! the request's `notify`. The other user's transaction is sent, proven and
 //! completed by the monitor as if no chunk had come.
 #![cfg(all(feature = "sqlite", feature = "remote"))]
