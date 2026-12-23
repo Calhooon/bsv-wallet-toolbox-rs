@@ -1563,8 +1563,9 @@ enum ProofLink {
     Held(Option<i64>),
     /// No proof this store can hold for the row: it names a proof row and
     /// none of its txid is held (the door refused it, or it was never sent),
-    /// or its own bytes are exactly 64 long, which no path proves (BRC-237,
-    /// `crate::proof_leaf`). The row is written without a link and without
+    /// or its transaction is exactly 64 bytes long, which no path proves
+    /// (BRC-237, `crate::proof_leaf`), by its own bytes or, where the row
+    /// carries none, by the copy this store holds. The row is written without a link and without
     /// a word that says completed.
     NotHeld,
 }
@@ -1581,6 +1582,13 @@ async fn held_proof_link(
 ) -> Result<ProofLink> {
     if raw_tx.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
         return Ok(ProofLink::NotHeld);
+    }
+    if let Some(txid) = txid {
+        let mut conn = storage.pool().acquire().await?;
+        let copy = super::storage_sqlx::hashing_copy_on(&mut conn, txid, raw_tx).await?;
+        if copy.is_some_and(|copy| !crate::proof_leaf::path_can_prove(&copy.raw_tx)) {
+            return Ok(ProofLink::NotHeld);
+        }
     }
     if !named {
         return Ok(ProofLink::Held(None));
