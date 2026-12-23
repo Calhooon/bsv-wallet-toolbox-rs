@@ -2315,6 +2315,24 @@ impl MonitorStorage for WalletStorageManager {
         self.run_as_writer(|active| async move { active.release_task_lock(&tn, &iid).await })
             .await
     }
+
+    async fn ingest_push_proof(
+        &self,
+        txid: &str,
+        merkle_path: &[u8],
+        block_height: u32,
+        block_hash: &str,
+    ) -> Result<Option<crate::storage::ProofIngestOutcome>> {
+        let txid = txid.to_string();
+        let merkle_path = merkle_path.to_vec();
+        let block_hash = block_hash.to_string();
+        self.run_as_writer(|active| async move {
+            active
+                .ingest_push_proof(&txid, &merkle_path, block_height, &block_hash)
+                .await
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
