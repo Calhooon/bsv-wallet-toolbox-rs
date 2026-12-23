@@ -9,6 +9,29 @@
 - Identity discovery drops an overlay output whose `txid` names a transaction other than the one its BEEF holds as the output's (the Atomic subject, else the last), as the reference does: the output's certificate is not answered, and the rest of the answer is read as before. The `txid` is compared in lower case, so the subject's txid in upper case keeps the output; an empty `txid`, or a text that is no txid, drops it; an output with no `txid` is read as before.
 - A transaction that serializes to exactly 64 bytes is never taken as proven by a merkle path (BRC-237), at every place this crate judges a path itself, as `bsv-rs` reads such an entry in a BEEF. It is unproven, never failed for its length, and judged as any unproven transaction is. The store writes no proof row for it, moves none it holds, and takes none it holds as a checked proof; a transaction is judged to be that long only by a copy whose bytes hash to its txid, and a proof row is written with that copy where one is held. The proof task asks no source for its request, which keeps its status with one history note (`pathProvesNothing`, why `sixtyFourByteTransaction`). It is no evidence against another transaction and no proven spender (`SpentHint`, not `Spent`), and it rides a bundle this crate builds (`createAction`'s, a post's, the double-spend review's, `get_beef`'s) with no path, in the first with its parents. Two calls are refused by name, with nothing of it stored or posted: `internalizeAction` of such a subject, whether its BEEF claims a merkle path for it or not, `Validation error: a transaction of exactly 64 bytes cannot be received: a merkle path can never complete it`, and `createAction` or `signAction` whose signed transaction is that long, `Validation error: a transaction of exactly 64 bytes cannot be created: a merkle path can never complete it` (the action is aborted and its inputs released; one more byte in an output's script makes it one a path can prove). The sync door stores a peer's proof row only when its path proves its own bytes with its root, and takes the rest of the chunk; a transaction or request that names a proof row is linked to the one this store holds for its txid, and with none held, or of exactly 64 bytes, a `completed` one is stored `unproven` (a request `unmined`) for the proof task to ask. The proof task completes a row from a proof row already held only where this store has checked that proof, as the stable line does; beside an unchecked one the row's request asks for the proof. A transaction whose bytes this store does not hold is judged by its proof's checked root alone, as the stable line judges it: its request completes it, a row without bytes and without a request is given none, and the bytes are asked of no service. An `unproven` row with no request beside a proof row this store never checked is the status review's: it checks that proof's root and, confirmed, links and completes the row, as the stable line does. A `completed` request that names no proof row, or one whose path is another transaction's, beside a row that is not completed, asks again. The per-user `review_status` completes a row only beside a proof this store checked, so on a host with no monitor and no tracker a row whose synced proof was never checked stays `unproven`, its coins spendable as an unproven row's are. Rows a store already holds are not rewritten when it opens: a `completed` transaction and a proof row an earlier version stored for one of 64 bytes stay through the reviews and the proof task (a newer copy of the row synced from a peer is stored `unproven`), and a bundle built over it carries it with no path and its parents, which the store must hold.
 - Every outward request of the crate has a connect time, a total time and a bound on the answer it reads: the chain providers (WhatsOnChain, Bitails, BananaBlocks, ARC, Arcade V2, the block header service, Chaintracks and its explorer header fallback), the fiat rates and the storage client's unauthenticated JSON-RPC. One client in `services/providers/http_client.rs` sets them for every door; an answer past its door's bound stops being read there and is a network fault of that call, as a timeout is, never an invalid answer and never "not found". The Arcade event stream keeps no total time and caps a line, and a frame's data, instead; past it that connection ends and the task reconnects. No honest answer changes, and the redirect policy and proxy reading are unchanged.
+- Six answers of the 0.13.10 release that this line lacked:
+  - `createAction` picks as change, and counts when it sizes the change,
+    only a coin the store holds as spendable, whether or not the action
+    accepts delayed broadcast.
+  - The unfail task opens an output of a transaction it recovers only when a
+    provider answers it unspent, its row records no spender, and no
+    transaction the store holds that is not failed spends it. An output
+    withheld only because the bytes of another transaction are not held is
+    recorded as an `outputWithheld` monitor event, which no purge deletes,
+    and tried again at later passes.
+  - An `unfail` request the task finds no proof of goes back to `invalid`
+    only if it still reads `unfail`: a word written while the service was
+    asked stands.
+  - `find_or_insert_user` answers every simultaneous call for one new
+    identity with the same row: one call is told the user is new, and that
+    call writes the default basket. A call could answer a unique-constraint
+    error.
+  - `signAction`'s failure text says the coins were released only when its
+    own abort answered. After an abort that found the store busy or erred it
+    says that instead.
+  - The migration `007_transactions_updated_at`, an index, is in the list. It
+    runs at the next open of a store that lacks the index, so that one open
+    writes, and answers busy if another process holds the store.
 
 ### Hosts
 

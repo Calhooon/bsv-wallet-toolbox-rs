@@ -265,7 +265,7 @@ retained site in `wallet.rs` (line numbers as of beta.3):
 | `create_action_at`, BEEF parse/encode (1829, 1840) | Parsing stored ancestry or encoding the wallet's result failed. |
 | Key-linkage methods (2015, 2019, 2056) | A key returned by the SDK failed to parse. |
 | `sign_action`, sequence patch (2185) | The wallet's cached transaction could not be patched after the caller input was validated. |
-| `sign_action`, signing/processing (2218, 2284) | Local signing or processing failed; compensation text is retained. A processing refusal `Error::SpendRefused` (#450) is not wrapped: it keeps its class, `InvalidParameter`, and the action is not aborted. |
+| `sign_action`, signing/processing (2218, 2284) | Local signing or processing failed; the text says the coins were released only when the door's own abort answered (`release_after_failure`), and otherwise what the abort answered. A processing refusal `Error::SpendRefused` (#450) is not wrapped: it keeps its class, `InvalidParameter`, and the action is not aborted. |
 | `sign_action`, broadcast preparation (2379) | Cached ancestry could not produce the wallet's broadcast bytes. |
 | `sign_action`, txid decode (2415) | The signed transaction's own txid failed to decode. |
 | `sign_action`, BEEF parse/encode (2433, 2443) | Parsing cached ancestry or encoding the wallet's result failed. |
