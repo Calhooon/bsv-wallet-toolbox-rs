@@ -105,3 +105,70 @@ async fn post_beef_restores_trimmed_ancestor_in_brc62_order() {
 async fn post_beef_restores_missing_ancestor_in_brc62_order() {
     assert_restored_ancestor_order(false).await;
 }
+
+/// The posted bytes name no path on an ancestor of exactly 64 bytes, though
+/// the ancestors restored after the prune bring a path that carries it; its
+/// 65-byte twin keeps the path.
+#[tokio::test]
+async fn the_post_names_no_path_on_a_64_byte_ancestor() {
+    for (len, proven) in [(64, false), (65, true)] {
+        let s = StorageSqlx::in_memory().await.unwrap();
+        s.migrate("post-sixty-four", "test-key").await.unwrap();
+        s.set_services(Arc::new(MockWalletServices::new()));
+        // One block: the grandparent and the short parent that spends it.
+        let grand = raw_spending(&"11".repeat(32));
+        let grand_txid = compute_txid(&grand);
+        let mut parent = crate::proof_leaf::tx_of_len(len, 0);
+        let mut spent = hex::decode(&grand_txid).unwrap();
+        spent.reverse();
+        parent[5..37].copy_from_slice(&spent);
+        let parent_txid = compute_txid(&parent);
+        let path = MerklePath::new(
+            PROOF_HEIGHT,
+            vec![vec![
+                MerklePathLeaf::new_txid(0, crate::tid(&grand_txid)),
+                MerklePathLeaf::new_txid(1, crate::tid(&parent_txid)),
+            ]],
+        )
+        .unwrap();
+        let root = path
+            .compute_root(Some(crate::tid(&grand_txid)))
+            .unwrap()
+            .to_string();
+        sqlx::query(
+            "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, \
+             raw_tx, created_at, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&grand_txid)
+        .bind(PROOF_HEIGHT)
+        .bind("00".repeat(32))
+        .bind(root)
+        .bind(path.to_binary().unwrap())
+        .bind(&grand)
+        .bind(Utc::now())
+        .bind(Utc::now())
+        .execute(s.writer())
+        .await
+        .unwrap();
+        // The stored bundle holds the parent alone: the grandparent is
+        // restored after the prune, with the path that carries both.
+        let mut input_beef = Beef::new();
+        input_beef.merge_raw_tx(parent, None).unwrap();
+        let child = raw_spending(&parent_txid);
+        let post = StoredPost {
+            txid: compute_txid(&child),
+            transaction_id: None,
+            request_id: None,
+            status: "sending",
+            raw_tx: Some(child),
+            input_beef: Some(input_beef.to_binary().unwrap()),
+        };
+        let bytes = stored_post_beef(&s, &[post]).await.unwrap();
+        let posted = Beef::from_binary(&bytes).unwrap();
+        let entry = posted.find_txid(crate::tid(&parent_txid)).unwrap();
+        let named = entry.bump_index_as_written();
+        println!("B5 post, {len} bytes: names a path {named:?}");
+        assert_eq!(named.is_some(), proven, "{len} bytes");
+        assert!(posted.find_txid(crate::tid(&grand_txid)).is_some());
+    }
+}

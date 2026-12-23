@@ -349,6 +349,9 @@ impl StorageSqlx {
                     );
                 }
 
+                // Last, after every merge, and where the fallback's
+                // compaction ended early (BRC-237).
+                crate::proof_leaf::unlink_unprovable(&mut beef);
                 match beef.to_binary() {
                     Ok(bytes) => bytes,
                     Err(e) => {

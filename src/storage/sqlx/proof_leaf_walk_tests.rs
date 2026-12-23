@@ -229,3 +229,99 @@ async fn compaction_takes_a_written_path_off_a_64_byte_entry() {
         assert_eq!(named, proven, "{len} bytes");
     }
 }
+
+/// A held proof row of a transaction of exactly 64 bytes does not hide that
+/// its row reads `failed`: the walk refuses the lineage by name, as with no
+/// proof row. Its 65-byte twin's proof outranks the word, as before; so does
+/// a row of the txid that is not failed.
+#[tokio::test]
+async fn a_64_byte_proof_row_does_not_hide_a_failed_row() {
+    for (len, words, refused) in [
+        (64, &["failed"][..], true),
+        (64, &["failed", "unproven"][..], false),
+        (65, &["failed"][..], false),
+    ] {
+        let (s, child, _, raw) = store(len).await;
+        for (i, word) in words.iter().enumerate() {
+            let (user, _) = s.find_or_insert_user(&format!("02{i:064}")).await.unwrap();
+            sqlx::query(
+                "INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) \
+                 VALUES (?,?,?,1,0,1,0,'a witness',?,?,datetime('now'),datetime('now'))",
+            )
+            .bind(user.user_id)
+            .bind(word)
+            .bind(format!("ref-{i}"))
+            .bind(&child)
+            .bind(&raw)
+            .execute(s.writer())
+            .await
+            .unwrap();
+        }
+        let tracker = MockChainTracker::always_valid(1_000_000);
+        let mut conn = s.pool().acquire().await.unwrap();
+        let walked = beef_bfs_walk(
+            &mut conn,
+            Some(s.writer()),
+            &mut Beef::new(),
+            &mut vec![(child.clone(), 0usize)],
+            &mut HashSet::new(),
+            None,
+            Some(&tracker as &dyn ChainTracker),
+        )
+        .await;
+        println!("B6, {len} bytes, rows {words:?}: {walked:?}");
+        let named = matches!(&walked, Err(crate::Error::FailedAncestor { txid }) if *txid == child);
+        assert_eq!(named, refused, "{len} bytes, rows {words:?}");
+        assert_eq!(walked.is_err(), refused, "{len} bytes, rows {words:?}");
+    }
+}
+
+/// The end of the compaction: a proof merged for one entry of a block names
+/// no path on a 64-byte entry of the same block that the path carries.
+#[tokio::test]
+async fn compaction_ends_with_no_path_on_a_64_byte_entry_a_merge_names() {
+    for (len, proven) in [(64, false), (65, true)] {
+        let s = StorageSqlx::in_memory().await.unwrap();
+        s.migrate("proof-leaf-walk", &"0".repeat(64)).await.unwrap();
+        s.make_available().await.unwrap();
+        let (entry, sibling) = (tx_of_len(len, 0x46), tx_of_len(100, 0x47));
+        let (entry_txid, sibling_txid) = (txid_of(&entry), txid_of(&sibling));
+        proof_row(&s, &sibling, HEIGHT).await;
+        let path = path_of_two(&entry_txid, &sibling_txid);
+        sqlx::query("UPDATE proven_txs SET merkle_path = ?")
+            .bind(path.to_binary().unwrap())
+            .execute(s.writer())
+            .await
+            .unwrap();
+        let tracker = MockChainTracker::always_valid(1_000_000);
+        let mut beef = Beef::new();
+        beef.merge_raw_tx(entry, None).unwrap();
+        beef.merge_raw_tx(sibling, None).unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        compact_stored_beef(
+            &mut conn,
+            Some(s.writer()),
+            &mut beef,
+            Some(&tracker as &dyn ChainTracker),
+        )
+        .await
+        .unwrap();
+        let bytes = beef.to_binary().unwrap();
+        assert!(names_a_path(&bytes, &sibling_txid), "the sibling is proven");
+        let named = names_a_path(&bytes, &entry_txid);
+        println!("B5 compaction, {len} bytes: names a path {named}");
+        assert_eq!(named, proven, "{len} bytes");
+    }
+}
+
+/// The path of a block of two transactions, both flagged.
+fn path_of_two(first: &str, second: &str) -> MerklePath {
+    MerklePath::new(
+        HEIGHT,
+        vec![vec![
+            bsv_rs::transaction::MerklePathLeaf::new_txid(0, tid(first)),
+            bsv_rs::transaction::MerklePathLeaf::new_txid(1, tid(second)),
+        ]],
+    )
+    .unwrap()
+}

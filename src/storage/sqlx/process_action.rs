@@ -809,6 +809,9 @@ async fn stored_post_beef(storage: &StorageSqlx, posts: &[StoredPost]) -> Result
     if beef.txs().iter().all(|tx| !tx.is_txid_only()) {
         beef.version = bsv_rs::transaction::BEEF_V1;
     }
+    // Last, after every merge: a merge names a path on an entry no path
+    // proves (BRC-237).
+    crate::proof_leaf::unlink_unprovable(&mut beef);
     Ok(beef.to_binary()?)
 }
 
