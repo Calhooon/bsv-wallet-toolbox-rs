@@ -144,7 +144,7 @@ impl StorageSqlx {
         use bsv_rs::wallet::CertificateResult;
         use indexmap::IndexMap;
 
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
 
         // validateListCertificatesArgs (ts-stack@edf6e03 validationHelpers.ts
         // 1189-1211): validateArray's bound (105-114) on certifiers at 1195,
@@ -312,7 +312,7 @@ impl StorageSqlx {
         auth: &AuthId,
         certificate: TableCertificate,
     ) -> Result<i64> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
 
         // Verify the certificate belongs to this user
         if certificate.user_id != user_id {
@@ -350,7 +350,7 @@ impl StorageSqlx {
         auth: &AuthId,
         field: TableCertificateField,
     ) -> Result<i64> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
 
         // Verify the field belongs to this user
         if field.user_id != user_id {
@@ -386,7 +386,7 @@ impl StorageSqlx {
         certificate: TableCertificate,
         fields: Vec<TableCertificateField>,
     ) -> Result<i64> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
         if certificate.user_id != user_id {
             return Err(Error::AccessDenied(
                 "Certificate user_id does not match auth".to_string(),
@@ -455,7 +455,7 @@ impl StorageSqlx {
         auth: &AuthId,
         args: RelinquishCertificateArgs,
     ) -> Result<i64> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
         let mut tx = self.write_tx().await?;
         // ts-stack@edf6e03 StorageProvider.ts:1356-1369 includes deleted rows in verifyOne.
         let certificate_ids: Vec<i64> = sqlx::query_scalar(

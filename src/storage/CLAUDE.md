@@ -150,7 +150,7 @@ impl AuthId {
 }
 ```
 
-Every storage operation requires an `AuthId` to identify the authenticated user.
+Every storage operation requires an `AuthId` to identify the authenticated user. It is the pair one store gave (`find_or_insert_user`, or the manager's `get_auth`); `StorageSqlx` refuses any other pair with `AuthenticationRequired`.
 
 ### Storage Info
 
@@ -376,8 +376,9 @@ pub enum ProvenTxReqStatus {
 ```rust
 use bsv_wallet_toolbox::storage::{AuthId, FindOutputsArgs, WalletStorageReader};
 
-// Create auth for user
-let auth = AuthId::new("02abc123...");
+// The pair the store gives for the user
+let (user, _) = storage.find_or_insert_user("02abc123...").await?;
+let auth = AuthId::with_user_id(&user.identity_key, user.user_id);
 
 // Find spendable outputs
 let args = FindOutputsArgs {

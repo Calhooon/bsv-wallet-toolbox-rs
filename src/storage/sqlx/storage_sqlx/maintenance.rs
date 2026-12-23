@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use super::stale_proofs::may_be_taken;
 use super::{
-    commit, AuthId, Error, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
+    commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
     WalletStorageReader,
 };
 
@@ -90,7 +90,7 @@ impl StorageSqlx {
         auth: &AuthId,
         aged_limit: chrono::DateTime<chrono::Utc>,
     ) -> Result<ReviewStatusResult> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
         let mut log = String::new();
 
         // 1. Find aged proven_tx_reqs that may need attention
@@ -232,7 +232,7 @@ impl StorageSqlx {
         auth: &AuthId,
         params: PurgeParams,
     ) -> Result<PurgeResults> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
         let mut count = 0u32;
         let mut log = String::new();
 

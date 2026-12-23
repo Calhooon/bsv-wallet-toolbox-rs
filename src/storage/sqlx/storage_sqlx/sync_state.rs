@@ -1,6 +1,6 @@
 use super::{
-    async_trait, AuthId, Error, ProcessSyncChunkResult, RequestSyncChunkArgs, Result, Row,
-    StorageSqlx, SyncChunk, TableSyncState, Utc, WalletStorageSync,
+    async_trait, AuthId, ProcessSyncChunkResult, RequestSyncChunkArgs, Result, Row, StorageSqlx,
+    SyncChunk, TableSyncState, Utc, WalletStorageSync,
 };
 
 impl StorageSqlx {
@@ -102,7 +102,7 @@ impl WalletStorageSync for StorageSqlx {
         storage_identity_key: &str,
         storage_name: &str,
     ) -> Result<(TableSyncState, bool)> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
 
         self.find_or_insert_sync_state_internal(user_id, storage_identity_key, storage_name)
             .await
@@ -113,7 +113,7 @@ impl WalletStorageSync for StorageSqlx {
         auth: &AuthId,
         new_active_storage_identity_key: &str,
     ) -> Result<i64> {
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
 
         self.update_user_active_storage(user_id, new_active_storage_identity_key)
             .await?;

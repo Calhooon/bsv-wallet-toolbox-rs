@@ -1,6 +1,6 @@
 use super::{
-    beef_bfs_walk, prune_beef_to_roots, AuthId, Beef, Error, HashSet, ListOutputsArgs,
-    ListOutputsResult, Paged, Result, Row, StorageSqlx,
+    beef_bfs_walk, prune_beef_to_roots, AuthId, Beef, HashSet, ListOutputsArgs, ListOutputsResult,
+    Paged, Result, Row, StorageSqlx,
 };
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
@@ -14,7 +14,7 @@ impl StorageSqlx {
     ) -> Result<ListOutputsResult> {
         use bsv_rs::wallet::{Outpoint, OutputInclude, QueryMode, WalletOutput};
 
-        let user_id = auth.user_id.ok_or(Error::AuthenticationRequired)?;
+        let user_id = self.user_id_of(auth).await?;
 
         // validateListOutputsArgs (ts-stack@edf6e03 validationHelpers.ts
         // 1620-1654): validateArray's bound (105-114) on tags at 1637, ahead

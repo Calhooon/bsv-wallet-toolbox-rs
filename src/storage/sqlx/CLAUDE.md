@@ -14,7 +14,7 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `mod.rs` | Module definition and public exports (44 lines) |
 | `storage_sqlx/mod.rs` | StorageSqlx, shared pools and settings, pragmas, writer discipline |
 | `storage_sqlx/reader.rs`, `storage_sqlx/writer.rs`, `storage_sqlx/monitor.rs` | One implementation per storage trait, delegating to the entity modules |
-| `storage_sqlx/users.rs`, `storage_sqlx/settings.rs`, `storage_sqlx/sync_state.rs` | User records, storage configuration, and synchronization state |
+| `storage_sqlx/users.rs`, `storage_sqlx/settings.rs`, `storage_sqlx/sync_state.rs` | User records, storage configuration, and synchronization state. `users.rs`' `user_id_of(auth)` is the one place an `AuthId`'s number is read: every door that takes an `AuthId` calls it, never `auth.user_id` (witness `tests/auth_number_tests.rs`, one case a door) |
 | `storage_sqlx/outputs.rs`, `storage_sqlx/output_selection.rs`, `storage_sqlx/list_outputs.rs` | Output queries, allocation, and wallet output listing |
 | `storage_sqlx/baskets.rs`, `storage_sqlx/labels.rs`, `storage_sqlx/tags.rs` | Output baskets and transaction/output labels |
 | `storage_sqlx/transactions.rs` | Wallet action listing, raw transaction reads, and abandoned actions |
