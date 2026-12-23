@@ -287,6 +287,8 @@ async fn output_metadata_updates_clear_and_ignore_older_chunks() {
     sync.update_source_metadata().await;
     let updated = sync.export().await;
     sync.apply(updated).await;
+    // A spender that is not `failed` here stays the coin's (#839).
+    sync.expected.spent_by = Some(202);
     sync.assert_stored().await;
 
     sync.expected.output_description = None;
@@ -296,6 +298,8 @@ async fn output_metadata_updates_clear_and_ignore_older_chunks() {
     sync.update_source_metadata().await;
     let cleared = sync.export().await;
     sync.apply(cleared.clone()).await;
+    // A row that names no spender leaves the held one (#839).
+    sync.expected.spent_by = Some(202);
     sync.assert_stored().await;
 
     sync.apply(original).await;
@@ -331,6 +335,8 @@ async fn output_newer_row_update_leaves_sequence_number() {
     );
     sync.apply(updated).await;
     sync.expected.sequence_number = stored;
+    // A spender that is not `failed` here stays the coin's (#839).
+    sync.expected.spent_by = Some(202);
     sync.assert_stored().await;
 }
 
@@ -390,8 +396,8 @@ async fn output_newer_row_update_writes_only_the_reference_columns() {
     sync.apply(newer).await;
 
     let e = &mut sync.expected;
-    e.spent_by = incoming.spent_by;
-    e.spendable = incoming.spendable;
+    // A spender that is not `failed` here stays the coin's (#839).
+    e.spendable = false;
     e.change = incoming.change;
     e.output_type = incoming.output_type;
     e.provided_by = incoming.provided_by;
@@ -518,7 +524,7 @@ async fn output_without_purpose_is_not_offered_as_change() {
 }
 
 #[tokio::test]
-async fn output_newer_row_without_purpose_is_not_offered_as_change() {
+async fn output_newer_row_without_purpose_keeps_the_stored_one() {
     let mut sync = OutputSync::new().await;
     let mut chunk = sync.export().await;
     OutputSync::managed_change(&mut chunk, Some("change"));
@@ -528,8 +534,8 @@ async fn output_newer_row_without_purpose_is_not_offered_as_change() {
     OutputSync::managed_change(&mut chunk, None);
     chunk.outputs.as_mut().unwrap()[0].updated_at += Duration::seconds(1);
     sync.apply(chunk).await;
-    assert_eq!(sync.change_offered().await, (0, false, false));
-    assert_eq!(sync.stored_purpose().await, "");
+    assert_eq!(sync.change_offered().await, (1, true, true));
+    assert_eq!(sync.stored_purpose().await, "change");
 }
 
 #[tokio::test]

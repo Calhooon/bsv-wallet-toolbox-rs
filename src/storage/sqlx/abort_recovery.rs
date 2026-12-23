@@ -10,7 +10,8 @@
 //! the competitor guard, each `failed` outgoing row of the txid reads one
 //! of three states ([`failed_outgoing_rows`]):
 //!
-//! - RELEASED (no output row marked spent by it, no evidence): recovered
+//! - RELEASED (no output row marked spent by it, or an abort's mark that
+//!   names it, brought by a sync; no evidence): recovered
 //!   ([`recover_released_on`]): the transaction `unproven`, each input still
 //!   free marked spent by it again, its own outputs that nothing spent
 //!   spendable again, the request `unmined`, the cause on the request's
@@ -61,7 +62,7 @@ use sqlx::{Row, SqliteConnection};
 use crate::Result;
 
 /// The request's history key of the abort's mark.
-const ABORT_KEY: &str = "abort";
+pub(super) const ABORT_KEY: &str = "abort";
 
 /// The history with the abort's mark: `transaction_id` failed by the
 /// host's abort, `closed` the outputs of it the abort made unspendable.
@@ -120,7 +121,9 @@ pub(crate) async fn write_abort_mark(
 pub(crate) enum FailedState {
     /// Its inputs released and no evidence on record: a release made on no
     /// evidence (an abort, an end by count, a fail on a broadcaster's
-    /// word), recovered by the take.
+    /// word), recovered by the take. An aborted one whose inputs are still
+    /// marked spent by it is one too: the abort was made at another store,
+    /// and a sync brought its mark and left the coins to the chain.
     Released,
     /// An input still marked spent by it (the retire path's `failed`): no
     /// coin is offered, nothing is recovered.
@@ -175,7 +178,7 @@ pub(crate) async fn failed_outgoing_rows(
             .await?;
         let state = if evidence {
             FailedState::Evidence
-        } else if locked > 0 {
+        } else if locked > 0 && abort_mark_for(conn, txid, transaction_id).await?.is_none() {
             FailedState::Locked
         } else {
             FailedState::Released
@@ -246,14 +249,15 @@ pub(crate) async fn note_request_on(
 }
 
 /// Open again `transaction_id`'s own outputs that nothing spent: those in
-/// `closed`, or every one closed when `closed` is `None`. Returns the ids.
+/// `closed`, or every one closed when `closed` is `None`, but for one a sync
+/// closed whose spender has not come (`sync_spends`). Returns the ids.
 pub(crate) async fn open_own_outputs(
     conn: &mut SqliteConnection,
     transaction_id: i64,
     closed: Option<Vec<i64>>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
-    let closed: Vec<i64> = match closed {
+    let mut closed: Vec<i64> = match closed {
         Some(closed) => closed,
         None => {
             sqlx::query_scalar(
@@ -266,6 +270,8 @@ pub(crate) async fn open_own_outputs(
             .await?
         }
     };
+    let awaited = super::sync_spends::awaited_outputs(conn).await?;
+    closed.retain(|id| !awaited.contains(id));
     sqlx::query(
         "UPDATE outputs SET spendable = 1, updated_at = ? \
          WHERE transaction_id = ? AND spent_by IS NULL \
@@ -276,7 +282,12 @@ pub(crate) async fn open_own_outputs(
     .bind(serde_json::Value::from(closed.clone()).to_string())
     .execute(&mut *conn)
     .await?;
-    Ok(closed)
+    // Nothing by its row; a transaction that stands may spend it by its bytes.
+    let spent = super::stored_spenders::close_if_spent_here(conn, &closed, None).await?;
+    Ok(closed
+        .into_iter()
+        .filter(|id| !spent.contains(id))
+        .collect())
 }
 
 /// The notes on a request's history that record bytes handed to an
@@ -411,7 +422,8 @@ async fn post_record_on(
 /// of which the store cannot tell, stays as it is (it returns by that
 /// descendant's own take, its proof, or a competitor's proof against it).
 /// An output with a `spent-proven` check recorded at its own outpoint is
-/// never released. The descendant stays ended either way; only the
+/// never released, nor one another transaction that stands spends by its
+/// bytes (`stored_spenders::close_if_spent_here`). The descendant stays ended either way; only the
 /// recovered row's own outputs are read. With `opens` false (the unfail
 /// task) the spender is cleared and the output stays closed. Returns the ids.
 async fn release_given_up_spends_on(
@@ -455,6 +467,8 @@ async fn release_given_up_spends_on(
         .await?;
         released.push(output_id);
     }
+    let spent = super::stored_spenders::close_if_spent_here(conn, &released, None).await?;
+    released.retain(|id| !spent.contains(id));
     Ok(released)
 }
 
@@ -620,8 +634,8 @@ pub(crate) async fn held_transaction_on(
 /// input outpoints that is still free (or consumed with no spender
 /// recorded) becomes unspendable (the outpoint is consumed), `spent_by` the
 /// row owner's own transaction row for `txid` where one exists, except a
-/// row named in `skip`. A row another transaction spends is never taken
-/// from it. A row's outpoint is named by its own txid, else by its
+/// row named in `skip`. A row already spent by it only takes the date `now`.
+/// A row another transaction spends is never taken from it. A row's outpoint is named by its own txid, else by its
 /// transaction's, in any case. The outpoints are read from the store's own
 /// copy of the transaction that hashes to `txid` ([`held_transaction_on`]);
 /// without one nothing is marked. Returns whether such a copy was held.
@@ -675,10 +689,13 @@ async fn remark_outpoint(
         // A row another transaction spends is never taken from it; a row
         // already marked consumed with no spender recorded (a door marks a
         // foreign owner's coin so) is stamped with the owner's own row; a
-        // row left `failed` with evidence on record keeps its inputs.
+        // row left `failed` with evidence on record keeps its inputs. A row
+        // already spent by it takes the date: the word that it is spent is
+        // newer than any word that it was not, at whichever store a sync
+        // brings the two together.
         let taken = spent_by.is_some_and(|existing| own != Some(existing));
         let skipped = own.is_some_and(|r| skip.contains(&r));
-        let settled = !spendable && (spent_by.is_some() || own.is_none());
+        let settled = !spendable && own.is_none();
         if taken || skipped || settled {
             continue;
         }

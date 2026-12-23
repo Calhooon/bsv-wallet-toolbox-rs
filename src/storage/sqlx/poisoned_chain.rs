@@ -806,7 +806,9 @@ impl StorageSqlx {
             match verdict {
                 UtxoVerdict::UnspentHint => {
                     // A coin a checked proof showed spent stays locked:
-                    // an explorer's unspent set never releases it.
+                    // an explorer's unspent set never releases it. So does
+                    // one another transaction that stands spends.
+                    let mut write = self.write_tx().await?;
                     let released = sqlx::query(
                         "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? \
                          WHERE output_id = ? AND spent_by = ? \
@@ -817,8 +819,25 @@ impl StorageSqlx {
                     .bind(output_id)
                     .bind(tx.transaction_id)
                     .bind(super::LOCKED_VERDICT_SPENT_PROVEN)
-                    .execute(&mut *self.writer_conn().await?)
+                    .execute(&mut *write)
                     .await?;
+                    let spent = super::stored_spenders::close_if_spent_here(
+                        &mut write,
+                        &[output_id],
+                        Some(tx.transaction_id),
+                    )
+                    .await?;
+                    super::storage_sqlx::commit(write).await?;
+                    if !spent.is_empty() {
+                        report.kept += 1;
+                        tracing::info!(
+                            txid = %tx.txid,
+                            source = %source_txid,
+                            vout,
+                            "poisoned chain: another transaction that stands spends the outside input, an unspent hint releases nothing"
+                        );
+                        continue;
+                    }
                     if released.rows_affected() == 0 {
                         report.kept += 1;
                         tracing::info!(

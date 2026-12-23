@@ -13,6 +13,7 @@ use crate::storage::entities::*;
 use crate::storage::traits::*;
 
 use super::storage_sqlx::sequence_number_from_row;
+use super::sync_spends::{merged, Held, Merged, Named};
 use super::StorageSqlx;
 
 #[cfg(test)]
@@ -422,6 +423,7 @@ pub async fn process_sync_chunk_internal(
         .await?
         .ok_or_else(|| Error::UserNotFound(args.identity_key.clone()))?;
 
+    storage.ensure_locked_inputs_schema().await?;
     let mut write = storage.write_tx().await?;
     let (state, _) = super::storage_sqlx::find_or_insert_sync_state_on(
         &mut write,
@@ -432,7 +434,16 @@ pub async fn process_sync_chunk_internal(
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
     let result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
-    let stored = super::sync_map::stored_after(ids.clone(), &args, &checked.chunk, result.done)?;
+    let resolved = std::mem::take(&mut ids.waits.resolved);
+    super::sync_map::resolve_elsewhere(&mut write, user.user_id, state.sync_state_id, &resolved)
+        .await?;
+    let stored = super::sync_map::stored_after(
+        ids.clone(),
+        user.user_id,
+        &args,
+        &checked.chunk,
+        result.done,
+    )?;
     sqlx::query("UPDATE sync_states SET sync_map = ?, updated_at = ? WHERE sync_state_id = ?")
         .bind(stored)
         .bind(Utc::now())
@@ -440,7 +451,7 @@ pub async fn process_sync_chunk_internal(
         .execute(&mut *write)
         .await?;
     super::storage_sqlx::commit(write).await?;
-    *sync_map = ids;
+    *sync_map = ids.rows;
     Ok(result)
 }
 
@@ -504,12 +515,14 @@ fn remap(map: &mut HashMap<i64, i64>, entity: &str, from: i64, to: i64) -> Resul
 
 /// Writes a checked chunk on `conn`, the caller's open write. For each row:
 /// inserted when this store holds none of its key, else updated when the
-/// chunk's `updated_at` is newer than the stored one.
+/// chunk's `updated_at` is newer than the stored one. A transaction and a
+/// request are merged field by field ([`upsert_transaction`],
+/// [`upsert_proven_tx_req`]).
 async fn apply_chunk(
     conn: &mut SqliteConnection,
     user_id: i64,
     checked: &CheckedChunk,
-    sync_map: &mut crate::storage::SyncMap,
+    ids: &mut super::sync_map::Ids,
 ) -> Result<ProcessSyncChunkResult> {
     let chunk = &checked.chunk;
     let mut result = ProcessSyncChunkResult {
@@ -522,6 +535,7 @@ async fn apply_chunk(
 
     // The ids mapped so far, earlier chunks' included (disjoint field
     // borrows), so a child row resolves a parent an earlier chunk brought.
+    let sync_map = &mut ids.rows;
     let basket_id_map = &mut sync_map.basket;
     let label_id_map = &mut sync_map.label;
     let tag_id_map = &mut sync_map.tag;
@@ -539,6 +553,7 @@ async fn apply_chunk(
 
     // Process user if included
     if let Some(ref chunk_user) = chunk.user {
+        ids.sender = Some(chunk_user.user_id);
         let merge_result = merge_user(&mut *conn, user_id, chunk_user).await?;
         if merge_result.updated {
             result.updates += 1;
@@ -547,6 +562,9 @@ async fn apply_chunk(
     }
 
     if chunk_is_empty {
+        super::sync_spends::settle_run(&mut *conn, user_id, &mut ids.waits).await?;
+        // A coin the run leaves closed by a `failed` transaction: the chain says.
+        super::locked_inputs::adopt_locked_inputs_on(&mut *conn).await?;
         result.done = true;
         return Ok(result);
     }
@@ -630,22 +648,28 @@ async fn apply_chunk(
     }
 
     // Process transactions
+    let mut brought = Vec::new();
     if let Some(transactions) = &chunk.transactions {
+        let awaiting = super::sync_spends::by_spender(&ids.waits.awaited);
         for tx in transactions {
-            let mut tx = tx.clone();
             let raw = tx.raw_tx.as_deref();
             let named = tx.proof_txid.is_some();
-            match held_proof_link(&mut *conn, named, tx.txid.as_deref(), raw).await? {
-                ProofLink::Held(id) => tx.proof_txid = id.map(|id| id.to_string()),
-                ProofLink::NotHeld => {
-                    tx.proof_txid = None;
-                    if tx.status == TransactionStatus::Completed {
-                        tx.status = TransactionStatus::Unproven;
-                    }
-                }
+            let link = held_proof_link(&mut *conn, named, said_txid(tx), raw).await?;
+            let (upsert_result, status) = upsert_transaction(&mut *conn, user_id, tx, link).await?;
+            if tx.status == TransactionStatus::Failed || said_txid(tx).is_none() {
+                (ids.closing).insert(tx.transaction_id, upsert_result.local_id);
+            } else {
+                ids.closing.remove(&tx.transaction_id);
             }
-            let tx = &tx;
-            let upsert_result = upsert_transaction(&mut *conn, user_id, tx).await?;
+            super::sync_spends::settle_named(
+                &mut *conn,
+                (tx.transaction_id, upsert_result.local_id),
+                &status,
+                &awaiting,
+                &mut ids.waits,
+            )
+            .await?;
+            brought.push(upsert_result.local_id);
             remap(
                 transaction_id_map,
                 entity_names::TRANSACTION,
@@ -686,6 +710,7 @@ async fn apply_chunk(
     // `rc=19 UNIQUE constraint failed: outputs.transaction_id,
     // outputs.vout, outputs.user_id` on apply. Making `tx_id` mandatory
     // at the call site makes that substitution structurally impossible.
+    let mut opened = Vec::new();
     if let Some(outputs) = &chunk.outputs {
         for output in outputs {
             // An output is never stored without the basket it names.
@@ -705,18 +730,27 @@ async fn apply_chunk(
             let Some(tx_id) = local_tx_id else { continue };
             // Like EntityOutput.mergeNew/mergeExisting, a spend references the
             // receiving store's transaction ID, including earlier chunks.
-            let local_spent_by = output
-                .spent_by
-                .and_then(|id| transaction_id_map.get(&id).copied());
-            let upsert_result = upsert_output(
-                &mut *conn,
-                user_id,
-                output,
-                tx_id,
-                local_basket_id,
-                local_spent_by,
-            )
-            .await?;
+            let named = match output.spent_by {
+                None => Named::Nobody,
+                Some(id) => match transaction_id_map.get(&id).copied() {
+                    None => Named::Unmapped(id),
+                    Some(id) => Named::Here {
+                        id,
+                        failed: transaction_failed(&mut *conn, id).await?,
+                    },
+                },
+            };
+            let (upsert_result, spending) =
+                upsert_output(&mut *conn, user_id, output, (tx_id, local_basket_id), named).await?;
+            if let (true, Ok(vout)) = (spending.opened, u32::try_from(output.vout)) {
+                opened.push((upsert_result.local_id, output.txid.as_str(), vout));
+            }
+            super::sync_spends::keep_awaited(
+                &mut ids.waits,
+                upsert_result.local_id,
+                spending,
+                ids.closing.contains_key(&output.transaction_id),
+            );
             remap(
                 output_id_map,
                 entity_names::OUTPUT,
@@ -731,6 +765,9 @@ async fn apply_chunk(
             update_max_updated_at(&mut result.max_updated_at, output.updated_at);
         }
     }
+
+    // What is spent here is offered at no point of the run.
+    super::sync_spends::close_spent(&mut *conn, user_id, &brought, &opened).await?;
 
     // Process tx label maps (need transaction and label ID translation)
     if let Some(maps) = &chunk.tx_label_maps {
@@ -822,22 +859,29 @@ async fn apply_chunk(
     // Process proven tx reqs last: `notify` names transactions by id.
     if let Some(reqs) = &chunk.proven_tx_reqs {
         for req in reqs {
-            let mut req = req.clone();
             let raw = req.raw_tx.as_deref();
             let named = req.proven_tx_id.is_some();
-            match held_proof_link(&mut *conn, named, Some(&req.txid), raw).await? {
-                ProofLink::Held(id) => req.proven_tx_id = id,
-                ProofLink::NotHeld => {
-                    req.proven_tx_id = None;
-                    if req.status == ProvenTxReqStatus::Completed {
-                        req.status = ProvenTxReqStatus::Unmined;
-                    }
-                }
+            let link = held_proof_link(&mut *conn, named, Some(&req.txid), raw).await?;
+            let history = super::sync_merge::mapped_history(
+                &req.history,
+                ids.sender,
+                user_id,
+                transaction_id_map,
+                output_id_map,
+            );
+            let upsert_result =
+                upsert_proven_tx_req(&mut *conn, req, link, &history, transaction_id_map).await?;
+            // The transaction's own row was judged before these bytes came,
+            // in this chunk or an earlier one: requests are sent last.
+            if link == ProofLink::Unprovable {
+                sqlx::query(
+                    "UPDATE transactions SET status = 'unproven', proven_tx_id = NULL WHERE user_id = ? AND txid = ? AND status = 'completed'",
+                )
+                .bind(user_id)
+                .bind(&req.txid)
+                .execute(&mut *conn)
+                .await?;
             }
-            if let Some(notify) = mapped_notify(&req.notify, transaction_id_map) {
-                req.notify = notify;
-            }
-            let upsert_result = upsert_proven_tx_req(&mut *conn, &req).await?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -1035,7 +1079,7 @@ async fn fetch_proven_tx_reqs_for_sync(
                 raw_tx: row.try_get("raw_tx").ok().flatten(),
                 input_beef: row.try_get("input_beef").ok().flatten(),
                 proven_tx_id: row.get("proven_tx_id"),
-                batch: row.try_get("batch").ok(),
+                batch: super::sync_merge::said(row.get("batch")),
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
             }
@@ -1634,17 +1678,33 @@ fn same_root_bytes(computed: &str, worded: &str) -> bool {
 }
 
 /// What a synced row's link to a proof row becomes here.
+#[derive(Clone, Copy, PartialEq)]
 enum ProofLink {
-    /// The link to write: the local id of the proof row of the row's txid
-    /// this store holds, or none where the row named none.
+    /// The local id of the proof row of the row's txid this store holds, or
+    /// none where the row named none.
     Held(Option<i64>),
-    /// No proof this store can hold for the row: it names a proof row and
-    /// none of its txid is held (the door refused it, or it was never sent),
-    /// or its transaction is exactly 64 bytes long, which no path proves
-    /// (BRC-237, `crate::proof_leaf`), by its own bytes or, where the row
-    /// carries none, by the copy this store holds. The row is written without a link and without
-    /// a word that says completed.
+    /// The row names a proof row and none of its txid is held (the door
+    /// refused it, or it was never sent).
     NotHeld,
+    /// The transaction is exactly 64 bytes long, which no path proves
+    /// (BRC-237, `crate::proof_leaf`), by the row's own bytes or by the copy
+    /// this store holds, whichever hash to its txid.
+    Unprovable,
+}
+
+impl ProofLink {
+    /// The link to write.
+    fn id(self) -> Option<i64> {
+        match self {
+            ProofLink::Held(id) => id,
+            ProofLink::NotHeld | ProofLink::Unprovable => None,
+        }
+    }
+
+    /// May a new row be written with a word that says completed?
+    fn may_complete(self) -> bool {
+        matches!(self, ProofLink::Held(_))
+    }
 }
 
 /// The link a synced transaction or request of `txid` and bytes `raw_tx`
@@ -1657,14 +1717,14 @@ async fn held_proof_link(
     txid: Option<&str>,
     raw_tx: Option<&[u8]>,
 ) -> Result<ProofLink> {
-    if raw_tx.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
-        return Ok(ProofLink::NotHeld);
-    }
     if let Some(txid) = txid {
         let copy = super::storage_sqlx::hashing_copy_on(&mut *conn, txid, raw_tx).await?;
         if copy.is_some_and(|copy| !crate::proof_leaf::path_can_prove(&copy.raw_tx)) {
-            return Ok(ProofLink::NotHeld);
+            return Ok(ProofLink::Unprovable);
         }
+    }
+    if raw_tx.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
+        return Ok(ProofLink::NotHeld);
     }
     if !named {
         return Ok(ProofLink::Held(None));
@@ -1683,7 +1743,8 @@ async fn held_proof_link(
 /// Writes a synced proof row [`check_chunk`] found to prove its own bytes.
 /// The chain's answer for the root is not asked here: a row stored by sync
 /// carries no root-check record and is checked by the stored-proof read
-/// check when it is used (`proof_root_checks`).
+/// check when it is used (`proof_root_checks`). A held proof whose root this
+/// store has checked is not written over.
 async fn upsert_proven_tx(
     conn: &mut SqliteConnection,
     ptx: &TableProvenTx,
@@ -1704,7 +1765,9 @@ async fn upsert_proven_tx(
         let local_updated: DateTime<Utc> = row.get("updated_at");
 
         // Update if chunk is newer
-        if ptx.updated_at > local_updated {
+        if ptx.updated_at > local_updated
+            && !(proof_row_of(&mut *conn, local_id).await?).is_some_and(|(_, checked)| checked)
+        {
             sqlx::query(
                 r#"
                 UPDATE proven_txs
@@ -1755,86 +1818,84 @@ async fn upsert_proven_tx(
     }
 }
 
-/// A request's `notify` with the transactions it names by the source's ids
-/// named by this store's; one this sync has not mapped is left out. `None`
-/// where it names none.
-fn mapped_notify(notify: &str, transactions: &HashMap<i64, i64>) -> Option<String> {
-    let mut notify: serde_json::Value = serde_json::from_str(notify).ok()?;
-    let ids = notify.get_mut("transactionIds")?.as_array_mut()?;
-    *ids = ids
-        .iter()
-        .filter_map(|id| transactions.get(&id.as_i64()?))
-        .map(|id| serde_json::json!(id))
-        .collect();
-    Some(notify.to_string())
-}
-
+/// Writes a synced request, `history` its notes with this store's user
+/// numbers.
+///
+/// A held request is merged as the reference's
+/// `EntityProvenTxReq.mergeExisting` merges it, whichever row is newer: its
+/// status, attempts, proof link and bytes are this store's own account of
+/// the transaction and stay; the notes and the notify ids are united. The
+/// newer row's batch stands, or the one row's that names one: a request
+/// posted again in another group send has a new batch (the reference refuses
+/// the chunk).
 async fn upsert_proven_tx_req(
     conn: &mut SqliteConnection,
     req: &TableProvenTxReq,
+    link: ProofLink,
+    history: &str,
+    transactions: &HashMap<i64, i64>,
 ) -> Result<UpsertResult> {
-    // Check if exists by txid
+    use super::sync_merge::{mapped_notify_ids, merged_history, notify_ids, notify_naming, said};
     let existing = sqlx::query(
         r#"
-        SELECT proven_tx_req_id, updated_at FROM proven_tx_reqs
-        WHERE txid = ?
+        SELECT proven_tx_req_id, history, notify, notified, batch, updated_at
+        FROM proven_tx_reqs WHERE txid = ?
         "#,
     )
     .bind(&req.txid)
     .fetch_optional(&mut *conn)
     .await?;
-
-    let status_str = super::request_words::stored(req.status);
+    let batch = said(req.batch.clone());
+    let named = mapped_notify_ids(&req.notify, transactions);
+    // Naming a transaction to notify makes the request one to notify again.
+    let names_some = named.as_ref().is_some_and(|ids| !ids.is_empty());
 
     if let Some(row) = existing {
         let local_id: i64 = row.get("proven_tx_req_id");
         let local_updated: DateTime<Utc> = row.get("updated_at");
-
-        // Update if chunk is newer. Mirror the INSERT column set: canonical
-        // process_action can mutate notify / raw_tx / input_beef / batch
-        // post-creation (attempts append, post-broadcast metadata, multi-tx
-        // batch regroup), so the UPDATE must refresh those alongside
-        // status/attempts/history/notified/proven_tx_id or a newer-wins
-        // replacement on an existing local row silently keeps the older
-        // mutable state. raw_tx is BLOB NOT NULL — coalesce to empty if
-        // the chunk's req carries None (real reqs always carry it).
-        if req.updated_at > local_updated {
-            sqlx::query(
-                r#"
-                UPDATE proven_tx_reqs
-                SET status = ?, attempts = ?, history = ?, notified = ?,
-                    notify = ?, raw_tx = ?, input_beef = ?, proven_tx_id = ?,
-                    batch = ?, updated_at = ?
-                WHERE proven_tx_req_id = ?
-                "#,
-            )
-            .bind(status_str)
-            .bind(req.attempts)
-            .bind(&req.history)
-            .bind(req.notified as i32)
-            .bind(&req.notify)
-            .bind(req.raw_tx.clone().unwrap_or_default())
-            .bind(&req.input_beef)
-            .bind(req.proven_tx_id)
-            .bind(&req.batch)
-            .bind(req.updated_at)
-            .bind(local_id)
-            .execute(&mut *conn)
-            .await?;
+        let mut notify: String = row.get("notify");
+        let notified: bool = row.get("notified");
+        let held_batch = said(row.get("batch"));
+        let batch = if req.updated_at > local_updated {
+            batch.or(held_batch)
+        } else {
+            held_batch.or(batch)
+        };
+        if let Some(mut ids) = named.filter(|_| names_some) {
+            ids.extend(notify_ids(&notify));
+            notify = notify_naming(&notify, &ids);
         }
+        sqlx::query(
+            r#"
+            UPDATE proven_tx_reqs
+            SET history = ?, notify = ?, notified = ?, batch = ?, updated_at = ?
+            WHERE proven_tx_req_id = ?
+            "#,
+        )
+        .bind(merged_history(row.get("history"), history))
+        .bind(notify)
+        .bind(notified && !names_some)
+        .bind(batch)
+        .bind(req.updated_at.max(local_updated))
+        .bind(local_id)
+        .execute(&mut *conn)
+        .await?;
 
         Ok(UpsertResult {
             local_id,
             is_new: false,
         })
     } else {
-        // Insert new. raw_tx is BLOB NOT NULL (no default) — it MUST be in the
-        // INSERT or applying a pulled chunk carrying a proven_tx_req fails the
-        // NOT NULL constraint (sqlite rc=19), aborting the sync. Also carry
-        // input_beef/notify/batch for re-broadcast fidelity (notify drives the
-        // monitor's notification state; batch groups multi-tx broadcasts in
-        // send_waiting). Coalesce a missing raw_tx to an empty blob (real reqs
-        // always carry it).
+        let status = match req.status {
+            ProvenTxReqStatus::Completed if !link.may_complete() => ProvenTxReqStatus::Unmined,
+            status => status,
+        };
+        let notify = match named {
+            Some(ids) => notify_naming(&req.notify, &ids),
+            None => req.notify.clone(),
+        };
+        // raw_tx is NOT NULL: a request that carries none is stored with
+        // empty bytes.
         let result = sqlx::query(
             r#"
             INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, input_beef, proven_tx_id, batch, created_at, updated_at)
@@ -1842,15 +1903,15 @@ async fn upsert_proven_tx_req(
             "#,
         )
         .bind(&req.txid)
-        .bind(status_str)
+        .bind(super::request_words::stored(status))
         .bind(req.attempts)
-        .bind(&req.history)
-        .bind(req.notified as i32)
-        .bind(&req.notify)
+        .bind(history)
+        .bind(req.notified && !names_some)
+        .bind(notify)
         .bind(req.raw_tx.clone().unwrap_or_default())
         .bind(&req.input_beef)
-        .bind(req.proven_tx_id)
-        .bind(&req.batch)
+        .bind(link.id())
+        .bind(batch)
         .bind(req.created_at)
         .bind(req.updated_at)
         .execute(&mut *conn)
@@ -1983,61 +2044,204 @@ async fn upsert_output_tag(
     }
 }
 
-async fn upsert_transaction(
+/// The txid of the proof row `proven_tx_id`, and whether this store has
+/// checked its root against its own headers (`proof_root_checks`).
+async fn proof_row_of(
+    conn: &mut SqliteConnection,
+    proven_tx_id: i64,
+) -> Result<Option<(String, bool)>> {
+    let row: Option<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT txid, merkle_path FROM proven_txs WHERE proven_tx_id = ?")
+            .bind(proven_tx_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((txid, path)) = row else {
+        return Ok(None);
+    };
+    let checked = match bsv_rs::transaction::MerklePath::from_binary(&path) {
+        Ok(path) => {
+            super::proof_root_checks::stored_proof_checked_on(&mut *conn, &txid, &path).await?
+        }
+        Err(_) => false,
+    };
+    Ok(Some((txid, checked)))
+}
+
+/// The txid a synced transaction names. An empty one is none: a sender may
+/// write a transaction not signed yet so.
+fn said_txid(tx: &TableTransaction) -> Option<&str> {
+    tx.txid.as_deref().filter(|txid| !txid.is_empty())
+}
+
+/// The row of `tx` this store holds, as the reference's
+/// `EntityTransaction.mergeFind` finds it: by the user and the txid, which
+/// every store knows the transaction by, then by the reference, which the
+/// store that first held it gave it, for a row that has not learned its
+/// txid. Of two held rows of one txid, the one of the reference, else the
+/// first.
+async fn held_transaction(
     conn: &mut SqliteConnection,
     user_id: i64,
     tx: &TableTransaction,
-) -> Result<UpsertResult> {
-    // Check if exists by reference (unique per user)
-    let existing = sqlx::query(
-        r#"
-        SELECT transaction_id, updated_at FROM transactions
-        WHERE user_id = ? AND reference = ?
-        "#,
+) -> Result<Option<sqlx::sqlite::SqliteRow>> {
+    if let Some(txid) = said_txid(tx) {
+        let held = sqlx::query(
+            "SELECT transaction_id, updated_at, proven_tx_id, status, txid FROM transactions \
+             WHERE user_id = ? AND txid = ? ORDER BY reference = ? DESC, transaction_id LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(txid)
+        .bind(&tx.reference)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if held.is_some() {
+            return Ok(held);
+        }
+    }
+    Ok(sqlx::query(
+        "SELECT transaction_id, updated_at, proven_tx_id, status, txid FROM transactions \
+         WHERE user_id = ? AND reference = ?",
     )
     .bind(user_id)
     .bind(&tx.reference)
     .fetch_optional(&mut *conn)
-    .await?;
+    .await?)
+}
 
-    let status_str = tx.status.as_str();
+/// Writes a synced transaction, `link` its proof here; the status its row
+/// reads after.
+///
+/// A held transaction is merged as the reference's
+/// `EntityTransaction.mergeExisting` merges it: a newer row brings its
+/// fields (never the reference: the held one stands); an older one that links a proof where the
+/// held row links none brings that link and the bytes the held row lacks,
+/// never a status ([`super::sync_merge::merged_status`]). What this store
+/// has proved stands against both:
+///
+/// - `completed` is written only beside a proof whose root this store has
+///   checked; without one the held status stays, and the status review
+///   completes the row once it has checked the proof;
+/// - a row held `completed` on such a proof stays `completed` on that link,
+///   and a row of the same reference and another txid, which is another
+///   transaction, changes nothing of it; held `completed` on no such proof,
+///   the row takes the newer one's txid and is `unproven` where that one
+///   reads `completed`;
+/// - a row that brings no link leaves the held link to the proof of its
+///   txid, and one that brings no bytes leaves the bytes held of its txid.
+///
+/// A transaction no path proves ([`ProofLink::Unprovable`]) is never written
+/// `completed`, and keeps no link.
+async fn upsert_transaction(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    tx: &TableTransaction,
+    link: ProofLink,
+) -> Result<(UpsertResult, String)> {
+    let existing = held_transaction(&mut *conn, user_id, tx).await?;
+    let said_txid = said_txid(tx);
 
     if let Some(row) = existing {
         let local_id: i64 = row.get("transaction_id");
         let local_updated: DateTime<Utc> = row.get("updated_at");
+        let held_link: Option<i64> = row.get("proven_tx_id");
+        let held_txid: Option<String> = row.get("txid");
+        let held_status: String = row.get("status");
+        let completed = TransactionStatus::Completed.as_str();
+        let merged = UpsertResult {
+            local_id,
+            is_new: false,
+        };
 
-        // Update if chunk is newer
-        if tx.updated_at > local_updated {
+        let same_txid = said_txid.is_some() && said_txid == held_txid.as_deref();
+        let held_proof = match held_link {
+            Some(id) => proof_row_of(&mut *conn, id).await?,
+            None => None,
+        };
+        let proved_here = held_status == completed
+            && held_proof
+                .as_ref()
+                .is_some_and(|(txid, checked)| *checked && held_txid.as_ref() == Some(txid));
+        if proved_here && !same_txid {
+            return Ok((merged, held_status));
+        }
+        let held_link_is_of_the_row = held_proof
+            .as_ref()
+            .is_some_and(|(txid, _)| said_txid == Some(txid));
+        let kept_link = match link {
+            _ if proved_here => held_link,
+            ProofLink::Unprovable => None,
+            ProofLink::Held(Some(id)) => Some(id),
+            _ => held_link.filter(|_| held_link_is_of_the_row),
+        };
+        let checked = match kept_link {
+            Some(id) if Some(id) == held_link => held_proof.is_some_and(|(_, checked)| checked),
+            Some(id) => (proof_row_of(&mut *conn, id).await?).is_some_and(|(_, checked)| checked),
+            None => false,
+        };
+        let newer = tx.updated_at > local_updated;
+        let status =
+            super::sync_merge::merged_status(&held_status, tx.status.as_str(), newer, checked);
+        let status = match link {
+            ProofLink::Unprovable if status == completed => TransactionStatus::Unproven.as_str(),
+            // The held `completed` was of the held txid, not of this one.
+            _ if newer && !same_txid && status == completed && !checked => {
+                TransactionStatus::Unproven.as_str()
+            }
+            _ => status,
+        };
+
+        if newer {
             sqlx::query(
                 r#"
                 UPDATE transactions
-                SET txid = ?, status = ?, description = ?, satoshis = ?, version = ?, lock_time = ?,
-                    raw_tx = ?, input_beef = ?, is_outgoing = ?, proven_tx_id = ?, updated_at = ?
-                WHERE transaction_id = ?
+                SET txid = ?1, status = ?2, description = ?3,
+                    satoshis = ?4, version = ?5, lock_time = ?6,
+                    raw_tx = COALESCE(?7, CASE WHEN ?8 THEN raw_tx END),
+                    input_beef = COALESCE(?9, CASE WHEN ?8 THEN input_beef END),
+                    is_outgoing = ?10, proven_tx_id = ?11, updated_at = ?12
+                WHERE transaction_id = ?13
                 "#,
             )
-            .bind(&tx.txid)
-            .bind(status_str)
+            .bind(said_txid)
+            .bind(status)
             .bind(&tx.description)
             .bind(tx.satoshis)
             .bind(tx.version)
             .bind(tx.lock_time)
+            .bind(tx.raw_tx.as_ref().filter(|raw| !raw.is_empty()))
+            .bind(same_txid)
+            .bind(tx.input_beef.as_ref().filter(|beef| !beef.is_empty()))
+            .bind(tx.is_outgoing)
+            .bind(kept_link)
+            .bind(tx.updated_at)
+            .bind(local_id)
+            .execute(&mut *conn)
+            .await?;
+        } else if link.id().is_some() && held_link.is_none() && same_txid {
+            sqlx::query(
+                r#"
+                UPDATE transactions
+                SET proven_tx_id = ?,
+                    raw_tx = COALESCE(raw_tx, ?), input_beef = COALESCE(input_beef, ?)
+                WHERE transaction_id = ?
+                "#,
+            )
+            .bind(link.id())
             .bind(&tx.raw_tx)
             .bind(&tx.input_beef)
-            .bind(tx.is_outgoing)
-            .bind(&tx.proof_txid)
-            .bind(tx.updated_at)
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
         }
 
-        Ok(UpsertResult {
-            local_id,
-            is_new: false,
-        })
+        let status = if newer { status } else { &held_status };
+        Ok((merged, status.to_string()))
     } else {
-        // Insert new
+        // A new row says `completed` only where its proof can be held here.
+        let status = match tx.status {
+            TransactionStatus::Completed if !link.may_complete() => TransactionStatus::Unproven,
+            status => status,
+        };
         let result = sqlx::query(
             r#"
             INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, version, lock_time, raw_tx, input_beef, is_outgoing, proven_tx_id, created_at, updated_at)
@@ -2045,8 +2249,8 @@ async fn upsert_transaction(
             "#,
         )
         .bind(user_id)
-        .bind(&tx.txid)
-        .bind(status_str)
+        .bind(said_txid)
+        .bind(status.as_str())
         .bind(&tx.reference)
         .bind(&tx.description)
         .bind(tx.satoshis)
@@ -2055,16 +2259,17 @@ async fn upsert_transaction(
         .bind(&tx.raw_tx)
         .bind(&tx.input_beef)
         .bind(tx.is_outgoing)
-        .bind(&tx.proof_txid)
+        .bind(link.id())
         .bind(tx.created_at)
         .bind(tx.updated_at)
         .execute(&mut *conn)
         .await?;
 
-        Ok(UpsertResult {
+        let new = UpsertResult {
             local_id: result.last_insert_rowid(),
             is_new: true,
-        })
+        };
+        Ok((new, status.as_str().to_string()))
     }
 }
 
@@ -2076,7 +2281,8 @@ async fn upsert_transaction(
 /// during a prior sync session or via a local `createAction`, and the
 /// current chunk's `transactions` section did not re-deliver it.
 ///
-/// Returns `None` only when the parent is genuinely absent locally;
+/// Returns `None` only when the parent is genuinely absent locally, or the
+/// output names no txid (an empty one);
 /// the orchestrator then treats the output as orphan and skips it,
 /// consistent with the skip-on-missing-parent pattern already used by
 /// `tx_label_maps`, `output_tag_maps`, `commissions`, and
@@ -2086,10 +2292,14 @@ async fn find_transaction_id_for_sync(
     user_id: i64,
     txid: &str,
 ) -> Result<Option<i64>> {
+    if txid.is_empty() {
+        return Ok(None);
+    }
     let row = sqlx::query(
         r#"
         SELECT transaction_id FROM transactions
         WHERE user_id = ? AND txid = ?
+        ORDER BY transaction_id
         LIMIT 1
         "#,
     )
@@ -2100,14 +2310,26 @@ async fn find_transaction_id_for_sync(
     Ok(row.map(|r| r.get::<i64, _>("transaction_id")))
 }
 
+/// Does this store's transaction `id` read `failed`?
+async fn transaction_failed(conn: &mut SqliteConnection, id: i64) -> Result<bool> {
+    let failed: Option<bool> =
+        sqlx::query_scalar("SELECT status = 'failed' FROM transactions WHERE transaction_id = ?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(failed.unwrap_or(false))
+}
+
+/// Writes a synced output of this store's transaction `tx_id`, `named` the
+/// spender its row names; the coin's spending after
+/// ([`super::sync_spends::merged`]).
 async fn upsert_output(
     conn: &mut SqliteConnection,
     user_id: i64,
     output: &TableOutput,
-    tx_id: i64,
-    local_basket_id: Option<i64>,
-    local_spent_by: Option<i64>,
-) -> Result<UpsertResult> {
+    (tx_id, local_basket_id): (i64, Option<i64>),
+    named: Named,
+) -> Result<(UpsertResult, Merged)> {
     // The SELECT key must match the schema's UNIQUE constraint exactly.
     // `outputs` is declared `UNIQUE(transaction_id, vout, user_id)`.
     // The prior SELECT used `(user_id, txid, vout)` — the denormalized
@@ -2133,10 +2355,15 @@ async fn upsert_output(
     // `partial: { userId, transactionId, vout }`).
     let existing = sqlx::query(
         r#"
-        SELECT output_id, updated_at FROM outputs
-        WHERE user_id = ? AND transaction_id = ? AND vout = ?
+        SELECT o.output_id, o.updated_at, o.spendable, o.spent_by,
+               COALESCE(t.status <> 'failed', 0) AS spent,
+               EXISTS (SELECT 1 FROM locked_input_checks c
+                       WHERE c.output_id = o.output_id AND c.last_verdict = ?) AS proven
+        FROM outputs o LEFT JOIN transactions t ON t.transaction_id = o.spent_by
+        WHERE o.user_id = ? AND o.transaction_id = ? AND o.vout = ?
         "#,
     )
+    .bind(super::locked_inputs::LOCKED_VERDICT_SPENT_PROVEN)
     .bind(user_id)
     .bind(tx_id)
     .bind(output.vout)
@@ -2147,47 +2374,73 @@ async fn upsert_output(
         let local_id: i64 = row.get("output_id");
         let local_updated: DateTime<Utc> = row.get("updated_at");
 
+        let held = Held {
+            spendable: row.get("spendable"),
+            spent_by: row.get("spent_by"),
+            spent: row.get("spent"),
+        };
+        // A coin the re-check found spent by proof is offered by no row.
+        let offers = output.spendable && !row.get::<bool, _>("proven");
+        let newer = output.updated_at > local_updated;
+        let spending = merged(Some(held), newer, offers, named);
+
         // Update if chunk is newer. EntityOutput.mergeExisting (ts-stack
         // edf6e03, :340-357) assigns these columns and no others: it leaves
         // transaction_id (the match key), satoshis, derivation_prefix,
-        // derivation_suffix and sequence_number as stored (#276, #298).
-        if output.updated_at > local_updated {
+        // derivation_suffix and sequence_number as stored (#276, #298). A
+        // store that sends no `purpose`, or `''`, says nothing of it, nor of
+        // `provided_by`: both stay, so a received coin is still one. The
+        // `txid` is written too: a coin backed up before its transaction was
+        // signed has none (#839).
+        let purpose = super::sync_merge::said(output.purpose.clone());
+        if newer {
             sqlx::query(
                 r#"
                 UPDATE outputs
-                SET basket_id = ?, locking_script = ?,
+                SET basket_id = ?, txid = COALESCE(NULLIF(?, ''), txid), locking_script = ?,
                     script_length = ?, script_offset = ?, type = ?, spendable = ?, change = ?,
-                    sender_identity_key = ?, custom_instructions = ?, provided_by = ?, purpose = ?,
+                    sender_identity_key = ?, custom_instructions = ?,
+                    provided_by = COALESCE(?, provided_by), purpose = COALESCE(?, purpose),
                     output_description = ?, spent_by = ?, spending_description = ?,
                     updated_at = ?
                 WHERE output_id = ?
                 "#,
             )
             .bind(local_basket_id)
+            .bind(&output.txid)
             .bind(&output.locking_script)
             .bind(output.script_length)
             .bind(output.script_offset)
             .bind(&output.output_type)
-            .bind(output.spendable)
+            .bind(spending.spendable)
             .bind(output.change)
             .bind(&output.sender_identity_key)
             .bind(&output.custom_instructions)
-            .bind(&output.provided_by)
-            .bind(output.purpose.as_deref().unwrap_or(""))
+            .bind(purpose.as_ref().map(|_| &output.provided_by))
+            .bind(&purpose)
             .bind(&output.output_description)
-            .bind(local_spent_by)
+            .bind(spending.spent_by)
             .bind(&output.spending_description)
             .bind(output.updated_at)
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
+        } else if (spending.spendable, spending.spent_by) != (held.spendable, held.spent_by) {
+            sqlx::query("UPDATE outputs SET spendable = ?, spent_by = ? WHERE output_id = ?")
+                .bind(spending.spendable)
+                .bind(spending.spent_by)
+                .bind(local_id)
+                .execute(&mut *conn)
+                .await?;
         }
 
-        Ok(UpsertResult {
+        let merged = UpsertResult {
             local_id,
             is_new: false,
-        })
+        };
+        Ok((merged, spending))
     } else {
+        let spending = merged(None, true, output.spendable, named);
         // Insert new - provided_by and purpose are required columns. A missing
         // purpose is written as '' (Go's zero value, go-wallet-toolbox e824899
         // wdk/table_output.go:23 and chunk_processor.go:389; the TS reference
@@ -2214,7 +2467,7 @@ async fn upsert_output(
         .bind(output.script_length)
         .bind(output.script_offset)
         .bind(&output.output_type)
-        .bind(output.spendable)
+        .bind(spending.spendable)
         .bind(output.change)
         .bind(&output.derivation_prefix)
         .bind(&output.derivation_suffix)
@@ -2223,7 +2476,7 @@ async fn upsert_output(
         .bind(&output.provided_by)
         .bind(output.purpose.as_deref().unwrap_or(""))
         .bind(&output.output_description)
-        .bind(local_spent_by)
+        .bind(spending.spent_by)
         .bind(output.sequence_number)
         .bind(&output.spending_description)
         .bind(output.created_at)
@@ -2231,10 +2484,11 @@ async fn upsert_output(
         .execute(&mut *conn)
         .await?;
 
-        Ok(UpsertResult {
+        let new = UpsertResult {
             local_id: result.last_insert_rowid(),
             is_new: true,
-        })
+        };
+        Ok((new, spending))
     }
 }
 

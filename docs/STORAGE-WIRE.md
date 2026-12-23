@@ -276,9 +276,14 @@ translates its user, basket, parent transaction, and spender IDs.
 does not include `transactionId`, `satoshis`, `derivationPrefix`, `derivationSuffix`
 or `sequenceNumber`; #276 preserves the received metadata on newer SQLx rows, and
 since #298 the SQLx update writes the reference's columns and no others, leaving
-those five as stored. `transactionId` is the match key (`EntityOutput.ts:306-311`),
+those five as stored. Since #839 the update also writes a newer row's `txid`,
+unless it is empty: an output sent before its transaction was signed has none.
+`transactionId` is the match key (`EntityOutput.ts:306-311`),
 so an incoming row on another transaction is another output. Null metadata clears the stored value; equal or older rows
-leave it alone. This adds no validation guard. The existing timestamp check
+leave it alone. `spentBy` differs since #839: a row that names no spender the
+store holds clears none, and a coin whose spender the sender names stays closed
+until that arrives; spends read from transaction bytes are settled at the end of
+a run (`sync_spends.rs`). This adds no validation guard. The existing timestamp check
 runs in `upsert_output`, called by `process_sync_chunk_internal`; no earlier
 helper compares incoming and local output timestamps.
 

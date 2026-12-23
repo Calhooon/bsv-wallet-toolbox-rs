@@ -92,6 +92,12 @@
     crate wrote. A synced request is stored in the spelling every query
     reads (`inProgress`, `notFound`, `doubleSpend`); rows an earlier sync
     left in lower case are found too. No variant was added.
+- A coin that a transaction of the wallet still standing spends is opened by
+  no `abortAction` and no release. Where the network takes a transaction the
+  wallet had aborted, after the coin went to another action, and that other
+  one is aborted, the coin is now recorded as spent by the first, which the
+  store finds by its bytes; it was offered again. An abort reads the user's
+  transactions that are not `failed` once for it.
 - A closed coin comes back by the `Monitor` alone, and only while its
   transaction stands:
   - For hosts: the Monitor now runs the re-check of the inputs a failed
@@ -298,7 +304,7 @@
     peer takes its next offsets from; a sync with no `since` and every
     offset 0 starts with none. A new request's `notify` names this store's
     transactions.
-  - A request's word that another write sets while a chunk waits for the
+  - A transaction's word that another write sets while a chunk waits for the
     writer is compared with the chunk's, not overwritten unread.
   - Refused, with nothing stored, as 0.13.10 refuses them: a chunk whose
     source, destination or user is not its request's; a user row of another
@@ -308,6 +314,103 @@
   - For hosts: a chunk no longer creates its user, so a host that calls
     `process_sync_chunk` directly calls `find_or_insert_user` on that store
     first (`tests/sync_writer_tests.rs`).
+
+- The storage sync merges a transaction and a request the store already
+  holds field by field, as the reference and 0.13.10 do, where a newer row
+  replaced the held one (#839).
+  - A transaction: a newer row brings its fields; an older one brings a
+    proof link and bytes the held row lacks, never a status. `completed` is
+    written over another status only beside a proof whose root this store
+    has checked; without one the held status stays, a `failed` one too, and
+    the link is kept for the status review. A row held `completed` on such a
+    proof stays `completed`; one held `completed` on none that takes a newer
+    row's other txid is `unproven` until that txid's proof is checked. A row with no proof link does not clear the held
+    link to the proof of its txid. One with no bytes does not clear the bytes
+    held of its txid, which the reference and 0.13.10 clear.
+  - A stored proof whose root this store has checked is not replaced by an
+    incoming proof row, which it has not (`tests/sync_keeps_tests.rs`).
+  - A held transaction is found by its user and txid, then by its reference,
+    as the reference finds it, where 0.13.10 looks by reference alone. Two
+    stores that each received a txid under a reference of their own hold one
+    row of it after a sync either way, under the reference the receiving
+    store gave it, and its outputs are merged onto the held ones, so
+    `listOutputs` counts each coin once. A store that already holds two rows
+    of one txid keeps both: making them one moves outputs, labels, tags and
+    commissions from one row to the other, which this release does not do.
+    An empty txid is none: such a row is found by its reference alone and
+    stored with no txid.
+  - A request: the held status, attempts, proof link and bytes stay; the
+    history notes and the `notify` ids of both are kept, and `notified` is
+    false again where the chunk names a transaction. Where both name a
+    batch the newer row's stands: a request posted again in another group
+    send has a new batch, and the reference and 0.13.10 refuse its chunk and
+    with it every later sync. A request with no batch is read, and sent, as
+    one with none, where it was an empty text.
+  - A history note that names a user by number (`user`, `userId`) names it by
+    this store's number, where the reference and 0.13.10 keep the sender's.
+    A user the sync does not bring has none here, so its number is left out
+    of the note.
+  - A spent coin stays spent. An incoming output row whose spender this store
+    does not hold (not sent yet, or not named by the sender) never clears a
+    held spender, where the reference clears it, and a coin the sender holds
+    spent is stored closed and takes its spender when that transaction
+    arrives, by its id, or at the end of the sync by the coin its bytes
+    spend. The bytes are read only where they hash to the row's txid; a row
+    whose own were purged is read by its proof row's. An older
+    row closes a coin offered here only where it names a spender, one this
+    store does not hold `failed`.
+    Until the spender arrives nothing opens the coin: not the status review
+    completing a `failed` transaction, nor a take or the unfail task
+    recovering one, nor the locked-input re-check, whose dry run says so. A
+    coin closed because its own transaction is not signed, or `failed`, waits
+    for no spender: once that transaction is signed and stands, its change is
+    the wallet's.
+  - Spends are settled when all of a sync's rows are in, so the size of a chunk
+    never changes which transaction a coin is spent by. Within the sync a coin
+    that a transaction held here spends by its bytes is only closed.
+  - A newer output row's `txid` is written, as the reference's merge does not:
+    change backed up before its action was signed is listed under its txid and
+    can be spent by the store that takes over.
+  - The mark an abort leaves on its request names the transaction and its
+    outputs by this store's numbers after a sync, and the later of two marks
+    stands. An action aborted at one store and seen by the network at another
+    is taken back there with its change, also where a coin it spent still waits
+    for the chain.
+  - A take of a transaction, or its proof, renews the date of the coins the
+    store holds spent by it. So a store whose re-check heard such a coin unspent
+    before the network took the transaction closes it at the next sync.
+  - What the sync promises. One store of a user writes at a time, the
+    manager's active store; the others are backups that only receive, and a
+    store takes over by `set_active`, or by a pull from a backup. In such a
+    history a sync keeps a backup whole and never opens a coin on a guess.
+    Two stores of one user that both made transactions on the same coins at
+    the same time are outside that promise: there the network settles which
+    transaction lives, and no sync does.
+  - A coin whose spender is not `failed` here keeps it, whatever an incoming
+    row says and whichever spender it names, where the reference and 0.13.10
+    take a newer row's. A coin whose spender is `failed` here is opened by no
+    row, where a newer one opened it: it stays closed and is queued for the
+    locked-input re-check in the sync's own write, and the `Monitor` returns
+    it once a provider answers it unspent and the re-check's own search finds
+    no transaction held that spends it. So a backup lists a coin whose spend was aborted only after
+    a pass of its own `Monitor`.
+  - A coin a row offers that is new to this store, or was closed here with no
+    spender or a `failed` one, is stored spent where a transaction of the user
+    held here that is not `failed` spends it by its bytes. The pending
+    transactions are read once a chunk, all of them once at the end of a sync.
+  - A coin the re-check found spent, with proof, stays closed. The merge leaves
+    this store's row its own date. The coins that wait are kept in
+    `sync_states.sync_map` under `awaitedSpender`, until any sender offers the
+    coin or brings its spender, beside `closingTransaction`,
+    the sender's transactions that are `failed` or not signed.
+  - Every note that arrives is kept, where one with a property more than a
+    held note was left out, and so was every note beside a held history of
+    empty text.
+  - A newer output row without a `purpose`, or with an empty one, keeps the
+    stored `purpose` and `provided_by`: a received coin stays one.
+  - A `completed` transaction of exactly 64 bytes whose bytes come only with
+    its request, in the same chunk or a later one, is `unproven` once the
+    request is stored (`tests/sync_row_merge_tests.rs`).
 
 - Opening a store that needs no migration takes no write: a migration's
   data statement (006's `UPDATE`) runs only after a read built from its own

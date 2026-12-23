@@ -63,6 +63,9 @@
 //!
 //! A caller that would free a coin frees none while a counted row is held.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use futures::TryStreamExt;
 use sqlx::{Row, SqliteConnection};
 
 use super::storage_sqlx::StorageSqlx;
@@ -236,6 +239,80 @@ pub(crate) async fn stored_spenders_of_output(
     Ok(answer)
 }
 
+/// A COIN A STANDING TRANSACTION SPENDS IS OPENED BY NO ABORT AND NO
+/// RELEASE. Called in the write that opened `outputs`, whatever opened them:
+/// each one that a transaction of its own user spends by its bytes, whatever
+/// that one's status but `failed`, is closed again as spent by it, a
+/// `completed` one ahead of any other. Two transactions of the wallet spend
+/// one coin where the network took one the wallet had given up, after the
+/// coin went to another: the coin's row names one of them, and only the
+/// bytes tell of the other once that one ends.
+///
+/// One pass over the bytes of the user's transactions that are not `failed`,
+/// matched in memory; `ending` is the one whose end opened them. Returns the
+/// outputs closed.
+pub(crate) async fn close_if_spent_here(
+    conn: &mut SqliteConnection,
+    outputs: &[i64],
+    ending: Option<i64>,
+) -> Result<HashSet<i64>> {
+    let mut closed = HashSet::new();
+    if outputs.is_empty() {
+        return Ok(closed);
+    }
+    let opened: Vec<(i64, i64, String, u32)> = sqlx::query_as(
+        "SELECT o.output_id, o.user_id, \
+                lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
+         FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+         WHERE o.output_id IN (SELECT value FROM json_each(?)) AND o.spendable = 1 \
+           AND source IS NOT NULL",
+    )
+    .bind(serde_json::to_string(outputs)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let users: BTreeSet<i64> = opened.iter().map(|(_, user, ..)| *user).collect();
+    for user in users {
+        let coins: HashMap<(String, u32), i64> = opened
+            .iter()
+            .filter(|(_, of, ..)| *of == user)
+            .map(|(id, _, txid, vout)| ((txid.clone(), *vout), *id))
+            .collect();
+        let mut spent = Vec::new();
+        {
+            let mut standing = sqlx::query_as::<_, (i64, Vec<u8>)>(
+                "SELECT t.transaction_id, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) AS raw \
+                 FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+                 WHERE t.user_id = ? AND t.transaction_id IS NOT ? \
+                   AND t.status <> 'failed' AND raw IS NOT NULL \
+                 ORDER BY t.status = 'completed' DESC, t.transaction_id",
+            )
+            .bind(user)
+            .bind(ending)
+            .fetch(&mut *conn);
+            while let Some((spender, raw)) = standing.try_next().await? {
+                let Ok(tx) = bsv_rs::transaction::Transaction::from_binary(&raw) else {
+                    continue;
+                };
+                for outpoint in super::internalize_action::extract_input_outpoints(&tx) {
+                    if let Some(output) = coins.get(&outpoint) {
+                        spent.push((*output, spender));
+                    }
+                }
+            }
+        }
+        for (output, spender) in spent {
+            if closed.insert(output) {
+                sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
+                    .bind(spender)
+                    .bind(output)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+        }
+    }
+    Ok(closed)
+}
+
 /// A closed output a pass would open: its row, its outpoint, and the spender
 /// its row records (none, or the `failed` transaction that still holds it).
 #[derive(Debug, Clone, Copy)]
@@ -288,8 +365,13 @@ impl StorageSqlx {
         event_id: Option<i64>,
     ) -> Result<Opening> {
         let mut w = self.write_tx().await?;
-        let held =
+        let mut held =
             stored_spenders_of_output(&mut w, output.output_id, output.txid, output.vout).await?;
+        // Closed by a sync that has not brought its spender yet: one this
+        // store does not hold.
+        if (super::sync_spends::awaited_outputs(&mut w).await?).contains(&output.output_id) {
+            held.unreadable += 1;
+        }
         if !held.none_held() {
             w.rollback().await?;
             tracing::info!(
