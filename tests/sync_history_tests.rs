@@ -126,8 +126,10 @@ async fn step(rig: &mut Rig, dice: &mut Dice) -> Option<String> {
             Some(format!("switch to {}", rig.active))
         }
         _ => {
-            rig.recheck(rig.store()).await;
-            Some("recheck".into())
+            // A backup has a monitor of its own.
+            let store = dice.roll(2) as usize;
+            rig.recheck(&rig.stores[store]).await;
+            Some(format!("recheck {store}"))
         }
     }
 }
@@ -296,6 +298,30 @@ async fn an_action_aborted_at_the_other_store_is_taken_back_when_mined() {
     rig.switch().await;
     rig.mined(action).await;
     holds(&rig).await;
+}
+
+/// A broadcaster refuses an action at A; B takes over, its re-check hears the
+/// coin unspent and opens it; A takes over again and hears that the network
+/// has the action after all: B closes the coin when it hears of that.
+#[tokio::test]
+async fn a_coin_one_store_heard_unspent_closes_when_the_other_hears_it_spent() {
+    for back_at_a in [true, false] {
+        let mut rig = Rig::new().await;
+        rig.receive().await;
+        let action = rig.create(1000, Some(Send::Delayed)).await.unwrap();
+        rig.refused(action).await;
+        if back_at_a {
+            rig.switch().await;
+            rig.recheck(rig.store()).await;
+            rig.switch().await;
+        } else {
+            rig.back_up().await;
+            rig.recheck(&rig.stores[1]).await;
+        }
+        rig.seen(action).await;
+        rig.switch().await;
+        holds(&rig).await;
+    }
 }
 
 fn asked(name: &str, or: u64) -> u64 {

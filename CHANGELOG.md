@@ -376,6 +376,9 @@
     stands. An action aborted at one store and seen by the network at another
     is taken back there with its change, also where a coin it spent still waits
     for the chain.
+  - A take of a transaction, or its proof, renews the date of the coins the
+    store holds spent by it. So a store whose re-check heard such a coin unspent
+    before the network took the transaction closes it at the next sync.
   - What the sync promises. One store of a user writes at a time, the
     manager's active store; the others are backups that only receive, and a
     store takes over by `set_active`, or by a pull from a backup. In such a

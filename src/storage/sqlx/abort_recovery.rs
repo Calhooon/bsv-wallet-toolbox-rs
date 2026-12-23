@@ -634,8 +634,8 @@ pub(crate) async fn held_transaction_on(
 /// input outpoints that is still free (or consumed with no spender
 /// recorded) becomes unspendable (the outpoint is consumed), `spent_by` the
 /// row owner's own transaction row for `txid` where one exists, except a
-/// row named in `skip`. A row another transaction spends is never taken
-/// from it. A row's outpoint is named by its own txid, else by its
+/// row named in `skip`. A row already spent by it only takes the date `now`.
+/// A row another transaction spends is never taken from it. A row's outpoint is named by its own txid, else by its
 /// transaction's, in any case. The outpoints are read from the store's own
 /// copy of the transaction that hashes to `txid` ([`held_transaction_on`]);
 /// without one nothing is marked. Returns whether such a copy was held.
@@ -689,10 +689,13 @@ async fn remark_outpoint(
         // A row another transaction spends is never taken from it; a row
         // already marked consumed with no spender recorded (a door marks a
         // foreign owner's coin so) is stamped with the owner's own row; a
-        // row left `failed` with evidence on record keeps its inputs.
+        // row left `failed` with evidence on record keeps its inputs. A row
+        // already spent by it takes the date: the word that it is spent is
+        // newer than any word that it was not, at whichever store a sync
+        // brings the two together.
         let taken = spent_by.is_some_and(|existing| own != Some(existing));
         let skipped = own.is_some_and(|r| skip.contains(&r));
-        let settled = !spendable && (spent_by.is_some() || own.is_none());
+        let settled = !spendable && own.is_none();
         if taken || skipped || settled {
             continue;
         }
