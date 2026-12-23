@@ -363,6 +363,9 @@
     Until the spender arrives nothing opens the coin: not the status review
     completing a `failed` transaction, nor a take or the unfail task
     recovering one, nor the locked-input re-check, whose dry run says so.
+  - A newer output row's `txid` is written, as the reference's merge does not:
+    change backed up before its action was signed is listed under its txid and
+    can be spent by the store that takes over.
   - What the sync promises. One store of a user writes at a time, the
     manager's active store; the others are backups that only receive, and a
     store takes over by `set_active`, or by a pull from a backup. In such a

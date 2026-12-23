@@ -2386,13 +2386,15 @@ async fn upsert_output(
         // transaction_id (the match key), satoshis, derivation_prefix,
         // derivation_suffix and sequence_number as stored (#276, #298). A
         // store that sends no `purpose`, or `''`, says nothing of it, nor of
-        // `provided_by`: both stay, so a received coin is still one.
+        // `provided_by`: both stay, so a received coin is still one. The
+        // `txid` is written too: a coin backed up before its transaction was
+        // signed has none (#839).
         let purpose = super::sync_merge::said(output.purpose.clone());
         if newer {
             sqlx::query(
                 r#"
                 UPDATE outputs
-                SET basket_id = ?, locking_script = ?,
+                SET basket_id = ?, txid = COALESCE(NULLIF(?, ''), txid), locking_script = ?,
                     script_length = ?, script_offset = ?, type = ?, spendable = ?, change = ?,
                     sender_identity_key = ?, custom_instructions = ?,
                     provided_by = COALESCE(?, provided_by), purpose = COALESCE(?, purpose),
@@ -2402,6 +2404,7 @@ async fn upsert_output(
                 "#,
             )
             .bind(local_basket_id)
+            .bind(&output.txid)
             .bind(&output.locking_script)
             .bind(output.script_length)
             .bind(output.script_offset)

@@ -491,7 +491,7 @@ purpose nobody said is never offered as change (#313). A newer row without a
 `purpose`, or with an empty one, keeps the stored `purpose` and `provided_by` (#839).
 Newer-row updates
 write the reference `mergeExisting` columns (`output_description`, `spent_by`,
-`spending_description` among them) and no others: `transaction_id` (the match
+`spending_description` among them), the `txid` where the row has one (#839), and no others: `transaction_id` (the match
 key), `satoshis`, `derivation_prefix`, `derivation_suffix` and `sequence_number`
 stay as stored (#276, #298); an incoming null clears a written value, but for
 `spent_by`. Equal or older rows keep the existing values, but for a spender
