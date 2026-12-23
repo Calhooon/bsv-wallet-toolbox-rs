@@ -633,7 +633,8 @@ pub(crate) enum CoinsOf<'a> {
 /// recorded) becomes unspendable (the outpoint is consumed), `spent_by` the
 /// row owner's own transaction row for `txid` where one exists, for the
 /// owners `of` names. A row another transaction spends is never taken
-/// from it. The outpoints are read from the store's own
+/// from it. A row's outpoint is named by its own txid, else by its
+/// transaction's, in any case. The outpoints are read from the store's own
 /// copy of the transaction that hashes to `txid` ([`held_transaction_on`]);
 /// without one nothing is marked. Returns whether such a copy was held.
 pub(crate) async fn remark_inputs_spent_on(
@@ -662,10 +663,13 @@ async fn remark_outpoint(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let rows = sqlx::query(
-        "SELECT output_id, user_id, spendable, spent_by FROM outputs WHERE txid = ? AND vout = ?",
+        "SELECT o.output_id, o.user_id, o.spendable, o.spent_by FROM outputs o \
+         WHERE o.vout = ? \
+           AND lower(COALESCE(NULLIF(o.txid, ''), (SELECT s.txid FROM transactions s \
+                 WHERE s.transaction_id = o.transaction_id))) = lower(?)",
     )
-    .bind(source_txid)
     .bind(i64::from(vout))
+    .bind(source_txid)
     .fetch_all(&mut *conn)
     .await?;
     for row in rows {
