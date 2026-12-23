@@ -377,3 +377,48 @@ async fn create_review_crosses_the_storage_wire_as_the_review() {
         other => panic!("expected ReviewActions, got {other:?}"),
     }
 }
+
+/// The review's bundle of a stored competitor of `len` bytes with a proof
+/// row: does its entry name a path, read as written? No path is written for
+/// one of exactly 64 bytes, which rides with its parent as an unproven one.
+#[tokio::test]
+async fn create_review_names_no_path_for_a_64_byte_competitor() {
+    for (len, proven) in [(64usize, false), (65, true)] {
+        let mut f = fixture().await;
+        let mut prev = hex::decode(&f.source).unwrap();
+        prev.reverse();
+        let mut raw = crate::proof_leaf::tx_of_len(len, 0);
+        raw[5..37].copy_from_slice(&prev);
+        let txid = crate::proof_leaf::txid_of(&raw);
+        sqlx::query("UPDATE transactions SET txid = ?, raw_tx = ? WHERE txid = ?")
+            .bind(&txid)
+            .bind(&raw)
+            .bind(&f.competitor)
+            .execute(f.wallet.storage().writer())
+            .await
+            .unwrap();
+        seed_proven_tx(
+            f.wallet.storage(),
+            &txid,
+            &raw,
+            &synth_bump(100_004, &txid).to_binary().unwrap(),
+        )
+        .await;
+        f.competitor = txid.clone();
+        f.raw = raw;
+        let mut beef = f.beef().await;
+        let named = beef
+            .find_txid(crate::tid(&txid))
+            .unwrap()
+            .bump_index_as_written()
+            .is_some();
+        println!("PLACE 3 review, {len} bytes: names a path {named}");
+        assert_eq!(named, proven, "{len} bytes");
+        assert_eq!(
+            beef.find_txid(crate::tid(&f.source)).is_some(),
+            !proven,
+            "{len} bytes"
+        );
+        assert!(beef.verify_valid(false).valid);
+    }
+}

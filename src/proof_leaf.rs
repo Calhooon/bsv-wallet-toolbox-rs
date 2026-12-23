@@ -17,7 +17,7 @@
 //! transaction with no path. Such a transaction is unproven and is judged
 //! as any unproven transaction is; it is never failed for its length.
 
-use bsv_rs::transaction::MerklePath;
+use bsv_rs::transaction::{Beef, MerklePath};
 
 /// The length, in bytes, of a serialized transaction that no merkle path
 /// proves (BRC-237): the length of the two hashes an inner node is made of.
@@ -58,6 +58,26 @@ pub(crate) fn proven_by(raw_tx: &[u8], txid: &str, path: &MerklePath) -> Option<
         return None;
     }
     crate::txid_text::root_text(path, txid)
+}
+
+/// Take the path off every entry of `beef` whose transaction no path proves
+/// ([`path_can_prove`]). The library reads such an entry as an unproven one
+/// whatever the entry names (`BeefTx::bump_index`), but its merges name a
+/// path on it and its writers write that name
+/// (`BeefTx::bump_index_as_written`): a bundle this crate builds carries the
+/// entry as the unproven one it is, for a reader that does not apply the
+/// rule. Nothing the library's sort or its verdict reads is moved.
+pub(crate) fn unlink_unprovable(beef: &mut Beef) {
+    let named: Vec<bsv_rs::Txid> = beef
+        .txs()
+        .iter()
+        .filter(|tx| tx.bump_index().is_none() && tx.bump_index_as_written().is_some())
+        .map(|tx| tx.txid())
+        .collect();
+    for txid in named {
+        // The entry is held, so the only refusal (no such entry) is not met.
+        let _ = beef.set_bump_index(txid, None);
+    }
 }
 
 /// A transaction that parses, of exactly `len` bytes for `len` from 60 up:

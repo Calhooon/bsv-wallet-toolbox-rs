@@ -151,3 +151,81 @@ fn the_prune_keeps_the_parent_of_a_64_byte_entry_a_bundle_carries_linked() {
         );
     }
 }
+
+/// How the bytes of `beef` carry the entry of `txid`: does it name a path?
+/// Read as written, not through the library's own rule
+/// (`BeefTx::bump_index`), since another reader of the bytes may not apply
+/// it.
+fn names_a_path(bytes: &[u8], txid: &str) -> bool {
+    Beef::from_binary(bytes)
+        .unwrap()
+        .find_txid(tid(txid))
+        .expect("the entry rides")
+        .bump_index_as_written()
+        .is_some()
+}
+
+/// The create door's linker writes no path on an entry of exactly 64 bytes
+/// that a merged bundle's path carries, and the prune takes off one a
+/// bundle brought, whether it rebuilds the bundle or keeps it whole.
+#[test]
+fn the_linker_and_the_prune_write_no_path_on_a_64_byte_entry() {
+    for (len, proven) in [(64, false), (65, true)] {
+        let parent = tx_of_len(100, 0x44);
+        let parent_txid = txid_of(&parent);
+        let child = child_of_len(&parent_txid, len);
+        let child_txid = txid_of(&child);
+        // Unlinked beside a path that carries it as a plain hash.
+        let hash = bsv_rs::transaction::MerkleHash::from_hex(&child_txid).unwrap();
+        let path = MerklePath::new(
+            HEIGHT,
+            vec![vec![
+                bsv_rs::transaction::MerklePathLeaf::new(0, hash),
+                bsv_rs::transaction::MerklePathLeaf::new_txid(1, tid(&"11".repeat(32))),
+            ]],
+        )
+        .unwrap();
+        let mut beef = Beef::new();
+        beef.merge_raw_tx(parent.clone(), None).unwrap();
+        beef.merge_raw_tx(child.clone(), None).unwrap();
+        beef.merge_bump(path);
+        super::create_action::link_txids_carried_by_bumps(&mut beef);
+        let linked = names_a_path(&beef.to_binary().unwrap(), &child_txid);
+        println!("PLACE 3 linker, {len} bytes: names a path {linked}");
+        assert_eq!(linked, proven, "the linker, {len} bytes");
+
+        for extra in [false, true] {
+            let mut beef = Beef::new();
+            let index = beef.merge_bump(MerklePath::from_coinbase_txid(tid(&child_txid), HEIGHT));
+            beef.merge_raw_tx(parent.clone(), None).unwrap();
+            beef.merge_raw_tx(child.clone(), Some(index)).unwrap();
+            if extra {
+                beef.merge_raw_tx(tx_of_len(100, 0x45), None).unwrap();
+            }
+            super::create_action::prune_beef_to_roots(&mut beef, std::slice::from_ref(&child_txid))
+                .unwrap();
+            let linked = names_a_path(&beef.to_binary().unwrap(), &child_txid);
+            println!("PLACE 3 prune, {len} bytes, rebuilt {extra}: names a path {linked}");
+            assert_eq!(linked, proven, "the prune, {len} bytes, rebuilt {extra}");
+        }
+    }
+}
+
+/// Compaction takes the path off a 64-byte entry a stored bundle was written
+/// with: the bundle the send task falls back to is posted as it leaves here.
+#[tokio::test]
+async fn compaction_takes_a_written_path_off_a_64_byte_entry() {
+    for (len, proven) in [(64, false), (65, true)] {
+        let (s, child, _, raw) = store(len).await;
+        let mut beef = Beef::new();
+        let index = beef.merge_bump(MerklePath::from_coinbase_txid(tid(&child), HEIGHT + 1));
+        beef.merge_raw_tx(raw, Some(index)).unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        compact_stored_beef(&mut conn, None, &mut beef, None)
+            .await
+            .unwrap();
+        let named = names_a_path(&beef.to_binary().unwrap(), &child);
+        println!("PLACE 3 compaction, {len} bytes: names a path {named}");
+        assert_eq!(named, proven, "{len} bytes");
+    }
+}

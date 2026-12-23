@@ -105,11 +105,16 @@ pub(in crate::storage::sqlx) fn merge_proof_for(
 /// two BUMPs holding the txid the last is taken, as the reference's index
 /// answers (`Beef.ts:576-585`). Since bsv-rs 0.9.0-beta.7 (#765) its merges
 /// link so themselves; this pass keeps the rule for an entry they did not.
+///
+/// A transaction of exactly 64 bytes is never linked, and a link the merges
+/// gave it is taken off (BRC-237, `crate::proof_leaf::unlink_unprovable`).
 pub(in crate::storage::sqlx) fn link_txids_carried_by_bumps(beef: &mut Beef) {
+    crate::proof_leaf::unlink_unprovable(beef);
     let unlinked: Vec<Txid> = beef
         .txs()
         .iter()
         .filter(|tx| tx.bump_index().is_none())
+        .filter(|tx| tx.raw_tx().is_none_or(crate::proof_leaf::path_can_prove))
         .map(|tx| tx.txid())
         .collect();
     let mut linked = false;
@@ -229,6 +234,10 @@ pub(super) fn needed_by_roots(beef: &Beef, txids: &[String], roots: &[String]) -
 /// surviving bump indices are rediscovered on merge, so the result always
 /// serializes with consistent indices.
 ///
+/// An entry no path proves leaves the prune naming none, whether the bundle
+/// is rebuilt or kept whole (`crate::proof_leaf::unlink_unprovable`): every
+/// bundle the ancestor walk builds passes here.
+///
 /// Roots that are absent from `beef` are ignored. If that leaves nothing to
 /// keep, `beef` is left untouched: pruning must never empty a BEEF.
 pub(in crate::storage::sqlx) fn prune_beef_to_roots(
@@ -238,6 +247,8 @@ pub(in crate::storage::sqlx) fn prune_beef_to_roots(
     if beef.txs().is_empty() || roots.is_empty() {
         return Ok(());
     }
+
+    crate::proof_leaf::unlink_unprovable(beef);
 
     // `BeefTx::txid()` re-hashes the raw bytes on every call, so index once.
     let txids: Vec<String> = beef.txs().iter().map(|tx| tx.txid().to_string()).collect();
@@ -308,6 +319,8 @@ pub(in crate::storage::sqlx) async fn compact_stored_beef(
     beef: &mut Beef,
     chain_tracker: Option<&dyn ChainTracker>,
 ) -> Result<()> {
+    // A stored bundle may name a path no path proves.
+    crate::proof_leaf::unlink_unprovable(beef);
     // Collect unproven txids in the BEEF
     let unproven_txids: Vec<String> = beef
         .txs()
