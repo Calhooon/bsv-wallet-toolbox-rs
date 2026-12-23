@@ -587,9 +587,10 @@ word as the same figure; the figure is explicit so a later reading of `None`
 cannot move the door, and no verdict moved (the mempool word's policy verdict
 at the same figure is tested before it; the keeper's reading of 2026-11-01 10:5xZ).
 It passes `work_limit: Some(2^31)` units per input
-(#487: one unit per opcode reached plus each byte hashed; at the beta.3 pin
-the costliest corpus input spends 661, and a P2PKH input of a 10 MB standard
-transaction 10,000,235); at the doors the transaction's inputs share a total
+(#487: one unit per opcode reached plus each byte hashed and, since bsv-rs
+0.10, each byte written onto either stack; at 0.10.0 the costliest input the
+corpus accepts spends 99,901,997, 4.7% of the figure, and a P2PKH input of a
+10 MB transaction 10,000,681); at the doors the transaction's inputs share a total
 of the same 2^31. Both bounds are bsv-rs's one policy type since the beta.5
 re-pin, `spend_verifier::DOOR_WORK_BUDGET =
 WorkBudget::new().with_per_input(Some(2^31)).with_per_transaction(Some(2^31))`

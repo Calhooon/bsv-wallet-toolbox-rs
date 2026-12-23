@@ -84,13 +84,14 @@ impl std::fmt::Debug for dyn SpendVerifier {
 
 /// The work budget at the doors, bsv-rs's one policy type (`WorkBudget`,
 /// bsv-rs #519 and #527), in bsv-rs's `SpendParams::work_limit` units (one
-/// per opcode reached and one per byte fed to a hash, charged only under a
-/// limit): 2^31 per input, the keeper's word of 2026-10-30 on #487, anchored
+/// per opcode reached, one per byte fed to a hash and, since bsv-rs 0.10, one
+/// per byte written onto either stack, charged only under a limit): 2^31 per input, the keeper's word of 2026-10-30 on #487, anchored
 /// on the node's 1 s validation limit, and the same 2^31 per transaction (the
 /// keeper's amendment on #487, the node's limit being per transaction). The
-/// signer reads `per_input` alone. The corpus's costliest input spends 661
-/// units; a P2PKH input of a 10 MB standard transaction 10,000,235. Defined
-/// here, outside the storage's feature gate, so every reader shares it.
+/// signer reads `per_input` alone. At bsv-rs 0.10.0 the
+/// costliest input the corpus accepts spends 99,901,997 units (999 stack
+/// elements of 100,000 bytes), 4.7% of the figure; a P2PKH input of a 10 MB
+/// transaction 10,000,681. Defined here, outside the storage's feature gate, so every reader shares it.
 pub(crate) const DOOR_WORK_BUDGET: WorkBudget = WorkBudget::new()
     .with_per_input(Some(1 << 31))
     .with_per_transaction(Some(1 << 31));

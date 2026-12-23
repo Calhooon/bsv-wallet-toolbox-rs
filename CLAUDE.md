@@ -26,7 +26,7 @@ cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60 -timeout=10  #
 
 **Feature flags:** `sqlite` (default), `mysql`, `remote`, `full` (all three)
 
-**bsv-rs dependency:** crates.io `bsv-rs` at the requirement `"0.9"` on beta, a caret range from the registry (0.9.1 resolved when it moved; the 0.9 line is out and its rule is additive), so `cargo update -p bsv-rs` takes the library's patches. Before it beta pinned exactly (`=0.9.0-beta.10` from the beta.10 re-pin (#533), which carries the stable line's 0.8.13 fix of GHSA-j4w5-4g84-q3f4; `=0.9.0-beta.9` from the beta.9 re-pin, which carries the stable line's 0.8.12 fix of GHSA-33fm-jcm5-4m3m; `=0.9.0-beta.8` from the beta.8 re-pin, which carries the stable line's 0.8.6 to 0.8.11 security fixes; `=0.9.0-beta.7` from #812, `=0.9.0-beta.6` from #566, `=0.9.0-beta.3` from #419, `=0.9.0-beta.1` from #184; main asks `0.8.13`, a caret range, until beta merges into it) with `full` and `http` features. The requirement is the owner's word (epic #80).
+**bsv-rs dependency:** crates.io `bsv-rs` at the requirement `"0.10"` on beta, a caret range from the registry (0.10.0 resolved when it moved, #905), so `cargo update -p bsv-rs` takes the library's patches. Before it beta required `"0.9"` (#900), and before that pinned exactly (`=0.9.0-beta.10` from the beta.10 re-pin (#533), which carries the stable line's 0.8.13 fix of GHSA-j4w5-4g84-q3f4; `=0.9.0-beta.9` from the beta.9 re-pin, which carries the stable line's 0.8.12 fix of GHSA-33fm-jcm5-4m3m; `=0.9.0-beta.8` from the beta.8 re-pin, which carries the stable line's 0.8.6 to 0.8.11 security fixes; `=0.9.0-beta.7` from #812, `=0.9.0-beta.6` from #566, `=0.9.0-beta.3` from #419, `=0.9.0-beta.1` from #184; main asks `0.8.13`, a caret range, until beta merges into it) with `full` and `http` features. The requirement is the owner's word (epic #80).
 
 ## Architecture
 
@@ -104,7 +104,7 @@ Transaction lifecycle: `nosend` | `unsigned` | `unprocessed` | `sending` | `unpr
 
 ## Known Issues / Gotchas
 
-- `bsv-rs` is required as `"0.9"` from crates.io, nothing pinned exactly; a move of the requirement is the owner's word
+- `bsv-rs` is required as `"0.10"` from crates.io, nothing pinned exactly; a move of the requirement is the owner's word
 - The live internalize verifier's word per input (#422) is the spend era's transaction-level bits (`ScriptFlags::standard`, minus the UTXO bits) with the coin era's `UTXO_AFTER_GENESIS`/`UTXO_AFTER_CHRONICLE`, joined by `from_bits` (`input_eras`, `input_word`); mainnet: every unmined spend at tip+1, the block it would be mined in, a mined parent's coin at its proof height's era for the UTXO bits, an unproven parent's coin at tip+1's; testnet/regtest use the spend's era for the coin pending bsv-rs #440. Keep the interim second evaluation's structural/proof and non-script refusals intact when replacing it with #440's hook.
 - `StorageSqlx::pool()` is the READER pool (`query_only`): writes go to `writer()` (one connection) or `write_tx()` (`BEGIN IMMEDIATE`); never await a service or tracker while holding either. `clippy.toml` bans every other `begin` (bsv-wallet-cli #44)
 - One store per file per process: give a `Wallet` and a `Monitor` clones of ONE `StorageSqlx` (`impl Clone` shares the pools and every field); never open the same file twice in one process (two writer pools meet on SQLite's busy handler)
@@ -149,7 +149,7 @@ Shared: test vectors, entity field names (camelCase), API method signatures, sta
 
 | Crate | Version | Purpose |
 |-------|---------|---------|
-| `bsv-rs` | 0.9 (crates.io caret, `full` + `http`; 0.9.1 resolved) | Primitives, transactions, WalletInterface trait |
+| `bsv-rs` | 0.10 (crates.io caret, `full` + `http`; 0.10.0 resolved) | Primitives, transactions, WalletInterface trait |
 | `tokio` | 1 | Async runtime (full features) |
 | `sqlx` | 0.8 | SQLite/MySQL database |
 | `reqwest` | 0.12 | HTTP client |
