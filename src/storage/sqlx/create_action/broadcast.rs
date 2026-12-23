@@ -1,5 +1,6 @@
+use super::super::recovery_records::record_inputs_on;
 use super::super::storage_sqlx::{
-    bump_leaf_index, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
+    bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
 };
 use super::beef_graph::prune_beef_to_roots;
 use super::beef_storage::BeefTxData;
@@ -402,7 +403,7 @@ pub(super) async fn try_network_fallback(
                 // Store locally for future use (best effort: a busy writer
                 // or a failed insert is ignored)
                 let now = Utc::now();
-                if let Ok(mut writer) = storage.writer_conn().await {
+                if let Ok(mut write) = storage.write_tx().await {
                     let _ = sqlx::query(
                         r#"
                         INSERT OR IGNORE INTO proven_tx_reqs
@@ -414,8 +415,10 @@ pub(super) async fn try_network_fallback(
                     .bind(raw_tx)
                     .bind(now)
                     .bind(now)
-                    .execute(&mut *writer)
+                    .execute(&mut *write)
                     .await;
+                    let _ = record_inputs_on(&mut write, txid, raw_tx).await;
+                    let _ = commit(write).await;
                 }
 
                 // Also try to get the merkle proof from the network, and record

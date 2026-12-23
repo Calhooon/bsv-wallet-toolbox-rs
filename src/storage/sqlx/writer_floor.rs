@@ -4,7 +4,9 @@
 //! THE FLOOR is the one row of the `writer_floor` table (migration 010): the
 //! lowest generation of this crate that may write to the store. A build writes
 //! its own there when it migrates, and never lowers it. It is a stamp and no
-//! more: a build from before 010 does not know it and is not stopped.
+//! more: a build from before 010 does not know it and is not stopped, so no
+//! record of 010 may be read as if none had written since
+//! (`recovery_reads.rs`).
 //!
 //! WHO READS IT: the writer connection, each time the pool opens one, and
 //! `make_available` and `migrate`. Where the floor is above this build that
@@ -74,6 +76,14 @@ pub(crate) async fn refuses(conn: &mut SqliteConnection) -> std::result::Result<
     sqlx::query_scalar("PRAGMA query_only")
         .fetch_one(conn)
         .await
+}
+
+/// Whether the store is above this build, asked of a reader.
+pub(crate) async fn is_above_this_build(reader: &Pool<Sqlite>) -> Result<bool> {
+    let mut conn = reader.acquire().await?;
+    Ok(floor_on(&mut conn)
+        .await?
+        .is_some_and(|floor| floor > WRITER_GENERATION))
 }
 
 /// Raise the store's floor to this build's generation, in the migration's

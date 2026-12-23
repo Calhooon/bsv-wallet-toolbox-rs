@@ -8,6 +8,7 @@ use crate::services::broadcast_memory::{
 };
 
 use super::super::competitor_proof::TakeRows;
+use super::super::recovery_records::{record_leaving_on, Leaving};
 
 /// How many notes a request's history keeps, the newest.
 pub(in crate::storage::sqlx) const REQ_HISTORY_NOTES_KEPT: usize = 32;
@@ -413,13 +414,18 @@ impl StorageSqlx {
             // Update status to sending: only a request still waiting. One
             // another write moved since this pass picked it (a retire, a
             // take, a proof) keeps its word and is not posted.
+            let mut tx = self.write_tx().await?;
             let waiting = sqlx::query("UPDATE proven_tx_reqs SET status = 'sending', updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
                 .bind(now)
                 .bind(req.proven_tx_req_id)
-                .execute(&mut *self.writer_conn().await?)
+                .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            if waiting == 0 {
+            if waiting > 0 {
+                record_leaving_on(&mut tx, std::slice::from_ref(&req.txid), Leaving::POSTED)
+                    .await?;
+                commit(tx).await?;
+            } else {
                 tracing::debug!(
                     txid = %req.txid,
                     "send_waiting: the request moved since this pass picked it; not posted"

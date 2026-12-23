@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
+use super::recovery_records::{forget_no_on, record_inputs_on};
 use super::storage_sqlx::sequence_number_from_row;
 use super::StorageSqlx;
 
@@ -392,6 +393,23 @@ pub async fn get_sync_chunk_internal(
             }
         }
     }
+
+    // The other store can post what it is given.
+    let with_bytes = |raw_tx: &Option<Vec<u8>>| raw_tx.as_ref().is_some_and(|raw| !raw.is_empty());
+    let transactions = chunk.transactions.iter().flatten();
+    let requests = chunk.proven_tx_reqs.iter().flatten();
+    let mut given: Vec<String> = transactions
+        .filter(|tx| with_bytes(&tx.raw_tx))
+        .filter_map(|tx| tx.txid.clone())
+        .chain(
+            requests
+                .filter(|req| with_bytes(&req.raw_tx))
+                .map(|req| req.txid.clone()),
+        )
+        .collect();
+    given.sort_unstable();
+    given.dedup();
+    storage.record_returned(&given).await?;
 
     Ok(chunk)
 }
@@ -1722,6 +1740,7 @@ async fn upsert_proven_tx(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
+            record_inputs_on(conn, &ptx.txid, &ptx.raw_tx).await?;
         }
 
         Ok(UpsertResult {
@@ -1747,6 +1766,7 @@ async fn upsert_proven_tx(
         .bind(ptx.updated_at)
         .execute(&mut *conn)
         .await?;
+        record_inputs_on(conn, &ptx.txid, &ptx.raw_tx).await?;
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
@@ -1821,6 +1841,7 @@ async fn upsert_proven_tx_req(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
+            record_inputs_on(conn, &req.txid, req.raw_tx.as_deref().unwrap_or_default()).await?;
         }
 
         Ok(UpsertResult {
@@ -1855,6 +1876,7 @@ async fn upsert_proven_tx_req(
         .bind(req.updated_at)
         .execute(&mut *conn)
         .await?;
+        record_inputs_on(conn, &req.txid, req.raw_tx.as_deref().unwrap_or_default()).await?;
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
@@ -2030,6 +2052,10 @@ async fn upsert_transaction(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
+            forget_no_on(&mut *conn, local_id).await?;
+            if let (Some(txid), Some(raw_tx)) = (&tx.txid, &tx.raw_tx) {
+                record_inputs_on(conn, txid, raw_tx).await?;
+            }
         }
 
         Ok(UpsertResult {
@@ -2060,6 +2086,9 @@ async fn upsert_transaction(
         .bind(tx.updated_at)
         .execute(&mut *conn)
         .await?;
+        if let (Some(txid), Some(raw_tx)) = (&tx.txid, &tx.raw_tx) {
+            record_inputs_on(conn, txid, raw_tx).await?;
+        }
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
