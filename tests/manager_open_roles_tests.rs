@@ -486,3 +486,43 @@ async fn a_store_the_rows_name_becomes_the_active_by_set_active_alone() {
     assert_eq!(to_b, "ok");
     assert_eq!((end, on_b), (("B".to_string(), true), 1));
 }
+
+/// Two adds whose stores refuse, then an open where the first answers and
+/// the second still refuses: the first takes its role all the same, and
+/// `set_active` to it carries the active's rows. `set_active` to the second
+/// answers its refusal while it refuses, and moves there once it answers.
+#[tokio::test]
+async fn a_store_that_answers_beside_one_that_refuses_takes_its_role() {
+    let cell = Cell {
+        n: 2,
+        switched: false,
+        role: Role::Active,
+        fails: Fails::SetActive,
+    };
+    let (doubles, mgr) = setup(cell).await;
+    seed_all(&doubles[0].inner, 1, 'a', true, true).await;
+    let mut added = Vec::new();
+    for sik in [THIRD, FOURTH] {
+        let d = Arc::new(sync_support::double::Double::new(
+            (*naming(sik, SRC).await).clone(),
+        ));
+        d.refuse_user_reads.store(true, Ordering::SeqCst);
+        assert!(mgr.add_wallet_storage_provider(d.clone()).await.is_err());
+        added.push(d);
+    }
+    added[0].refuse_user_reads.store(false, Ordering::SeqCst);
+    let open = refusal(&mgr.make_available().await);
+    let backups = mgr.get_backup_stores().await;
+    let to_fourth = refusal(&mgr.set_active(FOURTH).await);
+    let to_third = refusal(&mgr.set_active(THIRD).await);
+    let on_third = (
+        state(&mgr).await,
+        count(&added[0].inner, "SELECT COUNT(*) FROM transactions").await,
+    );
+    println!("WITNESS open {open}; backups {}; set_active(D) {to_fourth}; set_active(C) {to_third}: {on_third:?}", backups.len());
+    let refused = "Storage error: rows refused the user read";
+    assert_eq!([open.as_str(), &to_fourth], [refused; 2]);
+    assert_eq!(to_third, "ok");
+    assert_eq!(on_third, (("C".to_string(), true), 1));
+    assert_eq!(backups, vec![DST.to_string(), THIRD.to_string()]);
+}

@@ -110,6 +110,26 @@ fn active_enabled(
             .all(|s| s.user.as_ref().and_then(|u| u.active_storage.as_ref()) == Some(key))
 }
 
+/// A store's answers to its open: its index and itself, its settings and
+/// its row of the wallet's user.
+type Opened = (usize, Arc<dyn MonitorStorage>, TableSettings, TableUser);
+
+/// Marks the stores that answered open. Stores are only ever appended, so an
+/// index names the store it was copied from while that store is the one at
+/// the index.
+fn mark_open(stores: &mut [ManagedStorage], opened: Vec<Opened>) {
+    for (i, storage, settings, user) in opened {
+        if let Some(store) = stores
+            .get_mut(i)
+            .filter(|s| Arc::ptr_eq(&s.storage, &storage))
+        {
+            store.settings = Some(settings);
+            store.user = Some(user);
+            store.is_available = true;
+        }
+    }
+}
+
 /// Default lock acquisition timeout in seconds.
 const LOCK_TIMEOUT_SECS: u64 = 30;
 
@@ -532,6 +552,16 @@ impl WalletStorageManager {
         Ok(())
     }
 
+    /// Whether `key` is an open store's.
+    async fn is_open_store(&self, key: &str) -> bool {
+        self.stores.read().await.iter().any(|s| {
+            s.is_open()
+                && s.settings
+                    .as_ref()
+                    .is_some_and(|t| t.storage_identity_key == key)
+        })
+    }
+
     /// Whether every open store's cached row of the wallet's user names `key`.
     async fn every_row_names(&self, key: &str) -> bool {
         self.stores
@@ -611,7 +641,7 @@ impl WalletStorageManager {
         };
 
         // Initialize each store and find/create its user; the answers of the
-        // stores that answered are written even when a later store fails.
+        // stores that answered are kept even when a later store fails.
         let mut answered = Vec::with_capacity(pending.len());
         let mut outcome = Ok(());
         for (i, storage) in pending {
@@ -630,23 +660,20 @@ impl WalletStorageManager {
                 }
             }
         }
-        {
-            // Stores are only ever appended, so an index names the store it
-            // was copied from while that store is the one at the index.
-            let mut stores = self.stores.write().await;
-            for (i, storage, settings, user) in answered {
-                if let Some(store) = stores
-                    .get_mut(i)
-                    .filter(|s| Arc::ptr_eq(&s.storage, &storage))
-                {
-                    store.settings = Some(settings);
-                    store.user = Some(user);
-                    store.is_available = true;
-                }
+        // A store of an available manager is marked open and given its role
+        // in one step, the partition's: a call dropped before it leaves the
+        // store not open, for the next open to take in. A manager not yet
+        // available takes no role from an open that failed: every entry
+        // opens it again, and that open's partition reads every row.
+        if let Err(e) = outcome {
+            if !*self.is_available.read().await {
+                mark_open(&mut self.stores.write().await, answered);
+            } else if !answered.is_empty() {
+                self.partition_roles(None, answered).await?;
             }
+            return Err(e);
         }
-        outcome?;
-        self.partition().await
+        self.partition_roles(None, answered).await
     }
 
     /// Partitions the stores into active, backups and conflicting from the
@@ -659,20 +686,23 @@ impl WalletStorageManager {
     /// names what the active's row or a backup's names (the switch's two
     /// sides): `set_active` can then still finish or undo the switch.
     async fn partition(&self) -> Result<TableSettings> {
-        self.partition_roles(None).await
+        self.partition_roles(None, Vec::new()).await
     }
 
     /// The partition that ends a `set_active`: the active is the open store
     /// `key`, a store whose row names another is conflicting, and no switch
     /// is unfinished.
     async fn partition_on(&self, key: &str) -> Result<TableSettings> {
-        self.partition_roles(Some(key)).await
+        self.partition_roles(Some(key), Vec::new()).await
     }
 
-    /// The body of `partition` (`to` is `None`) and `partition_on`.
+    /// The body of `partition` (`to` is `None`) and `partition_on`; an open
+    /// hands it the stores that answered (`opened`), marked open here and
+    /// nowhere else once the manager is available, so an open store always
+    /// has a role.
     ///
     /// All or nothing against a dropped or panicking call: everything it
-    /// reads and writes is under the stores read lock and then, taken in this
+    /// reads and writes is under the stores write lock and then, taken in this
     /// order, `active_index`, `backup_indices`, `conflicting_indices`,
     /// `auth_id` and `is_available` (each for write): it computes the roles
     /// and writes every field with no await, so an add's partition and a
@@ -680,8 +710,8 @@ impl WalletStorageManager {
     /// dropped while it waits on a lock has changed none of the manager's
     /// fields; once it holds them all it has no await left.
     /// The services take the new active's broadcast memory after them all.
-    /// It holds the stores read lock from its read of the rows through its
-    /// last write: a cached row is written only under the stores write
+    /// It holds the stores lock from its read of the rows through its
+    /// last write: a cached row is written only under that
     /// lock, so no row moves between a partition's read and its writes, and
     /// a partition that read older rows cannot write after one that read
     /// newer. It cannot wait on itself: no caller holds a state lock when it
@@ -713,8 +743,12 @@ impl WalletStorageManager {
     /// one awaits nothing but the next in that order. So every holder of a
     /// state lock releases it without waiting on a store or on a holder of an
     /// earlier lock in that order, a writer queued on a lock included.
-    async fn partition_roles(&self, to: Option<&str>) -> Result<TableSettings> {
-        let stores = self.stores.read().await;
+    async fn partition_roles(
+        &self,
+        to: Option<&str>,
+        opened: Vec<Opened>,
+    ) -> Result<TableSettings> {
+        let mut stores = self.stores.write().await;
         // Every lock, in the order above, the stores still held; no await
         // after them.
         let mut active_index = self.active_index.write().await;
@@ -722,6 +756,7 @@ impl WalletStorageManager {
         let mut conflicting_indices = self.conflicting_indices.write().await;
         let mut auth = self.auth_id.write().await;
         let mut is_available = self.is_available.write().await;
+        mark_open(&mut stores, opened);
         // Only the stores the manager has opened: a store pushed by
         // `add_wallet_storage_provider` whose open has not ended is not yet
         // one of the stores the partition answers for.
@@ -1014,6 +1049,8 @@ impl WalletStorageManager {
     /// wallet's user names the active (or, while a `set_active` is
     /// unfinished, either side of that switch), else as a conflicting store.
     /// When every row names the store added, `set_active` to it moves there.
+    /// A call dropped or failed part way leaves the store out, or listed and
+    /// not open: the next `make_available`, or `set_active` to it, opens it.
     pub async fn add_wallet_storage_provider(
         &self,
         provider: Arc<dyn MonitorStorage>,
@@ -1348,24 +1385,19 @@ impl WalletStorageManager {
             self.make_available().await?;
         }
 
-        // Find the store with matching identity key
-        let stores = self.stores.read().await;
-        let _new_active_idx = stores
-            .iter()
-            .position(|s| {
-                s.settings
-                    .as_ref()
-                    .map(|settings| settings.storage_identity_key == storage_identity_key)
-                    .unwrap_or(false)
-            })
-            .ok_or_else(|| {
-                Error::InvalidArgument(format!(
+        // A key no open store has may be that of a store whose add was
+        // dropped or failed: the stores still to open are opened, for this
+        // key alone. One that fails is the answer unless the target opened.
+        if !self.is_open_store(storage_identity_key).await {
+            let opened = self.make_available().await;
+            if !self.is_open_store(storage_identity_key).await {
+                opened?;
+                return Err(Error::InvalidArgument(format!(
                     "Storage {} not found in managed stores",
                     storage_identity_key
-                ))
-            })?;
-
-        drop(stores);
+                )));
+            }
+        }
 
         // The no-op is decided from the stores' rows, read again, and not
         // from the manager's own view of its active alone.

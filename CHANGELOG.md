@@ -233,7 +233,10 @@
     `add_wallet_storage_provider` never does, where the reference's chooses
     again from the rows. The store added joins as a backup when its row names
     the active, or either side of a switch not finished, and as a conflicting
-    store otherwise.
+    store otherwise. An add dropped or failed part way leaves the store with
+    no role until the next `make_available`, or a `set_active` to it, opens
+    it and gives it one; that `set_active` then copies the active's rows to
+    it before it moves there.
   - The manager acts for its own identity alone: a call whose `AuthId` names
     another is refused, `Access denied: Identity key mismatch`. For its own
     it sets the user number the active store holds, whatever number the
