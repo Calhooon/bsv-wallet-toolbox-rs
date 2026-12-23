@@ -202,6 +202,7 @@
 
 ### Fixed
 
+- After a panic while one of them is held, the provider lists, rates and broadcast memory of `Services`, the store's settings, services, name, identity key and known users, the manager's settings and services, and `InMemoryBroadcastMemory` answer as before it. `lock_utils::lock_read` and `lock_write` take the value back and never answer an error; the module says what each lock holds and why its value stands.
 - A panic in a monitor task costs that task one cycle. It is caught and recorded as a failed run under the task's name, and the task runs again at its next cycle. `Monitor::health()` says so until a run of the task succeeds: `all_tasks_healthy()` is false, `consecutive_errors` counts it and `last_error` reads `Internal error: panicked: <message>`. A `setup()` that fails is recorded the same way and tried again at the next cycle.
   - `Monitor::run_once()` goes on past a task that panics: that task's `TaskResult` has no items and the message as its one error. It now records each task's run in the health. A task that answers an error still ends the run with that error.
   - The Arcade event loop is started again at the task's next cycle when it ends, and the health says that it ended when it ends. An event whose handling panics is recorded in the health and the events after it are applied.

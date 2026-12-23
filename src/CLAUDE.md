@@ -34,7 +34,7 @@ This is the main source directory for `bsv-wallet-toolbox`, a Rust port of the T
 | `lib.rs` | 159 | Crate root with module declarations, re-exports, and crate-level documentation |
 | `error.rs` | 166 | Error types using `thiserror` with variants for storage, auth, service, transaction, sync, validation, and internal errors |
 | `utils.rs` | 128 | Security utilities: `constant_time_eq` for timing-safe byte comparisons (HMAC, tokens) |
-| `lock_utils.rs` | 20 | Safe `RwLock` acquisition helpers (`lock_read`, `lock_write`) that return `Error::Internal` instead of panicking on poison |
+| `lock_utils.rs` | 36 | `RwLock` helpers (`lock_read`, `lock_write`) that take the value back after a holder panicked, and what each lock they are used on holds |
 
 ## Modules
 
@@ -65,7 +65,7 @@ pub mod lock_utils;  // lock_read(), lock_write() - safe RwLock helpers
 ```
 
 - `utils::constant_time_eq(a, b)` - XOR-accumulation comparison to prevent timing side-channel attacks on HMACs, tokens, and key material
-- `lock_utils::lock_read(lock)` / `lock_utils::lock_write(lock)` - Convert poisoned `RwLock` errors into `Error::Internal` instead of panicking
+- `lock_utils::lock_read(lock)` / `lock_utils::lock_write(lock)` - Take the lock whether or not a holder of it panicked; never an error. Only for a value a cut-short write leaves meaningful (the file says which, and why)
 
 ### Storage Types
 
@@ -244,7 +244,7 @@ The `Error` enum in `error.rs` organizes errors by category:
 | Transaction | `TransactionError`, `InvalidTransactionStatus`, `InsufficientFunds` | Transaction processing |
 | Validation | `ValidationError`, `InvalidArgument`, `InvalidOperation` | Input validation and operation errors |
 | Sync | `SyncError`, `SyncConflict`, `LockTimeout` | Multi-storage synchronization and lock acquisition |
-| Wrapped | `SdkError`, `JsonError`, `IoError`, `SqlxError` (sqlite feature), `HttpError`, `Internal` | Errors from dependencies and internal failures (poisoned locks, etc.) |
+| Wrapped | `SdkError`, `JsonError`, `IoError`, `SqlxError` (sqlite feature), `HttpError`, `Internal` | Errors from dependencies and internal failures (a monitor task's panic, etc.) |
 
 ## Usage
 

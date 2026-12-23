@@ -4805,3 +4805,88 @@ mod tests {
 #[cfg(test)]
 #[path = "served_path_tests.rs"]
 mod served_path_tests;
+
+#[cfg(test)]
+mod lock_tests {
+    //! A panic while one of the locks of `Services` is held: the calls after
+    //! it answer as the ones before it did.
+
+    use super::*;
+
+    fn panics_while_held<T: Send + Sync>(lock: &RwLock<T>) {
+        std::thread::scope(|threads| {
+            let holder = threads.spawn(|| {
+                let _held = lock_write(lock).unwrap();
+                panic!("planted with the lock held");
+            });
+            assert!(holder.join().is_err());
+        });
+        assert!(lock.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn services_answer_after_a_panic_with_any_of_their_locks_held() {
+        let services = Services::with_options(
+            crate::services::Chain::Main,
+            crate::services::arcade_test_options(),
+        )
+        .unwrap();
+        let count = |s: &Services| {
+            (
+                s.get_merkle_path_count().unwrap(),
+                s.get_raw_tx_count().unwrap(),
+                s.post_beef_count().unwrap(),
+                s.get_utxo_status_count().unwrap(),
+            )
+        };
+        let before = count(&services);
+        let rate = services
+            .get_fiat_exchange_rate(FiatCurrency::USD, None)
+            .await
+            .unwrap();
+        let memory = StdArc::new(crate::services::InMemoryBroadcastMemory::new());
+        services.set_broadcast_memory(memory);
+
+        panics_while_held(&services.get_merkle_path_services);
+        panics_while_held(&services.get_raw_tx_services);
+        panics_while_held(&services.post_beef_services);
+        panics_while_held(&services.get_utxo_status_services);
+        panics_while_held(&services.get_status_for_txids_services);
+        panics_while_held(&services.fiat_exchange_rates);
+        panics_while_held(&services.broadcast_memory);
+
+        assert_eq!(count(&services), before);
+        services.get_services_call_history(true).unwrap();
+        lock_write(&services.get_status_for_txids_services)
+            .unwrap()
+            .next();
+        assert_eq!(
+            services
+                .get_fiat_exchange_rate(FiatCurrency::USD, None)
+                .await
+                .unwrap(),
+            rate
+        );
+        assert!(WalletServices::broadcast_memory(&services).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_in_memory_broadcast_memory_answers_after_a_panic_with_it_held() {
+        use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
+        let memory = crate::services::InMemoryBroadcastMemory::new();
+        memory
+            .record_broadcast_status("ab", "p", BROADCAST_STATUS_SEEN)
+            .await
+            .unwrap();
+        memory.panic_while_held();
+        assert_eq!(
+            memory.status_of("ab", "p").as_deref(),
+            Some(BROADCAST_STATUS_SEEN)
+        );
+        memory
+            .record_broadcast_status("cd", "p", BROADCAST_STATUS_SEEN)
+            .await
+            .unwrap();
+        assert_eq!(memory.len(), 2);
+    }
+}
