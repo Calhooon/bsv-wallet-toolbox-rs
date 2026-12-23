@@ -4,8 +4,9 @@
 //!
 //! The subject parses: one input with an empty unlocking script, spending a
 //! parent the bundle proves, and one output with a four-byte script. Its
-//! entry names a path index. Two shapes: the path does not carry the
-//! subject's txid; the path carries it and the tracker confirms the root.
+//! entry names a path index, or none. With one, two shapes: the path does
+//! not carry the subject's txid; the path carries it and the tracker
+//! confirms the root.
 //! A 64-byte subject is refused by name and nothing is written or posted.
 //! Its 65-byte twin (one more byte in the output's script) is received as
 //! today: proven by the path that carries it, unproven by one that does not.
@@ -39,8 +40,10 @@ fn tid(text: &str) -> bsv_rs::Txid {
 
 type W = Wallet<StorageSqlx, MockWalletServices>;
 
-/// The refusal a 64-byte subject is answered with.
-const REFUSAL: &str = "a transaction of exactly 64 bytes cannot be received";
+/// What a host reads for a 64-byte subject: the stable line's own sentence,
+/// whether the bundle claims a path for it or not.
+const REFUSAL: &str = "Validation error: a transaction of exactly 64 bytes cannot be received: \
+     a merkle path can never complete it";
 
 /// A parent with one output any empty unlocking script spends (`OP_1`).
 fn parent() -> Transaction {
@@ -83,6 +86,8 @@ enum Path {
     /// One path carrying both the parent's txid and its own, which proves
     /// the parent too.
     Shared,
+    /// None: an unproven entry.
+    None,
 }
 
 /// An AtomicBEEF of the proven parent and the subject of `script_len`,
@@ -110,13 +115,14 @@ fn bundle(script_len: usize, path: Path) -> (Vec<u8>, String, usize) {
     beef.merge_raw_tx(parent.to_binary(), Some(parent_bump))
         .unwrap();
     let subject_bump = match path {
-        Path::Carries => beef.merge_bump(MerklePath::from_coinbase_txid(
+        Path::Carries => Some(beef.merge_bump(MerklePath::from_coinbase_txid(
             tid(&txid),
             PAYING_PROOF_HEIGHT + 1,
-        )),
-        Path::Elsewhere | Path::Shared => parent_bump,
+        ))),
+        Path::Elsewhere | Path::Shared => Some(parent_bump),
+        Path::None => None,
     };
-    beef.merge_raw_tx(raw.clone(), Some(subject_bump)).unwrap();
+    beef.merge_raw_tx(raw.clone(), subject_bump).unwrap();
     (atomic(&mut beef, &txid), txid, raw.len())
 }
 
@@ -241,7 +247,7 @@ async fn receive_bytes(tx: Vec<u8>, txid: &str) -> Seen {
 
 fn refused_and_nothing_written(seen: &Seen) {
     assert!(
-        seen.answer.as_ref().is_err_and(|e| e.contains(REFUSAL)),
+        seen.answer.as_ref().is_err_and(|e| e.ends_with(REFUSAL)),
         "a 64-byte subject is refused by name: {:?}",
         seen.answer
     );
@@ -264,6 +270,22 @@ async fn a_64_byte_subject_whose_path_does_not_carry_it_is_refused_by_name() {
     let (seen, len) = receive(4, Path::Elsewhere).await;
     assert_eq!(len, 64);
     refused_and_nothing_written(&seen);
+}
+
+#[tokio::test]
+async fn a_64_byte_subject_that_claims_no_path_is_refused_by_name() {
+    let (seen, len) = receive(4, Path::None).await;
+    assert_eq!(len, 64);
+    refused_and_nothing_written(&seen);
+}
+
+#[tokio::test]
+async fn the_65_byte_twin_that_claims_no_path_is_received_unproven() {
+    let (seen, len) = receive(5, Path::None).await;
+    assert_eq!(len, 65);
+    assert_eq!(seen.answer, Ok(true));
+    assert_eq!((seen.proof_rows, seen.posts), (0, 1));
+    assert_eq!(seen.status.as_deref(), Some("unproven"));
 }
 
 #[tokio::test]
