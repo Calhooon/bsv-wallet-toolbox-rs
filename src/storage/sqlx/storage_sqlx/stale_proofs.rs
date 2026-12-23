@@ -204,12 +204,13 @@ const fn gives_way_to_unfail(word: Word) -> bool {
 /// `review_proofs`), in the caller's write. The proof row and its record go,
 /// as in [`demote_stale_proof_on`], and the link of every row that named it
 /// is cleared; what differs is the words. A row keeps its status (a
-/// `completed` one reads `unproven`: its proof is gone). A request the txid
-/// holds keeps its word; where it holds none, one that asks (`unmined`) is
-/// made for a row that is not `failed`. The wallet's own `failed` row stays
-/// `failed`; released on no evidence, its request reads `unfail`, the unfail
-/// task's to ask a provider about (`refuted_recovery`), where its word
-/// gives way to that one ([`gives_way_to_unfail`]) or none was held.
+/// `completed` one reads `unproven`: its proof is gone). For a live row of
+/// the txid, any user's, an `invalid` request asks again (`unmined`), and
+/// one that asks is made where the txid holds none; a request of any other
+/// word keeps it. The wallet's own `failed` row stays `failed`; released on
+/// no evidence and with no live row beside it, its request reads `unfail`,
+/// the unfail task's to ask a provider about (`refuted_recovery`), where its
+/// word gives way to that one ([`gives_way_to_unfail`]) or none was held.
 pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
@@ -249,18 +250,23 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     .execute(&mut *conn)
     .await?;
     remove_proof_row_on(&mut *conn, txid, proven_tx_id).await?;
+    let live = live_rows_on(&mut *conn, txid).await? > 0;
+    let gives_way = word
+        .as_deref()
+        .is_none_or(|w| gives_way_to_unfail(request_words::read(w)));
     if word.is_none() {
         // Made ahead of the question, which is written on it.
         make_request_on(&mut *conn, txid, &raw_tx, now).await?;
+    } else if gives_way && live {
+        // The live row's: only a request that asks can complete it.
+        ask_again_on(&mut *conn, txid, &raw_tx, now).await?;
     }
-    let asked = word
-        .as_deref()
-        .is_none_or(|w| gives_way_to_unfail(request_words::read(w)))
+    let asked = gives_way
         && crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(
             &mut *conn, txid, now,
         )
         .await?;
-    if word.is_none() && !asked && live_rows_on(&mut *conn, txid).await? == 0 {
+    if word.is_none() && !asked && !live {
         // `failed` rows alone, not asked about: nothing asks.
         sqlx::query("DELETE FROM proven_tx_reqs WHERE txid = ?")
             .bind(txid)
@@ -447,7 +453,9 @@ mod tests {
 
     /// Every request word, in each spelling a store may hold, beside a
     /// `failed` row whose linked proof is refuted: `invalid` alone is put to
-    /// the unfail task, as a request made there is; every other stands.
+    /// the unfail task, as a request made there is; every other stands. The
+    /// table is of a txid with no live row: beside one, `invalid` reads
+    /// `unmined` instead (`tests/refuted_failed_row_tests.rs`).
     #[tokio::test]
     async fn only_an_ended_request_takes_the_unfail_tasks_word() {
         let mut wrong = Vec::new();
