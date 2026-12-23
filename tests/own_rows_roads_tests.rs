@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bsv_rs::transaction::Beef;
-use bsv_rs::wallet::{AbortActionArgs, Outpoint};
+use bsv_rs::wallet::{AbortActionArgs, CreateActionInput, Outpoint};
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::storage::*;
 use roads::*;
@@ -272,6 +272,79 @@ async fn a_signature_is_judged_on_what_the_caller_holds() {
         }
         if answers[0].is_ok() || answers.iter().any(|a| *a != answers[0]) {
             wrong.push(format!("{name}: {answers:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The create door's own signature is judged as `processAction`'s is: on
+/// what the caller holds and what is proven. The answer is the same beside
+/// another user's transaction, and it is another where the caller holds it.
+#[tokio::test]
+async fn a_signature_at_the_create_door_is_judged_on_what_the_caller_holds() {
+    let mut wrong = Vec::new();
+    for name in ["store", "manager"] {
+        let mut answers = Vec::new();
+        for holds in [
+            None,
+            Some(("b", "nosend")),
+            Some(("b", "sending")),
+            Some(("b", "unproven")),
+            Some(("b", "failed")),
+            Some(("a", "unproven")),
+        ] {
+            let f = Fixture::with_tracker().await;
+            let coin = open(&"77".repeat(32), &[50_000]);
+            // Its script fails whatever unlocks it.
+            let source = [("79".repeat(32), 0)];
+            let shut = signed(&source, &[(60_000, vec![0x00])], 0x51);
+            if let Some((who, word)) = holds {
+                let user = if who == "a" { f.a } else { f.b };
+                f.tx(user, &shut, word, "a-shut", true).await;
+            }
+            let input = CreateActionInput {
+                outpoint: Outpoint::from_string(&format!("{}.0", coin.0)).unwrap(),
+                input_description: "an input".into(),
+                unlocking_script: None,
+                unlocking_script_length: Some(1),
+                sequence_number: None,
+            };
+            let named = beef(&[(&coin, Some(900_001))], None).to_binary().unwrap();
+            let args = create(Some(vec![input]), Some(named), None);
+            let sign = |_: &StorageCreateActionResult| {
+                let inputs = [(coin.0.clone(), 0), (shut.0.clone(), 0)];
+                Ok(signed(&inputs, &[(1_000, vec![0x61])], 0x51).1)
+            };
+            let process = StorageProcessActionArgs {
+                is_new_tx: true,
+                is_send_with: false,
+                is_no_send: true,
+                is_delayed: false,
+                reference: None,
+                txid: None,
+                raw_tx: None,
+                send_with: vec![],
+            };
+            let door = CreateActionDoor {
+                sign_and_process: Some(SignAndProcess {
+                    sign: &sign,
+                    process,
+                }),
+                ..Default::default()
+            };
+            let road = road(&f, name).await;
+            let done = road.storage.create_action_at_door(&road.auth, args, door);
+            answers.push(match done.await {
+                Ok(_) => "signed".to_string(),
+                Err(refusal) => refusal.into_error().to_string(),
+            });
+        }
+        let own = answers.pop().unwrap();
+        if answers
+            .iter()
+            .any(|a| *a != answers[0] || *a == own || a == "signed")
+        {
+            wrong.push(format!("{name}: {answers:#?}, the caller's own: {own}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
