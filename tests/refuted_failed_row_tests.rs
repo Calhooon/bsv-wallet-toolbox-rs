@@ -18,10 +18,12 @@
 
 use std::sync::Arc;
 
+use bsv_rs::transaction::MerklePath;
 use bsv_rs::wallet::{AbortActionArgs, ListOutputsArgs};
+use bsv_wallet_toolbox_rs::monitor::{reprove_anchor, LostProofReask, ReproveOutcome};
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{
-    GetMerklePathResult, GetStatusForTxidsResult, TxStatusDetail,
+    BroadcastStatus, GetMerklePathResult, GetStatusForTxidsResult, TxStatusDetail,
 };
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::StorageSqlx;
@@ -554,4 +556,121 @@ async fn a_never_broadcast_row_that_links_the_proof_is_let_go_beside_a_completed
 #[tokio::test]
 async fn a_never_broadcast_row_that_links_the_proof_is_let_go_beside_an_invalid_request() {
     never_broadcast_rows_are_let_go(Kind::Linked, true, 190).await;
+}
+
+/// The transaction whose output `mined`'s spend, the coinbase of block 9.
+const PARENT_HEX: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0704ffff001d0134ffffffff0100f2052a0100000043410411db93e1dcdb8a016b49840f8c53bc1eb68a382e97b1482ecad7b148a6909a5cb2e0eaddfb84ccf9744464f82e160bfa9b8b64f9d4c03f999b8643f656b412a3ac00000000";
+
+/// The parent's proof on `w`, its root carried by `headers`: a bundle over
+/// it can be built.
+async fn proven_parent(w: &StorageSqlx, headers: &Headers) {
+    const AT: u32 = 9;
+    let raw = hex::decode(PARENT_HEX).unwrap();
+    let txid = bsv_rs::transaction::Transaction::from_binary(&raw)
+        .unwrap()
+        .id();
+    let id = bsv_rs::Txid::from_hex(&txid).unwrap();
+    let path = MerklePath::from_coinbase_txid(id, AT);
+    let root = path.compute_root(Some(id)).unwrap().to_string();
+    let path = hex::encode(path.to_binary().unwrap());
+    exec(w, &format!("INSERT INTO proven_txs (txid,height,idx,block_hash,merkle_root,merkle_path,raw_tx,created_at,updated_at) VALUES ('{txid}',{AT},0,'{h}','{root}',X'{path}',X'{PARENT_HEX}',{NOW},{NOW})", h = "d".repeat(64))).await;
+    headers.roots.lock().unwrap().insert((AT, root));
+}
+
+/// The posts of `n`, whose row at `word` links a proof the headers do not
+/// carry, once that proof is lost: `beside_failed`, another user's row of the
+/// txid is `failed`. No broadcaster knows the transaction and each takes it.
+/// Returns the posts and what the re-proof answered.
+async fn posts_of_a_lost_proof(word: &str, beside_failed: bool, n: u8) -> (usize, ReproveOutcome) {
+    let headers = Arc::new(Headers::default());
+    let w = w_store(Tracker::Refutes, &headers).await;
+    proven_parent(&w, &headers).await;
+    if beside_failed {
+        let failed = held_at(&w, n, "failed", "failed", NOW).await;
+        let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
+        for table in ["transactions", "outputs"] {
+            exec(
+                &w,
+                &format!(
+                    "UPDATE {table} SET user_id = {} WHERE transaction_id = {failed}",
+                    bob.user_id
+                ),
+            )
+            .await;
+        }
+    }
+    held_at(&w, n, word, "action", NOW).await;
+    let p = proof_row(&w, n, OLD).await;
+    proof_request(&w, n, "completed", Some(p)).await;
+    let (txid, _, _, merkle_root) = mined(n);
+    exec(
+        &w,
+        &format!("UPDATE transactions SET proven_tx_id = {p} WHERE txid = '{txid}'"),
+    )
+    .await;
+    let services = Arc::new(
+        MockWalletServices::builder()
+            .post_beef_success()
+            .broadcaster_statuses(vec![("arc".to_string(), BroadcastStatus::Unknown)])
+            .get_merkle_path_response(MockResponse::Success(GetMerklePathResult {
+                name: Some("path".to_string()),
+                merkle_path: None,
+                header: None,
+                error: None,
+                notes: vec![],
+            }))
+            .build(),
+    );
+    w.set_services(services.clone());
+    let anchor = ProvenTxAnchor {
+        txid,
+        height: HEIGHT,
+        block_hash: "e".repeat(64),
+        merkle_root,
+    };
+    let outcome = reprove_anchor(&*w, services.as_ref(), &anchor).await;
+    let posts = services.call_count("post_beef");
+    println!(
+        "POSTS {word} beside failed {beside_failed}: {posts}, {outcome:?}, {}",
+        view(&w, n).await
+    );
+    (posts, outcome)
+}
+
+/// A transaction whose proof is lost is posted once where a row of it is one
+/// a broadcaster may have taken, whatever another user's row reads, and never
+/// where its rows are `failed` or were never broadcast.
+#[tokio::test]
+async fn a_lost_proof_posts_only_what_a_broadcaster_may_have_taken() {
+    let mut n = 210u8;
+    let mut wrong = Vec::new();
+    for (word, want) in [
+        ("nosend", 0),
+        ("unsigned", 0),
+        ("unprocessed", 0),
+        ("nonfinal", 0),
+        ("unproven", 1),
+        ("sending", 1),
+        ("completed", 1),
+    ] {
+        for beside_failed in [false, true] {
+            n += 1;
+            let (posts, outcome) = posts_of_a_lost_proof(word, beside_failed, n).await;
+            let answered = match &outcome {
+                ReproveOutcome::Demoted {
+                    reask: LostProofReask::Announced,
+                } => want == 1,
+                ReproveOutcome::Demoted {
+                    reask: LostProofReask::AnnounceFailed(why),
+                } => want == 0 && why.contains("not announced"),
+                _ => false,
+            };
+            if posts != want || !answered {
+                wrong.push(format!(
+                    "{word} beside failed {beside_failed}: {posts} posts, want {want}; {outcome:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "off the rule:\n{}", wrong.join("\n"));
 }
