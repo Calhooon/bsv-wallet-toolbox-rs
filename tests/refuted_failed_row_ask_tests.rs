@@ -458,3 +458,23 @@ async fn a_question_no_provider_answered_stands_and_holds_nothing() {
     assert_eq!(s.row().await, "failed");
     assert_eq!((s.coins().await, s.seen().await), (coins, seen));
 }
+
+/// The coin's row names its transaction in upper case, or by its
+/// transaction row alone: the recovery marks it spent by the recovered row
+/// all the same.
+#[tokio::test]
+async fn the_recovery_finds_the_input_whichever_column_and_case_name_it() {
+    for write in ["txid = upper(txid)", "txid = NULL", "txid = ''"] {
+        let s = scene(Road::Completed).await;
+        exec(
+            &s.store,
+            &format!("UPDATE outputs SET {write} WHERE output_id = {}", s.coin),
+        )
+        .await;
+        s.review().await;
+        s.store.set_services(Arc::new(holds(&s.txid, true)));
+        s.store.un_fail().await.unwrap();
+        assert_eq!(s.row().await, "unproven", "{write}");
+        assert_eq!(s.coin().await, (false, Some(s.t)), "{write}");
+    }
+}
