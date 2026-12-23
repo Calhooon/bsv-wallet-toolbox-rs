@@ -235,38 +235,49 @@ pub(crate) async fn stored_spenders_of_output(
     Ok(answer)
 }
 
-/// The `monitor_events` name of an output withheld only for an unread row,
-/// which the unfail task tries again at a later pass. Its details:
-/// `outputId=<id> <txid>.<vout>`.
+/// The `monitor_events` name of an output the unfail task's recovery left
+/// closed and has still to answer for, tried at each pass until it is. Its
+/// details: `outputId=<id> <txid>.<vout>`.
 pub(crate) const WITHHELD_EVENT: &str = "outputWithheld";
 
 /// The most withheld outputs one pass of the unfail task tries again.
 pub(crate) const WITHHELD_PER_PASS: i64 = 20;
 
-/// Records `output_id` as withheld, unless a record of it is held.
-pub(crate) async fn record_withheld(
+/// Records as withheld, on the recovery's write, each output of `txid` left
+/// closed with no spender on its row, its transaction not `failed`, unless a
+/// record of it is held.
+pub(crate) async fn record_withheld_of(
     conn: &mut SqliteConnection,
-    output_id: i64,
     txid: &str,
-    vout: u32,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    let prefix = format!("outputId={output_id} ");
     sqlx::query(
         "INSERT INTO monitor_events (event, details, created_at, updated_at) \
-         SELECT ?, ?, ?, ? WHERE NOT EXISTS \
-         (SELECT 1 FROM monitor_events WHERE event = ? AND substr(details, 1, ?) = ?)",
+         SELECT ?1, 'outputId=' || o.output_id || ' ' || o.txid || '.' || o.vout, ?2, ?2 \
+         FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+         WHERE o.txid = ?3 AND o.spendable = 0 AND o.spent_by IS NULL AND t.status <> 'failed' \
+           AND NOT EXISTS (SELECT 1 FROM monitor_events e WHERE e.event = ?1 \
+                           AND e.details = 'outputId=' || o.output_id || ' ' || o.txid || '.' || o.vout) \
+         ORDER BY o.output_id",
     )
     .bind(WITHHELD_EVENT)
-    .bind(format!("{prefix}{txid}.{vout}"))
     .bind(now)
-    .bind(now)
-    .bind(WITHHELD_EVENT)
-    .bind(prefix.len() as i64)
-    .bind(&prefix)
+    .bind(txid)
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// The withheld records of `txid`'s outputs.
+pub(crate) async fn withheld_of(pool: &sqlx::SqlitePool, txid: &str) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as::<_, (i64, String)>(
+        "SELECT event_id, details FROM monitor_events \
+         WHERE event = ? AND instr(details, ?) > 0 ORDER BY event_id",
+    )
+    .bind(WITHHELD_EVENT)
+    .bind(format!(" {txid}."))
+    .fetch_all(pool)
+    .await?)
 }
 
 /// The output a withheld record names.
