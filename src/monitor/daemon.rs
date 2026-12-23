@@ -73,7 +73,7 @@ impl MonitorHealth {
 /// | `monitor_call_history` | 12 minutes | Log service call diagnostics |
 /// | `review_status` | 15 minutes | Synchronize transaction and proof status |
 /// | `purge` | 1 hour | Delete expired data |
-/// | `check_no_sends` | 24 hours | Check for externally mined nosend transactions |
+/// | `check_no_sends` | 1 minute | Complete mined nosend transactions: by age at each block, all once a day |
 /// | `sync_when_idle` | 1 minute | Synchronize storage when wallet is idle |
 ///
 /// # Type Parameters
@@ -303,7 +303,18 @@ where
 
         // Start check_no_sends task
         if self.options.tasks.check_no_sends.enabled {
-            let task = CheckNoSendsTask::new(self.storage.clone(), self.services.clone());
+            // The header task's signal and height; with that task disabled
+            // the pass over every request is the only one.
+            let (check_now, height) = new_header_task
+                .as_ref()
+                .map(|task| task.no_sends_trigger())
+                .unwrap_or_default();
+            let task = CheckNoSendsTask::with_trigger(
+                self.storage.clone(),
+                self.services.clone(),
+                check_now,
+                height,
+            );
             let handle = self.spawn_task(
                 TaskType::CheckNoSends,
                 Arc::new(task),

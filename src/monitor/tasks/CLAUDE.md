@@ -25,7 +25,7 @@ This module defines the monitor task system that runs periodic background operat
 │ (1s)         │ Proofs (60s) │ (10min)      │ (5min)       │ (60s)            │
 │              │              │              │              │                  │
 │ Reorg        │ CheckNo      │              │              │                  │
-│ (60s)        │ Sends (24hr) │              │              │                  │
+│ (60s)        │ Sends (60s)  │              │              │                  │
 └──────────────┴──────────────┴──────────────┴──────────────┴──────────────────┘
          │               │               │               │               │
          ▼               ▼               ▼               ▼               ▼
@@ -45,7 +45,7 @@ This module defines the monitor task system that runs periodic background operat
 |------|-------|---------|
 | `mod.rs` | 186 | Module root with `MonitorTask` trait, `TaskResult`, and `TaskType` enum (12 variants) |
 | `check_for_proofs.rs` | 165 | `CheckForProofsTask` - fetches merkle proofs for unconfirmed transactions |
-| `check_no_sends.rs` | 199 | `CheckNoSendsTask` - retrieves proofs for 'nosend' transactions |
+| `check_no_sends.rs` | 330 | `CheckNoSendsTask` - completes mined 'nosend' transactions |
 | `clock.rs` | 113 | `ClockTask` - tracks minute-level clock events |
 | `fail_abandoned.rs` | 91 | `FailAbandonedTask` - marks abandoned transactions as failed |
 | `monitor_call_history.rs` | 181 | `MonitorCallHistoryTask<V>` - generic service call statistics logger |
@@ -130,7 +130,7 @@ pub enum TaskType {
 | Task | Export | Default Interval | Category |
 |------|--------|------------------|----------|
 | `CheckForProofsTask<S, V>` | `check_for_proofs::CheckForProofsTask` | 60 seconds | Transaction |
-| `CheckNoSendsTask<S, V>` | `check_no_sends::CheckNoSendsTask` | 24 hours | Transaction |
+| `CheckNoSendsTask<S, V>` | `check_no_sends::CheckNoSendsTask` | 60 seconds | Transaction |
 | `ClockTask` | `clock::ClockTask` | 1 second | Blockchain |
 | `FailAbandonedTask<S>` | `fail_abandoned::FailAbandonedTask` | 5 minutes | Maintenance |
 | `MonitorCallHistoryTask<V>` | `monitor_call_history::MonitorCallHistoryTask` | 12 minutes | Service |
@@ -279,18 +279,16 @@ Retrieves proofs for 'nosend' transactions that may have been mined externally.
 CheckNoSendsTask::new(storage: Arc<S>, services: Arc<V>) -> Self
 ```
 
-**State:**
-- `check_now: AtomicBool` - Flag to trigger immediate check
+`with_trigger(storage, services, check_now, processed_height)` takes the header task's flag and height (`NewHeaderTask::no_sends_trigger`); the daemon uses it.
 
 **Public Methods:**
-- `trigger_check()` - Set flag for immediate check on next run
+- `trigger_check()` - Make the next run a block's pass
 
-**Behavior:**
-1. Resets `check_now` flag
-2. Queries `proven_tx_reqs` with status: `NoSend`
-3. For each transaction, checks for merkle proof via `get_merkle_path(txid, false)`
-4. If proof found: logs success with block height/hash, increments processed count, calls `storage.synchronize_transaction_statuses()` to persist proof state (note: `synchronize_transaction_statuses` covers unmined/unknown/callback/sending/unconfirmed statuses but does not directly persist nosend proofs — full nosend proof persistence requires a dedicated `MonitorStorage` method)
-5. If not found: logs debug, will retry on next daily cycle
+**Behavior** (the reference's `TaskCheckNoSends`):
+1. A run does nothing without a new processed block unless the daily pass is due; the first pass is due at once. While no header is processed (the proof gate closed) nothing is asked and the pass stays due.
+2. A block's pass asks by the request's age: none under 5 minutes, all up to an hour, then one block in 6 (to a day), 144 (to a week), 1008. The daily pass asks about every request. (The reference's daily timer restarts at every run, so it rarely comes due there.)
+3. `get_merkle_path` for each, 500 ms apart; a path goes to `MonitorStorage::ingest_push_proof`, the one proof funnel: its root is checked by the store's own tracker, then the proof stored and the request and transaction `completed`. A refuted proof, or no tracker, is an error in the result and changes nothing.
+4. `run_once` makes a new task, so each of its runs is a pass over every request.
 
 #### SendWaitingTask (send_waiting.rs)
 
@@ -520,7 +518,7 @@ SyncWhenIdleTask::default() -> Self           // Implements Default (same as new
 | Task | Queries Statuses | Updates To |
 |------|------------------|------------|
 | `CheckForProofsTask` | `Unmined`, `Unknown`, `Callback`, `Sending`, `Unconfirmed` | `Completed` (on proof) |
-| `CheckNoSendsTask` | `NoSend` | Calls `synchronize_transaction_statuses()` on proof discovery |
+| `CheckNoSendsTask` | `NoSend` | `Completed`, through `ingest_push_proof()` |
 | `SendWaitingTask` | via `send_waiting_transactions()` | `Unmined` (success), `Failed` (double-spend) |
 | `FailAbandonedTask` | via `abort_abandoned()` | Calls `abort_action` on stale unsigned/unprocessed txs |
 | `UnfailTask` | via `un_fail()` | `Unmined` (on-chain), `Invalid` (not found) |
@@ -559,7 +557,7 @@ Used by: `NewHeaderTask`, `MonitorCallHistoryTask`
 
 - `mod.rs`: 4 unit tests — `TaskResult` constructors and `TaskType::as_str()` for all 12 variants
 - `check_for_proofs.rs`: 5 unit tests — `TaskResult` methods
-- `check_no_sends.rs`: 2 unit tests — interval constants
+- `check_no_sends.rs`: 2 unit tests — the age schedule, the asks of a block's pass; the rest in `tests/nosend_mined_tests.rs`
 - `clock.rs`: 3 tests (2 async) — first-run, same-minute, and default behavior
 - `fail_abandoned.rs`: 2 unit tests — name and interval
 - `monitor_call_history.rs`: 4 tests (1 async) — name, interval, run on fresh services, `ServicesCallHistory` default

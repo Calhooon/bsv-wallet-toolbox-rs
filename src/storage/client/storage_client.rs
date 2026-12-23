@@ -1204,6 +1204,26 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
             .await
     }
 
+    /// The server's store checks the proof against its own headers.
+    async fn ingest_push_proof(
+        &self,
+        txid: &str,
+        merkle_path: &[u8],
+        block_height: u32,
+        block_hash: &str,
+    ) -> Result<Option<ProofIngestOutcome>> {
+        self.rpc_call(
+            "ingestPushProof",
+            vec![
+                Self::to_value(&txid)?,
+                Self::to_value(&merkle_path)?,
+                Self::to_value(&block_height)?,
+                Self::to_value(&block_hash)?,
+            ],
+        )
+        .await
+    }
+
     async fn send_waiting_transactions(
         &self,
         min_transaction_age: std::time::Duration,

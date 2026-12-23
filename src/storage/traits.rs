@@ -1078,7 +1078,8 @@ pub struct TxSynchronizedStatus {
 /// Returned by `StorageSqlx::ingest_merkle_proof`, which is the single
 /// convergence point for every proof-delivery path (polling sync, Arcade
 /// webhook, SSE-MINED-triggered fetch, relay drain).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ProofIngestOutcome {
     /// Proof validated against the ChainTracker and stored; the
     /// proven_tx_req and transaction records were completed.
@@ -1552,7 +1553,8 @@ pub trait MonitorStorage: WalletStorageProvider {
     }
 
     /// Ingest a push-delivered merkle proof (Arcade ≥ v0.10.1 enriches MINED
-    /// SSE frames and webhook callbacks with the BUMP).
+    /// SSE frames and webhook callbacks with the BUMP), or one the no-sends
+    /// task fetched for a `nosend` transaction the application broadcast.
     ///
     /// The proof is a HINT, never truth: implementations must run the same
     /// validation funnel as the webhook path (BUMP parse → compute root for
