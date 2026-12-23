@@ -25,6 +25,7 @@
 // where the architecture ratchet counts its two text sites.
 use super::internalize_action::is_refusal;
 use crate::services::PostBeefResult;
+use crate::storage::broadcast::named_double_spend;
 use crate::storage::traits::{ReviewActionResult, ReviewActionResultStatus, SendWithResult};
 
 /// The door's post of a held presentation, classified.
@@ -114,10 +115,14 @@ pub(crate) fn status_word(status: ReviewActionResultStatus) -> &'static str {
 /// The instances whose word in `words` accepted `txid`: a result entry that
 /// names `txid` and carries an accepting word. A bundle's overall success,
 /// or an entry about another transaction of the bundle, takes nothing of
-/// `txid`. The one reader of a take in an instance's answer: the door, the
+/// `txid`, and an entry of any instance naming `txid` a double spend leaves
+/// none ([`named_double_spend`]). The one reader of a take in an instance's answer: the door, the
 /// wallet's own post (`process_action`), the send-waiting task and
 /// [`instance_word`] read it.
 pub(crate) fn accepting_instances<'a>(words: &'a [PostBeefResult], txid: &str) -> Vec<&'a str> {
+    if named_double_spend(words, txid) {
+        return Vec::new();
+    }
     words
         .iter()
         .filter(|w| takes(w, txid))

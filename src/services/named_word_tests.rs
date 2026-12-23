@@ -1,7 +1,74 @@
-//! The status read from an entry that is no word about the txid asked:
-//! each real provider client against a local mock server.
+//! What the services keep of a provider's word about one txid: the
+//! acceptance they remember beside another provider's double-spend word,
+//! and the status they read from an entry that is no word about the txid.
+//! Each real provider client against a local mock server.
 
+use bsv_rs::transaction::{Beef, MerklePath};
+
+use super::provider_entry_tests::spending;
+use super::services::PostBeefMode;
 use super::*;
+
+/// A proven parent and an unproven T spending it: the BEEF and T's txid.
+fn one() -> (Vec<u8>, String) {
+    let parent = spending(&"11".repeat(32), 5_000);
+    let t = spending(&parent.id(), 4_500);
+    let mut beef = Beef::new();
+    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(parent.txid(), 800_000));
+    beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
+    beef.merge_raw_tx(t.to_binary(), None).unwrap();
+    (beef.to_binary().unwrap(), t.id())
+}
+
+/// Arcade accepts T by name, Bitails names T a double spend: the memory
+/// holds no `accepted` row a later reader would take for a take.
+#[tokio::test]
+async fn an_acceptance_beside_a_double_spend_word_is_remembered_as_handed() {
+    let (beef, t) = one();
+    let mut server = super::mock_server().await;
+    let accepted = format!(r#"{{"txid":"{t}","txStatus":"SEEN_ON_NETWORK"}}"#);
+    let conflict = r#"[{"error":{"code":-25,"message":"txn-mempool-conflict: double spend"}}]"#;
+    for (path, code, body) in [
+        ("/tx", 200, accepted.as_str()),
+        ("/bitails/tx/broadcast/multi", 201, conflict),
+        ("/woc/tx/raw", 500, "no answer"),
+    ] {
+        server
+            .mock("POST", path)
+            .with_status(code)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .create_async()
+            .await;
+    }
+    let (woc, bitails) = (
+        format!("{}/woc", server.url()),
+        format!("{}/bitails/", server.url()),
+    );
+    let services = Services::with_explorers(
+        Chain::Main,
+        ServicesOptions::mainnet().with_arcade(server.url(), None),
+        std::sync::Arc::new(WhatsOnChain::with_base_url(Chain::Main, &woc)),
+        std::sync::Arc::new(Bitails::with_base_url(Chain::Main, &bitails)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(services.post_beef_mode, PostBeefMode::PromiseAll);
+    let memory = std::sync::Arc::new(InMemoryBroadcastMemory::new());
+    services.set_broadcast_memory(memory.clone());
+    let results = services
+        .post_beef(&beef, std::slice::from_ref(&t))
+        .await
+        .unwrap();
+    assert!(results[0].is_success(), "{results:?}");
+    assert!(results[1].txid_results[0].double_spend, "{results:?}");
+    let rows = memory
+        .broadcast_records(None, std::slice::from_ref(&t))
+        .await
+        .unwrap();
+    let words: Vec<_> = rows.iter().map(|r| (&*r.provider, &*r.status)).collect();
+    assert_eq!(words, vec![("ArcadeV2", "handed")]);
+}
 
 /// A `WhatsOnChain` status entry carrying an error word and no
 /// confirmations is no word that the transaction is held.

@@ -210,10 +210,33 @@ pub fn classify_broadcast_results(results: &[PostBeefResult]) -> BroadcastOutcom
     BroadcastOutcome::ServiceError { details }
 }
 
+/// Does an entry of `results` name `txid` a double spend? Such a word, from
+/// any instance, stands against every acceptance of the same post (the
+/// reference's `aggregatePostBeefResultsByTxid`): `txid`'s own status
+/// decides.
+pub(crate) fn named_double_spend(results: &[PostBeefResult], txid: &str) -> bool {
+    double_spend_entries(results, txid).next().is_some()
+}
+
+/// The entries naming `txid` a double spend, each with its instance's name
+/// (an orphan word is a parent not yet there, never a double spend).
+fn double_spend_entries<'a>(
+    results: &'a [PostBeefResult],
+    txid: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a PostTxResultForTxid)> {
+    results.iter().flat_map(move |r| {
+        r.txid_results
+            .iter()
+            .filter(move |tr| tr.txid == txid && tr.double_spend && !tr.orphan_mempool)
+            .map(|tr| (r.name.as_str(), tr))
+    })
+}
+
 /// One txid's outcome from a post naming several: each broadcaster's
 /// per-txid results kept for `txid` alone, the broadcaster's word read from
 /// them, then [`classify_broadcast_results`]; a success is `txid`'s only
-/// where an entry names `txid` with an accepting word. A bundle's overall
+/// where an entry names `txid` with an accepting word and none names it a
+/// double spend ([`named_double_spend`]). A bundle's overall
 /// success, or an entry about another transaction of it, is no word about
 /// `txid` (`ServiceError`): its status is read and it is re-asked.
 pub(crate) fn classify_for_txid(results: &[PostBeefResult], txid: &str) -> BroadcastOutcome {
@@ -237,6 +260,22 @@ pub(crate) fn classify_for_txid(results: &[PostBeefResult], txid: &str) -> Broad
         })
         .collect();
     let outcome = classify_broadcast_results(&selected);
+    if outcome.is_success() && named_double_spend(results, txid) {
+        return BroadcastOutcome::DoubleSpend {
+            competing_txs: double_spend_entries(results, txid)
+                .flat_map(|(_, tr)| tr.competing_txs.iter().flatten().cloned())
+                .collect(),
+            details: double_spend_entries(results, txid)
+                .map(|(name, tr)| {
+                    format!(
+                        "{name}: {} [{}]",
+                        tr.status,
+                        tr.data.as_deref().unwrap_or("double spend")
+                    )
+                })
+                .collect(),
+        };
+    }
     let named = selected
         .iter()
         .flat_map(|r| r.txid_results.iter())
@@ -546,5 +585,27 @@ mod tests {
         let mut orphan = tx_result("465", false);
         orphan.orphan_mempool = true;
         assert!(!is_definitive_rejection(&orphan));
+    }
+
+    /// A txid is taken only where an entry accepts it and none names it a
+    /// double spend, whichever instance answered ahead of the other.
+    #[test]
+    fn an_acceptance_beside_a_named_double_spend_is_no_take() {
+        let t = "ab".repeat(32);
+        let mut conflict = tx_result("error", false);
+        conflict.double_spend = true;
+        conflict.competing_txs = Some(vec!["cc".repeat(32)]);
+        let accepted = provider("arcade", tx_result("success", false));
+        let refused = provider("bitails", conflict);
+        for results in [
+            vec![accepted.clone(), refused.clone()],
+            vec![refused, accepted],
+        ] {
+            let outcome = classify_for_txid(&results, &t);
+            let BroadcastOutcome::DoubleSpend { competing_txs, .. } = outcome else {
+                panic!("got {outcome:?}");
+            };
+            assert_eq!(competing_txs, vec!["cc".repeat(32)]);
+        }
     }
 }

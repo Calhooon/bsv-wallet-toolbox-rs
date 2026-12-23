@@ -950,25 +950,21 @@ impl Services {
 
     /// Record what `provider_name` just took and make it the sticky
     /// provider for the next broadcast: `accepted` for a txid only from an
-    /// accepting entry of `result` that names it, `handed` for every other
-    /// transaction of the delivery. Memory faults are logged, never
+    /// accepting entry of `result` that names it, with none of `beside` (the
+    /// same post's other results) naming it a double spend; `handed` for
+    /// every other transaction of the delivery. Memory faults are logged, never
     /// surfaced: the memory is an optimization and the broadcast already
     /// succeeded.
     async fn remember_acceptance(
         &self,
         memory: &dyn BroadcastMemory,
         provider_name: &str,
-        txids: &[String],
         result: &PostBeefResult,
+        beside: &[PostBeefResult],
         delivery: &PostBeefDelivery,
         sticky: Option<&str>,
     ) {
-        let delivered: &[String] = if delivery.accepted_txids.is_empty() {
-            txids
-        } else {
-            &delivery.accepted_txids
-        };
-        let (accepted, handed) = accepted_and_handed(result, delivered);
+        let (accepted, handed) = accepted_and_handed(result, beside, &delivery.accepted_txids);
         for (status, txids) in [
             (BROADCAST_STATUS_ACCEPTED, &accepted),
             (BROADCAST_STATUS_HANDED, &handed),
@@ -2505,7 +2501,10 @@ impl WalletServices for Services {
                     let mut call = ServiceCall::new();
                     let started = std::time::Instant::now();
                     match service.post_beef_held(beef, txids, &held).await {
-                        Ok((result, delivery)) => {
+                        Ok((result, mut delivery)) => {
+                            if delivery.accepted_txids.is_empty() {
+                                delivery.accepted_txids = txids.to_vec();
+                            }
                             let is_success = result.is_success();
                             if is_success {
                                 call.mark_success(None);
@@ -2526,8 +2525,8 @@ impl WalletServices for Services {
                                     self.remember_acceptance(
                                         memory.as_ref(),
                                         &provider_name,
-                                        txids,
                                         &result,
+                                        &results,
                                         &delivery,
                                         sticky.as_deref(),
                                     )
@@ -2600,19 +2599,6 @@ impl WalletServices for Services {
                                 call.mark_success(None);
                                 lock_write(&self.post_beef_services)?
                                     .add_call_success(provider_name, call);
-                                if let Some(memory) = &memory {
-                                    let delivery =
-                                        PostBeefDelivery::full_package(beef.len(), &r, txids);
-                                    self.remember_acceptance(
-                                        memory.as_ref(),
-                                        provider_name,
-                                        txids,
-                                        &r,
-                                        &delivery,
-                                        sticky.as_deref(),
-                                    )
-                                    .await;
-                                }
                             } else if !r.sent_nothing() {
                                 call.mark_failure(Some(r.status.clone()));
                                 lock_write(&self.post_beef_services)?
@@ -2625,6 +2611,24 @@ impl WalletServices for Services {
                             lock_write(&self.post_beef_services)?
                                 .add_call_error(provider_name, call);
                             results.push(post_beef_fault(provider_name, &e));
+                        }
+                    }
+                }
+                // Remembered once every answer is in: one provider's
+                // double-spend word stands against another's acceptance.
+                if let Some(memory) = &memory {
+                    for ((_, provider_name, _), r) in all_services.iter().zip(&results) {
+                        if r.is_success() {
+                            let delivery = PostBeefDelivery::full_package(beef.len(), r, txids);
+                            self.remember_acceptance(
+                                memory.as_ref(),
+                                provider_name,
+                                r,
+                                &results,
+                                &delivery,
+                                sticky.as_deref(),
+                            )
+                            .await;
                         }
                     }
                 }

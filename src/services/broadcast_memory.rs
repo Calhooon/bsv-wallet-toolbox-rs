@@ -100,18 +100,23 @@ pub const BROADCAST_STATUS_REJECTED: &str = "rejected";
 pub const BROADCAST_STATUS_UNKNOWN: &str = "unknown";
 
 /// `delivered` (the transactions a provider was handed in a post it took)
-/// split by `result`'s entries: those an accepting entry names
-/// ([`BROADCAST_STATUS_ACCEPTED`]) and the rest
+/// split by `result`'s entries: those an accepting entry names and no
+/// result of the same post, `result` or one of `beside`, names a double
+/// spend ([`BROADCAST_STATUS_ACCEPTED`]), and the rest
 /// ([`BROADCAST_STATUS_HANDED`]), each in `delivered`'s order.
 pub(crate) fn accepted_and_handed(
     result: &crate::services::PostBeefResult,
+    beside: &[crate::services::PostBeefResult],
     delivered: &[String],
 ) -> (Vec<String>, Vec<String>) {
+    use crate::storage::broadcast::named_double_spend;
     delivered.iter().cloned().partition(|txid| {
         result
             .txid_results
             .iter()
             .any(|r| r.txid == *txid && r.is_success())
+            && !named_double_spend(std::slice::from_ref(result), txid)
+            && !named_double_spend(beside, txid)
     })
 }
 

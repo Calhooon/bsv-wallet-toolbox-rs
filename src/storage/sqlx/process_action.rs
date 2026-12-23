@@ -1434,15 +1434,29 @@ pub(super) async fn reconcile_tx_status_via_services(
     }
 }
 
-/// Did the post accept with no entry naming `txid` (a success or a word
-/// short of one, no accepting entry for `txid`, an instance's success that
-/// names nothing of it)? Its own status is then read once.
-fn unnamed_acceptance(outcome: &BroadcastOutcome, words: &[PostBeefResult], txid: &str) -> bool {
-    matches!(
+/// The outcome of a post for `txid`, read from its per-instance `words`
+/// where the outcome given claims a take no entry of theirs bears out, and
+/// whether `txid`'s own status is to be read because an instance's success
+/// names nothing of it.
+fn outcome_by_words(
+    outcome: &BroadcastOutcome,
+    words: &[PostBeefResult],
+    txid: &str,
+) -> (BroadcastOutcome, bool) {
+    let claims = matches!(
         outcome,
         BroadcastOutcome::Success | BroadcastOutcome::ServiceError { .. }
-    ) && super::internalize_answer::accepting_instances(words, txid).is_empty()
-        && super::internalize_answer::unnamed_success(words, txid)
+    );
+    if words.is_empty()
+        || !claims
+        || !super::internalize_answer::accepting_instances(words, txid).is_empty()
+    {
+        return (outcome.clone(), false);
+    }
+    (
+        crate::storage::broadcast::classify_for_txid(words, txid),
+        super::internalize_answer::unnamed_success(words, txid),
+    )
 }
 
 /// Update transaction status after a broadcast attempt.
@@ -1495,14 +1509,9 @@ pub(crate) async fn update_transaction_status_after_post_words(
     // word about `txid` (`broadcast::classify_for_txid`), and its own
     // status is read once, as after a refusal. With no words (a host's own
     // call) the outcome given stands.
-    let derived;
-    let unnamed = unnamed_acceptance(outcome, words, txid);
-    let outcome = if unnamed {
-        derived = crate::storage::broadcast::classify_for_txid(words, txid);
-        &derived
-    } else {
-        outcome
-    };
+    // So is a take one entry names beside another's double-spend word.
+    let (outcome, unnamed) = outcome_by_words(outcome, words, txid);
+    let outcome = &outcome;
     let ask = unnamed
         || matches!(
             outcome,
