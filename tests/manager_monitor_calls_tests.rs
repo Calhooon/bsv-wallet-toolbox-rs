@@ -24,10 +24,6 @@ use sync_support::{exec, ALICE, DST, SRC};
 /// The storage traits as this build compiled them.
 const TRAITS: &str = include_str!("../src/storage/traits.rs");
 
-/// The one method the manager leaves to the trait's default: it is being
-/// taken out of the trait (#839). Once it is gone this line names nothing.
-const NOT_FORWARDED: &str = "update_proven_tx_req_status";
-
 /// The methods the source of `MonitorStorage` declares, in name order.
 fn declared() -> Vec<&'static str> {
     let (_, body) = TRAITS
@@ -153,9 +149,7 @@ async fn every_monitor_call_reaches_the_active_store() {
     mgr.make_available().await.unwrap();
 
     let (called, missed) = every_call(&mgr, &a, &b).await;
-    let mut declared = declared();
-    declared.retain(|name| *name != NOT_FORWARDED);
-    assert_eq!(called, declared, "the calls here are not the trait's");
+    assert_eq!(called, declared(), "the calls here are not the trait's");
     assert!(missed.is_empty(), "not passed to the active: {missed:?}");
 
     // The active moves: so does every call.
