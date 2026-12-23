@@ -114,9 +114,9 @@ enum Ids {
 
 /// A spend beside the coins the action reserved is judged on what it is: an
 /// output of a transaction the input BEEF carries, whose coin, where the
-/// caller holds one, is free. The action then closes it and its amount is
-/// what was signed. When it was received, and the store's row ids, decide
-/// nothing.
+/// caller holds one, is free. The action then closes it; its amount, change
+/// made less change spent, is as it was, no coin here being change. When it
+/// was received, and the store's row ids, decide nothing.
 #[tokio::test]
 async fn a_free_coin_the_action_spends_becomes_the_actions() {
     let mut wrong = Vec::new();
@@ -151,14 +151,78 @@ async fn a_free_coin_the_action_spends_becomes_the_actions() {
                     let answer = road.storage.process_action(&road.auth, sign(&made, &t));
                     let answer = answer.await.map(|_| ()).map_err(|e| e.to_string());
                     let now = (f.coin(f.a, &coin.0, received).await, f.amount(id).await);
-                    let worth = [50_000, 40_000][received as usize];
-                    if answer.is_err() || now != ((false, Some(id)), amount - worth) {
+                    if answer.is_err() || now != ((false, Some(id)), amount) {
                         wrong.push(format!(
                             "{name}, before {before_the_action}, {spends:?}, {ids:?}: {answer:?}, {amount} then {now:?}"
                         ));
                     }
                 }
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The amount of an action is change made less change spent, for a coin
+/// received after `createAction` as for one it knew: a coin put in a basket
+/// leaves it, a payment (change) takes its value out. A coin of a held
+/// receipt (`sending`) is the action's as any other: `createAction` takes it
+/// when it is named, and its transaction rides the action's input BEEF.
+#[tokio::test]
+async fn the_amount_of_an_action_counts_change_alone() {
+    let mut wrong = Vec::new();
+    for held in [false, true] {
+        let mut amounts = Vec::new();
+        for (kind, first) in [
+            ("insertion", true),
+            ("insertion", false),
+            ("payment", false),
+        ] {
+            let f = Fixture::with_tracker().await;
+            let gate = f.store.set_max_acceptable_proof_height(900_090);
+            gate.await.unwrap();
+            let parent = open(&"77".repeat(32), &[60_000]);
+            let coin = open(&parent.0, &[50_000]);
+            let height = (!held).then_some(900_002);
+            let named = beef(&[(&parent, Some(900_001)), (&coin, height)], None);
+            let mut args = receipt(named.clone(), &coin.0, 0);
+            if kind == "payment" {
+                let output = &mut args.outputs[0];
+                output.protocol = "wallet payment".into();
+                output.insertion_remittance = None;
+                output.payment_remittance = Some(bsv_rs::wallet::WalletPayment {
+                    derivation_prefix: "cHJlZml4".into(),
+                    derivation_suffix: "c3VmZml4".into(),
+                    sender_identity_key:
+                        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into(),
+                });
+            }
+            if first {
+                let args = args.clone();
+                f.store.internalize_action(&f.auth_a(), args).await.unwrap();
+            }
+            let (made, t, id) = action_naming(&f, &coin, named, &[0]).await;
+            if !first {
+                f.store.internalize_action(&f.auth_a(), args).await.unwrap();
+            }
+            let made_by: String =
+                ::sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+                    .bind(&coin.0)
+                    .fetch_one(f.store.writer())
+                    .await
+                    .unwrap();
+            assert_eq!(made_by, if held { "sending" } else { "completed" });
+            let answer = f.store.process_action(&f.auth_a(), sign(&made, &t)).await;
+            let now = f.coin(f.a, &coin.0, 0).await;
+            if answer.is_err() || now != (false, Some(id)) {
+                let answer = answer.map(|_| ()).map_err(|e| e.to_string());
+                wrong.push(format!("held {held}, {kind}, {first}: {answer:?}, {now:?}"));
+            }
+            amounts.push(f.amount(id).await);
+        }
+        let known = amounts[0];
+        if amounts != [known, known, known - 50_000] {
+            wrong.push(format!("held {held}: {amounts:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

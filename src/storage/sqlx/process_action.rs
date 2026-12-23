@@ -456,6 +456,7 @@ struct CallersCoin {
     txid: String,
     vout: u32,
     satoshis: i64,
+    change: bool,
     free: bool,
     held: bool,
 }
@@ -487,7 +488,7 @@ async fn coins_of_action(
     let txids: HashSet<&String> = named.chain(sources).chain(&walked).collect();
     let rows = sqlx::query(
         "SELECT o.output_id, COALESCE(NULLIF(o.txid, ''), t.txid) AS txid, o.vout, \
-                o.satoshis, \
+                o.satoshis, o.change, \
                 o.spendable = 1 AND o.spent_by IS NULL AS free, o.spent_by IS ?2 AS held \
          FROM json_each(?1) j CROSS JOIN transactions t ON t.txid = j.value \
          CROSS JOIN outputs o ON o.transaction_id = t.transaction_id \
@@ -505,6 +506,7 @@ async fn coins_of_action(
         txid: row.get("txid"),
         vout: row.get("vout"),
         satoshis: row.get("satoshis"),
+        change: row.get("change"),
         free: row.get("free"),
         held: row.get("held"),
     });
@@ -573,9 +575,12 @@ async fn take_recorded_inputs(
 
 /// The caller's coin that `action` spends and did not reserve, its `rows`
 /// all of one outpoint, made the action's: closed with the action its
-/// spender, its value out of the action's amount. `false`, nothing written,
-/// for one that is not free: not spendable, or spent by a transaction of the
-/// caller's, on record or by the bytes of a pending one.
+/// spender, whatever its own transaction reads, as `createAction` takes an
+/// input it names. The action's amount is change made less change spent, so
+/// a coin that is change takes its value out of it and any other leaves it:
+/// the amount `createAction` records for the same inputs. `false`, nothing
+/// written, for one that is not free: not spendable, or spent by a
+/// transaction of the caller's, on record or by the bytes of a pending one.
 async fn take_free_coin(
     conn: &mut SqliteConnection,
     action: &TransactionRecord,
@@ -601,6 +606,9 @@ async fn take_free_coin(
         .bind(coin.output_id)
         .execute(&mut *conn)
         .await?;
+        if !coin.change {
+            continue;
+        }
         sqlx::query(
             "UPDATE transactions SET satoshis = satoshis - ?, updated_at = ? WHERE transaction_id = ?",
         )
