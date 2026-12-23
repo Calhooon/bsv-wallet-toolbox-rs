@@ -826,19 +826,15 @@ impl WhatsOnChain {
                         depth: None,
                         ..Default::default()
                     },
-                    // An error word without a block is no word that the
-                    // transaction is held.
-                    Some(d)
-                        if d.error.as_deref() == Some("unknown")
-                            || (d.confirmations.is_none() && d.has_error()) =>
-                    {
-                        TxStatusDetail {
-                            txid: txid.clone(),
-                            status: "unknown".to_string(),
-                            depth: None,
-                            ..Default::default()
-                        }
-                    }
+                    // An entry with an error word is no word that the
+                    // transaction is held or mined, whatever else it
+                    // carries, as at the reference.
+                    Some(d) if d.has_error() => TxStatusDetail {
+                        txid: txid.clone(),
+                        status: "unknown".to_string(),
+                        depth: None,
+                        ..Default::default()
+                    },
                     Some(d) if d.confirmations.is_none() => TxStatusDetail {
                         txid: txid.clone(),
                         status: "known".to_string(),
