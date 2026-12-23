@@ -308,3 +308,55 @@ async fn a_refuted_proof_leaves_the_row_failed_and_asks_of_a_released_one() {
         wrong.join("\n")
     );
 }
+
+/// Another user's live row of the txid keeps the request that asks for its
+/// proof when no copy the store holds hashes to the txid: received or
+/// outgoing, linked by a `completed` request or beside none. The review's
+/// next pass leaves the row, and a proof the headers carry completes it.
+#[tokio::test]
+async fn a_live_row_keeps_its_request_where_no_held_copy_hashes_to_the_txid() {
+    let mut n = 60u8;
+    for kind in [Kind::Check3, Kind::LinkedNoRequest] {
+        for outgoing in [0, 1] {
+            n += 1;
+            let cell = format!("{kind:?} outgoing {outgoing}");
+            let (w, headers, _, _, _) = shape(kind, Row::OtherBytes, n).await;
+            let (txid, _, _, _) = mined(n);
+            let other = hex::encode(mined(n + 100).1);
+            let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
+            let b = bob.user_id;
+            let live = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({b},'unproven','live',{outgoing},1000,1,0,'live','{txid}',X'{other}',{NOW},{NOW})")).await;
+            exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{live},1,1,0,1000,'storage','change','P2PKH','{txid}',1,0,X'51',{NOW},{NOW})")).await;
+            for table in ["proven_txs", "proven_tx_reqs"] {
+                exec(
+                    &w,
+                    &format!("UPDATE {table} SET raw_tx = X'{other}' WHERE txid = '{txid}'"),
+                )
+                .await;
+            }
+            for pass in 1..=2 {
+                MonitorStorage::review_status(&*w).await.unwrap();
+                let got = view(&w, n).await;
+                assert_eq!(
+                    got, "wf:failed:- live:unproven:- | req unmined | checked 0",
+                    "{cell} pass {pass}"
+                );
+            }
+            assert!(
+                history(&w, n).await.contains("noHeldBytesHashToTxid"),
+                "{cell}"
+            );
+
+            headers.carry(n);
+            w.set_services(Arc::new(chain_holds(n)));
+            w.synchronize_transaction_statuses().await.unwrap();
+            assert_eq!(row(&w, "live").await, "completed:linked", "{cell}");
+            let open = count(
+                &w,
+                &format!("SELECT spendable FROM outputs WHERE transaction_id = {live}"),
+            )
+            .await;
+            assert_eq!(open, 1, "{cell}");
+        }
+    }
+}

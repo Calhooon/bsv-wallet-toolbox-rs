@@ -26,7 +26,8 @@
 //! - a RECEIVED row alone: the request reads `invalid`.
 //!
 //! Beside a live row of the txid (another user's) the request stays that
-//! row's: it goes on asking for the proof, which completes every row.
+//! row's in every case above: it goes on asking for the proof, which
+//! completes every row.
 //!
 //! No coin changes here: a refuted proof proves no spend. An input the row
 //! holds stays held (the locked-input re-check gives it back on the chain's
@@ -61,15 +62,18 @@ async fn note_on(
     .await
 }
 
-/// The request at the ended row's word, on the demotion's write.
+/// The request at the ended row's word, on the demotion's write, unless a
+/// live row of the txid (any user's) needs it asking.
 async fn end_request_on(
     conn: &mut SqliteConnection,
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
-         WHERE txid = ? AND status = 'unmined'",
+        "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ?1 \
+         WHERE txid = ?2 AND status = 'unmined' \
+           AND NOT EXISTS (SELECT 1 FROM transactions \
+                           WHERE txid = ?2 AND status NOT IN ('failed', 'completed'))",
     )
     .bind(now)
     .bind(txid)
@@ -125,7 +129,7 @@ pub(crate) async fn ask_beside_refuted_proof_on(
     .fetch_one(&mut *conn)
     .await?;
     if outgoing == 0 {
-        if failed > 0 && live == 0 {
+        if failed > 0 {
             end_request_on(conn, txid, now).await?;
         }
         return Ok(false);
