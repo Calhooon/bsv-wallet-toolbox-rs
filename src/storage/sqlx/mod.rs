@@ -87,6 +87,9 @@ mod proof_leaf_walk_tests;
 mod proof_root_checks;
 #[cfg(test)]
 mod proof_root_tests;
+mod recovery_reads;
+#[cfg(test)]
+mod recovery_reads_tests;
 mod recovery_records;
 #[cfg(test)]
 mod recovery_records_tests;
