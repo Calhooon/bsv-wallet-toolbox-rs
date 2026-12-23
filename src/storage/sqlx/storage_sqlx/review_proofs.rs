@@ -4,15 +4,20 @@
 //! of section 30: a wallet credits, and offers, only on a proof it checked
 //! against the headers it holds).
 //!
-//! Per txid, the linked `proven_txs` row (of that txid) is read with its
+//! A row that reads `unproven` with NO request, beside a proof row of its
+//! txid, is taken the same way, as on the stable line: confirmed, it is
+//! linked and completed. Nothing else asks for such a row where this store
+//! holds its bytes nowhere (the proof task makes a request only of bytes).
+//!
+//! Per txid, the `proven_txs` row (of that txid) is read with its
 //! path on a reader, and checked the way this line checks an unchecked
 //! stored proof everywhere else (`proof_root_checks::
 //! check_unchecked_stored_proof_on`, asked with no writer: the chain
 //! tracker is asked with no lock and no write transaction held). Then one
 //! write, in which every row is read again (the request still `completed`
-//! with the same link, the proof row with the same height and path, every
-//! transaction row of the txid at the word it was read at); anything moved,
-//! nothing is written and the next pass reads it afresh:
+//! with the same link, or still none, the proof row with the same height and
+//! path, every transaction row of the txid at the word it was read at);
+//! anything moved, nothing is written and the next pass reads it afresh:
 //!
 //! - CHECKED (a root-check record for the root its path computes, already
 //!   or confirmed now): the record (when new) and the completion
@@ -26,14 +31,16 @@
 //!   on no evidence it is recovered, else it stays ended with no input of
 //!   it left free beside an asking request;
 //! - UNDECIDED (no tracker, a tracker fault, a path that does not parse or
-//!   compute): nothing written; the same at the next pass.
+//!   compute), or a path that proves nothing (a held copy of the transaction
+//!   is exactly 64 bytes long): no write taken; the same at the next pass.
 //!
 //! A request whose link names no proof row of its txid is left as it is.
 //!
 //! THE LOAD: one reader query per pass; per txid in the set, one header
 //! read of the tracker for a proof not yet checked (none for a checked
 //! one) and one short write. The set is the txids whose request reads
-//! `completed` with a link beside a row that is not `completed`; a checked
+//! `completed` with a link beside a row that is not `completed`, and those
+//! with an `unproven` row, a proof row and no request; a checked
 //! or refuted txid leaves it in its pass, so only an undecided one is asked
 //! again at the next pass.
 
@@ -46,6 +53,10 @@ use super::super::super::proof_root_checks::{
     check_unchecked_stored_proof_on, record_root_checked_on, ReadCheck,
 };
 use super::super::{commit, demote_stale_proof_on, Result, StorageSqlx};
+
+/// An `unproven` transaction row `t` that no request stands for.
+const NO_REQUEST: &str = "t.status = 'unproven' \
+     AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs q WHERE q.txid = t.txid)";
 
 /// One txid of check 3, as read before the tracker is asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,11 +86,15 @@ async fn read_candidate(
     txid: &str,
     proven_tx_id: i64,
 ) -> Result<Option<Candidate>> {
-    let proof: Option<(i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT p.height, p.merkle_path FROM proven_tx_reqs r \
-         JOIN proven_txs p ON p.proven_tx_id = r.proven_tx_id AND p.txid = r.txid \
-         WHERE r.txid = ? AND r.status = 'completed' AND r.proven_tx_id = ?",
-    )
+    let proof: Option<(i64, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT p.height, p.merkle_path FROM proven_txs p \
+         WHERE p.txid = ? AND p.proven_tx_id = ? \
+           AND (EXISTS (SELECT 1 FROM proven_tx_reqs r \
+                        WHERE r.txid = p.txid AND r.status = 'completed' \
+                          AND r.proven_tx_id = p.proven_tx_id) \
+                OR EXISTS (SELECT 1 FROM transactions t \
+                           WHERE t.txid = p.txid AND {NO_REQUEST}))"
+    )))
     .bind(txid)
     .bind(proven_tx_id)
     .fetch_optional(&mut *conn)
@@ -189,7 +204,7 @@ impl StorageSqlx {
         now: chrono::DateTime<chrono::Utc>,
         log: &mut String,
     ) -> Result<Check3> {
-        let set: Vec<(String, i64)> = sqlx::query_as(
+        let mut set: Vec<(String, i64)> = sqlx::query_as(
             "SELECT r.txid, r.proven_tx_id FROM proven_tx_reqs r \
              WHERE r.status = 'completed' AND r.proven_tx_id IS NOT NULL \
                AND EXISTS (SELECT 1 FROM transactions t \
@@ -198,6 +213,15 @@ impl StorageSqlx {
         )
         .fetch_all(self.pool())
         .await?;
+        set.extend(
+            sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(format!(
+                "SELECT DISTINCT p.txid, p.proven_tx_id FROM transactions t \
+                 JOIN proven_txs p ON p.txid = t.txid \
+                 WHERE {NO_REQUEST} ORDER BY p.proven_tx_id"
+            )))
+            .fetch_all(self.pool())
+            .await?,
+        );
         let mut done = Check3::default();
         if set.is_empty() {
             return Ok(done);
@@ -210,6 +234,10 @@ impl StorageSqlx {
             else {
                 continue;
             };
+            if matches!(asked.1, ReadCheck::Undecided | ReadCheck::ProvesNothing) {
+                done.undecided += 1;
+                continue;
+            }
             self.write_verdict(asked, now, log, &mut done).await?;
         }
         Ok(done)
