@@ -89,6 +89,27 @@ pub(super) async fn y_counted(c: &Cell) {
     );
 }
 
+/// Y's row, `failed` until its proof came, completed; its payment closed
+/// and recorded as withheld, for the unfail task to ask about.
+pub(super) async fn y_withheld(c: &Cell) {
+    let got = read(c).await;
+    assert_eq!(
+        (got.y_row.as_str(), got.y_out_spendable, got.y_balance),
+        ("completed", false, 0),
+        "{got:?}"
+    );
+    let withheld: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM monitor_events e JOIN outputs o \
+         ON e.details = 'outputId=' || o.output_id || ' ' || o.txid || '.' || o.vout \
+         WHERE e.event = 'outputWithheld' AND o.transaction_id = ?",
+    )
+    .bind(c.y_row)
+    .fetch_one(c.s.pool())
+    .await
+    .unwrap();
+    assert_eq!(withheld, 1, "{got:?}");
+}
+
 /// A take of P through the one write that applies a take.
 pub(super) async fn take(c: &Cell) -> TakeApplied {
     let check = c.s.competitor_check(&c.p, None).await.unwrap();

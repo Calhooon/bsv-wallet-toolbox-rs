@@ -362,34 +362,53 @@ impl StorageSqlx {
     }
 }
 
-/// The `monitor_events` name of an output the unfail task's recovery left
-/// closed and has still to answer for, tried at each pass until it is. Its
-/// details: `outputId=<id> <txid>.<vout>`.
+/// The `monitor_events` name of an output the recovery of a `failed`
+/// transaction (the unfail task's, or a checked proof's completion) left
+/// closed, which the unfail task has still to answer for, tried at each
+/// pass until it is. Its details: `outputId=<id> <txid>.<vout>`.
 pub(crate) const WITHHELD_EVENT: &str = "outputWithheld";
 
 /// The most withheld outputs one pass of the unfail task tries again.
 pub(crate) const WITHHELD_PER_PASS: i64 = 20;
 
-/// Records as withheld, on the recovery's write, each output of `txid` left
-/// closed with no spender on its row, its transaction not `failed`, unless a
-/// record of it is held.
+/// Records as withheld ([`record_withheld_on`]) the outputs of every row of
+/// `txid`.
 pub(crate) async fn record_withheld_of(
     conn: &mut SqliteConnection,
     txid: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let rows: Vec<i64> =
+        sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+            .bind(txid)
+            .fetch_all(&mut *conn)
+            .await?;
+    for transaction_id in rows {
+        record_withheld_on(conn, transaction_id, now).await?;
+    }
+    Ok(())
+}
+
+/// Records as withheld, on the recovery's write, each output of the
+/// transaction row `transaction_id` left closed with no spender on its row,
+/// the transaction not `failed`, unless a record of it is held.
+pub(crate) async fn record_withheld_on(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO monitor_events (event, details, created_at, updated_at) \
          SELECT ?1, 'outputId=' || o.output_id || ' ' || o.txid || '.' || o.vout, ?2, ?2 \
          FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
-         WHERE o.txid = ?3 AND o.spendable = 0 AND o.spent_by IS NULL AND t.status <> 'failed' \
+         WHERE o.transaction_id = ?3 AND o.txid <> '' AND o.spendable = 0 AND o.spent_by IS NULL AND t.status <> 'failed' \
            AND NOT EXISTS (SELECT 1 FROM monitor_events e WHERE e.event = ?1 \
                            AND e.details = 'outputId=' || o.output_id || ' ' || o.txid || '.' || o.vout) \
          ORDER BY o.output_id",
     )
     .bind(WITHHELD_EVENT)
     .bind(now)
-    .bind(txid)
+    .bind(transaction_id)
     .execute(&mut *conn)
     .await?;
     Ok(())

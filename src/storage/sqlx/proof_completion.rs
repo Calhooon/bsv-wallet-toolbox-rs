@@ -3,7 +3,9 @@
 //!
 //! The proof is evidence; no word stands against it. Every writer of a
 //! proof's completion (the proof path's `ingest_merkle_proof`, the create
-//! door's broadcast with a proof in hand, the status review's check 3)
+//! door's broadcast with a proof in hand, `internalizeAction` of a `failed`
+//! transaction, the retire on a competitor's proof, the status review's
+//! check 3)
 //! writes it through [`complete_on_proof`], on its own write transaction,
 //! and only with a [`CheckedProof`]: the one value that names a stored
 //! proof whose root this store checked, made by reading the root-check
@@ -22,7 +24,11 @@
 //!   queued on that action's request as a competitor (`competitorsQueued`),
 //!   so the competitor proof ask (`ask_queued_competitor_proofs`) retires it
 //!   on this proof through the release rule, the existing conflicted path;
-//! - its own outputs that nothing spent spendable again (counted);
+//! - its own outputs that nothing spent recorded as withheld
+//!   (`stored_spenders::record_withheld_on`): the proof says the transaction
+//!   is mined, not that its outputs are still there, and a wallet that gave
+//!   it up may hold another copy that spent them. The unfail task opens each
+//!   one a provider answers unspent;
 //! - the cause on the request's history (`provenOverFailed`, the rows).
 //!
 //! The inputs and the losers are read from the store's own copy of the
@@ -75,6 +81,31 @@ impl CheckedProof {
     }
 }
 
+/// The request and every row of `txid` completed on the proof row
+/// `proven_tx_id`, on the write that stored it. `false`, with nothing
+/// written: the row's own path is not one this store checked (an unchanged
+/// anchor over another path).
+pub(crate) async fn complete_txid_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    proven_tx_id: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
+    let Some(proof) = CheckedProof::read_on(conn, txid, proven_tx_id).await? else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
+    )
+    .bind(proven_tx_id)
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    complete_on_proof(conn, &proof, now).await?;
+    Ok(true)
+}
+
 /// THE COMPLETION OF A CHECKED PROOF, on the caller's write (see the
 /// module): every row of the proof's txid `completed` with the proof
 /// linked. Returns the rows that read `failed` before it.
@@ -115,7 +146,7 @@ pub(crate) async fn complete_on_proof(
         queue_competitor_on(conn, loser, txid).await?;
     }
     for transaction_id in &failed {
-        super::abort_recovery::open_own_outputs(conn, *transaction_id, None, now).await?;
+        super::stored_spenders::record_withheld_on(conn, *transaction_id, now).await?;
     }
     super::abort_recovery::note_request_on(
         conn,
@@ -134,7 +165,7 @@ pub(crate) async fn complete_on_proof(
         rows = ?failed,
         losers = ?losers,
         marker = "proven_over_failed",
-        "a checked proof completes a failed row: its inputs marked spent by it, its outputs counted"
+        "a checked proof completes a failed row: its inputs marked spent by it, its outputs opened once a provider answers them unspent"
     );
     Ok(failed)
 }

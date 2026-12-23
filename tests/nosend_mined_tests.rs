@@ -23,7 +23,7 @@ use bsv_wallet_toolbox_rs::monitor::Monitor;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::traits::{merkle_path_note, NOTE_REFUTED};
 use bsv_wallet_toolbox_rs::services::{BlockHeader, GetMerklePathResult};
-use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet};
+use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider};
 
 type TestWallet = Wallet<StorageSqlx, MockWalletServices>;
 const ORIGINATOR: Option<&str> = Some("test.local");
@@ -419,4 +419,85 @@ async fn a_remote_store_is_handed_the_proof() {
     let absent = json!({"error": {"code": -32601, "message": "Method not found: ingestPushProof"}});
     let (done, handed) = run(&txid, absent).await;
     assert_eq!((done.items_processed, done.errors.len(), handed), (0, 1, 1));
+}
+
+/// `txid` as an abort of an earlier version left it: the transaction
+/// `failed`, its inputs free, its outputs closed, its request still `nosend`
+/// and a month old.
+async fn failed(wallet: &TestWallet, txid: &str) {
+    let id: i64 = sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(wallet.storage().writer())
+        .await
+        .unwrap();
+    for sql in [
+        "UPDATE transactions SET status = 'failed' WHERE transaction_id = ?",
+        "UPDATE outputs SET spendable = 1, spent_by = NULL WHERE spent_by = ?",
+        "UPDATE outputs SET spendable = 0 WHERE transaction_id = ?",
+    ] {
+        sqlx::query(sql)
+            .bind(id)
+            .execute(wallet.storage().writer())
+            .await
+            .unwrap();
+    }
+    age(wallet, 30 * 24 * 60).await;
+}
+
+/// The wallet's change of `txid`: its index, value, and whether it can be
+/// spent.
+async fn change(wallet: &TestWallet, txid: &str) -> (u32, u64, bool) {
+    let (vout, satoshis, spendable): (i64, i64, bool) = sqlx::query_as(
+        "SELECT vout, satoshis, spendable FROM outputs WHERE txid = ? AND change = 1",
+    )
+    .bind(txid)
+    .fetch_one(wallet.storage().writer())
+    .await
+    .unwrap();
+    (vout as u32, satoshis as u64, spendable)
+}
+
+/// The no-sends task, then the unfail task, each once, where a provider
+/// answers every output `unspent`.
+async fn both_tasks(wallet: &TestWallet, txid: &str, unspent: MockResponse<bool>) {
+    let store = Arc::new(wallet.storage().clone());
+    store.set_max_acceptable_proof_height(TIP).await.unwrap();
+    let chain = MockWalletServices::builder()
+        .spends_are_proven(true)
+        .is_utxo_response(unspent)
+        .build();
+    WalletStorageProvider::set_services(&*store, Arc::new(chain));
+    let task = CheckNoSendsTask::new(store.clone(), services(txid, true));
+    let result = task.run().await.unwrap();
+    assert_eq!((result.items_processed, result.errors), (1, vec![]));
+    store.un_fail().await.unwrap();
+}
+
+/// A mined transaction the store holds as `failed`: the task keeps its
+/// proof, its inputs are spent by it and its change is the balance.
+#[tokio::test]
+async fn a_mined_nosend_held_as_failed_is_completed_and_its_change_counted() {
+    let (wallet, txid) = made(true).await;
+    failed(&wallet, &txid).await;
+
+    both_tasks(&wallet, &txid, MockResponse::Success(true)).await;
+
+    assert_eq!(words(&wallet, &txid).await, both("completed", true));
+    let (_, satoshis, spendable) = change(&wallet, &txid).await;
+    assert!(spendable);
+    assert_eq!(insertion::balance(&wallet).await, satoshis);
+}
+
+/// The same transaction, its change spent on chain by a copy of the wallet
+/// this store never saw: the proof is kept and the change stays closed.
+#[tokio::test]
+async fn the_change_of_a_failed_nosend_opens_only_where_the_chain_holds_it_unspent() {
+    let (wallet, txid) = made(true).await;
+    failed(&wallet, &txid).await;
+
+    both_tasks(&wallet, &txid, MockResponse::Success(false)).await;
+
+    assert_eq!(words(&wallet, &txid).await, both("completed", true));
+    assert!(!change(&wallet, &txid).await.2, "spent on chain");
+    assert_eq!(insertion::balance(&wallet).await, 0);
 }

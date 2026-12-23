@@ -91,6 +91,7 @@ struct After {
     reading: Reading,
     proof_rows: i64,
     root_checks: i64,
+    withheld: i64,
     linked: Option<i64>,
     proven_over_failed: bool,
 }
@@ -113,6 +114,7 @@ async fn after(f: &Fixture) -> After {
         reading: read(f, false).await,
         proof_rows: count("SELECT COUNT(*) FROM proven_txs").await,
         root_checks: count("SELECT COUNT(*) FROM proof_root_checks").await,
+        withheld: count("SELECT COUNT(*) FROM monitor_events WHERE event = 'outputWithheld'").await,
         linked,
         proven_over_failed: history.contains("provenOverFailed"),
     }
@@ -200,14 +202,15 @@ fn assert_refuted(got: &After) {
     assert!(!got.proven_over_failed);
 }
 
-/// Confirmed: the record and the completion in one write.
+/// Confirmed: the record and the completion in one write, the row's own
+/// output withheld for the unfail task to ask about.
 fn assert_completed(got: &After) {
     let r = &got.reading;
     assert_eq!(r.row.as_deref(), Some("completed"), "{got:?}");
     assert_eq!(r.request.as_deref(), Some("completed"), "{got:?}");
     assert_eq!(r.inputs, own(), "{got:?}");
-    assert_eq!(r.own_output_spendable, Some(true), "{got:?}");
-    assert_eq!(r.balance, 500, "{got:?}");
+    assert_eq!(r.own_output_spendable, Some(false), "{got:?}");
+    assert_eq!((r.balance, got.withheld), (0, 1), "{got:?}");
     assert_eq!((got.proof_rows, got.root_checks), (1, 1), "{got:?}");
     assert!(got.proven_over_failed);
 }

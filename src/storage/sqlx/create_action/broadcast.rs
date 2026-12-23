@@ -282,21 +282,12 @@ async fn complete_fetched_proof(
     proven_tx_id: i64,
     now: chrono::DateTime<Utc>,
 ) -> crate::Result<()> {
-    sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
-    )
-    .bind(proven_tx_id)
-    .bind(now)
-    .bind(txid)
-    .execute(&mut *wtx)
-    .await?;
-    let proof = super::super::proof_completion::CheckedProof::read_on(wtx, txid, proven_tx_id)
-        .await?
-        .ok_or_else(|| {
-            crate::Error::StorageError(format!("the stored proof of {txid} is not the one checked"))
-        })?;
-    super::super::proof_completion::complete_on_proof(wtx, &proof, now).await?;
-    Ok(())
+    if super::super::proof_completion::complete_txid_on(wtx, txid, proven_tx_id, now).await? {
+        return Ok(());
+    }
+    Err(crate::Error::StorageError(format!(
+        "the stored proof of {txid} is not the one checked"
+    )))
 }
 
 /// Rebuild BEEF from current DB state for the given input txids.

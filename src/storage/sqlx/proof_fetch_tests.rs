@@ -4,7 +4,7 @@
 //! user's row of it that is not `failed`): the fetched proof, its root checked by the
 //! tracker, completes every row of the txid in the walk's one write
 //! (`proof_completion`): the `failed` row `completed`, its input marked
-//! spent by it, its own output counted. A completion that fails rolls the
+//! spent by it, its own output withheld for the unfail task. A completion that fails rolls the
 //! whole write back: no proof stored, the row as it was.
 
 use std::sync::Arc;
@@ -167,7 +167,13 @@ async fn a_fetched_checked_proof_completes_a_failed_row() {
         .find_txid(crate::tid(&a))
         .and_then(|t| t.bump_index())
         .is_some());
-    assert_eq!(got, ("completed".to_string(), (false, Some(action)), true));
+    assert_eq!(got, ("completed".to_string(), (false, Some(action)), false));
+    let withheld: Vec<String> =
+        sqlx::query_scalar("SELECT details FROM monitor_events WHERE event = 'outputWithheld'")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+    assert_eq!(withheld, vec![format!("outputId={own} {a}.0")]);
     assert_eq!(req_state(&s, &a).await.unwrap().0, "completed");
     assert!(history.contains("provenOverFailed"));
 }

@@ -13,8 +13,9 @@
 //! marked spent by it (they are, on chain), an input another action spent
 //! left with that action and the proven txid queued on that action's
 //! request as its competitor (the competitor proof ask retires it), its own
-//! outputs that nothing spent spendable again and counted, the cause on
-//! the request's history (`provenOverFailed`).
+//! outputs that nothing spent recorded as withheld (closed until the unfail
+//! task hears them unspent, below and in `nosend_mined_tests.rs`), the cause
+//! on the request's history (`provenOverFailed`).
 
 #![cfg(feature = "sqlite")]
 
@@ -49,6 +50,8 @@ struct Proved {
     /// The other action's request names the proven txid as its competitor.
     loser_queued: bool,
     proven_over_failed: bool,
+    /// The action's own output has a withheld record.
+    withheld: bool,
 }
 
 async fn proved(cause: Cause) -> Proved {
@@ -124,7 +127,16 @@ async fn proved(cause: Cause) -> Proved {
         .fetch_one(store.pool())
         .await
         .unwrap();
+    let withheld: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM monitor_events \
+         WHERE event = 'outputWithheld' AND details LIKE 'outputId=' || ? || ' %')",
+    )
+    .bind(fixture.own_output)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     Proved {
+        withheld,
         reading,
         loser_queued: other.is_some_and(|h| h.contains(&fixture.txid)),
         proven_over_failed: history.contains("provenOverFailed"),
@@ -144,7 +156,8 @@ fn judge(cause: Cause, got: &Proved) -> Option<String> {
             r.row.as_deref() == Some("completed")
                 && r.request.as_deref() == Some("completed")
                 && r.inputs == own("other")
-                && r.own_output_spendable == Some(true)
+                && r.own_output_spendable == Some(false)
+                && got.withheld
                 && got.loser_queued
                 && got.proven_over_failed
         }
@@ -152,8 +165,9 @@ fn judge(cause: Cause, got: &Proved) -> Option<String> {
             r.row.as_deref() == Some("completed")
                 && r.request.as_deref() == Some("completed")
                 && r.inputs == own("own")
-                && r.own_output_spendable == Some(true)
-                && r.balance == 500
+                && r.own_output_spendable == Some(false)
+                && got.withheld
+                && r.balance == 0
                 && got.proven_over_failed
         }
     };
