@@ -268,3 +268,47 @@ async fn the_unfail_task_keeps_the_proof_it_is_served() {
         assert_eq!(r.own_output_spendable, Some(true), "{word}: {r:?}");
     }
 }
+
+/// The proof of the competitor that ends an action completes the store's own
+/// `failed` row of that competitor, which no request asks about any more.
+#[tokio::test]
+async fn a_competitors_proof_completes_its_own_failed_row() {
+    let f = served(Cause::Unmarked, true).await;
+    let user = f.x.user_id.unwrap();
+    let id = Transaction::from_binary(&f.competitor).unwrap().id();
+    let row = insert_tx(&f.store, user, &id, "failed", &f.competitor, true).await;
+    let output = insert_output(&f.store, user, row, &id, 0, 500, (false, None)).await;
+    sqlx::query("UPDATE transactions SET status = 'unproven' WHERE txid = ?")
+        .bind(&f.txid)
+        .execute(f.store.writer())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE proven_tx_reqs SET status = 'unmined', history = ? WHERE txid = ?")
+        .bind(serde_json::json!({ "competitorsQueued": [id] }).to_string())
+        .bind(&f.txid)
+        .execute(f.store.writer())
+        .await
+        .unwrap();
+
+    f.store.synchronize_transaction_statuses().await.unwrap();
+    f.store.un_fail().await.unwrap();
+
+    let word = |txid: String| {
+        let store = f.store.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT status FROM transactions WHERE txid = ?")
+                .bind(txid)
+                .fetch_one(store.pool())
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(word(f.txid.clone()).await, "failed", "it lost its coin");
+    assert_eq!(word(id).await, "completed", "its own proof was served");
+    let spendable: bool = sqlx::query_scalar("SELECT spendable FROM outputs WHERE output_id = ?")
+        .bind(output)
+        .fetch_one(f.store.pool())
+        .await
+        .unwrap();
+    assert!(spendable, "a provider answered it unspent");
+}
