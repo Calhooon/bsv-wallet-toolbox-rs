@@ -242,8 +242,11 @@
     it its role) and answers as that add would have, where a second add
     listed it twice. Another handle with a listed store's key is answered the
     same, `Ok` once that store is open: the manager keeps the handle it
-    listed, and the one given is not used
-    (`tests/manager_added_again_tests.rs`).
+    listed, and the one given is not used. A store given twice to
+    `WalletStorageManager::new`, as the active and a backup or twice among
+    the backups, is listed once too, at its earliest place: the same object
+    from the start, another handle with its key from the first
+    `make_available` on (`tests/manager_added_again_tests.rs`).
   - The manager acts for its own identity alone: a call whose `AuthId` names
     another is refused, `Access denied: Identity key mismatch`. For its own
     it sets the user number the active store holds, whatever number the
