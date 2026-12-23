@@ -7,7 +7,7 @@
 //! of the linked proof; otherwise it asks the chain tracker (no lock held)
 //! and then, in one write that reads every row again: confirmed, the record
 //! and the completion; refuted, the demotion of an unchecked stored proof,
-//! the released `failed` row recovered toward caution in that write
+//! the released `failed` row left as it is, its request the unfail task's
 //! (`held_answer_refuted_proof_tests.rs`); no tracker or a tracker fault,
 //! nothing written.
 //!
@@ -185,18 +185,17 @@ fn own() -> Vec<(bool, String)> {
     vec![(false, "own".to_string()), (false, "own".to_string())]
 }
 
-/// Refuted: the demotion, and beside it the released `failed` row
-/// recovered toward caution in the same write (the keeper's reading 26):
-/// the row `unproven`, its inputs marked spent by it again, its change
-/// opened (balance 500), the request `unmined` with no link, asking for
-/// its proof; the proof row and any record gone. No completion.
+/// Refuted: the demotion, and beside it the released `failed` row as it was
+/// (#913): `failed`, its inputs free (balance 2000), its change closed, the
+/// request `unfail` with no link, the unfail task's to ask about; the proof
+/// row and any record gone. No completion.
 fn assert_refuted(got: &After) {
     let r = &got.reading;
-    assert_eq!(r.row.as_deref(), Some("unproven"), "{got:?}");
-    assert_eq!(r.request.as_deref(), Some("unmined"), "{got:?}");
-    assert_eq!(r.inputs, own(), "{got:?}");
-    assert_eq!(r.own_output_spendable, Some(true), "{got:?}");
-    assert_eq!(r.balance, 500, "{got:?}");
+    assert_eq!(r.row.as_deref(), Some("failed"), "{got:?}");
+    assert_eq!(r.request.as_deref(), Some("unfail"), "{got:?}");
+    assert_eq!(r.inputs, released(), "{got:?}");
+    assert_eq!(r.own_output_spendable, Some(false), "{got:?}");
+    assert_eq!(r.balance, 2000, "{got:?}");
     assert_eq!((got.proof_rows, got.root_checks, got.linked), (0, 0, None));
     assert!(!got.proven_over_failed);
 }
@@ -214,7 +213,7 @@ fn assert_completed(got: &After) {
 }
 
 /// A proof row this store never checked, the tracker refuting its root:
-/// the review completes nothing, and no coin of the row stays offered.
+/// the review completes nothing and moves no coin.
 #[tokio::test]
 async fn the_review_completes_nothing_on_a_proof_the_tracker_refutes() {
     let (f, tracker, parts) = aborted(REFUTE).await;

@@ -1,55 +1,47 @@
-//! A REFUTED PROOF BESIDE A `failed` ROW OF THE WALLET'S OWN (the keeper's
-//! reading 26 of section 30).
+//! A REFUTED PROOF BESIDE A `failed` ROW: THE STORE ASKS, AND ACTS ON THE
+//! ANSWER ALONE (#913).
 //!
-//! The demotion of a stored proof the tracker refutes
-//! (`storage_sqlx::demote_stale_proof_on`) leaves the request `unmined`: the
-//! store's word for "the network may hold it". A request reading `completed`
-//! beside a proof is a claim that the transaction was mined, and a root the
-//! headers refute does not unsay it (a reorg, or headers not held yet,
-//! refute a true proof too). So beside the wallet's own `failed` outgoing
-//! row the demotion recovers toward caution, in its own write, by the
-//! row's state as a take reads it (`abort_recovery::failed_outgoing_rows`):
+//! A proof the tracker refutes is no evidence that the transaction lives,
+//! and `unmined` is the word of a request a broadcaster took. So the
+//! demotion of a refuted proof (`storage_sqlx::demote_stale_proof_on` and
+//! `demote_linked_proof_on`) never brings a `failed` row back: the row stays
+//! `failed`, its outputs closed, and what is written here is the word of its
+//! request, by the row's state as a take reads it
+//! (`abort_recovery::failed_outgoing_rows`):
 //!
-//! - RELEASED (no output spent by it, no evidence): recovered by the one
-//!   recovery (`abort_recovery::recover_released_on`): the row `unproven`,
-//!   each free input marked spent by it again, its own outputs as that
-//!   recovery leaves them, the cause `recoveredOnRefutedProof` on the
-//!   request's history, the request `unmined`, asking for its proof.
+//! - RELEASED (no output spent by it, no evidence): `unfail`, attempts 0,
+//!   the word the unfail task asks a provider about at its next pass. A
+//!   provider that serves the transaction's path brings it back by that
+//!   task's own recovery; none, and the task writes `invalid`, which its
+//!   hourly check of an ended request goes on reading, so a transaction a
+//!   reorg displaced comes back once a status source knows it. Nothing is
+//!   held meanwhile: no coin moves.
 //! - LOCKED (an input still spent by it, all of them or some), or RELEASED
 //!   with an input spent by another action the store holds that is not
-//!   `failed` ([`input_taken_on`]: a refuted proof is no ground to stand a
-//!   second spend of a coin beside the first): it stays ended; every input
-//!   of it still free is marked spent by it again; the request reads `invalid`, the ended row's word, unless a
-//!   live row of the txid needs it asking (`unmined`).
-//! - EVIDENCE (a competitor's checked proof on record against it): not
-//!   recovered; that evidence is this store's own and outranks the word.
-//!   The request reads `invalid` and a `refutedProofNotRecovered` note
-//!   names the rows.
+//!   `failed` ([`input_taken_on`]): not asked about here; every input of it
+//!   still free is marked spent by it; the request reads `invalid`.
+//! - EVIDENCE (a competitor's checked proof on record against it), or no
+//!   held copy of the transaction that hashes to its txid (its inputs cannot
+//!   be read): the request reads `invalid`, and a `refutedProofNotRecovered`
+//!   note says why.
+//! - a RECEIVED row alone: the request reads `invalid`.
+//!
+//! Beside a live row of the txid (another user's) the request stays that
+//! row's: it goes on asking for the proof, which completes every row.
 //!
 //! Only the coins of the row's own user are marked: another user's output
 //! row at the same outpoint is left as it is.
-//!
-//! With no held copy of the transaction that hashes to its txid the inputs
-//! cannot be read: nothing is recovered, the request reads `invalid` and
-//! the note says why.
-//!
-//! So no demotion leaves a request asking for a proof beside a `failed`
-//! row with a free input. A row recovered here ends as any asked
-//! transaction of this line does: by its proof, by a competitor's checked
-//! proof, or by the host's own act (`retire_undeliverable_txid`). The proof
-//! task's attempt count writes no word for any request, so it ends none.
 
 use sqlx::SqliteConnection;
 
 use super::abort_recovery::{
-    failed_outgoing_rows, held_transaction_on, note_request_on, recover_released_on,
-    remark_inputs_spent_on, CoinsOf, FailedState, RecoveryCause,
+    failed_outgoing_rows, held_transaction_on, note_request_on, remark_inputs_spent_on, CoinsOf,
+    FailedState,
 };
 use crate::Result;
 
-/// Not recovered: the cause on the request's history, the request back at
-/// the ended row's word.
-async fn not_recovered_on(
+/// The cause on the request's history: why the row was not recovered.
+async fn note_on(
     conn: &mut SqliteConnection,
     txid: &str,
     why: &str,
@@ -66,11 +58,10 @@ async fn not_recovered_on(
             "evidenceOnRecord": evidence,
         }),
     )
-    .await?;
-    end_request_on(conn, txid, now).await
+    .await
 }
 
-/// The request back at the ended row's word, on the demotion's write.
+/// The request at the ended row's word, on the demotion's write.
 async fn end_request_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -88,7 +79,9 @@ async fn end_request_on(
 }
 
 /// Does a transaction the store holds, not `txid` and not `failed`, spend an
-/// output row at one of `outpoints`? One with no txid yet counts.
+/// output row at one of `outpoints`? One with no txid yet counts. The coin's
+/// txid is read as `abort_recovery::remark_inputs_spent_on` reads it: from
+/// its own row, else from its transaction's, in any case.
 async fn input_taken_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -98,12 +91,13 @@ async fn input_taken_on(
         let taken: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM outputs o \
              JOIN transactions t ON t.transaction_id = o.spent_by \
-             WHERE lower(o.txid) = lower(?) AND o.vout = ? \
-               AND t.txid IS NOT ? AND t.status <> 'failed')",
+             WHERE o.vout = ? AND t.status <> 'failed' AND lower(t.txid) IS NOT lower(?) \
+               AND lower(COALESCE(NULLIF(o.txid, ''), (SELECT s.txid FROM transactions s \
+                     WHERE s.transaction_id = o.transaction_id))) = lower(?))",
         )
-        .bind(source_txid)
         .bind(i64::from(*vout))
         .bind(txid)
+        .bind(source_txid)
         .fetch_one(&mut *conn)
         .await?;
         if taken {
@@ -113,58 +107,69 @@ async fn input_taken_on(
     Ok(false)
 }
 
-/// The rule of the module, on the demotion's write, after its own steps
-/// (the request `unmined` with no link, the proof row gone).
-pub(crate) async fn recover_beside_refuted_proof_on(
+/// The rule of the module, on the demotion's write, after its own steps (the
+/// proof row and every link to it gone). Returns whether the unfail task is
+/// asked about the transaction.
+pub(crate) async fn ask_beside_refuted_proof_on(
     conn: &mut SqliteConnection,
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
-    let stands: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM transactions WHERE txid = ? AND status = 'failed' AND is_outgoing = 1",
+) -> Result<bool> {
+    let (failed, outgoing, live): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(CASE WHEN status = 'failed' THEN 1 END), \
+                COUNT(CASE WHEN status = 'failed' AND is_outgoing = 1 THEN 1 END), \
+                COUNT(CASE WHEN status NOT IN ('failed', 'completed') THEN 1 END) \
+         FROM transactions WHERE txid = ?",
     )
     .bind(txid)
     .fetch_one(&mut *conn)
     .await?;
-    if stands == 0 {
-        return Ok(());
+    if outgoing == 0 {
+        if failed > 0 && live == 0 {
+            end_request_on(conn, txid, now).await?;
+        }
+        return Ok(false);
     }
     let Some(tx) = held_transaction_on(conn, txid).await? else {
-        return not_recovered_on(conn, txid, "noHeldBytesHashToTxid", &[], now).await;
+        note_on(conn, txid, "noHeldBytesHashToTxid", &[], now).await?;
+        end_request_on(conn, txid, now).await?;
+        return Ok(false);
     };
     let outpoints = super::internalize_action::extract_input_outpoints(&tx);
-    let mut failed = failed_outgoing_rows(conn, txid, &outpoints).await?;
-    let evidence: Vec<i64> = failed
+    let rows = failed_outgoing_rows(conn, txid, &outpoints).await?;
+    let evidence: Vec<i64> = rows
         .iter()
         .filter(|r| r.state == FailedState::Evidence)
         .map(|r| r.transaction_id)
         .collect();
     if !evidence.is_empty() {
-        return not_recovered_on(conn, txid, "evidenceOnRecord", &evidence, now).await;
+        note_on(conn, txid, "evidenceOnRecord", &evidence, now).await?;
+        end_request_on(conn, txid, now).await?;
+        return Ok(false);
     }
-    if input_taken_on(conn, txid, &outpoints).await? {
-        // Ended as a row with an input still locked is: nothing reopened.
-        for row in &mut failed {
-            row.state = FailedState::Locked;
-        }
-    }
-    recover_released_on(conn, txid, &failed, RecoveryCause::RefutedProof, now).await?;
-    if failed.iter().any(|r| r.state == FailedState::Locked) {
-        let ended: Vec<i64> = failed
-            .iter()
-            .filter(|r| r.state == FailedState::Locked)
-            .map(|r| r.transaction_id)
-            .collect();
+    let taken = input_taken_on(conn, txid, &outpoints).await?;
+    let ended: Vec<i64> = rows
+        .iter()
+        .filter(|r| taken || r.state == FailedState::Locked)
+        .map(|r| r.transaction_id)
+        .collect();
+    if !ended.is_empty() {
         remark_inputs_spent_on(conn, txid, CoinsOf::Only(&ended), now).await?;
-        let live: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM transactions WHERE txid = ? AND status NOT IN ('failed', 'completed')",
-        )
-        .bind(txid)
-        .fetch_one(&mut *conn)
-        .await?;
-        if live == 0 {
-            end_request_on(conn, txid, now).await?;
-        }
     }
-    Ok(())
+    if live > 0 {
+        return Ok(false);
+    }
+    if ended.len() == rows.len() {
+        end_request_on(conn, txid, now).await?;
+        return Ok(false);
+    }
+    note_on(conn, txid, "askedOfTheUnfailTask", &[], now).await?;
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET status = 'unfail', attempts = 0, updated_at = ? WHERE txid = ?",
+    )
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(true)
 }

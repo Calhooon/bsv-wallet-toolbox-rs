@@ -3,20 +3,17 @@
 //! is linked by a `completed` request, or by the row itself beside a request
 //! no task asks or none.
 //!
-//! The wallet's own outgoing row is recovered (`unproven`, its input spent by
-//! it, its output open, its request `unmined`) unless the request reads
-//! `doubleSpend`, an input is still spent by it, or an input is spent by
-//! another action the store holds that is not `failed`. Then the row stays
-//! `failed`, its output closed, and its request does not ask: `invalid`
-//! beside a `completed` one, else its own word, or none. Another user's
-//! coin at the same outpoint is left in every cell.
+//! In every cell the row stays `failed`, its output closed and its input
+//! where it was. The request of the wallet's own outgoing row reads
+//! `unfail`, the unfail task's to ask a provider about, unless it reads
+//! `doubleSpend`, an input is still spent by the row, or an input is spent by
+//! another action the store holds that is not `failed`. Then nothing is
+//! asked here: `invalid` beside a `completed` request, else its own word, or
+//! none; a received row's the same. Another user's coin at the same outpoint
+//! is left in every cell.
 //!
-//! Where 0.13.10 answers otherwise: the recovered row's output
-//! stays closed there; a row whose input a `failed` action holds stays
-//! `failed` there, and is recovered here; a row whose own bytes do not hash to its txid stays
-//! `failed` there, where this line reads the proof row's or the request's
-//! copy; and a `completed` request beside a received `failed` row reads
-//! `invalid` there, `unmined` here.
+//! 0.13.10 recovers the row on the refuted proof itself, where this line
+//! waits for a provider's word (`tests/refuted_failed_row_ask_tests.rs`).
 #![cfg(feature = "sqlite")]
 
 use std::sync::Arc;
@@ -52,6 +49,10 @@ enum Row {
     TakenNoTxid,
     /// The same, the action `completed` on a proof this store checked.
     TakenProven,
+    /// The same, the coin's row naming no txid: its transaction's row does.
+    TakenCoinWithoutTxid,
+    /// The same, the coin's row naming its txid in upper case.
+    TakenCoinUpperCase,
     /// The same, the action itself `failed`.
     TakenFailed,
     /// A received row, a coin of its user's free at its input outpoint.
@@ -68,12 +69,14 @@ enum Row {
     TwoUsersLocked,
 }
 
-const ROWS: [Row; 11] = [
+const ROWS: [Row; 13] = [
     Row::Released,
     Row::Locked,
     Row::Taken,
     Row::TakenNoTxid,
     Row::TakenProven,
+    Row::TakenCoinWithoutTxid,
+    Row::TakenCoinUpperCase,
     Row::TakenFailed,
     Row::Received,
     Row::NoBytes,
@@ -147,9 +150,12 @@ async fn shape(
                 ("1", "NULL".to_string())
             }
             Row::Locked | Row::TwoUsersLocked => ("0", t.to_string()),
-            Row::Taken | Row::TakenNoTxid | Row::TakenProven | Row::TakenFailed => {
-                ("0", taker(&w, row, n + 100).await.to_string())
-            }
+            Row::Taken
+            | Row::TakenNoTxid
+            | Row::TakenProven
+            | Row::TakenCoinWithoutTxid
+            | Row::TakenCoinUpperCase
+            | Row::TakenFailed => ("0", taker(&w, row, n + 100).await.to_string()),
         };
         if matches!(row, Row::TwoUsers | Row::TwoUsersLocked) {
             let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
@@ -157,7 +163,12 @@ async fn shape(
             let bs = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES ({b},'completed','bsrc',0,2000,1,0,'in','{src}',{NOW},{NOW})")).await;
             other_user_coin = Some(exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{bs},1,1,{vout},2000,'storage','change','P2PKH','{src}',1,0,X'51',{NOW},{NOW})")).await);
         }
-        Some(exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,spent_by,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES (1,{s},{spendable},{spent_by},1,{vout},2000,'storage','change','P2PKH','{src}',1,0,X'51',{NOW},{NOW})")).await)
+        let named = match row {
+            Row::TakenCoinWithoutTxid => "NULL".to_string(),
+            Row::TakenCoinUpperCase => format!("'{}'", src.to_uppercase()),
+            _ => format!("'{src}'"),
+        };
+        Some(exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,spent_by,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES (1,{s},{spendable},{spent_by},1,{vout},2000,'storage','change','P2PKH',{named},1,0,X'51',{NOW},{NOW})")).await)
     };
     let p = proof_row(&w, n, OLD).await;
     match kind {
@@ -224,37 +235,34 @@ async fn state(w: &StorageSqlx, t: i64, coin: Option<i64>) -> String {
 /// The rule's answer for one cell: the row, its own output, its input and
 /// the request after the pass.
 fn expected(kind: Kind, row: Row) -> String {
-    let stays = matches!(
+    let taken = matches!(
         row,
-        Row::Locked
-            | Row::TwoUsersLocked
-            | Row::Taken
+        Row::Taken
             | Row::TakenNoTxid
             | Row::TakenProven
-            | Row::Received
+            | Row::TakenCoinWithoutTxid
+            | Row::TakenCoinUpperCase
     );
-    let input = match row {
-        Row::Locked | Row::TwoUsersLocked => "spendable 0 spent_by it",
-        Row::Taken | Row::TakenNoTxid | Row::TakenProven | Row::TakenFailed => {
-            "spendable 0 spent_by other"
-        }
-        _ if stays || kind == Kind::LinkedDoubleSpend => "spendable 1 spent_by none",
-        _ => "spendable 0 spent_by it",
+    let locked = matches!(row, Row::Locked | Row::TwoUsersLocked);
+    let input = if locked {
+        "spendable 0 spent_by it"
+    } else if taken || row == Row::TakenFailed {
+        "spendable 0 spent_by other"
+    } else {
+        "spendable 1 spent_by none"
     };
-    if !stays && kind != Kind::LinkedDoubleSpend {
-        return format!("row unproven:- | own output spendable 1 | input {input} | req unmined");
-    }
+    let asked = !taken && !locked && row != Row::Received;
     let req = match kind {
-        Kind::Check3 if row == Row::Received => "unmined",
-        Kind::Check3 | Kind::Linked => "invalid",
         Kind::LinkedDoubleSpend => "doubleSpend",
+        _ if asked => "unfail",
+        Kind::Check3 | Kind::Linked => "invalid",
         Kind::LinkedNoRequest => "none",
     };
     format!("row failed:- | own output spendable 0 | input {input} | req {req}")
 }
 
 #[tokio::test]
-async fn a_refuted_proof_recovers_only_a_released_row_no_other_action_holds() {
+async fn a_refuted_proof_leaves_the_row_failed_and_asks_of_a_released_one() {
     let mut n = 0u8;
     let mut wrong = Vec::new();
     for kind in [

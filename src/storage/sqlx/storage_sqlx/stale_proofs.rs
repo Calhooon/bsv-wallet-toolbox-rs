@@ -25,13 +25,12 @@ use super::{
 ///    ([`super::broadcast_seen::forget_mined_on`], the one sanctioned
 ///    downgrade), so reduced sends carry the transaction again.
 /// 4. the `proven_txs` row is deleted.
-/// 5. the wallet's own `failed` outgoing row of the txid is read by its
-///    state (`refuted_recovery`): released on no evidence, it is recovered
-///    as a take recovers it; an input still locked, or spent by another
-///    action that is not `failed`, it stays ended with every free input of
-///    its user's marked again and the request at `invalid` unless a
-///    live row needs it asking; evidence on record, not recovered, the
-///    request `invalid`.
+/// 5. a `failed` row of the txid stays `failed`, its outputs closed: a
+///    refuted proof is no evidence that the transaction lives. Its request
+///    reads `unmined` only for a live row of the txid; else `unfail`, the
+///    unfail task's to ask a provider about, for the wallet's own row
+///    released on no evidence, and `invalid` for any other
+///    (`refuted_recovery`).
 ///
 /// Returns whether a proof row existed. The BEEF walk calls this only for a
 /// row that was never checked (no `proof_root_checks` record) and that the
@@ -94,9 +93,8 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     .await?;
     // 3 and 4. the mined memory, the proof row and its root-check record.
     let forgotten = remove_proof_row_on(&mut *conn, txid, proven_tx_id).await?;
-    // 5. the wallet's own `failed` row of the txid, by its state: no
-    // request is left asking beside a `failed` row with a free input.
-    crate::storage::sqlx::refuted_recovery::recover_beside_refuted_proof_on(&mut *conn, txid, now)
+    // 5. a `failed` row of the txid stays so; the unfail task may be asked.
+    crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(&mut *conn, txid, now)
         .await?;
     tracing::warn!(
         txid = %txid,
@@ -182,9 +180,10 @@ async fn live_rows_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<i
 /// is cleared; what differs is the words. A row keeps its status (a
 /// `completed` one reads `unproven`: its proof is gone). A request the txid
 /// holds keeps its word; where it holds none, one that asks (`unmined`) is
-/// made for a row that is not `failed`. The wallet's own released `failed`
-/// row is recovered by its state (`refuted_recovery`) unless the request
-/// reads `doubleSpend`, and its request then asks.
+/// made for a row that is not `failed`. The wallet's own `failed` row stays
+/// `failed`; released on no evidence, its request reads `unfail`, the unfail
+/// task's to ask a provider about (`refuted_recovery`), unless the request
+/// reads `doubleSpend`, which that task asks about as it reads.
 pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
@@ -224,22 +223,17 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     .execute(&mut *conn)
     .await?;
     remove_proof_row_on(&mut *conn, txid, proven_tx_id).await?;
-    let live = live_rows_on(&mut *conn, txid).await?;
     if word.is_none() {
-        // Made ahead of the recovery, whose cause is written on it.
+        // Made ahead of the question, which is written on it.
         make_request_on(&mut *conn, txid, &raw_tx, now).await?;
     }
-    if word.as_deref() != Some("doubleSpend") {
-        crate::storage::sqlx::refuted_recovery::recover_beside_refuted_proof_on(
+    let asked = word.as_deref() != Some("doubleSpend")
+        && crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(
             &mut *conn, txid, now,
         )
         .await?;
-    }
-    let live_now = live_rows_on(&mut *conn, txid).await?;
-    if live_now > live {
-        ask_again_on(&mut *conn, txid, &raw_tx, now).await?;
-    } else if word.is_none() && live_now == 0 {
-        // `failed` rows alone: nothing asks.
+    if word.is_none() && !asked && live_rows_on(&mut *conn, txid).await? == 0 {
+        // `failed` rows alone, not asked about: nothing asks.
         sqlx::query("DELETE FROM proven_tx_reqs WHERE txid = ?")
             .bind(txid)
             .execute(&mut *conn)
@@ -249,7 +243,7 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
         txid = %txid,
         proven_tx_id,
         request = word.as_deref().unwrap_or("none"),
-        recovered = live_now - live,
+        asked,
         marker = "linked_proof_demoted",
         "review_status: the chain tracker refutes a linked proof that was never checked; the link is cleared, the proof row and its record removed"
     );

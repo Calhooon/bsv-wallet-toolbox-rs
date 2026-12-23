@@ -121,14 +121,14 @@ async fn a_linked_row_beside_a_request_no_task_asks_is_a_candidate_of_the_pass()
 }
 
 /// Refuted beside the wallet's own `failed` row, released on no evidence:
-/// recovered with a request that asks, as this line's every demotion does,
-/// but not beside `doubleSpend`. A received `failed` row stays, and beside
-/// it alone no request is made.
+/// the row stays `failed` and its request reads `unfail`, the unfail task's
+/// to ask about, but not beside `doubleSpend`. A received `failed` row
+/// stays, and beside it alone no request is made.
 #[tokio::test]
 async fn a_refuted_link_of_a_failed_row_is_read_by_the_rows_state() {
     let cells = [
-        (31u8, Some("invalid"), true, "wy:unproven:- | req unmined"),
-        (32, None, true, "wy:unproven:- | req unmined"),
+        (31u8, Some("invalid"), true, "wy:failed:- | req unfail"),
+        (32, None, true, "wy:failed:- | req unfail"),
         (
             33,
             Some("doubleSpend"),
