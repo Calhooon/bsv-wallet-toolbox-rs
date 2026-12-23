@@ -188,6 +188,11 @@ resolved at the move), in both workspaces; nothing is pinned exactly, and
 `bsv-rs` exactly at a 0.9.0 prerelease does not resolve against this tree
 until it asks a 0.9 release (`tools/dependents-check.sh --line beta`).
 
+This tree's requirement moves from `"0.9"` to `bsv-rs` `"0.10"` (0.10.0
+resolved at the move, #905), in both workspaces. A caret on 0.9 does not take
+0.10, so a dependent moves its own `bsv-rs` requirement to `"0.10"` with this
+crate; `tools/dependents-check.sh` was not run at the move.
+
 ### Re-pin plan
 
 The toolbox's #419 pin moves this tree to `bsv-rs =0.9.0-beta.3` in both
