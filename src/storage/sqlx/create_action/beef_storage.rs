@@ -174,7 +174,9 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
 
         // A held row of a 64-byte transaction is no proof (BRC-237,
         // `crate::proof_leaf`): it does not outrank the word `failed`.
-        if !crate::proof_leaf::path_can_prove(&raw_tx) && reads_failed(&mut *conn, txid).await? {
+        if !crate::proof_leaf::path_can_prove(&raw_tx)
+            && reads_failed(&mut *conn, user, txid).await?
+        {
             return Err(Error::FailedAncestor {
                 txid: txid.to_string(),
             });
@@ -309,12 +311,15 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     Ok(None)
 }
 
-/// Does this store hold `txid` as `failed`, with no row of it that is not?
-async fn reads_failed(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+/// Does this store hold `txid` as `failed` (for `user`, where it is a user's
+/// answer), with no row of it that is not?
+async fn reads_failed(conn: &mut SqliteConnection, user: Option<i64>, txid: &str) -> Result<bool> {
     let status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM transactions WHERE txid = ? ORDER BY status = 'failed' LIMIT 1",
+        "SELECT status FROM transactions WHERE txid = ?1 AND (?2 IS NULL OR user_id = ?2) \
+         ORDER BY status = 'failed' LIMIT 1",
     )
     .bind(txid)
+    .bind(user)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(status.as_deref() == Some("failed"))

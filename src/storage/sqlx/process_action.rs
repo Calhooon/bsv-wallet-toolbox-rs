@@ -779,6 +779,7 @@ async fn judge_signed_action(
     let mut conn = storage.pool().acquire().await?;
     super::create_action::judge_own_tx(
         &mut conn,
+        user_id,
         input_beef.as_deref(),
         raw_tx,
         tip,

@@ -71,9 +71,12 @@ fn beef_source(beef: &Beef, txid: &str) -> Option<SourceTx> {
 
 /// Judge `raw_tx`, the wallet's own newly signed transaction, under the
 /// node's word at `tip` (with none, the latest era) on `network`. Bytes
-/// that do not parse are left to processAction's own checks.
+/// that do not parse are left to processAction's own checks. A source its
+/// input BEEF does not carry is read from what `user_id` holds or is proven:
+/// the answer is the same whatever other users hold.
 pub(in crate::storage::sqlx) async fn judge_own_tx(
     conn: &mut SqliteConnection,
+    user_id: i64,
     input_beef: Option<&[u8]>,
     raw_tx: &[u8],
     OwnTip(tip): OwnTip,
@@ -103,7 +106,7 @@ pub(in crate::storage::sqlx) async fn judge_own_tx(
         (sources, stored)
     };
     for txid in stored {
-        match get_tx_with_proof(&mut *conn, None, &txid).await {
+        match get_tx_with_proof(&mut *conn, Some(user_id), &txid).await {
             Ok(Some(found)) => {
                 let proven_height = match found.merkle_path {
                     Some(path) => Some(u64::from(MerklePath::from_binary(&path)?.block_height)),

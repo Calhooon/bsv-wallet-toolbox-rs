@@ -720,6 +720,7 @@ impl Door<'_> {
                 if let Some(tip) = self.own_tip {
                     judge_own_tx(
                         &mut tx,
+                        self.user_id,
                         assembled.as_deref(),
                         &raw_tx,
                         tip,
