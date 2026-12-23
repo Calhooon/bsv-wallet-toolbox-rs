@@ -23,10 +23,12 @@ use super::{
     commit, parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx,
     TableProvenTxReq, WalletServices,
 };
+use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::services::cadence::{
     next_act, send_waiting_reask_minutes, NextAct, OfferPace, Standing, Whose,
 };
-use crate::storage::sqlx::competitor_proof::TakeRows;
+use crate::storage::sqlx::held_receipts::was_taken;
+use crate::storage::sqlx::process_action::{reconcile_tx_status_via_services, AliveCheck};
 
 /// The key of a request's history that holds its [`Offers`].
 const OFFERS_KEY: &str = "offers";
@@ -67,6 +69,9 @@ pub(super) struct Offers {
     /// The last post, answered or not: whose turn it is.
     #[serde(rename = "triedAt", skip_serializing_if = "Option::is_none")]
     tried: Option<DateTime<Utc>>,
+    /// When [`StorageSqlx::end_hold`] last found that it may not end yet.
+    #[serde(rename = "endAskedAt", skip_serializing_if = "Option::is_none")]
+    end_asked: Option<DateTime<Utc>>,
 }
 
 /// How the broadcasters met one post that none of them took.
@@ -112,6 +117,7 @@ impl Offers {
                 Some(now)
             },
             tried: Some(now),
+            end_asked: self.end_asked,
         }
     }
 
@@ -129,6 +135,20 @@ impl Offers {
                 offers_nobody_took: self.offers_nobody_took(),
             },
         )
+    }
+
+    /// May its end be asked for at `now`? At once after its last offer; where
+    /// it could not end then, after each wait an own payment would have.
+    fn end_is_due(&self, pace: &OfferPace, now: DateTime<Utc>) -> bool {
+        let Some(asked) = self.end_asked else {
+            return true;
+        };
+        match self.next(pace, Whose::Own) {
+            NextAct::OfferAgain { wait }
+            | NextAct::Reask { wait }
+            | NextAct::ReadStatusAtNextBlockOrReask { wait } => has_waited(asked, wait, now),
+            NextAct::EndHold => true,
+        }
     }
 
     fn write(self, history: &str) -> String {
@@ -266,7 +286,9 @@ impl StorageSqlx {
                 };
                 match offers.next(&pace, whose) {
                     NextAct::EndHold => {
-                        ended.push(WaitingAct::EndHold(req));
+                        if offers.end_is_due(&pace, now) {
+                            ended.push(WaitingAct::EndHold(req));
+                        }
                         continue;
                     }
                     NextAct::OfferAgain { wait }
@@ -286,10 +308,15 @@ impl StorageSqlx {
         Ok(ended)
     }
 
-    /// The hold of the received payment `txid` is over: no broadcaster took
-    /// it. Where a status source holds it all the same it is taken; else its
-    /// rows are `failed` and no longer listed, and its request is `invalid`
-    /// with the reason on its history. Answers the payment's word then.
+    /// Every offer of the received payment `txid` was made. Its hold ends
+    /// when, at this moment, every status source answers that it does not
+    /// know it and the store has no record that it was taken: its rows are
+    /// `failed` and no longer listed, and its request is `invalid` with the
+    /// reason on its history. Where a source holds it, it is taken. Else (a
+    /// source could not look, a node holds it as an orphan, a take is on
+    /// record) nothing ends: it is asked again after its wait
+    /// ([`Offers::end_is_due`]) and not offered meanwhile. Answers the
+    /// payment's word then.
     ///
     /// Nothing of the wallet's own is released: a received payment spends
     /// none of its coins. Its bytes stay, so one that is mined after all is
@@ -299,12 +326,15 @@ impl StorageSqlx {
         txid: &str,
         services: &dyn WalletServices,
     ) -> Result<&'static str> {
-        if self
-            .promote_if_alive(services, txid, TakeRows::HeldAndOpen)
-            .await?
-            .is_alive()
-        {
-            return Ok("unproven");
+        // Not `promote_if_alive`: a source that holds it is no absence, also
+        // where a competitor's proof keeps the take from being applied.
+        let alive = reconcile_tx_status_via_services(services, txid).await;
+        if alive.is_alive() {
+            let chain = [BROADCAST_PROVIDER_CHAIN];
+            let taken = self.promote_taken(txid, &chain, BROADCAST_STATUS_SEEN);
+            if taken.await? {
+                return Ok("unproven");
+            }
         }
         let now = Utc::now();
         let mut tx = self.write_tx().await?;
@@ -319,10 +349,24 @@ impl StorageSqlx {
         let Some(history) = current else {
             return Ok("sending");
         };
-        if whose_on(&mut tx, txid).await? == Whose::Own {
+        let mut state = Offers::read(&history);
+        let whose = whose_on(&mut tx, txid).await?;
+        if state.next(&self.offer_pace()?, whose) != NextAct::EndHold {
             return Ok("sending");
         }
-        let offers = Offers::read(&history).offers_nobody_took();
+        if alive != AliveCheck::NotAlive || was_taken(&mut tx, txid).await? {
+            state.end_asked = Some(now);
+            sqlx::query("UPDATE proven_tx_reqs SET history = ?, updated_at = ? WHERE txid = ?")
+                .bind(state.write(&history))
+                .bind(now)
+                .bind(txid)
+                .execute(&mut *tx)
+                .await?;
+            commit(tx).await?;
+            tracing::warn!(txid = %txid, ?alive, marker = "received_hold_not_ended", "a received payment no broadcaster took is not ended: not every status source answered that it is absent, or a take of it is on record; asked again later");
+            return Ok("sending");
+        }
+        let offers = state.offers_nobody_took();
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT transaction_id FROM transactions \
              WHERE txid = ? AND status = 'sending' AND is_outgoing = 0",

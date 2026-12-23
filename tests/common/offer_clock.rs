@@ -10,6 +10,7 @@ pub async fn last_post_at(storage: &StorageSqlx, txid: &str, at: DateTime<Utc>) 
     sqlx::query(
         "UPDATE proven_tx_reqs SET updated_at = ?1, \
          history = json_replace(history, '$.offers.lastAt', ?2, '$.offers.triedAt', ?2, \
+                   '$.offers.endAskedAt', ?2, \
                    '$.reasks.lastAt', ?2, '$.reasks.triedAt', ?2) WHERE txid = ?3",
     )
     .bind(at)

@@ -578,6 +578,54 @@ async fn a_received_payment_nobody_took_ends_at_its_eighth_offer() {
     assert_eq!(w.block(Post::Refuses, Status::Absent, &t).await, 0);
 }
 
+/// Where a source could not look, holds it as an orphan, or a broadcaster's
+/// take is on record, the eighth offer ends nothing: the payment gains no
+/// offer, and is asked about again a day later. It ends when every source
+/// answers and no take is on record.
+#[tokio::test]
+async fn a_received_payment_ends_on_answers_and_never_over_a_take() {
+    let still = ("sending".to_string(), "unsent".to_string());
+    for (status, take) in [
+        (Status::Fault, false),
+        (Status::Gap, false),
+        (Status::Orphan, false),
+        (Status::Absent, true),
+    ] {
+        let w = World::new(Post::Refuses).await;
+        let t = [w.pay().await];
+        w.received(&t[0]).await;
+        if take {
+            let recorded = w.store().record_broadcast_seen(&t[0], "arcade", "accepted");
+            recorded.await.unwrap();
+        }
+        for offer in 1..=8 {
+            w.after(10_000, &t[0]).await;
+            let made = w.send_waiting_told(Post::Refuses, status, &t).await.1;
+            assert_eq!(made, 1, "{status:?}, offer {offer}");
+        }
+        for day in 1..=3 {
+            assert_eq!(w.words(&t[0]).await, still, "{status:?}, day {day}");
+            assert_eq!(w.history(&t[0]).await["offers"]["posts"], 9, "{status:?}");
+            w.after(1_439, &t[0]).await;
+            let early = w.send_waiting_told(Post::Refuses, status, &t).await;
+            assert_eq!(early, (0, 0), "{status:?}, day {day}");
+            w.after(1_440, &t[0]).await;
+            let due = w.send_waiting_told(Post::Refuses, status, &t).await;
+            assert_eq!(due, (1, 0), "{status:?}, day {day}");
+        }
+        assert_eq!(w.words(&t[0]).await, still, "{status:?}");
+        sqlx::query("DELETE FROM broadcast_seen WHERE txid = ?")
+            .bind(&t[0])
+            .execute(w.store().writer())
+            .await
+            .unwrap();
+        w.after(1_440, &t[0]).await;
+        let last = w.send_waiting_told(Post::Refuses, Status::Absent, &t).await;
+        assert_eq!(last, (1, 0), "{status:?}");
+        assert_eq!(w.words(&t[0]).await.0, "failed", "{status:?}");
+    }
+}
+
 /// The hold is not ended over a source that holds the payment: it is taken.
 #[tokio::test]
 async fn a_received_payment_a_source_holds_is_taken_and_not_ended() {

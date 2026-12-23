@@ -1,7 +1,7 @@
 //! "Absent" is every status source's clean answer (#943): the real status
-//! ladder over a table of answers, read by the three places that act on an
-//! absence: the ladder's own answer, the offer of a forgotten payment, and
-//! the retire of a payment nobody took.
+//! ladder over a table of answers, read by the four places that act on an
+//! absence: the ladder's own answer, the offer of a forgotten payment, the
+//! retire of a payment nobody took, and the end of a received one.
 #![cfg(all(feature = "sqlite", feature = "bench-support"))]
 
 #[path = "common/offer_clock.rs"]
@@ -415,6 +415,54 @@ async fn a_payment_is_retired_only_when_every_source_answers_that_it_is_absent()
             if row != expected || says_orphan != (word == "orphan") {
                 wrong.push(format!("{name}, poisoned {poisoned}: {row}, {answer}"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The hold of a received payment nobody took, its eighth offer made, ends on
+/// `unknown` alone: where a source could not look, or holds it as an orphan,
+/// it stays as it is.
+#[tokio::test]
+async fn a_received_payment_ends_only_when_every_source_answers_that_it_is_absent() {
+    let mut wrong = Vec::new();
+    for n in 0..cases("").len() {
+        let (wallet, t) = paid(false).await;
+        let store = wallet.storage();
+        let long_ago = (chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+        let offers = json!({"posts": 9, "lastAt": long_ago, "triedAt": long_ago});
+        for sql in [
+            "UPDATE transactions SET is_outgoing = 0 WHERE txid = ?1 AND ?2 <> ''",
+            "UPDATE proven_tx_reqs SET history = json_set(history, '$.offers', json(?2)) WHERE txid = ?1",
+        ] {
+            let write = sqlx::query(sql).bind(&t).bind(offers.to_string());
+            write.execute(store.writer()).await.unwrap();
+        }
+        let (name, says, word) = cases(&t).swap_remove(n);
+        let (table, services) = ladder(&t, says);
+        WalletStorageProvider::set_services(store, services as Arc<dyn WalletServices>);
+        store
+            .send_waiting_transactions(std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        let (row, history): (String, String) = sqlx::query_as(
+            "SELECT t.status, r.history FROM transactions t JOIN proven_tx_reqs r USING (txid) WHERE t.txid = ?",
+        )
+        .bind(&t)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let expected = match word {
+            "unknown" => "failed",
+            "known" => "unproven",
+            _ => "sending",
+        };
+        let posted = table
+            .requests()
+            .iter()
+            .any(|r| r.ends_with("/tx") && r.starts_with("POST"));
+        if row != expected || posted {
+            wrong.push(format!("{name}: {row}, posted {posted}, {history}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
