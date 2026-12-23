@@ -435,8 +435,9 @@ async fn an_unfail_request_refuses_the_abort_and_the_retire() {
     s.assert_no_chain_calls();
 }
 
-/// The evidence is the proof's presence, not the label: a stored proof
-/// refuses even when the request says `failed`.
+/// The evidence is the proof, not the label: a stored proof refuses even
+/// when the request says `failed`, the retire whether or not this store
+/// checked it, the abort once it has.
 #[tokio::test]
 async fn a_failed_request_with_a_stored_proof_refuses_the_abort_and_the_retire() {
     let s = Seeded::new("sending").await;
@@ -455,12 +456,22 @@ async fn a_failed_request_with_a_stored_proof_refuses_the_abort_and_the_retire()
     .await
     .unwrap();
     let before = s.snapshot().await;
-    assert_acceptance_refusal(s.abort().await);
-    assert_acceptance_refusal(
+    let retire = || {
         s.storage
             .retire_undeliverable_txid(s.services.as_ref(), TXID, "invalid")
-            .await,
-    );
+    };
+    assert_acceptance_refusal(retire().await);
+    assert_eq!(s.snapshot().await, before);
+    sqlx::query(
+        "INSERT INTO proof_root_checks (txid, height, merkle_root) \
+         SELECT txid, height, merkle_root FROM proven_txs",
+    )
+    .execute(s.storage.writer())
+    .await
+    .unwrap();
+    let before = s.snapshot().await;
+    assert_acceptance_refusal(s.abort().await);
+    assert_acceptance_refusal(retire().await);
     assert_eq!(s.snapshot().await, before);
     s.assert_no_chain_calls();
 }

@@ -40,6 +40,8 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
+use super::held_receipts::checked_proof_condition;
+use super::shared_request::{checked_proof_id_on, is_shared_on};
 use super::storage_sqlx::{end_request_beside_on, request_need_on, Beside, EndedOn, RequestNeed};
 use super::StorageSqlx;
 
@@ -348,30 +350,33 @@ async fn accepting_word_for(
     if let Some(word) = transaction_accepting_word(conn, txid, own).await? {
         return Ok(Some(word));
     }
-    if let Some(word) = request_accepting_word(conn, txid).await? {
+    if let Some(word) = request_accepting_word(conn, txid, own).await? {
         return Ok(Some(word));
     }
     if let Some(word) = memory_accepting_word(conn, txid).await? {
         return Ok(Some(word));
     }
-    if let Some(word) = proof_accepting_word(conn, txid).await? {
+    if let Some(word) = proof_accepting_word(conn, txid, own).await? {
         return Ok(Some(word));
     }
     tracker_accepting_word(conn, txid).await
 }
 
 /// The transaction's own status past the post, or a stored proof link: of
-/// the row `own`, or of any row of the txid.
+/// the row `own`, whose link counts once this store checked the proof, or of
+/// any row of the txid.
 async fn transaction_accepting_word(
     conn: &mut SqliteConnection,
     txid: &str,
     own: Option<i64>,
 ) -> Result<Option<String>> {
-    let status: Option<String> = sqlx::query_scalar(
+    let checked = checked_proof_condition("?1");
+    let status: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT status FROM transactions WHERE txid = ?1 \
          AND (?2 IS NULL OR transaction_id = ?2) \
-         AND (status IN ('unproven', 'completed') OR proven_tx_id IS NOT NULL) LIMIT 1",
-    )
+         AND (status IN ('unproven', 'completed') \
+              OR (proven_tx_id IS NOT NULL AND (?2 IS NULL OR {checked}))) LIMIT 1"
+    )))
     .bind(txid)
     .bind(own)
     .fetch_optional(&mut *conn)
@@ -383,7 +388,17 @@ async fn transaction_accepting_word(
 /// `unfail` is the unfail task finding a merkle path for a failed request:
 /// the strongest word (the keeper, #165). A path stored as a proof is read
 /// by `proof_accepting_word` whatever the request's label says.
-async fn request_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
+///
+/// For the abort of the row `own` a proof link counts once this store checked
+/// the proof; and of a txid another user's transaction names, the history
+/// counts only where the broadcast memory holds a word of the txid, as it
+/// does after any post of this store's: a request a sync brought carries the
+/// history it was given.
+async fn request_accepting_word(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    own: Option<i64>,
+) -> Result<Option<String>> {
     let req: Option<(String, String, Option<i64>)> =
         sqlx::query_as("SELECT status, history, proven_tx_id FROM proven_tx_reqs WHERE txid = ?")
             .bind(txid)
@@ -392,10 +407,12 @@ async fn request_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
     let Some((status, history, proof)) = req else {
         return Ok(None);
     };
+    let linked = proof.is_some()
+        && (own.is_none() || checked_proof_id_on(&mut *conn, txid).await?.is_some());
     if matches!(
         status.as_str(),
         "unmined" | "callback" | "unconfirmed" | "completed" | "unfail"
-    ) || proof.is_some()
+    ) || linked
     {
         let cause = super::unmined_cause::cause_noted(&history).filter(|_| status == "unmined");
         let cause = cause.map(|cause| format!(", {cause}")).unwrap_or_default();
@@ -405,10 +422,23 @@ async fn request_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
     }
     if serde_json::from_str::<serde_json::Value>(&history)
         .is_ok_and(|history| history_has_acceptance(&history, txid))
+        && (own.is_none()
+            || !is_shared_on(&mut *conn, txid).await?
+            || posted_on(conn, txid).await?)
     {
         return Ok(Some("acceptance in the request's post history".to_string()));
     }
     Ok(None)
+}
+
+/// Does the broadcast memory hold a word of `txid`?
+async fn posted_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = ?)")
+            .bind(txid)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
 }
 
 /// A broadcaster's memory row that accepted, saw or mined the transaction,
@@ -426,8 +456,17 @@ async fn memory_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resul
     Ok(memory.map(|(provider, status)| format!("{provider} recorded '{status}'")))
 }
 
-/// A stored merkle proof for the transaction.
-async fn proof_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
+/// A stored merkle proof for the transaction: for the abort of the row `own`
+/// one this store checked, for a retire any.
+async fn proof_accepting_word(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    own: Option<i64>,
+) -> Result<Option<String>> {
+    if own.is_some() {
+        let checked = checked_proof_id_on(&mut *conn, txid).await?;
+        return Ok(checked.map(|_| "a stored merkle proof".to_string()));
+    }
     let proof: Option<i64> =
         sqlx::query_scalar("SELECT proven_tx_id FROM proven_txs WHERE txid = ?")
             .bind(txid)
