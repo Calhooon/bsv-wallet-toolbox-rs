@@ -45,9 +45,12 @@ pub(crate) fn checked_proof_condition(txid_expr: &str) -> String {
 }
 
 /// The join of a stored proof with its root check: the one text the door
-/// ([`checked_proof_condition`]) and migration 006 both read.
+/// ([`checked_proof_condition`]) and migration 006 both read. A row of a
+/// transaction of exactly 64 bytes is no checked proof whatever record
+/// stands for it (BRC-237, `proof_leaf::UNPROVABLE_TX_LEN`).
 pub(crate) const CHECKED_PROOF_JOIN: &str = "proven_txs p JOIN proof_root_checks c \
-     ON c.txid = p.txid AND c.height = p.height AND c.merkle_root = lower(p.merkle_root)";
+     ON c.txid = p.txid AND c.height = p.height AND c.merkle_root = lower(p.merkle_root) \
+     AND length(p.raw_tx) <> 64";
 
 /// The SQL condition "`txid_expr` was taken": a record of a take
 /// ([`TAKEN_SEEN_WORDS`]) or a stored proof whose root was checked

@@ -252,3 +252,40 @@ async fn the_read_check_confirms_no_stored_row_whose_bytes_are_anothers() {
     assert_eq!(verdict, ReadCheck::ProvesNothing);
     assert!(!recorded(&s, &txid, &root).await);
 }
+
+/// A held proof row of a transaction of exactly 64 bytes, its root recorded
+/// as checked before the rule, is no evidence: not of a take at the receive
+/// door (`held_receipts::was_taken`) and not of the chain for the retirement
+/// of a failed root (`abort_action::chain_evidence_for`). Its 65-byte twin
+/// is both, as before.
+#[tokio::test]
+async fn a_held_proof_row_of_64_bytes_is_no_evidence() {
+    for (len, evidence) in [(64, false), (65, true)] {
+        let s = storage().await;
+        let (raw, txid, path, root, _) = scene(len);
+        insert_proven(&s, &txid, HEIGHT, &"d".repeat(64), &raw, &path).await;
+        sqlx::query("UPDATE proven_txs SET merkle_root = ? WHERE txid = ?")
+            .bind(&root)
+            .bind(&txid)
+            .execute(s.writer())
+            .await
+            .unwrap();
+        let mut conn = s.writer().acquire().await.unwrap();
+        super::proof_root_checks::record_root_checked_on(&mut conn, &txid, HEIGHT, &root)
+            .await
+            .unwrap();
+        let taken = super::held_receipts::was_taken(&mut conn, &txid)
+            .await
+            .unwrap();
+        drop(conn);
+        let chain = super::abort_action::chain_evidence_for(&s, &txid)
+            .await
+            .unwrap();
+        println!("PLACE 4, {len} bytes: taken {taken}, chain evidence {chain:?}");
+        assert_eq!(
+            (taken, chain.is_some()),
+            (evidence, evidence),
+            "{len} bytes"
+        );
+    }
+}

@@ -490,17 +490,18 @@ fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> bool {
 /// Chain evidence is a validated proof (`proven_txs`), a `mined` row from
 /// any provider, or the chain pseudo-provider's `seen`. A broadcaster's
 /// `accepted` / `seen` and the network pseudo-provider's `seen` are not,
-/// however often they were refreshed.
+/// however often they were refreshed. A proof row of a transaction of
+/// exactly 64 bytes is none (BRC-237, `proof_leaf::path_can_prove`).
 pub(crate) async fn chain_evidence_for(
     storage: &StorageSqlx,
     txid: &str,
 ) -> Result<Option<String>> {
-    let proven: Option<(i64,)> =
-        sqlx::query_as("SELECT proven_tx_id FROM proven_txs WHERE txid = ?")
+    let proven: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?")
             .bind(txid)
             .fetch_optional(storage.pool())
             .await?;
-    if proven.is_some() {
+    if proven.is_some_and(|raw| crate::proof_leaf::path_can_prove(&raw)) {
         return Ok(Some("a validated merkle proof".to_string()));
     }
     let records = storage
