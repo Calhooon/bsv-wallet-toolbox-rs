@@ -41,7 +41,8 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `create_action/beef.rs` | Input BEEF assembly, known entries, and ancestry gaps |
 | `create_action/beef_graph.rs` | Proof linking, graph pruning, and stored BEEF validation/compaction |
 | `create_action/beef_storage.rs` | Stored transaction/proof lookup and raw-transaction parsing |
-| `create_action/beef_walk.rs` | Shared ancestor walk |
+| `create_action/beef_walk.rs` | Shared ancestor walk; its asks for the proofs of held ancestors share one second a walk (`PROOF_FETCH_TIME_PER_WALK`) |
+| `create_action/proof_asks.rs` | `ProofAsks`: the txids a walk asked a proof of in the last 90 s, not asked again meanwhile; in memory, per store, bounded |
 | `create_action/broadcast.rs` | Broadcast BEEF rebuild and provider fallback |
 | `create_action/tests/` | Existing unit and integration cases by concern, shared helpers, and door scenarios |
 | `process_action.rs` | Signed transaction processing (1884 lines) |
@@ -85,6 +86,7 @@ pub struct StorageSqlx {
     task_locks: Arc<RwLock<HashMap<String, (String, Instant)>>>, // Multi-instance task locking
     broadcast_memory: Arc<SqlxBroadcastMemory>,
     in_flight_picks: Arc<InFlightPicks>,             // createAction's in-flight reservations
+    proof_asks: Arc<ProofAsks>,                      // proofs the BEEF walks asked for a moment ago
     // #[cfg(test)] busy hooks: Arc<AtomicBool> each
     // #[cfg(test)] writer_acquires: Arc<AtomicUsize>, one per store, shared by clones; counts writer handouts (#244)
 }

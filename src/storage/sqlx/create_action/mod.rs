@@ -15,6 +15,7 @@ mod inputs;
 mod must_spend;
 mod outputs;
 mod own_word;
+mod proof_asks;
 mod review_beef;
 mod signing;
 mod tracker;
@@ -55,6 +56,7 @@ pub(super) use beef_walk::*;
 pub(super) use broadcast::rebuild_beef_for_broadcast;
 pub(super) use outputs::find_or_insert_output_basket;
 pub(super) use own_word::{judge_own_tx, own_word_tip, OwnTip};
+pub(crate) use proof_asks::ProofAsks;
 
 #[cfg(test)]
 use super::{internalize_action, reorg_tests, sibling_bump_tests};

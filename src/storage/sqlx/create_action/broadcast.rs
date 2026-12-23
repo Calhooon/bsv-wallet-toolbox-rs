@@ -6,12 +6,13 @@ use super::beef_storage::BeefTxData;
 use super::beef_walk::beef_bfs_walk;
 use super::StorageSqlx;
 use crate::error::Result;
-use crate::services::traits::WalletServices;
+use crate::services::traits::{BlockHeader, WalletServices};
 use crate::storage::traits::WalletStorageReader;
-use bsv_rs::transaction::{Beef, MerklePath};
+use bsv_rs::transaction::{Beef, ChainTracker, MerklePath};
 use chrono::Utc;
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use std::collections::HashSet;
+use tokio::time::Instant;
 
 /// Do not ask the chain for a proof of a transaction this wallet only just
 /// recorded. Mining is monotonic along a chain (an ancestor is older than
@@ -59,12 +60,30 @@ pub(super) async fn local_record_age_secs(conn: &mut SqliteConnection, txid: &st
 /// the gate DEFERS (the header has not aged one cycle) is not stored and the
 /// walk continues raw, exactly as before the fetch existed.
 ///
+/// For an ancestor the store holds the bytes of, the walk gives a `deadline`:
+/// the providers and the tracker are asked until then and no longer, an ask
+/// still waiting its turn at a provider's gate is dropped unsent, and one
+/// asked within the interval is not asked again (`ProofAsks`). One whose turn
+/// never came counts as asked: the next call would wait for it in vain too.
+/// The store's write is outside the deadline, so a checked proof is kept.
+///
 /// Returns the BUMP bytes only when the proof validated and was stored.
-pub(super) async fn fetch_and_store_merkle_path(
-    storage: Option<&StorageSqlx>,
+pub(super) async fn fetch_held_ancestors_proof(
+    storage: &StorageSqlx,
     txid: &str,
+    deadline: Instant,
 ) -> Option<Vec<u8>> {
-    let storage = storage?;
+    fetch_and_store_merkle_path(storage, txid, Some(deadline)).await
+}
+
+/// [`fetch_held_ancestors_proof`], with no `deadline` for an ancestor just
+/// fetched from the network: without its proof the walk would go on to fetch
+/// its parents, and theirs.
+async fn fetch_and_store_merkle_path(
+    storage: &StorageSqlx,
+    txid: &str,
+    deadline: Option<Instant>,
+) -> Option<Vec<u8>> {
     // No tracker, no proof (P0-1): a path nobody can check is never stored,
     // so there is nothing to ask the providers for.
     let Some(tracker) = storage.get_chain_tracker().await else {
@@ -77,52 +96,22 @@ pub(super) async fn fetch_and_store_merkle_path(
     };
     let services = storage.get_services().ok()?;
 
-    let result = match services.get_merkle_path(txid, false).await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!(txid = %txid, error = %e, "merkle path lookup failed");
-            return None;
+    let ask = ask_for_checked_proof(services.as_ref(), tracker.as_ref(), txid);
+    let proof = match deadline {
+        None => ask.await,
+        Some(deadline) => {
+            if !storage.proof_asks().take(txid) || Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::timeout_at(deadline, ask).await.ok().flatten()
         }
-    };
-
-    let bytes = hex::decode(result.merkle_path.as_deref()?).ok()?;
-    let header = result.header.as_ref()?;
-
-    let bump = match MerklePath::from_binary(&bytes) {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::debug!(txid = %txid, error = %e, "merkle path did not parse");
-            return None;
-        }
-    };
-    let computed_root = match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t)))
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!(txid = %txid, error = %e, "merkle root did not compute");
-            return None;
-        }
-    };
-
-    // Never store a proof the chain rejects. Matches ingest_merkle_proof.
-    match tracker
-        .is_valid_root_for_height(&computed_root.to_string(), header.height)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::warn!(
-                txid = %txid,
-                height = header.height,
-                "ChainTracker rejected the merkle root, proof discarded"
-            );
-            return None;
-        }
-        Err(e) => {
-            tracing::debug!(txid = %txid, error = %e, "ChainTracker error, proof not stored");
-            return None;
-        }
-    }
+    }?;
+    let CheckedAnswer {
+        bytes,
+        header,
+        bump,
+        computed_root,
+    } = proof;
 
     let mut wtx = match storage.write_tx().await {
         Ok(wtx) => wtx,
@@ -196,6 +185,7 @@ pub(super) async fn fetch_and_store_merkle_path(
         return None;
     }
 
+    storage.proof_asks().answered(txid);
     tracing::info!(
         txid = %txid,
         height = header.height,
@@ -203,6 +193,75 @@ pub(super) async fn fetch_and_store_merkle_path(
     );
 
     Some(bytes)
+}
+
+/// A provider's proof whose root the tracker confirmed.
+struct CheckedAnswer {
+    bytes: Vec<u8>,
+    header: BlockHeader,
+    bump: MerklePath,
+    computed_root: bsv_rs::transaction::MerkleHash,
+}
+
+/// Ask the providers for `txid`'s merkle path, and the tracker for its root.
+async fn ask_for_checked_proof(
+    services: &dyn WalletServices,
+    tracker: &dyn ChainTracker,
+    txid: &str,
+) -> Option<CheckedAnswer> {
+    let result = match services.get_merkle_path(txid, false).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(txid = %txid, error = %e, "merkle path lookup failed");
+            return None;
+        }
+    };
+
+    let bytes = hex::decode(result.merkle_path.as_deref()?).ok()?;
+    let header = result.header?;
+
+    let bump = match MerklePath::from_binary(&bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::debug!(txid = %txid, error = %e, "merkle path did not parse");
+            return None;
+        }
+    };
+    let computed_root = match bsv_rs::Txid::from_hex(txid).and_then(|t| bump.compute_root(Some(t)))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(txid = %txid, error = %e, "merkle root did not compute");
+            return None;
+        }
+    };
+
+    // Never store a proof the chain rejects. Matches ingest_merkle_proof.
+    match tracker
+        .is_valid_root_for_height(&computed_root.to_string(), header.height)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                txid = %txid,
+                height = header.height,
+                "ChainTracker rejected the merkle root, proof discarded"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::debug!(txid = %txid, error = %e, "ChainTracker error, proof not stored");
+            return None;
+        }
+    }
+
+    Some(CheckedAnswer {
+        bytes,
+        header,
+        bump,
+        computed_root,
+    })
 }
 
 /// The request and every row of `txid` completed on the proof just stored
@@ -352,7 +411,7 @@ pub(super) async fn try_network_fallback(
                 // Also try to get the merkle proof from the network, and record
                 // it: a proof fetched and thrown away has to be fetched again on
                 // every later spend.
-                let merkle_path = fetch_and_store_merkle_path(Some(storage), txid).await;
+                let merkle_path = fetch_and_store_merkle_path(storage, txid, None).await;
 
                 return Ok(Some(BeefTxData {
                     raw_tx: raw_tx.clone(),

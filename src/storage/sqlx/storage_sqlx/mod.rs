@@ -245,6 +245,9 @@ pub struct StorageSqlx {
     /// process and not yet returned from (review 2 F1 of bsv-wallet-cli
     /// #44): a pre-check's dry run picks none of them.
     in_flight_picks: Arc<super::create_action::InFlightPicks>,
+    /// The transactions a BEEF walk asked the providers a proof of a moment
+    /// ago: no walk asks again until the interval has passed.
+    proof_asks: Arc<super::create_action::ProofAsks>,
     /// Tests only: the next process step answers busy at its first write,
     /// inside its write transaction.
     #[cfg(test)]
@@ -292,6 +295,7 @@ impl Clone for StorageSqlx {
             task_locks: Arc::clone(&self.task_locks),
             broadcast_memory: Arc::clone(&self.broadcast_memory),
             in_flight_picks: Arc::clone(&self.in_flight_picks),
+            proof_asks: Arc::clone(&self.proof_asks),
             #[cfg(test)]
             busy_next_process_action: Arc::clone(&self.busy_next_process_action),
             #[cfg(test)]
@@ -424,6 +428,7 @@ impl StorageSqlx {
             task_locks: Default::default(),
             broadcast_memory,
             in_flight_picks: Default::default(),
+            proof_asks: Default::default(),
             #[cfg(test)]
             busy_next_process_action: Default::default(),
             #[cfg(test)]
@@ -626,6 +631,11 @@ impl StorageSqlx {
     /// The in-flight pre-check picks of this process (`createAction`).
     pub(crate) fn in_flight_picks(&self) -> &Arc<super::create_action::InFlightPicks> {
         &self.in_flight_picks
+    }
+
+    /// The proofs the BEEF walks of this store asked for a moment ago.
+    pub(crate) fn proof_asks(&self) -> &super::create_action::ProofAsks {
+        &self.proof_asks
     }
 
     /// The writer pool, exactly one connection: for single-statement writes.
