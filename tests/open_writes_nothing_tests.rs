@@ -117,6 +117,13 @@ async fn current_store(path: &str) {
 async fn plant_held_receipt(path: &str) -> String {
     let txid = "ab".repeat(32);
     let mut c = raw(path).await;
+    // The store's pools were closed a moment ago and their connections may
+    // still be letting go of the file: this connection waits for them, where
+    // `raw`'s own zero timeout answered "database is locked" at once.
+    sqlx::query("PRAGMA busy_timeout = 5000")
+        .execute(&mut c)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO users (identity_key, active_storage) VALUES (?, ?)")
         .bind("03".to_string() + &"cd".repeat(32))
         .bind(STORAGE_KEY)
