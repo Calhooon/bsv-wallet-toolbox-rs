@@ -729,7 +729,7 @@ async fn readings(
 }
 
 /// The three calls answer the same on a store another process holds the write
-/// lock of, on one above this version's floor, and on one opened read-only,
+/// lock of, on one opened read-only, and on one above this version's floor,
 /// and no commit of theirs is seen by another connection.
 #[tokio::test]
 async fn the_calls_that_read_an_actions_bytes_only_read() {
@@ -768,18 +768,19 @@ async fn the_calls_that_read_an_actions_bytes_only_read() {
     held.rollback().await.unwrap();
     assert!(free.iter().zip(&locked).all(|(a, b)| a != b));
 
-    sqlx::query("UPDATE writer_floor SET generation = generation + 1")
-        .execute(&mut other)
-        .await
-        .unwrap();
-    for mode in ["", "?mode=ro"] {
+    for (raised, mode) in [(0, "?mode=ro"), (1, ""), (0, "?mode=ro")] {
+        sqlx::query("UPDATE writer_floor SET generation = generation + ?")
+            .bind(raised)
+            .execute(&mut other)
+            .await
+            .unwrap();
         let store = StorageSqlx::open(&format!("{path}{mode}")).await.unwrap();
         store.make_available().await.unwrap();
         let (wallet, _) = wallet_on(&store, &s.root).await;
         assert_eq!(
             readings(&store, &wallet, &s.root).await,
             locked,
-            "opened with {mode:?}"
+            "opened with {mode:?}, the floor raised by {raised}"
         );
     }
 }
