@@ -738,6 +738,8 @@ enum WhileAsked {
     },
     /// The answer never comes: `asked` is told, and the call waits for good.
     NoAnswerComes { asked: tokio::sync::Notify },
+    /// The store is written: `sql` runs on it.
+    TheStoreMoves { store: StorageSqlx, sql: String },
 }
 
 /// `inner`'s answers, with [`WhileAsked`] at an ask about an output.
@@ -768,6 +770,7 @@ impl WalletServices for Interrupted {
                 asked.notify_one();
                 std::future::pending::<()>().await;
             }
+            WhileAsked::TheStoreMoves { store, sql } => run(store, sql).await,
         }
         self.inner.is_utxo(txid, vout, script).await
     }
@@ -949,4 +952,52 @@ async fn an_output_the_task_stopped_before_opening_is_opened_by_a_fresh_pass() {
     let s = StorageSqlx::open(&file_in(&dir)).await.unwrap();
     s.make_available().await.unwrap();
     withheld_then_opened(&s, &one_txid, &change).await;
+}
+
+async fn run(s: &StorageSqlx, sql: &str) {
+    ::sqlx::query(::sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(s.writer())
+        .await
+        .unwrap();
+}
+
+/// Services that hold no transaction of the wallet's and answer every
+/// output unspent.
+fn nothing_known() -> MockWalletServices {
+    MockWalletServices::builder()
+        .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            name: "mock".to_string(),
+            status: "success".to_string(),
+            error: None,
+            results: vec![],
+        }))
+        .is_utxo_response(MockResponse::Success(true))
+        .post_beef_success()
+        .build()
+}
+
+/// The recovered transaction fails again while a provider is asked about its
+/// output: the unspent answer does not open it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_whose_transaction_failed_while_asked_is_not_opened() {
+    let (s, one_txid, _, _dir) = failed_action_in_a_file().await;
+    let services = Interrupted {
+        inner: mined(&one_txid, MockResponse::Success(true), false),
+        while_asked: WhileAsked::TheStoreMoves {
+            store: (*s).clone(),
+            sql: format!("UPDATE transactions SET status = 'failed' WHERE txid = '{one_txid}'"),
+        },
+    };
+    WalletStorageProvider::set_services(&*s, Arc::new(services));
+    s.un_fail().await.expect("the unfail task");
+    // The first output is the one asked about while the transaction fails.
+    for vout in 0..2 {
+        let output = format!("{one_txid}.{vout}");
+        assert_eq!(
+            row(&s, &output).await,
+            "spendable=0 spent_by=None",
+            "{vout}"
+        );
+    }
+    assert!(withheld(&s).await.is_empty(), "a failed one's is over");
 }
