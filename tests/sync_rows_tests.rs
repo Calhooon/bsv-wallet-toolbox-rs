@@ -1,4 +1,5 @@
-//! Sync rows: what a store's sync reader sends. Each test is one rule; the
+//! Sync rows: what a store's sync reader sends, and what the manager's sync
+//! checks and writes of the wallet's user. Each test is one rule; the
 //! rule is named in its doc line.
 #![cfg(feature = "sqlite")]
 
@@ -277,4 +278,135 @@ async fn a_held_block_hash_that_is_not_hex_travels_empty() {
     );
     assert_eq!(refusal(&r), "ok");
     assert_eq!(stored, vec![String::new()]);
+}
+
+/// The manager's sync surface serves the manager's identity alone: a chunk
+/// request or a chunk for another identity is refused.
+#[tokio::test]
+async fn the_manager_sync_surface_refuses_another_identity() {
+    let act = store(SRC).await;
+    act.find_or_insert_user(ALICE).await.unwrap();
+    act.find_or_insert_user(BOB).await.unwrap();
+    let mgr = bsv_wallet_toolbox_rs::managers::WalletStorageManager::new(
+        ALICE.to_string(),
+        Some(act.clone() as Arc<dyn MonitorStorage>),
+        None,
+    );
+    mgr.make_available().await.unwrap();
+    let read = mgr.get_sync_chunk(args_for(BOB)).await;
+    let mut chunk = chunk_for(BOB);
+    chunk.output_baskets = Some(vec![basket(1, "planted")]);
+    let write = mgr.process_sync_chunk(args_for(BOB), chunk).await;
+    let planted = count(
+        &act,
+        "SELECT COUNT(*) FROM output_baskets WHERE name = 'planted'",
+    )
+    .await;
+    println!(
+        "WITNESS C1 manager for alice, bob's chunk: read {:?} write {:?} rows {planted}",
+        read.as_ref().map(|_| "ok").map_err(|e| e.to_string()),
+        write.as_ref().map(|_| "ok").map_err(|e| e.to_string())
+    );
+    assert_eq!(refusal(&read), "Access denied: Identity key mismatch");
+    assert_eq!(refusal(&write), "Access denied: Identity key mismatch");
+    assert_eq!(planted, 0);
+}
+
+/// `set_active` writes each store's row of the wallet's user by that store's
+/// own user id: a store that numbers its users differently switches the
+/// wallet's user and leaves its other users' rows as they were.
+#[tokio::test]
+async fn set_active_writes_each_stores_own_user_row() {
+    let a = store(SRC).await;
+    let b = store(DST).await;
+    a.find_or_insert_user(ALICE).await.unwrap();
+    let (filler, _) = b.find_or_insert_user(BOB).await.unwrap();
+    let nine = "9".repeat(64);
+    b.update_user_active_storage(filler.user_id, &nine)
+        .await
+        .unwrap();
+    let (bu, _) = b.find_or_insert_user(ALICE).await.unwrap();
+    b.update_user_active_storage(bu.user_id, SRC).await.unwrap();
+    let mgr = bsv_wallet_toolbox_rs::managers::WalletStorageManager::new(
+        ALICE.to_string(),
+        Some(a.clone() as Arc<dyn MonitorStorage>),
+        Some(vec![b.clone() as Arc<dyn MonitorStorage>]),
+    );
+    mgr.make_available().await.unwrap();
+    let r = mgr.set_active(DST).await;
+    let rows = (
+        active_storage_of(&b, ALICE).await,
+        active_storage_of(&b, BOB).await,
+        mgr.get_active_store().await.ok(),
+    );
+    println!(
+        "WITNESS C3 set_active(B) with B's ids (bob {}, alice {}): {:?}; B rows (alice, bob), active = {rows:?}",
+        filler.user_id,
+        bu.user_id,
+        r.as_ref().map(|_| "ok").map_err(|e| e.to_string())
+    );
+    assert!(r.is_ok());
+    assert_eq!(
+        rows,
+        (Some(DST.to_string()), Some(nine), Some(DST.to_string()))
+    );
+}
+
+/// Syncing from a reader keeps the wallet's active storage as the wallet
+/// holds it: the reader's user row does not choose it.
+#[tokio::test]
+async fn sync_from_a_reader_keeps_the_active_storage() {
+    let act = store(SRC).await;
+    act.find_or_insert_user(ALICE).await.unwrap();
+    let mgr = bsv_wallet_toolbox_rs::managers::WalletStorageManager::new(
+        ALICE.to_string(),
+        Some(act.clone() as Arc<dyn MonitorStorage>),
+        None,
+    );
+    mgr.make_available().await.unwrap();
+    let reader_key = "3".repeat(64);
+    let reader = store(&reader_key).await;
+    reader.find_or_insert_user(ALICE).await.unwrap();
+    // The reader's row is the newer one.
+    ::sqlx::query("UPDATE users SET updated_at = ?")
+        .bind(chrono::Utc::now() + chrono::Duration::days(1))
+        .execute(reader.writer())
+        .await
+        .unwrap();
+    let r = mgr.sync_from_reader(ALICE, reader.clone()).await;
+    let active = active_storage_of(&act, ALICE).await;
+    println!(
+        "WITNESS C2 sync_from_reader: {:?}; active storage now {active:?}",
+        r.as_ref()
+            .map(|r| (r.inserts, r.updates))
+            .map_err(|e| e.to_string())
+    );
+    assert!(r.is_ok());
+    assert_eq!(active, Some(SRC.to_string()));
+}
+
+/// A backup of a wallet to a fresh store completes: the manager makes the
+/// store's user before any chunk.
+#[tokio::test]
+async fn a_backup_to_a_fresh_store_completes() {
+    let act = store(SRC).await;
+    let (u, _) = act.find_or_insert_user(ALICE).await.unwrap();
+    seed_all(&act, u.user_id, 'a', true, true).await;
+    let mgr = bsv_wallet_toolbox_rs::managers::WalletStorageManager::new(
+        ALICE.to_string(),
+        Some(act.clone() as Arc<dyn MonitorStorage>),
+        None,
+    );
+    mgr.make_available().await.unwrap();
+    let fresh = store(DST).await;
+    let r = mgr.sync_to_writer(ALICE, fresh.clone()).await;
+    let rows = count(&fresh, "SELECT COUNT(*) FROM transactions").await;
+    println!(
+        "WITNESS B2 sync_to_writer to a fresh store: {:?}; transactions rows {rows}",
+        r.as_ref()
+            .map(|r| (r.inserts, r.updates))
+            .map_err(|e| e.to_string())
+    );
+    assert!(r.is_ok());
+    assert_eq!(rows, 1);
 }

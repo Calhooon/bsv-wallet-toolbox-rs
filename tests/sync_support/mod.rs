@@ -3,6 +3,8 @@
 //! proof row whose path does not prove its own bytes.
 #![allow(dead_code)]
 
+pub mod cells;
+pub mod double;
 #[path = "../sixty_four/mod.rs"]
 pub mod sixty_four;
 
