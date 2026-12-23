@@ -7,7 +7,8 @@
 //! bytes. An honest transaction beside it is completed as before, and one
 //! whose bytes this store does not hold (a request or a proof row with
 //! empty bytes) is judged by its proof's root, as on the stable line: the
-//! bytes are asked of no service.
+//! bytes are asked of no service. One with no request is completed by the
+//! status review, once it has checked the held proof's root.
 //!
 //! Real SQLite storage, mock services and trackers; nothing touches the
 //! network.
@@ -18,6 +19,7 @@ mod sixty_four;
 
 use std::sync::Arc;
 
+use bsv_rs::transaction::MockChainTracker;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{GetRawTxResult, TxStatusDetail};
 use bsv_wallet_toolbox_rs::storage::entities::*;
@@ -518,4 +520,91 @@ async fn an_honest_row_whose_completed_request_names_no_proof_row_completes() {
     let after = rows_of(&s, &txid).await;
     println!("ITEM 5b, a completed request that names none: {after:?}");
     assert_eq!(after, rows("completed", true, "completed", true));
+}
+
+/// An `unproven` row of `len` bytes with no request and no bytes of its
+/// own, beside a proof row never checked: one whose bytes are empty, or
+/// (`held`) the transaction's. Proof tasks and status reviews, a review
+/// first where `review_first`; the tracker confirms every root, refutes
+/// every one (`Some(false)`) or is not there (`None`).
+async fn no_request_beside_a_held_proof_row(
+    len: usize,
+    held: bool,
+    review_first: bool,
+    confirms: Option<bool>,
+) -> (Rows, (i64, i64), usize) {
+    let raw = tx_of_len(len, 0x6f);
+    let txid = txid_of(&raw);
+    let services = chain_holds(&raw);
+    let s = store(services.clone()).await;
+    // The store's tracker confirms every root.
+    match confirms {
+        Some(true) => {}
+        Some(false) => {
+            s.set_chain_tracker(Arc::new(MockChainTracker::new(1_000_000)))
+                .await;
+        }
+        None => s.clear_chain_tracker().await,
+    }
+    proof_row(&s, &raw).await;
+    if !held {
+        exec(&s, "UPDATE proven_txs SET raw_tx = X''").await;
+    }
+    transaction_row(&s, &raw, "unproven").await;
+    exec(&s, "UPDATE transactions SET raw_tx = NULL").await;
+    if review_first {
+        MonitorStorage::review_status(&*s).await.unwrap();
+    }
+    for _ in 0..3 {
+        s.synchronize_transaction_statuses().await.unwrap();
+        MonitorStorage::review_status(&*s).await.unwrap();
+    }
+    let (proofs, checks, ..) = self::held(&s, &txid).await;
+    let after = rows_of(&s, &txid).await;
+    println!("NO REQUEST, {len} bytes, held {held}, review first {review_first}: {after:?}, proofs {proofs}, checks {checks}");
+    (after, (proofs, checks), services.call_count("get_raw_tx"))
+}
+
+/// An honest `unproven` row with no request, its bytes held nowhere, beside
+/// a proof row with empty bytes that was never checked: the status review
+/// checks the proof's root, then links and completes the row, as on the
+/// stable line. No request is made and no service is asked for the bytes.
+#[tokio::test]
+async fn an_honest_row_without_a_request_completes_on_its_held_proofs_checked_root() {
+    assert_eq!(
+        no_request_beside_a_held_proof_row(65, false, false, Some(true)).await,
+        (rows("completed", true, "none", false), (1, 1), 0)
+    );
+}
+
+/// The same row where the root is not confirmed: with no tracker nothing is
+/// written.
+#[tokio::test]
+async fn a_row_without_a_request_waits_where_no_tracker_answers() {
+    assert_eq!(
+        no_request_beside_a_held_proof_row(65, false, false, None).await,
+        (rows("unproven", false, "none", false), (1, 0), 0)
+    );
+}
+
+/// A root the tracker refutes completes nothing: the proof row goes and a
+/// request asks for the proof, as every refuted unchecked proof's does.
+#[tokio::test]
+async fn a_row_without_a_request_asks_again_where_its_held_proof_is_refuted() {
+    let (after, stored, raw_asks) =
+        no_request_beside_a_held_proof_row(65, false, false, Some(false)).await;
+    assert_eq!(after, rows("unproven", false, "unmined", false));
+    assert_eq!((stored, raw_asks), ((0, 0), 0));
+}
+
+/// Where a copy of the transaction is held and is 64 bytes long, the review
+/// completes nothing on the proof row, whichever task runs first.
+#[tokio::test]
+async fn a_64_byte_row_without_a_request_completes_on_no_held_proof() {
+    for review_first in [true, false] {
+        let (after, stored, _) =
+            no_request_beside_a_held_proof_row(64, true, review_first, Some(true)).await;
+        assert_eq!(after, rows("unproven", false, "unmined", false));
+        assert_eq!(stored, (1, 0), "review first {review_first}");
+    }
 }
