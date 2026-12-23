@@ -44,6 +44,7 @@ use crate::services::broadcast_memory::HeldAncestors;
 use crate::services::providers::http_client::{self, AnswerRead, Client};
 use bsv_rs::transaction::MerklePath;
 use futures::StreamExt;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -265,7 +266,11 @@ pub struct Arcade {
     client: Client,
     name: String,
     url: String,
-    config: ArcadeConfig,
+    callback_token: Option<String>,
+    /// The headers of every submit, built from the config.
+    submit_headers: HeaderMap,
+    /// The headers of every read, built from the config.
+    read_headers: HeaderMap,
 }
 
 impl Arcade {
@@ -284,11 +289,14 @@ impl Arcade {
             http_client::STATUS_ANSWER_MAX_BYTES,
         )?;
 
+        let name = name.unwrap_or("ArcadeV2").to_string();
         Ok(Self {
             client,
-            name: name.unwrap_or("ArcadeV2").to_string(),
+            submit_headers: Self::submit_headers_of(&name, &config)?,
+            read_headers: Self::read_headers_of(&name, &config)?,
+            name,
             url: url.trim_end_matches('/').to_string(),
-            config,
+            callback_token: config.callback_token,
         })
     }
 
@@ -309,71 +317,51 @@ impl Arcade {
 
     /// The configured callback token, if any.
     pub fn callback_token(&self) -> Option<&str> {
-        self.config.callback_token.as_deref()
+        self.callback_token.as_deref()
     }
 
-    /// Headers for submit requests.
-    fn submit_headers(&self) -> reqwest::header::HeaderMap {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("Content-Type", "application/octet-stream".parse().unwrap());
+    /// The headers of submit requests, from the config. A value a header
+    /// cannot carry is refused.
+    fn submit_headers_of(name: &str, config: &ArcadeConfig) -> Result<HeaderMap> {
+        let on = HeaderValue::from_static("true");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Content-Type",
+            HeaderValue::from_static("application/octet-stream"),
+        );
         // REQUIRED to receive non-terminal statuses (SEEN_ON_NETWORK etc.) on
         // the SSE stream / webhook. Default delivers terminal statuses only.
-        headers.insert("X-FullStatusUpdates", "true".parse().unwrap());
-
-        if let Some(ref token) = self.config.callback_token {
-            if let Ok(v) = token.parse() {
-                headers.insert("X-CallbackToken", v);
-            }
+        headers.insert("X-FullStatusUpdates", on.clone());
+        if let Some(url) = &config.callback_url {
+            let url = http_client::configured_header(name, "callback URL", url)?;
+            headers.insert("X-CallbackUrl", url);
         }
-        if let Some(ref url) = self.config.callback_url {
-            if let Ok(v) = url.parse() {
-                headers.insert("X-CallbackUrl", v);
-            }
+        if config.skip_fee_validation {
+            headers.insert("X-SkipFeeValidation", on.clone());
         }
-        if self.config.skip_fee_validation {
-            headers.insert("X-SkipFeeValidation", "true".parse().unwrap());
+        if config.skip_script_validation {
+            headers.insert("X-SkipScriptValidation", on);
         }
-        if self.config.skip_script_validation {
-            headers.insert("X-SkipScriptValidation", "true".parse().unwrap());
-        }
-        if let Some(ref additional) = self.config.headers {
-            for (key, value) in additional {
-                if let (Ok(name), Ok(val)) = (
-                    reqwest::header::HeaderName::try_from(key.as_str()),
-                    reqwest::header::HeaderValue::from_str(value),
-                ) {
-                    headers.insert(name, val);
-                }
-            }
-        }
-        headers
+        // Last, so that a configured extra header stands over the above.
+        headers.extend(Self::read_headers_of(name, config)?);
+        Ok(headers)
     }
 
-    /// Headers for read requests (`GET /tx/{txid}`).
+    /// The headers of read requests (`GET /tx/{txid}`), from the config.
     ///
     /// The same authentication the broadcaster sends: the `X-CallbackToken`
     /// and any additional configured headers (where an API key or
     /// `Authorization` lives). Submit-only headers (content type, status
     /// verbosity, validation skips, callback URL) have no meaning on a GET
     /// and are not sent.
-    fn read_headers(&self) -> reqwest::header::HeaderMap {
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Some(ref token) = self.config.callback_token {
-            if let Ok(v) = token.parse() {
-                headers.insert("X-CallbackToken", v);
-            }
+    fn read_headers_of(name: &str, config: &ArcadeConfig) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        if let Some(token) = &config.callback_token {
+            let token = http_client::configured_header(name, "callback token", token)?;
+            headers.insert("X-CallbackToken", token);
         }
-        if let Some(ref additional) = self.config.headers {
-            for (key, value) in additional {
-                if let (Ok(name), Ok(val)) = (
-                    reqwest::header::HeaderName::try_from(key.as_str()),
-                    reqwest::header::HeaderValue::from_str(value),
-                ) {
-                    headers.insert(name, val);
-                }
-            }
-        }
-        headers
+        http_client::add_configured_headers(&mut headers, name, config.headers.as_ref())?;
+        Ok(headers)
     }
 
     /// Post a BEEF by converting its unproven ancestry to EF and submitting.
@@ -807,7 +795,7 @@ impl Arcade {
         let response = self
             .client
             .post(&url)
-            .headers(self.submit_headers())
+            .headers(self.submit_headers.clone())
             .body(ef.to_vec())
             .send()
             .await;
@@ -868,7 +856,7 @@ impl Arcade {
         let response = self
             .client
             .post(&url)
-            .headers(self.submit_headers())
+            .headers(self.submit_headers.clone())
             .body(body)
             .send()
             .await;
@@ -921,7 +909,7 @@ impl Arcade {
         let response = self
             .client
             .get(&url)
-            .headers(self.read_headers())
+            .headers(self.read_headers.clone())
             .send()
             .await
             .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
@@ -1991,6 +1979,42 @@ mod tests {
         let cfg = ArcadeConfig::with_callback_token("t").with_callback_url("https://cb.example");
         assert_eq!(cfg.callback_token.as_deref(), Some("t"));
         assert_eq!(cfg.callback_url.as_deref(), Some("https://cb.example"));
+    }
+
+    #[test]
+    fn a_configured_value_no_header_can_carry_is_refused_when_arcade_is_built() {
+        let extra = |name: &str, value: &str| ArcadeConfig {
+            headers: Some(HashMap::from([(name.to_string(), value.to_string())])),
+            ..Default::default()
+        };
+        let url = |v: &str| ArcadeConfig::default().with_callback_url(v);
+        let mut taken = Vec::new();
+        for bad in ["value-7f\n", "value\r\n-7f", "\0value-7f", "value-7f\u{e9}"] {
+            for (config, told) in [
+                (
+                    ArcadeConfig::with_callback_token(bad),
+                    "the configured callback token ",
+                ),
+                (url(bad), "the configured callback URL "),
+                (
+                    extra("X-Extra", bad),
+                    "the configured extra header x-extra ",
+                ),
+                (
+                    extra(bad, "value-7f"),
+                    "the name of a configured extra header ",
+                ),
+            ] {
+                match Arcade::new("https://arcade.example", Some(config), None).map(|_| ()) {
+                    Err(Error::InvalidArgument(why)) => {
+                        assert!(why.contains(told), "{why}");
+                        assert!(!why.contains("7f"), "the value is printed: {why}");
+                    }
+                    other => taken.push(format!("{told}{bad:?}: {other:?}")),
+                }
+            }
+        }
+        assert!(taken.is_empty(), "{taken:#?}");
     }
 
     #[test]

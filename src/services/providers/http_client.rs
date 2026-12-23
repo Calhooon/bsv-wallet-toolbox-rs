@@ -31,9 +31,9 @@ pub(crate) fn door_client(
 }
 
 /// `value`, the provider's configured `field`, as a header's value. One a
-/// header cannot carry (a line end, a control character) is a configuration
-/// error, answered where the provider is built; it names the field and never
-/// the value, which may be a secret.
+/// header cannot carry (anything but printable ASCII and the tab) is a
+/// configuration error, answered where the provider is built; it names the
+/// field and never the value, which may be a secret.
 pub(crate) fn configured_header(
     provider: &str,
     field: &str,
@@ -41,9 +41,30 @@ pub(crate) fn configured_header(
 ) -> crate::Result<reqwest::header::HeaderValue> {
     reqwest::header::HeaderValue::from_str(value).map_err(|_| {
         crate::Error::InvalidArgument(format!(
-            "{provider}: the configured {field} cannot be sent in a header: it holds a line end or another control character"
+            "{provider}: the configured {field} cannot be sent in a header: it holds a line end or another character that is not printable ASCII"
         ))
     })
+}
+
+/// The configured extra headers, set over those already in `headers`. A value
+/// is refused as [`configured_header`] refuses it, under its header's name; a
+/// name that is no header's is refused without being told, since what stands
+/// there may be a misplaced value.
+pub(crate) fn add_configured_headers(
+    headers: &mut reqwest::header::HeaderMap,
+    provider: &str,
+    extra: Option<&std::collections::HashMap<String, String>>,
+) -> crate::Result<()> {
+    for (name, value) in extra.into_iter().flatten() {
+        let name = reqwest::header::HeaderName::try_from(name.as_str()).map_err(|_| {
+            crate::Error::InvalidArgument(format!(
+                "{provider}: the name of a configured extra header is not a header name"
+            ))
+        })?;
+        let value = configured_header(provider, &format!("extra header {name}"), value)?;
+        headers.insert(name, value);
+    }
+    Ok(())
 }
 
 /// A broadcaster's answer (ARC, Arcade REST): a status document, a batch
