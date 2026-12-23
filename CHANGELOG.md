@@ -322,6 +322,14 @@
     held of its txid, which the reference and 0.13.10 clear.
   - A stored proof whose root this store has checked is not replaced by an
     incoming proof row, which it has not (`tests/sync_keeps_tests.rs`).
+  - A held transaction is found by its user and txid, then by its reference,
+    as the reference finds it, where 0.13.10 looks by reference alone. Two
+    stores that each received a txid under a reference of their own hold one
+    row of it after a sync either way, under the reference the receiving
+    store gave it, and its outputs are merged onto the held ones, so
+    `listOutputs` counts each coin once. A store that already holds two rows
+    of one txid keeps both: making them one moves outputs, labels, tags and
+    commissions from one row to the other, which this release does not do.
   - A request: the held status, attempts, proof link and bytes stay; the
     history notes and the `notify` ids of both are kept, and `notified` is
     false again where the chunk names a transaction; a batch is taken where

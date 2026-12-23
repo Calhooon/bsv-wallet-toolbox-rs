@@ -2025,11 +2025,46 @@ async fn proof_row_of(
     Ok(Some((txid, checked)))
 }
 
+/// The row of `tx` this store holds, as the reference's
+/// `EntityTransaction.mergeFind` finds it: by the user and the txid, which
+/// every store knows the transaction by, then by the reference, which the
+/// store that first held it gave it, for a row that has not learned its
+/// txid. Of two held rows of one txid, the one of the reference, else the
+/// first.
+async fn held_transaction(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    tx: &TableTransaction,
+) -> Result<Option<sqlx::sqlite::SqliteRow>> {
+    if tx.txid.is_some() {
+        let held = sqlx::query(
+            "SELECT transaction_id, updated_at, proven_tx_id, status, txid FROM transactions \
+             WHERE user_id = ? AND txid = ? ORDER BY reference = ? DESC, transaction_id LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(&tx.txid)
+        .bind(&tx.reference)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if held.is_some() {
+            return Ok(held);
+        }
+    }
+    Ok(sqlx::query(
+        "SELECT transaction_id, updated_at, proven_tx_id, status, txid FROM transactions \
+         WHERE user_id = ? AND reference = ?",
+    )
+    .bind(user_id)
+    .bind(&tx.reference)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
 /// Writes a synced transaction, `link` its proof here.
 ///
 /// A held transaction is merged as the reference's
 /// `EntityTransaction.mergeExisting` merges it: a newer row brings its
-/// fields (never the reference); an older one that links a proof where the
+/// fields (never the reference: the held one stands); an older one that links a proof where the
 /// held row links none brings that link and the bytes the held row lacks,
 /// never a status ([`super::sync_merge::merged_status`]). What this store
 /// has proved stands against both:
@@ -2051,17 +2086,7 @@ async fn upsert_transaction(
     tx: &TableTransaction,
     link: ProofLink,
 ) -> Result<UpsertResult> {
-    // Check if exists by reference (unique per user)
-    let existing = sqlx::query(
-        r#"
-        SELECT transaction_id, updated_at, proven_tx_id, status, txid FROM transactions
-        WHERE user_id = ? AND reference = ?
-        "#,
-    )
-    .bind(user_id)
-    .bind(&tx.reference)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let existing = held_transaction(&mut *conn, user_id, tx).await?;
 
     if let Some(row) = existing {
         let local_id: i64 = row.get("transaction_id");
@@ -2212,6 +2237,7 @@ async fn find_transaction_id_for_sync(
         r#"
         SELECT transaction_id FROM transactions
         WHERE user_id = ? AND txid = ?
+        ORDER BY transaction_id
         LIMIT 1
         "#,
     )

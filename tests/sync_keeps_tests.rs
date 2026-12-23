@@ -144,3 +144,49 @@ async fn a_checked_proof_is_not_written_over() {
         assert_eq!(path, mined_at(1, height as u32).2, "checked {checked}");
     }
 }
+
+// 3. One txid, one row a user.
+
+/// Two stores that each received a txid under a reference of their own hold
+/// one row of it after a sync either way, under the reference each held, and
+/// its coin once.
+#[tokio::test]
+async fn a_txid_under_two_references_is_one_row_and_one_coin() {
+    let (a, ua) = alices(SRC).await;
+    let (b, ub) = alices(DST).await;
+    received(&a, ua, 1, "refA", D1).await;
+    received(&b, ub, 1, "refB", D9).await;
+    for (from, to, u, stands) in [(&a, &b, ub, "refB"), (&b, &a, ua, "refA")] {
+        sync(from, to).await;
+        let references: Vec<String> = ::sqlx::query_scalar("SELECT reference FROM transactions")
+            .fetch_all(to.pool())
+            .await
+            .unwrap();
+        assert_eq!(references, [stands]);
+        assert_eq!(count(to, "SELECT COUNT(*) FROM outputs").await, 1);
+        assert_eq!(listed(to, u).await, 1);
+    }
+}
+
+/// A store that already holds two rows of one txid keeps both: each of the
+/// sender's rows goes to the one of its reference, else to the first.
+#[tokio::test]
+async fn a_store_that_holds_a_txid_twice_keeps_its_two_rows() {
+    let (b, ub) = alices(DST).await;
+    received(&b, ub, 1, "refA", D1).await;
+    received(&b, ub, 1, "refB", D1).await;
+    let rows = [(5, "refB"), (6, "refC")].map(|(id, reference)| {
+        let mut t = transaction(id, reference, Some(&mined(1).0));
+        t.description = format!("from {reference}");
+        t.updated_at = at(20);
+        t
+    });
+    apply(&b, transactions(rows.to_vec())).await;
+    let held: Vec<(String, String)> =
+        ::sqlx::query_as("SELECT reference, description FROM transactions ORDER BY reference")
+            .fetch_all(b.pool())
+            .await
+            .unwrap();
+    let want = [("refA", "from refC"), ("refB", "from refB")];
+    assert_eq!(held, want.map(|(r, d)| (r.to_string(), d.to_string())));
+}

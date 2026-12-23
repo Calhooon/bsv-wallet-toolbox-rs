@@ -8,8 +8,8 @@
 //!
 //! The road: a manager's drain from a local reader (`sync_from_reader`),
 //! the reader holding proof rows, requests reading `completed` and its own
-//! rows of the txids reading `completed` and linked. Three shapes: rows
-//! under other references (inserted, the held rows untouched), the same
+//! rows of the txids reading `completed` and linked. Three shapes: older rows
+//! under other references (merged onto the held rows by txid), the same
 //! references with an older row (the merge of proof evidence), the same
 //! references with a newer row (the merge of ordinary properties).
 #![cfg(feature = "sqlite")]
@@ -26,7 +26,7 @@ use sync_drain::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Shape {
-    /// The reader's rows under other references.
+    /// The reader's rows older, under other references.
     OtherRefs,
     /// The same references, the reader's rows older (the merge of proof
     /// evidence).
@@ -110,17 +110,13 @@ async fn cell(shape: Shape, tracker: Tracker, checked_here: bool) -> [String; 4]
     ]
 }
 
-/// The drain leaves W's own rows where they were (`failed`, `unproven`);
-/// in the same-reference shapes each now carries the link.
+/// The drain leaves W's own rows where they were (`failed`, `unproven`),
+/// each now carrying the link, under W's reference.
 fn assert_drain_leaves_status(shape: Shape, v: &[String; 4]) {
     assert_eq!(v[1], "0", "the drain read no header: {}", v[0]);
-    if shape == Shape::OtherRefs {
-        assert!(v[0].contains("X wx:failed:-"), "{}", v[0]);
-        assert!(v[0].contains("Y wy:unproven:-"), "{}", v[0]);
-    } else {
-        assert!(v[0].contains("X wx:failed:linked"), "{}", v[0]);
-        assert!(v[0].contains("Y wy:unproven:linked"), "{}", v[0]);
-    }
+    // The held row is found by its txid, so no second row is made.
+    assert!(v[0].contains("X wx:failed:linked |"), "{shape:?} {}", v[0]);
+    assert!(v[0].contains("Y wy:unproven:linked |"), "{shape:?} {}", v[0]);
     assert!(v[0].contains("checked 0"), "{}", v[0]);
 }
 
