@@ -432,7 +432,8 @@ impl Store {
                 protocol: "basket insertion".into(),
                 payment_remittance: None,
                 insertion_remittance: Some(BasketInsertion {
-                    basket: "default".into(),
+                    // The door refuses an insertion into `default`, the change basket.
+                    basket: "bench-received".into(),
                     custom_instructions: None,
                     tags: None,
                 }),
