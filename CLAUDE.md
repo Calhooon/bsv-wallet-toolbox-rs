@@ -151,7 +151,7 @@ Shared: test vectors, entity field names (camelCase), API method signatures, sta
 |-------|---------|---------|
 | `bsv-rs` | 0.10 (crates.io caret, `full` + `http`; 0.10.0 resolved) | Primitives, transactions, WalletInterface trait |
 | `tokio` | 1 | Async runtime (full features) |
-| `sqlx` | 0.8 | SQLite/MySQL database |
+| `sqlx` | 0.9.1 (crates.io caret) | SQLite/MySQL database |
 | `reqwest` | 0.12 | HTTP client |
 | `serde` / `serde_json` | 1 | Serialization |
 | `thiserror` | 1.0 | Error derive |
