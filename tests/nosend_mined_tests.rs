@@ -11,7 +11,7 @@ mod insertion;
 
 use std::sync::Arc;
 
-use bsv_rs::primitives::PrivateKey;
+use bsv_rs::primitives::{PrivateKey, PublicKey};
 use bsv_rs::transaction::{MerklePath, MockChainTracker};
 use bsv_rs::wallet::{
     AbortActionArgs, CreateActionArgs, CreateActionOptions, CreateActionOutput, WalletInterface,
@@ -23,7 +23,9 @@ use bsv_wallet_toolbox_rs::monitor::Monitor;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::traits::{merkle_path_note, NOTE_REFUTED};
 use bsv_wallet_toolbox_rs::services::{BlockHeader, GetMerklePathResult};
-use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider};
+use bsv_wallet_toolbox_rs::{
+    MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter,
+};
 
 type TestWallet = Wallet<StorageSqlx, MockWalletServices>;
 const ORIGINATOR: Option<&str> = Some("test.local");
@@ -500,4 +502,120 @@ async fn the_change_of_a_failed_nosend_opens_only_where_the_chain_holds_it_unspe
     assert_eq!(words(&wallet, &txid).await, both("completed", true));
     assert!(!change(&wallet, &txid).await.2, "spent on chain");
     assert_eq!(insertion::balance(&wallet).await, 0);
+}
+
+/// `internalizeAction` of the wallet's own change in `txid`, which the BEEF
+/// proves when `proven`, into `basket` or as a payment.
+async fn internalize(
+    wallet: &TestWallet,
+    txid: &str,
+    proven: bool,
+    basket: Option<&str>,
+) -> Result<bool, String> {
+    let store = wallet.storage();
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(store.writer())
+        .await
+        .unwrap();
+    let id = bsv_rs::Txid::from_hex(txid).unwrap();
+    let mut beef = bsv_rs::transaction::Beef::new();
+    if proven {
+        let bump = beef.merge_bump(MerklePath::from_coinbase_txid(id, HEIGHT));
+        beef.merge_raw_tx(raw, Some(bump)).unwrap();
+    } else {
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT input_beef FROM proven_tx_reqs WHERE txid = ?")
+                .bind(txid)
+                .fetch_one(store.writer())
+                .await
+                .unwrap();
+        beef = bsv_rs::transaction::Beef::from_binary(&stored).unwrap();
+        beef.merge_raw_tx(raw, None).unwrap();
+    }
+    let (vout, prefix, suffix): (i64, String, String) = sqlx::query_as(
+        "SELECT vout, derivation_prefix, derivation_suffix FROM outputs \
+         WHERE txid = ? AND change = 1",
+    )
+    .bind(txid)
+    .fetch_one(store.writer())
+    .await
+    .unwrap();
+    let output = match basket {
+        Some(basket) => insertion::insertion(vout as u32, basket),
+        None => bsv_rs::wallet::InternalizeOutput {
+            output_index: vout as u32,
+            ..common::payment(
+                &PublicKey::from_hex(wallet.identity_key()).unwrap(),
+                &prefix,
+                &suffix,
+            )
+        },
+    };
+    let args = common::args(beef.to_binary_atomic(id).unwrap(), output);
+    let auth = insertion::storage_auth(wallet).await;
+    store
+        .internalize_action(&auth, args)
+        .await
+        .map(|r| r.is_merge)
+        .map_err(|e| e.to_string())
+}
+
+const REFUSED: &str = "Validation error: Target transaction of internalizeAction \
+                       has invalid status: Failed";
+
+/// `internalizeAction` of a `failed` transaction with its proof: the proof
+/// is kept, the call merges, and the change opens on the unfail task's ask.
+#[tokio::test]
+async fn internalizing_a_failed_transaction_with_its_proof_completes_it() {
+    let (wallet, txid) = made(true).await;
+    failed(&wallet, &txid).await;
+    let store = wallet.storage().clone();
+    store.set_max_acceptable_proof_height(TIP).await.unwrap();
+
+    assert_eq!(internalize(&wallet, &txid, true, None).await, Ok(true));
+
+    assert_eq!(words(&wallet, &txid).await, both("completed", true));
+    assert_eq!(insertion::balance(&wallet).await, 0, "no one was asked yet");
+    let chain = MockWalletServices::builder()
+        .is_utxo_response(MockResponse::Success(true))
+        .build();
+    WalletStorageProvider::set_services(&store, Arc::new(chain));
+    store.un_fail().await.unwrap();
+    let (_, satoshis, spendable) = change(&wallet, &txid).await;
+    assert!(spendable);
+    assert_eq!(insertion::balance(&wallet).await, satoshis);
+}
+
+/// The proof is kept where the merge itself is refused.
+#[tokio::test]
+async fn a_refused_merge_keeps_the_proof() {
+    let (wallet, txid) = made(true).await;
+    failed(&wallet, &txid).await;
+    let store = wallet.storage();
+    store.set_max_acceptable_proof_height(TIP).await.unwrap();
+
+    let refusal = internalize(&wallet, &txid, true, Some("tokens")).await;
+
+    let refusal = refusal.unwrap_err();
+    assert!(refusal.contains("wallet-managed change"), "{refusal}");
+    assert_eq!(words(&wallet, &txid).await, both("completed", true));
+}
+
+/// With no proof, and with one the store does not take yet (its block is
+/// above the last processed header), the call is refused and nothing moves.
+#[tokio::test]
+async fn internalizing_a_failed_transaction_without_a_checked_proof_is_refused() {
+    let (wallet, txid) = made(true).await;
+    failed(&wallet, &txid).await;
+    let store = wallet.storage();
+    let before = words(&wallet, &txid).await;
+
+    for (gate, proven) in [(TIP, false), (HEIGHT - 1, true)] {
+        store.set_max_acceptable_proof_height(gate).await.unwrap();
+        let refusal = internalize(&wallet, &txid, proven, None).await;
+        assert_eq!(refusal, Err(REFUSED.to_string()), "{gate} {proven}");
+        assert_eq!(words(&wallet, &txid).await, before);
+        assert!(!change(&wallet, &txid).await.2);
+    }
 }
