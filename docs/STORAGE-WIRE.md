@@ -103,6 +103,11 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `releaseTaskLock` | `[taskName:S,instanceId:S]` | absent | absent | null; toolbox-only |
 | `updateProvenTxReqWithNewProvenTx` | `[{provenTxReqId:N,provenTx:ProvenTx}]` | flat object C1040-1044, I552-563 | flat object; server supplies Auth S1054-1060 | M2-M3; existing shape cannot supply the reference's arguments |
 
+`findProvenTxReqs` names no user: a server answers it for the user of its
+connection, with the requests of the transactions that user has.
+`StorageClient` sends it for the reader's `find_proven_tx_reqs`, whose
+`AuthId` stays off the wire, and for the monitor's `find_every_proven_tx_req`.
+
 `updateTransactionStatusAfterBroadcast` is this crate's own method, so it takes
 its caller as every `Auth` method does. `StorageClient` sends the `AuthId` its
 caller hands it (a `Wallet`'s, or the manager's for its active store). A server

@@ -31,8 +31,9 @@ This module defines the monitor task system that runs periodic background operat
          ▼               ▼               ▼               ▼               ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │  MonitorStorage                       │         WalletServices                │
-│  (find_proven_tx_reqs, abort_abandoned│         (get_merkle_path, post_beef,  │
+│  (find_every_proven_tx_req,           │         (get_merkle_path, post_beef,  │
 │   purge_data, review_status,          │          get_height, etc.)            │
+│   abort_abandoned,                    │                                       │
 │   send_waiting_transactions, un_fail, │                                       │
 │   synchronize_transaction_statuses,   │                                       │
 │   demote_stale_proof)                 │                                       │

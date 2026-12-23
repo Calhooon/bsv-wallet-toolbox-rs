@@ -49,7 +49,7 @@ Read-only operations for querying wallet state:
 | `find_certificates()` | Query certificates with filters |
 | `find_output_baskets()` | Query output baskets |
 | `find_outputs()` | Query UTXOs with filters |
-| `find_proven_tx_reqs()` | Query proof requests |
+| `find_proven_tx_reqs()` | Query the proof requests of the caller's transactions |
 | `list_actions()` | List transactions for a user |
 | `list_certificates()` | List certificates for a user |
 | `list_outputs()` | List outputs for a user |
@@ -110,6 +110,7 @@ Background monitoring operations (extends `WalletStorageProvider`). Used by the 
 |--------|-------------|
 | `synchronize_transaction_statuses()` | Fetch merkle proofs for unmined/pending transactions |
 | `send_waiting_transactions()` | Broadcast transactions in unsent/sending status |
+| `find_every_proven_tx_req()` | Every user's proof requests (default: not supported) |
 | `abort_abandoned()` | Cancel stale unsigned/unprocessed transactions |
 | `un_fail()` | Attempt recovery of incorrectly failed transactions |
 | `review_status()` | Monitor-level status review across all users (no AuthId required); an invalid request fails its transaction, unless it was never broadcast, and voids its created outputs atomically, leaving consumed inputs unchanged; every terminal failed creator's outputs still `spendable = 1` are voided each pass, so a store from 0.13.0 heals on the pass after upgrade (#175) |

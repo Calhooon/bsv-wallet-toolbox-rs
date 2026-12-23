@@ -34,7 +34,7 @@ The monitor module provides a daemon-based task scheduler for running recurring 
                     ┌───────────┴───────────┐
                     ▼                       ▼
               MonitorStorage         WalletServices
-            (find_proven_tx_reqs,    (get_merkle_path,
+            (find_every_proven_tx_req, (get_merkle_path,
              try_acquire_task_lock,   get_height,
              release_task_lock)       post_beef)
 ```
@@ -263,7 +263,7 @@ Fetches merkle proofs for unconfirmed transactions.
 | Property | Value |
 |----------|-------|
 | Default interval | 1 minute |
-| Storage queries | `find_proven_tx_reqs` with status: unmined, unknown, callback, sending, unconfirmed |
+| Storage queries | `find_proven_tx_reqs_internal` with status: unmined, unknown, callback, sending, unconfirmed |
 | Service calls | `get_merkle_path()` for each txid |
 
 **Workflow:**
@@ -281,7 +281,7 @@ Broadcasts transactions waiting to be sent.
 |----------|-------|
 | Default interval | 5 minutes |
 | Starts immediately | Yes |
-| Storage queries | `find_proven_tx_reqs` with status: unsent, sending |
+| Storage queries | `find_proven_tx_reqs_internal` with status: unsent, sending |
 | Service calls | `post_beef()` in full implementation |
 
 **Workflow:**
@@ -350,7 +350,7 @@ Recovers transactions that were incorrectly marked as failed.
 | Property | Value |
 |----------|-------|
 | Default interval | 10 minutes |
-| Storage queries | `find_proven_tx_reqs` with status: unfail |
+| Storage queries | `find_proven_tx_reqs_internal` with status: unfail |
 | Service calls | `get_merkle_path()` for each txid |
 
 **Workflow:**
@@ -406,7 +406,7 @@ Retrieves proofs for 'nosend' transactions (not broadcast by wallet but may be m
 | Property | Value |
 |----------|-------|
 | Default interval | 24 hours |
-| Storage queries | `find_proven_tx_reqs` with status: nosend |
+| Storage queries | `find_every_proven_tx_req` with status: nosend |
 | Service calls | `get_merkle_path()` for each txid |
 | State | `check_now: AtomicBool` flag for immediate trigger |
 

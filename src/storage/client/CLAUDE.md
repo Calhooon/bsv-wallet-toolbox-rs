@@ -204,7 +204,7 @@ The client calls these remote methods via `rpc_call()`:
 | `findCertificatesAuth` | Reader | Query certificates |
 | `findOutputBaskets` | Reader | Query output baskets |
 | `findOutputsAuth` | Reader | Query transaction outputs |
-| `findProvenTxReqs` | Reader | Query proven tx requests |
+| `findProvenTxReqs` | Reader, Monitor | Query proven tx requests; no user on the wire, the server answers for its connection's |
 | `listActions` | Reader | List user transactions |
 | `listCertificates` | Reader | List user certificates |
 | `listOutputs` | Reader | List user outputs |

@@ -201,7 +201,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `find_certificates()` | Query certificates by certifier/type |
 | `find_output_baskets()` | Query output baskets by name |
 | `find_outputs()` | Query outputs with filters |
-| `find_proven_tx_reqs()` | Query proof requests by status, the stored word read and bound through the one map (`request_words.rs`, shared with the sync's read and write) |
+| `find_proven_tx_reqs()` | Query the proof requests of the caller's transactions by status, `notify` cut to the caller's own ids, the stored word read and bound through the one map (`request_words.rs`, shared with the sync's read and write) |
 | `list_actions()` | List transactions with labels, inputs, outputs (label ANY/ALL filtering via CTE); inputs by output id, each `sequenceNumber` and `unlockingScript` from the action's parsed raw transaction (#307) |
 | `list_certificates()` | List certificates with field values and keyring |
 | `list_outputs()` | List spendable outputs with tags and labels (tag ANY/ALL filtering via CTE); every output of a received transaction (`is_outgoing = 0`) that is `sending` (held) is left out, a basket insertion included, and so is out of `Wallet::balance`; the wallet's own `sending` action (`is_outgoing = 1`) is listed with every output, a payment merged into it included |
@@ -221,7 +221,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `create_action()` | Create new transaction with inputs/outputs (delegates to create_action/mod.rs) |
 | `process_action()` | Process signed transaction (delegates to process_action.rs) |
 | `internalize_action()` | Internalize external transaction into wallet (delegates to internalize_action.rs) |
-| `update_transaction_status_after_broadcast()` | Update the caller's transaction after broadcast success/failure (delegates to process_action.rs): that user's rows and coins alone (`TakeRows::HeldOf`), `NotFound` where the caller has no row of the txid (`refuse_unheld`). A request another user's live row waits on (`waits_for_another_on`) is raised only on a named instance or a status source, and a hint leaves its attempts and clock. Witnesses `tests/own_rows_tests.rs` |
+| `update_transaction_status_after_broadcast()` | Update the caller's transaction after broadcast success/failure (delegates to process_action.rs): that user's rows and coins alone (`TakeRows::HeldOf`), `NotFound` where the caller has no row of the txid (`refuse_unheld`). A request another user's row waits on (`waits_for_another_on`) is raised only on a named instance or a status source, and a hint leaves its attempts and clock. Witnesses `tests/own_rows_tests.rs` |
 | `update_transaction_status_after_post()` | The wallet's post (the composition's, and `sign_action`'s since #330): the `processActionPost` note with the per-instance words, then the statuses as `update_transaction_status_after_broadcast()` (#187) |
 | `review_status()` | Sync proven_tx_req completion status to transaction table |
 | `purge_data()` | Clear the raw data of the caller's old completed transactions; delete old failed/invalid proven_tx_reqs whose txid the caller has a row of and no other user has |
@@ -272,7 +272,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `find_or_create_default_basket()` | Find or create the "default" basket |
 | `find_certificates_internal()` | Internal certificate query |
 | `find_certificate_fields()` | Get fields for a certificate |
-| `find_proven_tx_reqs_internal()` | Internal proven_tx_req query |
+| `find_proven_tx_reqs_internal()` | Every user's proof requests: the monitor's passes, and `MonitorStorage::find_every_proven_tx_req` |
 | `get_proven_or_raw_tx()` | Raw tx bytes from `proven_txs`, else a `proven_tx_reqs` row in the reference's six statuses; never `transactions.raw_tx` (#351); a row of empty bytes holds none |
 | `find_or_insert_sync_state_internal()` | Internal sync state lookup |
 | `get_labels_for_transaction_id()` | Get labels for a transaction |
@@ -351,8 +351,8 @@ pub async fn abort_action_internal(
 | Output protection | Fails if transaction outputs have been spent |
 | UTXO release | Sets `spendable=true`, `spent_by=NULL` for locked inputs |
 | Status update | Sets transaction status to 'failed' |
-| Request | A `noSend` transaction's request is set `invalid` in the same write (the broadcast abort's word), unless another row of its txid that is not failed stands beside it |
-| Another user's row | A request is shared by every user's row of its txid. Aborting a `sending` action leaves it as it reads while another row of the txid is `unproven`, `sending` or `completed` (`other_live_rows_on`), and the walk ends the caller's own descendants alone (`descendants_of_rows`), each by the same rule |
+| Request | A `noSend` transaction's request is set `invalid` in the same write (the broadcast abort's word), unless another row of its txid needs it |
+| Another user's row | A request is shared by every user's row of its txid. Aborting a `sending` action leaves it the word another row of the txid needs. One definition says which row needs it, `stale_proofs::request_need_on`: any user's, in every status but `failed` (`nosend` where each is `nosend`, `nonfinal` or `unsigned`, else as it reads); the abort, the signing, the send and the calls after a post ask there. The user's purge is stricter, any row of another user's keeps the record, and the walk ends the caller's own descendants alone (`descendants_of_rows`), each by the same rule |
 
 ### Abortable vs Non-Abortable Statuses
 | Abortable | Non-Abortable |
@@ -376,8 +376,8 @@ pub async fn process_action_internal(
 - Args validation (reference, txid, raw_tx)
 - txid validation via double SHA256 hash
 - Transaction lookup by reference with isOutgoing validation
-- The signed inputs are the action's (`refuse_other_inputs`): every coin the action holds is spent, and any other input spends a transaction its stored input BEEF carries, at no output of the caller's; else `ValidationError`, nothing written. The create door hands its template's inputs, `signAction` reads the coins by `spent_by`. The reference checks no input here
-- The request is shared by the txid's users: a second user's action unites `notify` and moves it forward only; a row `unproven`, `sending` or `completed` of another user keeps the word it has
+- The signed inputs are the action's (`take_recorded_inputs`): every coin the action holds is spent, and any other input spends a transaction its stored input BEEF carries, at no output the caller held when the action was made; one the caller has received since is closed in the same write, the action its spender (`take_named_coin`); else `ValidationError`, nothing written. The create door hands its template's inputs, `signAction` reads the coins by `spent_by`. The reference checks no input here
+- The request is shared by the txid's users: a second user's action unites `notify` and moves it forward only; a row of another user's that needs it (`request_need_on`) keeps the word it has
 - inputBEEF validation (ensures not already processed)
 - Status validation (must be 'unsigned' or 'unprocessed')
 - Script verification and offset parsing from raw_tx
@@ -426,6 +426,7 @@ pub async fn internalize_action_internal(
 - Output extraction (satoshis, locking scripts)
 - Merge support for existing transactions (completed/unproven/nosend)
 - Balance tracking with net satoshi change calculation
+- The caller's coins the transaction spends are closed, it their spender (`mark_user_inputs_spent`); another user's row at the outpoint is left
 - Label and tag support for transaction/output organization
 - Received wallet payments carry `outputs.purpose = "receive"`, including converted custom outputs; `create_action` offers unproven receipts only under its `underReceivedRule` label, matched exact on the normalized bytes (`underreceivedrule`, any case or surrounding whitespace, #437) and recorded on that action, while completed receipts and own change keep their eligibility (#169).
 - ProvenTxReq creation for unproven transactions
