@@ -4,8 +4,20 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(feature = "remote")]
+use std::sync::{atomic::AtomicU32, Mutex};
 
+#[cfg(feature = "remote")]
+use bsv_rs::wallet::ProtoWallet;
 use chrono::{Duration, Utc};
+#[cfg(feature = "remote")]
+use serde_json::{json, Value};
+#[cfg(feature = "remote")]
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(feature = "remote")]
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(feature = "remote")]
+use tokio::sync::Barrier;
 
 use super::super::MonitorTask;
 use super::CheckNoSendsTask;
@@ -14,6 +26,8 @@ use crate::monitor::{Monitor, MonitorOptions, TaskConfig};
 use crate::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use crate::services::traits::{merkle_path_note, NOTE_REFUTED};
 use crate::services::GetMerklePathResult;
+#[cfg(feature = "remote")]
+use crate::storage::client::StorageClient;
 use crate::storage::{MonitorStorage, NoSendAsk, StorageSqlx, WalletStorageWriter};
 
 thread_local! {
@@ -130,58 +144,142 @@ fn assert_only_the_due_were_asked(services: &MockWalletServices) {
     }
 }
 
+/// A remote store of `nosend` requests: the rows it answers, page by page as
+/// it is asked, and how often each method was called.
+#[cfg(feature = "remote")]
+struct Remote {
+    rows: Mutex<Vec<Value>>,
+    called: Mutex<HashMap<String, usize>>,
+    /// Where set, the runs that must have read the first page before any is
+    /// answered a later one.
+    meet: Option<Barrier>,
+}
+
+#[cfg(feature = "remote")]
+impl Remote {
+    /// A server of one request made each of `ages` minutes ago, holding
+    /// `last` where given, and a client of it.
+    async fn serve(
+        ages: impl IntoIterator<Item = i64>,
+        last: Option<&NoSendAsk>,
+        meet: Option<Barrier>,
+    ) -> (Arc<Self>, Arc<StorageClient<ProtoWallet>>) {
+        let history = last.map_or(json!({"notes": []}), |last| json!({"noSendAsk": last}));
+        let rows = ages.into_iter().enumerate().map(|(n, minutes)| {
+            let made = Utc::now() - Duration::minutes(minutes);
+            json!({
+                "provenTxReqId": n + 1, "txid": txid(n), "status": "nosend",
+                "history": history.to_string(), "createdAt": made, "updatedAt": made
+            })
+        });
+        let remote = Arc::new(Self {
+            rows: Mutex::new(rows.collect()),
+            called: Mutex::default(),
+            meet,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = remote.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(server.clone().answer(stream));
+            }
+        });
+        let wallet = ProtoWallet::new(Some(bsv_rs::primitives::PrivateKey::random()));
+        let client = StorageClient::new_unauthenticated(wallet, url);
+        (remote, Arc::new(client))
+    }
+
+    async fn answer(self: Arc<Self>, stream: TcpStream) {
+        let mut stream = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let line = line.trim().to_ascii_lowercase();
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            if line.is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let method = body["method"].as_str().unwrap().to_string();
+        *self.called.lock().unwrap().entry(method).or_default() += 1;
+        let paged = &body["params"][0]["paged"];
+        let (offset, limit) = (paged["offset"].as_u64(), paged["limit"].as_u64());
+        if let (Some(1..), Some(meet)) = (offset, &self.meet) {
+            meet.wait().await;
+        }
+        let reply = {
+            let rows = self.rows.lock().unwrap();
+            let page = rows.iter().skip(offset.unwrap() as usize);
+            let page: Vec<_> = page.take(limit.unwrap() as usize).collect();
+            json!({"jsonrpc": "2.0", "id": body["id"], "result": page}).to_string()
+        };
+        let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length:";
+        let reply = format!("{head} {}\r\n\r\n{reply}", reply.len());
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    }
+}
+
+/// A new task on `client` at the processed `height`, as a one-shot run is.
+#[cfg(feature = "remote")]
+fn one_shot(
+    client: &Arc<StorageClient<ProtoWallet>>,
+    services: &Arc<MockWalletServices>,
+    height: u32,
+) -> CheckNoSendsTask<StorageClient<ProtoWallet>, MockWalletServices> {
+    let height = Arc::new(AtomicU32::new(height));
+    CheckNoSendsTask::with_processed_height(client.clone(), services.clone(), height)
+}
+
 /// The same hour over a remote store: each run is a new task on the one
 /// `StorageClient`, which keeps the last asks itself and sends none of them.
 /// The server is asked for the requests and for nothing else.
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn an_hour_of_one_shot_runs_over_a_remote_store_asks_only_what_is_due() {
-    use crate::storage::client::StorageClient;
-    use serde_json::{json, Value};
-    use std::sync::atomic::AtomicU32;
-    use std::sync::Mutex;
-
-    let made = |n: usize| Utc::now() - Duration::minutes(AGES[n / 10]);
-    let requests: Value = (0..50)
-        .map(|n| {
-            json!({
-                "provenTxReqId": n + 1, "txid": txid(n), "status": "nosend",
-                "history": "{\"notes\":[]}", "createdAt": made(n), "updatedAt": made(n)
-            })
-        })
-        .collect();
-    let called = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
-    let calls = called.clone();
-    let mut server = mockito::Server::new_async().await;
-    server
-        .mock("POST", "/")
-        .expect_at_least(1)
-        .with_body_from_request(move |r| {
-            let body: Value = serde_json::from_slice(r.body().unwrap()).unwrap();
-            let method = body["method"].as_str().unwrap().to_string();
-            *calls.lock().unwrap().entry(method).or_default() += 1;
-            let reply = json!({"jsonrpc": "2.0", "id": body["id"], "result": requests});
-            serde_json::to_vec(&reply).unwrap()
-        })
-        .create_async()
-        .await;
-    let key = bsv_rs::primitives::PrivateKey::random();
-    let wallet = bsv_rs::wallet::ProtoWallet::new(Some(key));
-    let client = Arc::new(StorageClient::new_unauthenticated(wallet, server.url()));
+    let ages = (0..50).map(|n| AGES[n / 10]);
+    let (remote, client) = Remote::serve(ages, None, None).await;
     let services = Arc::new(MockWalletServices::new());
 
     for minute in 0..60 {
         AHEAD.set(Duration::minutes(minute));
-        let height = Arc::new(AtomicU32::new(TIP + minute as u32 / 10));
-        CheckNoSendsTask::with_processed_height(client.clone(), services.clone(), height)
-            .run()
-            .await
-            .unwrap();
+        let height = TIP + minute as u32 / 10;
+        one_shot(&client, &services, height).run().await.unwrap();
     }
 
-    let called = called.lock().unwrap().clone();
+    let called = remote.called.lock().unwrap().clone();
     assert_eq!(called, HashMap::from([("findProvenTxReqs".into(), 60)]));
     assert_only_the_due_were_asked(&services);
+}
+
+/// 10,500 due requests over a remote store at 166 asks a pass: each is asked
+/// about once within the 64 passes that takes, and the client holds no ask
+/// of a request the store has no more.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn every_request_of_a_large_remote_store_is_asked_about() {
+    const REQUESTS: usize = 10_500;
+    ASKS_A_PASS.set(166);
+    let (remote, client) = Remote::serve([30 * DAY; REQUESTS], None, None).await;
+    let services = Arc::new(MockWalletServices::new());
+
+    for _ in 0..REQUESTS.div_ceil(166) {
+        one_shot(&client, &services, TIP).run().await.unwrap();
+    }
+
+    assert_eq!(asks(&services).len(), REQUESTS, "all are asked about");
+    assert_eq!(services.call_count("get_merkle_path"), REQUESTS, "once");
+    assert_eq!(client.no_send_asks_kept(), REQUESTS);
+    remote.rows.lock().unwrap().truncate(250);
+    one_shot(&client, &services, TIP).run().await.unwrap();
+    assert_eq!(client.no_send_asks_kept(), 250, "those the store has left");
+    assert_eq!(services.call_count("get_merkle_path"), REQUESTS, "once");
 }
 
 /// A daemon's task and one-shot runs beside it ask no more than one of them:

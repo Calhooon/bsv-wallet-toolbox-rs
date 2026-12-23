@@ -17,7 +17,6 @@
 //! - `x-bsv-auth-timestamp`: Unix timestamp (milliseconds)
 //! - `x-bsv-auth-signature`: Signature over canonical request (hex)
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -54,6 +53,7 @@ use crate::storage::entities::*;
 use crate::storage::traits::*;
 
 use super::json_rpc::{JsonRpcRequest, JsonRpcResponse, WalletError};
+use super::no_send_asks::NoSendAsks;
 
 // =============================================================================
 // ValidCreateActionArgs
@@ -278,14 +278,9 @@ pub struct StorageClient<W: WalletInterface> {
     /// (e.g. Cloudflare Workers can exceed 20s on the first hit).
     timeout: std::time::Duration,
 
-    /// When the no-sends task last asked about a request, by txid: at most
-    /// [`MAX_NO_SEND_ASKS`].
-    no_send_asks: Mutex<HashMap<String, NoSendAsk>>,
+    /// When the no-sends task last asked about each request.
+    no_send_asks: Mutex<NoSendAsks>,
 }
-
-/// The last asks a client keeps. Past it the oldest is dropped, and its
-/// request, if it is still `nosend`, is asked about sooner than it is due.
-const MAX_NO_SEND_ASKS: usize = 10_000;
 
 impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
     /// Mainnet storage endpoint URL.
@@ -329,7 +324,13 @@ impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
         }
     }
 
-    fn no_send_asks(&self) -> MutexGuard<'_, HashMap<String, NoSendAsk>> {
+    /// How many asks are kept.
+    #[cfg(all(test, feature = "sqlite"))]
+    pub(crate) fn no_send_asks_kept(&self) -> usize {
+        self.no_send_asks().len()
+    }
+
+    fn no_send_asks(&self) -> MutexGuard<'_, NoSendAsks> {
         self.no_send_asks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -753,16 +754,7 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         let mut reqs: Vec<TableProvenTxReq> = self
             .rpc_call("findProvenTxReqs", vec![Self::to_value(&args)?])
             .await?;
-        let asks = self.no_send_asks();
-        for req in &mut reqs {
-            let Some(ask) = asks.get(&req.txid) else {
-                continue;
-            };
-            if NoSendAsk::of(&req.history).is_none_or(|kept| kept.at < ask.at) {
-                let ask = serde_json::to_value(ask)?;
-                req.history = with_history_key(&req.history, NoSendAsk::KEY, ask);
-            }
-        }
+        self.no_send_asks().answer(&args, &mut reqs)?;
         Ok(reqs)
     }
 
@@ -1263,19 +1255,7 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
         last: Option<&NoSendAsk>,
         ask: &NoSendAsk,
     ) -> Result<Option<bool>> {
-        let mut asks = self.no_send_asks();
-        let last = last.map(|last| last.at);
-        if asks.get(txid).is_some_and(|held| Some(held.at) > last) {
-            return Ok(Some(false));
-        }
-        asks.insert(txid.to_string(), ask.clone());
-        if asks.len() > MAX_NO_SEND_ASKS {
-            let oldest = asks.iter().min_by_key(|(_, ask)| ask.at);
-            if let Some(txid) = oldest.map(|(txid, _)| txid.clone()) {
-                asks.remove(&txid);
-            }
-        }
-        Ok(Some(true))
+        Ok(Some(self.no_send_asks().note(txid, last, ask)))
     }
 
     async fn send_waiting_transactions(
@@ -1463,28 +1443,6 @@ mod tests {
     use super::*;
     use chrono::Utc;
 
-    /// The last asks are bounded: past the bound the oldest goes.
-    #[tokio::test]
-    async fn a_storage_client_keeps_a_bounded_number_of_last_asks() {
-        let wallet =
-            bsv_rs::wallet::ProtoWallet::new(Some(bsv_rs::primitives::PrivateKey::random()));
-        let client = StorageClient::new(wallet, "http://127.0.0.1:9");
-        let now = Utc::now();
-        for n in 0..=MAX_NO_SEND_ASKS {
-            let ask = NoSendAsk {
-                at: now + chrono::Duration::seconds(n as i64),
-                height: 880_000,
-                answered: true,
-            };
-            let kept = client.note_no_send_ask(&n.to_string(), None, &ask).await;
-            assert_eq!(kept.unwrap(), Some(true));
-        }
-        let asks = client.no_send_asks();
-        assert_eq!(asks.len(), MAX_NO_SEND_ASKS);
-        assert!(!asks.contains_key("0"), "the oldest is dropped");
-        assert!(asks.contains_key(&MAX_NO_SEND_ASKS.to_string()));
-    }
-
     /// Of two runs that read the same last ask, the server's or none, one
     /// claims the next; the claim's holder then writes its answer.
     #[tokio::test]
@@ -1513,7 +1471,6 @@ mod tests {
                 kept.push(client.note_no_send_ask(&txid, last, ask).await.unwrap());
             }
             assert_eq!(kept, [Some(true), Some(false), Some(true)]);
-            assert_eq!(client.no_send_asks().get(&txid), Some(&answer));
         }
     }
 
