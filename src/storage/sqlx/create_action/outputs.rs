@@ -74,10 +74,8 @@ pub(super) async fn create_transaction_record(
     .bind(now)
     .execute(&mut *conn)
     .await?;
-    let transaction_id = result.last_insert_rowid();
-    crate::storage::sqlx::recovery_records::record_created_on(conn, transaction_id).await?;
 
-    Ok(transaction_id)
+    Ok(result.last_insert_rowid())
 }
 
 /// Gets the reference for a transaction.

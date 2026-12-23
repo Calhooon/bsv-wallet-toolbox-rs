@@ -4,14 +4,12 @@
 -- No existing table, column or row is touched. There are no foreign keys, as
 -- in 002 to 005.
 --
--- EVERY RECORD ANSWERS ONE OF THREE: yes, a no THAT WAS WRITTEN, or not
--- known. A missing row and a NULL are "not known", never "no": an earlier
--- version of this crate that writes to the store leaves none of these rows.
--- So no column of a fact has a default, a count's 0 is written, and a "no" is
--- a row that says so. The reads: recovery_reads.rs. This version feeds
--- tx_inputs and, of action_records, posted and bytes_returned
--- (recovery_records.rs), in the write of the row they are about; no rule
--- reads them yet.
+-- A MISSING ROW AND A NULL ARE "NOT KNOWN", never "no": an earlier version of
+-- this crate that writes to the store leaves none of these rows. So no column
+-- of a fact has a default, and a version writes only what stays true whatever
+-- else writes the store. The reads: recovery_reads.rs. This version feeds
+-- tx_inputs and action_records.posted (recovery_records.rs); no rule reads
+-- them yet.
 --
 -- A txid here is lower case, checked by the table, so a read is a plain "="
 -- on the index whichever way another table spells its own: lower() goes on the
@@ -49,19 +47,13 @@
 -- spender ("what did this proof close"), and by state (the marks that wait).
 --
 -- action_records: what is known of one action beside its row in transactions.
---   txid             the txid the row's bytes had when this row was written,
---                    NULL while it had none. Where transactions has another,
---                    a version that keeps no records signed it since, and a
---                    "no" here is not known.
---   request_at       the updated_at of that txid's request when this version
---                    last wrote it, NULL while there was none. Where the
---                    request has another, or is gone, somebody else wrote it
---                    since (every version does before it posts), and a "no"
---                    here is not known.
+--   txid             the txid the row was written for
 --   posted           its signed bytes went to a broadcaster, alone or inside
---                    another's bundle; written before they leave
---   bytes_returned   its signed bytes were given to a caller, alone or inside
---                    another's bundle
+--                    another's bundle; written before they leave, and found
+--                    by the txid
+--   bytes_returned   its signed bytes were given to a caller; this version
+--                    does not write it
+--                    These two answer yes or not known, never no.
 --   taken, take_word a broadcaster took it, and the word it was taken at
 --   spends_received  it spends a received coin with no proof
 --   over_unproven    it arrived over an ancestor with no proof
@@ -135,7 +127,6 @@ CREATE INDEX IF NOT EXISTS idx_output_marks_state ON output_marks(state);
 CREATE TABLE IF NOT EXISTS action_records (
     transaction_id INTEGER PRIMARY KEY,
     txid TEXT CHECK (txid = lower(txid)),
-    request_at DATETIME,
     posted INTEGER,
     bytes_returned INTEGER,
     taken INTEGER,
@@ -156,6 +147,8 @@ CREATE TABLE IF NOT EXISTS action_records (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE INDEX IF NOT EXISTS idx_action_records_txid ON action_records(txid);
 
 CREATE INDEX IF NOT EXISTS idx_action_records_ended_by ON action_records(ended_by_txid);
 

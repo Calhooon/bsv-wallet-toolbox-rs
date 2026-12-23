@@ -31,7 +31,6 @@ use crate::storage::traits::{
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 
-use super::recovery_records::{self, Leaving};
 use super::{beef_verification, proof_root_checks, StorageSqlx};
 #[cfg(test)]
 use beef::build_input_beef;
@@ -225,7 +224,6 @@ pub async fn create_action_at_door_internal(
         let step = match door.step(&prechecked).await {
             Err(DoorRefusal::Create(Error::ReviewActions(mut refusal))) => {
                 if reviews.attach(&mut refusal)? {
-                    storage.record_returned(&competing_txids(&refusal)?).await?;
                     return Err(DoorRefusal::Create(Error::ReviewActions(refusal)));
                 }
                 Step::Again(Again::CompetingSpend)
@@ -736,11 +734,19 @@ impl Door<'_> {
                     raw_tx: Some(raw_tx.clone()),
                     ..then.process.clone()
                 };
+                // The wallet posts the copy this answer carries, and with
+                // none (`returnTXIDOnly`) the stored one, untrimmed.
+                let trimmed = if self.return_txid_only() {
+                    Vec::new()
+                } else {
+                    self.known_txids()
+                };
                 let results = super::process_action::process_action_writes(
                     self.storage,
                     &mut tx,
                     user_id,
                     &process,
+                    &trimmed,
                 )
                 .await
                 .map_err(DoorRefusal::Process)?;
@@ -753,30 +759,6 @@ impl Door<'_> {
             _ => None,
         };
 
-        // What the answer carries: the signed transaction with its unproven
-        // ancestors, or the ancestors alone beside a template to sign.
-        if !self.return_txid_only() {
-            match &processed {
-                Some(done) => {
-                    recovery_records::record_leaving_on(
-                        &mut tx,
-                        std::slice::from_ref(&done.txid),
-                        Leaving::RETURNED,
-                    )
-                    .await?;
-                }
-                None => {
-                    let sources = created.inputs.iter().map(|i| i.source_txid.clone());
-                    recovery_records::record_ancestors_leaving_on(
-                        &mut tx,
-                        sources.collect(),
-                        Leaving::RETURNED,
-                    )
-                    .await?;
-                }
-            }
-        }
-
         super::storage_sqlx::commit(tx).await?;
 
         Ok(Step::Done(Box::new(CreateActionDone {
@@ -784,20 +766,6 @@ impl Door<'_> {
             processed,
         })))
     }
-}
-
-/// The transactions whose bytes a double-spend refusal carries.
-fn competing_txids(refusal: &bsv_rs::wallet::ReviewActionsRefusal) -> Result<Vec<String>> {
-    let mut txids = Vec::new();
-    for beef in refusal
-        .review_action_results
-        .iter()
-        .filter_map(|review| review.competing_beef.as_deref())
-    {
-        let beef = bsv_rs::transaction::Beef::from_binary(beef)?;
-        txids.extend(recovery_records::carried_whole(&beef));
-    }
-    Ok(txids)
 }
 
 /// The caller's copy of an untrimmed assembly: `known_txids` made

@@ -294,7 +294,7 @@ const POST_NOTES: [&str; 6] = [
 
 /// What the store's own records say of a `failed` descendant's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PostRecord {
+enum PostRecord {
     /// A positive ground that the bytes never left: a request whose whole
     /// history reads and shows no post, or no request beside a row that was
     /// never signed.
@@ -358,7 +358,7 @@ fn history_record(history: &str) -> PostRecord {
 ///
 /// `attempts` is not read: the abort, the release and the proof asks count
 /// on it too.
-pub(super) async fn post_record_on(
+async fn post_record_on(
     conn: &mut SqliteConnection,
     transaction_id: i64,
     txid: Option<&str>,
