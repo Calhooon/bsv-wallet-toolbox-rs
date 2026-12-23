@@ -590,6 +590,175 @@ async fn a_chunk_whose_last_row_fails_leaves_every_table_as_it_was() {
     }
 }
 
+/// One whole sync by the served road: each chunk is a `process_sync_chunk`
+/// of its own, one row a chunk, as a remote peer calls it.
+async fn served(src: &StorageSqlx, dst: &StorageSqlx) -> bsv_wallet_toolbox_rs::Result<()> {
+    let mut args = args_for(ALICE);
+    args.max_items = 1;
+    loop {
+        let chunk = src.get_sync_chunk(args.clone()).await?;
+        let sent = args.clone();
+        for o in &mut args.offsets {
+            o.offset += rows_of(&chunk, &o.name);
+        }
+        if dst.process_sync_chunk(sent, chunk).await?.done {
+            return Ok(());
+        }
+    }
+}
+
+/// The rows of `s` that name another row, each by what it names: an output
+/// its basket and its spender, a label map, a tag map, a certificate field
+/// and a commission their parents, a request the transactions of `notify`.
+async fn links(s: &StorageSqlx) -> Vec<String> {
+    let mut all = Vec::new();
+    for sql in [
+        "SELECT 'basket ' || b.name FROM outputs o JOIN output_baskets b USING (basket_id)",
+        "SELECT 'spender ' || t.reference FROM outputs o JOIN transactions t ON t.transaction_id = o.spent_by",
+        "SELECT 'label ' || l.label || ' ' || t.reference FROM tx_labels_map m JOIN tx_labels l USING (tx_label_id) JOIN transactions t USING (transaction_id)",
+        "SELECT 'tag ' || g.tag || ' ' || o.txid FROM output_tags_map m JOIN output_tags g USING (output_tag_id) JOIN outputs o USING (output_id)",
+        "SELECT 'field ' || c.type FROM certificate_fields f JOIN certificates c USING (certificate_id)",
+        "SELECT 'commission ' || t.reference FROM commissions c JOIN transactions t USING (transaction_id)",
+        "SELECT 'notify ' || t.reference FROM proven_tx_reqs r JOIN json_each(r.notify, '$.transactionIds') j JOIN transactions t ON t.transaction_id = j.value",
+    ] {
+        let mut rows: Vec<String> = ::sqlx::query_scalar(sql).fetch_all(s.pool()).await.unwrap();
+        rows.sort();
+        all.extend(rows);
+    }
+    all
+}
+
+/// Alice's rows of every entity for each of `tags`, each request naming its
+/// transaction, in a store whose ids start past `skip` other rows.
+async fn seeded(sik: &str, tags: &[char], skip: usize) -> Arc<StorageSqlx> {
+    let s = store(sik).await;
+    let (u, _) = s.find_or_insert_user(ALICE).await.unwrap();
+    for i in 0..skip {
+        exec(
+            &s,
+            &format!(
+                "INSERT INTO output_baskets (user_id,name) VALUES ({},'skip{i}')",
+                u.user_id
+            ),
+        )
+        .await;
+        exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description) VALUES ({},'failed','skip{i}',0,0,'skipped')", u.user_id)).await;
+    }
+    for tag in tags {
+        let txid = seed_all(&s, u.user_id, *tag, true, true).await;
+        exec(&s, &format!("UPDATE proven_tx_reqs SET notify = (SELECT '{{\"transactionIds\":[' || transaction_id || ']}}' FROM transactions WHERE txid = '{txid}') WHERE txid = '{txid}'")).await;
+    }
+    s
+}
+
+/// A chunk names rows an earlier chunk brought: by the served road each finds
+/// the row this store made of it.
+#[tokio::test]
+async fn a_served_chunk_finds_what_an_earlier_one_mapped() {
+    let src = seeded(SRC, &['a', 'b'], 3).await;
+    let dst = store(DST).await;
+    dst.find_or_insert_user(ALICE).await.unwrap();
+    assert_eq!(refusal(&served(&src, &dst).await), "ok");
+    let expected = links(&src).await;
+    assert_eq!(expected.len(), 14);
+    assert_eq!(links(&dst).await, expected);
+}
+
+/// An output of a later chunk names its spender and its basket from an
+/// earlier one.
+#[tokio::test]
+async fn a_spender_and_a_basket_from_an_earlier_chunk_are_linked() {
+    let s = store(DST).await;
+    s.find_or_insert_user(ALICE).await.unwrap();
+    let (funding, spending) = ("a".repeat(64), "b".repeat(64));
+    let mut first = chunk_for(ALICE);
+    first.output_baskets = Some(vec![basket(70, "savings")]);
+    first.transactions = Some(vec![
+        transaction(50, "r-funding", Some(&funding)),
+        transaction(51, "r-spending", Some(&spending)),
+    ]);
+    let r = s.process_sync_chunk(args_for(ALICE), first).await;
+    assert_eq!(refusal(&r), "ok");
+    let mut out = output_row(90, 50, &funding);
+    out.basket_id = Some(70);
+    out.spent_by = Some(51);
+    out.spendable = false;
+    let mut second = chunk_for(ALICE);
+    second.outputs = Some(vec![out]);
+    let mut args = args_for(ALICE);
+    for o in &mut args.offsets {
+        o.offset = match o.name.as_str() {
+            "outputBasket" => 1,
+            "transaction" => 2,
+            _ => 0,
+        };
+    }
+    let r = s.process_sync_chunk(args, second).await;
+    assert_eq!(refusal(&r), "ok");
+    assert_eq!(links(&s).await, ["basket savings", "spender r-spending"]);
+}
+
+/// A sync that starts over starts with no ids: a source rebuilt under its
+/// own key, its rows under other ids, is not refused for what the last run
+/// mapped.
+#[tokio::test]
+async fn a_new_run_is_not_refused_for_what_an_old_one_mapped() {
+    let dst = store(DST).await;
+    dst.find_or_insert_user(ALICE).await.unwrap();
+    let src = seeded(SRC, &['a', 'b'], 0).await;
+    assert_eq!(refusal(&served(&src, &dst).await), "ok");
+    let rebuilt = seeded(SRC, &['b', 'a'], 2).await;
+    assert_eq!(refusal(&served(&rebuilt, &dst).await), "ok");
+    assert_eq!(links(&dst).await, links(&rebuilt).await);
+}
+
+/// The stored map reads as the reference's sync state does: a peer that
+/// takes its next offsets from the counts there reaches the end, and the
+/// counts are 0 again after it.
+#[tokio::test]
+async fn a_peer_that_reads_its_offsets_from_the_stored_map_reaches_the_end() {
+    let src = seeded(SRC, &['a', 'b'], 1).await;
+    let dst = store(DST).await;
+    let (u, _) = dst.find_or_insert_user(ALICE).await.unwrap();
+    let auth = AuthId::with_user_id(ALICE, u.user_id);
+    dst.find_or_insert_sync_state(&auth, SRC, "peer")
+        .await
+        .unwrap();
+    let mut chunks = 0;
+    loop {
+        let (state, _) = dst
+            .find_or_insert_sync_state(&auth, SRC, "peer")
+            .await
+            .unwrap();
+        let map: serde_json::Value = serde_json::from_str(&state.sync_map).unwrap();
+        let mut args = args_for(ALICE);
+        args.max_items = 5;
+        if state.sync_map != "{}" {
+            for o in &mut args.offsets {
+                let entity = &map[&o.name];
+                assert_eq!(entity["entityName"], o.name.as_str());
+                assert!(entity["idMap"].is_object(), "{}", o.name);
+                o.offset = entity["count"].as_u64().unwrap() as u32;
+            }
+        }
+        let start = args.offsets.iter().all(|o| o.offset == 0);
+        assert_eq!(start, chunks == 0, "the counts after chunk {chunks}");
+        let chunk = src.get_sync_chunk(args.clone()).await.unwrap();
+        if dst.process_sync_chunk(args, chunk).await.unwrap().done {
+            break;
+        }
+        chunks += 1;
+    }
+    assert!(chunks > 3, "{chunks}");
+    assert_eq!(links(&dst).await, links(&src).await);
+    let left = count(
+        &dst,
+        "SELECT SUM(e.value ->> 'count') FROM sync_states s, json_each(s.sync_map) e",
+    )
+    .await;
+    assert_eq!(left, 0);
+}
+
 /// A request's word that another write sets while a chunk waits for the
 /// writer stands: the chunk compares its row with the one stored when it
 /// writes.

@@ -1,0 +1,115 @@
+//! What a sync has mapped so far: each source row id beside the id of this
+//! store's row of it, and how many rows of each entity have come. It is kept
+//! in `sync_states.sync_map`, written with the chunk that moved it, so the
+//! next chunk finds it whichever call or process brings it.
+//!
+//! The stored form is the reference's `SyncMap` (ts-stack `EntityBase.ts`):
+//! one object per entity with its `entityName`, `idMap` and `count`. A peer
+//! that drives the sync takes its next offsets from the counts.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+use super::sync::entity_names as entity;
+use crate::error::{Error, Result};
+use crate::storage::{RequestSyncChunkArgs, SyncChunk, SyncMap};
+
+/// One entity of the stored map.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredEntity {
+    entity_name: String,
+    id_map: HashMap<i64, i64>,
+    count: u64,
+}
+
+type Stored = BTreeMap<String, StoredEntity>;
+
+/// The ids a chunk starts with. A run that starts over, no `since` and every
+/// offset 0, starts with none of the stored ones: they are an earlier run's,
+/// and its source may have been rebuilt since. `held` is what the caller
+/// carried from its own earlier chunks.
+pub(super) fn ids_before(
+    stored: &str,
+    args: &RequestSyncChunkArgs,
+    held: &SyncMap,
+) -> Result<SyncMap> {
+    let starts_over = args.since.is_none() && args.offsets.iter().all(|o| o.offset == 0);
+    let mut ids = SyncMap::default();
+    if !starts_over {
+        let mut stored: Stored = serde_json::from_str(stored)
+            .map_err(|e| Error::SyncError(format!("the stored sync map does not read: {e}")))?;
+        for (name, map) in mapped(&mut ids) {
+            if let Some(entity) = stored.remove(name) {
+                *map = entity.id_map;
+            }
+        }
+    }
+    let mut held = held.clone();
+    for ((_, map), (_, held)) in mapped(&mut ids).into_iter().zip(mapped(&mut held)) {
+        map.extend(held.drain());
+    }
+    Ok(ids)
+}
+
+/// The map to store with `chunk`. A chunk that ends the run leaves the counts
+/// at 0, where the next one starts.
+pub(super) fn stored_after(
+    mut ids: SyncMap,
+    args: &RequestSyncChunkArgs,
+    chunk: &SyncChunk,
+    done: bool,
+) -> Result<String> {
+    let mut maps: HashMap<&str, HashMap<i64, i64>> = mapped(&mut ids)
+        .into_iter()
+        .map(|(name, map)| (name, std::mem::take(map)))
+        .collect();
+    let stored: Stored = row_counts(chunk)
+        .into_iter()
+        .map(|(name, rows)| {
+            let offset = args.offsets.iter().find(|o| o.name == name);
+            let before = offset.map_or(0, |o| u64::from(o.offset));
+            let entity = StoredEntity {
+                entity_name: name.to_string(),
+                id_map: maps.remove(name).unwrap_or_default(),
+                count: if done { 0 } else { before + rows as u64 },
+            };
+            (name.to_string(), entity)
+        })
+        .collect();
+    Ok(serde_json::to_string(&stored)?)
+}
+
+/// The entities whose ids other rows name, each with its map.
+fn mapped(ids: &mut SyncMap) -> [(&'static str, &mut HashMap<i64, i64>); 6] {
+    [
+        (entity::OUTPUT_BASKET, &mut ids.basket),
+        (entity::TX_LABEL, &mut ids.label),
+        (entity::OUTPUT_TAG, &mut ids.tag),
+        (entity::TRANSACTION, &mut ids.transaction),
+        (entity::OUTPUT, &mut ids.output),
+        (entity::CERTIFICATE, &mut ids.certificate),
+    ]
+}
+
+/// How many rows of each entity `chunk` carries.
+pub(super) fn row_counts(chunk: &SyncChunk) -> [(&'static str, usize); 12] {
+    fn n<T>(rows: &Option<Vec<T>>) -> usize {
+        rows.as_ref().map_or(0, Vec::len)
+    }
+    [
+        (entity::PROVEN_TX, n(&chunk.proven_txs)),
+        (entity::OUTPUT_BASKET, n(&chunk.output_baskets)),
+        (entity::OUTPUT_TAG, n(&chunk.output_tags)),
+        (entity::TX_LABEL, n(&chunk.tx_labels)),
+        (entity::TRANSACTION, n(&chunk.transactions)),
+        (entity::OUTPUT, n(&chunk.outputs)),
+        (entity::TX_LABEL_MAP, n(&chunk.tx_label_maps)),
+        (entity::OUTPUT_TAG_MAP, n(&chunk.output_tag_maps)),
+        (entity::CERTIFICATE, n(&chunk.certificates)),
+        (entity::CERTIFICATE_FIELD, n(&chunk.certificate_fields)),
+        (entity::COMMISSION, n(&chunk.commissions)),
+        (entity::PROVEN_TX_REQ, n(&chunk.proven_tx_reqs)),
+    ]
+}

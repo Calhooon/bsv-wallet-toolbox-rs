@@ -405,7 +405,9 @@ pub async fn get_sync_chunk_internal(
 /// whole or not at all and no other write lands between two of its rows.
 ///
 /// Whatever asks a service or a tracker belongs to the checks, ahead of the
-/// writer. `sync_map` moves only with the commit.
+/// writer. The ids the chunk's rows were mapped to are stored in the same
+/// write for the next chunk (`sync_map`, the module); the caller's map moves
+/// only with the commit.
 pub async fn process_sync_chunk_internal(
     storage: &StorageSqlx,
     args: RequestSyncChunkArgs,
@@ -416,9 +418,23 @@ pub async fn process_sync_chunk_internal(
     // Find or create the user
     let (user, user_is_new) = storage.find_or_insert_user(&args.identity_key).await?;
 
-    let mut ids = sync_map.clone();
     let mut write = storage.write_tx().await?;
-    let mut result = apply_chunk(&mut write, user.user_id, &args, &checked, &mut ids).await?;
+    let (state, _) = super::storage_sqlx::find_or_insert_sync_state_on(
+        &mut write,
+        user.user_id,
+        &args.from_storage_identity_key,
+        "sync",
+    )
+    .await?;
+    let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
+    let mut result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
+    let stored = super::sync_map::stored_after(ids.clone(), &args, &checked.chunk, result.done)?;
+    sqlx::query("UPDATE sync_states SET sync_map = ?, updated_at = ? WHERE sync_state_id = ?")
+        .bind(stored)
+        .bind(Utc::now())
+        .bind(state.sync_state_id)
+        .execute(&mut *write)
+        .await?;
     super::storage_sqlx::commit(write).await?;
     *sync_map = ids;
     if user_is_new {
@@ -471,7 +487,6 @@ fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedC
 async fn apply_chunk(
     conn: &mut SqliteConnection,
     user_id: i64,
-    args: &RequestSyncChunkArgs,
     checked: &CheckedChunk,
     sync_map: &mut crate::storage::SyncMap,
 ) -> Result<ProcessSyncChunkResult> {
@@ -484,18 +499,8 @@ async fn apply_chunk(
         error: None,
     };
 
-    // Find or create sync state for tracking
-    super::storage_sqlx::find_or_insert_sync_state_on(
-        &mut *conn,
-        user_id,
-        &args.from_storage_identity_key,
-        "sync",
-    )
-    .await?;
-
-    // Track ID mappings from source to destination. Threaded across chunks via
-    // `sync_map` (disjoint field borrows) so a child row resolves a parent that
-    // arrived in an earlier chunk.
+    // The ids mapped so far, earlier chunks' included (disjoint field
+    // borrows), so a child row resolves a parent an earlier chunk brought.
     let basket_id_map = &mut sync_map.basket;
     let label_id_map = &mut sync_map.label;
     let tag_id_map = &mut sync_map.tag;
@@ -504,21 +509,9 @@ async fn apply_chunk(
     let certificate_id_map = &mut sync_map.certificate;
 
     // Check if chunk is empty (sync complete)
-    let chunk_is_empty = chunk.output_baskets.as_ref().is_none_or(|v| v.is_empty())
-        && chunk.proven_txs.as_ref().is_none_or(|v| v.is_empty())
-        && chunk.proven_tx_reqs.as_ref().is_none_or(|v| v.is_empty())
-        && chunk.transactions.as_ref().is_none_or(|v| v.is_empty())
-        && chunk.outputs.as_ref().is_none_or(|v| v.is_empty())
-        && chunk.tx_labels.as_ref().is_none_or(|v| v.is_empty())
-        && chunk.tx_label_maps.as_ref().is_none_or(|v| v.is_empty())
-        && chunk.output_tags.as_ref().is_none_or(|v| v.is_empty())
-        && chunk.output_tag_maps.as_ref().is_none_or(|v| v.is_empty())
-        && chunk.certificates.as_ref().is_none_or(|v| v.is_empty())
-        && chunk
-            .certificate_fields
-            .as_ref()
-            .is_none_or(|v| v.is_empty())
-        && chunk.commissions.as_ref().is_none_or(|v| v.is_empty());
+    let chunk_is_empty = super::sync_map::row_counts(chunk)
+        .iter()
+        .all(|(_, rows)| *rows == 0);
 
     // Process user if included
     if let Some(ref chunk_user) = chunk.user {
@@ -560,31 +553,6 @@ async fn apply_chunk(
                 }
             }
             update_max_updated_at(&mut result.max_updated_at, ptx.updated_at);
-        }
-    }
-
-    // Process proven tx reqs
-    if let Some(reqs) = &chunk.proven_tx_reqs {
-        for req in reqs {
-            let mut req = req.clone();
-            let raw = req.raw_tx.as_deref();
-            let named = req.proven_tx_id.is_some();
-            match held_proof_link(&mut *conn, named, Some(&req.txid), raw).await? {
-                ProofLink::Held(id) => req.proven_tx_id = id,
-                ProofLink::NotHeld => {
-                    req.proven_tx_id = None;
-                    if req.status == ProvenTxReqStatus::Completed {
-                        req.status = ProvenTxReqStatus::Unmined;
-                    }
-                }
-            }
-            let upsert_result = upsert_proven_tx_req(&mut *conn, &req).await?;
-            if upsert_result.is_new {
-                result.inserts += 1;
-            } else {
-                result.updates += 1;
-            }
-            update_max_updated_at(&mut result.max_updated_at, req.updated_at);
         }
     }
 
@@ -781,6 +749,34 @@ async fn apply_chunk(
                 }
                 update_max_updated_at(&mut result.max_updated_at, comm.updated_at);
             }
+        }
+    }
+
+    // Process proven tx reqs last: `notify` names transactions by id.
+    if let Some(reqs) = &chunk.proven_tx_reqs {
+        for req in reqs {
+            let mut req = req.clone();
+            let raw = req.raw_tx.as_deref();
+            let named = req.proven_tx_id.is_some();
+            match held_proof_link(&mut *conn, named, Some(&req.txid), raw).await? {
+                ProofLink::Held(id) => req.proven_tx_id = id,
+                ProofLink::NotHeld => {
+                    req.proven_tx_id = None;
+                    if req.status == ProvenTxReqStatus::Completed {
+                        req.status = ProvenTxReqStatus::Unmined;
+                    }
+                }
+            }
+            if let Some(notify) = mapped_notify(&req.notify, transaction_id_map) {
+                req.notify = notify;
+            }
+            let upsert_result = upsert_proven_tx_req(&mut *conn, &req).await?;
+            if upsert_result.is_new {
+                result.inserts += 1;
+            } else {
+                result.updates += 1;
+            }
+            update_max_updated_at(&mut result.max_updated_at, req.updated_at);
         }
     }
 
@@ -1690,6 +1686,20 @@ async fn upsert_proven_tx(
             is_new: true,
         })
     }
+}
+
+/// A request's `notify` with the transactions it names by the source's ids
+/// named by this store's; one this sync has not mapped is left out. `None`
+/// where it names none.
+fn mapped_notify(notify: &str, transactions: &HashMap<i64, i64>) -> Option<String> {
+    let mut notify: serde_json::Value = serde_json::from_str(notify).ok()?;
+    let ids = notify.get_mut("transactionIds")?.as_array_mut()?;
+    *ids = ids
+        .iter()
+        .filter_map(|id| transactions.get(&id.as_i64()?))
+        .map(|id| serde_json::json!(id))
+        .collect();
+    Some(notify.to_string())
 }
 
 async fn upsert_proven_tx_req(
