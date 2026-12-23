@@ -450,6 +450,10 @@ pub(crate) enum TakeRows {
     /// transaction failed on a false word, its free inputs marked spent
     /// again in the same write (`abort_recovery::remark_inputs_spent_on`).
     LiftFailed,
+    /// [`Self::Held`]'s rows, for the send-waiting pass: a request ended
+    /// meanwhile (`invalid`, `doubleSpend`) keeps its word unless a row of
+    /// the txid is live after the lift.
+    HeldAndOpen,
 }
 
 /// What [`apply_take_on`] did.
@@ -516,7 +520,7 @@ pub(crate) async fn apply_take_on(
         super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
     }
     lift_rows_on(conn, txid, rows, now).await?;
-    raise_or_hold_on(conn, txid, takers, now).await?;
+    raise_or_hold_on(conn, txid, takers, rows, now).await?;
     for (provider, word) in takers {
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
     }
@@ -647,7 +651,7 @@ async fn lift_rows_on(
         rows
     };
     let rows_sql = match rows {
-        TakeRows::Held => {
+        TakeRows::Held | TakeRows::HeldAndOpen => {
             "UPDATE transactions SET status = 'unproven', updated_at = ? \
              WHERE txid = ? AND status NOT IN ('failed', 'completed')"
         }
@@ -670,11 +674,14 @@ async fn lift_rows_on(
 
 /// The request is raised unless a `failed` outgoing row of the txid stands
 /// unrecovered (its inputs locked): then it keeps its word, raised only for
-/// a live row of another user, and the take is a hint on its history.
+/// a live row of another user, and the take is a hint on its history. The
+/// send-waiting pass's take ([`TakeRows::HeldAndOpen`]) reopens no ended
+/// request beside rows that are all ended or proven.
 async fn raise_or_hold_on(
     conn: &mut SqliteConnection,
     txid: &str,
     takers: &[(&str, &str)],
+    rows: TakeRows,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let (stands, live): (i64, i64) = sqlx::query_as(
@@ -686,9 +693,13 @@ async fn raise_or_hold_on(
     .fetch_one(&mut *conn)
     .await?;
     if stands == 0 || live > 0 {
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status <> 'completed'",
-        )
+        sqlx::query(if rows == TakeRows::HeldAndOpen && live == 0 {
+            "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
+             WHERE txid = ? AND status NOT IN ('completed', 'invalid', 'doubleSpend')"
+        } else {
+            "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
+             WHERE txid = ? AND status <> 'completed'"
+        })
         .bind(now)
         .bind(txid)
         .execute(&mut *conn)

@@ -310,9 +310,27 @@ pub struct AbortsInFlight {
     pub inner: MockWalletServices,
     pub fixture: tokio::sync::OnceCell<(Arc<Fixture>, Cause)>,
     pub armed: AtomicBool,
+    /// What lands during the next post, once, for a caller with an act of
+    /// its own.
+    pub during: tokio::sync::Mutex<Option<Landing>>,
+    /// The txids posted, in order.
+    pub posted: std::sync::Mutex<Vec<String>>,
 }
 
+/// An act that lands while a post is in flight.
+pub type Landing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 impl AbortsInFlight {
+    pub fn new(inner: MockWalletServices) -> Self {
+        Self {
+            inner,
+            fixture: tokio::sync::OnceCell::new(),
+            armed: AtomicBool::new(false),
+            during: tokio::sync::Mutex::new(None),
+            posted: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
     async fn land(&self) {
         if self.armed.swap(false, Ordering::SeqCst) {
             if let Some((f, cause)) = self.fixture.get() {
@@ -344,6 +362,10 @@ impl WalletServices for AbortsInFlight {
     }
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
         self.land().await;
+        if let Some(act) = self.during.lock().await.take() {
+            act.await;
+        }
+        self.posted.lock().unwrap().extend(txids.iter().cloned());
         self.inner.post_beef(beef, txids).await
     }
     async fn get_utxo_status(
@@ -616,11 +638,7 @@ pub async fn cell_full(act: Act, cause: Cause, other_live: bool, review: bool) -
             }],
         }))
         .build();
-    let services = AbortsInFlight {
-        inner,
-        fixture: tokio::sync::OnceCell::new(),
-        armed: AtomicBool::new(false),
-    };
+    let services = AbortsInFlight::new(inner);
     let storage = StorageSqlx::in_memory().await.unwrap();
     storage
         .migrate("abort-take", &root.public_key().to_hex())
