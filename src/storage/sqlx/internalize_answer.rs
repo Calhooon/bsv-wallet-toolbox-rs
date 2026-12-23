@@ -134,12 +134,13 @@ fn takes(result: &PostBeefResult, txid: &str) -> bool {
 }
 
 /// Did an instance answer success overall while carrying no entry for
-/// `txid` (a bundle accepted with no word about this transaction)? The
-/// caller then reads `txid`'s own status once.
+/// `txid` (a bundle accepted with no word about this transaction), or send
+/// nothing at all (every transaction of the bundle proven)? The caller then
+/// reads `txid`'s own status once.
 pub(crate) fn unnamed_success(words: &[PostBeefResult], txid: &str) -> bool {
-    words
-        .iter()
-        .any(|w| w.is_success() && !w.txid_results.iter().any(|r| r.txid == txid))
+    words.iter().any(|w| {
+        (w.is_success() || w.sent_nothing()) && !w.txid_results.iter().any(|r| r.txid == txid)
+    })
 }
 
 /// One instance's word on `txid`.

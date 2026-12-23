@@ -19,11 +19,12 @@ mod common;
 use std::sync::Arc;
 
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::script::LockingScript;
-use bsv_rs::transaction::{Beef, MockChainTracker};
+use bsv_rs::script::{LockingScript, ProtocolEra};
+use bsv_rs::transaction::{Beef, MerklePath, MockChainTracker, Transaction, TransactionOutput};
 use bsv_rs::wallet::WalletInterface;
+use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
 use bsv_wallet_toolbox_rs::services::*;
-use bsv_wallet_toolbox_rs::{StorageSqlx, Wallet, WalletStorageWriter};
+use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet, WalletStorageWriter};
 
 const PREFIX: &str = "YnVuZGxl";
 const ORIGIN: &str = "test.local";
@@ -127,4 +128,126 @@ async fn the_door_lifts_the_child_on_its_own_status() {
     assert_eq!(rows, vec!["unproven".to_string()]);
     assert_eq!(request, "unmined");
     assert!(read, "T's own status was read");
+}
+
+/// The real services in Arcade mode at `url`.
+fn arcade_services(url: String) -> Services {
+    Services::with_options(
+        Chain::Main,
+        ServicesOptions::mainnet()
+            .with_arcade(url, None)
+            .without_bananablocks(),
+    )
+    .unwrap()
+}
+
+/// A bundle of one transaction that carries its merkle path, paying `lock`:
+/// the atomic BEEF, its txid, and a tracker that knows the path's root.
+fn proven_paying(lock: LockingScript) -> (Vec<u8>, String, MockChainTracker) {
+    let mut t = Transaction::new();
+    t.inputs_mut().push(bundle::input(&"11".repeat(32), 0));
+    t.outputs_mut().push(TransactionOutput {
+        satoshis: Some(4_000),
+        locking_script: lock,
+        change: false,
+    });
+    let path = MerklePath::from_coinbase_txid(t.txid(), ProtocolEra::MAINNET_GENESIS_HEIGHT + 101);
+    let mut tracker = MockChainTracker::new(path.block_height + 10);
+    tracker.add_root(
+        path.block_height,
+        path.compute_root(None).unwrap().to_string(),
+    );
+    let mut beef = Beef::new();
+    let bump = beef.merge_bump(path);
+    beef.merge_raw_tx(t.to_binary(), Some(bump)).unwrap();
+    (beef.to_binary_atomic(t.txid()).unwrap(), t.id(), tracker)
+}
+
+/// A bundle whose every transaction carries a path sends nothing: the
+/// result says so and is no success, no broadcaster is asked, Arcade does
+/// not become the sticky provider and the memory holds no row.
+#[tokio::test]
+async fn nothing_sent_is_said_and_nothing_is_recorded() {
+    let (beef, t, _) = proven_paying(bundle::anyone_lock());
+    for mode in [PostBeefMode::PromiseAll, PostBeefMode::UntilSuccess] {
+        // No route: any request would be answered 501.
+        let server = mockito::Server::new_async().await;
+        let mut services = arcade_services(server.url());
+        services.set_post_beef_mode(mode);
+        let memory = Arc::new(InMemoryBroadcastMemory::new());
+        services.set_broadcast_memory(memory.clone());
+        let results = services
+            .post_beef(&beef, std::slice::from_ref(&t))
+            .await
+            .unwrap();
+        let rows = memory
+            .broadcast_records(None, std::slice::from_ref(&t))
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![], "{mode:?}");
+        let sticky = memory
+            .get_broadcast_pref(PREF_LAST_ACCEPTED_PROVIDER)
+            .await
+            .unwrap();
+        assert_eq!(sticky, None, "{mode:?}");
+        if mode == PostBeefMode::UntilSuccess {
+            assert_eq!(
+                results.len(),
+                1,
+                "no other broadcaster is asked: {results:?}"
+            );
+        }
+        assert_eq!(results[0].name, "ArcadeV2", "{mode:?}");
+        assert_eq!(results[0].status, "nothingSent", "{mode:?}");
+        assert!(!results[0].is_success(), "{mode:?}");
+        assert!(results[0].txid_results.is_empty(), "{mode:?}");
+        let outcome = bsv_wallet_toolbox_rs::classify_broadcast_results(&results);
+        assert!(!outcome.is_success(), "{mode:?}");
+    }
+}
+
+/// The receive door, Arcade the broadcaster, a payment whose path checks
+/// and whose proof row the store does not take yet (its block above the
+/// proof gate): counted at once, on the path's root the tracker confirmed;
+/// nothing is posted and no take is recorded.
+#[tokio::test]
+async fn a_payment_whose_proof_waits_is_counted_on_its_checked_root() {
+    let root = PrivateKey::random();
+    let sender = PrivateKey::random().public_key();
+    let key = common::derived_key(&root, &sender, PREFIX, "ZnVuZA==");
+    let (beef, t, tracker) =
+        proven_paying(LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap());
+    let mut server = mockito::Server::new_async().await;
+    let posted = server
+        .mock("POST", mockito::Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
+    let store = store("bundle-proof-waits").await;
+    store.set_chain_tracker(Arc::new(tracker)).await;
+    store
+        .set_max_acceptable_proof_height(ProtocolEra::MAINNET_GENESIS_HEIGHT)
+        .await
+        .unwrap();
+    let wallet = Wallet::new(Some(root), store, arcade_services(server.url()))
+        .await
+        .unwrap();
+    let answer = wallet
+        .internalize_action(
+            common::args(beef, common::payment(&sender, PREFIX, "ZnVuZA==")),
+            Some(ORIGIN),
+        )
+        .await;
+    assert_eq!(common::answer_word(answer, "the payment"), "accepted");
+    posted.assert_async().await;
+    let (rows, request) = words(wallet.storage(), &t).await;
+    assert_eq!(rows, vec!["unproven".to_string()]);
+    assert_eq!(request, "unmined", "the proof task asks for the proof");
+    assert_eq!(wallet.balance().await.unwrap().total, 4_000);
+    let takes = wallet
+        .storage()
+        .broadcast_records(None, std::slice::from_ref(&t))
+        .await
+        .unwrap();
+    assert!(takes.is_empty(), "{takes:?}");
 }

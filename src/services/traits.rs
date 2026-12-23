@@ -909,13 +909,17 @@ impl PostBeefDelivery {
     }
 }
 
+/// [`PostBeefResult::status`] of a post that handed nothing over: every
+/// transaction of the bundle carries its merkle path already.
+pub const POST_BEEF_NOTHING_SENT: &str = "nothingSent";
+
 /// Result of posting a BEEF transaction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostBeefResult {
     /// Provider name.
     pub name: String,
 
-    /// Overall status: "success" or "error".
+    /// Overall status: "success", "error" or [`POST_BEEF_NOTHING_SENT`].
     pub status: String,
 
     /// Results for each transaction ID.
@@ -935,6 +939,12 @@ impl PostBeefResult {
     /// Check if the post was successful.
     pub fn is_success(&self) -> bool {
         self.status == "success"
+    }
+
+    /// Did the post hand nothing over ([`POST_BEEF_NOTHING_SENT`])? Neither
+    /// an acceptance nor a refusal: no broadcaster was asked.
+    pub fn sent_nothing(&self) -> bool {
+        self.status == POST_BEEF_NOTHING_SENT
     }
 }
 
