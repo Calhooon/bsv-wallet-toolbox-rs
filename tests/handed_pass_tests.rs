@@ -10,7 +10,17 @@
 //! stays so across later opens, and an open of a store that has run the
 //! pass writes nothing (it opens under another process's held write lock).
 //!
-//! Every witness is a FILE-BACKED store in a temp dir.
+//! Every witness is a FILE-BACKED store in a temp dir. Two begin from a file
+//! another version wrote:
+//!
+//! - `stores/v0_13_10.bin`, by the published 0.13.10 (which holds the index
+//!   of `007_transactions_updated_at` and neither 006 nor 009): the wallet of
+//!   private key 7 received 4500 satoshis from private key 9, and its
+//!   broadcast memory recorded `accepted` for `aa..` and `bb..`; its SQLite
+//!   then rebuilt the file at the 512-byte page, for size alone, and set WAL
+//!   again.
+//! - `stores/sqlx_0_8_6.bin`, by this line before 009
+//!   (`store_of_sqlx_0_8_tests.rs`), with two `accepted` rows added here.
 
 #![cfg(all(feature = "sqlite", feature = "bench-support"))]
 
@@ -265,4 +275,92 @@ async fn the_abort_still_refuses_on_a_turned_row() {
         .expect_err("the abort is refused");
     assert!(refused.to_string().contains("'handed'"), "{refused}");
     close(store).await;
+}
+
+/// The txid of the payment both stored files hold.
+const HELD: &str = "f107553c73a95ee909949408cc0f975309262a792c8eb8929d99c19df49a64f3";
+
+async fn holds_007(path: &str) -> bool {
+    let mut c = raw(path).await;
+    let held = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'idx_transactions_updated_at')",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    c.close().await.unwrap();
+    held
+}
+
+/// A store with `accepted` rows for `aa..` and `bb..` and no marker opens
+/// with `make_available` alone: the rows read `handed`, the payment it held
+/// is there, `migrate` then answers 009 and changes nothing, and a later
+/// open writes nothing (it opens under another process's held write lock).
+async fn opens_with_no_manual_step(path: &str) {
+    let txids = ["aa".repeat(32), "bb".repeat(32)];
+    assert!(!marked(path).await);
+    for txid in &txids {
+        assert_eq!(words(path, txid).await, vec!["accepted"]);
+    }
+    let index = holds_007(path).await;
+
+    let store = open(path).await.unwrap();
+    assert!(marked(path).await);
+    for txid in &txids {
+        assert_eq!(words(path, txid).await, vec!["handed"]);
+    }
+    let satoshis: i64 = sqlx::query_scalar("SELECT satoshis FROM outputs WHERE txid = ?")
+        .bind(HELD)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(satoshis, 4500);
+    let version = store.migrate("handed-pass", STORAGE_KEY).await.unwrap();
+    assert_eq!(version, "009_broadcast_memory_handed");
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    close(store).await;
+    assert_eq!(
+        holds_007(path).await,
+        index,
+        "007's index is as it was found"
+    );
+
+    let mut other = raw(path).await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut other)
+        .await
+        .unwrap();
+    let again = open(path).await.expect("the second open writes nothing");
+    close(again).await;
+    sqlx::query("ROLLBACK").execute(&mut other).await.unwrap();
+    other.close().await.unwrap();
+}
+
+/// A store 0.13.10 has opened: 007's index is there, 006 and 009 are not.
+#[tokio::test]
+async fn a_store_of_0_13_10_opens_with_no_manual_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    std::fs::write(&path, include_bytes!("stores/v0_13_10.bin")).unwrap();
+    assert!(holds_007(&path).await);
+    opens_with_no_manual_step(&path).await;
+}
+
+/// A store this line made before 009: 006 has run, 007's index is absent.
+#[tokio::test]
+async fn a_store_of_this_line_before_009_opens_with_no_manual_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    std::fs::write(&path, include_bytes!("stores/sqlx_0_8_6.bin")).unwrap();
+    assert!(!holds_007(&path).await);
+    let mut c = raw(&path).await;
+    for txid in ["aa".repeat(32), "bb".repeat(32)] {
+        record(&mut c, &txid, "accepted").await;
+    }
+    c.close().await.unwrap();
+    opens_with_no_manual_step(&path).await;
 }

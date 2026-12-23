@@ -8,6 +8,13 @@ use crate::error::Result;
 /// EXISTS`, 006's one data statement finds nothing to move a second time,
 /// and 009 runs once a store behind its marker (`handed_pass`), so the
 /// whole list is idempotent on a database at any earlier schema.
+///
+/// The store keeps no record of a migration's name or number: whether one
+/// has run is read from what it leaves (the table or index is there, no row
+/// is left to move, 009's marker is present). So a store on which the
+/// stable line ran `007_transactions_updated_at`, which this list does not
+/// hold, opens as any other: its index stays, nothing here reads its
+/// absence or presence, and 006 and 009 run on it.
 pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("001_initial", include_str!("migrations/001_initial.sql")),
     (
