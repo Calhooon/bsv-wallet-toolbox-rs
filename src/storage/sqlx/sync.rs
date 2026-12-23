@@ -122,7 +122,10 @@ pub type SyncMap = HashMap<String, SyncMapEntity>;
 /// - Tracks rough size to stay under `max_rough_size`
 /// - Uses offsets to resume from previous chunk
 ///
-/// Order matters for foreign key dependencies.
+/// The rows are sent in the reference's order (`getSyncChunk.ts`), whatever
+/// order the offsets are listed in: proofs ahead of the transactions that
+/// name them, requests last, so that in a sync of several chunks a row is
+/// sent after the rows it names.
 pub async fn get_sync_chunk_internal(
     storage: &StorageSqlx,
     args: RequestSyncChunkArgs,
@@ -162,26 +165,7 @@ pub async fn get_sync_chunk_internal(
     // Process entities in dependency order
     // Each chunker processes one entity type
 
-    // 1. Output Baskets (no dependencies)
-    if state.can_add() {
-        if let Some(&offset) = offsets.get(entity_names::OUTPUT_BASKET) {
-            let baskets = fetch_baskets_for_sync(
-                storage,
-                user_id,
-                args.since,
-                offset,
-                state.remaining_items(),
-            )
-            .await?;
-            if !baskets.is_empty() {
-                let size = estimate_size(&baskets);
-                state.add_items(len_u32(baskets.len()), size);
-                chunk.output_baskets = Some(baskets);
-            }
-        }
-    }
-
-    // 2. Proven Txs (no dependencies)
+    // 1. Proven Txs (no dependencies)
     if state.can_add() {
         if let Some(&offset) = offsets.get(entity_names::PROVEN_TX) {
             let proven_txs = fetch_proven_txs_for_sync(
@@ -200,10 +184,10 @@ pub async fn get_sync_chunk_internal(
         }
     }
 
-    // 3. Proven Tx Reqs (no dependencies)
+    // 2. Output Baskets (no dependencies)
     if state.can_add() {
-        if let Some(&offset) = offsets.get(entity_names::PROVEN_TX_REQ) {
-            let reqs = fetch_proven_tx_reqs_for_sync(
+        if let Some(&offset) = offsets.get(entity_names::OUTPUT_BASKET) {
+            let baskets = fetch_baskets_for_sync(
                 storage,
                 user_id,
                 args.since,
@@ -211,10 +195,29 @@ pub async fn get_sync_chunk_internal(
                 state.remaining_items(),
             )
             .await?;
-            if !reqs.is_empty() {
-                let size = estimate_size(&reqs);
-                state.add_items(len_u32(reqs.len()), size);
-                chunk.proven_tx_reqs = Some(reqs);
+            if !baskets.is_empty() {
+                let size = estimate_size(&baskets);
+                state.add_items(len_u32(baskets.len()), size);
+                chunk.output_baskets = Some(baskets);
+            }
+        }
+    }
+
+    // 3. Output Tags (depends on user)
+    if state.can_add() {
+        if let Some(&offset) = offsets.get(entity_names::OUTPUT_TAG) {
+            let tags = fetch_output_tags_for_sync(
+                storage,
+                user_id,
+                args.since,
+                offset,
+                state.remaining_items(),
+            )
+            .await?;
+            if !tags.is_empty() {
+                let size = estimate_size(&tags);
+                state.add_items(len_u32(tags.len()), size);
+                chunk.output_tags = Some(tags);
             }
         }
     }
@@ -238,26 +241,7 @@ pub async fn get_sync_chunk_internal(
         }
     }
 
-    // 5. Output Tags (depends on user)
-    if state.can_add() {
-        if let Some(&offset) = offsets.get(entity_names::OUTPUT_TAG) {
-            let tags = fetch_output_tags_for_sync(
-                storage,
-                user_id,
-                args.since,
-                offset,
-                state.remaining_items(),
-            )
-            .await?;
-            if !tags.is_empty() {
-                let size = estimate_size(&tags);
-                state.add_items(len_u32(tags.len()), size);
-                chunk.output_tags = Some(tags);
-            }
-        }
-    }
-
-    // 6. Transactions (depends on user)
+    // 5. Transactions (depends on user)
     if state.can_add() {
         if let Some(&offset) = offsets.get(entity_names::TRANSACTION) {
             let txs = fetch_transactions_for_sync(
@@ -276,7 +260,7 @@ pub async fn get_sync_chunk_internal(
         }
     }
 
-    // 7. Outputs (depends on transactions)
+    // 6. Outputs (depends on transactions)
     if state.can_add() {
         if let Some(&offset) = offsets.get(entity_names::OUTPUT) {
             let outputs = fetch_outputs_for_sync(
@@ -295,7 +279,7 @@ pub async fn get_sync_chunk_internal(
         }
     }
 
-    // 8. Tx Label Maps (depends on transactions and labels)
+    // 7. Tx Label Maps (depends on transactions and labels)
     if state.can_add() {
         if let Some(&offset) = offsets.get(entity_names::TX_LABEL_MAP) {
             let maps = fetch_tx_label_maps_for_sync(
@@ -314,7 +298,7 @@ pub async fn get_sync_chunk_internal(
         }
     }
 
-    // 9. Output Tag Maps (depends on outputs and tags)
+    // 8. Output Tag Maps (depends on outputs and tags)
     if state.can_add() {
         if let Some(&offset) = offsets.get(entity_names::OUTPUT_TAG_MAP) {
             let maps = fetch_output_tag_maps_for_sync(
@@ -333,7 +317,7 @@ pub async fn get_sync_chunk_internal(
         }
     }
 
-    // 10. Certificates (depends on user)
+    // 9. Certificates (depends on user)
     if state.can_add() {
         if let Some(&offset) = offsets.get(entity_names::CERTIFICATE) {
             let certs = fetch_certificates_for_sync(
@@ -352,7 +336,7 @@ pub async fn get_sync_chunk_internal(
         }
     }
 
-    // 11. Certificate Fields (depends on certificates)
+    // 10. Certificate Fields (depends on certificates)
     if state.can_add() {
         if let Some(&offset) = offsets.get(entity_names::CERTIFICATE_FIELD) {
             let fields = fetch_certificate_fields_for_sync(
@@ -371,7 +355,7 @@ pub async fn get_sync_chunk_internal(
         }
     }
 
-    // 12. Commissions (depends on transactions)
+    // 11. Commissions (depends on transactions)
     if state.can_add() {
         if let Some(&offset) = offsets.get(entity_names::COMMISSION) {
             let commissions = fetch_commissions_for_sync(
@@ -386,6 +370,25 @@ pub async fn get_sync_chunk_internal(
                 let size = estimate_size(&commissions);
                 state.add_items(len_u32(commissions.len()), size);
                 chunk.commissions = Some(commissions);
+            }
+        }
+    }
+
+    // 12. Proven Tx Reqs (a request names its transactions by id: `notify`)
+    if state.can_add() {
+        if let Some(&offset) = offsets.get(entity_names::PROVEN_TX_REQ) {
+            let reqs = fetch_proven_tx_reqs_for_sync(
+                storage,
+                user_id,
+                args.since,
+                offset,
+                state.remaining_items(),
+            )
+            .await?;
+            if !reqs.is_empty() {
+                let size = estimate_size(&reqs);
+                state.add_items(len_u32(reqs.len()), size);
+                chunk.proven_tx_reqs = Some(reqs);
             }
         }
     }
@@ -817,6 +820,7 @@ async fn fetch_baskets_for_sync(
 
     Ok(baskets)
 }
+
 /// The proofs the user's transactions are linked to, and no other's.
 async fn fetch_proven_txs_for_sync(
     storage: &StorageSqlx,
