@@ -367,8 +367,8 @@ async fn a_coin_the_sender_spent_is_not_listed() {
 }
 
 /// A coin this store spent stays spent by the same transaction whatever a
-/// row that names no spender known here says; once that transaction is failed
-/// here too, a newer row that offers the coin opens it.
+/// row that names no spender known here says, and once that transaction is
+/// failed here too: the chain opens it, no row does.
 #[tokio::test]
 async fn a_held_spender_is_not_cleared() {
     for (spender, day, spendable, spent_by, want) in [
@@ -377,7 +377,7 @@ async fn a_held_spender_is_not_cleared() {
         ("unproven", 30, true, None, (false, Some("mine"))),
         ("unproven", -5, false, Some(999), (false, Some("mine"))),
         ("failed", 30, false, None, (false, Some("mine"))),
-        ("failed", 30, true, None, (true, None)),
+        ("failed", 30, true, None, (false, Some("mine"))),
         ("failed", -5, true, None, (false, Some("mine"))),
     ] {
         let (s, u) = alices(DST).await;
@@ -677,7 +677,9 @@ async fn a_release_older_than_the_coins_row_returns_it_on_the_chains_word() {
         sync(&a, &b).await;
         assert_eq!(listed(&b, ub).await, 0, "the older spend closes it, {case}");
         sync(&c, &a).await;
-        assert_eq!(listed(&a, ua).await, 1, "A's row is C's, {case}");
+        assert_eq!(listed(&a, ua).await, 0, "the chain's to open, {case}");
+        monitor_pass(&a, true).await;
+        assert_eq!(listed(&a, ua).await, 1, "{case}");
         let senders = if from_a_first { [&a, &c] } else { [&c, &a] };
         for _ in 0..2 {
             for sender in senders {
@@ -697,8 +699,8 @@ async fn a_release_older_than_the_coins_row_returns_it_on_the_chains_word() {
 }
 
 /// B internalizes a coin again between A's release of it and the sync that
-/// brings the release: the coin's row is newer than any of A's, and the
-/// chain returns it.
+/// brings the release, or does not: the sync opens the coin in neither case,
+/// and the chain returns it.
 #[tokio::test]
 async fn a_coin_internalized_again_returns_on_the_chains_word() {
     const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
@@ -761,12 +763,34 @@ async fn a_coin_internalized_again_returns_on_the_chains_word() {
         for _ in 0..3 {
             sync().await;
         }
-        // Not internalized again, A's release is the newer row and opens it.
-        assert_eq!(coins(b.storage()).await[0].0, !repeat, "repeat {repeat}");
-        assert_eq!(queued(b.storage()).await, i64::from(repeat));
+        // Older than A's release or newer, the coin's row waits for the chain.
+        assert_eq!(coins(b.storage()).await, spent, "repeat {repeat}");
+        assert_eq!(queued(b.storage()).await, 1, "repeat {repeat}");
         monitor_pass(b.storage(), true).await;
         assert_eq!(coins(b.storage()).await, [(true, None)], "repeat {repeat}");
     }
+}
+
+/// A backup that waits for the chain to return a coin sends its own closed
+/// row back to the active store, which released the coin: it stays open there.
+#[tokio::test]
+async fn a_backup_that_waits_for_the_chain_closes_nothing_at_its_source() {
+    let (a, ua) = alices(SRC).await;
+    let (b, ub) = alices(DST).await;
+    funded_by(&a, ua, &[1]).await;
+    let x = unsigned_action(&a, ua, 500, false).await;
+    sync(&a, &b).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    abort(&a, ua, &x).await;
+    sync(&a, &b).await;
+    assert_eq!(coin_of(&b, 1).await, (false, Some(x)));
+    for _ in 0..2 {
+        sync(&b, &a).await;
+        assert_eq!(coin_of(&a, 1).await, (true, None));
+    }
+    monitor_pass(&b, true).await;
+    assert_eq!(coin_of(&b, 1).await, (true, None));
+    assert_eq!((listed(&a, ua).await, listed(&b, ub).await), (1, 1));
 }
 
 /// How many coins are queued for the locked-input re-check.
@@ -937,6 +961,9 @@ async fn live_spend(s: &StorageSqlx, u: i64, reference: &str, status: &str, day:
 /// from C: at every step the coin stays closed under that one, is not queued
 /// for the re-check, and a pass of the monitor does not list it, whatever the
 /// provider answers.
+///
+/// Two stores both made transactions on one coin: outside what the sync
+/// promises (`sync_spends.rs`). What it does there: it opens nothing.
 async fn a_sync_leaves_the_live_spender(three_stores: bool, status: &str) {
     const LIVE: &str = "bGl2ZQ==";
     const X: &str = "c3BlbmQ=";
@@ -1003,9 +1030,12 @@ async fn an_unproven_spend_of_a_third_store_stays_the_coins() {
 }
 
 /// B hears X, A's spend of the coin, then L, C's spend of it, then A's release
-/// of X. L still spends the coin: with its bytes held the coin follows it;
-/// `unsigned`, the coin stays closed and the re-check leaves it so while L
-/// lives. Once L has failed it comes back.
+/// of X. The sync opens nothing: the coin stays closed under X, `failed`, and
+/// is queued once. The re-check leaves it so while L lives, and returns it on
+/// an unspent word once L has failed.
+///
+/// Two stores both made transactions on one coin: outside what the sync
+/// promises (`sync_spends.rs`). The chain's word decides.
 #[tokio::test]
 async fn a_release_opens_no_coin_a_second_live_transaction_spends() {
     const LIVE: &str = "bGl2ZQ==";
@@ -1034,12 +1064,11 @@ async fn a_release_opens_no_coin_a_second_live_transaction_spends() {
             a.abort_action(&AuthId::with_user_id(ALICE, ua), abort)
                 .await
                 .unwrap();
-            let follows = if status == "unsigned" { X } else { LIVE };
-            let held = [(false, Some(follows.to_string()))];
+            let held = [(false, Some(X.to_string()))];
             for _ in 0..2 {
                 sync(&a, &b).await;
                 assert_eq!(coins(&b).await, held, "{case}");
-                assert_eq!(queued(&b).await, i64::from(follows == X), "{case}");
+                assert_eq!(queued(&b).await, 1, "{case}");
                 monitor_pass(&b, unspent).await;
                 assert_eq!(coins(&b).await, held, "after a pass, {case}");
                 assert_eq!(listed(&b, ub).await, 0, "{case}");
@@ -1065,6 +1094,10 @@ async fn a_release_opens_no_coin_a_second_live_transaction_spends() {
 /// names the sender's own spender (live or `failed` here), one not sent yet,
 /// or none, and offers the coin or not. A named one that arrives later, live
 /// or `failed`, does not take it either.
+///
+/// Two stores both made transactions on one coin: outside what the sync
+/// promises (`sync_spends.rs`). What it does there: it leaves the coin to
+/// this store's own transaction.
 #[tokio::test]
 async fn no_row_changes_a_coin_a_live_transaction_holds() {
     let held = [(false, Some("live".to_string()))];

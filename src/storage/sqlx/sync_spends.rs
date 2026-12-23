@@ -1,25 +1,26 @@
-//! A spent coin stays spent across a sync (#839): what a synced output row
-//! does to a held coin's spender, and the coins that wait for one.
+//! What a sync does with a coin's spending (#839).
 //!
-//! A coin the sender holds closed (not spendable) may come before the
-//! transaction that spends it, or from a sender that names no spender. It is
-//! stored closed and AWAITS its spender: the sync's stored map keeps it
-//! ([`Waits`]), the spender is set when it arrives, by its
-//! id ([`settle_named`]) or by the coin its bytes spend, asked once a chunk's
-//! rows are in ([`settle_spends`]) and at the end of a run
-//! ([`settle_waiting`]), and until then nothing here that opens a transaction's own
-//! outputs opens it ([`awaited_outputs`]).
+//! WHAT THE SYNC PROMISES. One store of a user writes at a time, the
+//! manager's active store; the others are backups that only receive, and a
+//! store takes over by `set_active`, or by a pull from a backup. In such a
+//! history a sync keeps a backup whole and never opens a coin on a guess. Two
+//! stores of one user that both made transactions on the same coins at the
+//! same time are outside that promise: there the network settles which
+//! transaction lives, and no sync does.
 //!
-//! A coin whose spender is not `failed` here keeps it, whatever a row says or
-//! names: which of two spends lives, the network and the status review settle.
-//! One a row lets go of stays closed while another transaction held here
-//! spends it, or may ([`settle_let_go`]).
-//!
-//! Where a row's date cannot say whether a coin is free, the chain does: a
-//! coin whose spender is `failed` here opens for a sender's row newer than
-//! this store's, and for no other row. One a sync leaves closed is queued for
-//! the locked-input re-check (`locked_inputs`), which returns it on a
-//! provider's unspent word; one found spent there by proof stays closed.
+//! - A coin whose spender is not `failed` here keeps it, whatever a row says
+//!   or names.
+//! - A coin whose spender is `failed` here is opened by no row. It stays
+//!   closed, and the end of the run queues it for the locked-input re-check
+//!   (`locked_inputs`), which returns it on a provider's unspent word.
+//! - A coin the sender holds closed (not spendable) may come before the
+//!   transaction that spends it, or from a sender that names no spender. It is
+//!   stored closed and AWAITS its spender: the sync's stored map keeps it
+//!   ([`Waits`]), the spender is set when it arrives, by its id
+//!   ([`settle_named`]) or by the coin its bytes spend, asked once a chunk's
+//!   rows are in ([`settle_spends`]) and at the end of a run
+//!   ([`settle_waiting`]), and until then nothing here that opens a
+//!   transaction's own outputs opens it ([`awaited_outputs`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -76,8 +77,6 @@ impl Waits {
 pub(super) struct Merged {
     pub(super) spendable: bool,
     pub(super) spent_by: Option<i64>,
-    /// The `failed` spender that held the coin the row opens.
-    pub(super) let_go: Option<i64>,
     awaits: Awaits,
 }
 
@@ -96,9 +95,10 @@ enum Awaits {
 /// `held` this store's row where it has one.
 ///
 /// A coin spent here stays closed under its own spender, whatever the row
-/// says, until that one is `failed`. A row that names no spender known here
-/// never clears a held one; a coin whose spender the sender names is closed,
-/// by an older row too, unless this store holds that spender `failed`.
+/// says. One whose spender is `failed` stays closed too: the re-check opens
+/// it, no row does. A row that names no spender known here never clears a held
+/// one; a coin whose spender the sender names is closed, by an older row too,
+/// unless this store holds that spender `failed`.
 pub(super) fn merged(held: Option<Held>, newer: bool, spendable: bool, named: Named) -> Merged {
     let was = held.unwrap_or(Held {
         spendable: false,
@@ -108,7 +108,6 @@ pub(super) fn merged(held: Option<Held>, newer: bool, spendable: bool, named: Na
     let of = |spendable, spent_by, awaits| Merged {
         spendable,
         spent_by,
-        let_go: was.spent_by.filter(|_| spendable && !was.spendable),
         awaits,
     };
     if was.spent {
@@ -119,6 +118,8 @@ pub(super) fn merged(held: Option<Held>, newer: bool, spendable: bool, named: Na
         };
         return of(false, was.spent_by, awaits);
     }
+    // Closed by a `failed` transaction: the chain's to open.
+    let spendable = spendable && (was.spendable || was.spent_by.is_none());
     match named {
         Named::Here { id, .. } if newer => of(spendable, Some(id), Awaits::Nothing),
         Named::Here { id, failed: false } if !spendable => of(false, Some(id), Awaits::Nothing),
@@ -231,69 +232,17 @@ pub(super) async fn settle_spends(
     Ok(())
 }
 
-/// The coins a chunk's rows opened, each with the `failed` spender it was let
-/// go by (`let_go`), asked once the chunk's rows are in: one that another
-/// transaction held here spends by its bytes is spent by that. Where the store
-/// holds a live action with no bytes, which may spend any of them whatever
-/// other coin names it, each stays closed as it was, for the re-check to ask.
-pub(super) async fn settle_let_go(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-    let_go: &[(i64, i64)],
-    waits: &mut Waits,
-) -> Result<()> {
-    if let_go.is_empty() {
-        return Ok(());
-    }
-    let coins: Vec<i64> = let_go.iter().map(|(output, _)| *output).collect();
-    settle_held(&mut *conn, user_id, &coins, waits).await?;
-    let unknown: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM transactions t \
-             LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
-             WHERE t.user_id = ? AND t.is_outgoing = 1 \
-               AND t.status NOT IN ('failed', 'completed') \
-               AND COALESCE(NULLIF(t.raw_tx, X''), NULLIF(p.raw_tx, X'')) IS NULL)",
-    )
-    .bind(user_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if unknown {
-        for (output, spender) in let_go {
-            sqlx::query(
-                "UPDATE outputs SET spendable = 0, spent_by = ? \
-                 WHERE output_id = ? AND spendable = 1",
-            )
-            .bind(spender)
-            .bind(output)
-            .execute(&mut *conn)
-            .await?;
-        }
-    }
-    Ok(())
-}
-
 /// The end of a run: a coin that still awaits its spender takes the
 /// transaction held here whose bytes spend it, whichever chunk or sync
-/// brought that.
+/// brought that. One pass over the user's transactions, only where there is a
+/// coin to ask of.
 pub(super) async fn settle_waiting(
     conn: &mut SqliteConnection,
     user_id: i64,
     waits: &mut Waits,
 ) -> Result<()> {
-    let coins: Vec<i64> = waits.awaited.keys().copied().collect();
-    settle_held(conn, user_id, &coins, waits).await
-}
-
-/// Each of `coins` with no spender that is not `failed` takes the transaction
-/// held here whose bytes spend it. One pass over the user's transactions, only
-/// where there is a coin to ask of.
-async fn settle_held(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-    coins: &[i64],
-    waits: &mut Waits,
-) -> Result<()> {
     const PAGE: i64 = 500;
+    let coins: Vec<i64> = waits.awaited.keys().copied().collect();
     if coins.is_empty() {
         return Ok(());
     }
@@ -303,7 +252,7 @@ async fn settle_held(
          WHERE o.output_id IN (SELECT value FROM json_each(?)) \
            AND o.user_id = ? AND t.txid IS NOT NULL",
     )
-    .bind(serde_json::to_string(coins)?)
+    .bind(serde_json::to_string(&coins)?)
     .bind(user_id)
     .fetch_all(&mut *conn)
     .await?;
