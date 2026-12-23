@@ -276,7 +276,8 @@ async fn every_door(
         is_delayed: true,
         reference: Some("bob-unsigned".to_string()),
         txid: Some("ab".repeat(32)),
-        raw_tx: Some(vec![1]),
+        // One whole transaction, whose txid is not the one named.
+        raw_tx: Some(vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         send_with: vec![],
     };
     out.push((

@@ -838,3 +838,6 @@ async fn a_coin_a_proven_competitor_spent_is_lost_whatever_an_explorer_says() {
         "nothing left to re-check"
     );
 }
+
+#[path = "whole_transaction_tests.rs"]
+mod whole_transaction_tests;
