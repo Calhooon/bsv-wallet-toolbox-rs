@@ -9,7 +9,7 @@
 //! proof delivery and double-spend notifications.
 
 use crate::services::providers::http_client::{self, AnswerRead, Client};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -270,15 +270,7 @@ impl Arc {
             headers.insert("X-WaitFor", value("wait-for status", &wait_for)?);
         }
 
-        for (key, value) in config.headers.into_iter().flatten() {
-            if let (Ok(name), Ok(value)) = (
-                HeaderName::try_from(key.as_str()),
-                HeaderValue::from_str(&value),
-            ) {
-                headers.insert(name, value);
-            }
-        }
-
+        http_client::add_configured_headers(&mut headers, name, config.headers.as_ref())?;
         Ok(headers)
     }
 
@@ -1823,6 +1815,37 @@ mod tests {
                 "{field}"
             );
         }
+        // An extra header, by its name; a name that is not one, by neither.
+        let extra = |name: &str, value: &str| {
+            let config = ArcConfig {
+                headers: Some(HashMap::from([(name.to_string(), value.to_string())])),
+                ..Default::default()
+            };
+            Arc::new("https://arc.example", Some(config), None)
+        };
+        for (name, value, told) in [
+            (
+                "X-Extra",
+                "value-7f\n",
+                "the configured extra header x-extra ",
+            ),
+            (
+                "X Extra-7f",
+                "value-7f",
+                "the name of a configured extra header ",
+            ),
+        ] {
+            match extra(name, value).map(|_| ()) {
+                Err(Error::InvalidArgument(why)) => {
+                    assert!(why.contains(told), "{why}");
+                    assert!(!why.contains("7f"), "the value is printed: {why}");
+                }
+                other => panic!("{name:?}: {other:?}"),
+            }
+        }
+        let built = extra("X-Extra", "value-7f").unwrap();
+        assert_eq!(built.headers["x-extra"], "value-7f");
+
         // An empty key is no key.
         let arc = Arc::new(
             "https://arc.example",

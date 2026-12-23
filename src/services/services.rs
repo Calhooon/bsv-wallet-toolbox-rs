@@ -18,7 +18,7 @@ use crate::services::broadcast_memory::{
     PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
     PROVIDER_WHATSONCHAIN,
 };
-use crate::services::providers::http_client::AnswerRead;
+use crate::services::providers::http_client::{configured_header, AnswerRead};
 #[cfg(feature = "break-glass-script-history")]
 use crate::services::traits::GetScriptHashHistoryResult;
 use crate::services::traits::{merkle_path_note, PostBeefDelivery, NOTE_REFUTED};
@@ -724,6 +724,9 @@ impl Services {
 
         // Create BHS provider if URL is configured
         let bhs = if let Some(ref bhs_url) = options.bhs_url {
+            if let Some(ref key) = options.bhs_api_key {
+                configured_header("BHS", "API key", key)?;
+            }
             let bhs_config = BhsConfig {
                 url: bhs_url.clone(),
                 api_key: options.bhs_api_key.clone(),
@@ -4915,5 +4918,27 @@ mod lock_tests {
             .await
             .unwrap();
         assert_eq!(memory.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod configured_header_tests {
+    use super::*;
+
+    #[test]
+    fn a_header_service_key_no_header_can_carry_is_refused_when_services_are_built() {
+        let build = |key: &str| {
+            let options =
+                ServicesOptions::mainnet().with_bhs("https://bhs.example", Some(key.to_string()));
+            Services::with_options(Chain::Main, options).map(|_| ())
+        };
+        match build("key-7f\n") {
+            Err(Error::InvalidArgument(why)) => {
+                assert!(why.contains("BHS: the configured API key "), "{why}");
+                assert!(!why.contains("7f"), "the value is printed: {why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        build("key-7f").unwrap();
     }
 }
