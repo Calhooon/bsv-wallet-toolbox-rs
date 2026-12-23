@@ -986,7 +986,8 @@ async fn fetch_proven_txs_for_sync(
     Ok(proven_txs)
 }
 
-/// The requests of the user's transactions, and no other's.
+/// The requests of the user's transactions, and no other's; each `notify`
+/// names that user's transactions alone, as at the door (`notify_of`).
 async fn fetch_proven_tx_reqs_for_sync(
     storage: &StorageSqlx,
     user_id: i64,
@@ -997,7 +998,9 @@ async fn fetch_proven_tx_reqs_for_sync(
     let mut sql = String::from(
         r#"
         SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history, notified,
-               notify, batch, raw_tx, input_beef, created_at, updated_at
+               notify, batch, raw_tx, input_beef, created_at, updated_at,
+               (SELECT json_group_array(t.transaction_id) FROM transactions t
+                WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?) AS held
         FROM proven_tx_reqs
         WHERE txid IN (SELECT txid FROM transactions WHERE user_id = ?)
         "#,
@@ -1009,7 +1012,9 @@ async fn fetch_proven_tx_reqs_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1017,32 +1022,31 @@ async fn fetch_proven_tx_reqs_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let reqs = rows
-        .iter()
+    rows.iter()
         .map(|row| {
             let status_str: String = row.get("status");
             let status = super::request_words::read(&status_str);
             let notified_val: i32 = row.get("notified");
 
-            TableProvenTxReq {
+            let notify: String = row.try_get("notify").unwrap_or_default();
+
+            Ok(TableProvenTxReq {
                 proven_tx_req_id: row.get("proven_tx_req_id"),
                 txid: row.get("txid"),
                 status,
                 attempts: row.get("attempts"),
                 history: row.get("history"),
                 notified: notified_val != 0,
-                notify: row.try_get::<String, _>("notify").unwrap_or_default(),
+                notify: super::storage_sqlx::notify_of(&notify, row.get("held"))?,
                 raw_tx: row.try_get("raw_tx").ok().flatten(),
                 input_beef: row.try_get("input_beef").ok().flatten(),
                 proven_tx_id: row.get("proven_tx_id"),
                 batch: row.try_get("batch").ok(),
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
-            }
+            })
         })
-        .collect();
-
-    Ok(reqs)
+        .collect()
 }
 
 async fn fetch_tx_labels_for_sync(
