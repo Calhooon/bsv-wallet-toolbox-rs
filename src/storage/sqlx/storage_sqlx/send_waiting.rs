@@ -199,13 +199,18 @@ impl StorageSqlx {
                 "nextReaskMinutes": next,
             }),
         );
-        sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
+        // A word another write set since the read above stands, as at the
+        // loop's own hint.
+        let written = sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending', 'unprocessed')")
             .bind(attempts)
             .bind(history)
             .bind(now)
             .bind(proven_tx_req_id)
             .execute(&mut *self.writer_conn().await?)
             .await?;
+        if written.rows_affected() == 0 {
+            return Ok(());
+        }
         self.queue_competitors(txid, competitors).await?;
         Ok(())
     }

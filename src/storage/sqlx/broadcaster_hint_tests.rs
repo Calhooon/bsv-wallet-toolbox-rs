@@ -481,3 +481,45 @@ async fn an_arcade_double_spend_or_rejected_event_is_a_hint() {
         assert_eq!(queued(&s, &a.txid).await, expected, "{status}");
     }
 }
+
+/// The immediate post's hint beside a word another write sets after the
+/// hint read the request and before it writes: the word stands, and nothing
+/// of the hint is written. With the word unmoved the hint is written.
+#[tokio::test]
+async fn an_immediate_hint_leaves_a_word_set_after_its_read() {
+    for word in ["unmined", "completed", "invalid", "doubleSpend", "sending"] {
+        let s = storage().await;
+        let ours = seed_announced(&s).await;
+        // The writer is held, so the hint reads the request and then waits.
+        let mut held = s.write_tx().await.unwrap();
+        let hint = s.record_immediate_broadcast_hint(
+            &ours.txid,
+            "serviceError",
+            serde_json::json!([]),
+            &[],
+        );
+        let moved = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            sqlx::query("UPDATE proven_tx_reqs SET status = ? WHERE txid = ?")
+                .bind(word)
+                .bind(&ours.txid)
+                .execute(&mut *held)
+                .await
+                .unwrap();
+            super::storage_sqlx::commit(held).await.unwrap();
+        };
+        let (hinted, ()) = tokio::join!(hint, moved);
+        hinted.unwrap();
+        let (status, attempts, history): (String, i64, String) =
+            sqlx::query_as("SELECT status, attempts, history FROM proven_tx_reqs WHERE txid = ?")
+                .bind(&ours.txid)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+        let waiting = word == "sending";
+        assert_eq!(status, if waiting { "unsent" } else { word });
+        assert_eq!(attempts, i64::from(waiting), "{word}");
+        let noted = history.contains("immediateBroadcastHint");
+        assert_eq!(noted, waiting, "{word}: {history}");
+    }
+}
