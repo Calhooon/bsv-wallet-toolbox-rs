@@ -1338,10 +1338,10 @@ pub trait MonitorStorage: WalletStorageProvider {
     ///    a false-fail and is recovered: req → 'unmined' (attempts 0, so
     ///    `synchronize_transaction_statuses` completes it with a proof),
     ///    tx → 'unproven', outputs re-validated via is_utxo, consumed
-    ///    inputs re-marked spent. Without this sweep no code path ever
-    ///    writes 'unfail' and phase 2 is unreachable.
-    /// 2. **Explicit 'unfail' requests (consumer)**: reqs manually set to
-    ///    'unfail' are checked for a merkle path; found → same recovery;
+    ///    inputs re-marked spent.
+    /// 2. **Explicit 'unfail' requests (consumer)**: reqs set to 'unfail',
+    ///    by hand or beside a refuted proof of a failed transaction, are
+    ///    checked for a merkle path; found → same recovery;
     ///    positive no-proof answer → back to 'invalid' (the canary keeps
     ///    watching it); provider error → held at 'unfail' (an outage must
     ///    not terminalize a recovery request).

@@ -1,17 +1,16 @@
-//! A REFUTED PROOF BESIDE A `failed` ROW OF THE WALLET'S OWN RECOVERS
-//! TOWARD CAUTION (the keeper's reading 26 of section 30).
+//! A REFUTED PROOF BESIDE A `failed` ROW OF THE WALLET'S OWN IS NO EVIDENCE
+//! THAT THE TRANSACTION LIVES (#913).
 //!
 //! The state: a request reading `completed` beside a proof this store has
 //! not checked, and the wallet's own `failed` outgoing row of that txid.
-//! The tracker refutes the proof's root, and the demotion leaves the
-//! request `unmined`: the store's word for "the network may hold it". In
-//! the demotion's own write the `failed` row is read by its state, as a
-//! take reads it:
+//! The tracker refutes the proof's root. The row stays `failed`, its own
+//! outputs closed; in the demotion's own write it is read by its state, as
+//! a take reads it, for the word of its request:
 //!
-//! - released (with the abort's mark or with none): recovered by the one
-//!   recovery: the row `unproven`, each free input marked spent by it
-//!   again, its own outputs opened, the cause `recoveredOnRefutedProof` on the
-//!   request's history, the request `unmined`;
+//! - released (with the abort's mark or with none): every input where it
+//!   was, the request `unfail`, the unfail task's to ask a provider about,
+//!   the cause on its history; beside another user's live row the request
+//!   stays that row's, `unmined`;
 //! - an input still locked by it (all of them, or some), or spent
 //!   meanwhile by another action that is not `failed`: it stays ended,
 //!   every free input of it marked spent by it again, the request at the
@@ -19,9 +18,6 @@
 //!   asking;
 //! - evidence on record (a `spent-proven` check on one of its inputs): not
 //!   recovered, the request `invalid`, a `refutedProofNotRecovered` note.
-//!
-//! After the demotion no cell reads a request asking for a proof beside a
-//! `failed` row with a free input.
 //!
 //! The matrix: the row's six states by another user's live row of the txid
 //! (a held receipt, `sending`) present or not, through the status review's
@@ -190,22 +186,25 @@ fn pairs(a: (bool, &str), b: (bool, &str)) -> Vec<(bool, String)> {
 /// The cell's rule; `None` when it holds, else what is wrong.
 fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option<String> {
     let name = format!("{cause:?} other_live={other_live}");
-    if got.half() {
+    // A request asking beside a `failed` row with a free input is another
+    // user's live row's alone.
+    if got.half() && !other_live {
         return Some(format!(
             "{name}: a request asking beside a failed row with a free input: {got:?}"
         ));
     }
-    let recovered = history.contains("recoveredOnRefutedProof");
-    let not_recovered = history.contains("refutedProofNotRecovered");
+    let asked = history.contains("askedOfTheUnfailTask");
+    let not_recovered = history.contains(r#""why":"evidenceOnRecord""#);
     let own = pairs((false, "own"), (false, "own"));
     let ok = match cause {
         Cause::AbortFree | Cause::Unmarked => {
-            got.row.as_deref() == Some("unproven")
-                && got.request.as_deref() == Some("unmined")
-                && got.inputs == own
-                && got.own_output_spendable == Some(true)
-                && got.balance == 500
-                && recovered
+            let word = if other_live { "unmined" } else { "unfail" };
+            got.row.as_deref() == Some("failed")
+                && got.request.as_deref() == Some(word)
+                && got.inputs == pairs((true, "none"), (true, "none"))
+                && got.own_output_spendable == Some(false)
+                && got.balance == 2000
+                && asked != other_live
         }
         Cause::AbortSpentByOther => {
             let word = if other_live { "unmined" } else { "invalid" };
@@ -214,7 +213,7 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
                 && got.inputs == pairs((false, "other"), (false, "own"))
                 && got.own_output_spendable == Some(false)
                 && got.balance == 0
-                && !recovered
+                && !asked
         }
         Cause::Mixed | Cause::Refusal => {
             let word = if other_live { "unmined" } else { "invalid" };
@@ -223,14 +222,14 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
                 && got.inputs == own
                 && got.own_output_spendable == Some(false)
                 && got.balance == 0
-                && !recovered
+                && !asked
         }
         Cause::Evidence => {
             got.row.as_deref() == Some("failed")
                 && got.request.as_deref() == Some("invalid")
                 && got.inputs == pairs((true, "none"), (true, "none"))
                 && got.own_output_spendable == Some(false)
-                && !recovered
+                && !asked
                 && not_recovered
         }
         _ => false,
@@ -239,7 +238,7 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
 }
 
 #[tokio::test]
-async fn a_refuted_proof_beside_a_failed_row_recovers_toward_caution() {
+async fn a_refuted_proof_beside_a_failed_row_leaves_it_failed() {
     let mut wrong = Vec::new();
     println!("| state | other user's live row | row | request | inputs | own output | balance | other row |");
     println!("|---|---|---|---|---|---|---|---|");
@@ -270,7 +269,7 @@ async fn a_refuted_proof_beside_a_failed_row_recovers_toward_caution() {
                     "{cause:?} other_live={other_live}: the next pass moved {next:?}"
                 ));
             }
-            if next.half() {
+            if next.half() && !other_live {
                 wrong.push(format!(
                     "{cause:?} other_live={other_live}: half after the next pass"
                 ));
@@ -282,7 +281,7 @@ async fn a_refuted_proof_beside_a_failed_row_recovers_toward_caution() {
 
 /// The demotion called by txid meets the same pair and writes the same.
 #[tokio::test]
-async fn the_demotion_by_txid_recovers_the_same_pair() {
+async fn the_demotion_by_txid_writes_the_same() {
     for cause in [Cause::AbortFree, Cause::Refusal] {
         let cell = pair(cause, false, false).await;
         refute(&cell, Door::Demote).await;
@@ -291,24 +290,6 @@ async fn the_demotion_by_txid_recovers_the_same_pair() {
         println!("{cause:?} by txid: {got:?}");
         assert_eq!(judge(cause, false, &got, &history), None);
     }
-}
-
-/// A recovered row's request is asked for its proof and no count ends it:
-/// past the proof task's attempt limit it still reads `unmined` beside the
-/// `unproven` row with its inputs marked.
-#[tokio::test]
-async fn a_row_recovered_on_a_refuted_proof_is_not_ended_by_the_count() {
-    let cell = pair(Cause::AbortFree, false, false).await;
-    refute(&cell, Door::Review).await;
-    sqlx::query("UPDATE proven_tx_reqs SET attempts = 100000 WHERE txid = ?")
-        .bind(&cell.f.txid)
-        .execute(cell.f.store.writer())
-        .await
-        .unwrap();
-    MonitorStorage::review_status(&cell.f.store).await.unwrap();
-    let got = read(&cell.f, false).await;
-    let history = history(&cell.f).await;
-    assert_eq!(judge(Cause::AbortFree, false, &got, &history), None);
 }
 
 /// A HELD RECEIPT STAYS HELD: another user's received row of the txid that
@@ -330,8 +311,8 @@ async fn the_demotion_leaves_a_held_receipt_held() {
         .unwrap();
         println!("{door:?}: the held receipt reads {word} link {link:?}");
         assert_eq!((word.as_str(), link), ("sending", None), "{door:?}");
-        // The sender's own row is recovered beside it.
+        // The sender's own row stays ended beside it.
         let got = read(&cell.f, false).await;
-        assert_eq!(got.row.as_deref(), Some("unproven"), "{got:?}");
+        assert_eq!(got.row.as_deref(), Some("failed"), "{got:?}");
     }
 }

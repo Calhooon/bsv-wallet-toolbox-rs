@@ -495,9 +495,6 @@ pub(crate) enum RecoveryCause<'a> {
     /// own outputs stay closed in this write, and the task opens each one a
     /// provider answers unspent (`storage_sqlx/unfail.rs`).
     Unfail(&'a [(&'a str, &'a str)]),
-    /// A request that read `completed` beside a proof the tracker refutes
-    /// (`refuted_recovery`).
-    RefutedProof,
 }
 
 impl<'a> RecoveryCause<'a> {
@@ -512,15 +509,14 @@ impl<'a> RecoveryCause<'a> {
                 },
                 takers.iter().map(|(p, _)| *p).collect(),
             ),
-            Self::RefutedProof => ("recoveredOnRefutedProof", Vec::new()),
         }
     }
 }
 
 /// THE RECOVERY OF A ROW RELEASED ON NO EVIDENCE, on the caller's write
 /// (see the module): every `failed` outgoing row of `txid` in
-/// [`FailedState::Released`] is recovered. Two callers: the take's write
-/// and the demotion of a refuted proof. Returns the rows recovered.
+/// [`FailedState::Released`] is recovered. One caller: the take's write.
+/// Returns the rows recovered.
 pub(crate) async fn recover_released_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -555,11 +551,7 @@ pub(crate) async fn recover_released_on(
             Vec::new()
         };
         let given_up = release_given_up_spends_on(conn, transaction_id, opens, now).await?;
-        let of = match cause {
-            RecoveryCause::Take(_) | RecoveryCause::Unfail(_) => CoinsOf::AllBut(&evidence),
-            RecoveryCause::RefutedProof => CoinsOf::Only(&[transaction_id]),
-        };
-        remark_inputs_spent_on(conn, txid, of, now).await?;
+        remark_inputs_spent_on(conn, txid, CoinsOf::AllBut(&evidence), now).await?;
         let holders = queue_holders_on(conn, txid, was_marked, now).await?;
         let (what, takers) = cause.named(was_marked);
         note_request_on(
@@ -641,9 +633,9 @@ pub(crate) enum CoinsOf<'a> {
 /// recorded) becomes unspendable (the outpoint is consumed), `spent_by` the
 /// row owner's own transaction row for `txid` where one exists, for the
 /// owners `of` names. A row another transaction spends is never taken
-/// from it. The outpoints are read from the store's own copy of the
-/// transaction that hashes to `txid` ([`held_transaction_on`]); without
-/// one nothing is marked. Returns whether such a copy was held.
+/// from it. The outpoints are read from the store's own
+/// copy of the transaction that hashes to `txid` ([`held_transaction_on`]);
+/// without one nothing is marked. Returns whether such a copy was held.
 pub(crate) async fn remark_inputs_spent_on(
     conn: &mut SqliteConnection,
     txid: &str,
