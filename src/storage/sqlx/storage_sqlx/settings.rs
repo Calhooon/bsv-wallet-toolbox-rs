@@ -94,8 +94,8 @@ impl StorageSqlx {
         let settings = self.read_settings().await?;
 
         if let Some(settings) = settings {
-            // A store a later build has shut to this one is read as it is.
-            if writer_floor::is_above_this_build(&self.reader).await? {
+            // A store above this build is read as it is.
+            if writer_floor::heed(&self.writer).await? {
                 self.cache_settings(&settings)?;
                 return Ok(settings);
             }
@@ -127,8 +127,8 @@ impl StorageSqlx {
         storage_name: &str,
         storage_identity_key: &str,
     ) -> Result<String> {
-        // It rewrites the settings row: a write, refused as every other is.
-        if writer_floor::is_above_this_build(&self.reader).await? {
+        // Ahead of every migration, whose words for a refused write differ.
+        if writer_floor::heed(&self.writer).await? {
             return Err(writer_floor::refusal());
         }
 
@@ -165,17 +165,8 @@ impl StorageSqlx {
     }
 
     pub(super) async fn destroy_impl(&self) -> Result<()> {
-        if writer_floor::is_above_this_build(&self.reader).await? {
-            return Err(writer_floor::refusal());
-        }
-
         // Drop all tables in reverse dependency order
         let tables = [
-            "tx_inputs",
-            "spenders",
-            "action_relations",
-            "output_marks",
-            "action_records",
             "broadcast_seen",
             "broadcast_prefs",
             "sync_states",
@@ -196,7 +187,10 @@ impl StorageSqlx {
             "settings",
         ];
 
-        for table in tables {
+        for table in crate::storage::sqlx::recovery_records::RECOVERY_TABLES
+            .into_iter()
+            .chain(tables)
+        {
             let sql = format!("DROP TABLE IF EXISTS {}", table);
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .execute(&mut *self.writer_conn().await?)

@@ -1,7 +1,6 @@
 //! Migration 010: the tables a wallet needs to get going again by itself
-//! (`migrations/010_recovery_records.sql`), and the writer floor
-//! (`writer_floor`), in one write. This version neither reads nor writes
-//! the tables.
+//! (`migrations/010_recovery_records.sql`) and the floor's stamp
+//! (`writer_floor`), in one write.
 
 use sqlx::{Pool, Sqlite};
 
@@ -16,24 +15,26 @@ pub(crate) const MIGRATION_010_RECOVERY_RECORDS_SQL: &str =
 /// Name of migration 010, as `StorageSqlx::migrate` reports it.
 pub(crate) const MIGRATION_010_RECOVERY_RECORDS_NAME: &str = "010_recovery_records";
 
-/// The tables migration 010 makes.
-pub(crate) const RECOVERY_TABLES: [&str; 5] = [
+/// The tables migration 010 makes, the floor's last.
+pub(crate) const RECOVERY_TABLES: [&str; 6] = [
     "tx_inputs",
     "spenders",
     "action_relations",
     "output_marks",
     "action_records",
+    "writer_floor",
 ];
 
-/// Run migration 010 on `pool` (the writer) unless the store holds it
-/// whole. What it holds is read ahead of any write, so a store that has it
-/// is opened with no write; otherwise the tables, the triggers and the
-/// floor are written in one `BEGIN IMMEDIATE` transaction.
+/// Run migration 010 on `pool` (the writer) unless the store holds it. The
+/// floor is read ahead of any write, so a store that has it is opened with no
+/// write; otherwise the tables, the indexes and the floor are written in one
+/// `BEGIN IMMEDIATE` transaction, so a floor says all of them are there.
 pub(crate) async fn run(pool: &Pool<Sqlite>) -> Result<()> {
     let name = MIGRATION_010_RECOVERY_RECORDS_NAME;
     {
         let mut conn = super::storage_sqlx::acquire_writer(pool).await?;
-        if super::writer_floor::is_in_place(&mut conn).await? {
+        let floor = super::writer_floor::floor_on(&mut conn).await?;
+        if floor.is_some_and(|floor| floor >= super::writer_floor::WRITER_GENERATION) {
             return Ok(());
         }
     }
@@ -44,6 +45,6 @@ pub(crate) async fn run(pool: &Pool<Sqlite>) -> Result<()> {
             .await
             .map_err(|e| migration_error(name, &e, &statement))?;
     }
-    super::writer_floor::put_in_place(&mut tx).await?;
+    super::writer_floor::stamp_on(&mut tx).await?;
     super::storage_sqlx::commit(tx).await
 }
