@@ -15,10 +15,14 @@
     accepts delayed broadcast.
   - The unfail task opens an output of a transaction it recovers only when a
     provider answers it unspent, its row records no spender, and no
-    transaction the store holds that is not failed spends it. An output
-    withheld only because the bytes of another transaction are not held is
-    recorded as an `outputWithheld` monitor event, which no purge deletes,
-    and tried again at later passes.
+    transaction the store holds that is not failed spends it. The write that
+    recovers the transaction records each output it leaves closed as an
+    `outputWithheld` monitor event, which no purge deletes. The event goes
+    when the output opens, when the store holds a spender of it, or when a
+    provider answers it spent with proof. Until then each pass tries the
+    output again, at most 20 a pass: after a pass no provider answered,
+    after one that found the store busy, and after a process that stopped
+    before the output was opened. 0.13.10 and the reference try it once.
   - An `unfail` request the task finds no proof of goes back to `invalid`
     only if it still reads `unfail`: a word written while the service was
     asked stands.
