@@ -224,7 +224,7 @@ async fn spend(wallet: &TestWallet, args: CreateActionArgs) -> Result<Vec<u8>, S
         .await
         .map_err(|e| e.to_string())?;
     let beef = Beef::from_binary(&signed.tx.expect("the signed transaction")).unwrap();
-    let txid = beef.atomic_txid.clone().unwrap();
+    let txid = beef.atomic_txid.unwrap();
     Ok(beef.find_txid(txid).unwrap().raw_tx().unwrap().to_vec())
 }
 
