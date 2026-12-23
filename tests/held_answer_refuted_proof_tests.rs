@@ -17,7 +17,8 @@
 //!   request at the ended row's word (`invalid`) unless a live row of the
 //!   txid needs it asking;
 //! - evidence on record (a `spent-proven` check on one of its inputs): not
-//!   recovered, the request `invalid`, a `refutedProofNotRecovered` note.
+//!   recovered, a `refutedProofNotRecovered` note, the request `invalid`
+//!   under the same condition.
 //!
 //! The matrix: the row's six states by another user's live row of the txid
 //! (a held receipt, `sending`) present or not, through the status review's
@@ -229,8 +230,9 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
                 && !asked
         }
         Cause::Evidence => {
+            let word = if other_live { "unmined" } else { "invalid" };
             got.row.as_deref() == Some("failed")
-                && got.request.as_deref() == Some("invalid")
+                && got.request.as_deref() == Some(word)
                 && got.inputs == pairs((true, "none"), (true, "none"))
                 && got.own_output_spendable == Some(false)
                 && !asked
