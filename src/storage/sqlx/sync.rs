@@ -2027,8 +2027,9 @@ async fn proof_row_of(
 /// A held transaction is merged as the reference's
 /// `EntityTransaction.mergeExisting` merges it: a newer row brings its
 /// fields (never the reference); an older one that links a proof where the
-/// held row links none brings that proof evidence alone. What this store has
-/// proved stands against both:
+/// held row links none brings that link and the bytes the held row lacks,
+/// never a status ([`super::sync_merge::merged_status`]). What this store
+/// has proved stands against both:
 ///
 /// - `completed` is written only beside a proof whose root this store has
 ///   checked; without one the held status stays, and the status review
@@ -2097,19 +2098,15 @@ async fn upsert_transaction(
             Some(id) => (proof_row_of(&mut *conn, id).await?).is_some_and(|(_, checked)| checked),
             None => false,
         };
-        let status = if checked && held_status == completed {
-            completed
-        } else if tx.status.as_str() == completed && !checked {
-            held_status.as_str()
-        } else {
-            tx.status.as_str()
-        };
+        let newer = tx.updated_at > local_updated;
+        let status =
+            super::sync_merge::merged_status(&held_status, tx.status.as_str(), newer, checked);
         let status = match link {
             ProofLink::Unprovable if status == completed => TransactionStatus::Unproven.as_str(),
             _ => status,
         };
 
-        if tx.updated_at > local_updated {
+        if newer {
             sqlx::query(
                 r#"
                 UPDATE transactions
@@ -2140,12 +2137,11 @@ async fn upsert_transaction(
             sqlx::query(
                 r#"
                 UPDATE transactions
-                SET status = ?, proven_tx_id = ?,
+                SET proven_tx_id = ?,
                     raw_tx = COALESCE(raw_tx, ?), input_beef = COALESCE(input_beef, ?)
                 WHERE transaction_id = ?
                 "#,
             )
-            .bind(status)
             .bind(link.id())
             .bind(&tx.raw_tx)
             .bind(&tx.input_beef)

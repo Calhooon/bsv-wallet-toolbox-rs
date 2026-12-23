@@ -4,8 +4,8 @@
 //! on a proof whose root it has checked stays `completed` and keeps its
 //! link, whatever the incoming status; an incoming `completed` moves a held
 //! status only beside a proof this store has checked; every other incoming
-//! status is written as the reader has it (the newer row's arm), or, by the
-//! older row's arm, only where that arm brings a link this store's row
+//! status is written as the reader has it by the newer row's arm. The older
+//! row's arm changes no status: it only brings a link this store's row
 //! lacks. No header is read by the merge.
 //!
 //! The two arms: the reader's row newer (the merge of ordinary
@@ -28,13 +28,16 @@ mod sync_drain;
 use proof_fixture::*;
 use sync_drain::*;
 
-const STATUSES: [&str; 6] = [
+const STATUSES: [&str; 9] = [
     "completed",
     "unproven",
     "failed",
     "sending",
     "nosend",
     "unsigned",
+    "unprocessed",
+    "nonfinal",
+    "unfail",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,8 +116,8 @@ fn expected(held: &str, incoming: &str, link: Link, arm: Arm) -> (String, bool) 
     // Every link this table holds names the one proof row of the txid,
     // checked or not.
     let checked = linked_after && link.checked();
-    let status = if held == "completed" && checked {
-        "completed"
+    let status = if arm == Arm::Older || (held == "completed" && checked) {
+        held
     } else if incoming == "completed" && !checked {
         held
     } else {
@@ -230,7 +233,7 @@ async fn the_merge_table_keeps_a_held_completed_on_a_checked_proof() {
         println!("{line}");
     }
     println!("WITNESS merge table: {} cells", table.len());
-    assert_eq!(table.len(), 2 * 7 * 6 * 6);
+    assert_eq!(table.len(), 2 * 7 * 9 * 9);
     assert!(
         wrong.is_empty(),
         "cells off the rule:\n{}",
@@ -402,7 +405,7 @@ async fn the_merge_table_where_the_incoming_txid_differs() {
         println!("{line}");
     }
     println!("WITNESS merge table, other txid: {} cells", table.len());
-    assert_eq!(table.len(), 2 * 3 * 2 * 6 * 6);
+    assert_eq!(table.len(), 2 * 3 * 2 * 9 * 9);
     assert!(
         wrong.is_empty(),
         "cells off the rule:\n{}",

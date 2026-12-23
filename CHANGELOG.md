@@ -313,8 +313,8 @@
   holds field by field, as the reference and 0.13.10 do, where a newer row
   replaced the held one (#839).
   - A transaction: a newer row brings its fields; an older one brings a
-    proof link the held row lacks, and nothing else of its own. `completed`
-    is written over another status only beside a proof whose root this store
+    proof link and bytes the held row lacks, never a status. `completed` is
+    written over another status only beside a proof whose root this store
     has checked; without one the held status stays, a `failed` one too, and
     the link is kept for the status review. A row held `completed` on such a
     proof stays `completed`. A row with no proof link does not clear the held

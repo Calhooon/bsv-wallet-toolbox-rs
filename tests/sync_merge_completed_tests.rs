@@ -2,8 +2,9 @@
 //! row whose root this store has not checked: the merge takes the link and
 //! leaves the status this store holds; `completed` is written by the status
 //! review's pass once this store's tracker confirms the root (a refutation
-//! takes the proof row and the link away, no tracker writes nothing). A proof this
-//! store had checked: the merge completes as it did.
+//! takes the proof row and the link away, no tracker writes nothing). Beside a
+//! proof this store had checked the merge of a newer row completes as it did,
+//! and an older row, which changes no status, leaves that to the review.
 //!
 //! The road: a manager's drain from a local reader (`sync_from_reader`),
 //! the reader holding proof rows, requests reading `completed` and its own
@@ -177,14 +178,25 @@ async fn with_no_tracker_the_review_writes_nothing() {
 }
 
 #[tokio::test]
-async fn a_proof_this_store_had_checked_completes_in_the_merge_as_before() {
-    for shape in [Shape::SameRefsOlder, Shape::SameRefsNewer] {
-        let v = cell(shape, Tracker::Refutes, true).await;
-        assert_eq!(v[1], "0", "{}", v[0]);
-        assert!(v[0].contains("X wx:completed:linked"), "{}", v[0]);
-        assert!(v[0].contains("Y wy:completed:linked"), "{}", v[0]);
-        assert_eq!(v[3], "0", "a checked proof costs no header read");
-    }
+async fn beside_a_proof_this_store_had_checked_a_newer_row_completes_in_the_merge() {
+    let v = cell(Shape::SameRefsNewer, Tracker::Refutes, true).await;
+    assert_eq!(v[1], "0", "{}", v[0]);
+    assert!(v[0].contains("X wx:completed:linked"), "{}", v[0]);
+    assert!(v[0].contains("Y wy:completed:linked"), "{}", v[0]);
+    assert_eq!(v[3], "0", "a checked proof costs no header read");
+}
+
+/// An older row brings its link and no status; the review completes the row
+/// on the proof this store had checked, asking no header.
+#[tokio::test]
+async fn beside_a_proof_this_store_had_checked_an_older_row_leaves_it_to_the_review() {
+    let v = cell(Shape::SameRefsOlder, Tracker::Refutes, true).await;
+    assert_eq!(v[1], "0", "{}", v[0]);
+    assert!(v[0].contains("X wx:failed:linked"), "{}", v[0]);
+    assert!(v[0].contains("Y wy:unproven:linked"), "{}", v[0]);
+    assert!(v[2].contains("X wx:completed:linked"), "{}", v[2]);
+    assert!(v[2].contains("Y wy:completed:linked"), "{}", v[2]);
+    assert_eq!(v[3], "0", "a checked proof costs no header read");
 }
 
 /// W holds X `failed` beside its own request `invalid` and Y `nosend` beside

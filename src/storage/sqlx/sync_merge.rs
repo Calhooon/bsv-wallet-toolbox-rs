@@ -1,4 +1,5 @@
-//! The merge of a synced request's `history` and `notify` (the reference's
+//! The status a synced transaction leaves on a held one, and the merge of a
+//! synced request's `history` and `notify` (the reference's
 //! `EntityProvenTxReq`: `mergeHistory`, `mergeNotifyTransactionIds`,
 //! `mapNotifyTransactionIds`). Both are JSON text that names rows of the
 //! sender's store by the sender's numbers; here they name this store's.
@@ -6,6 +7,29 @@
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Value};
+
+/// The status of a held transaction after a synced row of it. `checked`: the
+/// merged row links a proof whose root this store has checked.
+///
+/// | held | incoming | an older or equal row | a newer row |
+/// |---|---|---|---|
+/// | `completed`, checked | any | held | held |
+/// | any other | `completed`, checked | held | `completed` |
+/// | any | `completed`, not checked | held | held |
+/// | any other | any other | held | incoming |
+pub(super) fn merged_status<'a>(
+    held: &'a str,
+    incoming: &'a str,
+    newer: bool,
+    checked: bool,
+) -> &'a str {
+    let completed = crate::storage::entities::TransactionStatus::Completed.as_str();
+    if !newer || (held == completed && checked) || (incoming == completed && !checked) {
+        held
+    } else {
+        incoming
+    }
+}
 
 /// The properties of a note that name a user by number: this line's
 /// `doorPost` and the reference's `internalizeAction` notes.
