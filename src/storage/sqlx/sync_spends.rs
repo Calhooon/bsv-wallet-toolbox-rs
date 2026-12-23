@@ -121,8 +121,9 @@ pub(super) fn by_spender(awaited: &HashMap<i64, i64>) -> HashMap<i64, Vec<i64>> 
 
 /// A synced transaction arrived and is this store's row `here`, which reads
 /// `status`: the coins that await it (`coins`, [`by_spender`]) and the held
-/// coins its bytes spend, where no spender is recorded, are spent by it. A
-/// `failed` one spends nothing.
+/// coins its bytes spend, where no spender is recorded, are spent by it. The
+/// bytes are read only where they hash to the row's txid. A `failed` one
+/// spends nothing.
 pub(super) async fn settle(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -143,8 +144,13 @@ pub(super) async fn settle(
             .await?;
         awaited.remove(output);
     }
-    let spends = (tx.raw_tx.as_deref())
-        .and_then(|raw| bsv_rs::transaction::Transaction::from_binary(raw).ok())
+    let txid: Option<String> =
+        sqlx::query_scalar("SELECT txid FROM transactions WHERE transaction_id = ?")
+            .bind(here)
+            .fetch_one(&mut *conn)
+            .await?;
+    let spends = (txid.as_deref().zip(tx.raw_tx.as_deref()))
+        .and_then(|(txid, raw)| super::abort_recovery::transaction_of(txid, raw))
         .map(|tx| super::internalize_action::extract_input_outpoints(&tx));
     for (txid, vout) in spends.into_iter().flatten() {
         let spent: Vec<i64> = sqlx::query_scalar(

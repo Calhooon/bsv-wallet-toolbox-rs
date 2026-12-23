@@ -496,6 +496,20 @@ async fn the_review_does_not_open_a_coin_the_sender_spent() {
     }
 }
 
+/// Bytes that are not the row's transaction say nothing of what it spends.
+#[tokio::test]
+async fn bytes_of_another_txid_spend_nothing() {
+    for txid in [Some("d".repeat(64)), Some(String::new()), None] {
+        let (s, u) = alices(DST).await;
+        received(&s, u, 1, "r", D1).await;
+        let mut spend = spend_of(1, 6, "spend", TransactionStatus::Unproven);
+        spend.txid = txid.clone();
+        apply(&s, transactions(vec![spend])).await;
+        apply_later(&s, chunk_for(ALICE)).await;
+        assert_eq!(coins(&s).await, [(true, None)], "{txid:?}");
+    }
+}
+
 // 6. A purpose and a history.
 
 /// An empty purpose is no purpose: the stored one stays, and `provided_by`.
