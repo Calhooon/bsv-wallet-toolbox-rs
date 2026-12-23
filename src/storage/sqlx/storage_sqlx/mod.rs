@@ -60,7 +60,8 @@ pub(crate) use door_notes::InstanceNote;
 pub(crate) use outputs::{output_from_row, sequence_number_from_row};
 pub use proven_tx_reqs::{UnprovenAdoption, ADOPT_UNPROVEN_TX_LIMIT};
 pub(crate) use proven_txs::{
-    bump_leaf_index, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
+    bump_leaf_index, hashing_copy_on, store_validated_proof_on, StoreProofOutcome,
+    ValidatedProofRow,
 };
 pub(crate) use retirement::RetireBasis;
 pub use retirement::RetireOutcome;
