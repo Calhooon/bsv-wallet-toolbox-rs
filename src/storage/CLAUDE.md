@@ -72,7 +72,7 @@ Write operations (extends `WalletStorageReader`):
 | `insert_certificate_field()` | Add a value to a certificate of the caller's; any other certificate is `AccessDenied` |
 | `relinquish_certificate()` | Verify one match by user, type, certifier and serial, then soft-delete it in one write transaction; zero or multiple matches refuse with `BadRequest` and `Result must exist and be unique.` (#430) |
 | `relinquish_output()` | Release an output |
-| `update_transaction_status_after_broadcast()` | Update tx/proven_tx_req status after broadcast attempt |
+| `update_transaction_status_after_broadcast()` | Update the caller's transaction, and the request its txid's users share, after a broadcast attempt; `NotFound` for a txid the caller has no transaction of. `update_transaction_status_after_post()` is the same with the per-instance words |
 | `review_status()` | Review storage status, clean up aged items |
 | `purge_data()` | Remove old records that are the caller's alone: a request another user's row names stays, and monitor events are the monitor's own purge's |
 | `begin_transaction()` | Start a new transaction scope, returns `TrxToken` |

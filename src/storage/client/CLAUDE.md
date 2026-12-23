@@ -216,7 +216,7 @@ The client calls these remote methods via `rpc_call()`:
 | `insertCertificateFieldAuth` | Writer | Add certificate field |
 | `relinquishCertificate` | Writer | Release certificate |
 | `relinquishOutput` | Writer | Release output |
-| `updateTransactionStatusAfterBroadcast` | Writer | Update tx status post-broadcast |
+| `updateTransactionStatusAfterBroadcast` | Writer | Update the caller's tx status post-broadcast: `[auth, txid, success]`; `update_transaction_status_after_post` sends this too |
 | `reviewStatus` | Writer | Review aged transaction statuses |
 | `purgeData` | Writer | Purge old/completed data |
 | `beginStorageTransaction` | Writer | Begin a storage transaction, returns `TrxToken` |
