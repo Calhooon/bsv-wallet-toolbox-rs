@@ -206,7 +206,7 @@ impl StorageSqlx {
             "INSERT INTO locked_input_checks (output_id, attempts, last_verdict, last_checked_at, next_check_at) \
              VALUES (?, ?, ?, CURRENT_TIMESTAMP, datetime('now', ?)) \
              ON CONFLICT(output_id) DO UPDATE SET \
-             attempts = excluded.attempts, last_verdict = excluded.last_verdict, \
+             attempts = MAX(locked_input_checks.attempts, excluded.attempts), last_verdict = excluded.last_verdict, \
              last_checked_at = CURRENT_TIMESTAMP, next_check_at = excluded.next_check_at \
              WHERE locked_input_checks.last_verdict IS NOT ?5 OR excluded.last_verdict = ?5",
         )
@@ -422,8 +422,9 @@ impl StorageSqlx {
                     report.spent += 1;
                     if execute {
                         sqlx::query(
-                            "UPDATE locked_input_checks SET attempts = ?, last_verdict = ?, \
-                             last_checked_at = CURRENT_TIMESTAMP WHERE output_id = ?",
+                            "UPDATE locked_input_checks SET attempts = MAX(attempts, ?), \
+                             last_verdict = ?, last_checked_at = CURRENT_TIMESTAMP \
+                             WHERE output_id = ?",
                         )
                         .bind(check.attempts as i64)
                         .bind(LOCKED_VERDICT_SPENT_PROVEN)
@@ -456,15 +457,19 @@ impl StorageSqlx {
                     };
                     check.next_check_minutes = Some(minutes);
                     if execute {
+                        // Another caller of the re-check may have written
+                        // the row while this one asked: its proven spend and
+                        // its higher count stand.
                         sqlx::query(
-                            "UPDATE locked_input_checks SET attempts = ?, last_verdict = ?, \
-                             last_checked_at = CURRENT_TIMESTAMP, next_check_at = datetime('now', ?) \
-                             WHERE output_id = ?",
+                            "UPDATE locked_input_checks SET attempts = ?1, last_verdict = ?2, \
+                             last_checked_at = CURRENT_TIMESTAMP, next_check_at = datetime('now', ?3) \
+                             WHERE output_id = ?4 AND attempts <= ?1 AND last_verdict IS NOT ?5",
                         )
                         .bind(check.attempts as i64)
                         .bind(label)
                         .bind(format!("+{} minutes", minutes))
                         .bind(row.output_id)
+                        .bind(LOCKED_VERDICT_SPENT_PROVEN)
                         .execute(&mut *self.writer_conn().await?)
                         .await?;
                     }
@@ -485,11 +490,16 @@ impl StorageSqlx {
         Ok(report)
     }
 
+    /// Drops the row of an output decided, unless a proven spend was written
+    /// on it meanwhile.
     async fn drop_locked_input_check(&self, output_id: i64) -> Result<()> {
-        sqlx::query("DELETE FROM locked_input_checks WHERE output_id = ?")
-            .bind(output_id)
-            .execute(&mut *self.writer_conn().await?)
-            .await?;
+        sqlx::query(
+            "DELETE FROM locked_input_checks WHERE output_id = ? AND last_verdict IS NOT ?",
+        )
+        .bind(output_id)
+        .bind(LOCKED_VERDICT_SPENT_PROVEN)
+        .execute(&mut *self.writer_conn().await?)
+        .await?;
         Ok(())
     }
 
