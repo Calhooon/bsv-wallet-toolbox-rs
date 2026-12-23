@@ -479,3 +479,26 @@ async fn a_spender_recorded_on_another_users_row_of_the_outpoint_is_read() {
     assert_eq!(ids(&a), vec![spender]);
     assert!(!a.none_held());
 }
+
+/// The doors' look for a pending spender goes by the index on `status`, one
+/// search a pending word: no walk of the user's finished transactions.
+#[tokio::test]
+async fn the_pending_spenders_are_read_by_the_index_on_status() {
+    let s = storage().await;
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::PENDING_CARRYING
+    )))
+    .bind(1_i64)
+    .bind(1_i64)
+    .bind(vec![0_u8; 32])
+    .fetch_all(s.writer())
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.get("detail"))
+    .collect();
+    let by_status = |step: &String| step.contains("SEARCH t USING INDEX idx_transactions_status");
+    assert!(plan.iter().any(by_status), "{plan:?}");
+    assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:?}");
+}

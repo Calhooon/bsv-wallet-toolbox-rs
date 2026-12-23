@@ -101,28 +101,6 @@ fn bytes_spend(raw: &[u8], outpoint: &(String, u32)) -> Option<bool> {
     Some(super::internalize_action::extract_input_outpoints(&tx).contains(outpoint))
 }
 
-/// The transactions of the user's that are not failed, other than `except`,
-/// whose bytes carry `needle` (an outpoint's 36 bytes, or a txid's 32), a
-/// `completed` one first. One scan of the bytes of that user's transactions.
-async fn own_carrying(
-    conn: &mut SqliteConnection,
-    (user_id, except): (i64, i64),
-    needle: &[u8],
-) -> Result<Vec<(i64, Vec<u8>)>> {
-    Ok(sqlx::query_as(
-        "SELECT t.transaction_id, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) FROM transactions t \
-         LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
-         WHERE t.user_id = ? AND t.transaction_id <> ? AND t.status <> 'failed' \
-           AND instr(COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx), ?) > 0 \
-         ORDER BY t.status <> 'completed', t.transaction_id",
-    )
-    .bind(user_id)
-    .bind(except)
-    .bind(needle)
-    .fetch_all(&mut *conn)
-    .await?)
-}
-
 /// The 36 bytes an input carries for `outpoint`.
 fn needle_of(outpoint: &(String, u32)) -> Result<Vec<u8>> {
     super::competitor_proof::outpoint_bytes(outpoint).ok_or_else(|| {
@@ -135,27 +113,57 @@ fn needle_of(outpoint: &(String, u32)) -> Result<Vec<u8>> {
 /// and do not parse cannot be ruled out and count as a spend.
 pub(crate) async fn another_spends(
     conn: &mut SqliteConnection,
-    of: (i64, i64),
+    (user_id, action): (i64, i64),
     outpoint: &(String, u32),
 ) -> Result<bool> {
-    let candidates = own_carrying(conn, of, &needle_of(outpoint)?).await?;
+    let candidates: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) FROM transactions t \
+         LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+         WHERE t.user_id = ? AND t.transaction_id <> ? AND t.status <> 'failed' \
+           AND instr(COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx), ?) > 0",
+    )
+    .bind(user_id)
+    .bind(action)
+    .bind(needle_of(outpoint)?)
+    .fetch_all(&mut *conn)
+    .await?;
     Ok(candidates
         .iter()
-        .any(|(_, raw)| bytes_spend(raw, outpoint) != Some(false)))
+        .any(|raw| bytes_spend(raw, outpoint) != Some(false)))
 }
 
+/// The user's transactions that stand and are not yet completed, other than
+/// one, whose bytes carry a txid's 32. The words are listed, and the order's
+/// `+` keeps the row ids from being walked instead, so that the index on
+/// `status` answers: the read grows with what is pending, not with what is
+/// finished.
+const PENDING_CARRYING: &str =
+    "SELECT t.transaction_id, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) FROM transactions t \
+     LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+     WHERE t.status IN ('unprocessed', 'sending', 'unproven', 'unsigned', 'nosend', \
+                        'nonfinal', 'unfail') \
+       AND t.user_id = ? AND t.transaction_id <> ? \
+       AND instr(COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx), ?) > 0 \
+     ORDER BY +t.transaction_id";
+
 /// Closes each free coin of `transaction_id`, the user's own row of `txid`,
-/// that another transaction of the user's which stands (not `failed`) spends
-/// by its bytes, that one its spender: the coins the receive door writes and
-/// those a signature gives their outpoint, in the same write. One scan,
-/// whatever the number of coins.
+/// that another transaction of the user's which is pending (neither `failed`
+/// nor `completed`) spends by its bytes, that one its spender: the coins the
+/// receive door writes and those a signature gives their outpoint, in the same
+/// write. One read, whatever the number of coins. A coin a `completed`
+/// transaction spent is not looked for.
 pub(crate) async fn close_spent_coins(
     conn: &mut SqliteConnection,
     (user_id, transaction_id): (i64, i64),
     txid: &str,
 ) -> Result<()> {
     let needle = needle_of(&(txid.to_ascii_lowercase(), 0))?;
-    let spenders = own_carrying(&mut *conn, (user_id, transaction_id), &needle[..32]).await?;
+    let spenders: Vec<(i64, Vec<u8>)> = sqlx::query_as(PENDING_CARRYING)
+        .bind(user_id)
+        .bind(transaction_id)
+        .bind(&needle[..32])
+        .fetch_all(&mut *conn)
+        .await?;
     if spenders.is_empty() {
         return Ok(());
     }
