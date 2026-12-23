@@ -1,3 +1,4 @@
+use super::list_outputs::bind_all;
 use super::{
     AbortActionArgs, AuthId, Duration, Error, ListActionsArgs, ListActionsResult, Result, Row,
     StorageSqlx, Utc, WalletStorageWriter,
@@ -177,11 +178,7 @@ impl StorageSqlx {
                 .map(|s| format!("'{}'", s))
                 .collect::<Vec<_>>()
                 .join(",");
-            let label_id_list: String = label_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
+            let label_id_list = vec!["?"; label_ids.len()].join(",");
 
             let required_count = if label_query_mode == QueryMode::All {
                 label_ids.len()
@@ -208,7 +205,7 @@ impl StorageSqlx {
                 label_id_list, status_placeholders
             );
 
-            let query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            let query = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), label_ids.clone())
                 .bind(user_id)
                 .bind(required_count as i32)
                 .bind(i64::from(limit))
@@ -232,7 +229,7 @@ impl StorageSqlx {
                 "#,
                 label_id_list, status_placeholders
             );
-            let count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql))
+            let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), label_ids)
                 .bind(user_id)
                 .bind(required_count as i32);
             let count_row = count_query.fetch_one(&self.reader).await?;

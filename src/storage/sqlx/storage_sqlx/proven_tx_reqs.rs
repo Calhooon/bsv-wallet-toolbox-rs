@@ -1,3 +1,4 @@
+use super::list_outputs::{bind_all, push_page};
 use super::{FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, TableProvenTxReq};
 
 /// Upper bound on the proof-less `transactions` rows ONE
@@ -65,14 +66,7 @@ impl StorageSqlx {
         }
 
         // Pagination
-        if let Some(ref paged) = args.base.paged {
-            if let Some(limit) = paged.limit {
-                sql.push_str(&format!(" LIMIT {}", limit));
-            }
-            if let Some(offset) = paged.offset {
-                sql.push_str(&format!(" OFFSET {}", offset));
-            }
-        }
+        let page = push_page(&mut sql, args.base.paged.as_ref());
 
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
 
@@ -91,8 +85,7 @@ impl StorageSqlx {
         if let Some(ref since) = args.base.since {
             query = query.bind(since);
         }
-
-        let rows = query.fetch_all(&self.reader).await?;
+        let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
         let mut reqs = Vec::new();
         for row in rows {
