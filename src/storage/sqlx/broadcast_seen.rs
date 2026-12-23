@@ -242,9 +242,9 @@ pub(crate) async fn forget_mined_on(conn: &mut SqliteConnection, txid: &str) -> 
 
 /// [`BroadcastMemory`] over a `StorageSqlx` pool.
 ///
-/// The schema is ensured lazily, once per instance, before the first read
-/// or write, so a database opened by any path (including one created before
-/// migration 002) has the tables. Reads are one indexed query per call
+/// The schema is ensured lazily, once per instance, before the first write.
+/// A read takes no writer: a database with no tables yet (one created before
+/// migration 002) remembers nothing. Reads are one indexed query per call
 /// (`txid IN (...)`, chunked).
 pub struct SqlxBroadcastMemory {
     /// Reads.
@@ -284,6 +284,20 @@ impl SqlxBroadcastMemory {
             .map(|_| ())
     }
 
+    /// Whether the tables are there to read, asked until they are.
+    async fn has_schema(&self) -> Result<bool> {
+        if self.schema.initialized() {
+            return Ok(true);
+        }
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('broadcast_seen', 'broadcast_prefs')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(tables == 2)
+    }
+
     /// Every row of `txids` recorded under `provider` (plus the network
     /// rows), or under anyone when `provider` is `None`.
     async fn records_query(
@@ -295,7 +309,9 @@ impl SqlxBroadcastMemory {
         if txids.is_empty() {
             return Ok(out);
         }
-        self.ensure_schema().await?;
+        if !self.has_schema().await? {
+            return Ok(out);
+        }
 
         for chunk in txids.chunks(IN_CHUNK) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
@@ -403,7 +419,9 @@ impl BroadcastMemory for SqlxBroadcastMemory {
     }
 
     async fn get_broadcast_pref(&self, key: &str) -> Result<Option<String>> {
-        self.ensure_schema().await?;
+        if !self.has_schema().await? {
+            return Ok(None);
+        }
         let row: Option<(String,)> =
             sqlx::query_as("SELECT value FROM broadcast_prefs WHERE key = ?")
                 .bind(key)

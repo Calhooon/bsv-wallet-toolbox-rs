@@ -64,6 +64,13 @@ async fn a_store_above_this_build_is_read_and_not_written() {
     let path = db_path(&dir);
     let storage = new_store(&path).await;
     let (user, _) = storage.find_or_insert_user(KEY).await.unwrap();
+    let txid = "ab".repeat(32);
+    let mined = crate::services::broadcast_memory::BROADCAST_STATUS_MINED;
+    storage
+        .record_broadcast_status(&txid, "arc", mined)
+        .await
+        .unwrap();
+    storage.set_broadcast_pref("lead", "arc").await.unwrap();
     close(storage).await;
     set_floor(&path, WRITER_GENERATION + 1).await;
 
@@ -76,6 +83,14 @@ async fn a_store_above_this_build_is_read_and_not_written() {
     assert_eq!(settings.storage_name, "floor");
     let (found, new) = storage.find_or_insert_user(KEY).await.unwrap();
     assert_eq!((found.user_id, new), (user.user_id, false));
+
+    // The broadcast memory is read with no writer.
+    let seen = storage.broadcast_status_of(&txid, "arc").await.unwrap();
+    assert!(seen.is_some());
+    let lead = storage.get_broadcast_pref("lead").await.unwrap();
+    assert_eq!(lead.as_deref(), Some("arc"));
+    let lead = storage.set_broadcast_pref("lead", "woc").await;
+    assert_refused(lead, "the broadcast memory");
 
     assert_refused(storage.find_or_insert_user(OTHER_USER).await, "a new user");
     assert_refused(storage.log_monitor_event("e", None).await, "one statement");
