@@ -10,6 +10,11 @@
 //! ([`settle_waiting`]), and until then nothing here that opens a transaction's own
 //! outputs opens it ([`awaited_outputs`]).
 //!
+//! A coin whose spender is not `failed` here keeps it, whatever a row says or
+//! names: which of two spends lives, the network and the status review settle.
+//! One a row lets go of stays closed while another transaction held here
+//! spends it, or may ([`settle_let_go`]).
+//!
 //! Where a row's date cannot say whether a coin is free, the chain does: a
 //! coin whose spender is `failed` here opens for a sender's row newer than
 //! this store's, and for no other row. One a sync leaves closed is queued for
@@ -71,6 +76,8 @@ impl Waits {
 pub(super) struct Merged {
     pub(super) spendable: bool,
     pub(super) spent_by: Option<i64>,
+    /// The `failed` spender that held the coin the row opens.
+    pub(super) let_go: Option<i64>,
     awaits: Awaits,
 }
 
@@ -88,10 +95,10 @@ enum Awaits {
 /// The spending of a coin after a synced row of it (`spendable`, `named`),
 /// `held` this store's row where it has one.
 ///
-/// A row that names no spender known here never clears a held one. A coin
-/// spent here stays closed until its spender is `failed`; a coin whose
-/// spender the sender names is closed, by an older row too, unless this
-/// store holds that spender `failed`.
+/// A coin spent here stays closed under its own spender, whatever the row
+/// says, until that one is `failed`. A row that names no spender known here
+/// never clears a held one; a coin whose spender the sender names is closed,
+/// by an older row too, unless this store holds that spender `failed`.
 pub(super) fn merged(held: Option<Held>, newer: bool, spendable: bool, named: Named) -> Merged {
     let was = held.unwrap_or(Held {
         spendable: false,
@@ -101,15 +108,22 @@ pub(super) fn merged(held: Option<Held>, newer: bool, spendable: bool, named: Na
     let of = |spendable, spent_by, awaits| Merged {
         spendable,
         spent_by,
+        let_go: was.spent_by.filter(|_| spendable && !was.spendable),
         awaits,
     };
+    if was.spent {
+        let awaits = match named {
+            Named::Here { .. } if newer => Awaits::Nothing,
+            Named::Unmapped(id) if newer => Awaits::Spender(id),
+            _ => Awaits::AsBefore,
+        };
+        return of(false, was.spent_by, awaits);
+    }
     match named {
         Named::Here { id, .. } if newer => of(spendable, Some(id), Awaits::Nothing),
-        Named::Here { id, failed: false } if !was.spent && !spendable => {
-            of(false, Some(id), Awaits::Nothing)
-        }
-        Named::Unmapped(id) if newer || !was.spent => of(false, was.spent_by, Awaits::Spender(id)),
-        Named::Nobody if newer && spendable && !was.spent => of(true, None, Awaits::Nothing),
+        Named::Here { id, failed: false } if !spendable => of(false, Some(id), Awaits::Nothing),
+        Named::Unmapped(id) => of(false, was.spent_by, Awaits::Spender(id)),
+        Named::Nobody if newer && spendable => of(true, None, Awaits::Nothing),
         Named::Nobody if !spendable && (newer || !was.spendable) && was.spent_by.is_none() => {
             of(false, None, Awaits::Spender(UNNAMED))
         }
@@ -152,9 +166,10 @@ pub(super) fn by_spender(awaited: &HashMap<i64, i64>) -> HashMap<i64, Vec<i64>> 
 
 /// A synced transaction the sender numbers `theirs` arrived and is this
 /// store's row `here`: the coins that await it (`coins`, [`by_spender`]) are
-/// spent by it. One that is `failed` here spends nothing and may be spent
-/// over: it is only recorded on a coin with no spender, which it holds until
-/// the chain answers for the coin.
+/// spent by it, but for one whose spender is not `failed` here, which keeps
+/// that. One that is `failed` here spends nothing and may be spent over: it
+/// is only recorded on a coin with no spender, which it holds until the chain
+/// answers for the coin.
 pub(super) async fn settle_named(
     conn: &mut SqliteConnection,
     (theirs, here): (i64, i64),
@@ -166,7 +181,9 @@ pub(super) async fn settle_named(
     for output in coins.get(&theirs).into_iter().flatten() {
         sqlx::query(
             "UPDATE outputs SET spendable = 0, spent_by = ?1 \
-             WHERE output_id = ?2 AND (spent_by IS NULL OR NOT ?3)",
+             WHERE output_id = ?2 AND (spent_by IS NULL OR (NOT ?3 AND NOT EXISTS \
+                 (SELECT 1 FROM transactions t \
+                  WHERE t.transaction_id = outputs.spent_by AND t.status <> 'failed')))",
         )
         .bind(here)
         .bind(output)
@@ -214,27 +231,81 @@ pub(super) async fn settle_spends(
     Ok(())
 }
 
+/// The coins a chunk's rows opened, each with the `failed` spender it was let
+/// go by (`let_go`), asked once the chunk's rows are in: one that another
+/// transaction held here spends by its bytes is spent by that. Where the store
+/// holds an action with neither bytes nor a coin that names it, which may
+/// spend any of them, each stays closed as it was, for the re-check to ask.
+pub(super) async fn settle_let_go(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    let_go: &[(i64, i64)],
+    waits: &mut Waits,
+) -> Result<()> {
+    if let_go.is_empty() {
+        return Ok(());
+    }
+    let coins: Vec<i64> = let_go.iter().map(|(output, _)| *output).collect();
+    settle_held(&mut *conn, user_id, &coins, waits).await?;
+    let unknown: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM transactions t \
+             LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+             WHERE t.user_id = ? AND t.is_outgoing = 1 \
+               AND t.status NOT IN ('failed', 'completed') \
+               AND COALESCE(NULLIF(t.raw_tx, X''), NULLIF(p.raw_tx, X'')) IS NULL \
+               AND t.transaction_id NOT IN \
+                   (SELECT spent_by FROM outputs WHERE spent_by IS NOT NULL))",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if unknown {
+        for (output, spender) in let_go {
+            sqlx::query(
+                "UPDATE outputs SET spendable = 0, spent_by = ? \
+                 WHERE output_id = ? AND spendable = 1",
+            )
+            .bind(spender)
+            .bind(output)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// The end of a run: a coin that still awaits its spender takes the
 /// transaction held here whose bytes spend it, whichever chunk or sync
-/// brought that. One pass over the user's transactions, only where a coin
-/// waits.
+/// brought that.
 pub(super) async fn settle_waiting(
     conn: &mut SqliteConnection,
     user_id: i64,
     waits: &mut Waits,
 ) -> Result<()> {
+    let coins: Vec<i64> = waits.awaited.keys().copied().collect();
+    settle_held(conn, user_id, &coins, waits).await
+}
+
+/// Each of `coins` with no spender that is not `failed` takes the transaction
+/// held here whose bytes spend it. One pass over the user's transactions, only
+/// where there is a coin to ask of.
+async fn settle_held(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    coins: &[i64],
+    waits: &mut Waits,
+) -> Result<()> {
     const PAGE: i64 = 500;
-    if waits.awaited.is_empty() {
+    if coins.is_empty() {
         return Ok(());
     }
-    let ids: Vec<i64> = waits.awaited.keys().copied().collect();
     let waiting: Vec<(String, u32)> = sqlx::query_as(
         "SELECT t.txid, o.vout FROM outputs o \
          JOIN transactions t ON t.transaction_id = o.transaction_id \
          WHERE o.output_id IN (SELECT value FROM json_each(?)) \
            AND o.user_id = ? AND t.txid IS NOT NULL",
     )
-    .bind(serde_json::to_string(&ids)?)
+    .bind(serde_json::to_string(coins)?)
     .bind(user_id)
     .fetch_all(&mut *conn)
     .await?;

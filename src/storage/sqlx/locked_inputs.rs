@@ -35,6 +35,7 @@ use crate::services::WalletServices;
 use super::poisoned_chain::{utxo_verdict, UtxoVerdict};
 use super::storage_sqlx::StorageSqlx;
 use super::stored_spenders::{ClosedOutput, Opening};
+use super::sync_spends::awaited_outputs;
 
 /// Migration `003_locked_input_checks` (additive, idempotent).
 pub const MIGRATION_003_LOCKED_INPUT_CHECKS_SQL: &str =
@@ -388,7 +389,9 @@ impl StorageSqlx {
                 && if execute {
                     self.open_if_unspent_here(&output, None).await? == Opening::Opened
                 } else {
-                    self.stored_spenders_of(&output).await?.none_held()
+                    let awaited = awaited_outputs(&mut *self.pool().acquire().await?).await?;
+                    !awaited.contains(&row.output_id)
+                        && self.stored_spenders_of(&output).await?.none_held()
                 };
             match verdict {
                 UtxoVerdict::UnspentHint if returns => {

@@ -356,9 +356,15 @@
     store does not hold `failed`.
     Until the spender arrives nothing opens the coin: not the status review
     completing a `failed` transaction, nor a take or the unfail task
-    recovering one, nor the locked-input re-check. A held spender is let go
+    recovering one, nor the locked-input re-check, whose dry run says so. A
+    coin whose spender is not `failed` here keeps it, whatever an incoming
+    row says and whichever spender it names, where the reference and 0.13.10
+    take a newer row's: which of two spends lives, the network and the status
+    review settle. A held spender is let go
     when it is `failed` here and a sender's row newer than this store's
-    offers the coin. Where a row's date cannot say whether a coin is free,
+    offers the coin, unless another transaction held here spends it: by its
+    bytes, and the coin follows that one, or as an action not signed yet that
+    no coin names, and the coin waits for the chain as below. Where a row's date cannot say whether a coin is free,
     the chain does: a coin a sync leaves closed by a transaction that is
     `failed` here is queued for the locked-input re-check in the sync's own
     write, and the `Monitor` returns it once a provider answers it unspent

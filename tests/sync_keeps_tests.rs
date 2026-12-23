@@ -909,3 +909,244 @@ async fn a_coin_the_chain_shows_spent_is_opened_by_no_sender() {
     monitor_pass(&s, true).await;
     assert_eq!(coins(&s).await, [(false, Some("spend".to_string()))]);
 }
+
+/// This store's own live spend L of the coin, `status`, made now, so that no
+/// monitor ends it as abandoned, with its bytes unless it is `unsigned`; the
+/// coin's row names it since the day `day`.
+async fn live_spend(s: &StorageSqlx, u: i64, reference: &str, status: &str, day: &str) {
+    const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+    let bytes = if status == "unsigned" {
+        "NULL,NULL".to_string()
+    } else {
+        let mut raw = spend_of(1, 8, "live", TransactionStatus::NoSend)
+            .raw_tx
+            .unwrap();
+        *raw.last_mut().unwrap() ^= 1;
+        format!("'{}',X'{}'", sixty_four::txid_of(&raw), hex::encode(&raw))
+    };
+    let live = exec(s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({u},'{status}','{reference}',1,-1000,1,0,'spend',{bytes},{NOW},{NOW})")).await;
+    exec(
+        s,
+        &format!("UPDATE outputs SET spendable=0, spent_by={live}, updated_at={day}"),
+    )
+    .await;
+}
+
+/// A spends the coin with X, syncs to B, aborts X and syncs again, twice. B
+/// holds the coin spent by a live transaction of its own, or by one that came
+/// from C: at every step the coin stays closed under that one, is not queued
+/// for the re-check, and a pass of the monitor does not list it, whatever the
+/// provider answers.
+async fn a_sync_leaves_the_live_spender(three_stores: bool, status: &str) {
+    const LIVE: &str = "bGl2ZQ==";
+    const X: &str = "c3BlbmQ=";
+    for unspent in [true, false] {
+        let case = format!("three {three_stores}, L {status}, unspent {unspent}");
+        let (a, ua) = alices(SRC).await;
+        let (b, ub) = alices(DST).await;
+        received(&a, ua, 1, "r", D1).await;
+        if three_stores {
+            let (c, uc) = alices(&"3".repeat(64)).await;
+            received(&c, uc, 1, "r", D1).await;
+            live_spend(&c, uc, LIVE, status, D9).await;
+            sync(&c, &b).await;
+        } else {
+            received(&b, ub, 1, "r", D1).await;
+            live_spend(&b, ub, LIVE, status, D9).await;
+        }
+        let held = [(false, Some(LIVE.to_string()))];
+        assert_eq!(coins(&b).await, held, "{case}");
+        let later = "'2026-01-20T00:00:00.000Z'";
+        let x = exec(&a, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES ({ua},'nosend','{X}',1,-1000,1,0,'spend','{}',{later},{later})", "c".repeat(64))).await;
+        exec(
+            &a,
+            &format!("UPDATE outputs SET spendable=0, spent_by={x}, updated_at={later}"),
+        )
+        .await;
+        sync(&a, &b).await;
+        assert_eq!(coins(&b).await, held, "A's spend, {case}");
+        let abort = serde_json::from_value(serde_json::json!({"reference": X})).unwrap();
+        a.abort_action(&AuthId::with_user_id(ALICE, ua), abort)
+            .await
+            .unwrap();
+        assert_eq!(listed(&a, ua).await, 1, "{case}");
+        for _ in 0..2 {
+            sync(&a, &b).await;
+            assert_eq!(queued(&b).await, 0, "{case}");
+            monitor_pass(&b, unspent).await;
+            let of_l = format!("SELECT COUNT(*) FROM transactions WHERE reference = '{LIVE}' AND status = '{status}'");
+            assert_eq!(count(&b, &of_l).await, 1, "L stays {case}");
+            assert_eq!(coins(&b).await, held, "A's release, {case}");
+            assert_eq!(listed(&b, ub).await, 0, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unsigned_spend_of_its_own_stays_the_coins() {
+    a_sync_leaves_the_live_spender(false, "unsigned").await;
+}
+
+#[tokio::test]
+async fn an_unproven_spend_of_its_own_stays_the_coins() {
+    a_sync_leaves_the_live_spender(false, "unproven").await;
+}
+
+#[tokio::test]
+async fn an_unsigned_spend_of_a_third_store_stays_the_coins() {
+    a_sync_leaves_the_live_spender(true, "unsigned").await;
+}
+
+#[tokio::test]
+async fn an_unproven_spend_of_a_third_store_stays_the_coins() {
+    a_sync_leaves_the_live_spender(true, "unproven").await;
+}
+
+/// B hears X, A's spend of the coin, then L, C's spend of it, then A's release
+/// of X. L still spends the coin: with its bytes held the coin follows it;
+/// `unsigned`, the coin stays closed and the re-check leaves it so while L
+/// lives. Once L has failed it comes back.
+#[tokio::test]
+async fn a_release_opens_no_coin_a_second_live_transaction_spends() {
+    const LIVE: &str = "bGl2ZQ==";
+    const X: &str = "c3BlbmQ=";
+    for status in ["unsigned", "nosend", "unproven"] {
+        for unspent in [true, false] {
+            let case = format!("L {status}, unspent {unspent}");
+            let (a, ua) = alices(SRC).await;
+            let (b, ub) = alices(DST).await;
+            let (c, uc) = alices(&"3".repeat(64)).await;
+            for (s, u) in [(&a, ua), (&c, uc)] {
+                received(s, u, 1, "r", D1).await;
+            }
+            live_spend(&c, uc, LIVE, status, D9).await;
+            let later = "'2026-01-20T00:00:00.000Z'";
+            let x = exec(&a, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES ({ua},'nosend','{X}',1,-1000,1,0,'spend','{}',{later},{later})", "c".repeat(64))).await;
+            exec(
+                &a,
+                &format!("UPDATE outputs SET spendable=0, spent_by={x}, updated_at={later}"),
+            )
+            .await;
+            sync(&a, &b).await;
+            sync(&c, &b).await;
+            assert_eq!(coins(&b).await, [(false, Some(X.to_string()))], "{case}");
+            let abort = serde_json::from_value(serde_json::json!({"reference": X})).unwrap();
+            a.abort_action(&AuthId::with_user_id(ALICE, ua), abort)
+                .await
+                .unwrap();
+            let follows = if status == "unsigned" { X } else { LIVE };
+            let held = [(false, Some(follows.to_string()))];
+            for _ in 0..2 {
+                sync(&a, &b).await;
+                assert_eq!(coins(&b).await, held, "{case}");
+                assert_eq!(queued(&b).await, i64::from(follows == X), "{case}");
+                monitor_pass(&b, unspent).await;
+                assert_eq!(coins(&b).await, held, "after a pass, {case}");
+                assert_eq!(listed(&b, ub).await, 0, "{case}");
+            }
+            if status != "unproven" && unspent {
+                let abort = serde_json::from_value(serde_json::json!({"reference": LIVE})).unwrap();
+                b.abort_action(&AuthId::with_user_id(ALICE, ub), abort)
+                    .await
+                    .unwrap();
+                exec(
+                    &b,
+                    "UPDATE locked_input_checks SET next_check_at='2020-01-01 00:00:00'",
+                )
+                .await;
+                monitor_pass(&b, true).await;
+                assert_eq!(coins(&b).await, [(true, None)], "{case}");
+            }
+        }
+    }
+}
+
+/// No row changes a coin a live transaction holds here: older or newer, it
+/// names the sender's own spender (live or `failed` here), one not sent yet,
+/// or none, and offers the coin or not. A named one that arrives later, live
+/// or `failed`, does not take it either.
+#[tokio::test]
+async fn no_row_changes_a_coin_a_live_transaction_holds() {
+    let held = [(false, Some("live".to_string()))];
+    for theirs in [TransactionStatus::NoSend, TransactionStatus::Failed] {
+        for (day, spendable) in [(5, false), (5, true), (30, false), (30, true)] {
+            for (spent_by, arrives_later) in [(Some(6), false), (Some(6), true), (None, false)] {
+                let case = format!("{theirs:?} {day} {spendable} {spent_by:?} {arrives_later}");
+                let (s, u) = alices(DST).await;
+                received(&s, u, 1, "r", D1).await;
+                live_spend(&s, u, "live", "unsigned", D9).await;
+                let mut x = transaction(6, "x", Some(&"c".repeat(64)));
+                x.status = theirs;
+                let row = outputs(coin(1, day, spendable, spent_by));
+                if arrives_later {
+                    apply(&s, row).await;
+                    assert_eq!(coins(&s).await, held, "{case}");
+                    apply_later(&s, transactions(vec![x])).await;
+                } else {
+                    let mut chunk = transactions(vec![x]);
+                    chunk.outputs = row.outputs;
+                    apply(&s, chunk).await;
+                }
+                end_run(&s, SRC).await;
+                assert_eq!(coins(&s).await, held, "{case}");
+                assert_eq!((queued(&s).await, waiting(&s).await), (0, 0), "{case}");
+            }
+        }
+    }
+}
+
+// 6. A purpose and a history.
+
+/// An empty purpose is no purpose: the stored one stays, and `provided_by`.
+#[tokio::test]
+async fn an_empty_purpose_keeps_the_stored_one() {
+    let (s, u) = alices(DST).await;
+    received(&s, u, 1, "r", D1).await;
+    let mut o = coin(1, 9, true, None);
+    o.purpose = Some(String::new());
+    apply(&s, outputs(o)).await;
+    let got: (String, String) = ::sqlx::query_as("SELECT provided_by, purpose FROM outputs")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(got, ("storage".to_string(), "receive".to_string()));
+}
+
+/// Every note of a history that arrives is kept beside the held ones, a
+/// second time adding none.
+#[tokio::test]
+async fn a_history_with_more_notes_is_united() {
+    const A: &str = r#"{"what":"a","when":"2026-01-01T00:00:00Z"}"#;
+    const A_MORE: &str = r#"{"what":"a","when":"2026-01-01T00:00:00Z","x":1}"#;
+    const B: &str = r#"{"what":"b","when":"2026-01-02T00:00:00Z"}"#;
+    let of = |notes: &[&str]| format!(r#"{{"notes":[{}]}}"#, notes.join(","));
+    for (held, theirs, want) in [
+        (of(&[A]), of(&[A, A_MORE, B]), of(&[A, A_MORE, B])),
+        (of(&[A]), of(&[A_MORE]), of(&[A_MORE])),
+        (of(&[A_MORE]), of(&[A]), of(&[A_MORE])),
+        (String::new(), of(&[A, B]), of(&[A, B])),
+        (r#"{"notes":null}"#.to_string(), of(&[A, B]), of(&[A, B])),
+        (
+            "[]".to_string(),
+            of(&[A]),
+            format!(r#"{{"notes":[{A}],"previous":"[]"}}"#),
+        ),
+    ] {
+        let (s, _) = alices(DST).await;
+        let t = "a".repeat(64);
+        exec(&s, &format!("INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,created_at,updated_at) VALUES ('{t}','unmined',2,'{held}',1,'{{}}',X'aa',{D1},{D1})")).await;
+        let mut r = request(3, &t, None);
+        r.history = theirs;
+        let mut chunk = chunk_for(ALICE);
+        chunk.proven_tx_reqs = Some(vec![r]);
+        for _ in 0..2 {
+            apply(&s, chunk.clone()).await;
+            let got: serde_json::Value =
+                serde_json::from_str(&req_row(&s, &t).await.5).expect(&held);
+            assert_eq!(
+                got,
+                serde_json::from_str::<serde_json::Value>(&want).unwrap()
+            );
+        }
+    }
+}
