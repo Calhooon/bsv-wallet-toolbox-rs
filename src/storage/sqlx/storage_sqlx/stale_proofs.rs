@@ -5,6 +5,15 @@ use super::{
 use crate::storage::entities::ProvenTxReqStatus as Word;
 use crate::storage::sqlx::request_words;
 
+/// A row a broadcaster may have taken: the one definition, as the SQL
+/// condition on `transactions` that [`live_rows_on`] counts and the demotion
+/// turns `unproven`.
+macro_rules! may_be_taken {
+    () => {
+        "status IN ('unproven', 'sending', 'completed')"
+    };
+}
+
 /// Demote one stored proof on an open connection: REVERT TO THE PRE-PROOF
 /// STATE with the bytes preserved, inside the caller's transaction, in this
 /// order (steps 1 and 2 clear the foreign keys the delete in step 4 needs
@@ -16,11 +25,13 @@ use crate::storage::sqlx::request_words;
 ///    survive even after the 30-day purge cleared `transactions.raw_tx`;
 ///    a txid with no transaction row (a competitor's proof row alone) gets
 ///    no request.
-/// 2. `transactions`: every row linked to the proof but a `failed` one
-///    and a held receipt (a received row reading `sending`, which stays
-///    `sending`), and a `completed` row for the txid left without a link,
-///    goes back to `unproven`, its
-///    `raw_tx` restored from the proof row when the purge had cleared it.
+/// 2. `transactions`: every row linked to the proof that a broadcaster may
+///    have taken (`unproven`, `sending`, `completed`) but a held receipt (a
+///    received row reading `sending`, which stays `sending`), and a
+///    `completed` row for the txid left without a link, goes back to
+///    `unproven`, its `raw_tx` restored from the proof row when the purge
+///    had cleared it. Any other linked row, `failed` or never broadcast,
+///    keeps its word and loses the link alone.
 ///    `unproven` is in every spendable set (coin selection, `list_outputs`,
 ///    `list_actions`, the adoption pass), so the coins stay visible.
 /// 3. `broadcast_seen`: the terminal `mined` rows are forgotten
@@ -68,26 +79,25 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
         make_request_on(&mut *conn, txid, &raw_tx, now).await?;
     }
     // 2. the transactions: back to unproven, bytes restored.
-    sqlx::query(
+    sqlx::query(concat!(
         "UPDATE transactions SET status = 'unproven', proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ? \
-         WHERE (proven_tx_id = ? AND status <> 'failed' \
-                AND NOT (status = 'sending' AND is_outgoing = 0)) \
+         WHERE (proven_tx_id = ? AND ",
+        may_be_taken!(),
+        " AND NOT (status = 'sending' AND is_outgoing = 0)) \
             OR (txid = ? AND status = 'completed' AND proven_tx_id IS NULL)",
-    )
+    ))
     .bind(&raw_tx)
     .bind(now)
     .bind(proven_tx_id)
     .bind(txid)
     .execute(&mut *conn)
     .await?;
-    // A `failed` row linked to the proof keeps its word and its coins, and
-    // a held receipt (a received row reading `sending`: no instance has
-    // taken it) stays held, not counted on a proof just refuted; only the
-    // link goes with the proof row.
+    // The rows still linked keep their word and their coins, only the link
+    // goes with the proof row: a `failed` one, a held receipt (a received
+    // row reading `sending`: no instance has taken it), and one never
+    // broadcast, since a refuted proof is no evidence that it was.
     sqlx::query(
-        "UPDATE transactions SET proven_tx_id = NULL, updated_at = ? \
-         WHERE proven_tx_id = ? \
-           AND (status = 'failed' OR (status = 'sending' AND is_outgoing = 0))",
+        "UPDATE transactions SET proven_tx_id = NULL, updated_at = ? WHERE proven_tx_id = ?",
     )
     .bind(now)
     .bind(proven_tx_id)
@@ -172,10 +182,10 @@ pub(in crate::storage::sqlx) async fn live_rows_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
 ) -> Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT COUNT(*) FROM transactions \
-         WHERE txid = ? AND status IN ('unproven', 'sending', 'completed')",
-    )
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT COUNT(*) FROM transactions WHERE txid = ? AND ",
+        may_be_taken!(),
+    ))
     .bind(txid)
     .fetch_one(&mut *conn)
     .await?)

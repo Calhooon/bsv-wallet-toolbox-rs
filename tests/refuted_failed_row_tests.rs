@@ -425,13 +425,15 @@ fn chain_knows_nothing_of(n: u8) -> MockWalletServices {
 
 /// Bob's action of `n` at `word`, never broadcast, holding his coin of 2000,
 /// beside `n`'s refuted proof as `kind`: beside the wallet's own `failed`
-/// row as `failed` names it, or with no `failed` row of the txid. After the
-/// passes the request does not ask for the proof, Bob's abort is honoured,
-/// and he counts his coin again and nothing of the action. Returns what is
-/// off.
+/// row as `failed` names it, or with no `failed` row of the txid. `links`:
+/// the action links the refuted proof itself. After the passes the action
+/// reads its own word with no link, the request does not ask for the proof,
+/// Bob's abort is honoured, and he counts his coin again and nothing of the
+/// action. Returns what is off.
 async fn a_never_broadcast_row_is_let_go(
     kind: Kind,
     failed: Option<Row>,
+    links: bool,
     word: &str,
     n: u8,
 ) -> Vec<String> {
@@ -446,21 +448,17 @@ async fn a_never_broadcast_row_is_let_go(
     let action = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({b},'{word}','action',1,-1000,1,0,'pay','{txid}',X'{raw}',{NOW},{NOW})")).await;
     let coin = exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,spent_by,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{source},{basket},0,{action},1,{vout},2000,'storage','change','P2PKH','{src}',1,0,X'51',{NOW},{NOW})")).await;
     exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{action},{basket},1,1,0,1000,'storage','change','P2PKH','{txid}',1,0,X'51',{NOW},{NOW})")).await;
+    if links {
+        exec(&w, &format!("UPDATE transactions SET proven_tx_id = (SELECT proven_tx_id FROM proven_txs WHERE txid = '{txid}') WHERE transaction_id = {action}")).await;
+    }
     if failed.is_none() {
-        exec(
-            &w,
-            &format!("DELETE FROM outputs WHERE transaction_id = {t}"),
-        )
-        .await;
-        if kind == Kind::LinkedNoRequest {
-            // With no request a proof is a candidate by the row that links it.
-            exec(&w, &format!("UPDATE transactions SET proven_tx_id = (SELECT proven_tx_id FROM transactions WHERE transaction_id = {t}) WHERE transaction_id = {action}")).await;
+        for table in ["outputs", "transactions"] {
+            exec(
+                &w,
+                &format!("DELETE FROM {table} WHERE transaction_id = {t}"),
+            )
+            .await;
         }
-        exec(
-            &w,
-            &format!("DELETE FROM transactions WHERE transaction_id = {t}"),
-        )
-        .await;
     }
     w.set_services(Arc::new(chain_knows_nothing_of(n)));
 
@@ -471,7 +469,10 @@ async fn a_never_broadcast_row_is_let_go(
 
     let mut wrong = Vec::new();
     let after = view(&w, n).await;
-    println!("NEVER {kind:?} {failed:?} {word}: {after}");
+    println!("NEVER {kind:?} {failed:?} links {links} {word}: {after}");
+    if !after.contains(&format!("action:{word}:-")) {
+        wrong.push(format!("the action's own word: {after}"));
+    }
     if after.contains("req unmined") {
         wrong.push(format!("the request asks: {after}"));
     }
@@ -510,17 +511,20 @@ async fn a_never_broadcast_row_is_let_go(
     }
     wrong
         .into_iter()
-        .map(|e| format!("{kind:?} failed row {failed:?} {word}: {e}"))
+        .map(|e| format!("{kind:?} failed row {failed:?} links {links} {word}: {e}"))
         .collect()
 }
 
 /// The three failed-row shapes by the four words no broadcaster was given.
-async fn never_broadcast_rows_are_let_go(kind: Kind, mut n: u8) {
+async fn never_broadcast_rows_are_let_go(kind: Kind, links: bool, mut n: u8) {
     let mut wrong = Vec::new();
     for failed in [Some(Row::Released), Some(Row::Locked), None] {
         for word in ["nosend", "unsigned", "unprocessed", "nonfinal"] {
             n += 1;
-            wrong.extend(a_never_broadcast_row_is_let_go(kind, failed, word, n).await);
+            // With no request and no `failed` row a proof is a candidate by
+            // the action's link alone.
+            let links = links || (failed.is_none() && kind == Kind::LinkedNoRequest);
+            wrong.extend(a_never_broadcast_row_is_let_go(kind, failed, links, word, n).await);
         }
     }
     assert!(wrong.is_empty(), "off the rule:\n{}", wrong.join("\n"));
@@ -528,15 +532,26 @@ async fn never_broadcast_rows_are_let_go(kind: Kind, mut n: u8) {
 
 #[tokio::test]
 async fn a_never_broadcast_row_is_let_go_beside_a_completed_request() {
-    never_broadcast_rows_are_let_go(Kind::Check3, 110).await;
+    never_broadcast_rows_are_let_go(Kind::Check3, false, 110).await;
 }
 
 #[tokio::test]
 async fn a_never_broadcast_row_is_let_go_beside_an_invalid_request() {
-    never_broadcast_rows_are_let_go(Kind::Linked, 130).await;
+    never_broadcast_rows_are_let_go(Kind::Linked, false, 130).await;
 }
 
 #[tokio::test]
 async fn a_never_broadcast_row_is_let_go_beside_no_request() {
-    never_broadcast_rows_are_let_go(Kind::LinkedNoRequest, 150).await;
+    never_broadcast_rows_are_let_go(Kind::LinkedNoRequest, false, 150).await;
+}
+
+/// The same where the action links the refuted proof itself.
+#[tokio::test]
+async fn a_never_broadcast_row_that_links_the_proof_is_let_go_beside_a_completed_request() {
+    never_broadcast_rows_are_let_go(Kind::Check3, true, 170).await;
+}
+
+#[tokio::test]
+async fn a_never_broadcast_row_that_links_the_proof_is_let_go_beside_an_invalid_request() {
+    never_broadcast_rows_are_let_go(Kind::Linked, true, 190).await;
 }
