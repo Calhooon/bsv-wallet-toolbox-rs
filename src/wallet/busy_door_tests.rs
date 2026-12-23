@@ -507,6 +507,103 @@ async fn sign_action_on_another_process_action_error_still_aborts() {
     assert!(spendable, "the coin is spendable again");
 }
 
+/// `signAction` of `reference` with no spends: the refusal's text, an
+/// Internal `WalletFault`.
+async fn sign_fault(wallet: &Wallet<StorageSqlx, MockWalletServices>, reference: &str) -> String {
+    let args = SignActionArgs {
+        spends: HashMap::new(),
+        reference: reference.to_string(),
+        options: None,
+    };
+    match wallet.sign_action(args, Some(ORIGINATOR)).await {
+        Err(bsv_rs::Error::WalletFault(fault))
+            if fault.family == bsv_rs::WalletFaultFamily::Internal =>
+        {
+            fault.message.clone()
+        }
+        other => panic!("expected an Internal WalletFault, got {other:?}"),
+    }
+}
+
+/// A signing failure whose abort the store refuses (the writer held): the
+/// error does not say the coins were released, the action stays unsigned
+/// with its coin locked; then `abortAction` releases it.
+#[tokio::test]
+async fn a_signing_failure_whose_abort_is_busy_says_the_action_is_still_reserved() {
+    let (_dir, wallet) = wallet().await;
+    unsigned_action(&wallet, "sign-fails").await;
+    let coin = lock_a_coin_to(&wallet, "sign-fails").await;
+    pending(&wallet, "sign-fails", "25").await;
+    // An input to sign with no derivation: the signer refuses it.
+    {
+        let mut cache = wallet.pending_transactions.write().await;
+        let session = cache.get_mut("sign-fails").unwrap();
+        session.storage_inputs.insert(0);
+        session.transaction.inputs.push(SignerInput {
+            vin: 0,
+            source_txid: "25".repeat(32),
+            source_vout: 0,
+            satoshis: 1_000,
+            source_locking_script: Some(pay_lock()),
+            unlocking_script: None,
+            derivation_prefix: None,
+            derivation_suffix: None,
+            sender_identity_key: None,
+        });
+    }
+
+    let held = wallet.storage().write_tx().await.unwrap();
+    let text = sign_fault(&wallet, "sign-fails").await;
+    held.rollback().await.unwrap();
+    assert!(text.starts_with("Signing failed: "), "{text}");
+    assert!(!text.contains("UTXOs released"), "{text}");
+    assert!(
+        text.ends_with(
+            "the action is still reserved under its reference, and abortAction releases it."
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        action_and_coin(&wallet, "sign-fails", coin).await,
+        ("unsigned".to_string(), true),
+        "not aborted, the coin still locked to it"
+    );
+
+    let args = AbortActionArgs {
+        reference: "sign-fails".to_string(),
+    };
+    let aborted = wallet.abort_action(args, Some(ORIGINATOR)).await.unwrap();
+    assert!(aborted.aborted);
+    assert_eq!(
+        action_and_coin(&wallet, "sign-fails", coin).await,
+        ("failed".to_string(), false),
+        "aborted, the coin released"
+    );
+}
+
+/// A process failure whose abort answers an error that is not busy (the
+/// action was aborted already, its session still cached): the error says
+/// only what is true whatever the store did.
+#[tokio::test]
+async fn a_process_failure_whose_abort_errs_does_not_say_the_coins_were_released() {
+    let (_dir, wallet) = wallet().await;
+    unsigned_action(&wallet, "sign-aborted").await;
+    pending(&wallet, "sign-aborted", "26").await;
+    let args = AbortActionArgs {
+        reference: "sign-aborted".to_string(),
+    };
+    let auth = wallet.auth();
+    wallet.storage().abort_action(&auth, args).await.unwrap();
+
+    let text = sign_fault(&wallet, "sign-aborted").await;
+    assert!(text.starts_with("Process action failed: "), "{text}");
+    assert!(!text.contains("UTXOs released"), "{text}");
+    assert!(
+        text.ends_with("releases its coins if it is still reserved."),
+        "{text}"
+    );
+}
+
 /// Every row count `createAction` could touch, the default basket's coin
 /// locks and SQLite's sequence counters: equal before and after a refusal
 /// means the action wrote nothing.
