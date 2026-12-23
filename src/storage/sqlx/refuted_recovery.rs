@@ -23,8 +23,11 @@
 //!   held copy of the transaction that hashes to its txid (its inputs cannot
 //!   be read): the request reads `invalid`, and a `refutedProofNotRecovered`
 //!   note says why.
-//! - a RECEIVED row alone, or no `failed` row but one never broadcast: the
-//!   request reads `invalid`.
+//! - a RECEIVED row alone: the request reads `invalid`.
+//!
+//! With no `failed` row and none a broadcaster may have taken, nothing is
+//! written here: the demotion keeps the request of a row never broadcast at
+//! `nosend`, which its user may still send (`stale_proofs::keep_request_on`).
 //!
 //! Beside a live row of the txid (`storage_sqlx::live_rows_on`: one a
 //! broadcaster may have taken) the request stays that row's in every case

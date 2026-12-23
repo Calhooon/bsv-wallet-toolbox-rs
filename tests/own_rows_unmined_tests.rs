@@ -92,6 +92,9 @@ async fn a_refuted_proof_leaves_an_unsent_transaction_to_send() {
         case("sending", true, "sending", "", ("sending", "sending", &[])),
         case("sending", true, "none", "", ("sending", "unsent", &[])),
         case("sending", false, "unsent", "", ("sending", "unsent", &[])),
+        case("nosend", true, "nosend", "", ("nosend", "nosend", &[])),
+        case("nosend", true, "unsent", "", ("nosend", "nosend", &[])),
+        case("nonfinal", true, "nosend", "", ("nonfinal", "nosend", &[])),
         case(
             "sending",
             true,
@@ -186,6 +189,36 @@ async fn a_refuted_proof_leaves_an_unsent_transaction_to_send() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A `noSend` transaction whose proof, never checked, is refuted is still its
+/// user's to send.
+#[tokio::test]
+async fn a_kept_transaction_is_sent_after_a_refuted_proof() {
+    let f = Fixture::new().await;
+    let t = raw(Some(&f.coin_a.0), 0x71, 5_000);
+    let id = f.linked(&t, "nosend", true, "nosend").await;
+    ::sqlx::query("UPDATE proven_tx_reqs SET input_beef = X'0100'")
+        .execute(f.store.writer())
+        .await
+        .unwrap();
+    assert!(MonitorStorage::demote_stale_proof(&f.store, &t.0)
+        .await
+        .unwrap());
+    let args = StorageProcessActionArgs {
+        is_new_tx: false,
+        is_send_with: true,
+        is_no_send: false,
+        is_delayed: true,
+        reference: None,
+        txid: None,
+        raw_tx: None,
+        send_with: vec![t.0.clone()],
+    };
+    let sent = f.store.process_action(&f.auth_a(), args).await.unwrap();
+    assert_eq!(sent.send_with_results.unwrap()[0].status, "sending");
+    assert_eq!(f.word(id).await, "sending");
+    assert_eq!(f.request(&t.0).await.0, "unsent");
 }
 
 /// The monitor sends what the refuted proof left to send, and the request

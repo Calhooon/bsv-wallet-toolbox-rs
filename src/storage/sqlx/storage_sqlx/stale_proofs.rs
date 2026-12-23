@@ -26,7 +26,9 @@ pub(in crate::storage::sqlx) use may_be_taken;
 ///    checked proof, a take on record, a row or a request past the post. With
 ///    none beside a row still to be sent (`sending`), nobody took it: that
 ///    row keeps its word, and its request asks for no proof, it is one the
-///    monitor sends ([`serve_request_on`]).
+///    monitor sends ([`serve_request_on`]). With none and no such row the
+///    request asks nothing, and a `nosend` one stays so
+///    ([`keep_request_on`]).
 /// 1. `proven_tx_reqs`: the row goes back to `unmined`, its cause noted,
 ///    attempts 0, no proof link; when the completed row had been purged, a new `unmined` row is
 ///    inserted with the raw bytes taken from the proof row, so the bytes
@@ -78,11 +80,14 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     };
     let cause = unmined_cause_on(&mut *conn, txid).await?;
     let to_send = cause.is_none() && live_rows_on(&mut *conn, txid).await? > 0;
-    // 1. the request: back to unmined with its bytes.
-    let updated = if to_send {
-        unlink_request_on(&mut *conn, txid, &raw_tx, now).await?
-    } else {
+    // 1. the request: back to unmined with its bytes, on a cause alone.
+    let updated = if cause.is_some() {
         ask_again_on(&mut *conn, txid, &raw_tx, now).await?
+    } else {
+        if !to_send {
+            keep_request_on(&mut *conn, txid).await?;
+        }
+        unlink_request_on(&mut *conn, txid, &raw_tx, now).await?
     };
     // A request is made only for a txid the store holds a transaction row
     // of: a competitor's proof row alone (the competitor ask's) is no
@@ -184,6 +189,22 @@ async fn unlink_request_on(
     .execute(&mut *conn)
     .await?
     .rows_affected())
+}
+
+/// The request of `txid` where nothing says it was taken and no row of it is
+/// to be sent: one that would be sent or asked about asks nothing, `nosend`
+/// beside a row never broadcast, which its user may still send, else
+/// `invalid`. One that asks nothing keeps its word.
+async fn keep_request_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET status = CASE WHEN EXISTS (SELECT 1 FROM transactions t \
+             WHERE t.txid = ?1 AND t.status <> 'failed') THEN 'nosend' ELSE 'invalid' END \
+         WHERE txid = ?1 AND status IN ('unsent', 'sending', 'unprocessed', 'unknown', 'unfail')",
+    )
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// The end of a demotion: a request that reads `unmined` names its cause;
