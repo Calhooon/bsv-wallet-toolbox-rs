@@ -100,6 +100,7 @@ mod sequence_number_tests;
 #[cfg(test)]
 mod sibling_bump_tests;
 mod storage_sqlx;
+mod stored_spenders;
 mod sync;
 #[cfg(test)]
 mod void_lineage_tests;

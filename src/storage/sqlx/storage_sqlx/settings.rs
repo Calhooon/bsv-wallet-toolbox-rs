@@ -99,6 +99,8 @@ impl StorageSqlx {
             self.ensure_locked_inputs_schema().await?;
             super::monitor_state::ensure_monitor_state_schema(self.writer()).await?;
             super::proof_root_checks::ensure_proof_root_checks_schema(self.writer()).await?;
+            // 007's index, where no version of either line has made it.
+            crate::storage::sqlx::stored_spenders::ensure_updated_at_index(self.writer()).await?;
             // The memory's `accepted` rows held before 009 read `handed`,
             // once a store (its marker read ahead of any write). Ahead of
             // 006, which spares a row whose memory reads `accepted`.
