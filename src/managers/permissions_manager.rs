@@ -1711,7 +1711,11 @@ impl WalletPermissionsManager {
     /// with `includeExpired` true (`:3080-3117`, `:3163-3194`,
     /// `:3196-3239`): per lookup value, `listOutputs` on the kind's admin
     /// basket with the tags, every tag required, entire transactions, as
-    /// the admin originator; the matched token's expiry. An underlying that
+    /// the admin originator; the matched token's expiry, a live token's
+    /// ahead of an expired one's (the reference answers the first match: its
+    /// renewal spends the expired token, and until #751 lane b's does here
+    /// that token stands beside the one minted after it, which it must not
+    /// hide). An underlying that
     /// cannot list (a `ProtoWallet`) holds no token, and the request's path
     /// stays as it was before the lookup; every other list fault is returned
     /// as it came (the reference throws, `:3092`, `:3172`, `:3208`): the wallet could not look.
@@ -1755,13 +1759,19 @@ impl WalletPermissionsManager {
                     .collect(),
                 _ => continue,
             };
+            let mut expired = None;
             for source in sources {
                 let Some(fields) = self.signed_token_fields(source, count).await else {
                     continue;
                 };
-                if let Some(expiry) = self.token_expiry(&fields, &normalized, query).await {
-                    return Ok(Some(expiry));
+                match self.token_expiry(&fields, &normalized, query).await {
+                    Some(expiry) if is_token_expired(expiry) => expired = Some(expiry),
+                    Some(expiry) => return Ok(Some(expiry)),
+                    None => {}
                 }
+            }
+            if expired.is_some() {
+                return Ok(expired);
             }
         }
         Ok(None)
@@ -2432,7 +2442,8 @@ mod tests {
             _args: GetPublicKeyArgs,
             _originator: Option<&str>,
         ) -> bsv_rs::Result<GetPublicKeyResult> {
-            unimplemented!()
+            // A grant's mint begins with the token key; this wallet has none.
+            Err(bsv_rs::Error::WalletError("no mint here".to_string()))
         }
         async fn reveal_counterparty_key_linkage(
             &self,
@@ -2453,7 +2464,6 @@ mod tests {
             _args: EncryptArgs,
             _originator: Option<&str>,
         ) -> bsv_rs::Result<EncryptResult> {
-            // A grant's mint begins with encrypt; this wallet keeps no outputs.
             Err(bsv_rs::Error::WalletError("no mint here".to_string()))
         }
         async fn decrypt(

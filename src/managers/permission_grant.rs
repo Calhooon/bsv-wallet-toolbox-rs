@@ -17,9 +17,9 @@ use bsv_rs::wallet::{CreateSignatureArgs, EncryptArgs};
 use tokio::sync::{oneshot, watch};
 
 use super::{
-    normalize_originator, permission_token_protocol, proto_wallet_refuses, Counterparty, Error,
-    PermissionRequest, PermissionToken, PermissionType, PushDrop, Result, TokenQuery,
-    WalletPermissionsManager,
+    is_token_expired, normalize_originator, permission_token_protocol, proto_wallet_refuses,
+    Counterparty, Error, PermissionRequest, PermissionToken, PermissionType, PushDrop, Result,
+    TokenQuery, WalletPermissionsManager,
 };
 
 /// The window in which a fresh grant admits and skips a duplicate mint
@@ -292,18 +292,19 @@ impl WalletPermissionsManager {
         Ok(())
     }
 
-    /// `grantPersistentPermission` (`:1104-1149`): the mint, skipped for
-    /// a request whose grant is cached, inside its cover or minting, never
-    /// for a renewal (`:1112-1124`), the in-flight mint awaited before; a
-    /// renewal to `renew_permission_on_chain` (`:1127-1128`), else
-    /// `create_permission_on_chain` (`:1129`), published in flight while it
-    /// runs (`:1133-1144`); then the five-minute cache entry (`:1147`) and
-    /// the recent-grant mark (`:1148`). A failed mint is returned, nothing
-    /// cached. A spending grant is cached and mints nothing until #751 lane
-    /// c: the port reads no spending token yet, so the reference's uncached
-    /// spending mint (`:1112-1115`, `:1147`) would prompt every spend and
-    /// leave a token nothing reads; its mint lands with its lookup.
-    async fn grant_persistent_permission(
+    /// `grantPersistentPermission` (`:1104-1149`): one mint at a time for a
+    /// request's key, claimed before anything is awaited; the mint skipped,
+    /// not for a renewal, while the grant is held already
+    /// (`grant_needs_no_mint`); a renewal to `renew_permission_on_chain`
+    /// (`:1127-1128`), else `create_permission_on_chain` (`:1129`); then the
+    /// five-minute cache entry (`:1147`) and the recent-grant mark
+    /// (`:1148`), both ahead of the claim's end, so whoever waited on the
+    /// mint reads them. A failed mint is returned, nothing cached. A spending
+    /// grant is cached and mints nothing until #751 lane c: the port reads no
+    /// spending token yet, so the reference's uncached spending mint
+    /// (`:1112-1115`, `:1147`) would prompt every spend and leave a token
+    /// nothing reads; its mint lands with its lookup.
+    pub(super) async fn grant_persistent_permission(
         &self,
         request: &PermissionRequest,
         expiry: u64,
@@ -314,40 +315,66 @@ impl WalletPermissionsManager {
             self.cache_permission(key, expiry).await;
             return Ok(());
         }
+        let _minting = loop {
+            match self.claim_mint(&key) {
+                Ok(claim) => break claim,
+                // The sender drops when that mint ends, landed or not.
+                Err(mut minting) => drop(minting.changed().await),
+            }
+        };
         let renewal = request.renewal == Some(true);
-        let in_flight = locked(&self.mints_in_flight).get(&key).cloned();
-        let mut skip = !renewal
-            && (self.is_permission_cached(&key).await
-                || self.is_recently_granted(&key)
-                || in_flight.is_some());
-        if let (true, Some(mut minting)) = (skip, in_flight) {
-            // The sender drops when the mint ends; only a mint that landed skips.
-            let _ = minting.changed().await;
-            skip = self.is_permission_cached(&key).await || self.is_recently_granted(&key);
-        }
-        if !skip {
-            let (minting, waiting) = watch::channel(());
-            locked(&self.mints_in_flight).insert(key.clone(), waiting);
-            let mark = InFlight {
-                mints: &self.mints_in_flight,
-                key: &key,
-                _minting: minting,
-            };
-            let minted = match (renewal, request.previous_token.as_ref()) {
-                (true, Some(previous)) => {
-                    Self::renew_permission_on_chain(previous, request, expiry, amount)
-                }
-                _ => {
-                    self.create_permission_on_chain(request, expiry, amount)
-                        .await
-                }
-            };
-            drop(mark);
-            minted?;
+        if let (true, Some(previous)) = (renewal, &request.previous_token) {
+            Self::renew_permission_on_chain(previous, request, expiry, amount)?;
+        } else if renewal || !self.grant_needs_no_mint(request, &key, expiry).await? {
+            self.create_permission_on_chain(request, expiry, amount)
+                .await?;
         }
         self.cache_permission(key.clone(), expiry).await;
-        self.mark_recent_grant(key);
+        self.mark_recent_grant(key.clone());
         Ok(())
+    }
+
+    /// The one mint in flight for `key` (`mintsInFlight`, `:1133-1144`),
+    /// taken or, held by another grant, that grant's end to wait on.
+    fn claim_mint<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> std::result::Result<InFlight<'a>, watch::Receiver<()>> {
+        let mut mints = locked(&self.mints_in_flight);
+        if let Some(minting) = mints.get(key) {
+            return Err(minting.clone());
+        }
+        let (minting, waiting) = watch::channel(());
+        mints.insert(key.to_string(), waiting);
+        Ok(InFlight {
+            mints: &self.mints_in_flight,
+            key,
+            _minting: minting,
+        })
+    }
+
+    /// Whether a grant would buy nothing: its key cached or inside its
+    /// cover (`:1112-1124`); its `expiry` past; or a live token for it in
+    /// the store, minted while the host was deciding (another device, or a
+    /// prompt answered past the cover). The reference makes the last read
+    /// for a grouped grant alone (`:1256`) and would mint a second token
+    /// here.
+    async fn grant_needs_no_mint(
+        &self,
+        request: &PermissionRequest,
+        key: &str,
+        expiry: u64,
+    ) -> Result<bool> {
+        if is_token_expired(expiry)
+            || self.is_permission_cached(key).await
+            || self.is_recently_granted(key)
+        {
+            return Ok(true);
+        }
+        let stored = self
+            .find_stored_token(&request.originator, &token_query(request)?)
+            .await?;
+        Ok(stored.is_some_and(|expiry| !is_token_expired(expiry)))
     }
 
     /// `hasRecentOrPendingGrantCore` (`:5652-5658`): cached or inside the

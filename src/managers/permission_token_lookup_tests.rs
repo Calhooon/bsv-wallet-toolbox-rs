@@ -277,7 +277,7 @@ const PROTOCOL_TAGS: [&str; 5] = [
 
 /// A protocol token for `APP` on the witness protocol, everyday, `self`,
 /// under the reference's stored tags.
-async fn seed_protocol(scene: &Scene, expiry: i64) {
+pub(super) async fn seed_protocol(scene: &Scene, expiry: i64) {
     seed_protocol_under(scene, APP, expiry, &PROTOCOL_TAGS).await;
 }
 
@@ -466,9 +466,9 @@ async fn no_protocol_token_refuses_seek_false_and_prompts_seek_true_as_before() 
     assert_eq!(prompts(&scene), 0);
     assert!(protocol_call(&scene, true).await.unwrap());
     assert_eq!(prompts(&scene), 1);
-    // The grant's mint reads the token key once (step 2a); this wallet has
-    // no coin, so the mint fails and the grant stands on the cache.
-    assert_eq!(scene.counted.reads(), (4, 0, 1));
+    // The grant's mint reads the token key once and looks for a token once
+    // more (step 2a); this wallet has no coin, so it fails.
+    assert_eq!(scene.counted.reads(), (6, 0, 1));
 }
 
 #[tokio::test]
@@ -528,8 +528,9 @@ async fn no_basket_token_or_an_expired_one_prompts_as_before() {
     let scene = scene().await;
     assert!(basket_call(&scene).await.unwrap());
     assert_eq!(prompts(&scene), 1);
-    // The grant's mint reads the token key once, and fails unfunded.
-    assert_eq!(scene.counted.reads(), (2, 0, 1));
+    // The grant's mint reads the token key once and looks for a token once
+    // more, then fails unfunded.
+    assert_eq!(scene.counted.reads(), (4, 0, 1));
     let scene = scene_with_basket(expired()).await;
     assert!(basket_call(&scene).await.unwrap());
     assert_eq!(prompts(&scene), 1);
@@ -557,8 +558,9 @@ async fn no_certificate_token_or_an_expired_one_prompts_as_before() {
     let scene = scene().await;
     assert!(certificate_call(&scene).await.unwrap());
     assert_eq!(prompts(&scene), 1);
-    // The grant's mint reads the token key once, and fails unfunded.
-    assert_eq!(scene.counted.reads(), (2, 0, 1));
+    // The grant's mint reads the token key once and looks for a token once
+    // more, then fails unfunded.
+    assert_eq!(scene.counted.reads(), (4, 0, 1));
     let scene = self::scene().await;
     seed_certificate(&scene, expired()).await;
     assert!(certificate_call(&scene).await.unwrap());
@@ -686,7 +688,7 @@ async fn a_token_under_this_wallets_key_with_a_bad_signature_does_not_answer() {
     assert_eq!(prompts(&scene), 1);
     // Both passes list it; the key matches; the signature does not, so no
     // field is decrypted.
-    assert_eq!(scene.counted.reads(), (2, 0, 1));
+    assert_eq!(scene.counted.reads(), (4, 0, 1));
 }
 
 // =========================================================================

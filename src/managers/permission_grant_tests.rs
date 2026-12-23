@@ -16,8 +16,8 @@ use bsv_rs::wallet::GetPublicKeyArgs;
 use tokio::sync::mpsc;
 
 use super::permission_token_lookup_tests::{
-    basket_call, certificate_call, live, protocol_call, refusal, scene, strings, verifier,
-    witness_protocol, Scene, ADMIN, APP, BASKET, CERT_TYPE,
+    basket_call, certificate_call, live, prompts, protocol_call, refusal, scene, seed_protocol,
+    strings, verifier, witness_protocol, Scene, ADMIN, APP, BASKET, CERT_TYPE,
 };
 use super::*;
 
@@ -376,15 +376,20 @@ async fn a_spending_grant_is_admitted_from_the_cache_and_mints_nothing_until_lan
     assert_eq!(minted(&scene).await, 0, "no spending token until lane c");
 }
 
-#[tokio::test]
-async fn a_duplicate_grant_inside_the_cover_mints_once() {
-    let scene = funded().await;
-    let request = PermissionRequest {
+/// The witness protocol call's request.
+fn protocol_request() -> PermissionRequest {
+    PermissionRequest {
         privileged: Some(false),
         protocol_id: Some(witness_protocol()),
         counterparty: Some("self".to_string()),
         ..PermissionRequest::bare(PermissionType::Protocol, APP)
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_duplicate_grant_inside_the_cover_mints_once() {
+    let scene = funded().await;
+    let request = protocol_request();
     let flow = &scene.manager;
     assert!(flow.request_permission_flow(request.clone()).await.unwrap());
     assert!(flow.request_permission_flow(request).await.unwrap());
@@ -482,4 +487,227 @@ async fn a_mint_cancelled_midway_leaves_no_mint_in_flight() {
     drop(grant);
     assert_eq!(in_flight(&manager), 0, "a cancelled mint clears its mark");
     assert!(call.await.unwrap().unwrap());
+}
+
+// =========================================================================
+// What a grant spends
+// =========================================================================
+
+/// The wallet's own money: its transactions past the seeded funding, its
+/// free coins, and what they hold.
+async fn purse(scene: &Scene) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM transactions WHERE description != 'grant funding'), \
+         COUNT(*), COALESCE(SUM(satoshis), 0) FROM outputs \
+         WHERE spendable = 1 AND spent_by IS NULL AND change = 1",
+    )
+    .fetch_one(scene.counted.inner.storage().pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn money_a_lasting_grant_spends_one_satoshi_and_its_fee_at_the_grant() {
+    let scene = scene().await;
+    fund(&scene, 0xfe).await;
+    assert_eq!(purse(&scene).await, (0, 1, 100_000));
+    assert!(protocol_call(&scene, true).await.unwrap());
+    let (actions, _, left) = purse(&scene).await;
+    assert_eq!((actions, minted(&scene).await), (1, 1));
+    // The fee at the default 101 sat/kB, for the token's six fields and the
+    // change this first spend splits into the default basket's coins.
+    let raw: Vec<u8> = sqlx::query_scalar(
+        "SELECT raw_tx FROM transactions WHERE description = 'Grant protocol permission'",
+    )
+    .fetch_one(scene.counted.inner.storage().pool())
+    .await
+    .unwrap();
+    let fee = 100_000 - left - 1;
+    assert!((83..=85).contains(&fee), "{fee} for {} bytes", raw.len());
+    let services = scene.counted.inner.services();
+    assert_eq!(services.call_count("post_beef"), 0, "the monitor sends it");
+}
+
+#[tokio::test]
+async fn money_a_refused_an_ephemeral_and_a_spending_grant_spend_nothing() {
+    for answer in ["deny", "ephemeral", "spending"] {
+        let scene = funded().await;
+        let (manager, mut asked) = asking(&scene).await;
+        let call = if answer == "spending" {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.ensure_spending_permission(APP, 2_500, None).await })
+        } else {
+            spawn_call(&manager)
+        };
+        let id = asked.recv().await.unwrap();
+        let expiry = Some(live().unsigned_abs());
+        match answer {
+            "deny" => manager.deny_permission(&id).unwrap(),
+            kind => {
+                let ephemeral = kind == "ephemeral";
+                let granted = manager.grant_permission(&id, expiry, ephemeral, None);
+                granted.await.unwrap();
+            }
+        }
+        assert_eq!(call.await.unwrap().is_ok(), answer != "deny");
+        assert_eq!(purse(&scene).await, (0, 2, 200_000), "{answer}");
+    }
+}
+
+/// The error a persistent grant of the witness protocol answers with.
+async fn failed_grant(scene: &Scene) -> Error {
+    let expiry = live().unsigned_abs();
+    let request = protocol_request();
+    let grant = scene
+        .manager
+        .grant_persistent_permission(&request, expiry, None);
+    let error = grant.await.unwrap_err();
+    assert_eq!(in_flight(&scene.manager), 0);
+    let cached = seek_false(&scene.manager).await;
+    assert!(cached.is_err(), "a failed mint caches nothing");
+    error
+}
+
+#[tokio::test]
+async fn money_a_mint_that_fails_spends_nothing_and_locks_no_coin() {
+    // The store refuses the action's last write: its coin is chosen and
+    // its transaction signed by then.
+    let scene = funded().await;
+    let full = "CREATE TRIGGER full BEFORE INSERT ON proven_tx_reqs \
+                BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+    let db = scene.counted.inner.storage().writer();
+    sqlx::query(full).execute(db).await.unwrap();
+    let error = failed_grant(&scene).await.to_string();
+    assert!(error.contains("Process action failed"), "{error}");
+    assert_eq!(purse(&scene).await, (0, 2, 200_000));
+    // The same coins buy the token once the store writes again.
+    let db = scene.counted.inner.storage().writer();
+    sqlx::query("DROP TRIGGER full").execute(db).await.unwrap();
+    assert!(protocol_call(&scene, true).await.unwrap());
+    assert_eq!(minted(&scene).await, 1);
+    // No coin to choose.
+    let scene = self::scene().await;
+    failed_grant(&scene).await;
+    assert_eq!(purse(&scene).await, (0, 0, 0));
+}
+
+/// A grant dropped at any step leaves the whole mint or none of it, and the
+/// grant made again ends with one token.
+#[tokio::test]
+async fn money_a_grant_cancelled_at_any_step_locks_no_coin_and_mints_once_after() {
+    use std::future::Future;
+    use std::task::Poll;
+    let expiry = live().unsigned_abs();
+    let request = protocol_request();
+    let (mut steps, mut finished) = (0, false);
+    while !finished {
+        let scene = funded().await;
+        let mut grant = Box::pin(
+            scene
+                .manager
+                .grant_persistent_permission(&request, expiry, None),
+        );
+        for _ in 0..=steps {
+            let polled = std::future::poll_fn(|cx| Poll::Ready(grant.as_mut().poll(cx))).await;
+            finished = polled.is_ready();
+            if finished {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(grant);
+        steps += 1;
+        assert_eq!(in_flight(&scene.manager), 0);
+        let left = purse(&scene).await;
+        let whole = left.0 == 1 && minted(&scene).await == 1;
+        assert!(left == (0, 2, 200_000) || whole, "step {steps}: {left:?}");
+        let again = scene
+            .manager
+            .grant_persistent_permission(&request, expiry, None);
+        again.await.unwrap();
+        assert_eq!(minted(&scene).await, 1, "step {steps}");
+    }
+    assert!(steps > 5, "the grant was dropped midway: {steps}");
+}
+
+#[tokio::test]
+async fn money_a_grant_after_an_expired_token_is_honoured_and_minted_once() {
+    let scene = funded().await;
+    seed_protocol(&scene, live() - 7200).await;
+    assert!(protocol_call(&scene, true).await.unwrap());
+    age(&scene.manager).await;
+    assert!(protocol_call(&scene, true).await.unwrap());
+    assert_eq!(
+        prompts(&scene),
+        1,
+        "the live token answers, not the expired one"
+    );
+    assert_eq!(minted(&scene).await, 2, "the expired token and one mint");
+}
+
+#[tokio::test]
+async fn money_a_grant_answered_after_the_cover_finds_the_token_and_mints_nothing() {
+    let scene = funded().await;
+    let (manager, mut asked) = asking(&scene).await;
+    let call = spawn_call(&manager);
+    let id = asked.recv().await.unwrap();
+    // Another manager over the wallet grants the same while this one asks.
+    assert!(protocol_call(&scene, true).await.unwrap());
+    let expiry = Some(live().unsigned_abs());
+    let granted = manager.grant_permission(&id, expiry, false, None).await;
+    granted.unwrap();
+    assert!(call.await.unwrap().unwrap());
+    assert_eq!(minted(&scene).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn money_grants_racing_for_one_key_mint_once() {
+    for _ in 0..20 {
+        let scene = funded().await;
+        let manager = Arc::new(restarted(&scene));
+        let expiry = live().unsigned_abs();
+        let grants: Vec<_> = (0..8)
+            .map(|_| {
+                let manager = Arc::clone(&manager);
+                tokio::spawn(async move {
+                    let request = protocol_request();
+                    manager
+                        .grant_persistent_permission(&request, expiry, None)
+                        .await
+                })
+            })
+            .collect();
+        for grant in grants {
+            grant.await.unwrap().unwrap();
+        }
+        assert_eq!(minted(&scene).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn money_a_grant_already_expired_mints_nothing() {
+    let scene = funded().await;
+    let (manager, mut asked) = asking(&scene).await;
+    let call = spawn_call(&manager);
+    let id = asked.recv().await.unwrap();
+    let past = Some(live().unsigned_abs() - 7200);
+    let granted = manager.grant_permission(&id, past, false, None).await;
+    granted.unwrap();
+    assert!(call.await.unwrap().unwrap());
+    assert_eq!(purse(&scene).await, (0, 2, 200_000));
+}
+
+#[tokio::test]
+async fn money_a_renewal_with_no_token_to_renew_mints_one() {
+    let scene = funded().await;
+    let request = PermissionRequest {
+        renewal: Some(true),
+        ..protocol_request()
+    };
+    let expiry = live().unsigned_abs();
+    let granted = scene
+        .manager
+        .grant_persistent_permission(&request, expiry, None);
+    granted.await.unwrap();
+    assert_eq!(minted(&scene).await, 1);
 }
