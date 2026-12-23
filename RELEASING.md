@@ -17,17 +17,12 @@
 - `main` is the stable line, for quick fixes another project can take while the programme runs; its tags are plain `vX.Y.Z`.
 - `beta` is the programme's line (epic #80); its tags are `vX.Y.Z-beta.N` or `vX.Y.Z-beta.N.M`, published as prereleases on crates.io (semver) and on GitHub. `beta.N` carried the number of the bsv-rs prerelease the line pinned while it pinned one exactly (through `=0.9.0-beta.10`); the line now requires `bsv-rs` `"0.10"` from the registry, so `N` is the line's own count. `beta.N.M` is a later prerelease on the same `N`, which semver orders after `beta.N` and before `beta.N+1`.
 - Both are protected with the same rules; each requires the checks its own `ci.yml` runs (step 2), and `main` takes beta's five when beta merges into it. `ci.yml` runs on pull requests and pushes into either, and on beta's merge-queue groups (`merge_group`).
-- `main` merges into `beta` after every stable patch, so beta never lacks a fix main shipped.
-- `beta` merges into `main` only at the fleet's gate (the owner's word of 2026-10-27, verbatim on the stack's rulings page: "no merge to main until god tier and 110% confidence nothing breaks and we in conformance with other SDKs and all other sdk issues are logged on their repos"): every scoreboard row at its target with recorded evidence and all six phases exited (the table and the phases as they last stood: `git show c2cf9c92:docs/NORTH-STAR.md`); the gates and the production reads green; conformance with the other SDKs proven, the divergence table in `docs/ARCHITECTURE.md` empty or every row carrying a filing number on the other SDK's repository (ts-stack, go-sdk, py-sdk, the BRCs) or the word `ours` with its reading, nothing on it an unfiled finding against another SDK; then as the next minor, after the CLI's gate passes on a `vX.Y.0-beta.N` prerelease and a day of canary. Until then `beta` ships prereleases and `main` takes its own quick fixes. The word binds every crate's `main`, not this one alone.
+- `main` takes a change only for an emergency, and ends at the cut of 0.14.0.
+- `beta` merges into `main` at the cut of 0.14.0, when the milestone [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8) is closed. Its exit: a host on 0.13.10 moves to 0.14.0 and loses no fix, its store opens with no manual step, and `main` is the only line. The door's speed and the memory of receiving a 10 MB bundle are measured once before it (#910, #908). This is the owner's word of 2026-12-22; it replaces his word of 2026-10-27, which made the merge wait on every row of a scoreboard this repository no longer keeps (as it last stood: `git show c2cf9c92:docs/NORTH-STAR.md`). After the cut there is one line, `main`.
 - The release check refuses a plain tag on a commit beta holds but main does not, a beta tag on a commit beta does not hold, a tag that differs from `Cargo.toml`, and any other prerelease shape (`-rc.N`, a third part after `-beta.N.M`, a part with a leading zero, and the like); it takes `-beta.N` and `-beta.N.M` alike as beta's.
 - A tag of any kind is the owner's word.
 
-The canary order at that merge:
-
-1. The toolbox tags `vX.Y.0-beta.N` on `beta`; the prerelease publishes.
-2. The CLI's beta builds against that prerelease and runs its gate; a day of canary follows.
-3. `beta` merges into `main`, and the minor `vX.Y.0` is tagged on `main`.
-4. The CLI re-pins to the minor on its `main`, as a patch of the CLI.
+The order at the cut is the rows of [#910](https://github.com/Calhooon/bsv-wallet-toolbox-rs/issues/910): the release commit rehearsed in CI a day early, the merge, the tag, and every consumer moved the same week. The mutation run and the `semver` check are steps of a release, not of a pull request.
 
 Rollback is the previous pin: the CLI returns to the version it pinned before, and the toolbox supersedes the bad version with the next patch (step 9).
 
