@@ -140,7 +140,7 @@ async fn a_call_that_finds_the_mark_set_partitions_from_the_rows() {
     // What an earlier call dropped with the mark set may have left: the
     // fields apart from the rows (every row still names A).
     assert!(mgr.is_available().await);
-    mgr.set_rows_in_doubt(true);
+    mgr.set_switch_unfinished(true);
     *mgr.backup_indices.write().await = Vec::new();
     mgr.auth_id.write().await.user_id = Some(id_a + 100);
     *lock_write(&mgr.cached_settings).unwrap() = Some(TableSettings {
@@ -198,7 +198,7 @@ async fn a_rebuild_from_older_rows_never_writes_after_one_from_newer_rows() {
     drop(held);
     older.await.unwrap().unwrap();
     moved.await.unwrap();
-    let newer = mgr.partition().await.unwrap();
+    let newer = mgr.partition_on(B).await.unwrap();
     let after = fields(&mgr).await;
     eprintln!(
         "WITNESS two rebuilds: rows moved while the older waited: {early}; {} {after:?}",

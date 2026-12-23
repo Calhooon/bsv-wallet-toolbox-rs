@@ -303,3 +303,186 @@ async fn a_store_added_that_never_answers_keeps_no_set_active_waiting() {
     assert!(add_waits);
     add.abort();
 }
+
+/// A store `sik` whose row of the wallet's user names `active`.
+async fn naming(sik: &str, active: &str) -> Arc<bsv_wallet_toolbox_rs::StorageSqlx> {
+    let s = store(sik).await;
+    let (u, _) = s.find_or_insert_user(ALICE).await.unwrap();
+    s.update_user_active_storage(u.user_id, active)
+        .await
+        .unwrap();
+    s
+}
+
+const DENIED: &str = "Access denied: Operation requires active storage";
+
+/// On B, `set_active(A)` fails at B and leaves the rows A, B; a certificate
+/// is then written on B and a store is added. The manager stays on B, not
+/// enabled, and still answers the certificate. A store that names B, or A
+/// (the switch's other side), joins as a backup, and `set_active` to either
+/// store completes with the certificate there.
+#[tokio::test]
+async fn a_store_added_after_a_failed_switch_never_moves_the_active() {
+    let cell = Cell {
+        n: 2,
+        switched: true,
+        role: Role::Active,
+        fails: Fails::SetActive,
+    };
+    for names in [DST, SRC] {
+        for to in [SRC, DST] {
+            let (doubles, mgr) = setup(cell).await;
+            arm(&doubles[1], Fails::SetActive, true);
+            let failed = refusal(&mgr.set_active(SRC).await);
+            arm(&doubles[1], Fails::SetActive, false);
+            let written = plain_write(&doubles, &mgr).await;
+            let c = naming(THIRD, names).await;
+            let added = refusal(&mgr.add_wallet_storage_provider(c.clone()).await);
+            let after = state(&mgr).await;
+            let backups = mgr.get_backup_stores().await;
+            let auth = mgr.get_auth(false).await.unwrap();
+            let seen = mgr
+                .find_certificates(&auth, FindCertificatesArgs::default())
+                .await
+                .unwrap()
+                .len();
+            let done = refusal(&mgr.set_active(to).await);
+            let end = state(&mgr).await;
+            let certificates = "SELECT COUNT(*) FROM certificates";
+            let on_new = match to {
+                SRC => count(&doubles[0].inner, certificates).await,
+                _ => count(&doubles[1].inner, certificates).await,
+            };
+            println!("WITNESS C names {}: {failed}; written on {written:?}; add {added}: {after:?}, seen {seen}; set_active({}) {done}: {end:?}, on it {on_new}", name(names), name(to));
+            assert_eq!(failed, "Storage error: B refused set_active");
+            assert_eq!(written, vec!["B".to_string()]);
+            assert_eq!(added, "ok");
+            assert_eq!(after, ("B".to_string(), false));
+            assert_eq!(backups, vec![SRC.to_string(), THIRD.to_string()]);
+            assert_eq!(seen, 1);
+            assert_eq!(done, "ok");
+            assert_eq!((end, on_new), ((name(to).to_string(), true), 1));
+        }
+    }
+}
+
+/// As above, the store added naming itself: it conflicts, the manager stays
+/// on B, and `set_active` is refused, as with any conflicting store. Once
+/// the host has that store name B, `set_active` finishes the switch.
+#[tokio::test]
+async fn a_conflicting_store_added_after_a_failed_switch_never_moves_the_active() {
+    let cell = Cell {
+        n: 2,
+        switched: true,
+        role: Role::Active,
+        fails: Fails::SetActive,
+    };
+    for to in [SRC, DST] {
+        let (doubles, mgr) = setup(cell).await;
+        arm(&doubles[1], Fails::SetActive, true);
+        let failed = refusal(&mgr.set_active(SRC).await);
+        arm(&doubles[1], Fails::SetActive, false);
+        plain_write(&doubles, &mgr).await;
+        let c = naming(THIRD, THIRD).await;
+        let added = refusal(&mgr.add_wallet_storage_provider(c.clone()).await);
+        let after = (state(&mgr).await, mgr.get_conflicting_stores().await);
+        let refused = [
+            refusal(&mgr.set_active(DST).await),
+            refusal(&mgr.set_active(SRC).await),
+        ];
+        let still = state(&mgr).await;
+        c.set_active(&AuthId::with_user_id(ALICE, 1), DST)
+            .await
+            .unwrap();
+        let done = refusal(&mgr.set_active(to).await);
+        let end = state(&mgr).await;
+        println!("WITNESS C names C: {failed}; add {added}: {after:?}; set_active(B), (A) {refused:?}: {still:?}; C names B: set_active({}) {done}: {end:?}", name(to));
+        let on_b = ("B".to_string(), false);
+        assert_eq!(added, "ok");
+        assert_eq!(after, (on_b.clone(), vec![THIRD.to_string()]));
+        assert_eq!(refused, [DENIED; 2].map(str::to_string));
+        assert_eq!(still, on_b);
+        assert_eq!(done, "ok");
+        assert_eq!(end, (name(to).to_string(), true));
+        assert_eq!(rows(&doubles).await, vec![name(to).to_string(); 2]);
+    }
+}
+
+/// A switch from A to B whose backup did not end: every row names B, which
+/// holds a part of A's 1,500 rows. A store added then leaves the manager on
+/// A, not enabled; `set_active(B)` finishes the switch and B holds them all.
+#[tokio::test]
+async fn a_store_added_after_an_unfinished_backup_never_moves_the_active() {
+    let cell = Cell {
+        n: 2,
+        switched: false,
+        role: Role::Target,
+        fails: Fails::SetActive,
+    };
+    let (doubles, mgr) = setup(cell).await;
+    arm(&doubles[1], Fails::SetActive, true);
+    let failed = refusal(&mgr.set_active(DST).await);
+    arm(&doubles[1], Fails::SetActive, false);
+    exec(
+        &doubles[0].inner,
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) \
+         INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, \
+         lock_time, description, created_at, updated_at) \
+         SELECT 1, 'completed', 'r' || i, 0, 5, 1, 0, 'a row of A', \
+         '2026-01-01 00:00:00', '2026-01-01 00:00:00' FROM n",
+    )
+    .await;
+    arm(&doubles[1], Fails::SyncLost, true);
+    let retried = refusal(&mgr.set_active(DST).await);
+    arm(&doubles[1], Fails::SyncLost, false);
+    let c = naming(THIRD, DST).await;
+    let added = refusal(&mgr.add_wallet_storage_provider(c.clone()).await);
+    let held = "SELECT COUNT(*) FROM transactions";
+    let after = (state(&mgr).await, count(&doubles[1].inner, held).await);
+    let done = word(&mgr.set_active(DST).await);
+    let end = (state(&mgr).await, count(&doubles[1].inner, held).await);
+    println!("WITNESS {failed}; {retried}; add {added}: {after:?}; set_active(B) {done}: {end:?}");
+    assert_eq!(retried, "Storage error: B sync answer lost");
+    assert_eq!(added, "ok");
+    assert_eq!(after.0, ("A".to_string(), false));
+    assert!(after.1 < 1500);
+    assert_eq!(done, "ok");
+    assert_eq!(end, (("B".to_string(), true), 1500));
+}
+
+/// A manager running on A alone, whose row names B; B is added, naming
+/// itself. The manager stays on A, not enabled, B conflicting; `set_active`
+/// to A is refused, since B may hold what A does not, a failed switch to B
+/// before it or not, and `set_active(B)` moves to the store both rows name,
+/// what A holds with it.
+#[tokio::test]
+async fn a_store_the_rows_name_becomes_the_active_by_set_active_alone() {
+    let a = naming(SRC, DST).await;
+    let b = Arc::new(sync_support::double::Double::new(
+        (*naming(DST, DST).await).clone(),
+    ));
+    seed_all(&a, 1, 'a', true, true).await;
+    let mgr = WalletStorageManager::new(ALICE.to_string(), Some(a.clone()), None);
+    mgr.make_available().await.unwrap();
+    let alone = state(&mgr).await;
+    let added = refusal(&mgr.add_wallet_storage_provider(b.clone()).await);
+    let after = (state(&mgr).await, mgr.get_conflicting_stores().await);
+    let to_a = refusal(&mgr.set_active(SRC).await);
+    arm(&b, Fails::SyncLost, true);
+    let lost = refusal(&mgr.set_active(DST).await);
+    arm(&b, Fails::SyncLost, false);
+    let to_a_again = refusal(&mgr.set_active(SRC).await);
+    let still = state(&mgr).await;
+    let to_b = refusal(&mgr.set_active(DST).await);
+    let end = state(&mgr).await;
+    let on_b = count(&b.inner, "SELECT COUNT(*) FROM transactions").await;
+    println!("WITNESS A alone {alone:?}; add B {added}: {after:?}; set_active(A) {to_a}; set_active(B) {lost}; set_active(A) {to_a_again}: {still:?}; set_active(B) {to_b}: {end:?}, A's rows on B {on_b}");
+    let on_a = ("A".to_string(), false);
+    assert_eq!((&alone, &still), (&on_a, &on_a));
+    assert_eq!(added, "ok");
+    assert_eq!(after, (on_a, vec![DST.to_string()]));
+    assert_eq!([to_a, to_a_again], [DENIED; 2].map(str::to_string));
+    assert_eq!(lost, "Storage error: rows sync answer lost");
+    assert_eq!(to_b, "ok");
+    assert_eq!((end, on_b), (("B".to_string(), true), 1));
+}

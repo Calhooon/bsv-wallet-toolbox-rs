@@ -217,7 +217,7 @@
   into its integer column, a foreign key failure), so update the receiving
   store first (`tests/sync_rows_tests.rs`).
 
-- `WalletStorageManager` answers as 0.13.10 does (#839), and in five places
+- `WalletStorageManager` answers as 0.13.10 does (#839), and in six places
   where 0.13.10 does not:
   - After `set_active` the running manager acts on the new active at once:
     `get_active_store` names it and the next `createAction` writes there.
@@ -229,6 +229,11 @@
     them). A switch whose backup did not end leaves the manager on the active
     it had. A sync that waited behind a switch acts on the active and the
     backups the switch left.
+  - Only `set_active` moves the active of a running manager:
+    `add_wallet_storage_provider` never does, where the reference's chooses
+    again from the rows. The store added joins as a backup when its row names
+    the active, or either side of a switch not finished, and as a conflicting
+    store otherwise.
   - The manager acts for its own identity alone: a call whose `AuthId` names
     another is refused, `Access denied: Identity key mismatch`. For its own
     it sets the user number the active store holds, whatever number the
@@ -254,9 +259,13 @@
     held while a store answers, stores are opened once, and a store being
     added takes no role from the others until it is open.
   - For hosts: gate writes on `is_active_enabled`; a call that failed part
-    way or was dropped may have moved some stores' rows
+    way or was dropped may have moved some stores' rows. A store added then
+    leaves the manager on the active it had, not enabled, until `set_active`;
+    so does one added to a manager whose active's row names it: call
+    `set_active` with its key to move there
     (`tests/sync_set_active_tests.rs`, `tests/manager_running_tests.rs`,
-    `tests/manager_switch_tests.rs`, `tests/manager_identity_tests.rs`).
+    `tests/manager_switch_tests.rs`, `tests/manager_open_roles_tests.rs`,
+    `tests/manager_identity_tests.rs`).
 
 - Opening a store that needs no migration takes no write: a migration's
   data statement (006's `UPDATE`) runs only after a read built from its own

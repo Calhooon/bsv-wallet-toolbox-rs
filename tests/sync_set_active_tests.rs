@@ -181,9 +181,8 @@ async fn name_on_every_store(doubles: &[Arc<Double>], key: &str) -> Vec<String> 
 /// store makes every row name it; a manager made over the stores again is
 /// then enabled on that store and backs up. The refusing manager's own
 /// `set_active` answers unchanged and is then enabled when that store is
-/// its active; when it is not, the call still refuses, and the rows it
-/// reads after the refusal, every one naming that store, put the manager
-/// on it, enabled.
+/// its active; when it is not, the call moves the manager to the store
+/// every row names, enabled.
 #[tokio::test]
 async fn a_new_manager_over_stores_that_disagree_has_a_way_through() {
     let denied = "Access denied: Operation requires active storage";
@@ -233,9 +232,8 @@ async fn a_new_manager_over_stores_that_disagree_has_a_way_through() {
             assert_eq!(own.1, ("A".to_string(), true));
             assert_eq!(own.2, "ok");
         } else {
-            // The call answers the refusal it met; the rows it read again
-            // all name B, so the manager is then on B and enabled.
-            assert_eq!(refusal(&own.0), denied);
+            // Not the no-op: what A holds is synced to B on the way.
+            assert_eq!(own.0.ok(), Some(false));
             assert_eq!(own.1, ("B".to_string(), true));
             assert_eq!(own.2, "ok");
         }
@@ -426,49 +424,4 @@ async fn set_active_to_its_own_active_answers_a_store_that_cannot_be_read() {
     assert_eq!(r, "Storage error: B refused the user read");
     assert_eq!(after, (vec!["A".into(), "A".into()], ("A".into(), true)));
     assert_eq!(again.unwrap(), format!("setActive to {SRC} unchanged\n"));
-}
-
-/// After A to B, `set_active(A)` failing at B leaves the rows A, B; a
-/// store added to the manager then (its row naming B) partitions the
-/// stores again, and the manager answers as one made new over stores
-/// that disagree: A active, not enabled, `update_backups` and `set_active`
-/// to either refused.
-#[tokio::test]
-async fn a_store_added_after_a_part_way_failure_partitions_again() {
-    let denied = "Access denied: Operation requires active storage";
-    let cell = Cell {
-        n: 2,
-        switched: true,
-        role: Role::Active,
-        fails: Fails::SetActive,
-    };
-    let (doubles, mgr) = setup(cell).await;
-    arm(&doubles[1], Fails::SetActive, true);
-    let failed = refusal(&mgr.set_active(SRC).await);
-    arm(&doubles[1], Fails::SetActive, false);
-    let before = state(&mgr).await;
-    let c = bsv_wallet_toolbox_rs::StorageSqlx::in_memory()
-        .await
-        .unwrap();
-    c.migrate(name(THIRD), THIRD).await.unwrap();
-    c.make_available().await.unwrap();
-    let (u, _) = c.find_or_insert_user(ALICE).await.unwrap();
-    c.update_user_active_storage(u.user_id, DST).await.unwrap();
-    let added = refusal(
-        &mgr.add_wallet_storage_provider(Arc::new(c) as Arc<dyn MonitorStorage>)
-            .await,
-    );
-    let after = state(&mgr).await;
-    let backups = refusal(&mgr.update_backups().await);
-    let to_a = refusal(&mgr.set_active(SRC).await);
-    let to_b = refusal(&mgr.set_active(DST).await);
-    println!(
-        "WITNESS after A to B, set_active(A) failing at B: {failed}, {before:?}; a store added: {added}, {after:?}; update_backups {backups}; set_active(A) {to_a}; set_active(B) {to_b}"
-    );
-    assert_eq!(failed, "Storage error: B refused set_active");
-    assert_eq!(before, ("B".into(), false));
-    assert_eq!(added, "ok");
-    assert_eq!(after, ("A".into(), false));
-    assert_eq!((backups.as_str(), to_a.as_str()), (denied, denied));
-    assert_eq!(to_b, denied);
 }
