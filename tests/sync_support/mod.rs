@@ -301,3 +301,25 @@ pub async fn bounded<F: std::future::Future>(what: &str, f: F) -> F::Output {
         .await
         .unwrap_or_else(|_| panic!("{what}: no answer within 10 s"))
 }
+
+/// How many rows of `entity` the chunk carries.
+pub fn rows_of(chunk: &SyncChunk, entity: &str) -> u32 {
+    fn n<T>(rows: &Option<Vec<T>>) -> u32 {
+        rows.as_ref().map_or(0, |r| r.len() as u32)
+    }
+    match entity {
+        "provenTx" => n(&chunk.proven_txs),
+        "outputBasket" => n(&chunk.output_baskets),
+        "outputTag" => n(&chunk.output_tags),
+        "txLabel" => n(&chunk.tx_labels),
+        "transaction" => n(&chunk.transactions),
+        "output" => n(&chunk.outputs),
+        "txLabelMap" => n(&chunk.tx_label_maps),
+        "outputTagMap" => n(&chunk.output_tag_maps),
+        "certificate" => n(&chunk.certificates),
+        "certificateField" => n(&chunk.certificate_fields),
+        "commission" => n(&chunk.commissions),
+        "provenTxReq" => n(&chunk.proven_tx_reqs),
+        other => panic!("no entity {other}"),
+    }
+}

@@ -430,7 +430,8 @@ let args = RequestSyncChunkArgs {
 
 let chunk = source.get_sync_chunk(args.clone()).await?;
 
-// Apply to destination
+// Apply to destination (a chunk never creates its user)
+dest.find_or_insert_user(&auth.identity_key).await?;
 let result = dest.process_sync_chunk(args, chunk).await?;
 println!("Synced {} inserts, {} updates", result.inserts, result.updates);
 ```
