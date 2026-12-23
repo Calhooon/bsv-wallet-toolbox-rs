@@ -1078,7 +1078,8 @@ pub struct TxSynchronizedStatus {
 /// Returned by `StorageSqlx::ingest_merkle_proof`, which is the single
 /// convergence point for every proof-delivery path (polling sync, Arcade
 /// webhook, SSE-MINED-triggered fetch, relay drain).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ProofIngestOutcome {
     /// Proof validated against the ChainTracker and stored; the
     /// proven_tx_req and transaction records were completed.
@@ -1149,6 +1150,48 @@ pub struct HeaderTrackerState {
     pub queued: Option<(u32, String)>,
     /// The ring of recent tips, oldest first.
     pub ring: Vec<(u32, String)>,
+}
+
+/// When the no-sends task last asked a provider about a `nosend` request.
+/// `StorageSqlx` keeps it on the request, under [`NoSendAsk::KEY`] of its
+/// `history`; `StorageClient` keeps it in memory and answers it there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoSendAsk {
+    /// When it was asked.
+    pub at: DateTime<Utc>,
+    /// The processed height it was asked at.
+    pub height: u32,
+    /// Whether the ask was answered. Not while it is being made, nor when a
+    /// provider failed or the store could not take the proof it served.
+    pub answered: bool,
+}
+
+impl NoSendAsk {
+    /// The key of a request's `history` that holds it.
+    pub const KEY: &'static str = "noSendAsk";
+
+    /// The ask a request's `history` holds.
+    pub fn of(history: &str) -> Option<Self> {
+        let mut history: serde_json::Value = serde_json::from_str(history).ok()?;
+        serde_json::from_value(history.get_mut(Self::KEY)?.take()).ok()
+    }
+}
+
+/// `history` with `value` under `key`, its notes untouched. A history that is
+/// not a JSON object is kept whole under `previous`.
+#[cfg(any(feature = "sqlite", feature = "remote"))]
+pub(crate) fn with_history_key(history: &str, key: &str, value: serde_json::Value) -> String {
+    let mut object = match serde_json::from_str::<serde_json::Value>(history) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ if history.trim().is_empty() => serde_json::Map::new(),
+        _ => {
+            let mut map = serde_json::Map::new();
+            map.insert("previous".to_string(), serde_json::Value::from(history));
+            map
+        }
+    };
+    object.insert(key.to_string(), value);
+    serde_json::Value::Object(object).to_string()
 }
 
 /// Storage operations used by the monitor daemon.
@@ -1552,7 +1595,8 @@ pub trait MonitorStorage: WalletStorageProvider {
     }
 
     /// Ingest a push-delivered merkle proof (Arcade ≥ v0.10.1 enriches MINED
-    /// SSE frames and webhook callbacks with the BUMP).
+    /// SSE frames and webhook callbacks with the BUMP), or one the no-sends
+    /// task fetched for a `nosend` transaction the application broadcast.
     ///
     /// The proof is a HINT, never truth: implementations must run the same
     /// validation funnel as the webhook path (BUMP parse → compute root for
@@ -1573,6 +1617,24 @@ pub trait MonitorStorage: WalletStorageProvider {
         block_hash: &str,
     ) -> Result<Option<ProofIngestOutcome>> {
         let _ = (txid, merkle_path, block_height, block_hash);
+        Ok(None)
+    }
+
+    /// Keep `ask` on `txid`'s request in place of `last`, the one the caller
+    /// read there, in one step: of two runs at once, one writes. A kept ask is
+    /// read back in the request's `history` ([`NoSendAsk::of`]).
+    ///
+    /// `Some(true)`: kept. `Some(false)`: nothing written, the request was
+    /// asked about since `last`, is `nosend` no longer or is gone. `None`, the default, for a storage
+    /// outside this crate: it keeps no asks, and the task then remembers its
+    /// own for as long as it lives.
+    async fn note_no_send_ask(
+        &self,
+        txid: &str,
+        last: Option<&NoSendAsk>,
+        ask: &NoSendAsk,
+    ) -> Result<Option<bool>> {
+        let _ = (txid, last, ask);
         Ok(None)
     }
 }

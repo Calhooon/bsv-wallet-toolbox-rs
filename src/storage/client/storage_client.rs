@@ -18,7 +18,7 @@
 //! - `x-bsv-auth-signature`: Signature over canonical request (hex)
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -53,6 +53,7 @@ use crate::storage::entities::*;
 use crate::storage::traits::*;
 
 use super::json_rpc::{JsonRpcRequest, JsonRpcResponse, WalletError};
+use super::no_send_asks::NoSendAsks;
 
 // =============================================================================
 // ValidCreateActionArgs
@@ -276,6 +277,9 @@ pub struct StorageClient<W: WalletInterface> {
     /// Per-request timeout (default 30s). Raise for cold-start-prone servers
     /// (e.g. Cloudflare Workers can exceed 20s on the first hit).
     timeout: std::time::Duration,
+
+    /// When the no-sends task last asked about each request.
+    no_send_asks: Mutex<NoSendAsks>,
 }
 
 impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
@@ -316,7 +320,18 @@ impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
             use_auth: true,
             server_identity_key: Arc::new(RwLock::new(None)),
             timeout: std::time::Duration::from_secs(30),
+            no_send_asks: Mutex::default(),
         }
+    }
+
+    /// How many asks are kept.
+    #[cfg(all(test, feature = "sqlite"))]
+    pub(crate) fn no_send_asks_kept(&self) -> usize {
+        self.no_send_asks().len()
+    }
+
+    fn no_send_asks(&self) -> MutexGuard<'_, NoSendAsks> {
+        self.no_send_asks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Set the per-request timeout (default 30s). Applies to both the Peer
@@ -730,12 +745,17 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         .await
     }
 
+    /// The server's requests, each with the last ask this client keeps of it
+    /// (`note_no_send_ask`) in its `history`, in place of any of the server's.
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.rpc_call("findProvenTxReqs", vec![Self::to_value(&args)?])
-            .await
+        let mut reqs: Vec<TableProvenTxReq> = self
+            .rpc_call("findProvenTxReqs", vec![Self::to_value(&args)?])
+            .await?;
+        self.no_send_asks().answer(&args, &mut reqs)?;
+        Ok(reqs)
     }
 
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>> {
@@ -1204,6 +1224,40 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
             .await
     }
 
+    /// The server's store checks the proof against its own headers.
+    async fn ingest_push_proof(
+        &self,
+        txid: &str,
+        merkle_path: &[u8],
+        block_height: u32,
+        block_hash: &str,
+    ) -> Result<Option<ProofIngestOutcome>> {
+        self.rpc_call(
+            "ingestPushProof",
+            vec![
+                Self::to_value(&txid)?,
+                Self::to_value(&merkle_path)?,
+                Self::to_value(&block_height)?,
+                Self::to_value(&block_hash)?,
+            ],
+        )
+        .await
+    }
+
+    /// Kept in this client's memory, for as long as it lives, and answered in
+    /// the `history` of the requests it reads. It is not sent to the server:
+    /// the wire is the reference's, which has no method for it, and a server
+    /// that runs its own monitor keeps its own record. `last` is compared
+    /// with the ask kept here and written over it under one lock; no time is.
+    async fn note_no_send_ask(
+        &self,
+        txid: &str,
+        last: Option<&NoSendAsk>,
+        ask: &NoSendAsk,
+    ) -> Result<Option<bool>> {
+        Ok(Some(self.no_send_asks().note(txid, last, ask)))
+    }
+
     async fn send_waiting_transactions(
         &self,
         min_transaction_age: std::time::Duration,
@@ -1388,6 +1442,37 @@ mod tests {
     use super::JsonRpcResponse;
     use super::*;
     use chrono::Utc;
+
+    /// Of two runs that read the same last ask, the server's or none, one
+    /// claims the next; the claim's holder then writes its answer.
+    #[tokio::test]
+    async fn a_storage_client_keeps_one_of_two_asks_at_once() {
+        let wallet =
+            bsv_rs::wallet::ProtoWallet::new(Some(bsv_rs::primitives::PrivateKey::random()));
+        let client = StorageClient::new(wallet, "http://127.0.0.1:9");
+        let ask = |minute, answered| NoSendAsk {
+            at: Utc::now() + chrono::Duration::minutes(minute),
+            height: 880_000,
+            answered,
+        };
+        let (servers, claim) = (ask(-60, true), ask(0, false));
+        let answer = NoSendAsk {
+            answered: true,
+            ..claim.clone()
+        };
+        for (n, last) in [None, Some(&servers)].into_iter().enumerate() {
+            let txid = n.to_string();
+            let mut kept = Vec::new();
+            for (last, ask) in [
+                (last, &claim),
+                (last, &ask(1, false)),
+                (Some(&claim), &answer),
+            ] {
+                kept.push(client.note_no_send_ask(&txid, last, ask).await.unwrap());
+            }
+            assert_eq!(kept, [Some(true), Some(false), Some(true)]);
+        }
+    }
 
     /// A storage client's door is a server's: a wallet on it checks a
     /// received BEEF itself.

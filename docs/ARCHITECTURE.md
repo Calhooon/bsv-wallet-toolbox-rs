@@ -594,7 +594,8 @@ Every delivery path meets one funnel, `StorageSqlx::ingest_merkle_proof`
 (`src/storage/sqlx/storage_sqlx.rs`): the polling task
 (`synchronize_transaction_statuses` through `get_merkle_path`), an Arcade or
 ARC MINED webhook carrying `merklePath`, an SSE MINED frame with its inline
-BUMP (`ingest_push_proof`), a relay drain, and the reorg task's re-prove.
+BUMP (`ingest_push_proof`), the no-sends task's fetch (the same call), a relay
+drain, and the reorg task's re-prove.
 `internalize_action`'s own BUMP claim passes the same check
 (`validate_bump_claim`). The steps:
 
@@ -689,7 +690,7 @@ wallet's store, so its writes queue on the same writer. The fifteen tasks, from
 | `send_waiting` | 5 min (minimum age 30 s; a local try-lock beside the task lock) | `unsent` and `sending` requests due by the cadence, their stored bytes | the BEEF rebuilt and posted; an acceptance: request `unmined`, transaction `unproven`; every other word a hint on the history, the request left `unsent`, a competitor queued |
 | `fail_abandoned` | 5 min (timeout 5 min) | `unsigned` and `unprocessed` outgoing transactions older than the timeout | `abort_action` on each: inputs released, status `failed` |
 | `unfail` | 10 min | `failed` transactions whose request is `invalid` or `doubleSpend` (hourly backoff), and `unfail` requests; the courier | a transaction the network knows: request `unmined`, transaction `unproven`; an `unfail` request with no proof back to `invalid`; a provider error holds it |
-| `check_no_sends` | 24 h | `nosend` requests, the courier | `synchronize_transaction_statuses` when a proof is found (its own doc says that pass does not cover `nosend`) |
+| `check_no_sends` | 60 s (a pass at each processed header, over the requests due by their age and last ask; one interval of asks at most) | `nosend` requests, the courier | the funnel (`ingest_push_proof`): `proven_txs`, `proof_root_checks`, request and transaction `completed`; else the ask on the request (`history`, `noSendAsk`) |
 | `review_status` | 15 min | transactions beside their requests; the outputs of failed creators | check 1: a transaction a broadcaster may have taken (`unproven`, `sending`, `completed`) whose request is `invalid` is `failed` when it is outgoing (the request's word ends the rows of the user whose word it is; one never broadcast keeps its own), a received one only on evidence against its transaction (a stored competitor whose proof this store checked, or whose unrecorded proof the tracker, asked before the write, confirmed or could not answer for, a `spent-proven` check at an input outpoint, unless its recorded spender is the transaction itself or none is on record and the transaction holds a checked proof; `word_scope.rs`), and every `spendable` output of a `failed` creator with no request that could still reconcile is voided each pass, `spent_by` kept (#175); check 2: a `completed` request's transaction is `completed`; the descendants of a failed root whose request is `invalid` or `doubleSpend` with no chain evidence retired (check 4) |
 | `purge` | 1 h | aged rows (default 30 days) | old `failed` and `invalid` requests deleted; `raw_tx` and `input_beef` cleared from completed ones |
 | `compact_beef` | 15 min | completed requests' `input_beef` blobs | the blobs compacted: a proven ancestor replaced by its checked BUMP, never an unchecked one |
@@ -726,7 +727,6 @@ task once for a one-shot process.
 | a Monitor pass returns an input a failed action holds | `wallet.md section 4` (a stranger's spend on a cadence) | `a_monitor_pass_returns_an_input_a_failed_action_holds` (`--test unfail_reopen_spender_tests`) |
 | an outside input the chain cannot vouch for stays locked | `wallet.md section 2` (the lock moves only on evidence) | `an_outside_input_the_chain_cannot_vouch_for_stays_locked` (`--test poisoned_chain_tests`) |
 | `sync_when_idle` runs only when idle | (no charter) | `test_sync_when_idle_skips_when_active` |
-| a found `nosend` proof is stored through the funnel | `wallet.md section 5` (a proof of the creator: `confirmed`) | (no test) |
 | a task runs under its lock; a held lock skips the run | (no charter) | `test_task_lock_acquire_and_release` |
 
 ## 6. The status words and their transitions
@@ -861,5 +861,4 @@ The `filing` column (#343) says where each row is logged: `<repo> #<n>` for the 
 |---|---|
 | every other `begin` is banned (`clippy.toml`); the gate is clippy with `-D warnings`, not a test | 2 |
 | no service or tracker await while the writer or a `write_tx` is held | 2 |
-| a found `nosend` proof is stored through the funnel (`check_no_sends.rs` says the pass it calls does not cover `nosend`) | 5 |
 | an acceptance never lifts a `completed` transaction, never reopens a `doubleSpend` request (the `NOT IN` guards of the after-broadcast write) | 6 |

@@ -556,6 +556,12 @@ wire!(
     "synchronizeTransactionStatuses",
     |c: StorageClient<ProtoWallet>| async move { c.synchronize_transaction_statuses().await }
 );
+wire!(ingest_push_proof, "ingestPushProof", |c: StorageClient<
+    ProtoWallet,
+>| async move {
+    c.ingest_push_proof(&txid(), &[0, 128, 255], 100, &"33".repeat(32))
+        .await
+});
 wire!(
     send_waiting_transactions,
     "sendWaitingTransactions",

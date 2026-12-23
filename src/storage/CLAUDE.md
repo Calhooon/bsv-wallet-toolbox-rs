@@ -117,6 +117,8 @@ Background monitoring operations (extends `WalletStorageProvider`). Used by the 
 | `try_acquire_task_lock()` | Acquire distributed lock for multi-instance support (default: always acquires) |
 | `release_task_lock()` | Release a previously acquired task lock (default: no-op) |
 | `update_proven_tx_req_status()` | Update proven_tx_req status (used by reorg task; default: logs warning) |
+| `ingest_push_proof()` | Check a proof against the store's own headers, store it and complete its transaction (Arcade's frames, the reorg task, the no-sends task; default: `None`, not supported) |
+| `note_no_send_ask()` | Keep on a `nosend` request when the no-sends task last asked about it, in place of the ask the caller read there; refused when another run has asked since or the request is no longer `nosend` (`history`, `noSendAsk`; `StorageClient` keeps it in memory and answers it in the `history` it reads, no RPC method carries it; default: not kept) |
 
 This trait mirrors Go's `MonitoredStorage` interface and encapsulates the full logic for each operation: querying, calling external services, and updating records. Note that `review_status()` and `purge_data()` here are monitor-level variants that operate without an `AuthId`, unlike the per-user versions on `WalletStorageWriter`. The `try_acquire_task_lock` / `release_task_lock` methods enable multi-instance monitor support where only one daemon executes each task at a time; they default to single-instance mode (always acquire, no-op release).
 

@@ -34,6 +34,7 @@ marks their #105 changes and the remaining decisions that need the owner.
 | `auth.rs` | 969 | BRC-31 authentication: nonce creation, request signing, response verification |
 | `json_rpc.rs` | 520 | JSON-RPC 2.0 protocol types (`JsonRpcRequest`, `JsonRpcResponse`, `JsonRpcError`) and the server's WalletError reader (#436) |
 | `storage_client.rs` | 2713 | `StorageClient` implementation of `WalletStorageProvider` + `MonitorStorage` |
+| `no_send_asks.rs` | 105 | The no-sends task's last asks, forgotten with their requests |
 | `wire.rs` | 205 | Request field names and reference result aliases |
 | `wire_tests.rs` | 361 | Reference responses and outgoing-name regressions |
 | `brc104_bounds_tests.rs` | 161 | beta.3's BRC-104 response bounds through the authenticated client (#423) |
@@ -172,7 +173,8 @@ StorageClient<W: WalletInterface>
 ├── next_id: AtomicU64                # Request ID counter
 ├── settings: Arc<RwLock<...>>        # Cached TableSettings
 ├── use_auth: bool                     # Enable/disable BRC-104 auth
-└── server_identity_key: Arc<RwLock<..>> # Cached server identity key
+├── server_identity_key: Arc<RwLock<..>> # Cached server identity key
+└── no_send_asks: Mutex<NoSendAsks>   # When the no-sends task last asked about each request; never sent
 ```
 
 ### Trait Implementation Hierarchy
@@ -227,6 +229,7 @@ The client calls these remote methods via `rpc_call()`:
 | `getSyncChunk` | Sync | Get sync data chunk |
 | `processSyncChunk` | Sync | Apply sync data chunk |
 | `synchronizeTransactionStatuses` | Monitor | Synchronize tx statuses across storages |
+| `ingestPushProof` | Monitor | Hand the server a proof to check and store |
 | `sendWaitingTransactions` | Monitor | Send transactions waiting to be broadcast |
 | `abortAbandoned` | Monitor | Abort transactions abandoned beyond timeout |
 | `unFail` | Monitor | Reset failed transactions for retry |

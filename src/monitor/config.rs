@@ -165,7 +165,7 @@ impl Default for TasksConfig {
             },
             check_no_sends: TaskConfig {
                 enabled: true,
-                interval: Duration::from_secs(86400), // 24 hours
+                interval: Duration::from_secs(60), // 1 minute: the look for a new block
                 start_immediately: false,
             },
             review_status: TaskConfig {
@@ -265,10 +265,7 @@ mod tests {
         assert_eq!(opts.tasks.new_header.interval, Duration::from_secs(60));
         assert!(!opts.tasks.new_header.start_immediately);
         assert_eq!(opts.tasks.reorg.interval, Duration::from_secs(60));
-        assert_eq!(
-            opts.tasks.check_no_sends.interval,
-            Duration::from_secs(86400)
-        );
+        assert_eq!(opts.tasks.check_no_sends.interval, Duration::from_secs(60));
         assert_eq!(opts.tasks.review_status.interval, Duration::from_secs(900));
         assert_eq!(opts.tasks.purge.interval, Duration::from_secs(3600));
         assert_eq!(

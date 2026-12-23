@@ -73,7 +73,7 @@ impl MonitorHealth {
 /// | `monitor_call_history` | 12 minutes | Log service call diagnostics |
 /// | `review_status` | 15 minutes | Synchronize transaction and proof status |
 /// | `purge` | 1 hour | Delete expired data |
-/// | `check_no_sends` | 24 hours | Check for externally mined nosend transactions |
+/// | `check_no_sends` | 1 minute | Complete mined nosend transactions: at each block those due by their age |
 /// | `sync_when_idle` | 1 minute | Synchronize storage when wallet is idle |
 ///
 /// # Type Parameters
@@ -303,7 +303,16 @@ where
 
         // Start check_no_sends task
         if self.options.tasks.check_no_sends.enabled {
-            let task = CheckNoSendsTask::new(self.storage.clone(), self.services.clone());
+            let height = new_header_task
+                .as_ref()
+                .map(|task| task.processed_height())
+                .unwrap_or_default();
+            let task = CheckNoSendsTask::with_processed_height(
+                self.storage.clone(),
+                self.services.clone(),
+                height,
+            )
+            .with_pass_limit(self.options.tasks.check_no_sends.interval);
             let handle = self.spawn_task(
                 TaskType::CheckNoSends,
                 Arc::new(task),
@@ -485,7 +494,8 @@ where
         }
 
         if self.options.tasks.check_no_sends.enabled {
-            let task = CheckNoSendsTask::new(self.storage.clone(), self.services.clone());
+            let task = CheckNoSendsTask::new(self.storage.clone(), self.services.clone())
+                .with_pass_limit(self.options.tasks.check_no_sends.interval);
             let result = task.run().await?;
             results.insert(TaskType::CheckNoSends, result);
         }

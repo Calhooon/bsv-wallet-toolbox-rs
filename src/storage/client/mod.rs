@@ -49,6 +49,7 @@ pub mod auth;
 #[cfg(test)]
 mod brc104_bounds_tests;
 mod json_rpc;
+mod no_send_asks;
 #[cfg(test)]
 pub(crate) mod refusal_class_tests;
 mod storage_client;

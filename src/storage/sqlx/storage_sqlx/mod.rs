@@ -718,7 +718,7 @@ impl StorageSqlx {
     }
 }
 
-use crate::storage::traits::{MonitorStorage, ProofIngestOutcome, TxSynchronizedStatus};
+use crate::storage::traits::{MonitorStorage, NoSendAsk, ProofIngestOutcome, TxSynchronizedStatus};
 use std::time::Duration;
 
 impl StorageSqlx {
