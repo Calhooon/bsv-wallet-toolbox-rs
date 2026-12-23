@@ -607,8 +607,8 @@ Controls broadcast behavior:
 
 ```rust
 pub enum PostBeefMode {
-    UntilSuccess,  // Default: try providers until one succeeds
-    PromiseAll,    // Broadcast to all providers in parallel
+    UntilSuccess,  // Opt-in: try providers until one succeeds
+    PromiseAll,    // Default: post to every provider in parallel
 }
 ```
 
