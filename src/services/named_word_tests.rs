@@ -70,8 +70,8 @@ async fn an_acceptance_beside_a_double_spend_word_is_remembered_as_handed() {
     assert_eq!(words, vec![("ArcadeV2", "handed")]);
 }
 
-/// A `WhatsOnChain` status entry carrying an error word and no
-/// confirmations is no word that the transaction is held.
+/// A `WhatsOnChain` status entry carrying an error word, confirmations or
+/// not, is no word that the transaction is held or mined.
 #[tokio::test]
 async fn whatsonchain_status_entry_with_an_error_word_is_unknown() {
     let t = "ab".repeat(32);
@@ -85,6 +85,14 @@ async fn whatsonchain_status_entry_with_an_error_word_is_unknown() {
         (
             r#""blockhash":"00","blockheight":800000,"blocktime":1,"confirmations":3"#,
             "mined",
+        ),
+        (
+            r#""error":"unknown","blockhash":"00","blockheight":800000,"blocktime":1,"confirmations":3"#,
+            "unknown",
+        ),
+        (
+            r#""error":"internal error","blockhash":"00","blockheight":800000,"blocktime":1,"confirmations":3"#,
+            "unknown",
         ),
         (
             r#""error":"","blockhash":"00","blockheight":800000,"blocktime":1,"confirmations":3"#,

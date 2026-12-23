@@ -33,7 +33,7 @@
     spend is not taken on that answer: its own status is read once, and it
     is `unproven` only where a status source holds it. The broadcast memory
     records such an acceptance as `handed`.
-  - A `WhatsOnChain` status entry with an error word and no confirmations,
+  - A `WhatsOnChain` status entry with an error word, confirmations or not,
     and a Bitails document about another txid, read `unknown` where they
     read `known` or `mined`.
   - The send-waiting pass posts a request only while it still reads `unsent`

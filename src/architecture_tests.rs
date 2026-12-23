@@ -33,7 +33,7 @@ const ERROR_CEILINGS: &[(&str, usize)] = &[
     ("src/services/providers/arc.rs", 3),
     ("src/services/providers/arcade.rs", 1),
     ("src/services/providers/bitails.rs", 2),
-    ("src/services/providers/whatsonchain.rs", 3),
+    ("src/services/providers/whatsonchain.rs", 2),
     ("src/storage/client/storage_client.rs", 4),
 ];
 
