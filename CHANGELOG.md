@@ -202,6 +202,9 @@
 
 ### Fixed
 
+- A stored transaction whose bytes do not read as one whole transaction costs its own chain, not the pass or the wallet:
+  - The send-waiting task sends another stored copy whose bytes hash to the txid, where there is one. With none it asks a status source about the txid: one the network holds is `unproven`, one it does not know ends by the rule of a request that can never be sent (the request `invalid`, the transaction `failed`, its inputs still held by it), and with no answer it is asked again later. The pass goes on to the next request, and the task's result and the monitor's health name the txid.
+  - `createAction` answers `the stored bytes of <txid> are not a transaction: <reason>` for a coin whose ancestry holds it, and spends every other coin as before.
 - `processAction` takes a `rawTx` that is exactly one whole transaction, read by `bsv-rs`'s `Transaction::parse_script_offsets`. Any other bytes are refused with `Validation error: raw_tx is not one whole transaction: <reason>` before the action is looked up, and the action stays as it was.
 - After a panic while one of them is held, the provider lists, rates and broadcast memory of `Services`, the store's settings, services, name, identity key and known users, the manager's settings and services, and `InMemoryBroadcastMemory` answer as before it. `lock_utils::lock_read` and `lock_write` take the value back and never answer an error; the module says what each lock holds and why its value stands.
 - A panic in a monitor task costs that task one cycle. It is caught and recorded as a failed run under the task's name, and the task runs again at its next cycle. `Monitor::health()` says so until a run of the task succeeds: `all_tasks_healthy()` is false, `consecutive_errors` counts it and `last_error` reads `Internal error: panicked: <message>`. A `setup()` that fails is recorded the same way and tried again at the next cycle.

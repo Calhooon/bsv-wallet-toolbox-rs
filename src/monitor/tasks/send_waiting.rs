@@ -118,6 +118,15 @@ where
                     tracing::info!(processed = items_processed, "Sent waiting transactions");
                 }
 
+                // The requests that ended, or could not be read, in this pass.
+                errors.extend(
+                    results
+                        .log
+                        .iter()
+                        .flat_map(|log| log.lines())
+                        .map(String::from),
+                );
+
                 Ok(TaskResult {
                     items_processed,
                     errors,

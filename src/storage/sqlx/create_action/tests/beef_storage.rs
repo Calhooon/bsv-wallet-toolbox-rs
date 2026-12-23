@@ -147,25 +147,33 @@ fn test_parse_input_txids_multiple_inputs() {
     );
 }
 
+/// Bytes that are not one whole transaction are an error, whatever number
+/// they claim, and never a shorter list of txids.
 #[test]
-fn test_parse_input_txids_empty_tx() {
-    // Very short transaction (too short to parse)
-    let raw_tx = vec![0x01, 0x00];
-    let txids = parse_input_txids(&raw_tx).unwrap();
-    assert!(txids.is_empty());
-}
-
-#[test]
-fn test_read_var_int_for_beef() {
-    // Single byte
-    let data = vec![0x05];
-    let mut offset = 0;
-    assert_eq!(read_var_int_for_beef(&data, &mut offset).unwrap(), 5);
-    assert_eq!(offset, 1);
-
-    // Two byte (0xfd prefix)
-    let data = vec![0xfd, 0x00, 0x01];
-    let mut offset = 0;
-    assert_eq!(read_var_int_for_beef(&data, &mut offset).unwrap(), 256);
-    assert_eq!(offset, 3);
+fn input_txids_are_read_only_from_one_whole_transaction() {
+    let input = |script_len: &[u8]| {
+        let mut bytes = vec![0x11; 36];
+        bytes.extend(script_len);
+        bytes
+    };
+    let mut huge = vec![0xff];
+    huge.extend((u64::MAX - 63).to_le_bytes());
+    let header = |count: u8| vec![1, 0, 0, 0, count];
+    let not_transactions: [Vec<u8>; 6] = [
+        vec![],
+        vec![0x01, 0x00],
+        // A count of 2^64-1.
+        [vec![1, 0, 0, 0], vec![0xff; 9]].concat(),
+        // A first script of 2^64-64 bytes, then the second input.
+        [header(2), input(&huge), vec![0; 60]].concat(),
+        // The second input is not there.
+        [header(2), input(&[0]), vec![0xff; 4]].concat(),
+        // A byte after the lock time.
+        [header(1), input(&[0]), vec![0xff; 4], vec![0; 6]].concat(),
+    ];
+    for bytes in &not_transactions {
+        assert!(parse_input_txids(bytes).is_err(), "{}", hex::encode(bytes));
+    }
+    let whole = [header(1), input(&[0]), vec![0xff; 4], vec![0; 5]].concat();
+    assert_eq!(parse_input_txids(&whole).unwrap(), ["11".repeat(32)]);
 }
