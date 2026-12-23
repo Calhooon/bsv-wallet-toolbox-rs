@@ -865,7 +865,13 @@ async fn apply_chunk(
             let raw = req.raw_tx.as_deref();
             let named = req.proven_tx_id.is_some();
             let link = held_proof_link(&mut *conn, named, Some(&req.txid), raw).await?;
-            let history = super::sync_merge::mapped_history(&req.history, ids.sender, user_id);
+            let history = super::sync_merge::mapped_history(
+                &req.history,
+                ids.sender,
+                user_id,
+                transaction_id_map,
+                output_id_map,
+            );
             let upsert_result =
                 upsert_proven_tx_req(&mut *conn, req, link, &history, transaction_id_map).await?;
             // The transaction's own row was judged before these bytes came,

@@ -10,7 +10,8 @@
 //! the competitor guard, each `failed` outgoing row of the txid reads one
 //! of three states ([`failed_outgoing_rows`]):
 //!
-//! - RELEASED (no output row marked spent by it, no evidence): recovered
+//! - RELEASED (no output row marked spent by it, or an abort's mark that
+//!   names it, brought by a sync; no evidence): recovered
 //!   ([`recover_released_on`]): the transaction `unproven`, each input still
 //!   free marked spent by it again, its own outputs that nothing spent
 //!   spendable again, the request `unmined`, the cause on the request's
@@ -61,7 +62,7 @@ use sqlx::{Row, SqliteConnection};
 use crate::Result;
 
 /// The request's history key of the abort's mark.
-const ABORT_KEY: &str = "abort";
+pub(super) const ABORT_KEY: &str = "abort";
 
 /// The history with the abort's mark: `transaction_id` failed by the
 /// host's abort, `closed` the outputs of it the abort made unspendable.
@@ -120,7 +121,9 @@ pub(crate) async fn write_abort_mark(
 pub(crate) enum FailedState {
     /// Its inputs released and no evidence on record: a release made on no
     /// evidence (an abort, an end by count, a fail on a broadcaster's
-    /// word), recovered by the take.
+    /// word), recovered by the take. An aborted one whose inputs are still
+    /// marked spent by it is one too: the abort was made at another store,
+    /// and a sync brought its mark and left the coins to the chain.
     Released,
     /// An input still marked spent by it (the retire path's `failed`): no
     /// coin is offered, nothing is recovered.
@@ -175,7 +178,7 @@ pub(crate) async fn failed_outgoing_rows(
             .await?;
         let state = if evidence {
             FailedState::Evidence
-        } else if locked > 0 {
+        } else if locked > 0 && abort_mark_for(conn, txid, transaction_id).await?.is_none() {
             FailedState::Locked
         } else {
             FailedState::Released

@@ -366,6 +366,11 @@
   - A newer output row's `txid` is written, as the reference's merge does not:
     change backed up before its action was signed is listed under its txid and
     can be spent by the store that takes over.
+  - The mark an abort leaves on its request names the transaction and its
+    outputs by this store's numbers after a sync, and the later of two marks
+    stands. An action aborted at one store and seen by the network at another
+    is taken back there with its change, also where a coin it spent still waits
+    for the chain.
   - What the sync promises. One store of a user writes at a time, the
     manager's active store; the others are backups that only receive, and a
     store takes over by `set_active`, or by a pull from a backup. In such a

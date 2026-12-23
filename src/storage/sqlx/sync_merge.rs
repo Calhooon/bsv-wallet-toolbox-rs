@@ -4,9 +4,15 @@
 //! `mapNotifyTransactionIds`). Both are JSON text that names rows of the
 //! sender's store by the sender's numbers; here they name this store's.
 
+#[cfg(test)]
+#[path = "sync_merge_tests.rs"]
+mod tests;
+
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Value};
+
+use super::abort_recovery::ABORT_KEY;
 
 /// The status of a held transaction after a synced row of it. `checked`: the
 /// merged row links a proof whose root this store has checked.
@@ -44,12 +50,35 @@ const NOTE_USER: [&str; 2] = ["user", "userId"];
 /// store's number: the sender's number for the synced user becomes `here`.
 /// No other user comes with a sync, so another number names nobody known
 /// here and is taken off its note. `sender` is `None` where the sender has
-/// not said its number.
-pub(super) fn mapped_history(history: &str, sender: Option<i64>, here: i64) -> String {
+/// not said its number. The abort's mark (`abort_recovery`) names a
+/// transaction and outputs of it by the sender's numbers too: they become this
+/// store's by `transactions` and `outputs`, and a mark of a transaction this
+/// store holds no row of is taken off.
+pub(super) fn mapped_history(
+    history: &str,
+    sender: Option<i64>,
+    here: i64,
+    transactions: &HashMap<i64, i64>,
+    outputs: &HashMap<i64, i64>,
+) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(history) else {
         return history.to_string();
     };
     let mut moved = false;
+    if let Some(mark) = value.get_mut(ABORT_KEY) {
+        moved = true;
+        let number = mark.get("transactionId").and_then(Value::as_i64);
+        if let Some(transaction) = number.and_then(|id| transactions.get(&id)) {
+            let closed = mark.get("closed").and_then(Value::as_array);
+            let closed: Vec<i64> = (closed.into_iter().flatten())
+                .filter_map(|id| outputs.get(&id.as_i64()?).copied())
+                .collect();
+            mark["transactionId"] = json!(transaction);
+            mark["closed"] = json!(closed);
+        } else if let Some(history) = value.as_object_mut() {
+            history.remove(ABORT_KEY);
+        }
+    }
     let notes = value.get_mut("notes").and_then(Value::as_array_mut);
     for note in notes.into_iter().flatten().filter_map(Value::as_object_mut) {
         for key in NOTE_USER {
@@ -71,15 +100,22 @@ pub(super) fn mapped_history(history: &str, sender: Option<i64>, here: i64) -> S
     }
 }
 
+/// When the abort of a mark was made; `None` sorts first.
+fn aborted_at(mark: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let when = mark.get("when").and_then(Value::as_str)?;
+    chrono::DateTime::parse_from_rfc3339(when).ok()
+}
+
 /// `held` with the notes of `incoming` (already [`mapped_history`]) it does
 /// not have, in the reference's order, `when` then `what`. A note is held
 /// where an equal one is, or one that differs only by properties one of the
 /// two lacks: the fuller stands, and one held note answers for one incoming.
 /// A held text that is no history is kept under `previous`, as
-/// `append_req_history_note` keeps it; an incoming one adds nothing.
+/// `append_req_history_note` keeps it; an incoming one adds nothing. Of two
+/// abort's marks the later stands, and of one abort's the recovered one.
 pub(super) fn merged_history(held: &str, incoming: &str) -> String {
-    let theirs: Value = serde_json::from_str(incoming).unwrap_or_default();
-    let theirs = theirs.get("notes").and_then(Value::as_array);
+    let incoming: Value = serde_json::from_str(incoming).unwrap_or_default();
+    let theirs = incoming.get("notes").and_then(Value::as_array);
     let mut theirs: Vec<&Value> = theirs.into_iter().flatten().collect();
     theirs.retain(|note| note.is_object());
     let mut history = match serde_json::from_str(held) {
@@ -106,7 +142,17 @@ pub(super) fn merged_history(held: &str, incoming: &str) -> String {
             notes.push(note.clone());
         }
     }
-    if notes == before {
+    let mark = (incoming.get(ABORT_KEY)).filter(|mark| {
+        history.get(ABORT_KEY).is_none_or(|held| {
+            let (theirs, ours) = (aborted_at(mark), aborted_at(held));
+            theirs > ours || (theirs == ours && held.get("recovered").is_none())
+        })
+    });
+    let marked = mark.is_some_and(|mark| history.get(ABORT_KEY) != Some(mark));
+    if let Some(mark) = mark {
+        history.insert(ABORT_KEY.to_string(), mark.clone());
+    }
+    if notes == before && !marked {
         return held.to_string();
     }
     notes.sort_by_cached_key(|note| {
