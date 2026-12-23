@@ -22,7 +22,7 @@ pub const ROADS: [&str; 3] = ["store", "manager", "client"];
 /// The height every proof of these tests is under.
 pub const TIP: u32 = 900_100;
 
-/// The storage one road gives user A, the pair to call it with, and the
+/// The storage one road gives a user, the pair to call it with, and the
 /// server behind it.
 pub struct Road {
     pub storage: Arc<dyn WalletStorageProvider>,
@@ -31,22 +31,27 @@ pub struct Road {
 }
 
 pub async fn road(f: &Fixture, name: &str) -> Road {
+    road_of(f, name, f.auth_a()).await
+}
+
+/// The road of the user `auth` names.
+pub async fn road_of(f: &Fixture, name: &str, auth: AuthId) -> Road {
     let (storage, auth, _server): (Arc<dyn WalletStorageProvider>, _, _) = match name {
-        "store" => (Arc::new(f.store.clone()), f.auth_a(), None),
+        "store" => (Arc::new(f.store.clone()), auth, None),
         "manager" => {
             let store = Arc::new(f.store.clone());
-            let manager = WalletStorageManager::new(key("aa"), Some(store), None);
+            let manager = WalletStorageManager::new(auth.identity_key, Some(store), None);
             manager.make_available().await.unwrap();
             let auth = manager.get_auth(false).await.unwrap();
             (Arc::new(manager), auth, None)
         }
         _ => {
-            let (store, auth) = (f.store.clone(), f.auth_a());
-            let server = tokio::task::spawn_blocking(move || serve(store, auth));
+            let (store, caller) = (f.store.clone(), auth.clone());
+            let server = tokio::task::spawn_blocking(move || serve(store, caller));
             let server = server.await.unwrap();
             let wallet = ProtoWallet::new(Some(PrivateKey::random()));
             let client = StorageClient::new_unauthenticated(wallet, server.url());
-            (Arc::new(client), f.auth_a(), Some(server))
+            (Arc::new(client), auth, Some(server))
         }
     };
     Road {
@@ -110,6 +115,15 @@ pub async fn answer(
         }
         "findProvenTxReqs" => {
             serde_json::to_value(store.find_proven_tx_reqs(auth, param(&body, 0)).await?)
+        }
+        "processSyncChunk" => {
+            let args: RequestSyncChunkArgs = param(&body, 0);
+            assert_eq!(args.identity_key, auth.identity_key);
+            // The wire's name of an input BEEF, read as a server reads it.
+            let chunk = body["params"][1].to_string();
+            let chunk = chunk.replace("\"inputBEEF\"", "\"inputBeef\"");
+            let chunk = serde_json::from_str(&chunk).unwrap();
+            serde_json::to_value(store.process_sync_chunk(args, chunk).await?)
         }
         other => panic!("{other} is not served here"),
     };
