@@ -1081,6 +1081,32 @@ where
     S: WalletStorageProvider + Send + Sync + 'static,
     V: WalletServices + Send + Sync + 'static,
 {
+    /// The sign door's abort after a signing or process failure. Returns the
+    /// sentence the caller's error ends with: the release where the store's
+    /// abort answered it; on a busy store, which wrote nothing, that the
+    /// action is still reserved; on any other error, only what is true
+    /// whatever the store did.
+    async fn release_after_failure(&self, auth: &AuthId, reference: &str, step: &str) -> String {
+        let args = bsv_rs::wallet::AbortActionArgs {
+            reference: reference.to_string(),
+        };
+        let Err(abort_err) = self.storage.abort_action(auth, args).await else {
+            return "Transaction aborted and UTXOs released.".to_string();
+        };
+        tracing::error!(reference = %reference, error = %abort_err, "Failed to abort transaction after {step} error");
+        if matches!(abort_err, Error::StoreBusy { .. }) {
+            format!(
+                "The release of its coins did not complete ({abort_err}): the action is \
+                 still reserved under its reference, and abortAction releases it."
+            )
+        } else {
+            format!(
+                "Its abort answered an error ({abort_err}): abortAction on its reference \
+                 releases its coins if it is still reserved."
+            )
+        }
+    }
+
     /// Post signed actions by reference or txid, using the reference's `sendWith` path.
     ///
     /// Build with `create_action_offering` and `no_send`, then pass the handles in
@@ -2386,22 +2412,10 @@ where
                 // Signing failed - abort the transaction to release locked UTXOs
                 tracing::error!(reference = %reference, error = %e, "Signing failed, aborting transaction to release UTXOs");
                 let auth = self.auth();
-                if let Err(abort_err) = self
-                    .storage
-                    .abort_action(
-                        &auth,
-                        bsv_rs::wallet::AbortActionArgs {
-                            reference: reference.clone(),
-                        },
-                    )
-                    .await
-                {
-                    tracing::error!(reference = %reference, error = %abort_err, "Failed to abort transaction after signing error");
-                }
-                return Err(internal_fault(format!(
-                    "Signing failed: {}. Transaction aborted and UTXOs released.",
-                    e
-                )));
+                let released = self
+                    .release_after_failure(&auth, &reference, "signing")
+                    .await;
+                return Err(internal_fault(format!("Signing failed: {e}. {released}")));
             }
         };
 
@@ -2438,21 +2452,11 @@ where
             Err(e) => {
                 // Processing failed - abort the transaction to release locked UTXOs
                 tracing::error!(reference = %reference, error = %e, "Process action failed, aborting transaction to release UTXOs");
-                if let Err(abort_err) = self
-                    .storage
-                    .abort_action(
-                        &auth,
-                        bsv_rs::wallet::AbortActionArgs {
-                            reference: reference.clone(),
-                        },
-                    )
-                    .await
-                {
-                    tracing::error!(reference = %reference, error = %abort_err, "Failed to abort transaction after process error");
-                }
+                let released = self
+                    .release_after_failure(&auth, &reference, "process")
+                    .await;
                 return Err(internal_fault(format!(
-                    "Process action failed: {}. Transaction aborted and UTXOs released.",
-                    e
+                    "Process action failed: {e}. {released}"
                 )));
             }
         };
