@@ -739,6 +739,11 @@ enum WhileAsked {
     },
     /// The answer never comes: `asked` is told, and the call waits for good.
     NoAnswerComes { asked: tokio::sync::Notify },
+    /// The answer waits: `asked` is told, and the call goes on at `go`.
+    HeldUntil {
+        asked: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+    },
     /// The store is written: `sql` runs on it.
     TheStoreMoves { store: StorageSqlx, sql: String },
     /// Nothing: the hour of each ask is kept.
@@ -772,6 +777,10 @@ impl WalletServices for Interrupted {
             WhileAsked::NoAnswerComes { asked } => {
                 asked.notify_one();
                 std::future::pending::<()>().await;
+            }
+            WhileAsked::HeldUntil { asked, go } => {
+                asked.notify_one();
+                go.notified().await;
             }
             WhileAsked::TheStoreMoves { store, sql } => run(store, sql).await,
             WhileAsked::Kept(asks) => asks.lock().unwrap().push(std::time::Instant::now()),
@@ -1274,4 +1283,83 @@ async fn a_recovered_transactions_outputs_wait_behind_a_full_pass() {
     s.un_fail().await.expect("the first pass");
     assert_eq!(services.call_count("is_utxo"), 0);
     withheld_then_opened(&s, &one_txid, &change).await;
+}
+
+/// The re-check waits for the writer with an unspent answer in hand while
+/// the write ahead of it recovers the coin's holder, under a stamp older
+/// than the store's newest: the opening reads the store in its own write, so
+/// the coin stays the live transaction's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opening_behind_a_recovery_with_an_older_stamp_opens_nothing() {
+    let (s, coin, one) = a_failed_action_holds_its_input().await;
+    let before = row(&s, &coin).await;
+    // The newest stamp is the coin's own transaction's.
+    ::sqlx::query("UPDATE transactions SET updated_at = ? WHERE txid = ?")
+        .bind(chrono::Utc::now())
+        .bind(coin.split_once('.').unwrap().0)
+        .execute(s.writer())
+        .await
+        .unwrap();
+    let services = Arc::new(Interrupted {
+        inner: nothing_known(),
+        while_asked: WhileAsked::HeldUntil {
+            asked: Default::default(),
+            go: Default::default(),
+        },
+    });
+    let recheck = tokio::spawn({
+        let (s, services) = (s.clone(), services.clone());
+        async move { s.recheck_locked_inputs(&*services, 20, true).await }
+    });
+    let WhileAsked::HeldUntil { asked, go } = &services.while_asked else {
+        unreachable!()
+    };
+    asked.notified().await;
+    let mut held = s.write_tx().await.unwrap();
+    go.notify_one();
+    // The re-check comes to the writer and waits.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    ::sqlx::query("UPDATE transactions SET status = 'unproven', updated_at = ? WHERE txid = ?")
+        .bind(chrono::Utc::now() - chrono::Duration::hours(1))
+        .bind(&one)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held.commit().await.unwrap();
+    let report = recheck.await.unwrap().unwrap();
+    assert_eq!(row(&s, &coin).await, before);
+    assert_eq!(report.restored, 0);
+}
+
+/// A recovery and an opening that waited for the writer are stamped with the
+/// time of their write, not of the pass that began before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_and_an_opening_are_stamped_when_they_write() {
+    let (s, one_txid, change, _dir) = failed_action_in_a_file().await;
+    WalletStorageProvider::set_services(
+        &*s,
+        Arc::new(mined(&one_txid, MockResponse::Success(true), false)),
+    );
+    fail(&s, &one_txid).await;
+    let held = s.write_tx().await.unwrap();
+    let pass = tokio::spawn({
+        let s = s.clone();
+        async move { s.un_fail().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let released = chrono::Utc::now();
+    held.commit().await.unwrap();
+    pass.await.unwrap().expect("the unfail task");
+    assert_eq!(row(&s, &change).await, "spendable=1 spent_by=None");
+    for sql in [
+        "SELECT updated_at FROM transactions WHERE txid = ? AND status = 'unproven'",
+        "SELECT MIN(updated_at) FROM outputs WHERE txid = ? AND spendable = 1",
+    ] {
+        let stamp: chrono::DateTime<chrono::Utc> = ::sqlx::query_scalar(sql)
+            .bind(&one_txid)
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert!(stamp >= released, "{sql}: {stamp} before {released}");
+    }
 }

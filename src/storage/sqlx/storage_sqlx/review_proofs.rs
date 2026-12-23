@@ -246,12 +246,13 @@ impl StorageSqlx {
     async fn write_verdict(
         &self,
         (read, verdict, root): Asked,
-        now: chrono::DateTime<chrono::Utc>,
         log: &mut String,
         done: &mut ProofPass,
     ) -> Result<()> {
         let txid = read.txid.as_str();
         let mut tx = self.write_tx().await?;
+        // The time of this write, not of the pass.
+        let now = chrono::Utc::now();
         if read_candidate(&mut tx, read.proven_tx_id).await?.as_ref() != Some(&read) {
             return Ok(());
         }
@@ -293,7 +294,6 @@ impl StorageSqlx {
     /// The pass over held proofs of `review_status_impl` (see the module).
     pub(in crate::storage::sqlx::storage_sqlx) async fn review_held_proofs(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
         log: &mut String,
     ) -> Result<ProofPass> {
         let cursor = read_review_cursor_on(&mut *self.pool().acquire().await?).await?;
@@ -339,7 +339,7 @@ impl StorageSqlx {
                         ReadCheck::ProvesNothing => false,
                     };
                     if judged {
-                        self.write_verdict(asked, now, log, &mut done).await?;
+                        self.write_verdict(asked, log, &mut done).await?;
                     }
                 }
                 if last_page {

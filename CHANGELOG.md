@@ -103,8 +103,10 @@
     that is not failed spends it, the rule the unfail task has for an output
     it opens. While one does, a provider's unspent answer reads `Unknown`
     and the coin waits on the back-off.
-  - The write that opens a coin, in either, reads its transaction's status
-    again: none opens whose transaction failed while the provider was asked.
+  - The write that opens a coin, in either, reads the store itself: the
+    coin's transaction has not failed, its row names no spender or a failed
+    one, and no transaction the store holds that is not failed spends it. A write that recovers or completes a
+    transaction is stamped with its own time, not the time its pass began.
   - An output withheld because the store holds a spender of it is tried
     again until that spender completes, so it comes back, on a provider's
     word, when the spender fails.
