@@ -14,12 +14,11 @@
 //!   provider that serves the transaction's path brings it back by that
 //!   task's own recovery; none, and the task writes `invalid`, which its
 //!   hourly check of an ended request goes on reading, so a transaction a
-//!   reorg displaced comes back once a status source knows it. Nothing is
-//!   held meanwhile: no coin moves.
+//!   reorg displaced comes back once a status source knows it.
 //! - LOCKED (an input still spent by it, all of them or some), or RELEASED
 //!   with an input spent by another action the store holds that is not
-//!   `failed` ([`input_taken_on`]): not asked about here; every input of it
-//!   still free is marked spent by it; the request reads `invalid`.
+//!   `failed` ([`input_taken_on`]): not asked about here; the request reads
+//!   `invalid`.
 //! - EVIDENCE (a competitor's checked proof on record against it), or no
 //!   held copy of the transaction that hashes to its txid (its inputs cannot
 //!   be read): the request reads `invalid`, and a `refutedProofNotRecovered`
@@ -29,14 +28,15 @@
 //! Beside a live row of the txid (another user's) the request stays that
 //! row's: it goes on asking for the proof, which completes every row.
 //!
-//! Only the coins of the row's own user are marked: another user's output
-//! row at the same outpoint is left as it is.
+//! No coin changes here: a refuted proof proves no spend. An input the row
+//! holds stays held (the locked-input re-check gives it back on the chain's
+//! word), a free one stays free; a provider's word that brings the
+//! transaction back marks its inputs in its own write.
 
 use sqlx::SqliteConnection;
 
 use super::abort_recovery::{
-    failed_outgoing_rows, held_transaction_on, note_request_on, remark_inputs_spent_on, CoinsOf,
-    FailedState,
+    failed_outgoing_rows, held_transaction_on, note_request_on, FailedState,
 };
 use crate::Result;
 
@@ -148,18 +148,10 @@ pub(crate) async fn ask_beside_refuted_proof_on(
         return Ok(false);
     }
     let taken = input_taken_on(conn, txid, &outpoints).await?;
-    let ended: Vec<i64> = rows
-        .iter()
-        .filter(|r| taken || r.state == FailedState::Locked)
-        .map(|r| r.transaction_id)
-        .collect();
-    if !ended.is_empty() {
-        remark_inputs_spent_on(conn, txid, CoinsOf::Only(&ended), now).await?;
-    }
     if live > 0 {
         return Ok(false);
     }
-    if ended.len() == rows.len() {
+    if taken || rows.iter().all(|r| r.state == FailedState::Locked) {
         end_request_on(conn, txid, now).await?;
         return Ok(false);
     }

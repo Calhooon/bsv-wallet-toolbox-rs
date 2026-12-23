@@ -13,9 +13,9 @@
 //!   stays that row's, `unmined`;
 //! - an input still locked by it (all of them, or some), or spent
 //!   meanwhile by another action that is not `failed`: it stays ended,
-//!   every free input of it marked spent by it again, the request at the
-//!   ended row's word (`invalid`) unless a live row of the txid needs it
-//!   asking;
+//!   every input where it was (a held one held, a free one free), the
+//!   request at the ended row's word (`invalid`) unless a live row of the
+//!   txid needs it asking;
 //! - evidence on record (a `spent-proven` check on one of its inputs): not
 //!   recovered, the request `invalid`, a `refutedProofNotRecovered` note.
 //!
@@ -195,7 +195,6 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
     }
     let asked = history.contains("askedOfTheUnfailTask");
     let not_recovered = history.contains(r#""why":"evidenceOnRecord""#);
-    let own = pairs((false, "own"), (false, "own"));
     let ok = match cause {
         Cause::AbortFree | Cause::Unmarked => {
             let word = if other_live { "unmined" } else { "unfail" };
@@ -210,18 +209,23 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
             let word = if other_live { "unmined" } else { "invalid" };
             got.row.as_deref() == Some("failed")
                 && got.request.as_deref() == Some(word)
-                && got.inputs == pairs((false, "other"), (false, "own"))
+                && got.inputs == pairs((false, "other"), (true, "none"))
                 && got.own_output_spendable == Some(false)
-                && got.balance == 0
+                && got.balance == 1000
                 && !asked
         }
         Cause::Mixed | Cause::Refusal => {
             let word = if other_live { "unmined" } else { "invalid" };
+            let (inputs, balance) = if cause == Cause::Mixed {
+                (pairs((true, "none"), (false, "own")), 1000)
+            } else {
+                (pairs((false, "own"), (false, "own")), 0)
+            };
             got.row.as_deref() == Some("failed")
                 && got.request.as_deref() == Some(word)
-                && got.inputs == own
+                && got.inputs == inputs
                 && got.own_output_spendable == Some(false)
-                && got.balance == 0
+                && got.balance == balance
                 && !asked
         }
         Cause::Evidence => {

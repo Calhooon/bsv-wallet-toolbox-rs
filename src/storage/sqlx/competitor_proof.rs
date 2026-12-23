@@ -521,13 +521,7 @@ pub(crate) async fn apply_take_on(
         .iter()
         .any(|r| r.state == super::abort_recovery::FailedState::Locked)
     {
-        super::abort_recovery::remark_inputs_spent_on(
-            conn,
-            txid,
-            super::abort_recovery::CoinsOf::AllBut(&[]),
-            now,
-        )
-        .await?;
+        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
     }
     lift_rows_on(conn, txid, rows, now).await?;
     raise_or_hold_on(conn, txid, takers, rows, now).await?;
@@ -677,13 +671,7 @@ async fn lift_rows_on(
         .await?;
     if rows == TakeRows::LiftFailed {
         // The one recovery of a failed transaction's inputs, in this write.
-        super::abort_recovery::remark_inputs_spent_on(
-            conn,
-            txid,
-            super::abort_recovery::CoinsOf::AllBut(&[]),
-            now,
-        )
-        .await?;
+        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
     }
     Ok(())
 }

@@ -551,7 +551,7 @@ pub(crate) async fn recover_released_on(
             Vec::new()
         };
         let given_up = release_given_up_spends_on(conn, transaction_id, opens, now).await?;
-        remark_inputs_spent_on(conn, txid, CoinsOf::AllBut(&evidence), now).await?;
+        remark_inputs_spent_on(conn, txid, &evidence, now).await?;
         let holders = queue_holders_on(conn, txid, was_marked, now).await?;
         let (what, takers) = cause.named(was_marked);
         note_request_on(
@@ -615,24 +615,12 @@ pub(crate) async fn held_transaction_on(
     Ok(held)
 }
 
-/// Whose coins a recovery of a transaction's inputs marks, named by the
-/// owners' own transaction rows of the txid.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum CoinsOf<'a> {
-    /// Every user's, one with no row of the txid too, but the owners' of
-    /// these rows: the network holds the spend (a take, a checked proof).
-    AllBut(&'a [i64]),
-    /// The owners' of these rows alone: a refuted proof says nothing of
-    /// another user's coin.
-    Only(&'a [i64]),
-}
-
 /// THE ONE RECOVERY OF A `failed` TRANSACTION'S INPUTS, on the caller's
 /// write: every wallet-tracked output row at each of the transaction's
 /// input outpoints that is still free (or consumed with no spender
 /// recorded) becomes unspendable (the outpoint is consumed), `spent_by` the
-/// row owner's own transaction row for `txid` where one exists, for the
-/// owners `of` names. A row another transaction spends is never taken
+/// row owner's own transaction row for `txid` where one exists, except a
+/// row named in `skip`. A row another transaction spends is never taken
 /// from it. A row's outpoint is named by its own txid, else by its
 /// transaction's, in any case. The outpoints are read from the store's own
 /// copy of the transaction that hashes to `txid` ([`held_transaction_on`]);
@@ -640,14 +628,14 @@ pub(crate) enum CoinsOf<'a> {
 pub(crate) async fn remark_inputs_spent_on(
     conn: &mut SqliteConnection,
     txid: &str,
-    of: CoinsOf<'_>,
+    skip: &[i64],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
     let Some(tx) = held_transaction_on(conn, txid).await? else {
         return Ok(false);
     };
     for (source_txid, vout) in super::internalize_action::extract_input_outpoints(&tx) {
-        remark_outpoint(conn, txid, (&source_txid, vout), of, now).await?;
+        remark_outpoint(conn, txid, (&source_txid, vout), skip, now).await?;
     }
     Ok(true)
 }
@@ -659,7 +647,7 @@ async fn remark_outpoint(
     conn: &mut SqliteConnection,
     txid: &str,
     (source_txid, vout): (&str, u32),
-    of: CoinsOf<'_>,
+    skip: &[i64],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let rows = sqlx::query(
@@ -686,12 +674,10 @@ async fn remark_outpoint(
         .await?;
         // A row another transaction spends is never taken from it; a row
         // already marked consumed with no spender recorded (a door marks a
-        // foreign owner's coin so) is stamped with the owner's own row.
+        // foreign owner's coin so) is stamped with the owner's own row; a
+        // row left `failed` with evidence on record keeps its inputs.
         let taken = spent_by.is_some_and(|existing| own != Some(existing));
-        let skipped = match of {
-            CoinsOf::AllBut(rows) => own.is_some_and(|r| rows.contains(&r)),
-            CoinsOf::Only(rows) => !own.is_some_and(|r| rows.contains(&r)),
-        };
+        let skipped = own.is_some_and(|r| skip.contains(&r));
         let settled = !spendable && (spent_by.is_some() || own.is_none());
         if taken || skipped || settled {
             continue;
