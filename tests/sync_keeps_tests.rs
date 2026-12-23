@@ -1150,3 +1150,165 @@ async fn a_history_with_more_notes_is_united() {
         }
     }
 }
+
+// 7. An unsigned action that spends two coins.
+
+/// Alice's coins `ns` on `s`, each of 1000 with its checked proof in a block
+/// of its own, and the services `createAction` asks.
+async fn funded_by(s: &Arc<StorageSqlx>, u: i64, ns: &[u8]) {
+    let headers = Headers::default();
+    for n in [1, 2] {
+        let height = 100 + u32::from(n);
+        let (txid, raw, path, root) = mined_at(n, height);
+        headers.roots.lock().unwrap().insert((height, root.clone()));
+        if !ns.contains(&n) {
+            continue;
+        }
+        received(s, u, n, &format!("cmVj{n:04}"), D1).await;
+        let (block, path, raw) = ("e".repeat(64), hex::encode(path), hex::encode(raw));
+        let p = exec(s, &format!("INSERT INTO proven_txs (txid,height,idx,block_hash,merkle_root,merkle_path,raw_tx,created_at,updated_at) VALUES ('{txid}',{height},0,'{block}','{root}',X'{path}',X'{raw}',{D1},{D1})")).await;
+        exec(s, &format!("INSERT INTO proof_root_checks (txid,height,merkle_root,checked_at) VALUES ('{txid}',{height},'{root}',{D1})")).await;
+        exec(
+            s,
+            &format!("UPDATE transactions SET proven_tx_id={p} WHERE txid='{txid}'"),
+        )
+        .await;
+    }
+    s.set_chain_tracker(Arc::new(headers)).await;
+    s.set_services(Arc::new(MockWalletServices::new()));
+}
+
+/// An unsigned action of `createAction` that pays `satoshis`, and spends coin
+/// 1 from an `inputBEEF` where it is `outside` the store: its reference.
+async fn unsigned_action(s: &StorageSqlx, u: i64, satoshis: u64, outside: bool) -> String {
+    let mut args = serde_json::json!({
+        "description": "a payment",
+        "outputs": [{"lockingScript": "51", "satoshis": satoshis, "outputDescription": "a payment"}],
+        "options": {"signAndProcess": false, "randomizeOutputs": false},
+    });
+    if outside {
+        let (txid, raw, path, _) = mined_at(1, 101);
+        let mut beef = bsv_rs::transaction::Beef::new();
+        let path = bsv_rs::transaction::MerklePath::from_binary(&path).unwrap();
+        let bump = beef.merge_bump(path);
+        beef.merge_raw_tx(raw, Some(bump)).unwrap();
+        args["inputBEEF"] = serde_json::json!(beef.to_binary().unwrap());
+        args["inputs"] = serde_json::json!([{
+            "outpoint": format!("{txid}.0"),
+            "inputDescription": "an outside coin",
+            "unlockingScriptLength": 108,
+        }]);
+    }
+    let args = serde_json::from_value(args).unwrap();
+    s.create_action(&AuthId::with_user_id(ALICE, u), args)
+        .await
+        .unwrap()
+        .reference
+}
+
+/// Coin `n` as (spendable, its spender's reference).
+async fn coin_of(s: &StorageSqlx, n: u8) -> (bool, Option<String>) {
+    ::sqlx::query_as("SELECT o.spendable, t.reference FROM outputs o LEFT JOIN transactions t ON t.transaction_id = o.spent_by WHERE o.txid = ? AND o.vout = 0")
+        .bind(mined(n).0)
+        .fetch_one(s.pool())
+        .await
+        .unwrap()
+}
+
+async fn abort(s: &StorageSqlx, u: i64, reference: &str) {
+    let args = serde_json::from_value(serde_json::json!({"reference": reference})).unwrap();
+    s.abort_action(&AuthId::with_user_id(ALICE, u), args)
+        .await
+        .unwrap();
+}
+
+/// A monitor's pass with every queued coin due.
+async fn due_pass(s: &StorageSqlx, unspent: bool) {
+    exec(
+        s,
+        "UPDATE locked_input_checks SET next_check_at='2020-01-01 00:00:00'",
+    )
+    .await;
+    monitor_pass(s, unspent).await;
+}
+
+/// How L, unsigned, ends.
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    Aborted,
+    /// Signed: its bytes spend coin 2 alone.
+    SignedWithoutTheCoin,
+}
+
+/// A's X spends coin 1; B holds L, an unsigned action that spends coins 1 and
+/// 2 and is named on coin 2 alone: from C (`three_stores`), or its own, coin 1
+/// given by an `inputBEEF`. A aborts X. Coin 1 is not listed at B while L
+/// lives, whatever the provider answers, and comes back on its unspent word
+/// once L is aborted, or signed by bytes that do not spend it.
+async fn an_unsigned_spend_of_two_coins_keeps_both(three_stores: bool) {
+    for (unspent, ends) in [
+        (true, Ends::Aborted),
+        (true, Ends::SignedWithoutTheCoin),
+        (false, Ends::Aborted),
+    ] {
+        let case = format!("three {three_stores}, unspent {unspent}, {ends:?}");
+        let (a, ua) = alices(SRC).await;
+        let (b, ub) = alices(DST).await;
+        funded_by(&a, ua, &[1]).await;
+        let x = unsigned_action(&a, ua, 500, false).await;
+        let l = if three_stores {
+            let (c, uc) = alices(&"3".repeat(64)).await;
+            funded_by(&c, uc, &[1, 2]).await;
+            let l = unsigned_action(&c, uc, 1500, false).await;
+            sync(&a, &b).await;
+            sync(&c, &b).await;
+            l
+        } else {
+            funded_by(&b, ub, &[2]).await;
+            // The bytes of coin 1 carry 1,000,000,000: L needs coin 2 too.
+            let l = unsigned_action(&b, ub, 1_000_000_500, true).await;
+            sync(&a, &b).await;
+            l
+        };
+        assert_eq!(coin_of(&b, 1).await, (false, Some(x.clone())), "{case}");
+        assert_eq!(coin_of(&b, 2).await, (false, Some(l.clone())), "{case}");
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        abort(&a, ua, &x).await;
+        let closed = (false, Some(x));
+        for pass in 0..2 {
+            sync(&a, &b).await;
+            assert_eq!(coin_of(&b, 1).await, closed, "synced, {pass}, {case}");
+            due_pass(&b, unspent).await;
+            assert_eq!(coin_of(&b, 1).await, closed, "a pass, {pass}, {case}");
+            assert_eq!(coin_of(&b, 2).await, (false, Some(l.clone())), "{case}");
+        }
+        let live = format!(
+            "SELECT COUNT(*) FROM transactions WHERE reference='{l}' AND status='unsigned'"
+        );
+        assert_eq!(count(&b, &live).await, 1, "{case}");
+        if !unspent {
+            // Spent by proof: no later word opens it.
+            continue;
+        }
+        match ends {
+            Ends::Aborted => abort(&b, ub, &l).await,
+            Ends::SignedWithoutTheCoin => {
+                let signed = spend_of(2, 1, &l, TransactionStatus::NoSend);
+                exec(&b, &format!("UPDATE transactions SET status='nosend', txid='{}', raw_tx=X'{}' WHERE reference='{l}'", signed.txid.unwrap(), hex::encode(signed.raw_tx.unwrap()))).await;
+            }
+        }
+        due_pass(&b, true).await;
+        assert_eq!(coin_of(&b, 1).await, (true, None), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_unsigned_spend_of_two_coins_from_a_third_store_keeps_both() {
+    an_unsigned_spend_of_two_coins_keeps_both(true).await;
+}
+
+#[tokio::test]
+async fn an_unsigned_spend_of_an_outside_coin_and_its_own_keeps_both() {
+    an_unsigned_spend_of_two_coins_keeps_both(false).await;
+}

@@ -234,8 +234,8 @@ pub(super) async fn settle_spends(
 /// The coins a chunk's rows opened, each with the `failed` spender it was let
 /// go by (`let_go`), asked once the chunk's rows are in: one that another
 /// transaction held here spends by its bytes is spent by that. Where the store
-/// holds an action with neither bytes nor a coin that names it, which may
-/// spend any of them, each stays closed as it was, for the re-check to ask.
+/// holds a live action with no bytes, which may spend any of them whatever
+/// other coin names it, each stays closed as it was, for the re-check to ask.
 pub(super) async fn settle_let_go(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -252,9 +252,7 @@ pub(super) async fn settle_let_go(
              LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
              WHERE t.user_id = ? AND t.is_outgoing = 1 \
                AND t.status NOT IN ('failed', 'completed') \
-               AND COALESCE(NULLIF(t.raw_tx, X''), NULLIF(p.raw_tx, X'')) IS NULL \
-               AND t.transaction_id NOT IN \
-                   (SELECT spent_by FROM outputs WHERE spent_by IS NOT NULL))",
+               AND COALESCE(NULLIF(t.raw_tx, X''), NULLIF(p.raw_tx, X'')) IS NULL)",
     )
     .bind(user_id)
     .fetch_one(&mut *conn)

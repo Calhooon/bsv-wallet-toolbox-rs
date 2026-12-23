@@ -21,45 +21,18 @@
 //! hide a spender of the outpoint, and only those are counted:
 //! - a `failed` or `completed` row is not: the one spends nothing, the
 //!   other's spend is mined, where a provider's unspent word reads it;
-//! - a spend of a coin of the store by a row this store created is
-//!   recorded as `spent_by` on the coin's row, which this module reads on
-//!   every row of the outpoint;
-//! - what an unread row can still hide is a spend of the outpoint as an
-//!   input from outside the store, whose source then travels in the row's
-//!   `input_beef` (`createAction` refuses an outside input whose source is
-//!   not in the caller's BEEF). So a row is counted when its `input_beef`
-//!   carries the outpoint's own transaction whole, or its txid's 32 bytes
-//!   (an entry made txid-only by `knownTxids`), or when there is no
-//!   `input_beef` to read (NULL or empty: a row a sync brought with none,
-//!   an unsigned `returnTXIDOnly` action of a store 0.13.10 wrote), or when this store does not hold the outpoint's
-//!   transaction's bytes to look for. A row whose `input_beef` carries
-//!   none of those (an unsigned action whose inputs all come from
-//!   elsewhere) cannot spend this outpoint and is not counted, whether or
-//!   not an output row names it as a spender.
-//! - a row of the output's own user that an output row names as its
-//!   spender is not counted when its order shows it could not have
-//!   taken the output unrecorded. `createAction` takes a coin of the store
-//!   only by allocating change or by a named input it looks up by the
-//!   caller's user and refuses unless spendable (a change coin is never
-//!   named), and either way records itself as the coin's spender; an
-//!   outside input is one with no row of the caller's. The store keeps
-//!   nothing else of an unsigned action's inputs, so the rule rests on
-//!   order: the row is left out when the output's row has a lower
-//!   `output_id` than every output row of the action's own (the lookup of
-//!   the caller's inputs and the insert of the action's outputs are one
-//!   write, so the output was held when the action was made), or when the
-//!   output's transaction is an outgoing action with a higher
-//!   `transaction_id` and a `created_at` not older than the action's (its
-//!   txid did not exist when the action was made). Its two limits: that
-//!   second arm trusts the stamp, which a sync carries from its reader;
-//!   and the other arm reads a row written before the action as held
-//!   then, which an output row of the user's own action not yet signed
-//!   (no txid to be looked up by) was not (#864).
-//!   An action made before the user's row of the output was written (it
-//!   took the output as an input from outside the store), an action with
-//!   no output row of its own, another user's row, and a row a sync
-//!   brought (the spender does not travel, so no output names it) stay
-//!   counted.
+//! - any other may spend the outpoint, whether or not another coin names it
+//!   as its spender: an action of several inputs is recorded only on those
+//!   this store held free when the action was made or came. The source of
+//!   each input travels in the row's `input_beef` (`createAction` refuses an
+//!   outside input whose source is not in the caller's BEEF). So a row is
+//!   counted when its `input_beef` carries the outpoint's own transaction
+//!   whole, or its txid's 32 bytes (an entry made txid-only by
+//!   `knownTxids`), or when there is no `input_beef` to read (NULL or empty:
+//!   a row a sync brought with none, an unsigned `returnTXIDOnly` action of a
+//!   store 0.13.10 wrote), or when this store does not hold the outpoint's
+//!   transaction's bytes to look for. A row whose `input_beef` carries none
+//!   of those cannot spend this outpoint and is not counted.
 //!
 //! A caller that would free a coin frees none while a counted row is held.
 
@@ -109,12 +82,8 @@ fn bytes_spend(raw: &[u8], outpoint: &(String, u32)) -> Option<bool> {
 /// not failed, no index) whose candidates are each parsed, the recorded
 /// spenders, the bytes of the outpoint's own transaction, and a count of
 /// the rows that could hide a spender (module docs).
-///
-/// The outpoint is that of the output row `output_id`, whose own user's rows
-/// the unread count reads by order (module docs).
 pub(crate) async fn stored_spenders_of_output(
     conn: &mut SqliteConnection,
-    output_id: i64,
     txid: &str,
     vout: u32,
 ) -> Result<StoredSpenders> {
@@ -195,36 +164,18 @@ pub(crate) async fn stored_spenders_of_output(
     let internal = needle[..32].to_vec();
     let mut display = internal.clone();
     display.reverse();
-    // A row of the output's own user that an output row
-    // names as its spender is left out only by order: the output's row has
-    // a lower id than every output row of the action's own (`createAction`
-    // looks up the caller's inputs and inserts the action's outputs in one
-    // write, so a row of the output's user written before the action is
-    // one it looked up and recorded itself on if it took it), or the
-    // output's transaction is an outgoing action written after it and not
-    // stamped older (its txid did not exist when the action was made).
     let bare: i64 = sqlx::query(
         "SELECT COUNT(*) AS n FROM transactions t \
          LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
          WHERE t.status NOT IN ('failed', 'completed') \
            AND (t.raw_tx IS NULL OR length(t.raw_tx) = 0) \
            AND (p.raw_tx IS NULL OR length(p.raw_tx) = 0) \
-           AND NOT (EXISTS (SELECT 1 FROM outputs me \
-                            JOIN transactions ot ON ot.transaction_id = me.transaction_id \
-                            WHERE me.output_id = ? AND me.user_id IS t.user_id \
-                              AND (me.output_id < (SELECT MIN(a.output_id) FROM outputs a \
-                                                   WHERE a.transaction_id = t.transaction_id) \
-                                   OR (ot.is_outgoing = 1 \
-                                       AND ot.transaction_id > t.transaction_id \
-                                       AND julianday(ot.created_at) >= julianday(t.created_at)))) \
-                    AND EXISTS (SELECT 1 FROM outputs n WHERE n.spent_by = t.transaction_id)) \
            AND (? IS NULL \
                 OR t.input_beef IS NULL OR length(t.input_beef) = 0 \
                 OR instr(t.input_beef, ?) > 0 \
                 OR instr(t.input_beef, ?) > 0 \
                 OR instr(t.input_beef, ?) > 0)",
     )
-    .bind(output_id)
     .bind(source.as_deref())
     .bind(source.as_deref())
     .bind(&internal)
@@ -267,7 +218,7 @@ impl StorageSqlx {
         output: &ClosedOutput<'_>,
     ) -> Result<StoredSpenders> {
         let mut reader = self.pool().acquire().await?;
-        stored_spenders_of_output(&mut reader, output.output_id, output.txid, output.vout).await
+        stored_spenders_of_output(&mut reader, output.txid, output.vout).await
     }
 
     /// THE ONE OPENING of a closed output on a provider's unspent word (the
@@ -288,8 +239,7 @@ impl StorageSqlx {
         event_id: Option<i64>,
     ) -> Result<Opening> {
         let mut w = self.write_tx().await?;
-        let mut held =
-            stored_spenders_of_output(&mut w, output.output_id, output.txid, output.vout).await?;
+        let mut held = stored_spenders_of_output(&mut w, output.txid, output.vout).await?;
         // Closed by a sync that has not brought its spender yet: one this
         // store does not hold.
         if (super::sync_spends::awaited_outputs(&mut w).await?).contains(&output.output_id) {
