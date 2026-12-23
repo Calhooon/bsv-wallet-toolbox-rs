@@ -7,6 +7,10 @@
 //! - Custom task configuration
 //! - Callback invocation
 
+#[cfg(feature = "sqlite")]
+#[path = "common/offer_clock.rs"]
+mod offer_clock;
+
 mod held_bytes;
 #[cfg(feature = "sqlite")]
 mod sixty_four;
@@ -1528,12 +1532,7 @@ mod monitor_integration {
                 .expect("send_waiting");
             assert_eq!(mock.call_count("post_beef"), 1, "pass {pass} asked again");
             // The clock moves past any cadence before the next pass.
-            sqlx::query("UPDATE proven_tx_reqs SET updated_at = ? WHERE txid = ?")
-                .bind(long_ago)
-                .bind(&child)
-                .execute(storage.writer())
-                .await
-                .expect("age the req");
+            crate::offer_clock::last_post_at(&storage, &child, long_ago).await;
         }
 
         let (t, r, a) = tx_and_req(&storage, &child).await;
@@ -1570,12 +1569,7 @@ mod monitor_integration {
         );
 
         // A pass inside the cadence asks nothing; a pass after it asks again.
-        sqlx::query("UPDATE proven_tx_reqs SET updated_at = ? WHERE txid = ?")
-            .bind(chrono::Utc::now())
-            .bind(&child)
-            .execute(storage.writer())
-            .await
-            .expect("fresh");
+        crate::offer_clock::last_post_at(&storage, &child, chrono::Utc::now()).await;
         let mock = Arc::new(transient_word(0, &child));
         storage.set_services(mock.clone() as Arc<dyn WalletServices>);
         storage
@@ -1587,12 +1581,7 @@ mod monitor_integration {
             0,
             "the re-ask waits for the cadence"
         );
-        sqlx::query("UPDATE proven_tx_reqs SET updated_at = ? WHERE txid = ?")
-            .bind(long_ago)
-            .bind(&child)
-            .execute(storage.writer())
-            .await
-            .expect("age the req");
+        crate::offer_clock::last_post_at(&storage, &child, long_ago).await;
         storage
             .send_waiting_transactions(Duration::ZERO)
             .await

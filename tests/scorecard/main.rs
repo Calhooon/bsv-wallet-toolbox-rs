@@ -485,7 +485,7 @@ fn needs_a_person(row: &Row) {
 fn row_1a_taken_then_forgotten_for_good() {
     let row = run(s1("1a", true, &COINS, false));
     needs_a_person(&row);
-    assert_eq!(row.posts, [1], "handed over once, at the payment");
+    assert_eq!(row.posts, [11], "the payment, and ten offers in the week");
 }
 
 #[test]
@@ -498,8 +498,8 @@ fn row_1a_onecoin() {
 #[ignore = "a simulated week, about a minute"]
 fn row_1b_taken_then_forgotten_a_node_would_keep_it() {
     let row = run(s1("1b", false, &COINS, false));
-    needs_a_person(&row);
-    assert_eq!(row.posts, [1], "handed over once, at the payment");
+    right_by(&row, 85);
+    assert_eq!(row.posts, [2], "the payment, and the offer an hour later");
 }
 
 #[test]
@@ -547,7 +547,13 @@ fn row_3_the_stream_names_the_strangers_spend() {
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_4_received_then_gone() {
-    needs_a_person(&run(s4("4-gone", true, &COINS)));
+    let row = run(s4("4-gone", true, &COINS));
+    needs_a_person(&row);
+    assert_eq!(
+        row.posts,
+        [11],
+        "the door's post, and ten offers in the week"
+    );
 }
 
 #[test]

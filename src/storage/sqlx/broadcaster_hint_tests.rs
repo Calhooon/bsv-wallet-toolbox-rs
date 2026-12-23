@@ -218,8 +218,13 @@ async fn queued(s: &StorageSqlx, txid: &str) -> Vec<String> {
 }
 
 async fn age(s: &StorageSqlx, txid: &str) {
-    sqlx::query("UPDATE proven_tx_reqs SET updated_at = ? WHERE txid = ?")
-        .bind(Utc::now() - Duration::days(2))
+    let past = Utc::now() - Duration::days(2);
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET updated_at = ?1, \
+         history = json_replace(history, '$.offers.lastAt', ?2, '$.offers.triedAt', ?2) WHERE txid = ?3",
+    )
+        .bind(past)
+        .bind(past.to_rfc3339())
         .bind(txid)
         .execute(s.writer())
         .await
@@ -571,7 +576,15 @@ async fn a_door_note_leaves_a_word_set_while_it_waits() {
                 &ours.txid,
                 "UPDATE proven_tx_reqs SET status = ? WHERE txid = ?",
                 word,
-                s.record_door_post_note(&ours.txid, 1, own_request, "serviceError", &[], &[]),
+                s.record_door_post_note(
+                    &ours.txid,
+                    1,
+                    own_request,
+                    false,
+                    "serviceError",
+                    &[],
+                    &[],
+                ),
             )
             .await
             .unwrap();
@@ -620,8 +633,16 @@ async fn a_hint_keeps_a_note_written_while_it_waits() {
         let write = async {
             match hint {
                 "doorPost" => {
-                    s.record_door_post_note(&ours.txid, 1, true, "serviceError", &instance, &[])
-                        .await
+                    s.record_door_post_note(
+                        &ours.txid,
+                        1,
+                        true,
+                        false,
+                        "serviceError",
+                        &instance,
+                        &[],
+                    )
+                    .await
                 }
                 "immediateBroadcastHint" => {
                     s.record_immediate_broadcast_hint(
@@ -633,7 +654,7 @@ async fn a_hint_keeps_a_note_written_while_it_waits() {
                     .await
                 }
                 _ => {
-                    s.record_send_waiting_hint(&req, 1, serde_json::json!([]), Utc::now())
+                    s.record_send_waiting_hint(&req, true, serde_json::json!([]), Utc::now())
                         .await
                 }
             }
@@ -683,6 +704,7 @@ async fn queueing_a_competitor_keeps_a_note_written_behind_the_hint() {
                     s.record_door_post_note(
                         &ours.txid,
                         1,
+                        true,
                         true,
                         "doubleSpend",
                         &instance,

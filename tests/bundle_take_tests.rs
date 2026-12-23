@@ -20,6 +20,8 @@
 mod bundle;
 #[path = "common/internalize_payment.rs"]
 mod common;
+#[path = "common/offer_clock.rs"]
+mod offer_clock;
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -431,13 +433,8 @@ async fn a_bundle_whose_child_read_fails_waits_for_the_send_waiting_pass() {
         assert!(got.rows.iter().all(|r| r == "sending"), "{door}: {got:?}");
         assert_ne!(got.request, "unmined", "{door}");
         let posts = wallet.services().mock.call_count("post_beef");
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET updated_at = datetime('now', '-1 hours') WHERE txid = ?",
-        )
-        .bind(&t)
-        .execute(wallet.storage().writer())
-        .await
-        .unwrap();
+        let past = chrono::Utc::now() - chrono::Duration::hours(1);
+        offer_clock::last_post_at(wallet.storage(), &t, past).await;
         wallet
             .storage()
             .send_waiting_transactions(Duration::ZERO)
@@ -465,13 +462,8 @@ async fn an_acceptance_beside_a_named_double_spend_reads_the_status() {
         assert_ne!(got.request, "unmined", "{door}");
         assert_eq!((got.offered, got.balance), (0, 0), "{door}");
         assert_eq!(wallet.services().reads_of(&t), 1, "{door}: one status read");
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET updated_at = datetime('now', '-1 hours') WHERE txid = ?",
-        )
-        .bind(&t)
-        .execute(wallet.storage().writer())
-        .await
-        .unwrap();
+        let past = chrono::Utc::now() - chrono::Duration::hours(1);
+        offer_clock::last_post_at(wallet.storage(), &t, past).await;
         wallet
             .storage()
             .send_waiting_transactions(Duration::ZERO)

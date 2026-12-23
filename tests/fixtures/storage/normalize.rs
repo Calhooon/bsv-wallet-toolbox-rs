@@ -389,6 +389,8 @@ fn timestamp(key: &str) -> bool {
         "created_at"
             | "updated_at"
             | "seen_at"
+            | "last_at"
+            | "tried_at"
             | "checked_at"
             | "when"
             | "timestamp"

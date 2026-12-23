@@ -8,20 +8,13 @@ use crate::services::broadcast_memory::{
 };
 
 use super::super::competitor_proof::TakeRows;
+use super::offers::{waiting_after_post, waiting_standing_on};
 
 /// How many notes a request's history keeps, the newest.
 pub(in crate::storage::sqlx) const REQ_HISTORY_NOTES_KEPT: usize = 32;
 
-/// Is `req` due for a re-ask by `send_waiting_transactions` at `now`?
-/// (`services::cadence::send_waiting_reask_minutes`; bsv-stack-lean #65.)
-fn send_waiting_reask_due(req: &TableProvenTxReq, now: chrono::DateTime<chrono::Utc>) -> bool {
-    let attempts = u32::try_from(req.attempts).unwrap_or(0);
-    let pause = crate::services::cadence::send_waiting_reask_minutes(attempts);
-    req.updated_at + chrono::Duration::minutes(pause) <= now
-}
-
 /// Each provider's word on one post, as a history note records it.
-fn post_beef_words(results: &[crate::services::PostBeefResult]) -> serde_json::Value {
+pub(super) fn post_beef_words(results: &[crate::services::PostBeefResult]) -> serde_json::Value {
     serde_json::Value::Array(
         results
             .iter()
@@ -44,14 +37,10 @@ fn post_beef_words(results: &[crate::services::PostBeefResult]) -> serde_json::V
     )
 }
 
-/// `history` (a request's `{"notes": [...]}`) with `note` appended and only
-/// the newest [`REQ_HISTORY_NOTES_KEPT`] notes kept. A history that is not
-/// a JSON object is kept whole under `previous`.
-pub(in crate::storage::sqlx) fn append_req_history_note(
-    history: &str,
-    note: serde_json::Value,
-) -> String {
-    let mut object = match serde_json::from_str::<serde_json::Value>(history) {
+/// A request's `history` as the JSON object it is. One that is not a JSON
+/// object is kept whole under `previous`.
+pub(super) fn history_object(history: &str) -> serde_json::Map<String, serde_json::Value> {
+    match serde_json::from_str::<serde_json::Value>(history) {
         Ok(serde_json::Value::Object(map)) => map,
         _ if history.trim().is_empty() => serde_json::Map::new(),
         _ => {
@@ -59,7 +48,16 @@ pub(in crate::storage::sqlx) fn append_req_history_note(
             map.insert("previous".to_string(), serde_json::Value::from(history));
             map
         }
-    };
+    }
+}
+
+/// `history` (a request's `{"notes": [...]}`) with `note` appended and only
+/// the newest [`REQ_HISTORY_NOTES_KEPT`] notes kept.
+pub(in crate::storage::sqlx) fn append_req_history_note(
+    history: &str,
+    note: serde_json::Value,
+) -> String {
+    let mut object = history_object(history);
     let mut notes = match object.remove("notes") {
         Some(serde_json::Value::Array(notes)) => notes,
         _ => Vec::new(),
@@ -74,20 +72,20 @@ pub(in crate::storage::sqlx) fn append_req_history_note(
 /// Private helpers of `MonitorStorage::send_waiting_transactions`.
 impl StorageSqlx {
     /// A post drew no accepting word, or never reached a broadcaster: the
-    /// request stays `unsent`, `attempts` paces the next re-ask on the
-    /// cadence and nothing else, and the words are recorded on its history.
-    /// The transaction's word, its inputs and its outputs do not move
-    /// (bsv-stack-lean #65; `docs/charters/tracker.md` section 2 there).
+    /// words are recorded on the request's history, and one some broadcaster
+    /// `answered` counts for its schedule (`services::cadence::next_offer`).
+    /// The transaction's word, its inputs and its outputs do not move. The
+    /// request stays `unsent`; one the schedule offers no more is left
+    /// `sending`, the word the check made at each block reads, so a payment
+    /// that reaches a block after all is still learnt.
     pub(in crate::storage::sqlx) async fn record_send_waiting_hint(
         &self,
         req: &TableProvenTxReq,
-        attempts: i32,
+        answered: bool,
         words: serde_json::Value,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        let next = crate::services::cadence::send_waiting_reask_minutes(
-            u32::try_from(attempts).unwrap_or(0),
-        );
+        let attempts = req.attempts.saturating_add(1);
         // The request as it stands in this write, not as this pass read it:
         // a note written since (a take that counted for nothing) is kept,
         // and a request another write moved during the post (the host's
@@ -101,17 +99,24 @@ impl StorageSqlx {
         let Some(current) = current else {
             return Ok(());
         };
+        let standing = waiting_standing_on(&mut tx, &req.txid).await?;
+        let after = waiting_after_post(&current, standing, answered, now);
+        let status = match after.next_minutes {
+            Some(_) => "unsent",
+            None => "sending",
+        };
         let history = append_req_history_note(
-            &current,
+            &after.history,
             serde_json::json!({
                 "when": now.to_rfc3339(),
                 "what": "sendWaitingHint",
                 "attempts": attempts,
                 "words": words,
-                "nextReaskMinutes": next,
+                "nextReaskMinutes": after.next_minutes,
             }),
         );
-        sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
+        sqlx::query("UPDATE proven_tx_reqs SET status = ?, attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
+            .bind(status)
             .bind(i64::from(attempts))
             .bind(history)
             .bind(now)
@@ -149,7 +154,7 @@ impl StorageSqlx {
             _ => "failed",
         };
         if !applied || word == "failed" {
-            self.record_send_waiting_hint(req, req.attempts + 1, post_beef_words(results), now)
+            self.record_send_waiting_hint(req, true, post_beef_words(results), now)
                 .await?;
         }
         Ok(SendWithResult {
@@ -163,7 +168,7 @@ impl StorageSqlx {
     /// word, a transient word, or no broadcaster reached): the same hint as
     /// [`Self::record_send_waiting_hint`]. The request is left `unsent` with
     /// `attempts` counted, the word (`outcome`, `words`) recorded on its
-    /// history, the next re-ask on the cadence, and a competitor the word
+    /// history, the next offer by its schedule, and a competitor the word
     /// names queued for a proof ask. The transaction's word, its inputs and
     /// its outputs do not move (bsv-stack-lean #66). A request already past
     /// the post (`unmined`, `completed`, a host's retire) is not touched.
@@ -191,9 +196,18 @@ impl StorageSqlx {
         }
         let attempts = attempts.saturating_add(1);
         let now = chrono::Utc::now();
-        let next = crate::services::cadence::send_waiting_reask_minutes(
-            u32::try_from(attempts).unwrap_or(u32::MAX),
-        );
+        // No broadcaster answered: no word about the payment, and the
+        // send-waiting pass tries it at its next run.
+        let (history, next) = if outcome == "serviceError" {
+            (
+                history,
+                Some(crate::services::cadence::SEND_WAITING_REASK_FIRST_MINUTES),
+            )
+        } else {
+            let standing = waiting_standing_on(&mut tx, txid).await?;
+            let after = waiting_after_post(&history, standing, true, now);
+            (after.history, after.next_minutes)
+        };
         let history = append_req_history_note(
             &history,
             serde_json::json!({
@@ -242,15 +256,10 @@ impl StorageSqlx {
             - chrono::Duration::from_std(min_transaction_age).unwrap_or_default();
         let reqs: Vec<_> = reqs.into_iter().filter(|r| r.created_at < cutoff).collect();
 
-        // The re-ask cadence (`services::cadence::send_waiting_reask_minutes`,
-        // bsv-stack-lean #65): a request is posted again only once the pause
-        // since its last attempt has passed. A transient word or a fault
-        // schedules the next re-ask; no count of them retires anything.
+        // Only the payments due by their schedule, and none while the
+        // broadcasters are left alone.
         let now = chrono::Utc::now();
-        let reqs: Vec<_> = reqs
-            .into_iter()
-            .filter(|r| send_waiting_reask_due(r, now))
-            .collect();
+        let reqs = self.waiting_due(reqs, now).await?;
 
         if reqs.is_empty() {
             return Ok(None);
@@ -264,6 +273,8 @@ impl StorageSqlx {
         );
 
         let mut send_with_results = Vec::new();
+        // Has a broadcaster answered in this pass?
+        let mut heard = false;
 
         for req in &reqs {
             // Get raw_tx for this proven_tx_req
@@ -433,6 +444,12 @@ impl StorageSqlx {
                 .await
             {
                 Ok(results_vec) => {
+                    let was_answered =
+                        super::super::internalize_answer::answered(&results_vec, &req.txid);
+                    if was_answered && !heard {
+                        self.broadcasters_answered().await?;
+                        heard = true;
+                    }
                     // The instances that took this txid, read per txid as
                     // the door and the wallet's own post read them (an
                     // instance whose answer says success for another txid
@@ -482,7 +499,7 @@ impl StorageSqlx {
                             })
                         });
 
-                        let attempts = req.attempts + 1;
+                        let attempts = req.attempts.saturating_add(1);
 
                         if is_orphan_mempool && !is_double_spend {
                             // Orphan mempool: parent tx not yet propagated.
@@ -527,7 +544,7 @@ impl StorageSqlx {
                             // counter.
                             self.record_send_waiting_hint(
                                 req,
-                                attempts,
+                                was_answered || heard,
                                 post_beef_words(&results_vec),
                                 now,
                             )
@@ -579,7 +596,7 @@ impl StorageSqlx {
                             }
                             self.record_send_waiting_hint(
                                 req,
-                                attempts,
+                                true,
                                 post_beef_words(&results_vec),
                                 now,
                             )
@@ -604,12 +621,15 @@ impl StorageSqlx {
                             continue;
                         } else {
                             // A transient word (a 5xx, a 429, ARC's 400 for a
-                            // request it could not read): a hint. Recorded, the
-                            // re-ask scheduled, and nothing else moves however
-                            // many there have been (bsv-stack-lean #65).
+                            // request it could not read): recorded, and nothing
+                            // else moves however many there have been. With
+                            // another payment answered in this pass the silence
+                            // is about this one, which takes its place in the
+                            // schedule; else the broadcasters are left alone
+                            // and the pass ends.
                             self.record_send_waiting_hint(
                                 req,
-                                attempts,
+                                heard,
                                 post_beef_words(&results_vec),
                                 now,
                             )
@@ -623,12 +643,15 @@ impl StorageSqlx {
                                 txid: req.txid.clone(),
                                 status: "sending".to_string(),
                             });
-                            continue;
+                            if !heard {
+                                self.broadcasters_were_silent(now).await?;
+                                break;
+                            }
                         }
                     }
                 }
                 Err(e) => {
-                    let attempts = req.attempts + 1;
+                    let attempts = req.attempts.saturating_add(1);
                     tracing::warn!(
                         "Failed to broadcast tx {} (attempt {}): {}",
                         req.txid,
@@ -637,11 +660,11 @@ impl StorageSqlx {
                     );
 
                     // A fault reaching the broadcasters is no word about the
-                    // transaction: recorded, the re-ask scheduled, never a
-                    // retire however many there have been (bsv-stack-lean #65).
+                    // transaction: recorded, never a retire however many
+                    // there have been (bsv-stack-lean #65).
                     self.record_send_waiting_hint(
                         req,
-                        attempts,
+                        heard,
                         serde_json::json!([{ "error": e.to_string() }]),
                         now,
                     )
@@ -651,6 +674,10 @@ impl StorageSqlx {
                         txid: req.txid.clone(),
                         status: "sending".to_string(),
                     });
+                    if !heard {
+                        self.broadcasters_were_silent(now).await?;
+                        break;
+                    }
                 }
             }
         }

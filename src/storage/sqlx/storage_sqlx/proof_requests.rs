@@ -123,6 +123,29 @@ impl StorageSqlx {
         let txids: Vec<String> = reqs.iter().map(|r| r.txid.clone()).collect();
         let triage_result = services.get_status_for_txids(&txids, false).await;
 
+        let results = self
+            .prove_triaged(&reqs, &triage_result, services.as_ref())
+            .await?;
+        // After the proofs, so an offer never keeps one waiting, and never
+        // an error of theirs: what is not offered now is due at the next
+        // block.
+        if let Err(e) = self
+            .offer_forgotten(&reqs, &triage_result, services.as_ref())
+            .await
+        {
+            tracing::warn!(error = %e, "synchronize_transaction_statuses: the offer of forgotten payments ended early");
+        }
+        Ok(results)
+    }
+
+    /// The proofs of the requests the triage calls mined, and the attempt
+    /// count of the rest.
+    async fn prove_triaged(
+        &self,
+        reqs: &[crate::storage::entities::TableProvenTxReq],
+        triage_result: &Result<crate::services::GetStatusForTxidsResult>,
+        services: &dyn crate::services::WalletServices,
+    ) -> Result<Vec<TxSynchronizedStatus>> {
         // Build txid -> status lookup from triage results, plus the proofs
         // the triage answer already carried (Arcade's MINED document does;
         // WhatsOnChain's and Bitails' batch status answers never do).
@@ -130,7 +153,7 @@ impl StorageSqlx {
         let (confirmed_txids, triage_proofs): (
             std::collections::HashSet<String>,
             std::collections::HashMap<String, (Vec<u8>, u32, String)>,
-        ) = match &triage_result {
+        ) = match triage_result {
             Ok(status_result) if status_result.status == "success" => {
                 let mut confirmed = 0u32;
                 let mut mempool = 0u32;
@@ -221,7 +244,7 @@ impl StorageSqlx {
 
         // What the status sources hold right now (mempool or a block), for
         // the attempt backstop below.
-        let held_txids: std::collections::HashSet<String> = match &triage_result {
+        let held_txids: std::collections::HashSet<String> = match triage_result {
             Ok(status_result) => status_result
                 .results
                 .iter()
@@ -297,7 +320,7 @@ impl StorageSqlx {
         .await?
         .into_iter()
         .collect();
-        for req in &reqs {
+        for req in reqs {
             if sending_ids.contains(&req.proven_tx_req_id) {
                 continue;
             }
@@ -308,9 +331,7 @@ impl StorageSqlx {
                 // nothing now; they say which case the log line is.
                 let evidence = match self.memory_holds(&req.txid, None, false).await {
                     Some(e) => Some(e),
-                    None => {
-                        Self::network_holds(services.as_ref(), &req.txid, None, false, false).await
-                    }
+                    None => Self::network_holds(services, &req.txid, None, false, false).await,
                 };
                 match evidence {
                     Some(evidence) => tracing::info!(

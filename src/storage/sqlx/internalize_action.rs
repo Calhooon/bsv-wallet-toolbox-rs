@@ -1444,6 +1444,7 @@ async fn broadcast_new_internalized_req(
                     txid,
                     user,
                     own_request,
+                    false,
                     "serviceError",
                     &[door_note(NO_INSTANCE, NO_SERVICES)],
                     &[],
@@ -1462,6 +1463,7 @@ async fn broadcast_new_internalized_req(
                     txid,
                     user,
                     own_request,
+                    false,
                     "serviceError",
                     &[door_note(
                         NO_INSTANCE,
@@ -1504,7 +1506,15 @@ async fn broadcast_new_internalized_req(
             let instances: Vec<InstanceNote> =
                 results_vec.iter().map(|r| instance_note(r, txid)).collect();
             let written = storage
-                .record_door_post_note(txid, user, own_request, word, &instances, &competitors)
+                .record_door_post_note(
+                    txid,
+                    user,
+                    own_request,
+                    internalize_answer::answered(&results_vec, txid),
+                    word,
+                    &instances,
+                    &competitors,
+                )
                 .await;
             tracing::warn!(
                 txid = %txid,
