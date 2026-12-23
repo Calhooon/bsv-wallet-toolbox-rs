@@ -53,6 +53,7 @@ fn token() -> PermissionToken {
         output_script: String::new(),
         satoshis: 1,
         originator: String::new(),
+        raw_originator: None,
         expiry: 4_000_000_000,
         privileged: None,
         protocol: None,

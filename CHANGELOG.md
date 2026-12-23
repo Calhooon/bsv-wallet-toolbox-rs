@@ -2,6 +2,47 @@
 
 ## [Unreleased]
 
+### Added
+
+- A lasting permission is kept on chain (#751): an app the user granted
+  lasting access to a protocol, a basket or a certificate is not asked
+  again after five minutes or a restart, on any device over the same
+  wallet. The grant is the reference's permission token (BRC-116), one
+  1-satoshi output in the wallet's own admin basket.
+  What it costs the user: one transaction for each lasting grant, 1
+  satoshi for the token and the fee (67 to 94 satoshis measured at the
+  default rate, by kind and by how the change splits), taken when the
+  grant is made and sent by the monitor's next send. Until that send,
+  up to about five and a half minutes at the default intervals, the
+  change of the mint cannot be spent (#807): a wallet whose money is one
+  coin answers `Insufficient funds` to its next action, the one that
+  asked for the permission included. A refused request, an ephemeral
+  grant, a grant whose expiry is past and a spending grant spend nothing;
+  a mint that fails or is cancelled is rolled back whole and locks no
+  coin (over a remote store, whose create is several calls, a failure
+  aborts the action, and a cancelled one waits for the monitor's
+  clean-up); the same grant made twice, at once or later, mints once.
+  What a host sees: `WalletPermissionsManager::grant_permission(request_id,
+  expiry, ephemeral, amount)` and `deny_permission(request_id)`, as the
+  reference has them; the handler's request carries the `request_id`. A
+  handler that answers with a token, as today's do, now makes a lasting
+  grant and so spends; one that wants a grant for this call alone answers
+  `grant_permission` with `ephemeral`. A mint that fails (no coin to
+  spend, say) still admits the callers waiting and is returned by
+  `grant_permission`, or logged for a handler that answered with a token;
+  nothing is cached, so the next call asks again, where a grant used to
+  hold for five minutes. A key that cannot be read while minting is
+  reported as that failure, not as an invalid locking key (#809).
+  Breaking: `PermissionRequest` gains `request_id`, `renewal` and
+  `previous_token`, and `PermissionToken` gains `raw_originator`; code
+  that builds either by its fields names them.
+  Not here yet: an expired grant is asked for again and minted anew, its
+  old token left in the basket (no renewal); there is no list and no
+  revocation of grants; a spending grant lives in the five-minute cache,
+  as before. Where this differs from the reference: a live token answers
+  ahead of an expired one, and a grant looks for a live token before it
+  mints.
+
 ### Changed
 
 - `bsv-rs` is required as `"0.10"` from crates.io, a caret range (0.10.0 resolved), where this line's last prerelease pinned `=0.9.0-beta.10` exactly; built and tested at 0.10.0. A finite script work budget now also counts the bytes a script writes onto its stacks, so the same script spends more of it. The doors' own budget stays 2^31 units an input and 2^31 a transaction: the costliest spend the test corpus accepts, a stack of 99.9 MB, uses 4.7% of it, and a P2PKH input of a 10 MB transaction 0.5%, as before. What a host does: its own `bsv-rs` requirement moves to `"0.10"`, and a host that sets a finite script work budget of its own measures and tunes it again.
