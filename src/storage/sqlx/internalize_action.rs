@@ -56,21 +56,6 @@ struct OutputData {
     existing_is_change: bool,
 }
 
-/// A recorded spendability transition applied by [`mark_user_inputs_spent`].
-///
-/// TS parity: wallet-toolbox storage/methods/internalizeAction.ts:33-37
-/// (`SpentInputTransition`). Each entry captures exactly what was changed on
-/// one outputs row so that [`restore_inputs_to_spendable`] can revert ONLY
-/// those changes if the internalize is rolled back after a failed broadcast.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SpentInputTransition {
-    /// The `outputs.output_id` whose spendability was cleared.
-    output_id: i64,
-    /// `true` when `spent_by` was also set (same-user row); `false` when only
-    /// `spendable` was cleared (other-user row — `spent_by` untouched).
-    set_spent_by: bool,
-}
-
 // =============================================================================
 // Main Implementation
 // =============================================================================
@@ -1263,132 +1248,78 @@ pub(crate) fn extract_input_outpoints(tx: &Transaction) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// Marks the wallet-tracked coins consumed by an internalized transaction's
-/// inputs as spent. Runs inside the ambient SQL transaction.
+/// Marks the caller's coins consumed by an internalized transaction's
+/// inputs as spent by it. Runs inside the ambient SQL transaction.
 ///
-/// TS parity: wallet-toolbox storage/methods/internalizeAction.ts:73-97
-/// (`markUserInputsSpent`); the outpoint lookup at :39-56 is deliberately NOT
-/// filtered by user — an externally-built payment can consume coins tracked by
-/// any user of this storage, and every stale row at the outpoint must stop
-/// matching coin selection (create_action.rs `allocate_change_input`).
+/// `markUserInputsSpent` of the reference (wallet-toolbox
+/// storage/methods/internalizeAction.ts:73-97) looks the outpoints up without
+/// a user (:39-56) and closes every user's row at them. Here a call moves its
+/// caller's rows alone: another user's coin at the outpoint is closed for
+/// that user on evidence, never on this user's word.
 ///
-/// Per matching row the mark applies ONLY IF the row is currently `spendable`
-/// AND its `spent_by` is NULL or already this transaction (merge-path
-/// idempotency). A row claimed by a competing transaction is left untouched
-/// and is NOT recorded as a transition.
-///
-/// - Same-user row: `spendable = 0` AND `spent_by = transaction_id`.
-/// - Other-user row: `spendable = 0` only — `spent_by` FK-references the
-///   OWNING user's transactions table rows, so it stays untouched.
+/// A row is marked only while it is `spendable` and its `spent_by` is NULL or
+/// already this transaction (the merge path marks again). One claimed by a
+/// competing transaction is left as it is.
 ///
 /// `spending_description` is never written (TS parity: `markUserInputsSpent`
-/// writes none — unlike createAction's spend path, create_action.rs
+/// writes none, unlike createAction's spend path, create_action.rs
 /// `update_output_spent`).
 ///
-/// An empty `input_outpoints` returns an empty transition list with no DB
-/// work. Returns the applied transitions for [`restore_inputs_to_spendable`].
+/// Answers the `output_id` of each row it marked, for
+/// [`restore_inputs_to_spendable`].
 async fn mark_user_inputs_spent(
     conn: &mut SqliteConnection,
     user_id: i64,
     transaction_id: i64,
     input_outpoints: &[(String, u32)],
-) -> Result<Vec<SpentInputTransition>> {
-    let mut transitions: Vec<SpentInputTransition> = Vec::new();
-    if input_outpoints.is_empty() {
-        return Ok(transitions);
-    }
-
+) -> Result<Vec<i64>> {
+    let mut marked = Vec::new();
     let now = Utc::now();
     for (source_txid, vout) in input_outpoints {
-        let rows = sqlx::query(
-            "SELECT output_id, user_id, spendable, spent_by FROM outputs WHERE txid = ? AND vout = ?",
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "UPDATE outputs SET spendable = 0, spent_by = ?1, updated_at = ?2 \
+             WHERE user_id = ?3 AND txid = ?4 AND vout = ?5 AND spendable = 1 \
+               AND (spent_by IS NULL OR spent_by = ?1) \
+             RETURNING output_id",
         )
+        .bind(transaction_id)
+        .bind(now)
+        .bind(user_id)
         .bind(source_txid)
         .bind(*vout as i32)
         .fetch_all(&mut *conn)
         .await?;
-
-        for row in rows {
-            let output_id: i64 = row.get("output_id");
-            let row_user_id: i64 = row.get("user_id");
-            let spendable: bool = row.get("spendable");
-            let spent_by: Option<i64> = row.get("spent_by");
-
-            // Only currently-spendable rows not claimed by a COMPETING
-            // transaction transition (spent_by == this transaction_id is the
-            // idempotent merge re-mark).
-            if !spendable || !(spent_by.is_none() || spent_by == Some(transaction_id)) {
-                continue;
-            }
-
-            if row_user_id == user_id {
-                sqlx::query(
-                    "UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ? WHERE output_id = ?",
-                )
-                .bind(transaction_id)
-                .bind(now)
-                .bind(output_id)
-                .execute(&mut *conn)
-                .await?;
-                transitions.push(SpentInputTransition {
-                    output_id,
-                    set_spent_by: true,
-                });
-            } else {
-                sqlx::query("UPDATE outputs SET spendable = 0, updated_at = ? WHERE output_id = ?")
-                    .bind(now)
-                    .bind(output_id)
-                    .execute(&mut *conn)
-                    .await?;
-                transitions.push(SpentInputTransition {
-                    output_id,
-                    set_spent_by: false,
-                });
-            }
-        }
+        marked.extend(rows);
     }
-
-    Ok(transitions)
+    Ok(marked)
 }
 
-/// Reverts the spendability transitions recorded by [`mark_user_inputs_spent`].
+/// Reopens the coins [`mark_user_inputs_spent`] marked.
 ///
 /// TS parity: wallet-toolbox storage/methods/internalizeAction.ts:120-128
 /// (`restoreInputsToSpendable`), invoked ONLY on broadcast non-success
-/// (:626-636). Reverts ONLY the recorded transitions — rows skipped at mark
+/// (:626-636). Reopens ONLY the marked rows — rows skipped at mark
 /// time (e.g. already spent by a competing transaction) are not in the list,
 /// so a competing `spent_by` is never clobbered. An empty list is a no-op;
 /// applying the same list twice is harmless (the restore is idempotent).
 ///
 /// Since 0.7.4 no broadcaster's word reaches this: a refusal of the
 /// internalize's post is a hint and the coins stay spent by the transaction
-/// (bsv-stack-lean #66). Kept with its tests as the transitions' inverse.
+/// (bsv-stack-lean #66). Kept with its tests as the mark's inverse.
 #[cfg_attr(not(test), allow(dead_code))]
 async fn restore_inputs_to_spendable(
     pool: &sqlx::Pool<sqlx::Sqlite>,
-    transitions: &[SpentInputTransition],
+    marked: &[i64],
 ) -> Result<()> {
-    if transitions.is_empty() {
-        return Ok(());
-    }
-
     let now = Utc::now();
-    for t in transitions {
-        if t.set_spent_by {
-            sqlx::query(
-                "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? WHERE output_id = ?",
-            )
-            .bind(now)
-            .bind(t.output_id)
-            .execute(pool)
-            .await?;
-        } else {
-            sqlx::query("UPDATE outputs SET spendable = 1, updated_at = ? WHERE output_id = ?")
-                .bind(now)
-                .bind(t.output_id)
-                .execute(pool)
-                .await?;
-        }
+    for output_id in marked {
+        sqlx::query(
+            "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? WHERE output_id = ?",
+        )
+        .bind(now)
+        .bind(output_id)
+        .execute(pool)
+        .await?;
     }
 
     Ok(())
@@ -3406,9 +3337,8 @@ mod tests {
     }
 
     /// ts case 1: an owned spendable coin at a consumed outpoint is marked
-    /// spendable = 0 + spent_by = the internalizing transaction, and the
-    /// transition records set_spent_by = true. spending_description is never
-    /// written (TS parity: markUserInputsSpent writes none).
+    /// spendable = 0 + spent_by = the internalizing transaction, and its id is
+    /// answered. spending_description is never written (TS parity: markUserInputsSpent writes none).
     #[tokio::test]
     async fn test_mark_inputs_spent_owned_coin() {
         let storage = create_test_storage().await;
@@ -3426,13 +3356,7 @@ mod tests {
                 .unwrap();
         drop(conn);
 
-        assert_eq!(
-            transitions,
-            vec![SpentInputTransition {
-                output_id,
-                set_spent_by: true
-            }]
-        );
+        assert_eq!(transitions, vec![output_id]);
         let (spendable, spent_by, desc) = output_state(&storage, output_id).await;
         assert!(!spendable);
         assert_eq!(spent_by, Some(spender_tx_id));
@@ -3451,7 +3375,7 @@ mod tests {
         let spender_tx_id =
             insert_existing_tx(&storage, user_id, &"22".repeat(32), "unproven").await;
 
-        let mut conn = storage.pool().acquire().await.unwrap();
+        let mut conn = storage.writer().acquire().await.unwrap();
         let transitions =
             mark_user_inputs_spent(&mut conn, user_id, spender_tx_id, &[("33".repeat(32), 7)])
                 .await
@@ -3493,7 +3417,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut conn = storage.pool().acquire().await.unwrap();
+        let mut conn = storage.writer().acquire().await.unwrap();
         let transitions = mark_user_inputs_spent(
             &mut conn,
             user_id,
@@ -3513,12 +3437,10 @@ mod tests {
         assert_eq!(spent_by, Some(competing_tx_id), "no overwrite");
     }
 
-    /// ts case 4: the outpoint lookup is cross-user (TS :39-56). Both users'
-    /// rows at the outpoint flip spendable = 0, but ONLY the internalizing
-    /// user's row gets spent_by — the other user's spent_by FK-references
-    /// THEIR transactions and stays untouched.
+    /// The lookup is the caller's (the reference's :39-56 has no user):
+    /// another user's row at the outpoint keeps its state.
     #[tokio::test]
-    async fn test_mark_inputs_spent_cross_user_rows() {
+    async fn test_mark_inputs_spent_marks_the_callers_row_alone() {
         let storage = create_test_storage().await;
         let user_a = create_test_user(&storage).await;
         let user_b = create_second_user(&storage).await;
@@ -3535,58 +3457,19 @@ mod tests {
                 .unwrap();
         drop(conn);
 
-        assert_eq!(transitions.len(), 2);
-        assert!(
-            transitions
-                .iter()
-                .any(|t| t.output_id == out_a && t.set_spent_by),
-            "owner row records set_spent_by = true"
-        );
-        assert!(
-            transitions
-                .iter()
-                .any(|t| t.output_id == out_b && !t.set_spent_by),
-            "other-user row records set_spent_by = false"
-        );
-
+        assert_eq!(transitions, vec![out_a]);
         let (spendable, spent_by, _) = output_state(&storage, out_a).await;
         assert!(!spendable);
         assert_eq!(spent_by, Some(spender_tx_id));
         let (spendable, spent_by, _) = output_state(&storage, out_b).await;
-        assert!(!spendable);
-        assert_eq!(spent_by, None, "cross-user spent_by must stay untouched");
-    }
+        assert!(spendable);
+        assert_eq!(spent_by, None);
 
-    /// ts case 5: restore reverses both transition shapes — set_spent_by
-    /// rows get spendable = 1 + spent_by = NULL; spendable-only rows get
-    /// spendable = 1 with spent_by untouched.
-    #[tokio::test]
-    async fn test_restore_reverses_transitions() {
-        let storage = create_test_storage().await;
-        let user_a = create_test_user(&storage).await;
-        let user_b = create_second_user(&storage).await;
-        let coin_txid = "11".repeat(32);
-        let (_ta, out_a) = seed_change_coin(&storage, user_a, &coin_txid, 0, 5000).await;
-        let (_tb, out_b) = seed_change_coin(&storage, user_b, &coin_txid, 0, 5000).await;
-        let spender_tx_id =
-            insert_existing_tx(&storage, user_a, &"22".repeat(32), "unproven").await;
-
-        let mut conn = storage.writer().acquire().await.unwrap();
-        let transitions =
-            mark_user_inputs_spent(&mut conn, user_a, spender_tx_id, &[(coin_txid.clone(), 0)])
-                .await
-                .unwrap();
-        drop(conn);
-        assert_eq!(transitions.len(), 2);
-
+        // ts case 5: restore reverses the mark.
         restore_inputs_to_spendable(storage.writer(), &transitions)
             .await
             .unwrap();
-
         let (spendable, spent_by, _) = output_state(&storage, out_a).await;
-        assert!(spendable);
-        assert_eq!(spent_by, None);
-        let (spendable, spent_by, _) = output_state(&storage, out_b).await;
         assert!(spendable);
         assert_eq!(spent_by, None);
     }

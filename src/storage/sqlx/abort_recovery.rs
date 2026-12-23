@@ -685,8 +685,8 @@ async fn remark_outpoint(
         .fetch_optional(&mut *conn)
         .await?;
         // A row another transaction spends is never taken from it; a row
-        // already marked consumed with no spender recorded (a door marks a
-        // foreign owner's coin so) is stamped with the owner's own row; a
+        // already marked consumed with no spender recorded (a store of an
+        // earlier version holds such rows) is stamped with the owner's own row; a
         // row left `failed` with evidence on record keeps its inputs.
         let taken = spent_by.is_some_and(|existing| own != Some(existing));
         let skipped = own.is_some_and(|r| skip.contains(&r));

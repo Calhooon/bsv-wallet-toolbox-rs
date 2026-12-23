@@ -133,9 +133,9 @@ fn judge(act: Act, cause: Cause, other_live: bool, got: &Reading) -> Option<Stri
         Cause::Evidence => {
             got.row.as_deref() == Some("failed")
                 && got.request.as_deref() == Some(evidence_request(act, asking))
-                // As the release left them; the door consumes the
-                // outpoints its presentation spends (no spender recorded).
-                && got.inputs.iter().all(|(s, w)| *s != (act == Act::Door) && w == "none")
+                // As the release left them, the door's too: another user's
+                // presentation closes that user's coins alone.
+                && got.inputs.iter().all(|(s, w)| *s && w == "none")
                 && got.own_output_spendable == Some(false)
                 && !got.recovered_note
                 && !got.held_as_hint
