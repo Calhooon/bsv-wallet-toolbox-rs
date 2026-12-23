@@ -133,7 +133,7 @@ pub async fn abort_action_internal(
     if let Some(txid) = tx.txid.as_deref() {
         // The shared guard's text and class (`InvalidOperation`), its
         // stored acceptance typed for the host (bsv-rs #439).
-        if let Some(word) = accepting_word_for(&mut db_tx, txid).await? {
+        if let Some(word) = accepting_word_for(&mut db_tx, txid, Some(tx.transaction_id)).await? {
             return Err(accepted("abort action", txid, &word).abort_accepted(
                 reference,
                 bsv_rs::WalletRefusalClass::InvalidOperation,
@@ -319,7 +319,7 @@ pub(crate) async fn refuse_if_accepted(
     txid: &str,
     operation: &str,
 ) -> Result<()> {
-    if let Some(word) = accepting_word_for(conn, txid).await? {
+    if let Some(word) = accepting_word_for(conn, txid, None).await? {
         return Err(accepted(operation, txid, &word));
     }
     Ok(())
@@ -336,9 +336,16 @@ fn accepted(operation: &str, txid: &str, word: &str) -> Error {
 /// Reads only stored words, including acceptance kept after a later refusal
 /// replaced a provider's memory row. `sending` / `unsent` precede the post.
 /// Each reader below asks one table, in the order written; the earliest
-/// reader holding a word names the refusal.
-async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
-    if let Some(word) = transaction_accepting_word(conn, txid).await? {
+/// reader holding a word names the refusal. `own` is the one row an abort
+/// ends: of the transaction rows it reads that one alone, so what another
+/// user's row reads is no word against it. A retire, which ends every
+/// user's rows, names none and reads them all.
+async fn accepting_word_for(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    own: Option<i64>,
+) -> Result<Option<String>> {
+    if let Some(word) = transaction_accepting_word(conn, txid, own).await? {
         return Ok(Some(word));
     }
     if let Some(word) = request_accepting_word(conn, txid).await? {
@@ -353,16 +360,20 @@ async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<O
     tracker_accepting_word(conn, txid).await
 }
 
-/// The transaction's own status past the post, or a stored proof link.
+/// The transaction's own status past the post, or a stored proof link: of
+/// the row `own`, or of any row of the txid.
 async fn transaction_accepting_word(
     conn: &mut SqliteConnection,
     txid: &str,
+    own: Option<i64>,
 ) -> Result<Option<String>> {
     let status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM transactions WHERE txid = ? \
+        "SELECT status FROM transactions WHERE txid = ?1 \
+         AND (?2 IS NULL OR transaction_id = ?2) \
          AND (status IN ('unproven', 'completed') OR proven_tx_id IS NOT NULL) LIMIT 1",
     )
     .bind(txid)
+    .bind(own)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(status.map(|status| format!("transaction status '{status}' or a stored proof link")))

@@ -182,6 +182,71 @@ fn accepted() -> Vec<(String, String)> {
     vec![("an-instance".into(), "accepted".into())]
 }
 
+// --- an abort reads its caller's row and the request ------------------------
+
+/// B's transaction reads `word` with no take on the request's record: A gives
+/// its own up, whatever B's reads, and B's and the request stay. With a take
+/// on record, whoever's post it was, A's abort is refused.
+#[tokio::test]
+async fn an_abort_reads_the_callers_transaction_and_the_requests_record() {
+    let mut wrong = Vec::new();
+    for mine in ["nosend", "sending"] {
+        for word in ["unproven", "completed", "sending"] {
+            for taken in [false, true] {
+                let f = Fixture::new().await;
+                let t = raw(Some(&f.coin_a.0), 0x71, 5_000);
+                let a = f.tx(f.a, &t, mine, "a-payment", true).await;
+                let b = f.tx(f.b, &t, word, "b-payment", true).await;
+                f.req(&t, "unsent", &[a, b], 1).await;
+                if taken {
+                    let take = f
+                        .store
+                        .record_broadcast_seen(&t.0, "an-instance", "accepted");
+                    take.await.unwrap();
+                }
+                let of_b = f.of_b().await;
+                let answer = f.store.abort_action(&f.auth_a(), abort("a-payment")).await;
+                let now = (f.word(a).await, f.request(&t.0).await.0);
+                let want = if taken { mine } else { "failed" };
+                if answer.is_ok() == taken
+                    || now != (want.into(), "unsent".into())
+                    || f.of_b().await != of_b
+                {
+                    wrong.push(format!(
+                        "{mine} beside {word}, taken {taken}: {answer:?}, {now:?}, B's {}",
+                        f.word(b).await
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// B's post succeeds and names no broadcaster: B's transaction reads
+/// `unproven`, the request is one to send, and A can give its own up.
+#[tokio::test]
+async fn an_abort_beside_a_success_that_named_no_broadcaster() {
+    let f = Fixture::new().await;
+    let t = raw(Some(&f.coin_a.0), 0x71, 5_000);
+    let a = f.tx(f.a, &t, "nosend", "a-payment", true).await;
+    let b = f.tx(f.b, &t, "sending", "b-payment", true).await;
+    f.req(&t, "unsent", &[a, b], 1).await;
+    f.store.set_services(unreachable(&t, "unknown"));
+    let (caller, success) = (f.auth_b(), BroadcastOutcome::Success);
+    let heard = f
+        .store
+        .update_transaction_status_after_post(&caller, &t.0, &success, &[], None);
+    heard.await.unwrap();
+    assert_eq!(f.word(b).await, "unproven");
+    assert_eq!(f.request(&t.0).await.0, "unsent");
+    let gone = f.store.abort_action(&f.auth_a(), abort("a-payment")).await;
+    assert!(gone.unwrap().aborted);
+    assert_eq!(f.word(a).await, "failed");
+    assert_eq!(f.word(b).await, "unproven");
+    assert_eq!(f.request(&t.0).await.0, "unsent");
+}
+
 // --- `unmined` is a take on record ------------------------------------------
 
 /// A receipt merged into the caller's own `nosend` transaction that nobody
