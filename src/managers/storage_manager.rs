@@ -169,13 +169,12 @@ pub struct WalletStorageManager {
     /// The configured services, shared with the stores.
     services_sync: std::sync::RwLock<Option<Arc<dyn WalletServices>>>,
 
-    /// Every store the services go to, in `stores`' order. `set_services` is
-    /// a sync trait method that a caller may run on a runtime's thread, where
-    /// waiting on an async lock panics: it reads this list and never
-    /// `stores`. Held by `set_services` and by an added store's hand-over, so
-    /// no store is left with services older than the manager's; never across
-    /// an await.
-    service_stores: std::sync::Mutex<Vec<Arc<dyn MonitorStorage>>>,
+    /// The stores the services go to. `set_services` is a sync trait method
+    /// that a caller may run on a runtime's thread, where waiting on an
+    /// async lock panics: it reads this and never `stores`. Held by
+    /// `set_services` and by an added store's hand-over, so no store is left
+    /// with services older than the manager's; never across an await.
+    service_stores: std::sync::Mutex<ServiceStores>,
 
     /// Cached settings from the active store for synchronous
     /// `WalletStorageReader::get_settings()`. Updated when `make_available()` completes.
@@ -209,6 +208,15 @@ pub struct WalletStorageManager {
     /// holds may not be the stores' rows (a call dropped at an await, or a
     /// store's panic), so the manager answers its active as not enabled.
     rows_in_doubt: std::sync::atomic::AtomicBool,
+}
+
+/// The stores the services go to, and the one whose broadcast memory they
+/// use.
+struct ServiceStores {
+    /// Every store, in the order of the manager's `stores`.
+    all: Vec<Arc<dyn MonitorStorage>>,
+    /// The active; before the earliest open, the store ahead in the order.
+    active: Option<Arc<dyn MonitorStorage>>,
 }
 
 /// The synced entities in the order the reference's reader takes their
@@ -421,7 +429,11 @@ impl WalletStorageManager {
             }
         }
 
-        let service_stores = stores.iter().map(|s| s.storage.clone()).collect();
+        let all: Vec<_> = stores.iter().map(|s| s.storage.clone()).collect();
+        let service_stores = ServiceStores {
+            active: all.first().cloned(),
+            all,
+        };
         Self {
             stores: RwLock::new(stores),
             is_available: RwLock::new(false),
@@ -644,6 +656,7 @@ impl WalletStorageManager {
     /// and writes every field, `cached_settings` last, with no await between
     /// its writes. A call dropped while it waits on a lock has changed none
     /// of the manager's fields; once it holds them all it has no await left.
+    /// The services take the new active's broadcast memory after them all.
     /// It holds the stores read lock from its read of the rows through its
     /// last write: a cached row is written only under the stores write
     /// lock, so no row moves between a partition's read and its writes, and
@@ -748,6 +761,8 @@ impl WalletStorageManager {
             auth.is_active = Some(*is_active);
         }
         *is_available = true;
+        let mut service_stores = self.lock_service_stores();
+        service_stores.active = active_idx.map(|idx| stores[idx].storage.clone());
 
         // Return active settings and update cached_settings for sync access
         match active {
@@ -755,6 +770,7 @@ impl WalletStorageManager {
                 if let Ok(mut guard) = lock_write(&self.cached_settings) {
                     *guard = Some(settings.clone());
                 }
+                self.attach_active_memory(&service_stores);
                 Ok(settings)
             }
             None => Err(Error::StorageNotAvailable),
@@ -918,10 +934,29 @@ impl WalletStorageManager {
 
     /// The stores the services go to (`service_stores`). A panic of a store
     /// taking its services leaves the list whole, so a poisoned lock is read.
-    fn lock_service_stores(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn MonitorStorage>>> {
+    fn lock_service_stores(&self) -> std::sync::MutexGuard<'_, ServiceStores> {
         self.service_stores
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Hands the services the active's broadcast memory. The stores share
+    /// one services object and each store that takes it attaches its own
+    /// memory, so this runs after any store took it and after the active
+    /// changed: a broadcast is recorded on the active, and a store that is
+    /// not active holds the services alone. An active with no memory of its
+    /// own (a remote store) leaves the one attached.
+    fn attach_active_memory(&self, service_stores: &ServiceStores) {
+        let services = lock_read(&self.services_sync)
+            .ok()
+            .and_then(|services| services.clone());
+        let memory = service_stores
+            .active
+            .as_ref()
+            .and_then(|active| active.broadcast_memory());
+        if let (Some(services), Some(memory)) = (services, memory) {
+            services.set_broadcast_memory(memory);
+        }
     }
 
     /// Adds a new storage provider.
@@ -937,7 +972,8 @@ impl WalletStorageManager {
             if let Some(services) = services {
                 provider.set_services(services);
             }
-            service_stores.push(provider.clone());
+            service_stores.all.push(provider.clone());
+            self.attach_active_memory(&service_stores);
         }
 
         // The store is pushed not open: it holds no role until the open
@@ -1937,14 +1973,12 @@ impl WalletStorageProvider for WalletStorageManager {
     fn broadcast_memory(
         &self,
     ) -> Option<Arc<dyn crate::services::broadcast_memory::BroadcastMemory>> {
-        // Sync trait method: never block on the async locks. When they are
-        // contended there is simply no memory to hand out this time.
-        let stores = self.stores.try_read().ok()?;
-        let active = self.active_index.try_read().ok()?;
-        let idx = (*active).or(if stores.is_empty() { None } else { Some(0) })?;
-        stores
-            .get(idx)
-            .and_then(|store| store.storage.broadcast_memory())
+        // A sync trait method: `service_stores` names the active with no
+        // async lock.
+        self.lock_service_stores()
+            .active
+            .as_ref()
+            .and_then(|active| active.broadcast_memory())
     }
 
     fn set_services(&self, services: Arc<dyn WalletServices>) {
@@ -1952,9 +1986,10 @@ impl WalletStorageProvider for WalletStorageManager {
         if let Ok(mut guard) = lock_write(&self.services_sync) {
             *guard = Some(services.clone());
         }
-        for storage in service_stores.iter() {
+        for storage in &service_stores.all {
             storage.set_services(services.clone());
         }
+        self.attach_active_memory(&service_stores);
     }
 }
 
