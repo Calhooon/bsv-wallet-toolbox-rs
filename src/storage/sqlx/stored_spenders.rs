@@ -108,35 +108,11 @@ fn needle_of(outpoint: &(String, u32)) -> Result<Vec<u8>> {
     })
 }
 
-/// Whether a transaction of the user's that is not failed, other than
-/// `action`, spends `outpoint` by its bytes. Bytes that carry the outpoint
-/// and do not parse cannot be ruled out and count as a spend.
-pub(crate) async fn another_spends(
-    conn: &mut SqliteConnection,
-    (user_id, action): (i64, i64),
-    outpoint: &(String, u32),
-) -> Result<bool> {
-    let candidates: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) FROM transactions t \
-         LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
-         WHERE t.user_id = ? AND t.transaction_id <> ? AND t.status <> 'failed' \
-           AND instr(COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx), ?) > 0",
-    )
-    .bind(user_id)
-    .bind(action)
-    .bind(needle_of(outpoint)?)
-    .fetch_all(&mut *conn)
-    .await?;
-    Ok(candidates
-        .iter()
-        .any(|raw| bytes_spend(raw, outpoint) != Some(false)))
-}
-
 /// The user's transactions that stand and are not yet completed, other than
-/// one, whose bytes carry a txid's 32. The words are listed, and the order's
-/// `+` keeps the row ids from being walked instead, so that the index on
-/// `status` answers: the read grows with what is pending, not with what is
-/// finished.
+/// one, whose bytes carry an outpoint's 36 or a txid's 32. The words are
+/// listed, and the order's `+` keeps the row ids from being walked instead,
+/// so that the index on `status` answers: the read grows with what is
+/// pending, not with what is finished.
 const PENDING_CARRYING: &str =
     "SELECT t.transaction_id, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) FROM transactions t \
      LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
@@ -145,6 +121,27 @@ const PENDING_CARRYING: &str =
        AND t.user_id = ? AND t.transaction_id <> ? \
        AND instr(COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx), ?) > 0 \
      ORDER BY +t.transaction_id";
+
+/// Whether a pending transaction of the user's (neither `failed` nor
+/// `completed`), other than `action`, spends `outpoint` by its bytes. Bytes
+/// that carry the outpoint and do not parse cannot be ruled out and count as
+/// a spend. A coin a `completed` transaction spent is not looked for, as in
+/// [`close_spent_coins`].
+pub(crate) async fn another_spends(
+    conn: &mut SqliteConnection,
+    (user_id, action): (i64, i64),
+    outpoint: &(String, u32),
+) -> Result<bool> {
+    let candidates: Vec<(i64, Vec<u8>)> = sqlx::query_as(PENDING_CARRYING)
+        .bind(user_id)
+        .bind(action)
+        .bind(needle_of(outpoint)?)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(candidates
+        .iter()
+        .any(|(_, raw)| bytes_spend(raw, outpoint) != Some(false)))
+}
 
 /// Closes each free coin of `transaction_id`, the user's own row of `txid`,
 /// that another transaction of the user's which is pending (neither `failed`
