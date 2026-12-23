@@ -2340,14 +2340,6 @@ impl MonitorStorage for WalletStorageManager {
         .await
     }
 
-    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
-        let txid = txid.to_string();
-        self.run_as_writer(|active| async move {
-            active.mark_transaction_rejected(&txid, double_spend).await
-        })
-        .await
-    }
-
     async fn mark_transaction_rejected_by(
         &self,
         txid: &str,

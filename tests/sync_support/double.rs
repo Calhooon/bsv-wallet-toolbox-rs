@@ -599,11 +599,6 @@ impl MonitorStorage for Double {
             answer,
         )
     }
-    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
-        let answer =
-            MonitorStorage::mark_transaction_rejected(&self.inner, txid, double_spend).await;
-        self.heard("mark_transaction_rejected", (txid, double_spend), answer)
-    }
     async fn mark_transaction_rejected_by(
         &self,
         txid: &str,

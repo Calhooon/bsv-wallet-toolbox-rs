@@ -288,7 +288,7 @@ impl StorageSqlx {
 
         let inputs = retire_inputs(&mut db_tx, transaction_id).await?;
         // Their own outputs never fund anything again.
-        fail_rows_on(&mut db_tx, &ended, "AND spent_by IS NULL", rows.now).await?;
+        fail_rows_on(&mut db_tx, &ended, rows.now).await?;
         super::commit(db_tx).await?;
         Ok(Some((ended, inputs)))
     }
@@ -448,24 +448,22 @@ async fn retired_rows_on(
     }
 }
 
-/// `ids` `failed`, each one's own outputs unspendable (`outputs_clause`
-/// narrows which: `AND spent_by IS NULL` for the retire), on the caller's
-/// write.
+/// `ids` `failed`, each one's own unspent outputs unspendable, on the
+/// caller's write.
 async fn fail_rows_on(
     conn: &mut sqlx::SqliteConnection,
     ids: &[i64],
-    outputs_clause: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    let outputs = format!(
-        "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? {outputs_clause}"
-    );
     for id in ids {
-        sqlx::query(sqlx::AssertSqlSafe(outputs.as_str()))
-            .bind(now)
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(
+            "UPDATE outputs SET spendable = 0, updated_at = ? \
+             WHERE transaction_id = ? AND spent_by IS NULL",
+        )
+        .bind(now)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
         sqlx::query(
             "UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ?",
         )
@@ -520,63 +518,5 @@ impl StorageSqlx {
             return Ok(super::super::competitor_proof::WordAsk::default());
         }
         self.word_ask(&[txid.to_string()]).await
-    }
-
-    pub(super) async fn mark_transaction_rejected_impl(
-        &self,
-        txid: &str,
-        double_spend: bool,
-    ) -> Result<bool> {
-        let now = chrono::Utc::now();
-        let req_status = if double_spend {
-            "doubleSpend"
-        } else {
-            "invalid"
-        };
-
-        // Terminal-fatal broadcaster verdict: stop re-broadcasting. Deeper
-        // reconciliation (input restoration with UTXO verification, change
-        // invalidation) remains with the existing review/cleanup machinery,
-        // which keys off these req statuses.
-        let req_result = sqlx::query(
-            "UPDATE proven_tx_reqs SET status = ?, updated_at = ? \
-             WHERE txid = ? AND status NOT IN ('completed', 'doubleSpend', 'invalid', 'failed')",
-        )
-        .bind(req_status)
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *self.writer_conn().await?)
-        .await?;
-
-        // A broadcaster's word ends the rows of the user whose post it
-        // answers (the outgoing rows), a received row only on evidence on
-        // record (`word_scope`).
-        // The word's ask, before the write (`word_scope`).
-        let ask = self.word_ask_for(txid).await?;
-        let ended = {
-            let mut tx = self.write_tx().await?;
-            let ended = retired_rows_on(&mut tx, txid, Some(&ask), now).await?;
-            // Their outputs never fund anything again: change chained on a
-            // rejected transaction is how a wallet poisons itself
-            // (2026-09-02). The inputs and the descendants are released /
-            // retired by the reconcile sweep, which has the services for
-            // the per-input chain verification.
-            fail_rows_on(&mut tx, &ended, "", now).await?;
-            super::commit(tx).await?;
-            ended.len()
-        };
-
-        let updated = req_result.rows_affected() > 0 || ended > 0;
-        if updated {
-            // No provider skips it again.
-            self.mark_broadcast_rejected_quiet(txid).await;
-            tracing::warn!(
-                txid = %txid,
-                double_spend = double_spend,
-                "marked rejected by broadcaster: proven_tx_req → {}, transaction → failed",
-                req_status
-            );
-        }
-        Ok(updated)
     }
 }

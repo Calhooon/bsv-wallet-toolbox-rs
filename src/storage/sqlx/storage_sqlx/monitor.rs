@@ -211,11 +211,6 @@ impl MonitorStorage for StorageSqlx {
         Ok(updated)
     }
 
-    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
-        self.mark_transaction_rejected_impl(txid, double_spend)
-            .await
-    }
-
     async fn mark_transaction_rejected_by(
         &self,
         txid: &str,

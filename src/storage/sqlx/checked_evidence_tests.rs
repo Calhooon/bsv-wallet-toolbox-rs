@@ -15,7 +15,8 @@ use chrono::Utc;
 
 use super::competitor_proof::{apply_take_on, TakeApplied, TakeRows};
 use super::held_receipt_scope_tests::{
-    p_raw, r_raw, read, seed, user, write_word, z_spends_c, Cell, Writer, HEIGHT, PAYMENT, P_HEIGHT,
+    p_raw, r_raw, read, review_invalid, seed, user, write_word, z_spends_c, Cell, Writer, HEIGHT,
+    PAYMENT, P_HEIGHT,
 };
 use super::reorg_tests::{single_leaf_bump, storage, txid_of};
 use super::sync::{entity_names, get_sync_chunk_internal, process_sync_chunk_internal};
@@ -341,10 +342,7 @@ async fn an_undelivered_transaction_that_mines_is_not_evidence_against_itself() 
     p_proven(&c).await;
     assert!(checked(&c, &c.p).await);
 
-    MonitorStorage::mark_transaction_rejected(&c.s, &c.p, false)
-        .await
-        .unwrap();
-    MonitorStorage::review_status(&c.s).await.unwrap();
+    review_invalid(&c.s, &c.p).await;
     y_counted(&c).await;
 }
 

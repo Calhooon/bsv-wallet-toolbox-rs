@@ -30,11 +30,10 @@
 //! A stored competitor whose proof row has no root-check record is asked of
 //! the tracker by every writer of a word BEFORE its write, with no lock
 //! held (`StorageSqlx::word_ask`, the lookup the take guard shares): the
-//! retire (`retire_undeliverable_tx`'s `retire_rows`), the broadcaster's
-//! fatal word (`mark_transaction_rejected`) and the status review's check 1
-//! (`review_status_impl`). The root confirmed, the word's write records it
-//! and the proof is evidence; refuted, it is none and the row keeps its
-//! word. No tracker, or one that errs: it is evidence (a proof nobody could
+//! retire (`retire_undeliverable_tx`'s `retire_rows`) and the status
+//! review's check 1 (`review_status_impl`). The root confirmed, the word's
+//! write records it and the proof is evidence; refuted, it is none and the
+//! row keeps its word. No tracker, or one that errs: it is evidence (a proof nobody could
 //! check takes a coin out of the count, never puts one in), and the request
 //! records it as a proof this store had NOT checked (the note `what`
 //! `endedBesideUncheckedProof`, `why` `trackerNotAnswered`, the

@@ -1465,28 +1465,6 @@ pub trait MonitorStorage: WalletStorageProvider {
         self.mark_transaction_seen_on_network(txid).await
     }
 
-    /// Mark a broadcast transaction as rejected: the proven_tx_req to
-    /// `doubleSpend` / `invalid` so it is never re-broadcast, the
-    /// transaction `failed`; deeper reconciliation (input restoration, UTXO
-    /// verification) stays with the existing review / cleanup machinery.
-    ///
-    /// A host's explicit act. Since 0.7.4 no path of this crate calls it on
-    /// a broadcaster's word, which is a hint (bsv-stack-lean #66;
-    /// [`MonitorStorage::mark_transaction_rejected_by`]).
-    ///
-    /// Returns `true` if any record was updated.
-    ///
-    /// The default implementation is a no-op returning `false`; concrete
-    /// backends (e.g., `StorageSqlx`) override it.
-    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
-        tracing::warn!(
-            txid = txid,
-            double_spend = double_spend,
-            "mark_transaction_rejected called on storage that does not override this method"
-        );
-        Ok(false)
-    }
-
     /// A refusal by ONE named broadcaster (`provider`, a broadcast-memory
     /// provider name): Arcade's pushed `REJECTED` or
     /// `DOUBLE_SPEND_ATTEMPTED`.
@@ -1498,17 +1476,24 @@ pub trait MonitorStorage: WalletStorageProvider {
     /// [`MonitorStorage::queue_competitor_proof_asks`], and only that
     /// competitor's proof, checked against our headers, writes the
     /// double-spend word. Until 0.7.4 the refusal was final when no other
-    /// source held the transaction (Calgooon/zanaadu-v2#357). The default
-    /// applies [`MonitorStorage::mark_transaction_rejected`] for a backend
-    /// that does not override it.
+    /// source held the transaction (Calgooon/zanaadu-v2#357).
+    ///
+    /// Returns `true` if a transaction or its request changed status, which
+    /// `StorageSqlx` never answers. The default records nothing, changes
+    /// nothing and answers `false`.
     async fn mark_transaction_rejected_by(
         &self,
         txid: &str,
         provider: &str,
         double_spend: bool,
     ) -> Result<bool> {
-        let _ = provider;
-        self.mark_transaction_rejected(txid, double_spend).await
+        tracing::warn!(
+            txid = txid,
+            provider = provider,
+            double_spend = double_spend,
+            "mark_transaction_rejected_by called on storage that does not override this method"
+        );
+        Ok(false)
     }
 
     /// Queue `competitors`, the transactions a broadcaster's word names as
