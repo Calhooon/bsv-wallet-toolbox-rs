@@ -262,7 +262,9 @@
     way or was dropped may have moved some stores' rows. A store added then
     leaves the manager on the active it had, not enabled, until `set_active`;
     so does one added to a manager whose active's row names it: call
-    `set_active` with its key to move there
+    `set_active` with its key to move there (when every store's row
+    already names that store the call answers ok and moves there, where it
+    answered a refusal and the manager had moved on its own)
     (`tests/sync_set_active_tests.rs`, `tests/manager_running_tests.rs`,
     `tests/manager_switch_tests.rs`, `tests/manager_open_roles_tests.rs`,
     `tests/manager_identity_tests.rs`).
