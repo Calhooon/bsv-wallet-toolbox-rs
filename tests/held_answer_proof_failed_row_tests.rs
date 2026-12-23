@@ -30,8 +30,12 @@ use std::sync::Arc;
 use abort_take::*;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::LockingScript;
-use bsv_rs::transaction::MerklePath;
-use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, WalletStorageWriter};
+use bsv_rs::transaction::{MerklePath, Transaction};
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::{GetMerklePathResult, GetRawTxResult};
+use bsv_wallet_toolbox_rs::{
+    MonitorStorage, StorageSqlx, WalletStorageProvider, WalletStorageWriter,
+};
 
 /// The rows' states the proof meets.
 const STATES: [Cause; 6] = [
@@ -189,4 +193,78 @@ async fn a_checked_proof_completes_a_failed_row_in_every_state() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A store of one state of [`STATES`], its services answering `txid` (the
+/// action's or the competitor's) with a path at [`PROVEN_HEIGHT`].
+async fn served(cause: Cause, of_competitor: bool) -> Fixture {
+    let root = PrivateKey::random();
+    let sender = PrivateKey::random().public_key();
+    let key = common::derived_key(&root, &sender, "cHJvb2Y=", "c2VydmVk");
+    let parts =
+        common::beef_paying_parts(LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap());
+    let store = StorageSqlx::in_memory().await.unwrap();
+    store
+        .migrate("proof-served", &root.public_key().to_hex())
+        .await
+        .unwrap();
+    store.make_available().await.unwrap();
+    store.set_chain_tracker(Arc::new(Headers)).await;
+    MonitorStorage::set_max_acceptable_proof_height(&store, u32::MAX)
+        .await
+        .unwrap();
+    let fixture = seed(&store, &parts, cause).await;
+    if cause.aborts() {
+        abort_now(&fixture, cause).await;
+    }
+    let raw = if of_competitor {
+        fixture.competitor.clone()
+    } else {
+        parts.raw.clone()
+    };
+    let txid = Transaction::from_binary(&raw).unwrap().id();
+    let path = MerklePath::from_coinbase_txid(txid.parse().unwrap(), PROVEN_HEIGHT);
+    let services = MockWalletServices::builder()
+        .get_raw_tx_response(MockResponse::Success(GetRawTxResult {
+            name: "mock".to_string(),
+            txid,
+            raw_tx: Some(raw),
+            error: None,
+            could_not_look: false,
+        }))
+        .get_merkle_path_response(MockResponse::Success(GetMerklePathResult {
+            name: Some("mock".to_string()),
+            merkle_path: Some(path.to_hex().unwrap()),
+            header: None,
+            error: None,
+            notes: vec![],
+        }))
+        .is_utxo_response(MockResponse::Success(true))
+        .build();
+    WalletStorageProvider::set_services(&store, Arc::new(services));
+    fixture
+}
+
+/// The unfail task asks a provider about a `failed` transaction and is
+/// served its proof. A take is refused beside the verdict on record against
+/// the transaction; the proof is not a take, and it is kept.
+#[tokio::test]
+async fn the_unfail_task_keeps_the_proof_it_is_served() {
+    for word in ["invalid", "unfail"] {
+        let f = served(Cause::Evidence, false).await;
+        sqlx::query("UPDATE proven_tx_reqs SET status = ?, updated_at = ? WHERE txid = ?")
+            .bind(word)
+            .bind(chrono::Utc::now() - chrono::Duration::hours(2))
+            .bind(&f.txid)
+            .execute(f.store.writer())
+            .await
+            .unwrap();
+
+        f.store.un_fail().await.unwrap();
+
+        let r = read(&f, false).await;
+        assert_eq!(r.row.as_deref(), Some("completed"), "{word}: {r:?}");
+        assert_eq!(r.request.as_deref(), Some("completed"), "{word}: {r:?}");
+        assert_eq!(r.own_output_spendable, Some(true), "{word}: {r:?}");
+    }
 }
