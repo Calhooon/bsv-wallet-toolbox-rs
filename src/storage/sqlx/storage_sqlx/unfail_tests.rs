@@ -188,6 +188,20 @@ mod tests {
             let tx_id = insert_tx(&storage, user_id, &txid, "failed").await;
             let own_out = insert_output(&storage, user_id, tx_id, &txid, 0, false).await;
             insert_req_aged(&storage, &txid, "invalid", &raw, 2).await;
+            // Both rows hold bytes, as a store's do once processed (the
+            // parent's a stand-in spending nothing of ours): the task
+            // reopens no output while a transaction not failed is unread.
+            for (id, bytes) in [
+                (tx_id, raw.clone()),
+                (prev_tx_id, spending_tx(&"99".repeat(32), 0).0),
+            ] {
+                sqlx::query("UPDATE transactions SET raw_tx = ? WHERE transaction_id = ?")
+                    .bind(bytes)
+                    .bind(id)
+                    .execute(storage.writer())
+                    .await
+                    .unwrap();
+            }
 
             let mock = MockWalletServicesBuilder::default()
                 .get_status_for_txids_response(status_response(&txid, "mined"))
