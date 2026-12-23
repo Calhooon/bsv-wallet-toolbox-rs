@@ -13,6 +13,7 @@
 
 use crate::services::providers::http_client::{self, AnswerRead, Client};
 use crate::txid_text::BeefText;
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -94,7 +95,8 @@ pub struct Bitails {
     base_url: String,
     #[allow(dead_code)]
     chain: Chain,
-    api_key: Option<String>,
+    /// The headers of every request, built from the config.
+    headers: HeaderMap,
     /// A 429 is [`Error::RateLimited`] at once and closes the rung until its
     /// Retry-After passes, so no ladder sleeps on it (the utxo ladder's
     /// retry round skips a rate-limited rung). The process's gate for this
@@ -116,6 +118,7 @@ impl Bitails {
             http_client::TX_ANSWER_MAX_BYTES,
         )?;
 
+        let headers = Self::headers_of(config.api_key.as_deref())?;
         let gate_key = match config.api_key.as_deref().filter(|k| !k.is_empty()) {
             Some(key) => format!(
                 "Bitails {base_url} key:{}",
@@ -127,7 +130,7 @@ impl Bitails {
             client,
             base_url,
             chain,
-            api_key: config.api_key,
+            headers,
             gate: RateGate::shared(&gate_key, Self::gate),
         })
     }
@@ -170,18 +173,16 @@ impl Bitails {
         &self.base_url
     }
 
-    /// Get HTTP headers.
-    fn get_headers(&self) -> reqwest::header::HeaderMap {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("Accept", "application/json".parse().unwrap());
-
-        if let Some(ref api_key) = self.api_key {
-            if !api_key.is_empty() {
-                headers.insert("Authorization", api_key.parse().unwrap());
-            }
+    /// The headers of every request: the API key where there is one, refused
+    /// when a header cannot carry it.
+    fn headers_of(api_key: Option<&str>) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert("Accept", HeaderValue::from_static("application/json"));
+        if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+            let value = http_client::configured_header("Bitails", "API key", key)?;
+            headers.insert("Authorization", value);
         }
-
-        headers
+        Ok(headers)
     }
 
     // =========================================================================
@@ -204,7 +205,7 @@ impl Bitails {
         let response = self
             .client
             .get(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .send()
             .await
             .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
@@ -267,7 +268,7 @@ impl Bitails {
         let response = self
             .client
             .get(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .send()
             .await
             .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
@@ -326,7 +327,7 @@ impl Bitails {
         let response = self
             .client
             .post(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
@@ -567,7 +568,7 @@ impl Bitails {
         let response = self
             .client
             .get(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .send()
             .await
             .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
@@ -652,7 +653,7 @@ impl Bitails {
         let response = self
             .client
             .get(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .send()
             .await
             .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
@@ -751,7 +752,7 @@ impl Bitails {
             let response = match self
                 .client
                 .get(&url)
-                .headers(self.get_headers())
+                .headers(self.headers.clone())
                 .send()
                 .await
             {
@@ -813,7 +814,7 @@ impl Bitails {
         let Ok(response) = self
             .client
             .get(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .send()
             .await
         else {
@@ -862,7 +863,7 @@ impl Bitails {
         let response = self
             .client
             .get(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .send()
             .await
             .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
@@ -971,7 +972,7 @@ impl Bitails {
         let response = self
             .client
             .get(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .send()
             .await
             .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
@@ -1169,5 +1170,28 @@ mod tests {
         assert_eq!(header.version, 1);
         assert_eq!(header.nonce, 2083236893);
         assert_eq!(header.hash, hash);
+    }
+
+    #[test]
+    fn an_api_key_no_header_can_carry_is_refused_when_the_provider_is_built() {
+        let build = |key: &str| {
+            let config = BitailsConfig {
+                api_key: Some(key.to_string()),
+                ..Default::default()
+            };
+            Bitails::new(Chain::Main, config)
+        };
+        for bad in ["key-7f\n", "key\r\n-7f", "\0key-7f"] {
+            match build(bad).map(|_| ()) {
+                Err(Error::InvalidArgument(why)) => {
+                    assert!(why.contains("the configured API key "), "{why}");
+                    assert!(!why.contains("7f"), "the value is printed: {why}");
+                }
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+        let built = build("key-7f").unwrap();
+        assert_eq!(built.headers["Authorization"], "key-7f");
+        assert!(!build("").unwrap().headers.contains_key("Authorization"));
     }
 }

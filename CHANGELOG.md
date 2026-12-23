@@ -202,6 +202,7 @@
 
 ### Fixed
 
+- `Arc::new`, `WhatsOnChain::new` and `Bitails::new`, and so `Services`, answer `Error::InvalidArgument` for a configured API key, deployment id, callback URL, callback token or wait-for status that a header cannot carry (a line end or another control character). The error names the provider and the field, never the value. The headers are built once, with the provider.
 - A stored transaction whose bytes do not read as one whole transaction costs its own chain, not the pass or the wallet:
   - The send-waiting task sends another stored copy whose bytes hash to the txid, where there is one. With none it asks a status source about the txid: one the network holds is `unproven`, one it does not know ends by the rule of a request that can never be sent (the request `invalid`, the transaction `failed`, its inputs still held by it), and with no answer it is asked again later. The pass goes on to the next request, and the task's result and the monitor's health name the txid.
   - `createAction` answers `the stored bytes of <txid> are not a transaction: <reason>` for a coin whose ancestry holds it, and spends every other coin as before.
