@@ -41,6 +41,8 @@ pub mod cadence;
 pub mod collection;
 pub mod mock;
 #[cfg(test)]
+mod named_word_tests;
+#[cfg(test)]
 mod network_isolation_tests;
 #[cfg(test)]
 mod network_post_tests;
