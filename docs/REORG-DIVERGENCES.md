@@ -35,7 +35,7 @@ storage, and a tracker error keeps the bump for the final verification.
 ## What each caller does with a tracker `Err` (the F2b audit, 0.3.66)
 
 - `storage/sqlx/internalize_action.rs` `validate_bump_claim`: `Err` is "not proven": the BUMP is not stored, the transaction is `unproven` with an `unmined` request. Fails closed, never credits a proof.
-- `storage/sqlx/beef_verification.rs` `verify_beef_merkle_proofs` / `verify_txid_merkle_proof`: `Err` becomes `Error::ValidationError`: the incoming BEEF is refused. Fails closed (the same status as before, a clearer message).
+- `storage/beef_verification.rs` `verify_beef_merkle_proofs` / `verify_txid_merkle_proof`: `Err` becomes `Error::ValidationError`: the incoming BEEF is refused. Fails closed (the same status as before, a clearer message).
 - `storage/sqlx/create_action/beef_graph.rs` `validate_stored_beef`: `Err` discards the stored `input_beef` and falls through to the per-transaction lookup and the network fallback. No storage mutation.
 - `storage/sqlx/create_action/broadcast.rs` `fetch_and_store_merkle_path`: `Err` returns `None`: the fetched proof is not stored, the walk continues raw. No storage mutation.
 - `storage/sqlx/create_action/beef_walk.rs` `stored_bump_refuted` (the walk): `Err` is not a refutation: the stored bump stays attached and the final BEEF verification decides. No storage mutation.

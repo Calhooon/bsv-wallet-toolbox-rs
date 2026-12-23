@@ -55,7 +55,7 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `refuted_recovery.rs` | A refuted proof beside the wallet's own `failed` row (reading 26), step 5 of `demote_stale_proof_on` for every caller (check 3, the read check `check_unchecked_stored_proof_on`, `demote_stale_proof` from the reorg path and a host): the row read by its state as a take reads it; released, recovered by `recover_released_on` (`RecoveryCause::RefutedProof`, the note `recoveredOnRefutedProof`), the request `unmined`; an input still locked, ended with every free input marked again and the request `invalid` unless a live row needs it asking; evidence on record or no held copy that hashes, not recovered, the request `invalid`, a `refutedProofNotRecovered` note. No count ends the recovered row (the proof task's count writes no word). The demotion leaves a held receipt (`sending`, received) at `sending` |
 | `storage_sqlx/door_notes.rs` | The door's notes on a request: one per instance, naming the presenter, off another user's request's clock |
 | `sync.rs` | Multi-storage synchronization (2713 lines) |
-| `beef_verification.rs` | BEEF merkle proof verification (989 lines) |
+| `../beef_verification.rs`, `../beef_verification/` | BEEF verification, outside this folder since #913: `received.rs`' `check_received_beef` is the one check of a received BEEF, run by this store's internalize door and by a wallet whose storage is not local, so it compiles with no SQL store |
 | `migrations/001_initial.sql` | Initial schema with 16 tables (284 lines) |
 | `migrations/002_broadcast_seen.sql` | `broadcast_seen` + `broadcast_prefs` (broadcast acceptance memory, 0.3.56); applied on `migrate()` AND `make_available()` |
 | `migrations/003_locked_input_checks.sql` | `locked_input_checks` (inputs THE RELEASE RULE kept locked, re-checked with backoff, 0.3.59); applied on `migrate()` AND `make_available()` |
@@ -416,6 +416,7 @@ pub async fn internalize_action_internal(
 
 ### Functionality
 - AtomicBEEF parsing with atomic_txid validation
+- An entry the BEEF names by its txid alone is refused once the structure passed, whether or not the store holds the transaction (`The tx parameter must be valid AtomicBEEF: transaction <txid> is carried by txid alone`); one no BUMP proves is an invalid BEEF ahead of it (#913, `tests/internalize_txid_alone_tests.rs`)
 - BEEF verification against ChainTracker (if set)
 - Output extraction (satoshis, locking scripts)
 - Merge support for existing transactions (completed/unproven/nosend)
@@ -493,7 +494,7 @@ the pinned reference's merge details are in `docs/STORAGE-WIRE.md`.
 
 ## BEEF Verification Implementation
 
-The `beef_verification.rs` module provides BEEF (Background Evaluation Extended Format) merkle proof verification:
+The `../beef_verification.rs` module provides BEEF (Background Evaluation Extended Format) merkle proof verification:
 
 ### Core Functions
 ```rust

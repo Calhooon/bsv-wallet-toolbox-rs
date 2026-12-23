@@ -5,9 +5,7 @@
 //! could exhaust 2^31.
 
 use super::*;
-use crate::storage::sqlx::beef_verification::{
-    self, live_word::WORK_OVERRIDE, VerificationHeaders,
-};
+use crate::storage::beef_verification::{self, live_word::WORK_OVERRIDE, VerificationHeaders};
 use bsv_rs::script::NotJudgedCause;
 use bsv_rs::transaction::beef_stream::Verdict;
 use bsv_rs::transaction::{MockChainTracker, WorkBudget};

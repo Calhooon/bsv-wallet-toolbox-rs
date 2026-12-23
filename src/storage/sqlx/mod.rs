@@ -35,7 +35,6 @@ mod abort_action;
 mod abort_recovery;
 #[cfg(test)]
 mod alive_check_tests;
-mod beef_verification;
 mod broadcast_seen;
 #[cfg(test)]
 mod broadcaster_hint_tests;
@@ -59,12 +58,13 @@ mod handed_pass;
 #[cfg(test)]
 mod held_receipt_scope_tests;
 mod held_receipts;
-mod internalize_action;
+pub(in crate::storage) mod internalize_action;
 mod internalize_answer;
 #[cfg(test)]
 mod stream_frame_writer_tests;
 #[cfg(test)]
 mod stream_take_tests;
+use crate::storage::beef_verification;
 use crate::wallet::label;
 #[cfg(test)]
 mod beef_site_bytes_tests;

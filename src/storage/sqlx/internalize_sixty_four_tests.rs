@@ -3,9 +3,10 @@
 //! merkle path is ever taken as its proof, so the receipt could never
 //! complete. The same shape at 65 bytes is received and proven as before.
 
+use super::internalize_action_internal;
 use super::tests::{create_test_user, wallet_payment_args};
-use super::{internalize_action_internal, SIXTY_FOUR_BYTE_SUBJECT};
 use crate::proof_leaf::{tx_of_len, txid_of};
+use crate::storage::beef_verification::SIXTY_FOUR_BYTE_SUBJECT;
 use crate::storage::sqlx::StorageSqlx;
 use crate::storage::traits::WalletStorageWriter;
 use crate::Error;

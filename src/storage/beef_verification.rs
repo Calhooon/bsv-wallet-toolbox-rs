@@ -19,10 +19,16 @@ use crate::storage::traits::BeefVerificationMode;
 mod live_word;
 mod own_word;
 mod read_once;
+mod received;
 pub(crate) use own_word::{verify_own, SourceTx};
 #[cfg(test)]
 pub(crate) use read_once::A8_PATH;
 pub(crate) use read_once::{a8_beef_bytes, read_once, ReadOnce};
+pub(crate) use received::check_received_beef;
+#[cfg(test)]
+pub(crate) use received::{extract_bump_claim, SIXTY_FOUR_BYTE_SUBJECT};
+#[cfg(any(test, feature = "a8-beef-bytes"))]
+pub(crate) use received::{read_incoming_once, read_incoming_payment, IncomingPayment};
 
 /// The store's `chain` word's activation heights (`main`, `test`,
 /// `regtest`; #471); `None` for a word the script policy does not read.
@@ -148,17 +154,20 @@ pub(super) async fn verify_beef_spends_with_verifier(
     network: &str,
     verifier: Option<&dyn crate::SpendVerifier>,
 ) -> Result<()> {
-    verify_spends(bytes, None, roots, tracker, network, verifier).await
+    verify_spends(bytes, None, roots, None, tracker, network, verifier).await
 }
 
 /// The door's verification of `bytes`: from the bytes themselves (the
 /// oracle path), or from a reading of them in hand (`read`, the
 /// `a8-beef-bytes` path, #556), the same headers and passes either way. A
 /// reading without an atomic subject takes the oracle's structure pass.
+/// `by_txid_alone`, an entry with no bytes, is refused once the structure
+/// passed (one no BUMP proves is an invalid BEEF ahead of it).
 pub(super) async fn verify_spends(
     bytes: &[u8],
     read: Option<&ReadOnce>,
     roots: &[(u64, Hash32)],
+    by_txid_alone: Option<&Hash32>,
     tracker: &dyn ChainTracker,
     network: &str,
     verifier: Option<&dyn crate::SpendVerifier>,
@@ -169,15 +178,19 @@ pub(super) async fn verify_spends(
     // verdict (the keeper's word of 2026-10-30, structure-only). The one word
     // pass then judges every input once, under the network's ChainParams and
     // both work budgets, with the mining, outpoint and value checks (#440).
-    let Some(read) = read else {
-        verification_result(structure_pass(bytes, &headers)?)?;
-        return live_word::verify(bytes, &headers, network, verifier);
-    };
-    match read.subject {
-        Some(subject) => read_once::structure(read, subject, &headers)?,
+    match read.and_then(|read| Some((read, read.subject?))) {
+        Some((read, subject)) => read_once::structure(read, subject, &headers)?,
         None => verification_result(structure_pass(bytes, &headers)?)?,
     }
-    live_word::verify_elements(|| read.borrowed(), &headers, network, &|_| true, verifier)
+    if let Some(txid) = by_txid_alone {
+        return Err(received::carried_by_txid_alone(txid));
+    }
+    match read {
+        Some(read) => {
+            live_word::verify_elements(|| read.borrowed(), &headers, network, &|_| true, verifier)
+        }
+        None => live_word::verify(bytes, &headers, network, verifier),
+    }
 }
 
 /// The tracker's tip and the roots of `roots` it carries, each distinct

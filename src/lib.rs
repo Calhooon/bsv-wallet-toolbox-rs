@@ -80,7 +80,7 @@ mod txid_text;
 pub(crate) use txid_text::tid;
 pub mod wallet;
 
-#[path = "storage/sqlx/beef_verification/spend_verifier.rs"]
+#[path = "storage/beef_verification/spend_verifier.rs"]
 mod spend_verifier;
 pub use spend_verifier::{SpendRequest, SpendVerificationContext, SpendVerifier};
 

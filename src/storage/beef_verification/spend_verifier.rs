@@ -108,9 +108,7 @@ pub(crate) const DOOR_WORK_BUDGET: WorkBudget = WorkBudget::new()
 /// bsv-rs 0.9.0-beta.5 reads `None` under a word as this same figure, so a
 /// later bsv-rs reading of `None` cannot move the door; the keeper's reading
 /// of 2026-11-01 10:5xZ (#395). Under the mempool word bsv-rs tests its
-/// policy verdict at the same figure before it, so no verdict moved. Read by
-/// the storage's doors alone, so built with them.
-#[cfg(any(feature = "sqlite", feature = "mysql"))]
+/// policy verdict at the same figure before it, so no verdict moved.
 pub(crate) const DOOR_STACK_MEMORY_BYTES: usize = 100_000_000;
 
 #[cfg(test)]
@@ -145,7 +143,6 @@ mod tests {
     /// The keeper's #395 figure, the mainnet node's stack memory policy: a
     /// drift fails here, where bsv-rs's own policy verdict at the same figure
     /// would hide it from every door witness.
-    #[cfg(any(feature = "sqlite", feature = "mysql"))]
     #[test]
     fn the_door_stack_memory_figure_is_the_node_policy() {
         assert_eq!(super::DOOR_STACK_MEMORY_BYTES, 100_000_000);

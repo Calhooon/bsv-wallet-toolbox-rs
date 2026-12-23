@@ -122,7 +122,7 @@ check("a module change leaves out a target naming none of the crate",
       "wallet_client_pin" not in r["tests"], r["tests"])
 
 # A file the lib mounts at the root with #[path]: its owner and its unit path.
-o = out(["src/storage/sqlx/beef_verification/spend_verifier.rs"])
+o = out(["src/storage/beef_verification/spend_verifier.rs"])
 check("the root-mounted spend verifier runs its own unit path",
       "spend_verifier" in o["unit_filter"] and "storage" in o["unit_filter"], o)
 
