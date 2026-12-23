@@ -1,6 +1,26 @@
 use super::list_outputs::{bind_all, push_page};
 use super::{FindOutputBasketsArgs, Result, Row, StorageSqlx, TableOutputBasket, Utc};
 
+/// Writes the user's default basket on the caller's connection: its id.
+pub(super) async fn insert_default_basket_on(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: i64,
+    now: chrono::DateTime<Utc>,
+) -> Result<i64> {
+    let result = sqlx::query(
+        r#"
+        INSERT INTO output_baskets (user_id, name, number_of_desired_utxos, minimum_desired_utxo_value, created_at, updated_at)
+        VALUES (?, 'default', 6, 10000, ?, ?)
+        "#,
+    )
+    .bind(user_id)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
 impl StorageSqlx {
     // =========================================================================
     // Output Basket Repository
@@ -84,20 +104,11 @@ impl StorageSqlx {
         // Create new default basket
         let now = Utc::now();
 
-        let result = sqlx::query(
-            r#"
-            INSERT INTO output_baskets (user_id, name, number_of_desired_utxos, minimum_desired_utxo_value, created_at, updated_at)
-            VALUES (?, 'default', 6, 10000, ?, ?)
-            "#,
-        )
-        .bind(user_id)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *self.writer_conn().await?)
-        .await?;
+        let basket_id =
+            insert_default_basket_on(&mut *self.writer_conn().await?, user_id, now).await?;
 
         Ok(TableOutputBasket {
-            basket_id: result.last_insert_rowid(),
+            basket_id,
             user_id,
             name: "default".to_string(),
             number_of_desired_utxos: 6,
