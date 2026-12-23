@@ -320,6 +320,8 @@
     proof stays `completed`. A row with no proof link does not clear the held
     link to the proof of its txid. One with no bytes does not clear the bytes
     held of its txid, which the reference and 0.13.10 clear.
+  - A stored proof whose root this store has checked is not replaced by an
+    incoming proof row, which it has not (`tests/sync_keeps_tests.rs`).
   - A request: the held status, attempts, proof link and bytes stay; the
     history notes and the `notify` ids of both are kept, and `notified` is
     false again where the chunk names a transaction; a batch is taken where

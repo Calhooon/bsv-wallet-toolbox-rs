@@ -1700,7 +1700,8 @@ async fn held_proof_link(
 /// Writes a synced proof row [`check_chunk`] found to prove its own bytes.
 /// The chain's answer for the root is not asked here: a row stored by sync
 /// carries no root-check record and is checked by the stored-proof read
-/// check when it is used (`proof_root_checks`).
+/// check when it is used (`proof_root_checks`). A held proof whose root this
+/// store has checked is not written over.
 async fn upsert_proven_tx(
     conn: &mut SqliteConnection,
     ptx: &TableProvenTx,
@@ -1721,7 +1722,9 @@ async fn upsert_proven_tx(
         let local_updated: DateTime<Utc> = row.get("updated_at");
 
         // Update if chunk is newer
-        if ptx.updated_at > local_updated {
+        if ptx.updated_at > local_updated
+            && !(proof_row_of(&mut *conn, local_id).await?).is_some_and(|(_, checked)| checked)
+        {
             sqlx::query(
                 r#"
                 UPDATE proven_txs
