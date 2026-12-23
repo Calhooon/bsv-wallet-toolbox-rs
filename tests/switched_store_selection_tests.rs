@@ -147,6 +147,17 @@ async fn a_coin_the_other_store_spent_is_offered_to_no_action() {
 
     wallet.storage().update_backups().await.expect("the push");
     wallet.storage().set_active(B).await.expect("the switch");
+    // The host opened again: its manager reads the rows the switch wrote.
+    drop(wallet);
+    let manager = WalletStorageManager::new(
+        identity.clone(),
+        Some(a.clone() as Arc<dyn MonitorStorage>),
+        Some(vec![b.clone() as Arc<dyn MonitorStorage>]),
+    );
+    manager.make_available().await.unwrap();
+    assert_eq!(manager.get_active_store().await.unwrap(), B);
+    let services = MockWalletServices::builder().post_beef_success().build();
+    let wallet = wallet_on_manager(&root, manager, services);
     // This line's sync carries an output's spender; a chunk of a store that
     // sends none (0.13.10, the reference) leaves the coin with none on B.
     ::sqlx::query("UPDATE outputs SET spent_by = NULL WHERE spendable = 0")
