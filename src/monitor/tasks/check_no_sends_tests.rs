@@ -12,6 +12,7 @@ use super::CheckNoSendsTask;
 use crate::monitor::config::TasksConfig;
 use crate::monitor::{Monitor, MonitorOptions, TaskConfig};
 use crate::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
+use crate::services::traits::merkle_path_note;
 use crate::services::GetMerklePathResult;
 use crate::storage::{MonitorStorage, NoSendAsk, StorageSqlx, WalletStorageWriter};
 
@@ -254,6 +255,37 @@ async fn an_ask_that_failed_is_made_again_after_an_hour() {
                 MockErrorKind::NetworkError,
                 "down".into(),
             ))
+            .build(),
+    );
+    let mut asked = Vec::new();
+    for (block, minute) in [0, 30, 61, 90].into_iter().enumerate() {
+        AHEAD.set(Duration::minutes(minute));
+        let height = TIP + block as u32;
+        store.set_max_acceptable_proof_height(height).await.unwrap();
+        monitor(&store, &services).run_once().await.unwrap();
+        asked.push(services.call_count("get_merkle_path"));
+    }
+    assert_eq!(asked, [1, 1, 2, 2]);
+}
+
+/// One provider failed and the last one has no record of it: the result has
+/// no error, but the ask is a failed one and is made again after an hour.
+#[tokio::test]
+async fn a_failure_before_a_not_found_is_a_failed_ask() {
+    let store = store([30 * DAY]).await;
+    let masked = GetMerklePathResult {
+        name: Some("Services".into()),
+        merkle_path: None,
+        header: None,
+        error: None,
+        notes: vec![
+            merkle_path_note("first", "getMerklePathBadStatus", Some("HTTP 500")),
+            merkle_path_note("last", "getMerklePathNotFound", None),
+        ],
+    };
+    let services = Arc::new(
+        MockWalletServices::builder()
+            .get_merkle_path_response(MockResponse::Success(masked))
             .build(),
     );
     let mut asked = Vec::new();

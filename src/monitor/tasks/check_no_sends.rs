@@ -196,8 +196,17 @@ where
         found: &GetMerklePathResult,
     ) -> std::result::Result<bool, String> {
         let Some(path) = &found.merkle_path else {
-            // No path and no error: the chain has not mined it.
-            return found.error.clone().map_or(Ok(false), Err);
+            if let Some(error) = &found.error {
+                return Err(error.clone());
+            }
+            // An earlier provider's failure is in the notes alone. With none
+            // of either, the chain has not mined it.
+            let faults = found.faults();
+            return if faults.is_empty() {
+                Ok(false)
+            } else {
+                Err(faults.join("; "))
+            };
         };
         let path = hex::decode(path).map_err(|e| format!("the path is not hex: {e}"))?;
         // The path's own height is the one its root is checked at.
