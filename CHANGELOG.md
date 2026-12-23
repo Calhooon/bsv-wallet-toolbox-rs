@@ -365,9 +365,7 @@
     offers the coin, unless another transaction held here spends it: by its
     bytes, and the coin follows that one, or as an action not signed yet,
     whatever other coin it spends, and the coin waits for the chain as below.
-    The re-check, and the unfail task's opening of an output, leave a coin
-    closed while such an action is held whose input BEEF carries the coin's
-    transaction, or that has none. Where a row's date cannot say whether a coin is free,
+    Where a row's date cannot say whether a coin is free,
     the chain does: a coin a sync leaves closed by a transaction that is
     `failed` here is queued for the locked-input re-check in the sync's own
     write, and the `Monitor` returns it once a provider answers it unspent

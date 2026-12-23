@@ -1242,10 +1242,14 @@ enum Ends {
 
 /// A's X spends coin 1; B holds L, an unsigned action that spends coins 1 and
 /// 2 and is named on coin 2 alone: from C (`three_stores`), or its own, coin 1
-/// given by an `inputBEEF`. A aborts X. Coin 1 is not listed at B while L
-/// lives, whatever the provider answers, and comes back on its unspent word
-/// once L is aborted, or signed by bytes that do not spend it.
-async fn an_unsigned_spend_of_two_coins_keeps_both(three_stores: bool) {
+/// given by an `inputBEEF`. A aborts X. No sync opens coin 1 at B: it is
+/// queued, and a provider's word decides. An unspent one returns it, at once
+/// where L came from C, for nothing here says that L spends it; once L is
+/// aborted, or signed by bytes that do not spend it, where L is B's own.
+///
+/// Two stores both made transactions on one coin: outside what the sync
+/// promises (`sync_spends.rs`). The chain's word decides.
+async fn an_unsigned_spend_of_two_coins_leaves_one_to_the_chain(three_stores: bool) {
     for (unspent, ends) in [
         (true, Ends::Aborted),
         (true, Ends::SignedWithoutTheCoin),
@@ -1275,12 +1279,15 @@ async fn an_unsigned_spend_of_two_coins_keeps_both(three_stores: bool) {
 
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         abort(&a, ua, &x).await;
-        let closed = (false, Some(x));
+        let mut now = (false, Some(x));
         for pass in 0..2 {
             sync(&a, &b).await;
-            assert_eq!(coin_of(&b, 1).await, closed, "synced, {pass}, {case}");
+            assert_eq!(coin_of(&b, 1).await, now, "synced, {pass}, {case}");
             due_pass(&b, unspent).await;
-            assert_eq!(coin_of(&b, 1).await, closed, "a pass, {pass}, {case}");
+            if three_stores && unspent {
+                now = (true, None);
+            }
+            assert_eq!(coin_of(&b, 1).await, now, "a pass, {pass}, {case}");
             assert_eq!(coin_of(&b, 2).await, (false, Some(l.clone())), "{case}");
         }
         let live = format!(
@@ -1304,11 +1311,11 @@ async fn an_unsigned_spend_of_two_coins_keeps_both(three_stores: bool) {
 }
 
 #[tokio::test]
-async fn an_unsigned_spend_of_two_coins_from_a_third_store_keeps_both() {
-    an_unsigned_spend_of_two_coins_keeps_both(true).await;
+async fn an_unsigned_spend_from_a_third_store_leaves_a_coin_to_the_chain() {
+    an_unsigned_spend_of_two_coins_leaves_one_to_the_chain(true).await;
 }
 
 #[tokio::test]
-async fn an_unsigned_spend_of_an_outside_coin_and_its_own_keeps_both() {
-    an_unsigned_spend_of_two_coins_keeps_both(false).await;
+async fn an_unsigned_spend_of_an_outside_coin_leaves_it_to_the_chain() {
+    an_unsigned_spend_of_two_coins_leaves_one_to_the_chain(false).await;
 }
