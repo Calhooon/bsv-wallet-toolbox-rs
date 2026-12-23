@@ -71,8 +71,8 @@ pub fn stranger_spend_recheck_minutes(attempts: u32) -> i64 {
         .min(STRANGER_SPEND_RECHECK_CAP_MINUTES)
 }
 
-/// How many new blocks after a take a payment's status is read at, where no
-/// broadcaster pushes its word to this host.
+/// How many new blocks after a take a payment's status is read at, unless
+/// the broadcaster that took it last pushes its word to this host.
 pub const OPENING_BLOCKS: u32 = 6;
 
 /// A host's three figures for [`next_act`]. A monitor takes them with
@@ -140,7 +140,8 @@ pub enum Standing {
     },
     /// A broadcaster took it once, whatever any has said since.
     Taken {
-        /// A broadcaster pushes its word on it to this host.
+        /// The broadcaster that took it last has pushed its word on it to
+        /// this host since.
         pushes: bool,
         /// New blocks since the take.
         blocks_since_take: u32,

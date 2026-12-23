@@ -81,6 +81,12 @@ impl Scene {
             .record_broadcast_status(&txid, PROVIDER_ARCADE_V2, "mined")
             .await
             .unwrap();
+        // The first frame, which records that its last taker pushes: a
+        // replay of it has nothing to write.
+        storage
+            .mark_transaction_seen_on_network_by(&txid, PROVIDER_ARCADE_V2)
+            .await
+            .unwrap();
         Self {
             storage,
             other: Arc::new(tokio::sync::Mutex::new(other)),
@@ -320,8 +326,9 @@ async fn mined_inline_proof_busy_after_sending_status_commit_retries_idempotentl
         assert!(is_inline_proof_busy(&result), "{status}: {result:?}");
         assert!(tracker.checked.load(Ordering::SeqCst), "ingest was reached");
         // Read while the other connection still holds the writer: both
-        // status updates committed before the proof ingest met the busy.
-        assert_pending(storage, writes_before + 2).await;
+        // status updates, and the record of who took it, committed before
+        // the proof ingest met the busy.
+        assert_pending(storage, writes_before + 3).await;
         assert_eq!(unchanged_event_fields(storage).await, fields_before);
         assert!(!trigger.load(Ordering::SeqCst), "no fetch fallback");
         assert_eq!(services.total_calls(), 0);

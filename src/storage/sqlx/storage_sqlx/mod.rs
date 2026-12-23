@@ -68,7 +68,7 @@ pub(crate) use proven_txs::{
     bump_leaf_index, hashing_copy_on, store_validated_proof_on, StoreProofOutcome,
     ValidatedProofRow,
 };
-pub(super) use reasks::{history_off_schedule, history_when_taken};
+pub(super) use reasks::{history_off_schedule, history_when_taken, record_last_take_on};
 pub(crate) use retirement::RetireBasis;
 pub use retirement::RetireOutcome;
 pub(super) use send_waiting::append_req_history_note;

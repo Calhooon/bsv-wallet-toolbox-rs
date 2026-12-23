@@ -56,7 +56,7 @@
 //! too; a root a reorg has taken away stands no more, and a take heard
 //! after that counts.
 
-use super::storage_sqlx::history_when_taken;
+use super::storage_sqlx::{history_when_taken, record_last_take_on};
 use sqlx::SqliteConnection;
 
 use super::StorageSqlx;
@@ -529,6 +529,7 @@ pub(crate) async fn apply_take_on(
     for (provider, word) in takers {
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
     }
+    record_last_take_on(conn, txid, takers).await?;
     Ok(TakeApplied::Applied)
 }
 

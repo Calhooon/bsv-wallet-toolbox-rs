@@ -13,15 +13,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bsv_rs::primitives::PrivateKey;
+use bsv_rs::script::{LockingScript, UnlockingScript};
+use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
 use bsv_rs::wallet::{
     AbortActionArgs, CreateActionArgs, CreateActionOptions, CreateActionOutput, WalletInterface,
 };
 use bsv_wallet_toolbox_rs::services::cadence::OfferPace;
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
 use bsv_wallet_toolbox_rs::{
-    GetStatusForTxidsResult, Monitor, MonitorOptions, MonitorStorage, PostBeefResult,
-    PostTxResultForTxid, StorageSqlx, TxStatusDetail, Wallet, WalletServices,
-    WalletStorageProvider, WalletStorageWriter,
+    Chain, GetStatusForTxidsResult, Monitor, MonitorOptions, MonitorStorage, PostBeefResult,
+    PostTxResultForTxid, Services, ServicesOptions, StorageSqlx, TxStatusDetail, Wallet,
+    WalletServices, WalletStorageProvider, WalletStorageWriter,
 };
 use offer_clock::last_post_at;
 
@@ -279,6 +282,14 @@ impl World {
             store.send_waiting_transactions(min_age).await.unwrap();
         }
         mock.call_count("post_beef")
+    }
+
+    /// `provider` pushes that the network holds `txid`.
+    async fn pushed(&self, txid: &str, provider: &str) {
+        self.store()
+            .mark_transaction_seen_on_network_by(txid, provider)
+            .await
+            .unwrap();
     }
 
     /// The last post of `txid`, or the take, was `minutes` ago.
@@ -716,7 +727,7 @@ async fn a_payment_whose_broadcaster_pushes_is_never_read_at_a_block() {
     let t = [w.pay().await];
     let seen = || {
         w.store()
-            .mark_transaction_seen_on_network_by(&t[0], "ArcadeV2")
+            .mark_transaction_seen_on_network_by(&t[0], "MockProvider")
     };
     seen().await.unwrap();
     for block in 1..=3 {
@@ -725,12 +736,162 @@ async fn a_payment_whose_broadcaster_pushes_is_never_read_at_a_block() {
     }
     w.after(60, &t[0]).await;
     w.store()
-        .mark_transaction_seen_on_network_by(&t[0], "ArcadeV2")
+        .mark_transaction_seen_on_network_by(&t[0], "MockProvider")
         .await
         .unwrap();
     assert_eq!(w.pass(Post::Takes, Status::Absent, &t).await, (0, 0));
     w.after(60, &t[0]).await;
     assert_eq!(w.pass(Post::Orphan, Status::Absent, &t).await, (1, 1));
+}
+
+/// A broadcaster pushed its word once, every node then forgot the payment,
+/// and another broadcaster took the offer: its six blocks are read, whatever
+/// the first one pushed before that take or pushes after it. RED before,
+/// where any broadcaster's push skipped them for good.
+#[tokio::test]
+async fn an_old_push_skips_no_block_after_another_broadcasters_take() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    w.pushed(&t[0], "MockProvider").await;
+    let read = w.pass_at_block(Post::Takes, Status::Absent, &t).await;
+    assert_eq!(read, (0, 0), "its taker pushes");
+    w.after(60, &t[0]).await;
+    assert_eq!(w.pass(Post::Takes, Status::Absent, &t).await, (1, 1));
+    for block in 1..=5 {
+        let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+        assert_eq!(read, (1, 0), "block {block}");
+        w.pushed(&t[0], "MockProvider").await;
+    }
+    // The one that took it last pushes: no block is read from there on.
+    w.pushed(&t[0], "arcade").await;
+    let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+    assert_eq!(read, (0, 0), "its last taker pushes");
+}
+
+/// The post's answer was lost and the broadcaster's push is the take: it is
+/// the last taker and it pushes. Without this store's own record of the word,
+/// as in a store another one synced the request to, the blocks are read.
+#[tokio::test]
+async fn a_push_that_is_the_take_skips_the_blocks_in_its_own_store_alone() {
+    let mut w = World::new(Post::Unavailable).await;
+    let t = [w.pay().await];
+    w.pushed(&t[0], "ArcadeV2").await;
+    assert_eq!(w.words(&t[0]).await, taken());
+    let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+    assert_eq!(read, (0, 0), "its taker pushes");
+    sqlx::query("DELETE FROM broadcast_seen WHERE txid = ?")
+        .bind(&t[0])
+        .execute(w.store().writer())
+        .await
+        .unwrap();
+    let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+    assert_eq!(read, (1, 0), "no push to this host on record");
+}
+
+/// Taken again by the broadcaster that once pushed: a push from before that
+/// take skips nothing, its next one does.
+#[tokio::test]
+async fn a_push_from_before_the_last_take_skips_no_block() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    for _ in 0..2 {
+        w.after(60 * 24, &t[0]).await;
+        assert_eq!(w.pass(Post::Takes, Status::Absent, &t).await, (1, 1));
+        let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+        assert_eq!(read, (1, 0), "no push since the take");
+        w.pushed(&t[0], "arcade").await;
+        let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+        assert_eq!(read, (0, 0), "pushed since the take");
+    }
+}
+
+/// On a host that posts until one broadcaster takes it, the post of a child
+/// asks Arcade for the status of a parent it leaves out and records the
+/// answer as Arcade's `seen`: that is a read, no push, and the parent's
+/// blocks are read. RED before, where none was.
+#[tokio::test]
+async fn a_status_read_by_a_childs_post_skips_no_block() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    let store = w.store();
+    let memory = store.broadcast_memory().expect("the store's memory");
+    for word in ["chain", "network"] {
+        memory
+            .record_broadcast_status(&t[0], word, "seen")
+            .await
+            .unwrap();
+    }
+    w.after(20, &t[0]).await;
+
+    // The child: any transaction that spends the payment.
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?")
+        .bind(&t[0])
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let parent = Transaction::from_binary(&raw).unwrap();
+    let mut grandparents = Beef::new();
+    for input in parent.inputs() {
+        let source = input.get_source_txid().unwrap().to_string();
+        let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ? UNION ALL SELECT raw_tx FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL LIMIT 1")
+            .bind(&source)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let bump =
+            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&source).unwrap(), 800_000);
+        let bump = grandparents.merge_bump(bump);
+        grandparents.merge_raw_tx(raw, Some(bump)).unwrap();
+    }
+    let mut spend = TransactionInput::new(bsv_rs::Txid::from_hex(&t[0]).unwrap(), 0);
+    spend.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
+    let mut child = Transaction::new();
+    child.inputs_mut().push(spend);
+    child.outputs_mut().push(TransactionOutput {
+        satoshis: Some(500),
+        locking_script: LockingScript::from_binary(&sendwith_seed::p2pkh_lock(&[3; 33])).unwrap(),
+        change: false,
+    });
+    let child_id = child.id();
+    let mut beef = grandparents;
+    beef.merge_raw_tx(raw, None).unwrap();
+    beef.merge_raw_tx(child.to_binary(), None).unwrap();
+
+    let mut arcade = mockito::Server::new_async().await;
+    let read = arcade
+        .mock("GET", format!("/tx/{}", t[0]).as_str())
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"txid":"{}","txStatus":"SEEN_ON_NETWORK"}}"#,
+            t[0]
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    let post = arcade
+        .mock("POST", "/tx")
+        .with_status(202)
+        .with_body(format!(r#"{{"txid":"{child_id}","txStatus":"RECEIVED"}}"#))
+        .expect(1)
+        .create_async()
+        .await;
+    let options = ServicesOptions::mainnet().with_arcade(arcade.url(), None);
+    let mut services = Services::with_options(Chain::Main, options).unwrap();
+    services.set_post_beef_mode(PostBeefMode::UntilSuccess);
+    services.set_broadcast_memory(memory);
+    services
+        .post_beef(&beef.to_binary().unwrap(), &[child_id])
+        .await
+        .unwrap();
+    read.assert_async().await;
+    post.assert_async().await;
+    let word = ("ArcadeV2".to_string(), "seen".to_string());
+    assert!(w.takers(&t[0]).await.contains(&word), "the read's record");
+
+    for block in 1..=6 {
+        let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+        assert_eq!(read, (1, 0), "block {block}");
+    }
 }
 
 /// A word that it is in a block, with no proof stored: every pass asks for

@@ -11,6 +11,10 @@
 //! starts the wait again and leaves the count. The count goes when the
 //! payment leaves the schedule ([`history_off_schedule!`]).
 //!
+//! Who took the payment last, and whether that broadcaster has pushed its
+//! word since, is beside it under [`LAST_TAKE_KEY`] ([`LastTake`]), written
+//! by the write that applies a take and by a push alone.
+//!
 //! An offer changes no status but upward. Taken, the one write that applies
 //! a take is made again and names the taker. Refused, the payment keeps its
 //! word and the record that a broadcaster took it; the refusal is a note.
@@ -23,7 +27,9 @@ use super::offers::{has_waited, without_offer_note, OFFERED_AGAIN_NOTE};
 use super::send_waiting::{append_req_history_note, history_object, post_beef_words};
 use super::{commit, Result, StorageSqlx, TableProvenTxReq, WalletServices};
 use crate::lock_utils::{lock_read, lock_write};
-use crate::services::broadcast_memory::BROADCAST_STATUS_ACCEPTED;
+use crate::services::broadcast_memory::{
+    is_global_provider, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
+};
 use crate::services::cadence::{next_act, NextAct, OfferPace, Standing, Whose};
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
 use crate::storage::sqlx::internalize_answer::{accepting_instances, answered, named_competitors};
@@ -32,6 +38,9 @@ use crate::storage::sqlx::process_action::AliveCheck;
 /// The key of a request's history that holds its [`Reasks`].
 pub(super) const REASKS_KEY: &str = "reasks";
 
+/// The key of a request's history that holds its [`LastTake`].
+const LAST_TAKE_KEY: &str = "lastTake";
+
 /// How long a re-ask that could not be made waits: a source or the
 /// broadcasters did not answer.
 const UNANSWERED_REASK_MINUTES: i64 = 10;
@@ -39,14 +48,14 @@ const UNANSWERED_REASK_MINUTES: i64 = 10;
 /// `history` for a request that leaves the schedule: its counts go.
 macro_rules! history_off_schedule {
     () => {
-        "CASE WHEN json_valid(history) THEN json_remove(history, '$.offers', '$.reasks') ELSE history END"
+        "CASE WHEN json_valid(history) THEN json_remove(history, '$.offers', '$.reasks', '$.lastTake') ELSE history END"
     };
 }
 /// `history` for a request a take raises: a payment already waiting for its
 /// proof keeps its counts.
 macro_rules! history_when_taken {
     () => {
-        "CASE WHEN status NOT IN ('unmined', 'unknown', 'callback', 'unconfirmed') AND json_valid(history) THEN json_remove(history, '$.offers', '$.reasks') ELSE history END"
+        "CASE WHEN status NOT IN ('unmined', 'unknown', 'callback', 'unconfirmed') AND json_valid(history) THEN json_remove(history, '$.offers', '$.reasks', '$.lastTake') ELSE history END"
     };
 }
 pub(in crate::storage::sqlx) use {history_off_schedule, history_when_taken};
@@ -89,6 +98,88 @@ impl Reasks {
             .and_then(|kept| serde_json::from_value(kept).ok())
             .unwrap_or_default()
     }
+}
+
+/// The last take of a payment that waits for its proof. `broadcast_seen`
+/// cannot say it: its row for a broadcaster outlives a later take by
+/// another, and a status read writes the same `seen` there as a push.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct LastTake {
+    /// The broadcasters that took it; none where the take named none.
+    by: Vec<String>,
+    /// The one of them that has pushed its word to this host since.
+    pushed_by: Option<String>,
+}
+
+impl LastTake {
+    fn read(history: &str) -> Option<Self> {
+        if !history.contains(LAST_TAKE_KEY) {
+            return None;
+        }
+        history_object(history)
+            .remove(LAST_TAKE_KEY)
+            .and_then(|kept| serde_json::from_value(kept).ok())
+    }
+
+    /// `kept` after the words of one take: broadcasters that accepted the
+    /// payment, or one's push that it is seen. A push with no take on record
+    /// is the take. `None` where nothing changes: a status source's word, a
+    /// push by another than the last takers, a push repeated.
+    fn after(kept: Option<&Self>, words: &[(&str, &str)]) -> Option<Self> {
+        let accepted: Vec<String> = words
+            .iter()
+            .filter(|(_, word)| *word == BROADCAST_STATUS_ACCEPTED)
+            .map(|(provider, _)| provider.to_string())
+            .collect();
+        if words.is_empty() || !accepted.is_empty() {
+            return Some(Self {
+                by: accepted,
+                pushed_by: None,
+            });
+        }
+        let (pusher, _) = words
+            .iter()
+            .find(|(p, word)| *word == BROADCAST_STATUS_SEEN && !is_global_provider(p))?;
+        let mut take = kept.cloned().unwrap_or_else(|| Self {
+            by: vec![pusher.to_string()],
+            pushed_by: None,
+        });
+        if take.pushed_by.is_some() || !take.by.iter().any(|p| p == pusher) {
+            return None;
+        }
+        take.pushed_by = Some(pusher.to_string());
+        Some(take)
+    }
+}
+
+/// Write down what the words of one take, `(provider, word)` each, say of
+/// the last take of `txid`, on the write that records them. The new blocks
+/// are counted again from a broadcaster's acceptance. Only a request that
+/// waits for its proof, and whose history is a JSON object, holds it.
+pub(in crate::storage::sqlx) async fn record_last_take_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    words: &[(&str, &str)],
+) -> Result<()> {
+    let history: Option<String> = sqlx::query_scalar(
+        "SELECT history FROM proven_tx_reqs \
+         WHERE txid = ? AND status IN ('unmined', 'unknown', 'callback', 'unconfirmed')",
+    )
+    .bind(txid)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(history) = history else {
+        return Ok(());
+    };
+    let Some(take) = LastTake::after(LastTake::read(&history).as_ref(), words) else {
+        return Ok(());
+    };
+    if take.pushed_by.is_none() && Reasks::read(&history).from.is_some() {
+        patch_reasks_on(conn, txid, &serde_json::json!({ "from": null })).await?;
+    }
+    // Replaced whole: `by` is a list.
+    patch_history_on(conn, txid, &serde_json::json!({ LAST_TAKE_KEY: take })).await
 }
 
 /// One payment on the schedule, in one pass.
@@ -166,10 +257,16 @@ impl StorageSqlx {
         let mut asked = Vec::with_capacity(reqs.len());
         let mut scheduled = HashMap::with_capacity(taken.len());
         for req in reqs {
-            let Some((hint, pushes)) = taken.remove(&req.txid) else {
+            let Some((hint, seen_by)) = taken.remove(&req.txid) else {
                 asked.push(req);
                 continue;
             };
+            // Read beside this store's own record of the word: a history
+            // synced from another store tells of pushes to that one's host.
+            let pushes = !seen_by.is_empty()
+                && LastTake::read(&req.history)
+                    .and_then(|take| take.pushed_by)
+                    .is_some_and(|by| seen_by.split('\n').any(|p| p == by));
             let mut state = Reasks::read(&req.history);
             let from = *state.from.get_or_insert(first_block);
             let last = state.last_at.max(hint).unwrap_or(req.created_at);
@@ -206,22 +303,24 @@ impl StorageSqlx {
     }
 
     /// The payments a broadcaster took that wait for their proof: when one
-    /// last said it holds the payment, and whether one pushes its word to
-    /// this host. One no broadcaster has taken is the send-waiting pass's.
-    async fn taken_and_unproven(&self) -> Result<HashMap<String, (Option<DateTime<Utc>>, bool)>> {
-        let rows: Vec<(String, Option<DateTime<Utc>>, bool)> = sqlx::query_as(
+    /// last said it holds the payment, and those whose word here is that it
+    /// is seen, a line each. One no broadcaster has taken is the
+    /// send-waiting pass's.
+    async fn taken_and_unproven(&self) -> Result<HashMap<String, (Option<DateTime<Utc>>, String)>> {
+        let rows: Vec<(String, Option<DateTime<Utc>>, String)> = sqlx::query_as(
             "SELECT r.txid, \
                (SELECT MAX(s.seen_at) FROM broadcast_seen s WHERE s.txid = r.txid \
                   AND s.status IN ('accepted', 'seen') AND s.provider <> 'network'), \
-               EXISTS (SELECT 1 FROM broadcast_seen s WHERE s.txid = r.txid \
-                  AND s.status = 'seen' AND s.provider NOT IN ('chain', 'network')) \
+               (SELECT COALESCE(GROUP_CONCAT(s.provider, char(10)), '') FROM broadcast_seen s \
+                  WHERE s.txid = r.txid AND s.status = 'seen' \
+                  AND s.provider NOT IN ('chain', 'network')) \
              FROM proven_tx_reqs r \
              WHERE r.status IN ('unmined', 'unknown', 'callback', 'unconfirmed') \
                AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.status = 'unproven')",
         )
         .fetch_all(self.pool())
         .await?;
-        Ok(rows.into_iter().map(|(t, at, p)| (t, (at, p))).collect())
+        Ok(rows.into_iter().map(|(t, at, by)| (t, (at, by))).collect())
     }
 
     /// What `answer` said of the payments asked after, written down, and the
@@ -355,13 +454,10 @@ impl StorageSqlx {
                 payment.unanswered(now);
             }
             let takers = accepting_instances(&words, txid);
-            if !takers.is_empty() {
-                // The new blocks are counted from this take. The re-asks are
-                // not: nothing lowers that count.
-                payment.state.from = None;
-            }
             let state = payment.state;
             if !takers.is_empty() {
+                // The take counts the new blocks again; nothing lowers the
+                // count of re-asks.
                 self.write_offer(txid, state, None).await?;
                 self.promote_taken(txid, &takers, BROADCAST_STATUS_ACCEPTED)
                     .await?;
@@ -452,12 +548,21 @@ fn changed(before: &Reasks, after: &Reasks) -> Result<serde_json::Value> {
     Ok(after)
 }
 
-/// Merge `fields` into the kept state of `txid`, where it waits for its
-/// proof. A history that is no JSON object is left as it is.
+/// Merge `fields` into the kept [`Reasks`] of `txid` ([`patch_history_on`]).
 async fn patch_reasks_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     fields: &serde_json::Value,
+) -> Result<()> {
+    patch_history_on(conn, txid, &serde_json::json!({ REASKS_KEY: fields })).await
+}
+
+/// Merge `patch` into the history of `txid`'s request, where it waits for
+/// its proof. A history that is no JSON object is left as it is.
+async fn patch_history_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    patch: &serde_json::Value,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE proven_tx_reqs \
@@ -466,7 +571,7 @@ async fn patch_reasks_on(
            AND CASE WHEN history = '' THEN 1 WHEN json_valid(history) \
                  THEN json_type(history) = 'object' ELSE 0 END",
     )
-    .bind(serde_json::json!({ REASKS_KEY: fields }).to_string())
+    .bind(patch.to_string())
     .bind(txid)
     .execute(&mut *conn)
     .await?;

@@ -209,6 +209,8 @@ impl MonitorStorage for StorageSqlx {
                     BROADCAST_STATUS_SEEN,
                 )
                 .await?;
+                super::record_last_take_on(&mut tx, txid, &[(provider, BROADCAST_STATUS_SEEN)])
+                    .await?;
             }
             super::commit(tx).await?;
             return Ok(false);
