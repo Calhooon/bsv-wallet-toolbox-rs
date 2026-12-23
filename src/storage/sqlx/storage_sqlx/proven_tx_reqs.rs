@@ -1,4 +1,5 @@
 use super::super::proof_completion::CheckedProof;
+use super::super::request_words::{self, spellings};
 use super::list_outputs::{bind_all, push_page};
 use super::{
     commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, Row, StorageSqlx,
@@ -46,7 +47,11 @@ impl StorageSqlx {
 
         if let Some(ref statuses) = args.status {
             if !statuses.is_empty() {
-                let placeholders: Vec<&str> = statuses.iter().map(|_| "?").collect();
+                let placeholders: Vec<&str> = statuses
+                    .iter()
+                    .flat_map(|s| spellings(*s))
+                    .map(|_| "?")
+                    .collect();
                 sql.push_str(&format!(" AND status IN ({})", placeholders.join(",")));
             }
         }
@@ -75,8 +80,8 @@ impl StorageSqlx {
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
 
         if let Some(ref statuses) = args.status {
-            for status in statuses {
-                query = query.bind(format!("{:?}", status).to_lowercase());
+            for word in statuses.iter().flat_map(|s| spellings(*s)) {
+                query = query.bind(*word);
             }
         }
 
@@ -93,22 +98,14 @@ impl StorageSqlx {
 
         let mut reqs = Vec::new();
         for row in rows {
-            let status_str: String = row.get("status");
-            let status = match status_str.as_str() {
-                "pending" => ProvenTxReqStatus::Pending,
-                "inprogress" | "in_progress" => ProvenTxReqStatus::InProgress,
-                "completed" => ProvenTxReqStatus::Completed,
-                "failed" => ProvenTxReqStatus::Failed,
-                "notfound" | "not_found" => ProvenTxReqStatus::NotFound,
-                _ => ProvenTxReqStatus::Pending,
-            };
+            let word: String = row.get("status");
 
             let notified_val: i32 = row.get("notified");
 
             reqs.push(TableProvenTxReq {
                 proven_tx_req_id: row.get("proven_tx_req_id"),
                 txid: row.get("txid"),
-                status,
+                status: request_words::read(&word),
                 attempts: row.get("attempts"),
                 history: row.get("history"),
                 notified: notified_val != 0,
@@ -354,25 +351,7 @@ impl StorageSqlx {
         new_status: ProvenTxReqStatus,
     ) -> Result<()> {
         let now = chrono::Utc::now();
-        let status_str = match new_status {
-            ProvenTxReqStatus::Unmined => "unmined",
-            ProvenTxReqStatus::Completed => "completed",
-            ProvenTxReqStatus::Failed => "failed",
-            ProvenTxReqStatus::Invalid => "invalid",
-            ProvenTxReqStatus::Pending => "pending",
-            ProvenTxReqStatus::InProgress => "inProgress",
-            ProvenTxReqStatus::NotFound => "notFound",
-            ProvenTxReqStatus::Unsent => "unsent",
-            ProvenTxReqStatus::Sending => "sending",
-            ProvenTxReqStatus::Unknown => "unknown",
-            ProvenTxReqStatus::Callback => "callback",
-            ProvenTxReqStatus::Unconfirmed => "unconfirmed",
-            ProvenTxReqStatus::Unfail => "unfail",
-            ProvenTxReqStatus::NoSend => "nosend",
-            ProvenTxReqStatus::DoubleSpend => "doubleSpend",
-            ProvenTxReqStatus::NonFinal => "nonfinal",
-            ProvenTxReqStatus::Unprocessed => "unprocessed",
-        };
+        let status_str = request_words::stored(new_status);
 
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = ?, attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",

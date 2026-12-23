@@ -92,6 +92,7 @@ mod refuted_recovery;
 mod reorg_below_the_user_tests;
 #[cfg(test)]
 mod reorg_tests;
+mod request_words;
 #[cfg(test)]
 mod review_checked_tests;
 #[cfg(test)]
