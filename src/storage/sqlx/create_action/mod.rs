@@ -650,6 +650,7 @@ impl Door<'_> {
         };
         let built = assemble_input_beef(
             &mut tx,
+            Some(user_id),
             None,
             trackers,
             &extended_inputs,

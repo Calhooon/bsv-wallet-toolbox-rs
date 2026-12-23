@@ -101,7 +101,7 @@ use bsv_rs::wallet::{
 };
 
 use super::create_action::{
-    beef_bfs_walk, parse_input_txids, prune_beef_to_roots, rebuild_beef_for_broadcast,
+    beef_walk_for, parse_input_txids, prune_beef_to_roots, rebuild_beef_for_broadcast,
 };
 
 use super::migration_list::MIGRATIONS;

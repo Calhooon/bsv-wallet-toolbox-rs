@@ -3,7 +3,7 @@ use super::beef_graph::{
 };
 use super::beef_storage::get_tx_with_proof;
 use super::beef_verification::{read_once, ReadOnce};
-use super::beef_walk::beef_bfs_walk;
+use super::beef_walk::beef_walk_for;
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
@@ -14,8 +14,8 @@ use std::collections::HashSet;
 
 /// `trustSelf: 'known'`: a txid-only entry of the caller's `inputBEEF` that
 /// names a transaction this wallet's storage holds is the wallet's own
-/// evidence, so storage answers for it before `verify_valid` (ts-stack@edf6e03
-/// wallet-toolbox `src/storage/methods/createAction.ts:876`, `906-911`,
+/// evidence (`user`'s own row, or a proven one), so storage answers for it
+/// before `verify_valid` (ts-stack@edf6e03 wallet-toolbox `src/storage/methods/createAction.ts:876`, `906-911`,
 /// `923-963`; the bytes and the proof from storage, `996-1002`). bsv-rs 0.4.2
 /// reads a txid-only entry as valid only when the BEEF proves it; that is the
 /// rule for a stranger's BEEF at a door, not for the wallet's known inputs.
@@ -30,6 +30,7 @@ use std::collections::HashSet;
 /// ancestor, `996-1000` for an input).
 async fn resolve_known_txid_only_entries(
     conn: &mut SqliteConnection,
+    user: Option<i64>,
     user_beef: Beef,
     roots: &[String],
 ) -> Result<(Beef, Vec<String>)> {
@@ -44,7 +45,7 @@ async fn resolve_known_txid_only_entries(
     // live across one.
     let (kept, from_storage) = split_txid_only_entries(&user_beef, roots)?;
     for txid in &from_storage {
-        if get_tx_with_proof(&mut *conn, txid).await?.is_none() {
+        if get_tx_with_proof(&mut *conn, user, txid).await?.is_none() {
             return Err(Error::ValidationError(format!(
                 "inputBEEF: the txid-only entry {} is not known to this wallet: \
                  trustSelf 'known' vouches only for a transaction the wallet's \
@@ -110,7 +111,7 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
 /// 4. Finally trims known_txids to txid-only format to reduce BEEF size
 ///
 /// # Arguments
-/// * `storage` - The storage backend to query
+/// * `user` - Whose BEEF it is: `createAction`'s caller
 /// * `trackers` - the `AssemblyTrackers` the assembly's roots are read against
 /// * `extended_inputs` - User-provided inputs
 /// * `change_inputs` - Allocated change inputs from storage
@@ -135,6 +136,7 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn assemble_input_beef(
     conn: &mut SqliteConnection,
+    user: Option<i64>,
     writer: Option<&SqlitePool>,
     trackers: AssemblyTrackers<'_>,
     extended_inputs: &[ExtendedInput],
@@ -191,7 +193,8 @@ pub(super) async fn assemble_input_beef(
                         let roots: Vec<String> =
                             pending_txids.iter().map(|(t, _)| t.clone()).collect();
                         let (kept, from_storage) =
-                            resolve_known_txid_only_entries(&mut *conn, user_beef, &roots).await?;
+                            resolve_known_txid_only_entries(&mut *conn, user, user_beef, &roots)
+                                .await?;
                         user_beef = kept;
                         // The walk supplies each from storage; a root is
                         // already queued at depth 0.
@@ -230,8 +233,9 @@ pub(super) async fn assemble_input_beef(
 
     // Delegate the BFS ancestor walk to the shared core function. No
     // storage: the walk asks no provider and finds no tracker of its own.
-    beef_bfs_walk(
+    beef_walk_for(
         &mut *conn,
+        user,
         writer,
         &mut beef,
         &mut pending_txids,
@@ -342,6 +346,7 @@ pub(super) async fn build_input_beef(
     let (inputs, beef) = (extended_inputs, user_input_beef);
     assemble_input_beef(
         conn,
+        None,
         writer,
         trackers,
         inputs,
@@ -593,6 +598,7 @@ fn caller_hash(txid: &str) -> Option<Hash32> {
 /// `None` when the coin's BEEF is complete.
 pub(super) async fn change_coin_gap(
     conn: &mut SqliteConnection,
+    user: Option<i64>,
     writer: Option<&SqlitePool>,
     tracker: Option<&dyn ChainTracker>,
     txid: &str,
@@ -600,8 +606,9 @@ pub(super) async fn change_coin_gap(
     let mut beef = Beef::new();
     let mut pending = vec![(txid.to_string(), 0)];
     let mut processed = HashSet::new();
-    match beef_bfs_walk(
+    match beef_walk_for(
         &mut *conn,
+        user,
         writer,
         &mut beef,
         &mut pending,

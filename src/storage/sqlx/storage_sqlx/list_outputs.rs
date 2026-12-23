@@ -1,5 +1,5 @@
 use super::{
-    beef_bfs_walk, prune_beef_to_roots, AuthId, Beef, HashSet, ListOutputsArgs, ListOutputsResult,
+    beef_walk_for, prune_beef_to_roots, AuthId, Beef, HashSet, ListOutputsArgs, ListOutputsResult,
     Paged, Result, Row, StorageSqlx,
 };
 use crate::storage::sqlx::internalize_action::{
@@ -360,8 +360,9 @@ impl StorageSqlx {
 
             let mut conn = self.reader.acquire().await?;
 
-            beef_bfs_walk(
+            beef_walk_for(
                 &mut conn,
+                Some(user_id),
                 Some(self.writer()),
                 &mut beef_struct,
                 &mut pending_txids,

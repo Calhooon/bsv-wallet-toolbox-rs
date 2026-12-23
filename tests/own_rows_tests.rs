@@ -646,3 +646,87 @@ async fn sending_a_stored_action_never_takes_a_shared_request_back() {
         }
     }
 }
+
+// --- createAction ----------------------------------------------------------
+
+/// `trustSelf: "known"` vouches for the caller's own transactions and for
+/// proven ones: a txid only another user holds unsent answers as one the
+/// store does not hold.
+#[tokio::test]
+async fn a_known_txid_is_one_the_caller_holds_or_a_proven_one() {
+    let known = || {
+        Some(CreateActionOptions {
+            trust_self: Some(TrustSelf::Known),
+            ..Default::default()
+        })
+    };
+    let input = |txid: &str| {
+        Some(vec![CreateActionInput {
+            outpoint: Outpoint::from_string(&format!("{txid}.0")).unwrap(),
+            input_description: "an input".into(),
+            unlocking_script: None,
+            unlocking_script_length: Some(107),
+            sequence_number: None,
+        }])
+    };
+    // An output `OP_NOP`, spent by `OP_1`.
+    let open = |source: &str, sats| {
+        let lock = vec![(sats, vec![0x61])];
+        signed(&[(source.to_string(), 0)], &lock, 0x51)
+    };
+    let child_naming = |parent: &str| {
+        let child = open(parent, 20_000);
+        let mut beef = Beef::new();
+        beef.merge_raw_tx(child.1.clone(), None).unwrap();
+        let bare = beef.to_binary().unwrap();
+        beef.merge_txid_only(bsv_rs::Txid::from_hex(parent).unwrap());
+        (child, beef.to_binary().unwrap(), bare)
+    };
+    let holds = |bytes: &[u8], t: &Tx| bytes.windows(t.1.len()).any(|w| w == t.1);
+
+    // The other user's unsent transaction, named two ways.
+    let f = Fixture::new().await;
+    let tracker = || std::sync::Arc::new(MockChainTracker::always_valid(900_100));
+    f.store.set_chain_tracker(tracker()).await;
+    let kept = open(&f.coin_b.0, 50_000);
+    let theirs = f.tx(f.b, &kept, "nosend", "b-kept", true).await;
+    f.req(&kept, "nosend", &[theirs], 0).await;
+    let nowhere = open(&hex::encode([0x53; 32]), 50_000);
+    // The tracker's answers are the store's record, no user's row.
+    let users_rows = |mut rows: Rows| {
+        rows.retain(|(table, _), _| table != "proof_root_checks");
+        rows
+    };
+    let before = users_rows(f.rows().await);
+    let mut answers = Vec::new();
+    for parent in [&kept.0, &nowhere.0] {
+        let (child, named, bare) = child_naming(parent);
+        for beef in [named, bare] {
+            let args = create(input(&child.0), Some(beef), known());
+            let refused = f.store.create_action(&f.auth_a(), args).await;
+            let text = refused.map(|made| holds(&made.input_beef.unwrap(), &kept));
+            let text = text
+                .expect_err("answered; the other user's bytes in it")
+                .to_string();
+            let text = text.split("; roots").next().unwrap();
+            answers.push(text.replace(parent, "P"));
+        }
+    }
+    assert_eq!(answers[..2], answers[2..], "the same as an unknown txid");
+    assert_eq!(users_rows(f.rows().await), before);
+
+    // The caller's own, and a proven one.
+    let f = Fixture::new().await;
+    f.store.set_chain_tracker(tracker()).await;
+    let own = open(&f.coin_a.0, 50_000);
+    let id = f.tx(f.a, &own, "unproven", "a-made", true).await;
+    f.req(&own, "unmined", &[id], 0).await;
+    let mined = open(&f.coin_b.0, 50_000);
+    f.proven(&mined, 900_002).await;
+    for parent in [&own, &mined] {
+        let (child, named, _) = child_naming(&parent.0);
+        let args = create(input(&child.0), Some(named), known());
+        let made = f.store.create_action(&f.auth_a(), args).await.unwrap();
+        assert!(holds(&made.input_beef.unwrap(), parent));
+    }
+}

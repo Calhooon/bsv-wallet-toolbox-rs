@@ -39,7 +39,7 @@ impl PreparedReviews {
             .await?;
             if let Some(txid) = competing {
                 if let Entry::Vacant(entry) = prepared.entry(txid.clone()) {
-                    let beef = build_competing_beef(&mut conn, &txid).await;
+                    let beef = build_competing_beef(&mut conn, user_id, &txid).await;
                     entry.insert(beef);
                 }
             }
@@ -76,7 +76,11 @@ impl PreparedReviews {
 // INVALID_PARAMETER, StorageProvider.ts:1239); for an unstored competitor it
 // asks services before that fallback. Create asks no provider, so both
 // answer txid-only here.
-async fn build_competing_beef(conn: &mut SqliteConnection, root: &str) -> Result<Vec<u8>> {
+async fn build_competing_beef(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    root: &str,
+) -> Result<Vec<u8>> {
     let mut beef = Beef::new();
     let mut pending = vec![root.to_owned()];
     let mut visited = HashSet::new();
@@ -85,7 +89,7 @@ async fn build_competing_beef(conn: &mut SqliteConnection, root: &str) -> Result
             continue;
         }
         if beef.find_txid_text(&txid).is_none_or(BeefTx::is_txid_only) {
-            let Some(fragment) = stored_fragment(conn, &txid).await? else {
+            let Some(fragment) = stored_fragment(conn, user_id, &txid).await? else {
                 return txid_only(root);
             };
             merge_beef_linked(&mut beef, &fragment)?;
@@ -117,10 +121,15 @@ fn txid_only(txid: &str) -> Result<Vec<u8>> {
     Ok(beef.to_binary()?)
 }
 
-async fn stored_fragment(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Beef>> {
+async fn stored_fragment(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    txid: &str,
+) -> Result<Option<Beef>> {
     // The sources of getProvenOrRawTx (StorageKnex.ts:189-210), as the port's
     // get_proven_or_raw_tx reads them: proven_txs, else a request in the six
-    // served statuses. transactions.raw_tx is not read (#351).
+    // served statuses that this user has a row of. transactions.raw_tx is
+    // not read (#351).
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT raw_tx, input_beef, merkle_path FROM (
            SELECT raw_tx, NULL AS input_beef, merkle_path, 0 AS priority
@@ -128,10 +137,13 @@ async fn stored_fragment(conn: &mut SqliteConnection, txid: &str) -> Result<Opti
            UNION ALL
            SELECT raw_tx, input_beef, NULL, 1 FROM proven_tx_reqs WHERE txid = ?
              AND status IN ({RAW_TX_REQ_STATUSES})
+             AND EXISTS (SELECT 1 FROM transactions t
+                         WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?)
          ) WHERE raw_tx IS NOT NULL ORDER BY priority LIMIT 1"
     )))
     .bind(txid)
     .bind(txid)
+    .bind(user_id)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(row) = row else {

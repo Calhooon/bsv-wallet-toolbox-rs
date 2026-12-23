@@ -591,6 +591,7 @@ impl Door<'_> {
             };
             let built = assemble_input_beef(
                 &mut conn,
+                Some(self.user_id),
                 Some(self.storage.writer()),
                 trackers,
                 &extended_inputs,
@@ -617,6 +618,7 @@ impl Door<'_> {
             for coin in &change_result.allocated_change_inputs {
                 if let Some(missing) = change_coin_gap(
                     &mut conn,
+                    Some(self.user_id),
                     Some(self.storage.writer()),
                     caller.or(own),
                     &coin.txid,

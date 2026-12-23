@@ -135,7 +135,10 @@ pub(in crate::storage::sqlx) fn read_var_int_for_beef(
 /// which contains all ancestor transactions needed for SPV validation.
 ///
 /// # Arguments
-/// * `storage` - The storage backend to query
+/// * `user` - Whose answer the bytes are for: 1 is anyone's, 2 is read only
+///   from that user's own rows, and 3 only where that user has a row of the
+///   txid. `None` for the store's own work, which answers no user (a post, a
+///   proof ask, a verdict).
 /// * `txid` - The transaction ID (hex string)
 ///
 /// A transaction this wallet holds as `failed` with no proof is refused
@@ -150,6 +153,7 @@ pub(in crate::storage::sqlx) fn read_var_int_for_beef(
 /// * `Err(Error::FailedAncestor)` - If the transaction is `failed` here
 pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     conn: &mut SqliteConnection,
+    user: Option<i64>,
     txid: &str,
 ) -> Result<Option<BeefTxData>> {
     // First try proven_txs table - these have merkle proofs
@@ -188,12 +192,13 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
         r#"
         SELECT raw_tx, input_beef, status
         FROM transactions
-        WHERE txid = ?
+        WHERE txid = ?1 AND (?2 IS NULL OR user_id = ?2)
         ORDER BY status = 'failed'
         LIMIT 1
         "#,
     )
     .bind(txid)
+    .bind(user)
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -252,10 +257,12 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
         r#"
         SELECT raw_tx, input_beef
         FROM proven_tx_reqs
-        WHERE txid = ?
+        WHERE txid = ?1
+          AND (?2 IS NULL OR EXISTS (SELECT 1 FROM transactions WHERE txid = ?1 AND user_id = ?2))
         "#,
     )
     .bind(txid)
+    .bind(user)
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -321,7 +328,7 @@ async fn reads_failed(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
 /// merged directly during BEEF construction.
 ///
 /// # Arguments
-/// * `storage` - The storage backend to query
+/// * `user` - Whose answer it is for, as [`get_tx_with_proof`] reads it
 /// * `txid` - The transaction ID (hex string)
 ///
 /// # Returns
@@ -329,6 +336,7 @@ async fn reads_failed(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
 /// * `Ok(None)` - If no stored BEEF found
 pub(in crate::storage::sqlx) async fn get_stored_beef(
     conn: &mut SqliteConnection,
+    user: Option<i64>,
     txid: &str,
 ) -> Result<Option<Beef>> {
     // Try transactions table first
@@ -336,10 +344,11 @@ pub(in crate::storage::sqlx) async fn get_stored_beef(
         r#"
         SELECT input_beef
         FROM transactions
-        WHERE txid = ?
+        WHERE txid = ?1 AND (?2 IS NULL OR user_id = ?2)
         "#,
     )
     .bind(txid)
+    .bind(user)
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -357,10 +366,12 @@ pub(in crate::storage::sqlx) async fn get_stored_beef(
         r#"
         SELECT input_beef
         FROM proven_tx_reqs
-        WHERE txid = ?
+        WHERE txid = ?1
+          AND (?2 IS NULL OR EXISTS (SELECT 1 FROM transactions WHERE txid = ?1 AND user_id = ?2))
         "#,
     )
     .bind(txid)
+    .bind(user)
     .fetch_optional(&mut *conn)
     .await?;
 

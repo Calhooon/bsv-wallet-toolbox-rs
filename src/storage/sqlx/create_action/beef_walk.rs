@@ -69,17 +69,22 @@ pub(in crate::storage::sqlx) async fn stored_bump_refuted(
 /// to its transaction.
 async fn ask_for_the_waiting(
     conn: &mut SqliteConnection,
+    user: Option<i64>,
     roots: &[(String, usize)],
     storage: &StorageSqlx,
     asks: &mut WalkAsks,
 ) {
-    let mut waiting = waiting_ancestors(conn, roots, storage).await.into_iter();
+    let mut waiting = waiting_ancestors(conn, user, roots, storage)
+        .await
+        .into_iter();
     while let (true, Some(txid)) = (asks.any_left(), waiting.next()) {
         let turn = asks.next();
         let proof = fetch_held_ancestors_proof(storage, &txid, turn).await;
         if proof.is_some() {
             // The walk now ends there: what lies behind it is not needed.
-            waiting = waiting_ancestors(conn, roots, storage).await.into_iter();
+            waiting = waiting_ancestors(conn, user, roots, storage)
+                .await
+                .into_iter();
         }
     }
 }
@@ -90,6 +95,7 @@ async fn ask_for_the_waiting(
 /// read is passed over: the walk comes to it and answers for it.
 async fn waiting_ancestors(
     conn: &mut SqliteConnection,
+    user: Option<i64>,
     roots: &[(String, usize)],
     storage: &StorageSqlx,
 ) -> Vec<String> {
@@ -101,7 +107,7 @@ async fn waiting_ancestors(
         if !seen.insert(txid.clone()) {
             continue;
         }
-        if let Ok(Some(data)) = get_tx_with_proof(&mut *conn, &txid).await {
+        if let Ok(Some(data)) = get_tx_with_proof(&mut *conn, user, &txid).await {
             if data.merkle_path.is_none() {
                 sought.remove(&txid);
                 next.extend(parse_input_txids(&data.raw_tx).unwrap_or_default());
@@ -112,6 +118,7 @@ async fn waiting_ancestors(
     waiting
 }
 
+/// The walk of a BEEF the store posts, for no user: every stored byte serves.
 pub(in crate::storage::sqlx) async fn beef_bfs_walk(
     conn: &mut SqliteConnection,
     writer: Option<&SqlitePool>,
@@ -121,9 +128,36 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
     storage: Option<&StorageSqlx>,
     chain_tracker: Option<&dyn ChainTracker>,
 ) -> Result<()> {
+    beef_walk_for(
+        conn,
+        None,
+        writer,
+        beef,
+        pending_txids,
+        processed_txids,
+        storage,
+        chain_tracker,
+    )
+    .await
+}
+
+/// [`beef_bfs_walk`] of a BEEF answered to `user`: a transaction with no
+/// stored proof is read only where that user holds it
+/// ([`get_tx_with_proof`]).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::storage::sqlx) async fn beef_walk_for(
+    conn: &mut SqliteConnection,
+    user: Option<i64>,
+    writer: Option<&SqlitePool>,
+    beef: &mut Beef,
+    pending_txids: &mut Vec<(String, usize)>,
+    processed_txids: &mut HashSet<String>,
+    storage: Option<&StorageSqlx>,
+    chain_tracker: Option<&dyn ChainTracker>,
+) -> Result<()> {
     let mut proof_asks = WalkAsks::new();
     if let Some(storage) = storage {
-        ask_for_the_waiting(conn, pending_txids, storage, &mut proof_asks).await;
+        ask_for_the_waiting(conn, user, pending_txids, storage, &mut proof_asks).await;
     }
     // The tracker for the one-time check of a stored proof that was never
     // checked (P0-1): the caller's, else the storage's own, so the broadcast
@@ -176,7 +210,7 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
             let linked_already = existing.as_ref().is_some_and(|(linked, _)| *linked);
             let raw = match existing {
                 Some((_, raw)) => raw,
-                None => get_tx_with_proof(&mut *conn, &txid)
+                None => get_tx_with_proof(&mut *conn, user, &txid)
                     .await?
                     .map(|data| data.raw_tx),
             };
@@ -200,7 +234,7 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
         // TS/Go pattern: if a tx has a merkle proof, add tx + BUMP and STOP.
         // Do NOT merge stored input_beef for proven txs — the BUMP terminates
         // the chain and ancestors are irrelevant.
-        let mut tx_data_opt = get_tx_with_proof(&mut *conn, &txid).await?;
+        let mut tx_data_opt = get_tx_with_proof(&mut *conn, user, &txid).await?;
 
         // We hold the ancestor but not its proof. Ask the chain for the merkle
         // path once and record it: a BUMP terminates the walk here instead of
@@ -232,7 +266,7 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
             .unwrap_or(false);
 
         if !has_proof {
-            if let Some(mut stored_beef) = get_stored_beef(&mut *conn, &txid).await? {
+            if let Some(mut stored_beef) = get_stored_beef(&mut *conn, user, &txid).await? {
                 compact_stored_beef(&mut *conn, writer, &mut stored_beef, read_check_tracker)
                     .await?;
 

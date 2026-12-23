@@ -103,7 +103,7 @@ pub(in crate::storage::sqlx) async fn judge_own_tx(
         (sources, stored)
     };
     for txid in stored {
-        match get_tx_with_proof(&mut *conn, &txid).await {
+        match get_tx_with_proof(&mut *conn, None, &txid).await {
             Ok(Some(found)) => {
                 let proven_height = match found.merkle_path {
                     Some(path) => Some(u64::from(MerklePath::from_binary(&path)?.block_height)),
