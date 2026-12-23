@@ -14,16 +14,19 @@ mod common;
 use std::sync::Arc;
 
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::transaction::Transaction;
+use bsv_rs::transaction::{ChainTracker, Transaction};
 use bsv_rs::wallet::{
     CreateActionArgs, CreateActionInput, CreateActionOptions, CreateActionOutput, Outpoint,
     WalletInterface,
 };
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::{GetBeefResult, UtxoVerdict};
 use bsv_wallet_toolbox_rs::storage::PurgeParams;
 use bsv_wallet_toolbox_rs::{
-    AuthId, GetStatusForTxidsResult, MonitorStorage, StorageSqlx, TxStatusDetail, Wallet,
-    WalletStorageManager, WalletStorageProvider, WalletStorageWriter,
+    AuthId, BlockHeader, FiatCurrency, GetMerklePathResult, GetRawTxResult,
+    GetStatusForTxidsResult, GetUtxoStatusOutputFormat, GetUtxoStatusResult, MonitorStorage,
+    NLockTimeInput, PostBeefResult, Result as ToolboxResult, StorageSqlx, TxStatusDetail, Wallet,
+    WalletServices, WalletStorageManager, WalletStorageProvider, WalletStorageWriter,
 };
 
 use common::{other_lock, paying_derived, payment, wallet_on_manager};
@@ -168,15 +171,11 @@ async fn fail(s: &StorageSqlx, txid: &str) {
     }
 }
 
-/// The unfail task on `s` where the chain answers `txid` mined and every
-/// output unspent.
-async fn unfail(s: &StorageSqlx, txid: &str) {
-    unfail_answering(s, txid, MockResponse::Success(true)).await;
-}
-
-/// As [`unfail`], the provider's word on every output `unspent`.
-async fn unfail_answering(s: &StorageSqlx, txid: &str, unspent: MockResponse<bool>) {
-    let services = MockWalletServices::builder()
+/// Services that answer `txid` mined and every output `unspent`, a negative
+/// answer a proven spend where `proven`, else a hint.
+fn mined(txid: &str, unspent: MockResponse<bool>, proven: bool) -> MockWalletServices {
+    MockWalletServices::builder()
+        .spends_are_proven(proven)
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
             name: "mock".to_string(),
             status: "success".to_string(),
@@ -190,7 +189,22 @@ async fn unfail_answering(s: &StorageSqlx, txid: &str, unspent: MockResponse<boo
         }))
         .is_utxo_response(unspent)
         .post_beef_success()
-        .build();
+        .build()
+}
+
+/// The unfail task on `s` where the chain answers `txid` mined and every
+/// output unspent.
+async fn unfail(s: &StorageSqlx, txid: &str) {
+    unfail_answering(s, txid, MockResponse::Success(true)).await;
+}
+
+/// As [`unfail`], the provider's word on every output `unspent`.
+async fn unfail_answering(s: &StorageSqlx, txid: &str, unspent: MockResponse<bool>) {
+    unfail_with(s, txid, mined(txid, unspent, false)).await;
+}
+
+/// As [`unfail`], the chain answering as `services` do.
+async fn unfail_with(s: &StorageSqlx, txid: &str, services: MockWalletServices) {
     WalletStorageProvider::set_services(s, Arc::new(services));
     s.un_fail().await.expect("the unfail task");
     let status: String = ::sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
@@ -487,16 +501,18 @@ async fn an_output_withheld_for_an_unread_row_is_tried_again() {
 /// The transaction failed with its inputs released, its own outputs closed
 /// and no spender on any row; the network holds it. In the task's write its
 /// own outputs stay closed: each opens only on a provider's unspent word,
-/// and a spent word, a hint or no answer opens none.
+/// and a proven spend, a hint or no answer opens none. The records of the
+/// two outputs go on an unspent word or a proven spend, and stay on a hint
+/// or no answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_output_no_provider_answers_unspent_is_not_opened() {
-    for (word, expected) in [
-        (MockResponse::Success(true), "spendable=1 spent_by=None"),
-        (MockResponse::Success(false), "spendable=0 spent_by=None"),
-        (
-            MockResponse::Error(MockErrorKind::ServiceError, "no answer".to_string()),
-            "spendable=0 spent_by=None",
-        ),
+    let (open, closed) = ("spendable=1 spent_by=None", "spendable=0 spent_by=None");
+    let no_answer = MockResponse::Error(MockErrorKind::ServiceError, "no answer".to_string());
+    for (word, proven, expected, records) in [
+        (MockResponse::Success(true), false, open, 0),
+        (MockResponse::Success(false), true, closed, 0),
+        (MockResponse::Success(false), false, closed, 2),
+        (no_answer, false, closed, 2),
     ] {
         let root = PrivateKey::random();
         let s = store(A, &root.public_key().to_hex()).await;
@@ -512,8 +528,10 @@ async fn an_output_no_provider_answers_unspent_is_not_opened() {
         .unwrap();
 
         fail(&s, &one_txid).await;
-        unfail_answering(&s, &one_txid, word.clone()).await;
-        assert_eq!(row(&s, &change).await, expected, "{word:?}");
+        let services = mined(&one_txid, word.clone(), proven);
+        unfail_with(&s, &one_txid, services).await;
+        assert_eq!(row(&s, &change).await, expected, "{word:?} {proven}");
+        assert_eq!(withheld(&s).await.len(), records, "{word:?} {proven}");
     }
 }
 
@@ -707,4 +725,228 @@ async fn an_own_row_made_before_the_outputs_row_withholds_it_at_the_unfail_reope
         Ok(spends) => assert!(!spends.contains(&format!("{t_txid}.0")), "{spends:?}"),
         Err(e) => assert!(e.contains("Insufficient funds"), "{e}"),
     }
+}
+
+/// What happens while the task asks a provider of its first output, after
+/// the recovery's write.
+enum WhileAsked {
+    /// Another connection takes the write lock of the file and keeps it in
+    /// `held` until the test lets it go.
+    TheFileIsLocked {
+        path: String,
+        held: tokio::sync::Mutex<Option<::sqlx::SqliteConnection>>,
+    },
+    /// The answer never comes: `asked` is told, and the call waits for good.
+    NoAnswerComes { asked: tokio::sync::Notify },
+}
+
+/// `inner`'s answers, with [`WhileAsked`] at an ask about an output.
+struct Interrupted {
+    inner: MockWalletServices,
+    while_asked: WhileAsked,
+}
+
+#[async_trait::async_trait]
+impl WalletServices for Interrupted {
+    async fn is_utxo(&self, txid: &str, vout: u32, script: &[u8]) -> UtxoVerdict {
+        match &self.while_asked {
+            WhileAsked::TheFileIsLocked { path, held } => {
+                use ::sqlx::Connection;
+                let mut held = held.lock().await;
+                if held.is_none() {
+                    let mut other = ::sqlx::SqliteConnection::connect(&format!("sqlite:{path}"))
+                        .await
+                        .unwrap();
+                    ::sqlx::query("BEGIN IMMEDIATE")
+                        .execute(&mut other)
+                        .await
+                        .unwrap();
+                    *held = Some(other);
+                }
+            }
+            WhileAsked::NoAnswerComes { asked } => {
+                asked.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+        self.inner.is_utxo(txid, vout, script).await
+    }
+    async fn get_chain_tracker(&self) -> ToolboxResult<&dyn ChainTracker> {
+        self.inner.get_chain_tracker().await
+    }
+    async fn get_height(&self) -> ToolboxResult<u32> {
+        self.inner.get_height().await
+    }
+    async fn get_header_for_height(&self, height: u32) -> ToolboxResult<Vec<u8>> {
+        self.inner.get_header_for_height(height).await
+    }
+    async fn hash_to_header(&self, hash: &str) -> ToolboxResult<BlockHeader> {
+        self.inner.hash_to_header(hash).await
+    }
+    async fn get_raw_tx(&self, txid: &str, use_next: bool) -> ToolboxResult<GetRawTxResult> {
+        self.inner.get_raw_tx(txid, use_next).await
+    }
+    async fn get_merkle_path(
+        &self,
+        txid: &str,
+        use_next: bool,
+    ) -> ToolboxResult<GetMerklePathResult> {
+        self.inner.get_merkle_path(txid, use_next).await
+    }
+    async fn post_beef(&self, beef: &[u8], txids: &[String]) -> ToolboxResult<Vec<PostBeefResult>> {
+        self.inner.post_beef(beef, txids).await
+    }
+    async fn get_utxo_status(
+        &self,
+        output: &str,
+        format: Option<GetUtxoStatusOutputFormat>,
+        outpoint: Option<&str>,
+        use_next: bool,
+    ) -> ToolboxResult<GetUtxoStatusResult> {
+        self.inner
+            .get_utxo_status(output, format, outpoint, use_next)
+            .await
+    }
+    async fn get_status_for_txids(
+        &self,
+        txids: &[String],
+        use_next: bool,
+    ) -> ToolboxResult<GetStatusForTxidsResult> {
+        self.inner.get_status_for_txids(txids, use_next).await
+    }
+    async fn get_bsv_exchange_rate(&self) -> ToolboxResult<f64> {
+        self.inner.get_bsv_exchange_rate().await
+    }
+    async fn get_fiat_exchange_rate(
+        &self,
+        currency: FiatCurrency,
+        base: Option<FiatCurrency>,
+    ) -> ToolboxResult<f64> {
+        self.inner.get_fiat_exchange_rate(currency, base).await
+    }
+    fn hash_output_script(&self, script: &[u8]) -> String {
+        self.inner.hash_output_script(script)
+    }
+    async fn n_lock_time_is_final(&self, n_lock_time: u32) -> ToolboxResult<bool> {
+        self.inner.n_lock_time_is_final(n_lock_time).await
+    }
+    async fn n_lock_time_is_final_for_tx(&self, input: NLockTimeInput) -> ToolboxResult<bool> {
+        self.inner.n_lock_time_is_final_for_tx(input).await
+    }
+    async fn get_beef(&self, txid: &str, known: &[String]) -> ToolboxResult<GetBeefResult> {
+        self.inner.get_beef(txid, known).await
+    }
+}
+
+/// Action one failed with its outputs closed and its inputs released, on a
+/// store in a file: `(store, action one's txid, its change, the folder)`.
+async fn failed_action_in_a_file() -> (Arc<StorageSqlx>, String, String, tempfile::TempDir) {
+    let root = PrivateKey::random();
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(StorageSqlx::open(&file_in(&dir)).await.unwrap());
+    s.migrate("unfail-reopen", A).await.unwrap();
+    s.make_available().await.unwrap();
+    s.find_or_insert_user(&root.public_key().to_hex())
+        .await
+        .unwrap();
+    let wallet = wallet_on(&root, &s).await;
+    let (one_txid, change) = change_held_not_spendable(&wallet, &root, &s).await;
+    ::sqlx::query(
+        "UPDATE outputs SET spendable = 1, spent_by = NULL WHERE spent_by = \
+         (SELECT transaction_id FROM transactions WHERE txid = ?)",
+    )
+    .bind(&one_txid)
+    .execute(s.writer())
+    .await
+    .unwrap();
+    fail(&s, &one_txid).await;
+    (s, one_txid, change, dir)
+}
+
+fn file_in(dir: &tempfile::TempDir) -> String {
+    dir.path().join("wallet.db").to_str().unwrap().to_string()
+}
+
+/// After a pass that recovered `one_txid` and opened nothing: the change is
+/// closed with both outputs of the action recorded; the next pass, answered
+/// unspent, opens it and drops the records.
+async fn withheld_then_opened(s: &StorageSqlx, one_txid: &str, change: &str) {
+    let status: String = ::sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+        .bind(one_txid)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "unproven", "the first pass recovered it");
+    let first = row(s, change).await;
+    let recorded = withheld(s).await;
+    unfail(s, one_txid).await;
+    let second = row(s, change).await;
+    let left = withheld(s).await;
+    println!("WITNESS {change}: pass one {first} {recorded:?}; pass two {second} {left:?}");
+    assert_eq!(first, "spendable=0 spent_by=None");
+    assert_eq!(second, "spendable=1 spent_by=None");
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A provider answers unspent while another connection holds the write
+/// lock: the opening answers busy, and the next pass opens the output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_whose_opening_met_a_busy_store_is_opened_by_the_next_pass() {
+    let (s, one_txid, change, dir) = failed_action_in_a_file().await;
+    let services = Arc::new(Interrupted {
+        inner: mined(&one_txid, MockResponse::Success(true), false),
+        while_asked: WhileAsked::TheFileIsLocked {
+            path: file_in(&dir),
+            held: Default::default(),
+        },
+    });
+    WalletStorageProvider::set_services(&*s, services.clone());
+    let pass = s.un_fail().await.map_err(|e| e.to_string());
+    assert!(
+        pass.as_ref().is_err_and(|e| e.contains("Store busy")),
+        "{pass:?}"
+    );
+    let WhileAsked::TheFileIsLocked { held, .. } = &services.while_asked else {
+        unreachable!()
+    };
+    let mut other = held.lock().await.take().expect("the lock was held");
+    ::sqlx::query("ROLLBACK").execute(&mut other).await.unwrap();
+    withheld_then_opened(&s, &one_txid, &change).await;
+}
+
+/// No provider answers in the pass that recovers the transaction: the next
+/// pass that is answered unspent opens the output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_no_provider_answered_for_is_opened_by_a_later_pass() {
+    let (s, one_txid, change, _dir) = failed_action_in_a_file().await;
+    let down = MockResponse::Error(MockErrorKind::ServiceError, "no answer".to_string());
+    unfail_answering(&s, &one_txid, down).await;
+    withheld_then_opened(&s, &one_txid, &change).await;
+}
+
+/// The task is dropped after the recovery's write, before any output is
+/// opened, as a process that stops there: a pass over the file opened again
+/// opens the output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_the_task_stopped_before_opening_is_opened_by_a_fresh_pass() {
+    let (s, one_txid, change, dir) = failed_action_in_a_file().await;
+    let services = Arc::new(Interrupted {
+        inner: mined(&one_txid, MockResponse::Success(true), false),
+        while_asked: WhileAsked::NoAnswerComes {
+            asked: Default::default(),
+        },
+    });
+    WalletStorageProvider::set_services(&*s, services.clone());
+    let WhileAsked::NoAnswerComes { asked } = &services.while_asked else {
+        unreachable!()
+    };
+    tokio::select! {
+        done = s.un_fail() => panic!("the pass ended: {done:?}"),
+        _ = asked.notified() => {}
+    }
+    drop(s);
+    let s = StorageSqlx::open(&file_in(&dir)).await.unwrap();
+    s.make_available().await.unwrap();
+    withheld_then_opened(&s, &one_txid, &change).await;
 }

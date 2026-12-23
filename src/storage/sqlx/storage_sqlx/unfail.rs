@@ -2,14 +2,20 @@ use super::{
     FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, UtxoVerdict, WalletServices,
     WalletStorageReader,
 };
+use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::storage::sqlx::stored_spenders::{
-    drop_withheld, mark_of, parse_withheld, record_withheld, renew_withheld,
-    stored_spenders_of_output, withheld_to_try,
+    drop_withheld, mark_of, parse_withheld, record_withheld_of, renew_withheld,
+    stored_spenders_of_output, withheld_of, withheld_to_try,
 };
 
 /// How long a broadcast-memory row counts as another source holding a
 /// transaction one broadcaster refused (Calgooon/zanaadu-v2#357).
 const MEMORY_EVIDENCE_MAX_AGE_SECS: i64 = 2 * 60 * 60;
+
+/// The pause between two withheld outputs' asks: an ask about an unspent
+/// output is two WhatsOnChain requests (its unspent set, the outpoint's
+/// spender), so two lookup paces keep them under its three a second.
+const WITHHELD_ASK_PACE: std::time::Duration = STRANGER_SPEND_LOOKUP_PACE.saturating_mul(2);
 
 /// What the unfail task's reopen of an output did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +24,7 @@ enum Reopen {
     Reopened,
     /// Withheld: the store holds a spender, or the row moved under the write.
     SpenderHeld,
-    /// Withheld only for an unread row that could hide a spender, or for
+    /// Withheld for an unread row that could hide a spender, or for
     /// transactions that moved under the search twice: tried again later.
     Unread,
 }
@@ -122,9 +128,10 @@ impl StorageSqlx {
     /// Restore a false-failed transaction whose chain evidence says it is
     /// known/mined: req → 'unmined' (attempts 0, so
     /// `synchronize_transaction_statuses` re-polls it and completes it with
-    /// a proof), tx → 'unproven', each created output opened only when a
-    /// provider answers it unspent and nothing this store holds spends it, and the tx's consumed inputs
-    /// re-marked spent (they were released when the tx was wrongly failed).
+    /// a proof), tx → 'unproven', the tx's consumed inputs re-marked spent
+    /// (they were released when the tx was wrongly failed), and each created
+    /// output left closed recorded as withheld, all in one write; then the
+    /// recorded outputs are tried (`try_withheld_outputs`).
     /// Shared by the Phase A canary and Phase B explicit-'unfail' requests.
     async fn recover_false_failed_req(
         &self,
@@ -163,87 +170,23 @@ impl StorageSqlx {
         .bind(req_id)
         .execute(&mut *tx)
         .await?;
+        // Every output this write leaves closed with no spender on its row
+        // is recorded in it, so a pass that ends here (the store busy, no
+        // provider answering, the process stopped) leaves the question to
+        // the next one. A row the take left `failed` (evidence on record
+        // against it, `abort_recovery`) keeps its outputs closed, unrecorded.
+        record_withheld_of(&mut tx, txid, now).await?;
         super::commit(tx).await?;
 
-        // Restore outputs of this transaction, but validate each against
-        // chain to avoid creating ghost UTXOs (outputs already spent
-        // on-chain). A provider's unspent is a word about the chain it
-        // sees, not about a spend this wallet made that is not mined or not
-        // yet seen there: an output is reopened only when (a) a provider
-        // answers it unspent, (b) its row records no spender and (c) no
-        // transaction this store holds that is not failed spends it by its
-        // bytes, and none that could hide a spender is unread
-        // (`reopen_output_if_unspent_here`). One withheld only for an unread
-        // row is recorded and tried again at a later pass
-        // (`retry_withheld_outputs`). A row the take left `failed` (evidence
-        // on record against it, `abort_recovery`) keeps its outputs closed.
-        let output_rows = sqlx::query(
-            "SELECT o.output_id, o.vout, o.locking_script, o.spent_by FROM outputs o \
-             JOIN transactions t ON t.transaction_id = o.transaction_id \
-             WHERE o.txid = ? AND o.spendable = 0 AND t.status <> 'failed'",
-        )
-        .bind(txid)
-        .fetch_all(self.pool())
-        .await?;
-
-        let mut restored = 0u32;
-        for row in &output_rows {
-            let output_id: i64 = row.get("output_id");
-            let vout: i32 = row.get("vout");
-            let locking_script: Option<Vec<u8>> = row.get("locking_script");
-            let spent_by: Option<i64> = row.get("spent_by");
-            if let Some(spender) = spent_by {
-                tracing::debug!(
-                    "un_fail: output {}:{} records spender {}, left unspendable",
-                    txid,
-                    vout,
-                    spender
-                );
-                continue;
-            }
-            let script = locking_script.as_deref().unwrap_or(&[]);
-            match services.is_utxo(txid, vout as u32, script).await {
-                UtxoVerdict::UnspentHint => {
-                    match self
-                        .reopen_output_if_unspent_here(output_id, txid, vout as u32, now)
-                        .await?
-                    {
-                        Reopen::Reopened => restored += 1,
-                        Reopen::SpenderHeld => {}
-                        Reopen::Unread => {
-                            record_withheld(
-                                &mut *self.writer_conn().await?,
-                                output_id,
-                                txid,
-                                vout as u32,
-                                now,
-                            )
-                            .await?;
-                        }
-                    }
-                }
-                UtxoVerdict::Spent | UtxoVerdict::SpentHint => {
-                    tracing::debug!(
-                        "un_fail: output {}:{} is in no unspent set, skipping",
-                        txid,
-                        vout
-                    );
-                }
-                UtxoVerdict::Unknown => {
-                    tracing::warn!(
-                        "un_fail: output {}:{} could not be looked up (not a spend); left unspendable",
-                        txid,
-                        vout
-                    );
-                }
-            }
-        }
-
+        let withheld = withheld_of(self.pool(), txid).await?;
+        let opened = self
+            .try_withheld_outputs(services.as_ref(), &withheld, now)
+            .await?;
         tracing::info!(
             "un_fail: restored transaction {} ({}/{} outputs validated as UTXOs)",
             txid,
-            restored,
-            output_rows.len()
+            opened,
+            withheld.len()
         );
         Ok(())
     }
@@ -257,11 +200,13 @@ impl StorageSqlx {
     /// transactions must be as the search read them (the highest id and
     /// the newest stamp), else the search runs once more and, moved again,
     /// the output is left unspendable: a coin withheld, never a coin
-    /// offered on a guess. Answers whether the output was reopened, or
+    /// offered on a guess. The withheld record `event_id` goes in the write
+    /// that opens the output. Answers whether the output was reopened, or
     /// withheld for a spender held or for an unread row only (the case a
     /// later pass tries again).
     async fn reopen_output_if_unspent_here(
         &self,
+        event_id: i64,
         output_id: i64,
         txid: &str,
         vout: u32,
@@ -301,6 +246,7 @@ impl StorageSqlx {
             .await?
             .rows_affected()
                 == 1;
+            drop_withheld(&mut w, event_id).await?;
             super::commit(w).await?;
             return Ok(if reopened {
                 Reopen::Reopened
@@ -316,24 +262,33 @@ impl StorageSqlx {
         Ok(Reopen::Unread)
     }
 
-    /// The outputs a pass withheld only for an unread row
-    /// (`stored_spenders::WITHHELD_EVENT` records), tried again: at most
-    /// `WITHHELD_PER_PASS` a pass, the longest untried leading. A record is
-    /// dropped once its output is spendable, records a spender, is gone or
+    /// The outputs withheld (`stored_spenders::WITHHELD_EVENT` records),
+    /// tried: those a recovery just recorded, and at each pass at most
+    /// `WITHHELD_PER_PASS`, the longest untried leading. An output opens, and
+    /// its record goes in the same write, when a provider answers it
+    /// unspent, its row records no spender and no transaction this store
+    /// holds that is not failed spends it by its bytes, with none unread
+    /// (`reopen_output_if_unspent_here`): a provider's unspent is a word
+    /// about the chain it sees, not about a spend this wallet made that is
+    /// not mined or not yet seen there. A record is dropped, its output left
+    /// as it is, once the output is spendable, records a spender, is gone or
     /// belongs to a failed transaction, once the store holds a spender of
     /// it, or once a provider answers it spent with proof
     /// (`UtxoVerdict::Spent`); it is renewed while an unread row is still
     /// held, or the provider answers a hint (`SpentHint`) or nothing. No
     /// purge deletes a record (`purge_data` and `cleanup_monitor_events`
-    /// leave the event out), so a record ends only so. The store's
-    /// reads come before the provider: one is asked only when the store holds no
-    /// spender and no unread row.
-    async fn retry_withheld_outputs(
+    /// leave the event out), so a record ends only so, and an error here (a
+    /// store busy) leaves it for the next pass. The store's reads come
+    /// before the provider: one is asked only when the store holds no
+    /// spender and no unread row, `WITHHELD_ASK_PACE` after the ask before it. Answers how many outputs were opened.
+    async fn try_withheld_outputs(
         &self,
         services: &dyn WalletServices,
         records: &[(i64, String)],
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<()> {
+    ) -> Result<u32> {
+        let mut opened = 0;
+        let mut asked = false;
         for (event_id, details) in records {
             let Some(output_id) = parse_withheld(details) else {
                 drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
@@ -379,6 +334,10 @@ impl StorageSqlx {
                 renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?;
                 continue;
             }
+            if asked {
+                tokio::time::sleep(WITHHELD_ASK_PACE).await;
+            }
+            asked = true;
             let script: Option<Vec<u8>> = row.get("locking_script");
             match services
                 .is_utxo(&txid, vout as u32, script.as_deref().unwrap_or(&[]))
@@ -386,10 +345,17 @@ impl StorageSqlx {
             {
                 UtxoVerdict::UnspentHint => {
                     match self
-                        .reopen_output_if_unspent_here(output_id, &txid, vout as u32, now)
+                        .reopen_output_if_unspent_here(
+                            *event_id,
+                            output_id,
+                            &txid,
+                            vout as u32,
+                            now,
+                        )
                         .await?
                     {
-                        Reopen::Reopened | Reopen::SpenderHeld => {
+                        Reopen::Reopened => opened += 1,
+                        Reopen::SpenderHeld => {
                             drop_withheld(&mut *self.writer_conn().await?, *event_id).await?
                         }
                         Reopen::Unread => {
@@ -408,7 +374,7 @@ impl StorageSqlx {
                 }
             }
         }
-        Ok(())
+        Ok(opened)
     }
 
     /// Backoff re-stamp for a canary candidate with no chain evidence:
@@ -491,8 +457,8 @@ impl StorageSqlx {
         }
         let services = self.get_services()?;
 
-        // ---- The outputs an earlier pass withheld only for an unread row ----
-        self.retry_withheld_outputs(services.as_ref(), &withheld, now)
+        // ---- The outputs an earlier pass left withheld ----
+        self.try_withheld_outputs(services.as_ref(), &withheld, now)
             .await?;
 
         for row in &candidates {
