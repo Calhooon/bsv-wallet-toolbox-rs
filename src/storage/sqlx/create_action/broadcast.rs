@@ -1,4 +1,4 @@
-use super::super::recovery_records::record_inputs_on;
+use super::super::recovery_records::{lower_case_rows_of, record_inputs_on};
 use super::super::storage_sqlx::{
     bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
 };
@@ -124,6 +124,9 @@ async fn fetch_and_store_merkle_path(
         computed_root,
     } = proof;
 
+    // Rows are stored, and so completed, in lower case (the funnel).
+    let asked_as = txid;
+    let txid = &txid.to_ascii_lowercase();
     let mut wtx = match storage.write_tx().await {
         Ok(wtx) => wtx,
         Err(e) => {
@@ -196,7 +199,7 @@ async fn fetch_and_store_merkle_path(
         return None;
     }
 
-    storage.proof_asks().answered(txid);
+    storage.proof_asks().answered(asked_as);
     tracing::info!(
         txid = %txid,
         height = header.height,
@@ -359,8 +362,10 @@ async fn store_fetched_bytes(
     txid: &str,
     raw_tx: &[u8],
 ) -> crate::Result<()> {
+    let txid = txid.to_ascii_lowercase();
     let now = Utc::now();
     let mut write = storage.write_tx().await?;
+    lower_case_rows_of(&mut write, std::slice::from_ref(&txid)).await?;
     sqlx::query(
         r#"
         INSERT OR IGNORE INTO proven_tx_reqs
@@ -368,13 +373,13 @@ async fn store_fetched_bytes(
         VALUES (?, 'unmined', ?, '{}', '{}', ?, ?)
         "#,
     )
-    .bind(txid)
+    .bind(&txid)
     .bind(raw_tx)
     .bind(now)
     .bind(now)
     .execute(&mut *write)
     .await?;
-    record_inputs_on(&mut write, txid, raw_tx).await?;
+    record_inputs_on(&mut write, &txid, raw_tx).await?;
     commit(write).await
 }
 

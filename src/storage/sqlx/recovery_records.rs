@@ -120,6 +120,57 @@ pub(crate) async fn record_posted_of_proof_on(
     write_posted_on(conn, &[txid.to_ascii_lowercase()], "").await
 }
 
+/// The SQL condition "the store holds a checked proof of the action `t`",
+/// a row of `transactions`, whichever case either row spells the txid in.
+pub(crate) fn proof_of_the_action() -> String {
+    let of = super::held_receipts::checked_proof_condition;
+    format!("({} OR {})", of("lower(t.txid)"), of("upper(t.txid)"))
+}
+
+/// The rows the store holds of `txids` in upper case are put in lower case,
+/// ahead of a write that stores rows of theirs: a store took a peer's txid as
+/// it was spelt, and a row stored in lower case beside those would be read as
+/// another transaction's. `updated_at` stands: nothing of the row changed. A
+/// row whose lower-case twin is held already stays as it is, and a proof's
+/// root check stays with it.
+pub(crate) async fn lower_case_rows_of(
+    conn: &mut SqliteConnection,
+    txids: &[String],
+) -> Result<()> {
+    // A txid with no letter has one spelling.
+    let upper: Vec<String> = txids
+        .iter()
+        .filter(|txid| txid.bytes().any(|b| b.is_ascii_alphabetic()))
+        .map(|txid| txid.to_ascii_uppercase())
+        .collect();
+    if upper.is_empty() {
+        return Ok(());
+    }
+    let upper = serde_json::to_string(&upper)?;
+    for statement in [
+        // An output is found by its action's row: its txid has no index.
+        "UPDATE outputs SET txid = lower(txid) WHERE txid IN (SELECT value FROM json_each(?1)) \
+         AND transaction_id IN (SELECT t.transaction_id FROM json_each(?1) named \
+             CROSS JOIN transactions t ON t.txid IN (named.value, lower(named.value)))",
+        "UPDATE transactions SET txid = lower(txid) WHERE txid IN (SELECT value FROM json_each(?1))",
+        "UPDATE OR IGNORE proven_tx_reqs SET txid = lower(txid) \
+         WHERE txid IN (SELECT value FROM json_each(?1))",
+        "UPDATE OR IGNORE proven_txs SET txid = lower(txid) \
+         WHERE txid IN (SELECT value FROM json_each(?1))",
+        "UPDATE OR IGNORE proof_root_checks SET txid = lower(txid) \
+         WHERE txid IN (SELECT value FROM json_each(?1)) \
+         AND txid NOT IN (SELECT p.txid FROM proven_txs p WHERE p.txid = proof_root_checks.txid)",
+        "UPDATE OR IGNORE broadcast_seen SET txid = lower(txid) \
+         WHERE txid IN (SELECT value FROM json_each(?1))",
+    ] {
+        sqlx::query(statement)
+            .bind(&upper)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Write `posted` on the rows of `txids` that have a checked proof, or
 /// (`negated`, a `NOT`) that have none.
 async fn write_posted_on(
@@ -130,7 +181,7 @@ async fn write_posted_on(
     if txids.is_empty() {
         return Ok(());
     }
-    let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
+    let proven = proof_of_the_action();
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO action_records (transaction_id, txid, posted) \
          SELECT t.transaction_id, lower(t.txid), 1 FROM json_each(?) carried \
