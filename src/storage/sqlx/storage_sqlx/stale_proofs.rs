@@ -4,6 +4,7 @@ use super::{
 };
 use crate::storage::entities::ProvenTxReqStatus as Word;
 use crate::storage::sqlx::request_words;
+use crate::storage::sqlx::unmined_cause::{unmined_cause_on, UnminedCause};
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
 /// condition on `transactions` that [`live_rows_on`] counts, the demotion
@@ -21,8 +22,13 @@ pub(in crate::storage::sqlx) use may_be_taken;
 /// order (steps 1 and 2 clear the foreign keys the delete in step 4 needs
 /// cleared):
 ///
-/// 1. `proven_tx_reqs`: the row goes back to `unmined`, attempts 0, no proof
-///    link; when the completed row had been purged, a new `unmined` row is
+/// 0. what says the transaction was taken is read (`unmined_cause`): a
+///    checked proof, a take on record, a row or a request past the post. With
+///    none beside a row still to be sent (`sending`), nobody took it: that
+///    row keeps its word, and its request asks for no proof, it is one the
+///    monitor sends ([`serve_request_on`]).
+/// 1. `proven_tx_reqs`: the row goes back to `unmined`, its cause noted,
+///    attempts 0, no proof link; when the completed row had been purged, a new `unmined` row is
 ///    inserted with the raw bytes taken from the proof row, so the bytes
 ///    survive even after the 30-day purge cleared `transactions.raw_tx`;
 ///    a txid with no transaction row (a competitor's proof row alone) gets
@@ -70,8 +76,14 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     let Some((proven_tx_id, raw_tx)) = existing else {
         return Ok(false);
     };
+    let cause = unmined_cause_on(&mut *conn, txid).await?;
+    let to_send = cause.is_none() && live_rows_on(&mut *conn, txid).await? > 0;
     // 1. the request: back to unmined with its bytes.
-    let updated = ask_again_on(&mut *conn, txid, &raw_tx, now).await?;
+    let updated = if to_send {
+        unlink_request_on(&mut *conn, txid, &raw_tx, now).await?
+    } else {
+        ask_again_on(&mut *conn, txid, &raw_tx, now).await?
+    };
     // A request is made only for a txid the store holds a transaction row
     // of: a competitor's proof row alone (the competitor ask's) is no
     // transaction of this store's to ask after.
@@ -91,12 +103,13 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
         "UPDATE transactions SET status = 'unproven', proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ? \
          WHERE (proven_tx_id = ? AND ",
         may_be_taken!(),
-        " AND NOT (status = 'sending' AND is_outgoing = 0)) \
+        " AND NOT (status = 'sending' AND (is_outgoing = 0 OR ?))) \
             OR (txid = ? AND status = 'completed' AND proven_tx_id IS NULL)",
     ))
     .bind(&raw_tx)
     .bind(now)
     .bind(proven_tx_id)
+    .bind(to_send)
     .bind(txid)
     .execute(&mut *conn)
     .await?;
@@ -122,13 +135,15 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
         remove_request_on(&mut *conn, txid).await?;
         created = false;
     }
+    rest_request_on(&mut *conn, txid, cause.as_ref(), now).await?;
     tracing::warn!(
         txid = %txid,
         proven_tx_id,
         request_recreated = created,
         mined_rows_forgotten = forgotten,
         marker = "stale_proof_demoted",
-        "demote_stale_proof: the stored proof is gone; the transaction is unproven again with its bytes in the request and will be re-proved"
+        to_send,
+        "demote_stale_proof: the stored proof is gone; the bytes stay in the request, which asks for a proof again, or is sent where nobody took the transaction"
     );
     Ok(true)
 }
@@ -150,6 +165,55 @@ async fn ask_again_on(
     .execute(&mut *conn)
     .await?
     .rows_affected())
+}
+
+/// The proof link of the request of `txid` cleared, its bytes kept, its word
+/// left. Returns how many rows it wrote.
+async fn unlink_request_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    raw_tx: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE proven_tx_reqs SET proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ? WHERE txid = ?",
+    )
+    .bind(raw_tx)
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected())
+}
+
+/// The end of a demotion: a request that reads `unmined` names its cause;
+/// with none, beside a live row, nobody took the transaction and the request
+/// is made one to send.
+async fn rest_request_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    cause: Option<&UnminedCause>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    if let Some(cause) = cause {
+        let word: Option<String> =
+            sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
+                .bind(txid)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if word.as_deref() == Some("unmined") {
+            super::super::abort_recovery::note_request_on(conn, txid, cause.note(now)).await?;
+        }
+    } else if live_rows_on(&mut *conn, txid).await? > 0 {
+        let input_beef: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT input_beef FROM transactions WHERE txid = ? AND input_beef IS NOT NULL LIMIT 1",
+        )
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?;
+        serve_request_on(conn, txid, input_beef.as_deref(), now).await?;
+    }
+    Ok(())
 }
 
 /// A new `unmined` request for `txid`, with the proof row's bytes.
@@ -407,7 +471,8 @@ const fn gives_way_to_unfail(word: Word) -> bool {
 /// as in [`demote_stale_proof_on`], and the link of every row that named it
 /// is cleared; what differs is the words. A row keeps its status (a
 /// `completed` one reads `unproven`: its proof is gone). For a live row of
-/// the txid ([`live_rows_on`]) an `invalid` request asks again (`unmined`),
+/// the txid ([`live_rows_on`]) an `invalid` request asks again (`unmined`,
+/// its cause noted; with none it is one to send, as there),
 /// and one that asks is made where the txid holds none; a request of any
 /// other word keeps it. The wallet's own `failed` row stays `failed`; released on
 /// no evidence and with no live row beside it, its request reads `unfail`,
@@ -431,6 +496,7 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
             .bind(txid)
             .fetch_optional(&mut *conn)
             .await?;
+    let cause = unmined_cause_on(&mut *conn, txid).await?;
     sqlx::query(
         "UPDATE proven_tx_reqs SET proven_tx_id = NULL, updated_at = ? \
          WHERE txid = ? AND proven_tx_id = ?",
@@ -459,7 +525,7 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     if word.is_none() {
         // Made ahead of the question, which is written on it.
         make_request_on(&mut *conn, txid, &raw_tx, now).await?;
-    } else if gives_way && live {
+    } else if gives_way && live && cause.is_some() {
         // The live row's: only a request that asks can complete it.
         ask_again_on(&mut *conn, txid, &raw_tx, now).await?;
     }
@@ -471,6 +537,8 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     if word.is_none() && !asked && !live {
         // No live row, and the unfail task not asked: nothing asks.
         remove_request_on(&mut *conn, txid).await?;
+    } else if gives_way {
+        rest_request_on(&mut *conn, txid, cause.as_ref(), now).await?;
     }
     tracing::warn!(
         txid = %txid,

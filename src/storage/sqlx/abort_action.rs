@@ -386,7 +386,11 @@ async fn request_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
         "unmined" | "callback" | "unconfirmed" | "completed" | "unfail"
     ) || proof.is_some()
     {
-        return Ok(Some(format!("proof request past the post ('{status}')")));
+        let cause = super::unmined_cause::cause_noted(&history).filter(|_| status == "unmined");
+        let cause = cause.map(|cause| format!(", {cause}")).unwrap_or_default();
+        return Ok(Some(format!(
+            "proof request past the post ('{status}'{cause})"
+        )));
     }
     if serde_json::from_str::<serde_json::Value>(&history)
         .is_ok_and(|history| history_has_acceptance(&history, txid))

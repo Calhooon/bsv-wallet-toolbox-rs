@@ -1,7 +1,12 @@
+use super::super::abort_recovery::note_request_on;
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
+use super::super::unmined_cause::{row_read_on, UnminedCause};
 use super::list_outputs::{bind_all, push_page};
-use super::{commit, FindProvenTxReqsArgs, MerklePath, Result, Row, StorageSqlx, TableProvenTxReq};
+use super::{
+    append_req_history_note, commit, FindProvenTxReqsArgs, MerklePath, Result, Row, StorageSqlx,
+    TableProvenTxReq,
+};
 
 /// Upper bound on the proof-less `transactions` rows ONE
 /// [`StorageSqlx::adopt_unproven_transactions`] pass turns into
@@ -214,7 +219,8 @@ impl StorageSqlx {
     /// 2. **Adopt.** For up to [`ADOPT_UNPROVEN_TX_LIMIT`] remaining
     ///    proof-less rows (status `'completed'`/`'unproven'`, a txid, NO
     ///    req), create the req as `'unmined'` with the row's bytes, else the
-    ///    held proof row's (with neither, none is created) — "broadcast
+    ///    held proof row's (with neither, none is created), the row's word
+    ///    noted as what it rests on (`unmined_cause`) — "broadcast
     ///    externally, awaiting a proof", the same status the nosend-merge
     ///    path uses for an externally-broadcast tx. From here the ordinary
     ///    triage → fetch → [`StorageSqlx::ingest_merkle_proof`] flow owns
@@ -332,21 +338,31 @@ impl StorageSqlx {
             if found.is_none() {
                 continue;
             }
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            let mut wtx = self.write_tx().await?;
+            let asks = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE proven_tx_reqs SET status = 'unmined', proven_tx_id = NULL, updated_at = ? \
                  WHERE {ASKS_AGAIN}"
             )))
             .bind(now)
             .bind(&txid)
             .bind(checkable)
-            .execute(&mut *self.writer_conn().await?)
-            .await?;
+            .execute(&mut *wtx)
+            .await?
+            .rows_affected();
+            if asks > 0 {
+                if let Some(word) = row_read_on(&mut wtx, &txid).await? {
+                    let note = UnminedCause::RowRead(word).note(now);
+                    note_request_on(&mut wtx, &txid, note).await?;
+                }
+            }
+            commit(wtx).await?;
         }
 
         // 2. Adopt the req-less remainder, bounded per pass.
-        let candidates: Vec<(String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        type Candidate = (i64, String, String, Vec<u8>, Option<Vec<u8>>);
+        let candidates: Vec<Candidate> = sqlx::query_as(
             r#"
-            SELECT t.txid, COALESCE(t.raw_tx, p.raw_tx), t.input_beef
+            SELECT t.transaction_id, t.status, t.txid, COALESCE(t.raw_tx, p.raw_tx), t.input_beef
             FROM transactions t
             LEFT JOIN proven_txs p ON p.txid = t.txid
             WHERE t.proven_tx_id IS NULL
@@ -362,7 +378,10 @@ impl StorageSqlx {
         .fetch_all(self.pool())
         .await?;
 
-        for (txid, raw_tx, input_beef) in candidates {
+        for (transaction_id, word, txid, raw_tx, input_beef) in candidates {
+            // The word the request rests on is on its history, and the row
+            // still reads it in this write.
+            let note = UnminedCause::RowRead(word.clone()).note(now);
             // `txid` is UNIQUE on proven_tx_reqs, so OR IGNORE makes the
             // adoption atomic against any concurrent creator (a req that
             // appeared since the SELECT keeps its own owner/status).
@@ -370,14 +389,18 @@ impl StorageSqlx {
                 r#"
                 INSERT OR IGNORE INTO proven_tx_reqs
                     (txid, status, attempts, history, notify, notified, raw_tx, input_beef, created_at, updated_at)
-                VALUES (?, 'unmined', 0, '{}', '{}', 0, ?, ?, ?, ?)
+                SELECT ?, 'unmined', 0, ?, '{}', 0, ?, ?, ?, ?
+                WHERE EXISTS (SELECT 1 FROM transactions WHERE transaction_id = ? AND status = ?)
                 "#,
             )
             .bind(&txid)
+            .bind(append_req_history_note("{}", note))
             .bind(&raw_tx)
             .bind(&input_beef)
             .bind(now)
             .bind(now)
+            .bind(transaction_id)
+            .bind(&word)
             .execute(&mut *self.writer_conn().await?)
             .await?
             .rows_affected();

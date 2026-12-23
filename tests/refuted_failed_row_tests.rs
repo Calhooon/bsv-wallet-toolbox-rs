@@ -322,7 +322,9 @@ async fn a_refuted_proof_leaves_the_row_failed_and_asks_of_a_released_one() {
 /// `n` `failed` as `row` beside its refuted proof as `kind`, and another
 /// user's row of the txid, `outgoing` or received, at `word`: the review
 /// leaves that row live beside a request that asks for the proof, its next
-/// pass moves nothing, and a proof the headers carry completes it.
+/// pass moves nothing, and a proof the headers carry completes it. One still
+/// to be sent (`sending`, no take on record) is beside a request to send,
+/// which asks for the proof once the network is heard to hold it.
 async fn a_live_row_is_asked_for(kind: Kind, row_kind: Row, word: &str, outgoing: i64, n: u8) {
     let cell = format!("{kind:?} {row_kind:?} live {word} outgoing {outgoing}");
     let (w, headers, _, _, _) = shape(kind, row_kind, n).await;
@@ -346,11 +348,13 @@ async fn a_live_row_is_asked_for(kind: Kind, row_kind: Row, word: &str, outgoing
     } else {
         word
     };
+    let to_send = word == "sending";
+    let asks = if to_send { "unsent" } else { "unmined" };
     for pass in 1..=2 {
         MonitorStorage::review_status(&*w).await.unwrap();
         assert_eq!(
             view(&w, n).await,
-            format!("wf:failed:- live:{left}:- | req unmined | checked 0"),
+            format!("wf:failed:- live:{left}:- | req {asks} | checked 0"),
             "{cell} pass {pass}"
         );
     }
@@ -362,6 +366,9 @@ async fn a_live_row_is_asked_for(kind: Kind, row_kind: Row, word: &str, outgoing
 
     headers.carry(n);
     w.set_services(Arc::new(chain_holds(n)));
+    if to_send {
+        w.mark_transaction_seen_on_network(&txid).await.unwrap();
+    }
     w.synchronize_transaction_statuses().await.unwrap();
     assert_eq!(row(&w, "live").await, "completed:linked", "{cell}");
     let open = count(
