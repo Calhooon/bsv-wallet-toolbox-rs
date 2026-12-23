@@ -6,11 +6,18 @@
 
 use std::sync::Arc;
 
+use bsv_rs::primitives::PrivateKey;
 use bsv_wallet_toolbox_rs::managers::WalletStorageManager;
+use bsv_wallet_toolbox_rs::monitor::Monitor;
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::storage::entities::*;
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::StorageSqlx;
 
+#[path = "common/internalize_payment.rs"]
+mod common;
+#[path = "common/insertion.rs"]
+mod insertion;
 mod proof_fixture;
 mod sync_support;
 use proof_fixture::{checked_proof_row, held_at, mined, mined_at, row, w_store, Headers, Tracker};
@@ -52,6 +59,24 @@ async fn apply_from(s: &StorageSqlx, from: &str, mut chunk: SyncChunk) {
     args.from_storage_identity_key = from.to_string();
     chunk.from_storage_identity_key = from.to_string();
     s.process_sync_chunk(args, chunk).await.unwrap();
+}
+
+/// The chunk that ends a run of the sender `from`.
+async fn end_run(s: &StorageSqlx, from: &str) {
+    apply_from(s, from, chunk_for(ALICE)).await;
+}
+
+/// One pass of the `Monitor`, a provider answering every outpoint `unspent`,
+/// or spent with proof.
+async fn monitor_pass(s: &StorageSqlx, unspent: bool) {
+    let services = MockWalletServices::builder()
+        .is_utxo_response(MockResponse::Success(unspent))
+        .spends_are_proven(true)
+        .build();
+    Monitor::new(Arc::new(s.clone()), Arc::new(services))
+        .run_once()
+        .await
+        .unwrap();
 }
 
 /// A coin of 1000 received in transaction `n` under `reference`: the
@@ -371,10 +396,10 @@ async fn a_held_spender_is_not_cleared() {
 }
 
 /// The sender offers a coin again while its spender is still live here: the
-/// coin stays spent, and the same row opens it at the next run, once the
-/// spender is failed here.
+/// coin stays spent. Once the spender is failed here the same row, of the
+/// date the coin's row has by then, does not open it: the chain does.
 #[tokio::test]
-async fn a_coin_offered_again_opens_once_its_spender_is_failed_here() {
+async fn a_coin_offered_again_on_the_same_date_returns_on_the_chains_word() {
     let (s, u) = alices(DST).await;
     received(&s, u, 1, "r", D1).await;
     let mut spender = transaction(6, "spend", None);
@@ -383,15 +408,18 @@ async fn a_coin_offered_again_opens_once_its_spender_is_failed_here() {
     apply(&s, first).await;
     let spent = [(false, Some("spend".to_string()))];
     let offered = outputs(coin(1, 9, true, None));
-    apply(&s, offered.clone()).await;
-    assert_eq!(coins(&s).await, spent);
-    apply(&s, offered.clone()).await;
-    assert_eq!(coins(&s).await, spent);
+    for _ in 0..2 {
+        apply(&s, offered.clone()).await;
+        assert_eq!(coins(&s).await, spent);
+    }
     spender.status = TransactionStatus::Failed;
     spender.updated_at = at(9);
     let mut next = transactions(vec![spender]);
     next.outputs = offered.outputs;
     apply(&s, next).await;
+    end_run(&s, SRC).await;
+    assert_eq!(coins(&s).await, spent);
+    monitor_pass(&s, true).await;
     assert_eq!(coins(&s).await, [(true, None)]);
 }
 
@@ -409,7 +437,8 @@ async fn an_older_row_closes_an_offered_coin_only_by_a_named_spender() {
 
 /// A coin that names a spender not sent yet is stored closed, new or held,
 /// and takes its spender when that transaction comes, in a later chunk or
-/// after a run that starts over. One that is failed here spends nothing.
+/// after a run that starts over. One that is failed here is recorded too: it
+/// holds the coin until the chain answers (the test below).
 #[tokio::test]
 async fn a_coin_takes_its_spender_when_it_arrives() {
     for held in [false, true] {
@@ -426,10 +455,11 @@ async fn a_coin_takes_its_spender_when_it_arrives() {
             let mut spender = transaction(6, "spend", None);
             spender.status = TransactionStatus::Failed;
             apply_later(&s, transactions(vec![spender.clone()])).await;
-            assert_eq!(coins(&s).await, [(false, None)], "held {held}");
+            let spent = [(false, Some("spend".to_string()))];
+            assert_eq!(coins(&s).await, spent, "held {held}");
+            assert_eq!(waiting(&s).await, 0, "held {held}");
             spender.status = TransactionStatus::Unsigned;
             spender.updated_at = at(1);
-            let spent = [(false, Some("spend".to_string()))];
             if held {
                 apply_later(&s, transactions(vec![spender])).await;
             } else {
@@ -441,6 +471,21 @@ async fn a_coin_takes_its_spender_when_it_arrives() {
             assert_eq!(coins(&s).await, spent, "held {held}");
         }
     }
+}
+
+/// A coin whose spender arrives failed, after it, returns on the chain's word.
+#[tokio::test]
+async fn a_coin_whose_spender_arrives_failed_returns_on_the_chains_word() {
+    let (s, u) = alices(DST).await;
+    received(&s, u, 1, "r", D1).await;
+    apply(&s, outputs(coin(1, 9, false, Some(6)))).await;
+    let mut spender = spend_of(1, 6, "spend", TransactionStatus::Failed);
+    spender.updated_at = at(9);
+    apply_later(&s, transactions(vec![spender])).await;
+    end_run(&s, SRC).await;
+    assert_eq!(listed(&s, u).await, 0);
+    monitor_pass(&s, true).await;
+    assert_eq!(coins(&s).await, [(true, None)]);
 }
 
 /// A sender that names no spender (0.13.10) still sends the spending
@@ -586,10 +631,12 @@ async fn a_coin_resolved_by_another_sender_awaits_no_spender() {
 
 /// C spends a coin, backs up to A and gives the spend up. B received the
 /// coin itself, later. A's older row closes it at B, and the release, dated
-/// before B's own row, opens it again.
+/// before B's own row, leaves it to the chain: one pass returns it, whichever
+/// of the two B hears first.
 #[tokio::test]
-async fn a_release_opens_a_coin_an_older_row_closed() {
-    for with_bytes in [true, false] {
+async fn a_release_older_than_the_coins_row_returns_it_on_the_chains_word() {
+    for (with_bytes, from_a_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("bytes {with_bytes}, A first {from_a_first}");
         let (a, ua) = alices(SRC).await;
         let (b, ub) = alices(DST).await;
         let (c, uc) = alices(&"3".repeat(64)).await;
@@ -606,25 +653,105 @@ async fn a_release_opens_a_coin_an_older_row_closed() {
         c.abort_action(&AuthId::with_user_id(ALICE, uc), abort)
             .await
             .unwrap();
-        let later = "'2099-01-01T00:00:00.000Z'";
-        received(&b, ub, 1, "rB", later).await;
+        received(&b, ub, 1, "rB", "'2099-01-01T00:00:00.000Z'").await;
         sync(&a, &b).await;
-        assert_eq!(listed(&b, ub).await, 0, "the older spend closes it");
+        assert_eq!(listed(&b, ub).await, 0, "the older spend closes it, {case}");
         sync(&c, &a).await;
+        assert_eq!(listed(&a, ua).await, 1, "A's row is C's, {case}");
+        let senders = if from_a_first { [&a, &c] } else { [&c, &a] };
         for _ in 0..2 {
-            sync(&a, &b).await;
-            sync(&c, &b).await;
-            let all = (
-                listed(&a, ua).await,
-                listed(&b, ub).await,
-                listed(&c, uc).await,
-            );
-            assert_eq!(all, (1, 1, 1), "bytes {with_bytes}");
+            for sender in senders {
+                sync(sender, &b).await;
+            }
+            assert_eq!(listed(&b, ub).await, 0, "{case}");
         }
-        MonitorStorage::review_status(&*b).await.unwrap();
-        assert_eq!(coins(&b).await, [(true, None)]);
         assert_eq!(coin_date(&b).await, "2099-01-01", "no merge dates it");
+        assert_eq!(queued(&b).await, 1, "once, however many syncs, {case}");
+        monitor_pass(&b, true).await;
+        assert_eq!(coins(&b).await, [(true, None)], "{case}");
+        for sender in senders {
+            sync(sender, &b).await;
+        }
+        assert_eq!(listed(&b, ub).await, 1, "no sender takes it back, {case}");
     }
+}
+
+/// B internalizes a coin again between A's release of it and the sync that
+/// brings the release: the coin's row is newer than any of A's, and the
+/// chain returns it.
+#[tokio::test]
+async fn a_coin_internalized_again_returns_on_the_chains_word() {
+    const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+    let tick = || tokio::time::sleep(std::time::Duration::from_millis(20));
+    for repeat in [false, true] {
+        let root = PrivateKey::random();
+        let id = root.public_key().to_hex();
+        let (bytes, txid) = common::beef_paying(common::other_lock());
+        let internalize = || common::args(bytes.clone(), insertion::insertion(0, "tokens"));
+        let mut wallets = vec![];
+        for key in [SRC, DST] {
+            let w = insertion::wallet(&root, &txid).await;
+            exec(
+                w.storage(),
+                &format!("UPDATE settings SET storage_identity_key='{key}'"),
+            )
+            .await;
+            w.storage().make_available().await.unwrap();
+            exec(
+                w.storage(),
+                &format!("UPDATE users SET active_storage='{SRC}'"),
+            )
+            .await;
+            wallets.push(w);
+        }
+        let [a, b] = [&wallets[0], &wallets[1]];
+        let sync = || async {
+            let from = Arc::new(a.storage().clone()) as Arc<dyn MonitorStorage>;
+            WalletStorageManager::new(id.clone(), Some(from), None)
+                .sync_to_writer(
+                    &id,
+                    Arc::new(b.storage().clone()) as Arc<dyn MonitorStorage>,
+                )
+                .await
+                .unwrap();
+            tick().await;
+        };
+        insertion::at_storage(a, internalize()).await.unwrap();
+        let auth = insertion::storage_auth(a).await;
+        tick().await;
+        let sp = exec(a.storage(), &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES ({},'nosend','c3BlbmQ=',1,-1000,1,0,'spend','{}',{NOW},{NOW})", auth.user_id.unwrap(), "c".repeat(64))).await;
+        exec(
+            a.storage(),
+            &format!("UPDATE outputs SET spendable=0, spent_by={sp}, updated_at={NOW}"),
+        )
+        .await;
+        tick().await;
+        insertion::at_storage(b, internalize()).await.unwrap();
+        tick().await;
+        sync().await;
+        let spent = [(false, Some("c3BlbmQ=".to_string()))];
+        assert_eq!(coins(b.storage()).await, spent, "repeat {repeat}");
+        let abort = serde_json::from_value(serde_json::json!({"reference": "c3BlbmQ="})).unwrap();
+        a.storage().abort_action(&auth, abort).await.unwrap();
+        tick().await;
+        if repeat {
+            insertion::at_storage(b, internalize()).await.unwrap();
+            tick().await;
+        }
+        for _ in 0..3 {
+            sync().await;
+        }
+        // Not internalized again, A's release is the newer row and opens it.
+        assert_eq!(coins(b.storage()).await[0].0, !repeat, "repeat {repeat}");
+        assert_eq!(queued(b.storage()).await, i64::from(repeat));
+        monitor_pass(b.storage(), true).await;
+        assert_eq!(coins(b.storage()).await, [(true, None)], "repeat {repeat}");
+    }
+}
+
+/// How many coins are queued for the locked-input re-check.
+async fn queued(s: &StorageSqlx) -> i64 {
+    count(s, "SELECT COUNT(*) FROM locked_input_checks").await
 }
 
 /// The day the first coin's row was last written.
@@ -646,128 +773,119 @@ enum Closer {
     Bytes,
 }
 
-/// A coin of day 9 an older row of day 5 closed opens for a row of any
-/// sender that offers it, newer than day 5, once its spender is failed; not
-/// for an older one, not while a transaction held here spends it, and not
-/// where this store has spent it since.
+/// What this store did with the coin since.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Since {
+    Nothing,
+    /// A live transaction here spends the coin by its bytes.
+    Live,
+    /// A second transaction of this store spent it, and failed.
+    Second,
+}
+
+/// A coin of day 9 an older row of day 5 closed is opened by no row older
+/// than its own, whoever sends it. Once its spender is failed here the
+/// chain's word returns it; not while a transaction held here spends it, nor
+/// while its spender has not come.
 #[tokio::test]
-async fn a_closed_coin_follows_only_a_row_newer_than_its_closing() {
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Since {
-        Nothing,
-        /// A live transaction here spends the coin by its bytes.
-        Live,
-        /// This store opened the coin, spent it on day 12, and that failed.
-        Mine,
-    }
+async fn an_older_release_leaves_a_closed_coin_to_the_chain() {
+    older_release(&[
+        (Closer::Named, Since::Nothing, true),
+        (Closer::Named, Since::Live, false),
+        (Closer::Unsent, Since::Nothing, false),
+        (Closer::Bytes, Since::Nothing, true),
+        (Closer::Bytes, Since::Live, false),
+    ])
+    .await;
+}
+
+/// The same behind a second spender that failed and still holds the coin.
+#[tokio::test]
+async fn a_release_of_the_first_spender_leaves_a_second_ones_coin_to_the_chain() {
+    older_release(&[
+        (Closer::Named, Since::Second, true),
+        (Closer::Bytes, Since::Second, true),
+    ])
+    .await;
+}
+
+/// For each case, the closing, what came since, and the release of day 7 by
+/// either sender; whether a pass of the monitor then returns the coin.
+async fn older_release(cases: &[(Closer, Since, bool)]) {
     let other = "3".repeat(64);
-    for closer in [Closer::Named, Closer::Unsent, Closer::Bytes] {
-        for (since, offered, opens) in [
-            (Since::Nothing, 7, true),
-            (Since::Nothing, 4, false),
-            (Since::Live, 7, false),
-            (Since::Mine, 7, false),
-        ] {
-            for from in [SRC, other.as_str()] {
-                let case = format!("{closer:?} {since:?} {offered} {from:.1}");
-                let (s, u) = alices(DST).await;
-                let (_, o) = received(&s, u, 1, "r", D9).await;
-                let mut spender = spend_of(1, 6, "spend", TransactionStatus::NoSend);
-                spender.updated_at = at(5);
-                if closer != Closer::Bytes {
-                    spender.raw_tx = None;
-                }
-                let mut first = transactions(vec![spender.clone()]);
-                first.outputs = match closer {
-                    Closer::Named => Some(vec![coin(1, 5, false, Some(6))]),
-                    Closer::Unsent => Some(vec![coin(1, 5, false, Some(99))]),
-                    Closer::Bytes => None,
-                };
-                apply(&s, first).await;
-                assert_eq!(listed(&s, u).await, 0, "{case}");
-                assert_eq!(coin_date(&s).await, "2026-01-10", "{case}");
-                if since == Since::Live {
-                    let mut raw = spend_of(1, 8, "live", TransactionStatus::NoSend)
-                        .raw_tx
-                        .unwrap();
-                    *raw.last_mut().unwrap() ^= 1;
-                    exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,raw_tx,created_at,updated_at) VALUES ({u},'unproven','live',1,-1,'x','{}',X'{}',{D1},{D1})", sixty_four::txid_of(&raw), hex::encode(&raw))).await;
-                }
-                if since == Since::Mine {
-                    let mine = exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,created_at,updated_at) VALUES ({u},'failed','mine',1,-1,'x','{}',{D9},{D9})", "c".repeat(64))).await;
-                    exec(&s, &format!("UPDATE outputs SET spendable=0, spent_by={mine}, updated_at='2026-01-13T00:00:00.000Z' WHERE output_id={o}")).await;
-                }
-                spender.status = TransactionStatus::Failed;
-                spender.updated_at = at(7);
-                let mut release = transactions(vec![spender]);
-                release.outputs = Some(vec![coin(1, offered, true, None)]);
-                apply_from(&s, from, release.clone()).await;
-                assert_eq!(coins(&s).await[0].0, opens, "{case}");
-                assert_eq!(listed(&s, u).await, u32::from(opens), "{case}");
-                // The same rows again move nothing.
-                if opens {
-                    apply_from(&s, from, release).await;
-                    assert_eq!(coins(&s).await, [(true, None)], "{case}");
-                    assert_eq!(waiting(&s).await, 0, "{case}");
-                    assert_eq!(coin_date(&s).await, "2026-01-10", "{case}");
-                }
+    for &(closer, since, returns) in cases {
+        for from in [SRC, other.as_str()] {
+            let case = format!("{closer:?} {since:?} {from:.1}");
+            let (s, u) = alices(DST).await;
+            let (_, o) = received(&s, u, 1, "r", D9).await;
+            let mut spender = spend_of(1, 6, "spend", TransactionStatus::NoSend);
+            spender.updated_at = at(5);
+            if closer != Closer::Bytes {
+                spender.raw_tx = None;
             }
+            let mut first = transactions(vec![spender.clone()]);
+            first.outputs = match closer {
+                Closer::Named => Some(vec![coin(1, 5, false, Some(6))]),
+                Closer::Unsent => Some(vec![coin(1, 5, false, Some(99))]),
+                Closer::Bytes => None,
+            };
+            apply(&s, first).await;
+            end_run(&s, SRC).await;
+            assert_eq!(listed(&s, u).await, 0, "{case}");
+            if since == Since::Live {
+                let mut raw = spend_of(1, 8, "live", TransactionStatus::NoSend)
+                    .raw_tx
+                    .unwrap();
+                *raw.last_mut().unwrap() ^= 1;
+                exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,raw_tx,created_at,updated_at) VALUES ({u},'unproven','live',1,-1,'x','{}',X'{}',{D1},{D1})", sixty_four::txid_of(&raw), hex::encode(&raw))).await;
+            }
+            if since == Since::Second {
+                let second = exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,created_at,updated_at) VALUES ({u},'failed','second',1,-1,'x','{}',{D9},{D9})", "c".repeat(64))).await;
+                exec(
+                    &s,
+                    &format!(
+                        "UPDATE outputs SET spendable=0, spent_by={second} WHERE output_id={o}"
+                    ),
+                )
+                .await;
+            }
+            let closed = coins(&s).await;
+            spender.status = TransactionStatus::Failed;
+            spender.updated_at = at(7);
+            let mut release = transactions(vec![spender]);
+            release.outputs = Some(vec![coin(1, 7, true, None)]);
+            for _ in 0..2 {
+                apply_from(&s, from, release.clone()).await;
+                end_run(&s, from).await;
+                assert_eq!(coins(&s).await, closed, "{case}");
+            }
+            monitor_pass(&s, true).await;
+            assert_eq!(coins(&s).await[0].0, returns, "{case}");
+            assert_eq!(listed(&s, u).await, u32::from(returns), "{case}");
         }
     }
 }
 
-// 6. A purpose and a history.
-
-/// An empty purpose is no purpose: the stored one stays, and `provided_by`.
+/// A coin a sync left closed that a provider answers spent, with proof, stays
+/// closed: no sender's row opens it, however new, nor a later unspent word.
 #[tokio::test]
-async fn an_empty_purpose_keeps_the_stored_one() {
+async fn a_coin_the_chain_shows_spent_is_opened_by_no_sender() {
     let (s, u) = alices(DST).await;
-    received(&s, u, 1, "r", D1).await;
-    let mut o = coin(1, 9, true, None);
-    o.purpose = Some(String::new());
-    apply(&s, outputs(o)).await;
-    let got: (String, String) = ::sqlx::query_as("SELECT provided_by, purpose FROM outputs")
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
-    assert_eq!(got, ("storage".to_string(), "receive".to_string()));
-}
-
-/// Every note of a history that arrives is kept beside the held ones, a
-/// second time adding none.
-#[tokio::test]
-async fn a_history_with_more_notes_is_united() {
-    const A: &str = r#"{"what":"a","when":"2026-01-01T00:00:00Z"}"#;
-    const A_MORE: &str = r#"{"what":"a","when":"2026-01-01T00:00:00Z","x":1}"#;
-    const B: &str = r#"{"what":"b","when":"2026-01-02T00:00:00Z"}"#;
-    let of = |notes: &[&str]| format!(r#"{{"notes":[{}]}}"#, notes.join(","));
-    for (held, theirs, want) in [
-        (of(&[A]), of(&[A, A_MORE, B]), of(&[A, A_MORE, B])),
-        (of(&[A]), of(&[A_MORE]), of(&[A_MORE])),
-        (of(&[A_MORE]), of(&[A]), of(&[A_MORE])),
-        (String::new(), of(&[A, B]), of(&[A, B])),
-        (r#"{"notes":null}"#.to_string(), of(&[A, B]), of(&[A, B])),
-        (
-            "[]".to_string(),
-            of(&[A]),
-            format!(r#"{{"notes":[{A}],"previous":"[]"}}"#),
-        ),
-    ] {
-        let (s, _) = alices(DST).await;
-        let t = "a".repeat(64);
-        exec(&s, &format!("INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,created_at,updated_at) VALUES ('{t}','unmined',2,'{held}',1,'{{}}',X'aa',{D1},{D1})")).await;
-        let mut r = request(3, &t, None);
-        r.history = theirs;
-        let mut chunk = chunk_for(ALICE);
-        chunk.proven_tx_reqs = Some(vec![r]);
-        for _ in 0..2 {
-            apply(&s, chunk.clone()).await;
-            let got: serde_json::Value =
-                serde_json::from_str(&req_row(&s, &t).await.5).expect(&held);
-            assert_eq!(
-                got,
-                serde_json::from_str::<serde_json::Value>(&want).unwrap()
-            );
-        }
+    received(&s, u, 1, "r", D9).await;
+    let mut spender = spend_of(1, 6, "spend", TransactionStatus::NoSend);
+    let mut first = transactions(vec![spender.clone()]);
+    first.outputs = Some(vec![coin(1, 5, false, Some(6))]);
+    apply(&s, first).await;
+    spender.status = TransactionStatus::Failed;
+    spender.updated_at = at(9);
+    apply(&s, transactions(vec![spender])).await;
+    end_run(&s, SRC).await;
+    monitor_pass(&s, false).await;
+    for (from, day) in [(SRC, 7), (SRC, 30), (&*"3".repeat(64), 40)] {
+        apply_from(&s, from, outputs(coin(1, day, true, None))).await;
+        end_run(&s, from).await;
+        assert_eq!(listed(&s, u).await, 0, "{from:.1} {day}");
     }
+    monitor_pass(&s, true).await;
+    assert_eq!(coins(&s).await, [(false, Some("spend".to_string()))]);
 }

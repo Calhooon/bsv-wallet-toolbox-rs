@@ -355,15 +355,18 @@
     store does not hold `failed`.
     Until the spender arrives nothing opens the coin: not the status review
     completing a `failed` transaction, nor a take or the unfail task
-    recovering one. A held spender is let go when it is `failed` here and a
-    sender's newer row offers the coin: newer than this store's row, or, for
-    a coin an older row closed, newer than that one, where no transaction
-    held here and not `failed` spends the coin. The merge leaves this store's
-    row its own date. The coins that wait are kept in `sync_states.sync_map`
-    under `awaitedSpender`, until any sender offers the coin or brings its
-    spender, beside `closedAt` and `closedRow`, the date an older row closed
-    a coin at and the date of the coin's own row, and `failedTransaction`,
-    the sender's transactions that read `failed`.
+    recovering one, nor the locked-input re-check. A held spender is let go
+    when it is `failed` here and a sender's row newer than this store's
+    offers the coin. Where a row's date cannot say whether a coin is free,
+    the chain does: a coin a sync leaves closed by a transaction that is
+    `failed` here is queued for the locked-input re-check in the sync's own
+    write, and the `Monitor` returns it once a provider answers it unspent
+    and no transaction held here and not `failed` spends it. One that check
+    found spent, with proof, is opened by no sender's row. The merge leaves
+    this store's row its own date. The coins that wait are kept in
+    `sync_states.sync_map` under `awaitedSpender`, until any sender offers the
+    coin or brings its spender, beside `failedTransaction`, the sender's
+    transactions that read `failed`.
   - Every note that arrives is kept, where one with a property more than a
     held note was left out, and so was every note beside a held history of
     empty text.

@@ -423,6 +423,7 @@ pub async fn process_sync_chunk_internal(
         .await?
         .ok_or_else(|| Error::UserNotFound(args.identity_key.clone()))?;
 
+    storage.ensure_locked_inputs_schema().await?;
     let mut write = storage.write_tx().await?;
     let (state, _) = super::storage_sqlx::find_or_insert_sync_state_on(
         &mut write,
@@ -432,11 +433,10 @@ pub async fn process_sync_chunk_internal(
     )
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
-    let elsewhere =
-        super::sync_map::elsewhere(&mut write, user.user_id, state.sync_state_id).await?;
-    elsewhere.add_closings(&mut ids.waits);
     let result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
-    elsewhere.settle(&mut write, &ids.waits).await?;
+    let resolved = std::mem::take(&mut ids.waits.resolved);
+    super::sync_map::resolve_elsewhere(&mut write, user.user_id, state.sync_state_id, &resolved)
+        .await?;
     let stored = super::sync_map::stored_after(
         ids.clone(),
         user.user_id,
@@ -563,6 +563,8 @@ async fn apply_chunk(
 
     if chunk_is_empty {
         super::sync_spends::settle_waiting(&mut *conn, user_id, &mut ids.waits).await?;
+        // A coin the run leaves closed by a `failed` transaction: the chain says.
+        super::locked_inputs::adopt_locked_inputs_on(&mut *conn).await?;
         result.done = true;
         return Ok(result);
     }
@@ -737,15 +739,8 @@ async fn apply_chunk(
                     },
                 },
             };
-            let (upsert_result, spending) = upsert_output(
-                &mut *conn,
-                user_id,
-                output,
-                (tx_id, local_basket_id),
-                named,
-                &mut ids.waits,
-            )
-            .await?;
+            let (upsert_result, spending) =
+                upsert_output(&mut *conn, user_id, output, (tx_id, local_basket_id), named).await?;
             super::sync_spends::keep_awaited(
                 &mut ids.waits,
                 upsert_result.local_id,
@@ -2326,7 +2321,6 @@ async fn upsert_output(
     output: &TableOutput,
     (tx_id, local_basket_id): (i64, Option<i64>),
     named: Named,
-    waits: &mut super::sync_spends::Waits,
 ) -> Result<(UpsertResult, Merged)> {
     // The SELECT key must match the schema's UNIQUE constraint exactly.
     // `outputs` is declared `UNIQUE(transaction_id, vout, user_id)`.
@@ -2354,11 +2348,14 @@ async fn upsert_output(
     let existing = sqlx::query(
         r#"
         SELECT o.output_id, o.updated_at, o.spendable, o.spent_by,
-               COALESCE(t.status <> 'failed', 0) AS spent
+               COALESCE(t.status <> 'failed', 0) AS spent,
+               EXISTS (SELECT 1 FROM locked_input_checks c
+                       WHERE c.output_id = o.output_id AND c.last_verdict = ?) AS proven
         FROM outputs o LEFT JOIN transactions t ON t.transaction_id = o.spent_by
         WHERE o.user_id = ? AND o.transaction_id = ? AND o.vout = ?
         "#,
     )
+    .bind(super::locked_inputs::LOCKED_VERDICT_SPENT_PROVEN)
     .bind(user_id)
     .bind(tx_id)
     .bind(output.vout)
@@ -2374,28 +2371,10 @@ async fn upsert_output(
             spent_by: row.get("spent_by"),
             spent: row.get("spent"),
         };
-        // A coin whose spender failed since the sender's row was stored takes
-        // that row again: the row offers it.
-        let reopens = output.updated_at == local_updated
-            && output.spendable
-            && held.spent_by.is_some()
-            && !held.spendable
-            && !held.spent;
-        // One closed by a row older than this store's opens for a row newer
-        // than that one, though this store's own is newer still.
-        let follows = matches!(named, Named::Nobody)
-            && output.spendable
-            && !held.spendable
-            && !held.spent
-            && waits.follows_closing(local_id, local_updated, output.updated_at)
-            && !super::sync_spends::spent_by_a_live_one(conn, local_id, waits).await?;
+        // A coin the re-check found spent by proof is offered by no row.
+        let offers = output.spendable && !row.get::<bool, _>("proven");
         let newer = output.updated_at > local_updated;
-        let spending = merged(
-            Some(held),
-            newer || reopens || follows,
-            output.spendable,
-            named,
-        );
+        let spending = merged(Some(held), newer, offers, named);
 
         // Update if chunk is newer. EntityOutput.mergeExisting (ts-stack
         // edf6e03, :340-357) assigns these columns and no others: it leaves
@@ -2442,12 +2421,6 @@ async fn upsert_output(
                 .bind(local_id)
                 .execute(&mut *conn)
                 .await?;
-            if !spending.spendable {
-                waits.close(local_id, local_updated, output.updated_at, held.spendable);
-            }
-        }
-        if newer || (spending.spendable && !held.spendable) {
-            waits.reopen(local_id);
         }
 
         let merged = UpsertResult {

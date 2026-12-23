@@ -27,7 +27,7 @@
 //! Every verdict is logged.
 
 use chrono::{DateTime, Utc};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
 use crate::error::Result;
 use crate::services::WalletServices;
@@ -257,16 +257,7 @@ impl StorageSqlx {
     /// failed a transaction without scheduling.
     pub async fn adopt_locked_inputs(&self) -> Result<u32> {
         self.ensure_locked_inputs_schema().await?;
-        let result = sqlx::query(
-            "INSERT OR IGNORE INTO locked_input_checks (output_id, attempts, next_check_at) \
-             SELECT o.output_id, 0, CURRENT_TIMESTAMP FROM outputs o \
-             JOIN transactions t ON t.transaction_id = o.spent_by \
-             JOIN transactions src ON src.transaction_id = o.transaction_id \
-             WHERE o.spendable = 0 AND t.status = 'failed' AND src.status <> 'failed'",
-        )
-        .execute(&mut *self.writer_conn().await?)
-        .await?;
-        Ok(result.rows_affected() as u32)
+        adopt_locked_inputs_on(&mut *self.writer_conn().await?).await
     }
 
     /// The rows due for a re-check (not terminal, `next_check_at` passed),
@@ -514,6 +505,21 @@ impl StorageSqlx {
         .await?;
         Ok(row.map(|(text,)| super::broadcast_seen::parse_db_timestamp(&text)))
     }
+}
+
+/// [`StorageSqlx::adopt_locked_inputs`] on a write already open, its table
+/// there: a sync queues with it the coins its run leaves closed.
+pub(super) async fn adopt_locked_inputs_on(conn: &mut SqliteConnection) -> Result<u32> {
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO locked_input_checks (output_id, attempts, next_check_at) \
+         SELECT o.output_id, 0, CURRENT_TIMESTAMP FROM outputs o \
+         JOIN transactions t ON t.transaction_id = o.spent_by \
+         JOIN transactions src ON src.transaction_id = o.transaction_id \
+         WHERE o.spendable = 0 AND t.status = 'failed' AND src.status <> 'failed'",
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() as u32)
 }
 
 #[cfg(test)]

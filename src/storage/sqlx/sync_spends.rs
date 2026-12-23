@@ -10,16 +10,15 @@
 //! ([`settle_waiting`]), and until then nothing here that opens a transaction's own
 //! outputs opens it ([`awaited_outputs`]).
 //!
-//! A row older than this store's may close a coin, and its columns and its
-//! date stay this store's: a merge never dates a row. So the date of the row
-//! that closed it is kept beside it ([`Closing`]), and once the spender is
-//! `failed` here a sender's row newer than THAT date opens the coin, though
-//! it is older than this store's row.
+//! Where a row's date cannot say whether a coin is free, the chain does: a
+//! coin whose spender is `failed` here opens for a sender's row newer than
+//! this store's, and for no other row. One a sync leaves closed is queued for
+//! the locked-input re-check (`locked_inputs`), which returns it on a
+//! provider's unspent word; one found spent there by proof stays closed.
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 use super::internalize_action::extract_input_outpoints;
 use crate::error::Result;
@@ -48,18 +47,7 @@ pub(super) struct Held {
     pub(super) spent: bool,
 }
 
-/// What closed a coin whose own row is newer, dates in microseconds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Closing {
-    /// The date of the sender's row that closed it.
-    pub(super) at: i64,
-    /// The date of this store's row then. Every write of this store's own
-    /// that opens a coin dates its row, so another date there means the coin
-    /// has been opened since and this closing is over.
-    pub(super) row: i64,
-}
-
-/// What a sync knows of the coins that are closed.
+/// The coins that await their spender, as one sender's sync knows them.
 #[derive(Clone, Default)]
 pub(super) struct Waits {
     /// This store's outputs, each with the sender's id of the spender it
@@ -68,14 +56,6 @@ pub(super) struct Waits {
     /// The outputs this chunk opened or gave their spender: no sender's sync
     /// awaits one for them any more.
     pub(super) resolved: HashSet<i64>,
-    /// The outputs a row older than this store's closed, by any sender.
-    pub(super) closings: HashMap<i64, Closing>,
-    /// The outputs this chunk opened, or closed by a newer row: no closing
-    /// of theirs stands.
-    pub(super) reopened: HashSet<i64>,
-    /// Of [`Waits::closings`], the outputs a live transaction here spends,
-    /// once asked ([`spent_by_a_live_one`]).
-    pub(super) live: Option<HashSet<i64>>,
 }
 
 impl Waits {
@@ -83,45 +63,6 @@ impl Waits {
     fn resolve(&mut self, id: i64) {
         self.awaited.remove(&id);
         self.resolved.insert(id);
-    }
-
-    /// The date an older row closed the output `id` at, its row here dated
-    /// `row`.
-    fn closed_at(&self, id: i64, row: DateTime<Utc>) -> Option<i64> {
-        let closing = self.closings.get(&id)?;
-        (closing.row == row.timestamp_micros()).then_some(closing.at)
-    }
-
-    /// Does a row of `date` come after the older row that closed `id`?
-    pub(super) fn follows_closing(&self, id: i64, row: DateTime<Utc>, date: DateTime<Utc>) -> bool {
-        (self.closed_at(id, row)).is_some_and(|at| date.timestamp_micros() > at)
-    }
-
-    /// A sender's row of `date` closed the output `id`, `offered` until
-    /// then or not, its row here dated `row`. Kept where it is the older of
-    /// the two rows, and where the coin was offered or an older row had
-    /// closed it: what this store itself closed stays its own.
-    pub(super) fn close(
-        &mut self,
-        id: i64,
-        row: DateTime<Utc>,
-        date: DateTime<Utc>,
-        offered: bool,
-    ) {
-        let before = self.closed_at(id, row);
-        if date >= row || !(offered || before.is_some()) {
-            return;
-        }
-        let at = date.timestamp_micros().max(before.unwrap_or(i64::MIN));
-        let row = row.timestamp_micros();
-        self.closings.insert(id, Closing { at, row });
-        self.reopened.remove(&id);
-    }
-
-    /// The output `id` is offered again, or its row here is a newer one.
-    pub(super) fn reopen(&mut self, id: i64) {
-        self.closings.remove(&id);
-        self.reopened.insert(id);
     }
 }
 
@@ -211,7 +152,9 @@ pub(super) fn by_spender(awaited: &HashMap<i64, i64>) -> HashMap<i64, Vec<i64>> 
 
 /// A synced transaction the sender numbers `theirs` arrived and is this
 /// store's row `here`: the coins that await it (`coins`, [`by_spender`]) are
-/// spent by it, unless it is `failed` here, which spends nothing.
+/// spent by it. One that is `failed` here spends nothing and may be spent
+/// over: it is only recorded on a coin with no spender, which it holds until
+/// the chain answers for the coin.
 pub(super) async fn settle_named(
     conn: &mut SqliteConnection,
     (theirs, here): (i64, i64),
@@ -219,15 +162,17 @@ pub(super) async fn settle_named(
     coins: &HashMap<i64, Vec<i64>>,
     waits: &mut Waits,
 ) -> Result<()> {
-    if status == TransactionStatus::Failed.as_str() {
-        return Ok(());
-    }
+    let failed = status == TransactionStatus::Failed.as_str();
     for output in coins.get(&theirs).into_iter().flatten() {
-        sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
-            .bind(here)
-            .bind(output)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(
+            "UPDATE outputs SET spendable = 0, spent_by = ?1 \
+             WHERE output_id = ?2 AND (spent_by IS NULL OR NOT ?3)",
+        )
+        .bind(here)
+        .bind(output)
+        .bind(failed)
+        .execute(&mut *conn)
+        .await?;
         waits.resolve(*output);
     }
     Ok(())
@@ -259,157 +204,99 @@ pub(super) async fn settle_spends(
         .and_then(|txid| super::abort_recovery::transaction_of(&txid, raw))
         .map(|tx| extract_input_outpoints(&tx));
     for outpoint in spends.into_iter().flatten() {
-        spend(&mut *conn, user_id, (here, tx.updated_at), &outpoint, waits).await?;
+        spend(&mut *conn, user_id, here, &outpoint, waits).await?;
     }
     Ok(())
 }
 
 /// The end of a run: a coin that still awaits its spender takes the
 /// transaction held here whose bytes spend it, whichever chunk or sync
-/// brought that.
+/// brought that. One pass over the user's transactions, only where a coin
+/// waits.
 pub(super) async fn settle_waiting(
     conn: &mut SqliteConnection,
     user_id: i64,
     waits: &mut Waits,
 ) -> Result<()> {
-    let ids = waits.awaited.keys().copied().collect();
-    let waiting = outpoints_of(&mut *conn, ids).await?;
-    for found in live_spends(&mut *conn, &waiting).await? {
-        if found.user_id == user_id {
-            let here = (found.here, found.date);
-            spend(&mut *conn, user_id, here, &found.outpoint, waits).await?;
+    const PAGE: i64 = 500;
+    if waits.awaited.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = waits.awaited.keys().copied().collect();
+    let waiting: Vec<(String, u32)> = sqlx::query_as(
+        "SELECT t.txid, o.vout FROM outputs o \
+         JOIN transactions t ON t.transaction_id = o.transaction_id \
+         WHERE o.output_id IN (SELECT value FROM json_each(?)) \
+           AND o.user_id = ? AND t.txid IS NOT NULL",
+    )
+    .bind(serde_json::to_string(&ids)?)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let waiting: HashSet<(String, u32)> = waiting.into_iter().collect();
+    let mut after = 0;
+    while !waiting.is_empty() {
+        let page: Vec<(i64, String, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT t.transaction_id, t.txid, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) \
+             FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+             WHERE t.user_id = ? AND t.transaction_id > ? \
+               AND t.status <> 'failed' AND t.txid IS NOT NULL \
+             ORDER BY t.transaction_id LIMIT ?",
+        )
+        .bind(user_id)
+        .bind(after)
+        .bind(PAGE)
+        .fetch_all(&mut *conn)
+        .await?;
+        let Some((last, ..)) = page.last() else { break };
+        after = *last;
+        for (here, txid, raw) in &page {
+            let Some(tx) = (raw.as_deref())
+                .and_then(|raw| bsv_rs::transaction::Transaction::from_binary(raw).ok())
+            else {
+                continue;
+            };
+            let mut spends = extract_input_outpoints(&tx);
+            spends.retain(|outpoint| waiting.contains(outpoint));
+            if spends.is_empty() || !tx.id().eq_ignore_ascii_case(txid) {
+                continue;
+            }
+            for outpoint in &spends {
+                spend(&mut *conn, user_id, *here, outpoint, waits).await?;
+            }
         }
     }
     Ok(())
 }
 
-/// The outpoint of each of the outputs `ids` whose transaction has a txid.
-async fn outpoints_of(
-    conn: &mut SqliteConnection,
-    ids: Vec<i64>,
-) -> Result<HashMap<(String, u32), Vec<i64>>> {
-    let mut outpoints: HashMap<_, Vec<i64>> = HashMap::new();
-    if ids.is_empty() {
-        return Ok(outpoints);
-    }
-    let rows: Vec<(i64, String, u32)> = sqlx::query_as(
-        "SELECT o.output_id, t.txid, o.vout FROM outputs o \
-         JOIN transactions t ON t.transaction_id = o.transaction_id \
-         WHERE o.output_id IN (SELECT value FROM json_each(?)) AND t.txid IS NOT NULL",
-    )
-    .bind(serde_json::to_string(&ids)?)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (id, txid, vout) in rows {
-        outpoints.entry((txid, vout)).or_default().push(id);
-    }
-    Ok(outpoints)
-}
-
-/// A transaction held here, not `failed`, whose bytes spend `outpoint`.
-struct LiveSpend {
-    here: i64,
-    user_id: i64,
-    date: DateTime<Utc>,
-    outpoint: (String, u32),
-}
-
-/// Which of `wanted` the transactions of this store that are not `failed`
-/// spend, by bytes that hash to their txid: one pass over them, however
-/// many are wanted, and none where none is.
-async fn live_spends(
-    conn: &mut SqliteConnection,
-    wanted: &HashMap<(String, u32), Vec<i64>>,
-) -> Result<Vec<LiveSpend>> {
-    const PAGE: i64 = 500;
-    let mut found = Vec::new();
-    let mut after = 0;
-    while !wanted.is_empty() {
-        let page = sqlx::query(
-            "SELECT t.transaction_id, t.user_id, t.updated_at, t.txid, \
-                    COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) AS raw \
-             FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
-             WHERE t.transaction_id > ? AND t.status <> 'failed' AND t.txid IS NOT NULL \
-             ORDER BY t.transaction_id LIMIT ?",
-        )
-        .bind(after)
-        .bind(PAGE)
-        .fetch_all(&mut *conn)
-        .await?;
-        let Some(last) = page.last() else { break };
-        after = last.get("transaction_id");
-        for row in &page {
-            let raw: Option<&[u8]> = row.get("raw");
-            let Some(tx) =
-                raw.and_then(|raw| bsv_rs::transaction::Transaction::from_binary(raw).ok())
-            else {
-                continue;
-            };
-            let mut spends = extract_input_outpoints(&tx);
-            spends.retain(|outpoint| wanted.contains_key(outpoint));
-            if !spends.is_empty() && tx.id().eq_ignore_ascii_case(row.get("txid")) {
-                found.extend(spends.into_iter().map(|outpoint| LiveSpend {
-                    here: row.get("transaction_id"),
-                    user_id: row.get("user_id"),
-                    date: row.get("updated_at"),
-                    outpoint,
-                }));
-            }
-        }
-    }
-    Ok(found)
-}
-
 /// The user's coin at an outpoint is spent by this store's transaction
-/// `here`, the sender's row of it dated `date`, where no spender is recorded
-/// or the recorded one is `failed`.
+/// `here`, where no spender is recorded or the recorded one is `failed`.
 async fn spend(
     conn: &mut SqliteConnection,
     user_id: i64,
-    (here, date): (i64, DateTime<Utc>),
+    here: i64,
     (txid, vout): &(String, u32),
     waits: &mut Waits,
 ) -> Result<()> {
-    let coins: Vec<(i64, bool, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT o.output_id, o.spendable, o.updated_at FROM outputs o \
-         LEFT JOIN transactions s ON s.transaction_id = o.spent_by \
-         WHERE o.transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ?) \
-           AND o.vout = ? AND o.user_id = ? AND (o.spent_by IS NULL OR s.status = 'failed')",
+    let spent: Vec<i64> = sqlx::query_scalar(
+        "UPDATE outputs SET spendable = 0, spent_by = ? \
+         WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ?) \
+           AND vout = ? AND user_id = ? \
+           AND (spent_by IS NULL \
+                OR spent_by IN (SELECT transaction_id FROM transactions WHERE status = 'failed')) \
+         RETURNING output_id",
     )
+    .bind(here)
     .bind(txid)
     .bind(user_id)
     .bind(i64::from(*vout))
     .bind(user_id)
     .fetch_all(&mut *conn)
     .await?;
-    for (output, offered, row) in coins {
-        sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
-            .bind(here)
-            .bind(output)
-            .execute(&mut *conn)
-            .await?;
-        waits.close(output, row, date, offered);
+    for output in spent {
         waits.resolve(output);
     }
     Ok(())
-}
-
-/// Does a transaction of this store that is not `failed` spend the output
-/// `id`, one an older row closed, by its bytes? Asked before a row older
-/// than this store's opens it. The store's transactions are read once a
-/// chunk, for every such output: a chunk's own are in before its outputs.
-pub(super) async fn spent_by_a_live_one(
-    conn: &mut SqliteConnection,
-    id: i64,
-    waits: &mut Waits,
-) -> Result<bool> {
-    if waits.live.is_none() {
-        let closed = outpoints_of(&mut *conn, waits.closings.keys().copied().collect()).await?;
-        let found = live_spends(&mut *conn, &closed).await?;
-        let ids = found.iter().filter_map(|found| closed.get(&found.outpoint));
-        waits.live = Some(ids.flatten().copied().collect());
-    }
-    Ok(waits.live.as_ref().is_some_and(|live| live.contains(&id)))
 }
 
 /// Every coin of the store that awaits its spender, whichever sender's sync
