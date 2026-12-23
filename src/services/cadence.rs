@@ -37,9 +37,10 @@
 //!   input is released), or the source retired as a phantom (dropped).
 //! - **How fast, within a pass.** [`STRANGER_SPEND_LOOKUP_PACE`] between
 //!   two outpoints, a courtesy to the explorers' public rate.
-//! - **Who starts a pass.** The wallet's host, through
-//!   `StorageSqlx::recheck_locked_inputs` with its own limit per pass; a
-//!   pass asks only about the rows due by the backoff above, so starting
+//! - **Who starts a pass.** The `Monitor`'s unfail task, at most twenty
+//!   outpoints a pass, the longest due first, and a host that
+//!   calls `StorageSqlx::recheck_locked_inputs` itself, with its own limit;
+//!   a pass asks only about the rows due by the backoff above, so starting
 //!   passes more often asks nothing more.
 //!
 //! These numbers are not a budget to raise. An outpoint that sits at the

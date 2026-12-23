@@ -64,7 +64,10 @@ fn judge(act: Act, cause: Cause, got: &Reading) -> Option<String> {
                 && !got.taken_after_abort
         }
         // The retire path's write after its refused promotion writes its own
-        // `invalid` over the verdict's word, as it did.
+        // `invalid` over the verdict's word, as it did. The unfail task's
+        // pass then re-checks the loser's inputs (a provider answers both
+        // unspent): the one the proven competitor spends stays closed, the
+        // other, which nothing spends, comes back.
         Cause::Competitor => {
             got.row.as_deref() == Some("failed")
                 && got.request.as_deref()
@@ -73,7 +76,12 @@ fn judge(act: Act, cause: Cause, got: &Reading) -> Option<String> {
                     } else {
                         "doubleSpend"
                     })
-                && got.inputs == want_inputs("own")
+                && got.inputs
+                    == if act == Act::Unfail {
+                        vec![(false, "own".to_string()), (true, "none".to_string())]
+                    } else {
+                        want_inputs("own")
+                    }
                 && !got.taken_after_abort
         }
         // Its inputs still locked (the retire path's `failed`): a take does

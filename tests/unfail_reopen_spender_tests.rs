@@ -1043,6 +1043,49 @@ async fn a_spender_by_bytes(s: &StorageSqlx, outpoint: &str, status: &str) -> St
     spender
 }
 
+/// A host that runs the `Monitor` and nothing else: the input a failed
+/// action still holds comes back on the chain's word, in one pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_monitor_pass_returns_an_input_a_failed_action_holds() {
+    let (s, coin, _) = a_failed_action_holds_its_input().await;
+    let monitor = Monitor::new(s.clone(), Arc::new(nothing_known()));
+    let results = monitor.run_once().await.expect("the pass");
+    for (task, result) in &results {
+        assert!(result.errors.is_empty(), "{task}: {:?}", result.errors);
+    }
+    assert_eq!(row(&s, &coin).await, "spendable=1 spent_by=None");
+    assert_eq!(s.locked_inputs_pending().await.unwrap(), 0);
+}
+
+/// The Monitor's passes keep the re-check's back-off: an input no provider
+/// answers for is asked about once, not again by a pass before it is due,
+/// and a host's own call between passes still returns it once due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_monitor_pass_keeps_the_back_off_of_an_input_not_answered_for() {
+    let (s, coin, _) = a_failed_action_holds_its_input().await;
+    let down = MockResponse::Error(MockErrorKind::ServiceError, "no answer".to_string());
+    let services = Arc::new(mined(A, down, false));
+    let monitor = Monitor::new(s.clone(), services.clone());
+    monitor.run_once().await.expect("the first pass");
+    monitor.run_once().await.expect("the second pass");
+    assert_eq!(services.call_count("is_utxo"), 1);
+    assert!(row(&s, &coin)
+        .await
+        .starts_with("spendable=0 spent_by=Some("));
+
+    run(
+        &s,
+        "UPDATE locked_input_checks SET next_check_at = datetime('now', '-1 minute')",
+    )
+    .await;
+    let report = s
+        .recheck_locked_inputs(&nothing_known(), 20, true)
+        .await
+        .unwrap();
+    assert_eq!(report.restored, 1);
+    assert_eq!(row(&s, &coin).await, "spendable=1 spent_by=None");
+}
+
 /// A coin two transactions of the wallet spend: its row names the failed one,
 /// and the other, not failed, spends it by its bytes. A provider answers it
 /// unspent: the re-check, a dry run too, leaves it closed and keeps it on the

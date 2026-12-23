@@ -17,6 +17,9 @@ const MEMORY_EVIDENCE_MAX_AGE_SECS: i64 = 2 * 60 * 60;
 /// spender), so two lookup paces keep them under its three a second.
 const WITHHELD_ASK_PACE: std::time::Duration = STRANGER_SPEND_LOOKUP_PACE.saturating_mul(2);
 
+/// The most locked inputs one pass re-checks, of those due.
+const LOCKED_INPUTS_PER_PASS: usize = 20;
+
 /// Private helpers for the `MonitorStorage::un_fail` recovery path.
 impl StorageSqlx {
     /// THE FINAL-VERSUS-TRANSIENT RULE for one broadcaster's refusal
@@ -309,7 +312,28 @@ impl StorageSqlx {
 }
 
 impl StorageSqlx {
+    /// One pass of the unfail task: the transactions failed on a false word
+    /// are recovered, then the inputs a `failed` transaction still holds are
+    /// re-checked, those due by their own back-off (`locked_inputs`). An
+    /// error in one leaves the other its turn.
     pub(super) async fn un_fail_impl(&self) -> Result<()> {
+        let recovered = self.recover_false_failures().await;
+        recovered.and(self.recheck_locked_inputs_pass().await)
+    }
+
+    /// The re-check of the locked inputs, at most
+    /// `LOCKED_INPUTS_PER_PASS` of those due. A store with no
+    /// services set has no one to ask, and the rows wait.
+    async fn recheck_locked_inputs_pass(&self) -> Result<()> {
+        let Ok(services) = self.get_services() else {
+            return Ok(());
+        };
+        self.recheck_locked_inputs(services.as_ref(), LOCKED_INPUTS_PER_PASS, true)
+            .await?;
+        Ok(())
+    }
+
+    async fn recover_false_failures(&self) -> Result<()> {
         let now = chrono::Utc::now();
 
         // ---- Phase A: auto-unfail canary (the producer) ----
