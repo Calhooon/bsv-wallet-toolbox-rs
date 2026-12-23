@@ -92,7 +92,7 @@ async fn what_a_transaction_spends() {
         .await
         .unwrap();
     // The bytes, in each place the store holds a transaction's: the "no" is
-    // read from its first input, the "yes" needs none.
+    // read from its inputs, the "yes" needs none.
     let upper = txid.to_uppercase();
     let bytes = hex::encode(&raw);
     let id = action(&mut c, "held").await;
@@ -146,6 +146,20 @@ async fn what_a_transaction_spends() {
             .await
             .unwrap();
     assert_eq!(vins, [0, 1]);
+    // Any one of them missing, none of the rest is a "no", and nor is it.
+    for missing in vins {
+        run(
+            &mut c,
+            &format!("DELETE FROM tx_inputs WHERE vin = {missing}"),
+        )
+        .await;
+        let gone = [0, 7][missing as usize];
+        for vout in [gone, 1] {
+            assert_eq!(spends(&mut c, &txid, &parent, vout).await.unwrap(), Unknown);
+        }
+        record_inputs_on(&mut c, &txid, &raw).await.unwrap();
+        assert_eq!(spends(&mut c, &txid, &parent, 1).await.unwrap(), No);
+    }
 }
 
 #[tokio::test]

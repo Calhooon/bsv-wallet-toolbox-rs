@@ -25,8 +25,8 @@
 -- (a store that no longer holds the bytes answers "not known" where the coin
 -- has no row). vin is the input's place in the transaction's own bytes. The
 -- rows of a transaction are written when its bytes are stored, all in one
--- write, and only from bytes that hash to the txid; so one row with a vin says
--- every input is here, and a coin that is not among them is a "no". An action
+-- write, and only from bytes that hash to the txid. A coin that is not among
+-- them is a "no" where every input its bytes name has its row here. An action
 -- with no bytes yet has no row: its coins are outputs.spent_by, and nothing is
 -- guessed. A NULL vin is a transaction somebody NAMED as the coin's spender
 -- and whose bytes are not held: a coin holds as many of those as were named,
