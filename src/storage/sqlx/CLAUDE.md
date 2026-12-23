@@ -214,7 +214,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `destroy()` | Drop all tables |
 | `find_or_insert_user()` | Get or create user by identity key |
 | `insert_certificate()` | Insert new certificate |
-| `insert_certificate_field()` | Insert certificate field with keyring |
+| `insert_certificate_field()` | Insert certificate field with keyring, on a certificate of the caller's alone (`AccessDenied` else) |
 | `relinquish_certificate()` | Soft-delete certificate |
 | `relinquish_output()` | Remove output from basket |
 | `abort_action()` | Abort pending transaction, release locked outputs (delegates to abort_action.rs) |
@@ -224,7 +224,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `update_transaction_status_after_broadcast()` | Update tx status after broadcast success/failure (delegates to process_action.rs) |
 | `update_transaction_status_after_post()` | The wallet's post (the composition's, and `sign_action`'s since #330): the `processActionPost` note with the per-instance words, then the statuses as `update_transaction_status_after_broadcast()` (#187) |
 | `review_status()` | Sync proven_tx_req completion status to transaction table |
-| `purge_data()` | Purge old failed/invalid proven_tx_reqs, clean completed raw data |
+| `purge_data()` | Clear the raw data of the caller's old completed transactions; delete old failed/invalid proven_tx_reqs whose txid the caller has a row of and no other user has |
 | `begin_transaction()` | Begin a TrxToken transaction scope; returns opaque u64 token |
 | `commit_transaction()` | Commit a TrxToken transaction scope |
 | `rollback_transaction()` | Rollback a TrxToken transaction scope |
@@ -252,10 +252,9 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `abort_abandoned()` | Query unsigned/unprocessed outgoing transactions older than timeout, abort each via `abort_action` |
 | `un_fail()` | Re-check failed transactions and `unfail` requests against the chain; found, restore to unmined/unproven; an `unfail` request with no proof goes to `invalid` only while it still reads `unfail`. An output of a recovered transaction opens only when a provider answers it unspent, its row records no spender and `stored_spenders` finds none (read inside the write that opens it). Each output the recovery leaves closed is recorded as withheld in the recovery's own write; the record goes in the write that opens the output, or once a completed spender is held or a provider answers it spent with proof; with no answer, a hint, any other spender, an unread row or a busy store it stays and a later pass tries again (`try_withheld_outputs`, one call and at most 20 records a pass). The pass ends with the re-check of the inputs a failed transaction still holds (`recheck_locked_inputs`, at most 20 of those due) |
 | `review_status()` | Monitor-level status review across all users (no AuthId required); an invalid request fails its outgoing transaction rows a broadcaster may have taken (`unproven`, `sending`, `completed`; a row never broadcast keeps its word; a received row only on evidence against its transaction on record, `word_scope.rs`) and voids their created outputs atomically, leaving consumed inputs unchanged; every terminal failed creator's outputs still `spendable = 1` are voided each pass, so a store from 0.13.0 heals on the pass after upgrade (#175) |
-| `purge_data()` | Monitor-level purge (no AuthId required) |
+| `purge_data()` | Monitor-level purge (no AuthId required); the one purge of `monitor_events` |
 | `try_acquire_task_lock()` | Acquire in-memory task lock for multi-instance monitor support (lock TTL = 2x task interval) |
 | `release_task_lock()` | Release a previously acquired task lock |
-| `update_proven_tx_req_status()` | Update proven_tx_req status directly |
 | `mark_transaction_seen_on_network()` / `mark_transaction_seen_on_network_by()` | One transaction for both statuses and the provider hint; one busy wait on the SEEN, IN_BLOCK and MINED callback status paths (#205) |
 
 ### Utility Methods (on `StorageSqlx` directly)
@@ -353,6 +352,7 @@ pub async fn abort_action_internal(
 | UTXO release | Sets `spendable=true`, `spent_by=NULL` for locked inputs |
 | Status update | Sets transaction status to 'failed' |
 | Request | A `noSend` transaction's request is set `invalid` in the same write (the broadcast abort's word), unless another row of its txid that is not failed stands beside it |
+| Another user's row | A request is shared by every user's row of its txid. Aborting a `sending` action leaves it as it reads while another row of the txid is `unproven`, `sending` or `completed` (`other_live_rows_on`), and the walk ends the caller's own descendants alone (`descendants_of_rows`), each by the same rule |
 
 ### Abortable vs Non-Abortable Statuses
 | Abortable | Non-Abortable |
@@ -376,6 +376,8 @@ pub async fn process_action_internal(
 - Args validation (reference, txid, raw_tx)
 - txid validation via double SHA256 hash
 - Transaction lookup by reference with isOutgoing validation
+- The signed inputs are the action's (`refuse_other_inputs`): every coin the action holds is spent, and any other input spends a transaction its stored input BEEF carries, at no output of the caller's; else `ValidationError`, nothing written. The create door hands its template's inputs, `signAction` reads the coins by `spent_by`. The reference checks no input here
+- The request is shared by the txid's users: a second user's action unites `notify` and moves it forward only; a row `unproven`, `sending` or `completed` of another user keeps the word it has
 - inputBEEF validation (ensures not already processed)
 - Status validation (must be 'unsigned' or 'unprocessed')
 - Script verification and offset parsing from raw_tx
@@ -731,7 +733,7 @@ pass's; no door.
 
 | Route | Judged before #426 | The reference (ts-stack@edf6e03) | The verdict |
 |---|---|---|---|
-| create, the caller's `inputBEEF` | structure (`verify_valid(true)`) and roots (`confirm_caller_beef_roots`, `build_input_beef`); no interpreter | `createAction.ts:909` `beef.verify(chainTracker, true)`: `Beef.ts:1020-1034`, `verifyValid` and `isValidRootForHeight`, no `Spend` | judged once: the action stores the caller's unproven transactions in its input BEEF and broadcasts them. The pre-check (no lock held) builds the BEEF without trimming `knownTxids` (its bytes are judged, never returned), then `judge_caller_beef` (`CallerWord`) judges the set: each unproven raw transaction the caller's BEEF brings that the assembly does not prove and the store does not hold (`store_holds`: a row in `transactions`, `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader). An empty set asks no word and no tip. The write-locked step assembles the same caller bytes without the word. The set is independent of the returned format (#454): every option assembles the inputs, `returnTXIDOnly` too (#463: the option drops the door's response BEEF alone), so it judges the same set with the same texts (`create_refuses_a_caller_unproven_parent_without_forkid`, `create_txid_only_refuses_a_caller_unproven_parent_without_forkid`, `create_accepts_a_caller_parent_the_store_holds`) |
+| create, the caller's `inputBEEF` | structure (`verify_valid(true)`) and roots (`confirm_caller_beef_roots`, `build_input_beef`); no interpreter | `createAction.ts:909` `beef.verify(chainTracker, true)`: `Beef.ts:1020-1034`, `verifyValid` and `isValidRootForHeight`, no `Spend` | judged once: the action stores the caller's unproven transactions in its input BEEF and broadcasts them. The pre-check (no lock held) builds the BEEF without trimming `knownTxids` (its bytes are judged, never returned), then `judge_caller_beef` (`CallerWord`) judges the set: each unproven raw transaction the caller's BEEF brings that the assembly does not prove and the caller does not hold (`store_holds`: the caller's own row in `transactions`, or a row in `proven_txs`, read on the pre-check's reader). An empty set asks no word and no tip. The write-locked step assembles the same caller bytes without the word. The set is independent of the returned format (#454): every option assembles the inputs, `returnTXIDOnly` too (#463: the option drops the door's response BEEF alone), so it judges the same set with the same texts (`create_refuses_a_caller_unproven_parent_without_forkid`, `create_txid_only_refuses_a_caller_unproven_parent_without_forkid`, `create_accepts_a_caller_parent_the_store_holds`) |
 | process, the stored post-BEEF (`sendWith`, `verify_stored_post_beef`), a new signed transaction's post and the `sendWith` members its call joins, sent now or queued | structure and roots (`verify_beef_merkle_proofs`, `Strict`) | `processAction.ts:257` `r.beef.verify(chainTracker)`, no `Spend` | not judged: every transaction a post carries is the store's (the posted roots are the wallet's own, their stored ancestry was judged at create or internalize), so no word is asked of them; the structure and roots stay (`process_post_accepts_a_stored_unproven_parent_without_forkid`, `process_new_tx_accepts_a_stored_unproven_parent_without_forkid`, `process_new_tx_accepts_a_joined_members_stored_parent_without_forkid`, their queued twins). A new signed transaction's own inputs are its signing's, the row below |
 | the wallet's own signed transaction (the create door's `signAndProcess`, `signAction`'s `process_action_internal`) | `process_action_writes` checks the txid and the requested outputs' scripts; the signer ran no interpreter on what it signed | `signer/methods/createAction.ts:116-121` `verifyUnlockScripts` before `processAction` (:138); `signAction.ts:86-91` after it (:76); `verifyUnlockScripts.ts:316-321,329-331` skips an input whose source is absent and runs the rest under `{ consensus: true, utxoHeight }` | judged at its signing (#450, the section below): each input whose source bytes are at hand, under the two words; a stored action's later `sendWith` post judges it no second time (`process_post_leaves_the_posted_actions_inputs_to_the_node`) |
 | proof recording (the monitor's ingest, review, reorg) | proofs only | proofs only | not re-judged |
@@ -983,6 +985,7 @@ transaction IDs when the <new|signed> transaction joins the broadcast set`.
 
 ### BEEF Building (1:1 Parity with Go/TypeScript)
 - User inputBEEF merging, recursive ancestor lookup until proven transactions
+- What an answer reads from the store is the caller's own (`transactions` rows of the user, and the requests of their txids) or proven (`get_tx_with_proof` and `get_stored_beef` take the user); a txid only another user holds answers as an unknown one. A monitor's or a post's rebuild passes no user
 - knownTxids trimming to txid-only format, returnTXIDOnly support (the response's BEEF alone: the input BEEF is assembled and stored under every option, #463)
 
 ## Database Schema
@@ -1127,7 +1130,6 @@ All MonitorStorage methods are fully implemented:
 - `abort_abandoned` - queries and aborts stale unsigned/unprocessed transactions
 - `un_fail` - checks chain via services, restores or invalidates failed transactions
 - `try_acquire_task_lock` / `release_task_lock` - multi-instance coordination
-- `update_proven_tx_req_status` - direct status updates
 
 The `review_status` and `purge_data` methods on `WalletStorageWriter` are also fully implemented:
 - `review_status` - syncs completed proven_tx_req status to associated transactions

@@ -4,6 +4,14 @@
 
 ### Changed
 
+- One user's call reads and changes that user's rows alone, on a store that holds several, and the proof request the users of one txid share keeps the word a live transaction (`unproven`, `sending` or `completed`) of any of them needs:
+  - `abortAction` changes the caller's transaction alone, and the caller's own transactions built on it. The shared request keeps its status while another user's transaction needs it.
+  - `insertCertificateField` adds a field to a certificate of the caller's; any other is refused, `Access denied: Certificate <id> is not this user's`.
+  - `purgeData` of a user deletes a request only where the user has a transaction of its txid and no other user has. Monitor events are the store's: the monitor's purge task deletes them, no user's call does.
+  - `processAction` takes only the transaction its action reserved coins for: one that leaves out a coin the action holds, or spends another coin of the caller's or an output of a transaction its input BEEF does not carry, is refused, `Validation error: The rawTx parameter must be the transaction of its action: ...`, and nothing is written. The reference checks no input there. Where another user already holds the txid, the request keeps both users' `notify` ids and moves forward only; the caller's transaction follows a request that was already posted.
+  - `createAction` and `listOutputs` build a BEEF from the caller's own transactions and from proven ones. Under `trustSelf: "known"` a txid the caller does not hold and no proof covers is refused as unknown.
+  - `createAction` judges the scripts of each unproven transaction in the caller's `inputBEEF` unless the caller's own store rows, or a proof, hold it.
+  - What a host does: a host that signs for itself passes `processAction` the transaction `createAction` answered, with its inputs; a host that called a user's `purgeData` to clear monitor events runs the monitor's `PurgeTask`, or `MonitorStorage::purge_data`.
 - `StorageSqlx` answers an `AuthId` only when its `users` row of `user_id` carries `identity_key`, at every method that takes one. Any other pair, and a number no row has, is refused with `Error::AuthenticationRequired` (`Authentication required`), as an `AuthId` with no number already was, and nothing is written. A user's identity key is read from the store once and then held in memory. What a host does: an `AuthId` is the pair the store gave you, from that store's `find_or_insert_user` or the manager's `get_auth`; a number from another store, or an identity key made up beside a right number, is now refused.
 - The status review answers as 0.13.10 does beside a proof the store holds (#913, the rows that follow the receive door's):
   - The status review fails no transaction whose request reads `invalid` while the store holds a proof row of it. The proof is asked of the store's chain tracker: confirmed, the transaction and the request are `completed` and its outputs stay; refuted, the proof row goes and the proof is asked for again; not answered, nothing moves. A transaction that links a proof beside a request no task asks (`nosend`, `doubleSpend`, `notFound`), or beside no request, is read the same way; refuted, the proof row and its check record go and the link is cleared.
@@ -49,6 +57,10 @@
   - The migration `007_transactions_updated_at`, an index, is in the list. It
     runs at the next open of a store that lacks the index, so that one open
     writes, and answers busy if another process holds the store.
+
+### Removed
+
+- `WalletStorageWriter::mark_internalized_tx_failed` and `MonitorStorage::update_proven_tx_req_status`, on every store, the manager and the storage client, and `markInternalizedTxFailed` on the storage wire: each named a transaction by its txid with no caller. Nothing in the crate called them. A host ends a transaction of its own with `abortAction`; a transaction the network refuses is ended by the monitor.
 
 ### Hosts
 

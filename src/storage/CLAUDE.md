@@ -69,12 +69,12 @@ Write operations (extends `WalletStorageReader`):
 | `process_action()` | Process action after signing |
 | `internalize_action()` | Import an external transaction |
 | `insert_certificate()` | Add a certificate |
-| `insert_certificate_field()` | Add a certificate field value |
+| `insert_certificate_field()` | Add a value to a certificate of the caller's; any other certificate is `AccessDenied` |
 | `relinquish_certificate()` | Verify one match by user, type, certifier and serial, then soft-delete it in one write transaction; zero or multiple matches refuse with `BadRequest` and `Result must exist and be unique.` (#430) |
 | `relinquish_output()` | Release an output |
 | `update_transaction_status_after_broadcast()` | Update tx/proven_tx_req status after broadcast attempt |
 | `review_status()` | Review storage status, clean up aged items |
-| `purge_data()` | Remove old completed/failed records |
+| `purge_data()` | Remove old records that are the caller's alone: a request another user's row names stays, and monitor events are the monitor's own purge's |
 | `begin_transaction()` | Start a new transaction scope, returns `TrxToken` |
 | `commit_transaction()` | Commit all operations under a `TrxToken` |
 | `rollback_transaction()` | Discard all operations under a `TrxToken` |
@@ -113,10 +113,9 @@ Background monitoring operations (extends `WalletStorageProvider`). Used by the 
 | `abort_abandoned()` | Cancel stale unsigned/unprocessed transactions |
 | `un_fail()` | Attempt recovery of incorrectly failed transactions |
 | `review_status()` | Monitor-level status review across all users (no AuthId required); an invalid request fails its transaction, unless it was never broadcast, and voids its created outputs atomically, leaving consumed inputs unchanged; every terminal failed creator's outputs still `spendable = 1` are voided each pass, so a store from 0.13.0 heals on the pass after upgrade (#175) |
-| `purge_data()` | Monitor-level purge across all users (no AuthId required) |
+| `purge_data()` | Monitor-level purge across all users (no AuthId required), the store's monitor events included |
 | `try_acquire_task_lock()` | Acquire distributed lock for multi-instance support (default: always acquires) |
 | `release_task_lock()` | Release a previously acquired task lock (default: no-op) |
-| `update_proven_tx_req_status()` | Update proven_tx_req status (used by reorg task; default: logs warning) |
 
 This trait mirrors Go's `MonitoredStorage` interface and encapsulates the full logic for each operation: querying, calling external services, and updating records. Note that `review_status()` and `purge_data()` here are monitor-level variants that operate without an `AuthId`, unlike the per-user versions on `WalletStorageWriter`. The `try_acquire_task_lock` / `release_task_lock` methods enable multi-instance monitor support where only one daemon executes each task at a time; they default to single-instance mode (always acquire, no-op release).
 
