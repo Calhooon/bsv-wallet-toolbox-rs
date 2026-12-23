@@ -111,7 +111,8 @@ impl WalletSigner {
         inputs: &[SignerInput],
         proto_wallet: &ProtoWallet,
     ) -> Result<Vec<u8>> {
-        // Parse the unsigned transaction
+        // Read whole here: with no input to sign, nothing below reads it.
+        parse_transaction(unsigned_tx)?;
         let mut tx_data = unsigned_tx.to_vec();
 
         // For each input that has derivation info, we need to sign it
@@ -337,6 +338,8 @@ impl WalletSigner {
         // Full implementation would derive keys per template and sign inputs
         tracing::debug!("Applying {} unlocking script templates", templates.len());
 
+        // Read whole here: with no template, nothing below reads it.
+        parse_transaction(raw_tx)?;
         let mut tx_data = raw_tx.clone();
 
         for (input_index, template) in templates {
@@ -499,11 +502,18 @@ fn compute_sighash(
     Ok(sha256d(&preimage))
 }
 
-/// Parses a transaction into its components. Every count and length is read
-/// against the bytes that are there: nothing is allocated from a count.
+/// Parses exactly one whole transaction into its components; any other bytes
+/// are an `Error::ValidationError`. Every entry of this module that takes a
+/// transaction reads it here. Every count and length is read against the
+/// bytes that are there: nothing is allocated from a count.
 fn parse_transaction(tx_data: &[u8]) -> Result<(u32, Vec<TxInput>, Vec<TxOutput>, u32)> {
-    read_transaction(&mut Reader::new(tx_data))
-        .map_err(|e| Error::TransactionError(format!("Unexpected transaction data: {e}")))
+    let refused = |why: String| Error::ValidationError(format!("not one whole transaction: {why}"));
+    let mut reader = Reader::new(tx_data);
+    let parts = read_transaction(&mut reader).map_err(|e| refused(e.to_string()))?;
+    match reader.remaining() {
+        0 => Ok(parts),
+        more => Err(refused(format!("{more} bytes follow its lock time"))),
+    }
 }
 
 fn read_transaction(
@@ -1045,10 +1055,65 @@ mod tests {
             assert!(
                 matches!(
                     set_input_sequence(&tx, 0, 1),
-                    Err(Error::TransactionError(_))
+                    Err(Error::ValidationError(_))
                 ),
                 "{what}"
             );
         }
+    }
+
+    /// The answer of each entry that is given a transaction's bytes, with an
+    /// input to act on and, where the entry takes a list, with none.
+    fn every_entry(tx: &[u8]) -> Vec<(&'static str, Result<Vec<u8>>)> {
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_bytes(&[7u8; 32]).unwrap()));
+        let signer = WalletSigner::new(None);
+        let coin = own_coin(&wallet);
+        let scripted = SignerInput {
+            unlocking_script: Some(vec![0x51]),
+            ..coin.clone()
+        };
+        let template = signer.create_unlock_template("prefix", "suffix", ScriptType::P2PKH, 1_000);
+        let sign = |inputs: &[SignerInput]| signer.sign_transaction(tx, inputs, &wallet);
+        let apply = |templates: &[(usize, UnlockingScriptTemplate)]| {
+            signer.apply_templates(&mut tx.to_vec(), templates, &wallet)
+        };
+        vec![
+            ("sign_input", signer.sign_input(tx, 0, &coin, &wallet)),
+            ("sign_transaction", sign(std::slice::from_ref(&coin))),
+            ("sign_transaction, a script given", sign(&[scripted])),
+            ("sign_transaction, no inputs", sign(&[])),
+            ("apply_templates", apply(&[(0, template)])),
+            ("apply_templates, no templates", apply(&[])),
+            (
+                "insert_unlocking_script",
+                insert_unlocking_script(tx, 0, &[0x51]),
+            ),
+            ("set_input_sequence", set_input_sequence(tx, 0, 1)),
+        ]
+    }
+
+    #[test]
+    fn every_entry_reads_exactly_one_whole_transaction() {
+        let whole = unsigned(1);
+        for (entry, answer) in every_entry(&whole) {
+            assert!(answer.is_ok(), "{entry}: {answer:?}");
+        }
+        let longer = [&whole[..], &[0]].concat();
+        let twice = [&whole[..], &whole].concat();
+        let shorter = &whole[..whole.len() - 1];
+        let mut wrong = Vec::new();
+        for (what, tx) in [
+            ("one byte more", &longer[..]),
+            ("two transactions", &twice),
+            ("one byte less", shorter),
+            ("no bytes", &[]),
+        ] {
+            for (entry, answer) in every_entry(tx) {
+                if !matches!(answer, Err(Error::ValidationError(_))) {
+                    wrong.push(format!("{what}: {entry}: {:?}", answer.map(|_| "taken")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

@@ -202,6 +202,7 @@
 
 ### Fixed
 
+- `WalletSigner::sign_transaction`, `sign_input` and `apply_templates`, and `set_input_sequence`, take exactly one whole transaction, with or without inputs or templates to act on. Any other bytes are `Error::ValidationError`, `not one whole transaction: <reason>`.
 - `WalletSigner::sign_input` answers `Error::ValidationError` for an input index the transaction does not have, as `set_input_sequence` does, and so does placing an unlocking script. The signer reads a transaction with `bsv-rs`'s `Reader`, each count and length against the bytes that are there.
 - `WalletStorageManager` answers `storage_identity_key()` and `storage_name()` for its active store; before the first open for the store ahead in its order, and with no store the empty text.
 - `n_lock_time_is_final` compares a lock time in seconds with the whole clock, past 2106 too, and answers an error where the system clock reads a time before 1970.
