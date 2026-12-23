@@ -239,6 +239,34 @@ pub(crate) async fn stored_spenders_of_output(
     Ok(answer)
 }
 
+/// How far behind the spending's own stamp a `completed` row is still read:
+/// the two stamps are the host's clock, which may be set back a little.
+const CLOCK_SLACK_MINUTES: i64 = 10;
+
+/// The user's transactions that stand and may spend a coin handed out at
+/// `?2` (to the transaction `?3`), with their bytes, the `completed` ones
+/// ahead. Each arm seeks an index: `idx_transactions_status` on the ranges
+/// that leave out `completed` and `failed`, `idx_transactions_updated_at` for
+/// what completed since, the primary key for a row written later whatever its
+/// stamps (a sync keeps its reader's). The unary plus keeps the planner off
+/// the status index, which would read every `completed` row.
+const STANDING_SPENDERS_SQL: &str =
+    "WITH coin(bytes) AS MATERIALIZED (SELECT unhex(value) FROM json_each(?4)) \
+     SELECT t.transaction_id, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) AS raw \
+     FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
+     WHERE t.transaction_id IN ( \
+         SELECT transaction_id FROM transactions WHERE status < 'completed' \
+         UNION ALL SELECT transaction_id FROM transactions \
+                   WHERE status > 'completed' AND status < 'failed' \
+         UNION ALL SELECT transaction_id FROM transactions WHERE status > 'failed' \
+         UNION ALL SELECT transaction_id FROM transactions \
+                   WHERE updated_at >= ?2 AND +status = 'completed' \
+         UNION ALL SELECT transaction_id FROM transactions \
+                   WHERE transaction_id > ?3 AND +status = 'completed') \
+       AND +t.user_id = ?1 AND t.transaction_id IS NOT ?3 AND raw IS NOT NULL \
+       AND EXISTS (SELECT 1 FROM coin WHERE instr(raw, coin.bytes) > 0) \
+     ORDER BY t.status = 'completed' DESC, t.transaction_id";
+
 /// A COIN A STANDING TRANSACTION SPENDS IS OPENED BY NO ABORT AND NO
 /// RELEASE. Called in the write that opened `outputs`, whatever opened them:
 /// each one that a transaction of its own user spends by its bytes, whatever
@@ -248,9 +276,14 @@ pub(crate) async fn stored_spenders_of_output(
 /// coin went to another: the coin's row names one of them, and only the
 /// bytes tell of the other once that one ends.
 ///
-/// One pass over the bytes of the user's transactions that are not `failed`,
-/// matched in memory; `ending` is the one whose end opened them. Returns the
-/// outputs closed.
+/// One pass over the bytes of the user's transactions that may, those that
+/// carry an outpoint parsed: every one neither `failed` nor `completed`, and of the
+/// `completed` ones those this store wrote or last changed since the
+/// spending began ([`STANDING_SPENDERS_SQL`]). An older one was `completed`
+/// before the coin was handed out, so the coin was not free to hand out: the
+/// pass does not grow with the wallet's past. `ending` is the transaction
+/// whose end opened them; with none the spending began, at the earliest, with
+/// the outputs' own transactions. Returns the outputs closed.
 pub(crate) async fn close_if_spent_here(
     conn: &mut SqliteConnection,
     outputs: &[i64],
@@ -270,6 +303,24 @@ pub(crate) async fn close_if_spent_here(
     .bind(serde_json::to_string(outputs)?)
     .fetch_all(&mut *conn)
     .await?;
+    if opened.is_empty() {
+        return Ok(closed);
+    }
+    let began = match ending {
+        Some(_) => {
+            sqlx::query_scalar("SELECT created_at FROM transactions WHERE transaction_id = ?")
+                .bind(ending)
+        }
+        None => sqlx::query_scalar(
+            "SELECT MIN(created_at) FROM transactions WHERE transaction_id IN \
+             (SELECT transaction_id FROM outputs \
+              WHERE output_id IN (SELECT value FROM json_each(?)))",
+        )
+        .bind(serde_json::to_string(outputs)?),
+    };
+    let began: Option<chrono::DateTime<chrono::Utc>> =
+        began.fetch_optional(&mut *conn).await?.flatten();
+    let since = began.unwrap_or_default() - chrono::Duration::minutes(CLOCK_SLACK_MINUTES);
     let users: BTreeSet<i64> = opened.iter().map(|(_, user, ..)| *user).collect();
     for user in users {
         let coins: HashMap<(String, u32), i64> = opened
@@ -277,18 +328,20 @@ pub(crate) async fn close_if_spent_here(
             .filter(|(_, of, ..)| *of == user)
             .map(|(id, _, txid, vout)| ((txid.clone(), *vout), *id))
             .collect();
+        let needles: Vec<String> = coins
+            .keys()
+            .filter_map(super::competitor_proof::outpoint_bytes)
+            .map(hex::encode)
+            .collect();
+        let needles = serde_json::to_string(&needles)?;
         let mut spent = Vec::new();
         {
-            let mut standing = sqlx::query_as::<_, (i64, Vec<u8>)>(
-                "SELECT t.transaction_id, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) AS raw \
-                 FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
-                 WHERE t.user_id = ? AND t.transaction_id IS NOT ? \
-                   AND t.status <> 'failed' AND raw IS NOT NULL \
-                 ORDER BY t.status = 'completed' DESC, t.transaction_id",
-            )
-            .bind(user)
-            .bind(ending)
-            .fetch(&mut *conn);
+            let mut standing = sqlx::query_as::<_, (i64, Vec<u8>)>(STANDING_SPENDERS_SQL)
+                .bind(user)
+                .bind(since)
+                .bind(ending)
+                .bind(&needles)
+                .fetch(&mut *conn);
             while let Some((spender, raw)) = standing.try_next().await? {
                 let Ok(tx) = bsv_rs::transaction::Transaction::from_binary(&raw) else {
                     continue;

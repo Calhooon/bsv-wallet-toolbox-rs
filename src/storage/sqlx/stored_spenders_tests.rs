@@ -7,7 +7,7 @@ use sqlx::Row;
 
 use super::super::reorg_tests::{seed_user, storage};
 use super::super::StorageSqlx;
-use super::{stored_spenders_of_output, StoredSpenders};
+use super::{stored_spenders_of_output, StoredSpenders, STANDING_SPENDERS_SQL};
 use crate::storage::traits::WalletStorageWriter;
 
 const SOURCE: &str = "0102030405060708091011121314151617181920212223242526272829303132";
@@ -478,4 +478,36 @@ async fn a_spender_recorded_on_another_users_row_of_the_outpoint_is_read() {
     let a = spenders(&s, &source, 0).await;
     assert_eq!(ids(&a), vec![spender]);
     assert!(!a.none_held());
+}
+
+/// The abort's search does not grow with the `completed` transactions behind
+/// it: every read of `transactions` seeks an index, and the status index is
+/// sought on ranges that leave `completed` out, never on the word itself.
+#[tokio::test]
+async fn the_standing_spenders_are_sought_and_not_scanned() {
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("plan", &"0".repeat(64)).await.unwrap();
+    storage.make_available().await.unwrap();
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {STANDING_SPENDERS_SQL}"
+    )))
+    .bind(1)
+    .bind(chrono::Utc::now())
+    .bind(1)
+    .bind("[]")
+    .fetch_all(storage.pool())
+    .await
+    .unwrap();
+    let plan: Vec<String> = rows.iter().map(|r| r.get("detail")).collect();
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.starts_with("SCAN t") || step.contains("status=?")),
+        "{plan:#?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_transactions_updated_at (updated_at>?)")),
+        "{plan:#?}"
+    );
 }
