@@ -1,11 +1,12 @@
 //! What the check of a chunk's opened coins costs the writer (#839).
 
-use super::settle_opened;
+use super::{close_spent, settle_run, Waits};
 use crate::storage::{StorageSqlx, WalletStorageWriter};
 
 /// 1,000 coins opened by one chunk on a store of 100,000 transactions, 10 of
 /// them pending and each spending one of the coins: those ten are spent, the
-/// others open, and the check holds the writer under 100 ms.
+/// others open, and the check holds the writer under 100 ms. The end of the run
+/// records the ten spenders.
 #[tokio::test]
 async fn a_chunk_of_new_coins_asks_the_pending_transactions_once() {
     let s = StorageSqlx::in_memory().await.unwrap();
@@ -44,10 +45,14 @@ async fn a_chunk_of_new_coins_asks_the_pending_transactions_once() {
             &[1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x51, 0, 0, 0, 0],
         ]
         .concat();
+        let txid = bsv_rs::transaction::Transaction::from_binary(&raw)
+            .unwrap()
+            .id();
         sqlx::query(
-            "UPDATE transactions SET status = 'unproven', raw_tx = ? WHERE transaction_id = ?",
+            "UPDATE transactions SET status = 'unproven', raw_tx = ?, txid = ? WHERE transaction_id = ?",
         )
-        .bind(raw)
+        .bind(&raw)
+        .bind(txid)
         .bind(spender)
         .execute(&mut *tx)
         .await
@@ -57,10 +62,26 @@ async fn a_chunk_of_new_coins_asks_the_pending_transactions_once() {
     let opened: Vec<(i64, &str, u32)> = coins.iter().map(|(id, t)| (*id, t.as_str(), 0)).collect();
 
     let started = std::time::Instant::now();
-    settle_opened(&mut tx, user.user_id, &opened).await.unwrap();
+    close_spent(&mut tx, user.user_id, &[], &opened)
+        .await
+        .unwrap();
     let held = started.elapsed();
-    println!("settle_opened: {held:?}");
+    println!("close_spent: {held:?}");
 
+    let closed: Vec<i64> =
+        sqlx::query_scalar("SELECT output_id FROM outputs WHERE spendable = 0 ORDER BY output_id")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    let coins: Vec<i64> = expected.iter().map(|(coin, _)| *coin).collect();
+    assert_eq!(closed, coins);
+    assert!(held.as_millis() < 100, "the check took {held:?}");
+
+    // The end of the run reads every transaction of the user, once.
+    let started = std::time::Instant::now();
+    let mut waits = Waits::default();
+    settle_run(&mut tx, user.user_id, &mut waits).await.unwrap();
+    println!("settle_run: {:?}", started.elapsed());
     let spent: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT output_id, spent_by FROM outputs WHERE spendable = 0 ORDER BY output_id",
     )
@@ -68,5 +89,4 @@ async fn a_chunk_of_new_coins_asks_the_pending_transactions_once() {
     .await
     .unwrap();
     assert_eq!(spent, expected);
-    assert!(held.as_millis() < 100, "the check took {held:?}");
 }

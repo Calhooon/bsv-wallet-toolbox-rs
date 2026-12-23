@@ -354,15 +354,17 @@
     does not hold (not sent yet, or not named by the sender) never clears a
     held spender, where the reference clears it, and a coin the sender holds
     spent is stored closed and takes its spender when that transaction
-    arrives, in the same chunk or a later one, by its id or by the coin its
-    bytes spend. The bytes are read once a chunk's rows are in and again at
-    the end of a sync, and only where they hash to the row's txid; a row
+    arrives, by its id, or at the end of the sync by the coin its bytes
+    spend. The bytes are read only where they hash to the row's txid; a row
     whose own were purged is read by its proof row's. An older
     row closes a coin offered here only where it names a spender, one this
     store does not hold `failed`.
     Until the spender arrives nothing opens the coin: not the status review
     completing a `failed` transaction, nor a take or the unfail task
     recovering one, nor the locked-input re-check, whose dry run says so.
+  - Spends are settled when all of a sync's rows are in, so the size of a chunk
+    never changes which transaction a coin is spent by. Within the sync a coin
+    that a transaction held here spends by its bytes is only closed.
   - A newer output row's `txid` is written, as the reference's merge does not:
     change backed up before its action was signed is listed under its txid and
     can be spent by the store that takes over.
@@ -387,9 +389,9 @@
     no transaction held that spends it. So a backup lists a coin whose spend was aborted only after
     a pass of its own `Monitor`.
   - A coin a row offers that is new to this store, or was closed here with no
-    spender, is stored spent where a pending transaction of the user held here
-    (neither `failed` nor `completed`) spends it by its bytes. The pending
-    transactions are read once a chunk.
+    spender or a `failed` one, is stored spent where a transaction of the user
+    held here that is not `failed` spends it by its bytes. The pending
+    transactions are read once a chunk, all of them once at the end of a sync.
   - A coin the re-check found spent, with proof, stays closed. The merge leaves
     this store's row its own date. The coins that wait are kept in
     `sync_states.sync_map` under `awaitedSpender`, until any sender offers the

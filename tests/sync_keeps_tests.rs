@@ -505,6 +505,7 @@ async fn a_held_coin_takes_a_spender_whose_bytes_only_its_proof_row_has() {
     let mut chunk = transactions(vec![spend]);
     chunk.proven_txs = Some(vec![p]);
     apply(&s, chunk).await;
+    end_run(&s, SRC).await;
     assert_eq!(coins(&s).await, [(false, Some("spend".to_string()))]);
 }
 
@@ -521,6 +522,9 @@ async fn a_held_coin_takes_the_spender_whose_bytes_spend_it() {
         let mut chunk = transactions(vec![spend_of(1, 6, "spend", status)]);
         chunk.outputs = Some(vec![coin(1, 5, status == TransactionStatus::Failed, None)]);
         apply(&s, chunk).await;
+        let open = status == TransactionStatus::Failed;
+        assert_eq!(coins(&s).await, [(open, None)], "within the run");
+        end_run(&s, SRC).await;
         let want = (want.0, want.1.map(str::to_string));
         assert_eq!(coins(&s).await, [want], "{status:?}");
     }
@@ -570,8 +574,8 @@ async fn the_review_does_not_open_a_coin_the_sender_spent() {
 }
 
 /// A coin the sender closed and names no spender of takes the one whose
-/// bytes come in the same sync: in the coin's own chunk, or in an earlier
-/// one, at the end of the run.
+/// bytes come in the same run, in the coin's own chunk or in an earlier one,
+/// at the end of the run.
 #[tokio::test]
 async fn a_new_coin_takes_the_spender_whose_bytes_came_before_it() {
     for one_chunk in [true, false] {
@@ -586,9 +590,9 @@ async fn a_new_coin_takes_the_spender_whose_bytes_came_before_it() {
         } else {
             apply(&s, first).await;
             apply_later(&s, coins_chunk).await;
-            assert_eq!(coins(&s).await, [(false, None)]);
-            apply_later(&s, chunk_for(ALICE)).await;
         }
+        assert_eq!(coins(&s).await, [(false, None)], "one chunk {one_chunk}");
+        end_run(&s, SRC).await;
         let spent = (false, Some("spend".to_string()));
         assert_eq!(coins(&s).await, [spent], "one chunk {one_chunk}");
         assert_eq!(waiting(&s).await, 0, "one chunk {one_chunk}");
@@ -643,6 +647,7 @@ async fn a_coin_resolved_by_another_sender_awaits_no_spender() {
         let mut chunk = transactions(spender.into_iter().collect());
         chunk.outputs = row.map(|row| vec![row]);
         apply_from(&s, &other, chunk).await;
+        end_run(&s, &other).await;
         let want = (want.0, want.1.map(str::to_string));
         assert_eq!(waiting(&s).await, 0, "{want:?}");
         assert_eq!(coins(&s).await, [want]);
@@ -893,7 +898,11 @@ async fn older_release(cases: &[(Closer, Since, bool)]) {
                 )
                 .await;
             }
-            let closed = coins(&s).await;
+            let closed = match since {
+                // The end of the run gives the coin to the one that stands.
+                Since::Live => vec![(false, Some("live".to_string()))],
+                _ => coins(&s).await,
+            };
             spender.status = TransactionStatus::Failed;
             spender.updated_at = at(7);
             let mut release = transactions(vec![spender]);
@@ -1030,9 +1039,10 @@ async fn an_unproven_spend_of_a_third_store_stays_the_coins() {
 }
 
 /// B hears X, A's spend of the coin, then L, C's spend of it, then A's release
-/// of X. The sync opens nothing: the coin stays closed under X, `failed`, and
-/// is queued once. The re-check leaves it so while L lives, and returns it on
-/// an unspent word once L has failed.
+/// of X. The sync opens nothing: the coin is spent by L where L has bytes, else
+/// it stays closed under X, `failed`, queued once, and the re-check leaves it
+/// so while L lives. Once L has failed the coin returns, on an unspent word
+/// where X held it.
 ///
 /// Two stores both made transactions on one coin: outside what the sync
 /// promises (`sync_spends.rs`). The chain's word decides.
@@ -1064,11 +1074,12 @@ async fn a_release_opens_no_coin_a_second_live_transaction_spends() {
             a.abort_action(&AuthId::with_user_id(ALICE, ua), abort)
                 .await
                 .unwrap();
-            let held = [(false, Some(X.to_string()))];
+            let signed = status != "unsigned";
+            let held = [(false, Some(if signed { LIVE } else { X }.to_string()))];
             for _ in 0..2 {
                 sync(&a, &b).await;
                 assert_eq!(coins(&b).await, held, "{case}");
-                assert_eq!(queued(&b).await, 1, "{case}");
+                assert_eq!(queued(&b).await, i64::from(!signed), "{case}");
                 monitor_pass(&b, unspent).await;
                 assert_eq!(coins(&b).await, held, "after a pass, {case}");
                 assert_eq!(listed(&b, ub).await, 0, "{case}");

@@ -281,8 +281,9 @@ unless it is empty: an output sent before its transaction was signed has none.
 `transactionId` is the match key (`EntityOutput.ts:306-311`),
 so an incoming row on another transaction is another output. Null metadata clears the stored value; equal or older rows
 leave it alone. `spentBy` differs since #839: a row that names no spender the
-store holds clears none, and a coin its sender spent stays closed until the
-spender arrives (`sync_spends.rs`). This adds no validation guard. The existing timestamp check
+store holds clears none, and a coin whose spender the sender names stays closed
+until that arrives; spends read from transaction bytes are settled at the end of
+a run (`sync_spends.rs`). This adds no validation guard. The existing timestamp check
 runs in `upsert_output`, called by `process_sync_chunk_internal`; no earlier
 helper compares incoming and local output timestamps.
 

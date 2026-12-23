@@ -562,7 +562,7 @@ async fn apply_chunk(
     }
 
     if chunk_is_empty {
-        super::sync_spends::settle_waiting(&mut *conn, user_id, &mut ids.waits).await?;
+        super::sync_spends::settle_run(&mut *conn, user_id, &mut ids.waits).await?;
         // A coin the run leaves closed by a `failed` transaction: the chain says.
         super::locked_inputs::adopt_locked_inputs_on(&mut *conn).await?;
         result.done = true;
@@ -648,7 +648,7 @@ async fn apply_chunk(
     }
 
     // Process transactions
-    let mut brought: Vec<(i64, &TableTransaction)> = Vec::new();
+    let mut brought = Vec::new();
     if let Some(transactions) = &chunk.transactions {
         let awaiting = super::sync_spends::by_spender(&ids.waits.awaited);
         for tx in transactions {
@@ -669,7 +669,7 @@ async fn apply_chunk(
                 &mut ids.waits,
             )
             .await?;
-            brought.push((upsert_result.local_id, tx));
+            brought.push(upsert_result.local_id);
             remap(
                 transaction_id_map,
                 entity_names::TRANSACTION,
@@ -766,11 +766,8 @@ async fn apply_chunk(
         }
     }
 
-    // What the chunk's transactions spend, now that its coins are in.
-    for (here, tx) in brought {
-        super::sync_spends::settle_spends(&mut *conn, user_id, here, tx, &mut ids.waits).await?;
-    }
-    super::sync_spends::settle_opened(&mut *conn, user_id, &opened).await?;
+    // What is spent here is offered at no point of the run.
+    super::sync_spends::close_spent(&mut *conn, user_id, &brought, &opened).await?;
 
     // Process tx label maps (need transaction and label ID translation)
     if let Some(maps) = &chunk.tx_label_maps {
