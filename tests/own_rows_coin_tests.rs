@@ -119,13 +119,7 @@ async fn a_coin_received_after_its_spend_is_the_spenders() {
 #[tokio::test]
 async fn a_received_coin_is_closed_by_what_stands() {
     let mut wrong = Vec::new();
-    for word in [
-        "nosend",
-        "sending",
-        "unproven",
-        "failed",
-        "another user's",
-    ] {
+    for word in ["nosend", "sending", "unproven", "failed", "another user's"] {
         let f = Fixture::with_tracker().await;
         f.store
             .set_max_acceptable_proof_height(900_090)
