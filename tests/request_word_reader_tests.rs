@@ -1,4 +1,4 @@
-//! The public request reader's words (`find_proven_tx_reqs`): the status a
+//! The public request reader's words (`find_every_proven_tx_req`): the status a
 //! row carries is the word the store holds, a filter by a status finds the
 //! rows of that word, and the sync door writes the same spelling.
 
@@ -6,9 +6,7 @@
 
 use bsv_wallet_toolbox_rs::storage::entities::{ProvenTxReqStatus, TableProvenTxReq};
 use bsv_wallet_toolbox_rs::storage::{FindProvenTxReqsArgs, RequestSyncChunkArgs, SyncChunk};
-use bsv_wallet_toolbox_rs::{
-    StorageSqlx, WalletStorageReader, WalletStorageSync, WalletStorageWriter,
-};
+use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, WalletStorageSync, WalletStorageWriter};
 use ProvenTxReqStatus as Word;
 
 /// Every word this line stores, with the status it is.
@@ -56,7 +54,7 @@ async fn find(store: &StorageSqlx, status: Option<Vec<Word>>) -> Vec<(String, Wo
         ..Default::default()
     };
     let mut found: Vec<_> = store
-        .find_proven_tx_reqs(args)
+        .find_every_proven_tx_req(args)
         .await
         .unwrap()
         .into_iter()

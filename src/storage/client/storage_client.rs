@@ -730,8 +730,11 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         .await
     }
 
+    /// The call names no user on the wire, as the reference's: the server
+    /// answers for the user of its connection.
     async fn find_proven_tx_reqs(
         &self,
+        _auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
         self.rpc_call("findProvenTxReqs", vec![Self::to_value(&args)?])
@@ -1179,6 +1182,15 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
 
 #[async_trait]
 impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
+    /// The reader's own call: a server answers it for its connection's user.
+    async fn find_every_proven_tx_req(
+        &self,
+        args: FindProvenTxReqsArgs,
+    ) -> Result<Vec<TableProvenTxReq>> {
+        self.rpc_call("findProvenTxReqs", vec![Self::to_value(&args)?])
+            .await
+    }
+
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
         self.rpc_call("synchronizeTransactionStatuses", vec![])
             .await

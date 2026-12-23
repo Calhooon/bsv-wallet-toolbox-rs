@@ -5,9 +5,9 @@
 use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
 
 use super::{
-    async_trait, Duration, HeaderTrackerState, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor,
-    PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageProcessActionResults,
-    StorageSqlx, TxSynchronizedStatus,
+    async_trait, Duration, FindProvenTxReqsArgs, HeaderTrackerState, MonitorStorage,
+    ProofIngestOutcome, ProvenTxAnchor, PurgeParams, PurgeResults, Result, ReviewStatusResult,
+    StorageProcessActionResults, StorageSqlx, TableProvenTxReq, TxSynchronizedStatus,
 };
 
 #[async_trait]
@@ -39,6 +39,13 @@ impl MonitorStorage for StorageSqlx {
     ) -> Result<bool> {
         self.set_proven_tx_block_hash_if_empty_impl(txid, block_hash)
             .await
+    }
+
+    async fn find_every_proven_tx_req(
+        &self,
+        args: FindProvenTxReqsArgs,
+    ) -> Result<Vec<TableProvenTxReq>> {
+        self.find_proven_tx_reqs_internal(&args).await
     }
 
     async fn find_proven_txs_by_block_hash(&self, block_hash: &str) -> Result<Vec<ProvenTxAnchor>> {

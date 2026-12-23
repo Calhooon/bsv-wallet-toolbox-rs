@@ -1664,10 +1664,13 @@ where
             // Read it only when this call must post immediately.
             let stored_input_beef = if return_txid_only && !no_send && !accept_delayed_broadcast {
                 self.storage
-                    .find_proven_tx_reqs(crate::storage::FindProvenTxReqsArgs {
-                        txids: Some(vec![txid.clone()]),
-                        ..Default::default()
-                    })
+                    .find_proven_tx_reqs(
+                        &auth,
+                        crate::storage::FindProvenTxReqsArgs {
+                            txids: Some(vec![txid.clone()]),
+                            ..Default::default()
+                        },
+                    )
                     .await?
                     .into_iter()
                     .find(|req| req.txid == txid)
@@ -2810,10 +2813,13 @@ where
             let user = self.storage.find_or_insert_user(&self.identity_key).await;
             let reqs = self
                 .storage
-                .find_proven_tx_reqs(crate::storage::FindProvenTxReqsArgs {
-                    txids: Some(vec![result.txid.clone()]),
-                    ..Default::default()
-                })
+                .find_proven_tx_reqs(
+                    &auth,
+                    crate::storage::FindProvenTxReqsArgs {
+                        txids: Some(vec![result.txid.clone()]),
+                        ..Default::default()
+                    },
+                )
                 .await;
             let words = match (user, reqs) {
                 (Ok((user, _)), Ok(reqs)) => reqs

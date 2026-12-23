@@ -387,7 +387,7 @@ impl StorageSqlx {
         // require services to be configured (parity with the pre-canary
         // no-op path).
         let unfail_reqs = self
-            .find_proven_tx_reqs(FindProvenTxReqsArgs {
+            .find_proven_tx_reqs_internal(&FindProvenTxReqsArgs {
                 status: Some(vec![ProvenTxReqStatus::Unfail]),
                 ..Default::default()
             })

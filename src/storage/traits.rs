@@ -583,9 +583,14 @@ pub trait WalletStorageReader: Send + Sync {
     /// Find outputs matching criteria.
     async fn find_outputs(&self, auth: &AuthId, args: FindOutputsArgs) -> Result<Vec<TableOutput>>;
 
-    /// Find proven transaction requests.
+    /// The proof requests of the transactions the caller holds, a `failed`
+    /// one's included. A request that users share is answered to each, its
+    /// `notify` naming the asking user's transactions alone. The whole
+    /// store's are the monitor's to read,
+    /// [`MonitorStorage::find_every_proven_tx_req`].
     async fn find_proven_tx_reqs(
         &self,
+        auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>>;
 
@@ -1190,6 +1195,18 @@ pub trait MonitorStorage: WalletStorageProvider {
     async fn save_header_tracker_state(&self, state: &HeaderTrackerState) -> Result<()> {
         let _ = state;
         Ok(())
+    }
+
+    /// Every user's proof requests, for the monitor's passes over the store.
+    /// A user's own are [`WalletStorageReader::find_proven_tx_reqs`].
+    async fn find_every_proven_tx_req(
+        &self,
+        args: FindProvenTxReqsArgs,
+    ) -> Result<Vec<TableProvenTxReq>> {
+        let _ = args;
+        Err(Error::StorageError(
+            "find_every_proven_tx_req is not supported by this storage".to_string(),
+        ))
     }
 
     /// Every stored proof anchored to `block_hash` (M19 R1: the reorg task's

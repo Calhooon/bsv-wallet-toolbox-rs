@@ -324,7 +324,22 @@ wire!(
     find_proven_tx_reqs,
     "findProvenTxReqs",
     |c: StorageClient<ProtoWallet>| async move {
-        c.find_proven_tx_reqs(FindProvenTxReqsArgs {
+        c.find_proven_tx_reqs(
+            &auth(),
+            FindProvenTxReqsArgs {
+                base: base(),
+                status: Some(vec![ProvenTxReqStatus::NoSend]),
+                txids: Some(vec![txid()]),
+            },
+        )
+        .await
+    }
+);
+wire!(
+    find_every_proven_tx_req,
+    "findProvenTxReqs",
+    |c: StorageClient<ProtoWallet>| async move {
+        c.find_every_proven_tx_req(FindProvenTxReqsArgs {
             base: base(),
             status: Some(vec![ProvenTxReqStatus::NoSend]),
             txids: Some(vec![txid()]),

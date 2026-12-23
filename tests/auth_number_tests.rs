@@ -38,6 +38,7 @@ enum Door {
     FindCertificates,
     FindOutputBaskets,
     FindOutputs,
+    FindProvenTxReqs,
     ListActions,
     ListCertificates,
     ListOutputs,
@@ -62,10 +63,11 @@ enum Door {
 
 use Door::*;
 
-const DOORS: [Door; 23] = [
+const DOORS: [Door; 24] = [
     FindCertificates,
     FindOutputBaskets,
     FindOutputs,
+    FindProvenTxReqs,
     ListActions,
     ListCertificates,
     ListOutputs,
@@ -216,6 +218,10 @@ impl Fixture {
                 .find_outputs(auth, FindOutputsArgs::default())
                 .await
                 .map(|rows| assert_eq!(rows.len(), 1)),
+            FindProvenTxReqs => s
+                .find_proven_tx_reqs(auth, FindProvenTxReqsArgs::default())
+                .await
+                .map(drop),
             ListActions => {
                 let args: ListActionsArgs = serde_json::from_str(r#"{"labels":[]}"#).unwrap();
                 s.list_actions(auth, args).await.map(drop)

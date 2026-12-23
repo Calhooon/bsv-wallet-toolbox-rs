@@ -1755,10 +1755,14 @@ impl WalletStorageReader for WalletStorageManager {
 
     async fn find_proven_tx_reqs(
         &self,
+        auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.run_as_reader(|active| async move { active.find_proven_tx_reqs(args).await })
-            .await
+        self.run_as_reader(|active| async move {
+            let auth = &self.auth_on(&active, auth).await?;
+            active.find_proven_tx_reqs(auth, args).await
+        })
+        .await
     }
 
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>> {
@@ -2188,6 +2192,14 @@ impl MonitorStorage for WalletStorageManager {
     ) -> Result<()> {
         let state = state.clone();
         self.run_as_writer(|active| async move { active.save_header_tracker_state(&state).await })
+            .await
+    }
+
+    async fn find_every_proven_tx_req(
+        &self,
+        args: FindProvenTxReqsArgs,
+    ) -> Result<Vec<TableProvenTxReq>> {
+        self.run_as_writer(|active| async move { active.find_every_proven_tx_req(args).await })
             .await
     }
 

@@ -56,9 +56,10 @@ impl WalletStorageReader for Forwarding {
     }
     async fn find_proven_tx_reqs(
         &self,
+        auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.inner.find_proven_tx_reqs(args).await
+        self.inner.find_proven_tx_reqs(auth, args).await
     }
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>> {
         self.inner.find_transactions(args).await

@@ -25,6 +25,7 @@ use crate::storage::{AuthId, FindProvenTxReqsArgs, SendWithResult, WalletStorage
 /// an entry `sending` whose request carries the action's own batch.
 async fn moved_in_this_call<S: WalletStorageProvider>(
     storage: &S,
+    auth: &AuthId,
     txid: &str,
     results: Option<&[SendWithResult]>,
 ) -> Vec<(String, Vec<u8>, Vec<u8>)> {
@@ -40,10 +41,13 @@ async fn moved_in_this_call<S: WalletStorageProvider>(
     let mut asked = named.clone();
     asked.push(txid.to_string());
     let reqs = match storage
-        .find_proven_tx_reqs(FindProvenTxReqsArgs {
-            txids: Some(asked),
-            ..Default::default()
-        })
+        .find_proven_tx_reqs(
+            auth,
+            FindProvenTxReqsArgs {
+                txids: Some(asked),
+                ..Default::default()
+            },
+        )
         .await
     {
         Ok(reqs) => reqs,
@@ -179,7 +183,7 @@ pub(super) async fn post_action_with_named<S, V>(
     S: WalletStorageProvider,
     V: WalletServices,
 {
-    let named = moved_in_this_call(storage, txid, send_with_results.as_deref()).await;
+    let named = moved_in_this_call(storage, auth, txid, send_with_results.as_deref()).await;
     let (beef, txids) = the_set(txid, beef_bytes, named);
     tracing::debug!(txid = %txid, txids = ?txids, beef_len = beef.len(), "Posting the action and its named transactions");
     let (words, fault): (Vec<PostBeefResult>, Option<String>) =

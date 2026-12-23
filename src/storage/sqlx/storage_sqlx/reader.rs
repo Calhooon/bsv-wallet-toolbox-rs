@@ -62,9 +62,11 @@ impl WalletStorageReader for StorageSqlx {
 
     async fn find_proven_tx_reqs(
         &self,
+        auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.find_proven_tx_reqs_internal(&args).await
+        let user_id = self.user_id_of(auth).await?;
+        self.find_proven_tx_reqs_of(user_id, &args).await
     }
 
     async fn find_transactions(

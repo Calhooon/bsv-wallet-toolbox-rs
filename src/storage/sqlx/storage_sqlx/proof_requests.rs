@@ -100,7 +100,7 @@ impl StorageSqlx {
             ..Default::default()
         };
 
-        let reqs = self.find_proven_tx_reqs(args).await?;
+        let reqs = self.find_proven_tx_reqs_internal(&args).await?;
         let reqs = self.without_unprovable(reqs).await?;
 
         if reqs.is_empty() {

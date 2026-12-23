@@ -30,8 +30,8 @@ WITH n(x) AS (VALUES (1), (2), (3), (4), (5))
 INSERT INTO proven_tx_reqs (txid, status, raw_tx, updated_at)
 SELECT 'txid-' || x, 'completed', x'00', '2026-01-01T00:00:0' || x || '+00:00' FROM n;
 WITH n(x) AS (VALUES (1), (2), (3), (4), (5))
-INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description)
-SELECT x, 1, 'completed', 'reference-' || x, 0, 'action-' || x FROM n;
+INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description, txid)
+SELECT x, 1, 'completed', 'reference-' || x, 0, 'action-' || x, 'txid-' || x FROM n;
 WITH n(x) AS (VALUES (1), (2), (3), (4), (5))
 INSERT INTO outputs (output_id, user_id, transaction_id, basket_id, spendable, vout, satoshis,
   provided_by, purpose, type, updated_at)
@@ -123,11 +123,14 @@ async fn a_find_answers_its_page() {
         assert_eq!(ids, expected, "certificates, {page:?}");
 
         let found = storage
-            .find_proven_tx_reqs(FindProvenTxReqsArgs {
-                base: base(page),
-                status: Some(vec![ProvenTxReqStatus::Completed]),
-                txids: Some((1..=5).map(|x| format!("txid-{x}")).collect()),
-            })
+            .find_proven_tx_reqs(
+                &auth,
+                FindProvenTxReqsArgs {
+                    base: base(page),
+                    status: Some(vec![ProvenTxReqStatus::Completed]),
+                    txids: Some((1..=5).map(|x| format!("txid-{x}")).collect()),
+                },
+            )
             .await
             .unwrap();
         let ids: Vec<i64> = found.iter().map(|row| row.proven_tx_req_id).collect();

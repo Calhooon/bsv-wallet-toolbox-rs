@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use bsv_wallet_toolbox_rs::monitor::ArcadeEventsTask;
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
-use bsv_wallet_toolbox_rs::storage::{HeaderTrackerState, PurgeParams};
+use bsv_wallet_toolbox_rs::storage::{FindProvenTxReqsArgs, HeaderTrackerState, PurgeParams};
 use bsv_wallet_toolbox_rs::{
     ArcadeMonitorConfig, Monitor, MonitorOptions, MonitorStorage, StorageSqlx, TaskConfig,
     WalletStorageManager, WalletStorageWriter,
@@ -114,6 +114,7 @@ async fn every_call(
         max_acceptable_proof_height();
         save_header_tracker_state(&state);
         load_header_tracker_state();
+        find_every_proven_tx_req(FindProvenTxReqsArgs::default());
         find_proven_txs_by_block_hash(hash);
         find_proven_txs_in_heights(5, 9);
         demote_stale_proof(txid);

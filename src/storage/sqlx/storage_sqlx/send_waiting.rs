@@ -167,7 +167,7 @@ impl StorageSqlx {
     /// names queued for a proof ask. The transaction's word, its inputs and
     /// its outputs do not move (bsv-stack-lean #66). A request already past
     /// the post (`unmined`, `completed`, a host's retire) is not touched. One
-    /// a live row of another user than `user_id` waits on keeps its word, its
+    /// a row of another user than `user_id` waits on keeps its word, its
     /// attempts and its clock: the word of this user's post is a note there.
     pub(in crate::storage::sqlx) async fn record_immediate_broadcast_hint(
         &self,
@@ -244,7 +244,7 @@ impl StorageSqlx {
             ..Default::default()
         };
 
-        let reqs = self.find_proven_tx_reqs(args).await?;
+        let reqs = self.find_proven_tx_reqs_internal(&args).await?;
 
         if reqs.is_empty() {
             return Ok(None);

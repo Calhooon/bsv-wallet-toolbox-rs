@@ -27,7 +27,7 @@ use crate::services::traits::{
 };
 use crate::services::WalletServices;
 use crate::storage::entities::ProvenTxReqStatus;
-use crate::storage::traits::{FindProvenTxReqsArgs, WalletStorageProvider, WalletStorageReader};
+use crate::storage::traits::{FindProvenTxReqsArgs, WalletStorageProvider};
 use crate::storage::MonitorStorage;
 
 /// A transaction spending `parent_txid`:0 that differs from ours by its value.
@@ -607,7 +607,7 @@ async fn a_hint_keeps_a_note_written_while_it_waits() {
         let s = storage().await;
         let ours = seed_announced(&s).await;
         let req = s
-            .find_proven_tx_reqs(FindProvenTxReqsArgs {
+            .find_every_proven_tx_req(FindProvenTxReqsArgs {
                 txids: Some(vec![ours.txid.clone()]),
                 ..Default::default()
             })

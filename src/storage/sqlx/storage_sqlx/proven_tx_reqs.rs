@@ -23,20 +23,58 @@ pub struct UnprovenAdoption {
     pub reqs_created: u64,
 }
 
+/// A request's `notify` with the ids of `held` (a JSON array) alone; `{}`
+/// where it names none of them or does not read.
+fn notify_of(notify: &str, held: &str) -> Result<String> {
+    let held: Vec<i64> = serde_json::from_str(held)?;
+    let stored: serde_json::Value = serde_json::from_str(notify).unwrap_or_default();
+    let ids: Vec<i64> = stored["transactionIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_i64)
+        .filter(|id| held.contains(id))
+        .collect();
+    if ids.is_empty() {
+        return Ok("{}".to_string());
+    }
+    Ok(serde_json::json!({ "transactionIds": ids }).to_string())
+}
+
 impl StorageSqlx {
     // =========================================================================
     // ProvenTxReq Repository
     // =========================================================================
 
-    /// Find proven tx requests.
+    /// Every user's proof requests: the store's own passes read it.
     pub async fn find_proven_tx_reqs_internal(
         &self,
+        args: &FindProvenTxReqsArgs,
+    ) -> Result<Vec<TableProvenTxReq>> {
+        self.read_proven_tx_reqs(None, args).await
+    }
+
+    /// The proof requests of the transactions `user_id` holds, whatever
+    /// their status, each `notify` naming that user's transactions alone.
+    pub(super) async fn find_proven_tx_reqs_of(
+        &self,
+        user_id: i64,
+        args: &FindProvenTxReqsArgs,
+    ) -> Result<Vec<TableProvenTxReq>> {
+        self.read_proven_tx_reqs(Some(user_id), args).await
+    }
+
+    async fn read_proven_tx_reqs(
+        &self,
+        user_id: Option<i64>,
         args: &FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
         let mut sql = String::from(
             r#"
             SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history,
-                   notified, raw_tx, input_beef, batch, notify, created_at, updated_at
+                   notified, raw_tx, input_beef, batch, notify, created_at, updated_at,
+                   (SELECT json_group_array(t.transaction_id) FROM transactions t
+                    WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?) AS held
             FROM proven_tx_reqs
             WHERE 1=1
             "#,
@@ -64,6 +102,13 @@ impl StorageSqlx {
             sql.push_str(" AND updated_at > ?");
         }
 
+        if user_id.is_some() {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM transactions t \
+                 WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?)",
+            );
+        }
+
         // Order
         if args.base.order_descending.unwrap_or(false) {
             sql.push_str(" ORDER BY updated_at DESC");
@@ -74,7 +119,7 @@ impl StorageSqlx {
         // Pagination
         let page = push_page(&mut sql, args.base.paged.as_ref());
 
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
 
         if let Some(ref statuses) = args.status {
             for word in statuses.iter().flat_map(|s| spellings(*s)) {
@@ -91,6 +136,10 @@ impl StorageSqlx {
         if let Some(ref since) = args.base.since {
             query = query.bind(since);
         }
+
+        if let Some(user_id) = user_id {
+            query = query.bind(user_id);
+        }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
         let mut reqs = Vec::new();
@@ -98,6 +147,7 @@ impl StorageSqlx {
             let word: String = row.get("status");
 
             let notified_val: i32 = row.get("notified");
+            let notify: String = row.try_get("notify").unwrap_or_default();
 
             reqs.push(TableProvenTxReq {
                 proven_tx_req_id: row.get("proven_tx_req_id"),
@@ -106,7 +156,10 @@ impl StorageSqlx {
                 attempts: row.get("attempts"),
                 history: row.get("history"),
                 notified: notified_val != 0,
-                notify: row.try_get::<String, _>("notify").unwrap_or_default(),
+                notify: match user_id {
+                    Some(_) => notify_of(&notify, &row.try_get::<String, _>("held")?)?,
+                    None => notify,
+                },
                 raw_tx: row.try_get("raw_tx").ok().flatten(),
                 input_beef: row.try_get("input_beef").ok().flatten(),
                 proven_tx_id: row.get("proven_tx_id"),

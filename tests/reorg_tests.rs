@@ -24,7 +24,7 @@ mod reorg {
     };
     use bsv_wallet_toolbox_rs::storage::entities::ProvenTxReqStatus;
     use bsv_wallet_toolbox_rs::storage::FindProvenTxReqsArgs;
-    use bsv_wallet_toolbox_rs::{AuthId, StorageSqlx, WalletStorageReader, WalletStorageWriter};
+    use bsv_wallet_toolbox_rs::{AuthId, MonitorStorage, StorageSqlx, WalletStorageWriter};
 
     // =========================================================================
     // Mock WalletServices for testing
@@ -543,7 +543,7 @@ mod reorg {
 
         // Verify our proven_tx_req is in the database with 'completed' status
         let reqs = storage
-            .find_proven_tx_reqs(FindProvenTxReqsArgs {
+            .find_every_proven_tx_req(FindProvenTxReqsArgs {
                 status: Some(vec![ProvenTxReqStatus::Completed]),
                 txids: Some(vec![txid.clone()]),
                 ..Default::default()
@@ -810,7 +810,7 @@ mod reorg {
 
         // Verify all 5 proven_tx_reqs are completed
         let reqs = storage
-            .find_proven_tx_reqs(FindProvenTxReqsArgs {
+            .find_every_proven_tx_req(FindProvenTxReqsArgs {
                 status: Some(vec![ProvenTxReqStatus::Completed]),
                 ..Default::default()
             })
@@ -835,7 +835,7 @@ mod reorg {
 
         // Verify we can query the affected transactions via the storage
         let completed_reqs = storage
-            .find_proven_tx_reqs(FindProvenTxReqsArgs {
+            .find_every_proven_tx_req(FindProvenTxReqsArgs {
                 status: Some(vec![
                     ProvenTxReqStatus::Completed,
                     ProvenTxReqStatus::Unmined,

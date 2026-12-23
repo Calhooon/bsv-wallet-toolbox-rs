@@ -183,9 +183,10 @@ impl WalletStorageReader for Double {
     }
     async fn find_proven_tx_reqs(
         &self,
+        auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.inner.find_proven_tx_reqs(args).await
+        self.inner.find_proven_tx_reqs(auth, args).await
     }
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>> {
         self.inner.find_transactions(args).await
@@ -492,6 +493,14 @@ impl MonitorStorage for Double {
     async fn save_header_tracker_state(&self, state: &HeaderTrackerState) -> Result<()> {
         let answer = MonitorStorage::save_header_tracker_state(&self.inner, state).await;
         self.heard("save_header_tracker_state", (state,), answer)
+    }
+    async fn find_every_proven_tx_req(
+        &self,
+        args: FindProvenTxReqsArgs,
+    ) -> Result<Vec<TableProvenTxReq>> {
+        let asked = args.clone();
+        let answer = MonitorStorage::find_every_proven_tx_req(&self.inner, args).await;
+        self.heard("find_every_proven_tx_req", (asked,), answer)
     }
     async fn find_proven_txs_by_block_hash(&self, block_hash: &str) -> Result<Vec<ProvenTxAnchor>> {
         let answer = MonitorStorage::find_proven_txs_by_block_hash(&self.inner, block_hash).await;
