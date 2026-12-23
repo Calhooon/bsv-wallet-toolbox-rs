@@ -2120,13 +2120,23 @@ impl WalletStorageProvider for WalletStorageManager {
         }
     }
 
+    /// The active store's; before the first open, the store ahead in the
+    /// order. Empty with no store, as a store answers before `migrate`.
     fn storage_identity_key(&self) -> String {
-        // This is sync - use get_active_store() for async access
-        unimplemented!("Use async get_active_store() method instead")
+        self.lock_service_stores()
+            .active
+            .as_ref()
+            .map(|active| active.storage_identity_key())
+            .unwrap_or_default()
     }
 
+    /// As [`Self::storage_identity_key`].
     fn storage_name(&self) -> String {
-        unimplemented!("Use async get_settings() method instead")
+        self.lock_service_stores()
+            .active
+            .as_ref()
+            .map(|active| active.storage_name())
+            .unwrap_or_default()
     }
 
     fn broadcast_memory(
