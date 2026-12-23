@@ -64,9 +64,11 @@ use crate::services::providers::arcade::{
     ArcadeVerdict, ARCADE_CODE_CONFLICT, ARCADE_CODE_NON_FINAL,
 };
 use crate::storage::MonitorStorage;
-use crate::Result;
+use crate::{Error, Result};
 
-use super::{MonitorTask, TaskResult};
+use super::{MonitorTask, TaskResult, TaskType};
+use crate::monitor::caught::{caught, failed_by_panic};
+use crate::monitor::daemon::{record_run, HealthMap};
 
 /// Initial reconnect backoff.
 const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -74,6 +76,16 @@ const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A connection that survived this long resets the backoff.
 const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
+
+/// Tests only: the event of this txid panics.
+#[cfg(test)]
+pub(in crate::monitor) const PANICS_TXID: &str = "panics";
+
+/// The text held, whether or not a holder of the lock panicked: it is only
+/// ever replaced whole.
+fn lock(text: &std::sync::Mutex<Option<String>>) -> std::sync::MutexGuard<'_, Option<String>> {
+    text.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Extract inline proof material from an enriched MINED frame:
 /// `(BUMP bytes, block height, block hash)`.
@@ -116,6 +128,18 @@ where
     last_reported: AtomicU64,
     /// Handle of the background SSE loop.
     handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Why the SSE loop ended, until `run()` starts it again.
+    ended: Arc<std::sync::Mutex<Option<String>>>,
+    /// What the health tells of an event that panicked, until a later event is
+    /// applied. While it is here every `run()` answers it as its error, so a
+    /// cycle in which no event was applied clears nothing.
+    panicked: Arc<std::sync::Mutex<Option<String>>>,
+    /// The daemon's health map: a loop that ends, or an event that panics, is
+    /// told there when it happens, not at the next run.
+    health: HealthMap,
+    /// Tests only: the SSE loop panics at its next event.
+    #[cfg(test)]
+    pub(in crate::monitor) panic_loop: Arc<AtomicBool>,
 }
 
 impl<S> ArcadeEventsTask<S>
@@ -141,7 +165,54 @@ where
             events_processed: Arc::new(AtomicU64::new(0)),
             last_reported: AtomicU64::new(0),
             handle: std::sync::Mutex::new(None),
+            ended: Arc::default(),
+            panicked: Arc::default(),
+            health: HealthMap::default(),
+            #[cfg(test)]
+            panic_loop: Arc::default(),
         }
+    }
+
+    /// Reports to the daemon's health map in place of one of its own.
+    pub(in crate::monitor) fn reporting_to(mut self, health: HealthMap) -> Self {
+        self.health = health;
+        self
+    }
+
+    /// Starts the background SSE loop. When it ends, but for a shutdown, the
+    /// reason is told in the health at once and kept for `run()`, which
+    /// starts the loop again.
+    fn start_loop(&self) {
+        let work = Self::sse_loop(
+            self.storage.clone(),
+            self.arcade_url.clone(),
+            self.callback_token.clone(),
+            self.proof_trigger.clone(),
+            self.shutdown.clone(),
+            self.events_processed.clone(),
+            self.panicked.clone(),
+            self.health.clone(),
+            #[cfg(test)]
+            self.panic_loop.clone(),
+        );
+        let (ended, health) = (self.ended.clone(), self.health.clone());
+        let handle = tokio::spawn(async move {
+            let reason = match caught(work).await {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e,
+                Err(message) => failed_by_panic(&message),
+            };
+            let reason = format!("arcade_events SSE loop ended: {reason}");
+            tracing::error!(error = %reason, "arcade_events: started again at the next cycle");
+            *lock(&ended) = Some(reason.clone());
+            record_run(
+                &health,
+                TaskType::ArcadeEvents,
+                &Err(Error::Internal(reason)),
+            )
+            .await;
+        });
+        *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     /// Total status events processed since start.
@@ -336,6 +407,7 @@ where
 
     /// The background SSE loop: connect → forward events → reconnect with
     /// exponential backoff. Runs until `shutdown` is set.
+    #[allow(clippy::too_many_arguments)] // what one task shares with its loop
     async fn sse_loop(
         storage: Arc<S>,
         arcade_url: String,
@@ -343,14 +415,11 @@ where
         proof_trigger: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
         events_processed: Arc<AtomicU64>,
-    ) {
-        let mut sse = match ArcadeSseClient::new(&arcade_url, &callback_token) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!(error = %e, "arcade_events: failed to build SSE client — task inert");
-                return;
-            }
-        };
+        panicked: Arc<std::sync::Mutex<Option<String>>>,
+        health: HealthMap,
+        #[cfg(test)] panic_loop: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let mut sse = ArcadeSseClient::new(&arcade_url, &callback_token)?;
 
         let mut backoff = BACKOFF_INITIAL;
 
@@ -374,8 +443,37 @@ where
                     ev = rx.recv() => {
                         match ev {
                             Some(ev) => {
-                                match Self::apply_event(&storage, &ev, &proof_trigger).await {
+                                #[cfg(test)]
+                                if panic_loop.swap(false, Ordering::SeqCst) {
+                                    panic!("planted in the SSE loop");
+                                }
+                                // A fresh connection replays the events, so one
+                                // that panics must not end the loop: the ones
+                                // after it would never be reached.
+                                let applied = caught(async {
+                                    #[cfg(test)]
+                                    if ev.txid == PANICS_TXID {
+                                        panic!("planted in the event");
+                                    }
+                                    Self::apply_event(&storage, &ev, &proof_trigger).await
+                                })
+                                .await;
+                                let applied = match applied {
+                                    Ok(applied) => applied,
+                                    Err(message) => {
+                                        let failed = failed_by_panic(&message);
+                                        let told =
+                                            format!("arcade_events event of {}: {failed}", ev.txid);
+                                        // Kept until a later event is applied (`panicked`).
+                                        *lock(&panicked) = Some(told.clone());
+                                        let told = Err(Error::Internal(told));
+                                        record_run(&health, TaskType::ArcadeEvents, &told).await;
+                                        Err(failed)
+                                    }
+                                };
+                                match applied {
                                     Ok(updated) => {
+                                        *lock(&panicked) = None;
                                         events_processed.fetch_add(1, Ordering::Relaxed);
                                         tracing::debug!(
                                             txid = %ev.txid,
@@ -428,6 +526,7 @@ where
         }
 
         tracing::debug!("arcade_events: SSE loop stopped");
+        Ok(())
     }
 }
 
@@ -445,37 +544,30 @@ where
     }
 
     async fn setup(&self) -> Result<()> {
-        let handle = tokio::spawn(Self::sse_loop(
-            self.storage.clone(),
-            self.arcade_url.clone(),
-            self.callback_token.clone(),
-            self.proof_trigger.clone(),
-            self.shutdown.clone(),
-            self.events_processed.clone(),
-        ));
-        *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        self.start_loop();
         Ok(())
     }
 
     /// Periodic health report: the actual work happens in the background SSE
-    /// loop; run() surfaces how many events were processed since last run.
+    /// loop; run() surfaces how many events were processed since last run. A
+    /// loop that ended is started again here, once a cycle, and that run is a
+    /// failed one with the reason. So is every run after an event that
+    /// panicked, until a later event is applied.
     async fn run(&self) -> Result<TaskResult> {
+        let ended = lock(&self.ended).take();
+        if let Some(reason) = ended {
+            self.start_loop();
+            return Err(Error::Internal(reason));
+        }
+        if let Some(told) = lock(&self.panicked).clone() {
+            return Err(Error::Internal(told));
+        }
+
         let total = self.events_processed.load(Ordering::Relaxed);
         let last = self.last_reported.swap(total, Ordering::Relaxed);
         let delta = total.saturating_sub(last);
 
-        let mut result = TaskResult::with_count(delta.min(u32::MAX as u64) as u32);
-
-        // Surface a dead SSE loop as a task error (daemon logs it).
-        let loop_dead = {
-            let guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|h| h.is_finished()).unwrap_or(false)
-        };
-        if loop_dead && !self.shutdown.load(Ordering::Relaxed) {
-            result.add_error("arcade_events SSE loop is not running".to_string());
-        }
-
-        Ok(result)
+        Ok(TaskResult::with_count(delta.min(u32::MAX as u64) as u32))
     }
 }
 
@@ -485,10 +577,9 @@ where
 {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.handle.lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
+        let mut handle = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = handle.take() {
+            handle.abort();
         }
     }
 }

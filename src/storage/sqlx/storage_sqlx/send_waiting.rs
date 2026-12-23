@@ -3,6 +3,8 @@ use super::{
     Duration, Error, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, SendWithResult,
     StorageProcessActionResults, StorageSqlx, TableProvenTxReq, WalletStorageReader,
 };
+use bsv_rs::transaction::Transaction;
+
 use crate::services::broadcast_memory::{
     BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
 };
@@ -293,6 +295,8 @@ impl StorageSqlx {
         let mut send_with_results = Vec::new();
         // Has a broadcaster answered in this pass?
         let mut heard = false;
+        // What the monitor tells of this pass beside its results.
+        let mut told: Vec<String> = Vec::new();
 
         for act in &acts {
             let req = match act {
@@ -323,6 +327,27 @@ impl StorageSqlx {
                             tracing::warn!("No raw_tx found for txid {}", req.txid);
                             continue;
                         }
+                    }
+                }
+            };
+
+            // Bytes that are not a transaction can never be sent: another
+            // copy the store holds that hashes to the txid is sent in their
+            // place, and with none the request ends here.
+            let raw_tx = if Transaction::from_binary(&raw_tx).is_ok() {
+                raw_tx
+            } else {
+                let held = {
+                    let mut conn = self.pool().acquire().await?;
+                    super::super::abort_recovery::held_transaction_on(&mut conn, &req.txid).await?
+                };
+                match held {
+                    Some(tx) => tx.to_binary(),
+                    None => {
+                        let (result, line) = self.end_unreadable(&*services, req, now).await?;
+                        send_with_results.push(result);
+                        told.push(line);
+                        continue;
                     }
                 }
             };
@@ -714,8 +739,68 @@ impl StorageSqlx {
         Ok(Some(StorageProcessActionResults {
             send_with_results: Some(send_with_results),
             not_delayed_results: None,
-            log: None,
+            log: (!told.is_empty()).then(|| told.join("\n")),
         }))
+    }
+
+    /// `req` holds bytes that are not a transaction, and the store no other
+    /// copy: it can never be sent. It ends by the rule of a transaction that
+    /// never reached the network (`retire_undeliverable_tx`): one a status
+    /// source holds is promoted; otherwise the request reads `invalid`, its
+    /// transaction `failed`, and the inputs stay locked for the re-check.
+    /// With no status source to ask, or an accepting word on record, nothing
+    /// ends and the request is looked at again after its wait. Answers the
+    /// request's result and the line the monitor tells.
+    async fn end_unreadable(
+        &self,
+        services: &dyn crate::services::WalletServices,
+        req: &TableProvenTxReq,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(SendWithResult, String)> {
+        use super::RetireOutcome;
+        let retired = self
+            .retire_undeliverable_txid(services, &req.txid, "invalid")
+            .await;
+        let why = "the stored bytes are not a transaction";
+        let (status, line) = match retired {
+            Ok(Some(RetireOutcome::Alive)) => {
+                let line = format!("{}: {why}; a status source holds it", req.txid);
+                return Ok((self.after_take(req, true, &[], now).await?, line));
+            }
+            Ok(_) => {
+                self.note_on_req_history(
+                    &req.txid,
+                    serde_json::json!({
+                        "when": now.to_rfc3339(),
+                        "what": "storedBytesNotATransaction",
+                    }),
+                )
+                .await?;
+                ("failed", format!("{}: {why}; not sent again", req.txid))
+            }
+            Err(e @ Error::StoreBusy { .. }) => return Err(e),
+            Err(e) => {
+                let words = serde_json::json!([{ "error": format!("{why}; {e}") }]);
+                // Nothing was posted, so no broadcaster answered: it waits
+                // again and its count stays.
+                self.record_send_waiting_hint(req, Met::SilenceBesideAnswers, words, now)
+                    .await?;
+                ("sending", format!("{}: {why}; {e}", req.txid))
+            }
+        };
+        tracing::error!(
+            txid = %req.txid,
+            status,
+            marker = "stored_bytes_not_a_transaction",
+            "send_waiting: {line}"
+        );
+        Ok((
+            SendWithResult {
+                txid: req.txid.clone(),
+                status: status.to_string(),
+            },
+            line,
+        ))
     }
 }
 

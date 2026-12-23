@@ -375,7 +375,7 @@ pub async fn process_action_internal(
 ```
 
 ### Functionality (1:1 Parity with Go/TypeScript)
-- Args validation (reference, txid, raw_tx)
+- Args validation (reference, txid, raw_tx: exactly one whole transaction, before any lookup)
 - txid validation via double SHA256 hash
 - Transaction lookup by reference with isOutgoing validation
 - inputBEEF validation (ensures not already processed)

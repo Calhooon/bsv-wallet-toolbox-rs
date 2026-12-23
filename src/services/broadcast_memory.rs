@@ -50,16 +50,17 @@
 //! [`Services::post_beef`]: crate::services::Services
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::{Error, Result};
 
-/// A poisoned mutex is reported, never unwrapped.
-fn poisoned<T>(_: std::sync::PoisonError<T>) -> Error {
-    Error::Internal("broadcast memory mutex poisoned".to_string())
+/// Locks one of the in-memory maps, whether or not a holder of it panicked:
+/// every write is one whole entry, so the map stands (`lock_utils`).
+fn held<T>(map: &Mutex<T>) -> MutexGuard<'_, T> {
+    map.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// `broadcast_seen.status`: the provider's answer carried an accepting entry
@@ -558,9 +559,21 @@ impl InMemoryBroadcastMemory {
         Self::default()
     }
 
+    /// Tests only: a thread that panics with the rows held.
+    #[cfg(test)]
+    pub(crate) fn panic_while_held(&self) {
+        std::thread::scope(|threads| {
+            let holder = threads.spawn(|| {
+                let _held = held(&self.seen);
+                panic!("planted with the rows held");
+            });
+            assert!(holder.join().is_err());
+        });
+    }
+
     /// Number of (txid, provider) rows recorded. For tests and diagnostics.
     pub fn len(&self) -> usize {
-        self.seen.lock().map(|m| m.len()).unwrap_or(0)
+        held(&self.seen).len()
     }
 
     /// Whether nothing has been recorded.
@@ -570,18 +583,16 @@ impl InMemoryBroadcastMemory {
 
     /// The status recorded for `(txid, provider)`, if any.
     pub fn status_of(&self, txid: &str, provider: &str) -> Option<String> {
-        self.seen.lock().ok().and_then(|m| {
-            m.get(&(txid.to_string(), provider.to_string()))
-                .map(|(s, _)| s.clone())
-        })
+        held(&self.seen)
+            .get(&(txid.to_string(), provider.to_string()))
+            .map(|(s, _)| s.clone())
     }
 
     /// The `seen_at` recorded for `(txid, provider)`, if any.
     pub fn seen_at_of(&self, txid: &str, provider: &str) -> Option<DateTime<Utc>> {
-        self.seen.lock().ok().and_then(|m| {
-            m.get(&(txid.to_string(), provider.to_string()))
-                .map(|(_, at)| *at)
-        })
+        held(&self.seen)
+            .get(&(txid.to_string(), provider.to_string()))
+            .map(|(_, at)| *at)
     }
 
     /// [`BroadcastMemory::record_broadcast_status`] with an explicit clock
@@ -598,7 +609,7 @@ impl InMemoryBroadcastMemory {
         if status == BROADCAST_STATUS_HANDED {
             // Off the ladder: a row of its own where there is none, a
             // refresh of a `handed` row, every other row left as it is.
-            let mut seen = self.seen.lock().map_err(poisoned)?;
+            let mut seen = held(&self.seen);
             match seen.get_mut(&key) {
                 Some(entry) if entry.0 == BROADCAST_STATUS_HANDED => entry.1 = at,
                 Some(_) => {}
@@ -611,7 +622,7 @@ impl InMemoryBroadcastMemory {
         let incoming = BroadcastStatus::parse(status).ok_or_else(|| {
             Error::InvalidArgument(format!("unknown broadcast status '{}'", status))
         })?;
-        let mut seen = self.seen.lock().map_err(poisoned)?;
+        let mut seen = held(&self.seen);
         let existing = seen.get(&key).and_then(|(s, _)| BroadcastStatus::parse(s));
         match ladder_step(existing, incoming) {
             LadderStep::Keep => {}
@@ -635,7 +646,7 @@ impl BroadcastMemory for InMemoryBroadcastMemory {
         provider: Option<&str>,
         txids: &[String],
     ) -> Result<Vec<BroadcastSeenRecord>> {
-        let seen = self.seen.lock().map_err(poisoned)?;
+        let seen = held(&self.seen);
         let wanted: HashSet<&String> = txids.iter().collect();
         Ok(seen
             .iter()
@@ -662,12 +673,12 @@ impl BroadcastMemory for InMemoryBroadcastMemory {
     }
 
     async fn get_broadcast_pref(&self, key: &str) -> Result<Option<String>> {
-        let prefs = self.prefs.lock().map_err(poisoned)?;
+        let prefs = held(&self.prefs);
         Ok(prefs.get(key).cloned())
     }
 
     async fn set_broadcast_pref(&self, key: &str, value: &str) -> Result<()> {
-        let mut prefs = self.prefs.lock().map_err(poisoned)?;
+        let mut prefs = held(&self.prefs);
         prefs.insert(key.to_string(), value.to_string());
         Ok(())
     }

@@ -669,7 +669,7 @@ When `stop()` is called or the `Monitor` is dropped:
 ### Task Lifecycle
 
 Each spawned task follows this lifecycle:
-1. `setup()` is called (fails the task if it returns an error)
+1. `setup()` is called; one that fails is recorded in the health and tried again at the next cycle
 2. If `start_immediately` is false, wait for the configured interval
 3. Enter run loop:
    a. Acquire distributed task lock (skip run if held by another instance)
@@ -681,6 +681,7 @@ Each spawned task follows this lifecycle:
 
 Tasks distinguish between:
 - **Fatal errors**: Returned as `Err(Error)`, logged at error level, increments `consecutive_errors` in health
+- **Panics**: Caught (`caught.rs`) and recorded as a failed run, `last_error` reading `Internal error: panicked: <message>`; the task runs again at its next cycle. `run_once()` goes on to the later tasks, and the task's `TaskResult` carries the message as its one error. A build with `panic = "abort"` has nothing to catch
 - **Non-fatal errors**: Added to `TaskResult.errors`, logged at warn level, task continues, resets `consecutive_errors`
 
 This allows the monitor to continue operating even when individual transactions fail to process.
@@ -689,6 +690,9 @@ This allows the monitor to continue operating even when individual transactions 
 
 Some tasks coordinate via shared flags:
 - `NewHeaderTask.new_header_received` - Signals proof checking tasks that new blocks arrived
+- `ArcadeEventsTask` reports to the daemon's health itself when its SSE loop ends or an event panics; `run()` starts an ended loop again, once a cycle, and answers an event's panic as its error until a later event is applied
+- `ReorgTask` takes a header whose processing panics as one failed try of that header: it is queued again, the ones after it are processed, and the run is a failed one
+- `CheckForProofsTask` raises its trigger again when a pass panics, so the next cycle makes the pass
 - `PurgeTask.check_now` / `ReviewStatusTask.check_now` / `CheckNoSendsTask.check_now` - Allow external triggering
 
 ## Related Documentation

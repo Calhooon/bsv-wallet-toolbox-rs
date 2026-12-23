@@ -579,7 +579,15 @@ mod monitor_integration {
             .await
             .expect("find_or_insert_user");
 
-        let txid = "b".repeat(64);
+        // One whole transaction: an input, and an output of 1,000 satoshis.
+        let raw_tx = hex::decode(format!(
+            "0100000001{}000000000100ffffffff01e803000000000000015100000000",
+            "11".repeat(32)
+        ))
+        .unwrap();
+        let txid = bsv_rs::transaction::Transaction::from_binary(&raw_tx)
+            .unwrap()
+            .id();
         let now = chrono::Utc::now();
         // Use a created_at in the past so the age filter passes.
         let old_time = now - chrono::Duration::minutes(5);
@@ -589,12 +597,13 @@ mod monitor_integration {
             r#"
             INSERT INTO transactions (user_id, txid, status, reference, description, satoshis,
                                       version, lock_time, raw_tx, is_outgoing, created_at, updated_at)
-            VALUES (?, ?, 'sending', ?, 'test send waiting', -500, 1, 0, X'01000000', 1, ?, ?)
+            VALUES (?, ?, 'sending', ?, 'test send waiting', -500, 1, 0, ?, 1, ?, ?)
             "#,
         )
         .bind(user.user_id)
         .bind(&txid)
         .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&raw_tx)
         .bind(old_time)
         .bind(old_time)
         .execute(storage.writer())
@@ -605,10 +614,11 @@ mod monitor_integration {
         sqlx::query(
             r#"
             INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, created_at, updated_at)
-            VALUES (?, 'unsent', 0, '{}', 0, '{}', X'01000000', ?, ?)
+            VALUES (?, 'unsent', 0, '{}', 0, '{}', ?, ?, ?)
             "#,
         )
         .bind(&txid)
+        .bind(&raw_tx)
         .bind(old_time)
         .bind(old_time)
         .execute(storage.writer())
