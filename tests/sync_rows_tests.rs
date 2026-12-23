@@ -92,3 +92,51 @@ async fn a_transactions_proof_link_travels_as_the_proofs_txid() {
         assert_eq!(links, vec![link.then_some(txid)], "link={link}");
     }
 }
+
+/// A user's chunk carries the proofs and the requests of that user's
+/// transactions alone (the reference reads them through the user's
+/// transactions).
+#[tokio::test]
+async fn a_chunk_carries_only_its_users_proofs_and_requests() {
+    let s = store(SRC).await;
+    let (a, _) = s.find_or_insert_user(ALICE).await.unwrap();
+    let (b, _) = s.find_or_insert_user(BOB).await.unwrap();
+    let alice_txid = seed_all(&s, a.user_id, 'a', true, true).await;
+    seed_all(&s, b.user_id, 'b', true, true).await;
+    let mut args = args_for(ALICE);
+    args.offsets
+        .retain(|o| o.name == "provenTx" || o.name == "provenTxReq");
+    let chunk = s.get_sync_chunk(args).await.unwrap();
+    let proofs: Vec<String> = chunk
+        .proven_txs
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.txid)
+        .collect();
+    let reqs: Vec<String> = chunk
+        .proven_tx_reqs
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.txid)
+        .collect();
+    println!("WITNESS A2/A3 alice's chunk: proofs={proofs:?} requests={reqs:?}");
+    assert_eq!((proofs, reqs), (vec![alice_txid.clone()], vec![alice_txid]));
+}
+
+/// A transaction two users hold: its one proof and its one request are in
+/// each user's chunk.
+#[tokio::test]
+async fn a_transaction_two_users_hold_sends_its_proof_and_request_to_each() {
+    let s = store(SRC).await;
+    let (a, _) = s.find_or_insert_user(ALICE).await.unwrap();
+    let (b, _) = s.find_or_insert_user(BOB).await.unwrap();
+    let txid = seed_all(&s, a.user_id, 'a', true, true).await;
+    exec(&s, &format!("INSERT INTO transactions (user_id,proven_tx_id,status,reference,is_outgoing,description,txid) SELECT {},proven_tx_id,status,'bobs',0,'desc',txid FROM transactions WHERE txid = '{txid}'", b.user_id)).await;
+    for identity in [ALICE, BOB] {
+        let chunk = s.get_sync_chunk(args_for(identity)).await.unwrap();
+        let proofs = chunk.proven_txs.unwrap_or_default();
+        let reqs = chunk.proven_tx_reqs.unwrap_or_default();
+        assert_eq!((proofs.len(), reqs.len()), (1, 1), "{identity}");
+        assert_eq!((&proofs[0].txid, &reqs[0].txid), (&txid, &txid));
+    }
+}

@@ -817,10 +817,10 @@ async fn fetch_baskets_for_sync(
 
     Ok(baskets)
 }
-
+/// The proofs the user's transactions are linked to, and no other's.
 async fn fetch_proven_txs_for_sync(
     storage: &StorageSqlx,
-    _user_id: i64,
+    user_id: i64,
     since: Option<DateTime<Utc>>,
     offset: u32,
     limit: u32,
@@ -830,7 +830,7 @@ async fn fetch_proven_txs_for_sync(
         SELECT proven_tx_id, txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx,
                created_at, updated_at
         FROM proven_txs
-        WHERE 1=1
+        WHERE proven_tx_id IN (SELECT proven_tx_id FROM transactions WHERE user_id = ?)
         "#,
     );
 
@@ -840,7 +840,7 @@ async fn fetch_proven_txs_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -867,9 +867,10 @@ async fn fetch_proven_txs_for_sync(
     Ok(proven_txs)
 }
 
+/// The requests of the user's transactions, and no other's.
 async fn fetch_proven_tx_reqs_for_sync(
     storage: &StorageSqlx,
-    _user_id: i64,
+    user_id: i64,
     since: Option<DateTime<Utc>>,
     offset: u32,
     limit: u32,
@@ -879,7 +880,7 @@ async fn fetch_proven_tx_reqs_for_sync(
         SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history, notified,
                notify, batch, raw_tx, input_beef, created_at, updated_at
         FROM proven_tx_reqs
-        WHERE 1=1
+        WHERE txid IN (SELECT txid FROM transactions WHERE user_id = ?)
         "#,
     );
 
@@ -889,7 +890,7 @@ async fn fetch_proven_tx_reqs_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
