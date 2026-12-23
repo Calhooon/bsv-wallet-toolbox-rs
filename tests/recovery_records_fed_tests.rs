@@ -35,8 +35,8 @@ use bsv_wallet_toolbox_rs::services::{
 };
 use bsv_wallet_toolbox_rs::storage::sqlx::entity_names;
 use bsv_wallet_toolbox_rs::storage::{
-    MonitorStorage, RequestSyncChunkArgs, StorageProcessActionArgs, SyncOffset,
-    WalletStorageReader, WalletStorageSync,
+    entities::TableProvenTx, MonitorStorage, ProofIngestOutcome, RequestSyncChunkArgs,
+    StorageProcessActionArgs, SyncChunk, SyncOffset, WalletStorageReader, WalletStorageSync,
 };
 use bsv_wallet_toolbox_rs::{
     GetStatusForTxidsResult, Result, StorageSqlx, Wallet, WalletStorageWriter,
@@ -817,20 +817,36 @@ async fn an_ancestor_with_a_checked_proof_gets_no_row() {
     assert_eq!(recorded, BTreeSet::from([unproven, child]));
 }
 
+/// The transactions of `store` link the proofs it holds: a sync carries those.
+async fn link_proofs(store: &StorageSqlx) {
+    sqlx::query(
+        "UPDATE transactions SET proven_tx_id = \
+         (SELECT p.proven_tx_id FROM proven_txs p WHERE p.txid = transactions.txid)",
+    )
+    .execute(store.writer())
+    .await
+    .unwrap();
+}
+
+/// The proof moved to the next block, an hour later.
+fn moved(proof: &mut TableProvenTx) {
+    proof.updated_at += chrono::Duration::hours(1);
+    proof.height += 1;
+    proof.merkle_path = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&proof.txid).unwrap(),
+        u32::try_from(proof.height).unwrap(),
+    )
+    .to_binary()
+    .unwrap();
+}
+
 /// A sync that puts another block's proof, which this store has not checked,
 /// in the place of a checked one first writes the "yes" the checked one gave;
 /// one that brings the same proof again writes nothing.
 #[tokio::test]
 async fn a_sync_that_changes_a_checked_proof_leaves_the_yes() {
     let s = scene().await;
-    // A sync carries the proofs a transaction links.
-    sqlx::query(
-        "UPDATE transactions SET proven_tx_id = \
-         (SELECT p.proven_tx_id FROM proven_txs p WHERE p.txid = transactions.txid)",
-    )
-    .execute(s.store.writer())
-    .await
-    .unwrap();
+    link_proofs(&s.store).await;
     let backup = backup_of(&s.root).await;
     sync(&s.store, &backup, &s.root).await;
     check_proofs(&backup).await;
@@ -840,18 +856,199 @@ async fn a_sync_that_changes_a_checked_proof_leaves_the_yes() {
     let mut chunk = s.store.get_sync_chunk(args.clone()).await.unwrap();
     let proofs = chunk.proven_txs.as_mut().unwrap();
     assert!(proofs.len() > 1);
-    for proof in proofs.iter_mut() {
+    for proof in &mut proofs[1..] {
         proof.updated_at += chrono::Duration::hours(1);
     }
-    let moved = &mut proofs[0];
-    moved.height += 1;
-    moved.merkle_path = bsv_rs::transaction::MerklePath::from_coinbase_txid(
-        bsv_rs::Txid::from_hex(&moved.txid).unwrap(),
-        u32::try_from(moved.height).unwrap(),
-    )
-    .to_binary()
-    .unwrap();
-    let moved = moved.txid.clone();
+    moved(&mut proofs[0]);
+    let moved = proofs[0].txid.clone();
     backup.process_sync_chunk(args, chunk).await.unwrap();
     assert_eq!(recorded(&backup).await, BTreeSet::from([moved]));
+}
+
+/// Every table that names a transaction, and the rows it names in upper case.
+async fn upper_rows(store: &StorageSqlx) -> Vec<(String, i64)> {
+    let mut counts = Vec::new();
+    for table in TXID_TABLES {
+        let upper: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table} WHERE txid <> lower(txid)"
+        )))
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        counts.push((table.to_string(), upper));
+    }
+    counts
+}
+
+const TXID_TABLES: [&str; 6] = [
+    "transactions",
+    "outputs",
+    "proven_txs",
+    "proven_tx_reqs",
+    "proof_root_checks",
+    "broadcast_seen",
+];
+
+/// The store as one that took every txid in upper case.
+async fn spell_upper(store: &StorageSqlx) {
+    for table in TXID_TABLES {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET txid = upper(txid)"
+        )))
+        .execute(store.writer())
+        .await
+        .unwrap();
+    }
+}
+
+fn chunk_in_upper(chunk: &mut SyncChunk) {
+    for row in chunk.proven_txs.iter_mut().flatten() {
+        row.txid = row.txid.to_uppercase();
+    }
+    for row in chunk.proven_tx_reqs.iter_mut().flatten() {
+        row.txid = row.txid.to_uppercase();
+    }
+    for row in chunk.transactions.iter_mut().flatten() {
+        row.txid = row.txid.as_ref().map(|txid| txid.to_uppercase());
+    }
+    for row in chunk.outputs.iter_mut().flatten() {
+        row.txid = row.txid.to_uppercase();
+    }
+}
+
+async fn count(store: &StorageSqlx, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+/// A chunk whose rows name their transactions in upper case is stored in lower
+/// case. Over a store that holds them in upper case, whichever case the chunk
+/// is in, each row it brings is the row held: none is held twice, and the
+/// checked proof it replaces leaves its "yes".
+#[tokio::test]
+async fn a_sync_of_txids_in_upper_case() {
+    let s = scene().await;
+    s.create(&Ask::default()).await;
+    link_proofs(&s.store).await;
+    let rows = "SELECT (SELECT COUNT(*) FROM transactions) + (SELECT COUNT(*) FROM outputs) \
+         + (SELECT COUNT(*) FROM proven_txs) + (SELECT COUNT(*) FROM proven_tx_reqs)";
+    for (held_upper, chunk_upper) in [(false, true), (true, true), (true, false)] {
+        let case = format!("held upper {held_upper}, chunk upper {chunk_upper}");
+        let backup = backup_of(&s.root).await;
+        let to = backup.get_settings().storage_identity_key;
+        let mut args = chunk_args(&s.store, &to, &s.root);
+        args.offsets.extend(
+            [entity_names::OUTPUT_BASKET, entity_names::OUTPUT].map(|name| SyncOffset {
+                name: name.to_string(),
+                offset: 0,
+            }),
+        );
+        let mut chunk = s.store.get_sync_chunk(args.clone()).await.unwrap();
+        assert!(chunk.outputs.as_ref().is_some_and(|rows| !rows.is_empty()));
+        if chunk_upper {
+            chunk_in_upper(&mut chunk);
+        }
+        backup
+            .process_sync_chunk(args.clone(), chunk.clone())
+            .await
+            .unwrap();
+        assert!(
+            upper_rows(&backup)
+                .await
+                .iter()
+                .all(|(_, upper)| *upper == 0),
+            "{case}: {:?}",
+            upper_rows(&backup).await
+        );
+        inputs_recorded(&backup).await;
+        check_proofs(&backup).await;
+        if held_upper {
+            spell_upper(&backup).await;
+        }
+        let before = count(&backup, rows).await;
+        let proof = &mut chunk.proven_txs.as_mut().unwrap()[0];
+        moved(proof);
+        let moved = proof.txid.to_lowercase();
+        backup.process_sync_chunk(args, chunk).await.unwrap();
+        assert_eq!(count(&backup, rows).await, before, "{case}");
+        assert_eq!(recorded(&backup).await, BTreeSet::from([moved]), "{case}");
+        assert!(
+            upper_rows(&backup)
+                .await
+                .iter()
+                .all(|(_, upper)| *upper == 0),
+            "{case}: {:?}",
+            upper_rows(&backup).await
+        );
+    }
+}
+
+/// A proof handed in for a txid, in either case, over rows in either case:
+/// stored in lower case, and the action and its request completed on it.
+#[tokio::test]
+async fn a_proof_for_a_txid_in_upper_case() {
+    for (held_upper, given_upper) in [(false, true), (true, true), (true, false)] {
+        let s = scene().await;
+        s.store
+            .set_max_acceptable_proof_height(u32::MAX)
+            .await
+            .unwrap();
+        let txid = s.create(&Ask::default()).await;
+        let path = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+            bsv_rs::Txid::from_hex(&txid).unwrap(),
+            800_000,
+        )
+        .to_binary()
+        .unwrap();
+        let mut tracker = bsv_rs::transaction::MockChainTracker::new(800_001);
+        tracker.add_root(800_000, txid.clone());
+        s.store.set_chain_tracker(Arc::new(tracker)).await;
+        if held_upper {
+            spell_upper(&s.store).await;
+        }
+        // A second request of it in the other case, as an earlier version
+        // that synced it left: completed too, or it is asked after for ever.
+        sqlx::query(
+            "INSERT INTO proven_tx_reqs (txid, status, raw_tx) SELECT \
+                 CASE txid WHEN lower(txid) THEN upper(txid) ELSE lower(txid) END, \
+                 'unmined', raw_tx FROM proven_tx_reqs",
+        )
+        .execute(s.store.writer())
+        .await
+        .unwrap();
+        let given = if given_upper {
+            txid.to_uppercase()
+        } else {
+            txid.clone()
+        };
+        let case = format!("held upper {held_upper}, given upper {given_upper}");
+        let answer = s
+            .store
+            .ingest_merkle_proof(&given, &path, 800_000, "", None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&answer, ProofIngestOutcome::Ingested(done) if done.txid == given),
+            "{case}: {answer:?}"
+        );
+        let words: (String, String, i64, i64) = sqlx::query_as(
+            "SELECT t.status, r.status, \
+                 (SELECT COUNT(*) FROM proven_txs p WHERE p.txid = ?1), \
+                 (SELECT COUNT(*) FROM proof_root_checks c WHERE c.txid = ?1) \
+             FROM transactions t JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.txid = ?1",
+        )
+        .bind(&txid)
+        .fetch_one(s.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            words,
+            ("completed".to_string(), "completed".to_string(), 1, 1),
+            "{case}"
+        );
+        let waiting = "SELECT COUNT(*) FROM proven_tx_reqs WHERE status <> 'completed'";
+        assert_eq!(count(&s.store, waiting).await, 0, "{case}");
+    }
 }

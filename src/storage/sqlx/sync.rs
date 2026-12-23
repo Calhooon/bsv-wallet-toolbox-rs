@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
-use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
+use super::recovery_records::{lower_case_rows_of, record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::sequence_number_from_row;
 use super::StorageSqlx;
 
@@ -451,10 +451,12 @@ struct CheckedChunk {
     /// For each row of `chunk.proven_txs`, whether it proves its own bytes;
     /// one that does not is not stored and not counted.
     proves: Vec<bool>,
+    /// The txids its rows name, each once, in lower case as they are.
+    txids: Vec<String>,
 }
 
 /// What can be judged of a chunk without the store.
-fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedChunk> {
+fn check_chunk(args: &RequestSyncChunkArgs, mut chunk: SyncChunk) -> Result<CheckedChunk> {
     // A chunk is bound to its request: its source, its destination, its user.
     if chunk.from_storage_identity_key != args.from_storage_identity_key
         || chunk.to_storage_identity_key != args.to_storage_identity_key
@@ -471,6 +473,7 @@ fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedC
             "sync chunk user row names an identity other than the chunk's".to_string(),
         ));
     }
+    let txids = lower_case_txids(&mut chunk);
     let proves = chunk
         .proven_txs
         .iter()
@@ -489,7 +492,30 @@ fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedC
             proves
         })
         .collect();
-    Ok(CheckedChunk { chunk, proves })
+    Ok(CheckedChunk {
+        chunk,
+        proves,
+        txids,
+    })
+}
+
+/// Every txid the chunk names, put in lower case where it stands: a store
+/// holds one spelling, whichever a peer wrote.
+fn lower_case_txids(chunk: &mut SyncChunk) -> Vec<String> {
+    let proofs = chunk.proven_txs.iter_mut().flatten().map(|p| &mut p.txid);
+    let requests = (chunk.proven_tx_reqs.iter_mut().flatten()).map(|r| &mut r.txid);
+    let actions = (chunk.transactions.iter_mut().flatten()).filter_map(|t| t.txid.as_mut());
+    let outputs = chunk.outputs.iter_mut().flatten().map(|o| &mut o.txid);
+    let txids: std::collections::BTreeSet<String> = proofs
+        .chain(requests)
+        .chain(actions)
+        .chain(outputs)
+        .map(|txid| {
+            txid.make_ascii_lowercase();
+            txid.clone()
+        })
+        .collect();
+    txids.into_iter().collect()
 }
 
 /// Records that the source's row `from` of `entity` is this store's row `to`.
@@ -570,6 +596,9 @@ async fn apply_chunk(
             update_max_updated_at(&mut result.max_updated_at, basket.updated_at);
         }
     }
+
+    // The rows held of its transactions are found by their txid in lower case.
+    lower_case_rows_of(&mut *conn, &checked.txids).await?;
 
     // Process proven txs ahead of the rows that name them.
     if let Some(proven_txs) = &chunk.proven_txs {

@@ -3,6 +3,7 @@ use super::{
     commit, MerklePath, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor, ProvenTxReqStatus,
     Result, StorageSqlx, TxSynchronizedStatus,
 };
+use crate::storage::sqlx::recovery_records;
 
 /// The level-0 leaf offset of `txid` inside `bump` (the `proven_txs.idx`
 /// column); 0 when the leaf cannot be found (a proof whose root computed
@@ -134,11 +135,15 @@ pub(crate) async fn hashing_copy_on(
 /// THE proof-store funnel, on an open connection (inside the caller's
 /// transaction): the gate read on this same connection (one point read of
 /// the one-row `monitor_state` table), replace-on-differ, the no-raw guard,
-/// the empty-hash backfill, and the `mined` broadcast memory.
+/// the empty-hash backfill, and the `mined` broadcast memory. The row is of
+/// the txid in lower case, and so are the store's other rows of it after this
+/// (`recovery_records::lower_case_rows_of`): a caller completes them by that.
 pub(crate) async fn store_validated_proof_on(
     conn: &mut sqlx::SqliteConnection,
     p: &ValidatedProofRow<'_>,
 ) -> Result<StoreProofOutcome> {
+    let txid = p.txid.to_ascii_lowercase();
+    let p = &ValidatedProofRow { txid: &txid, ..*p };
     let gate = super::monitor_state::read_proof_gate_on(&mut *conn).await?;
     if p.block_height > gate {
         tracing::debug!(
@@ -158,6 +163,7 @@ pub(crate) async fn store_validated_proof_on(
     // so only by a copy whose bytes hash to the txid. With no such copy
     // held the proof is stored on its checked root, as the stable line
     // stores it.
+    recovery_records::lower_case_rows_of(&mut *conn, std::slice::from_ref(&txid)).await?;
     let copy = hashing_copy_on(&mut *conn, p.txid, p.raw_tx).await?;
     if copy
         .as_ref()
@@ -314,8 +320,7 @@ pub(crate) async fn store_validated_proof_on(
                 }
             )
     }) {
-        crate::storage::sqlx::recovery_records::record_inputs_on(&mut *conn, p.txid, &copy.raw_tx)
-            .await?;
+        recovery_records::record_inputs_on(&mut *conn, p.txid, &copy.raw_tx).await?;
     }
     // The row now holds (or already held) a proof whose root the caller's
     // tracker confirmed. An Unchanged row keeps its stored path: when that
@@ -473,6 +478,10 @@ impl StorageSqlx {
         // beef should replace the proof in storage"; Arcade's `reorg_reanchor`
         // MINED is the same message), the no-raw guard and the empty-hash
         // backfill, in one transaction with the record completion below.
+        // The rows it completes are in lower case after it; the answer names
+        // the txid as it was given.
+        let given = txid;
+        let txid = &given.to_ascii_lowercase();
         let mut tx = self.write_tx().await?;
         let stored = store_validated_proof_on(
             &mut tx,
@@ -528,12 +537,13 @@ impl StorageSqlx {
         };
         let now = chrono::Utc::now();
 
-        // Update proven_tx_req to completed
+        // Update proven_tx_req to completed, and one held beside it in upper
+        // case, which would be asked after for ever.
         sqlx::query(
             r#"
             UPDATE proven_tx_reqs
-            SET status = 'completed', proven_tx_id = ?, updated_at = ?
-            WHERE txid = ?
+            SET status = 'completed', proven_tx_id = ?1, updated_at = ?2
+            WHERE txid IN (?3, upper(?3))
             "#,
         )
         .bind(proven_tx_id)
@@ -567,7 +577,7 @@ impl StorageSqlx {
         commit(tx).await?;
 
         Ok(ProofIngestOutcome::Ingested(TxSynchronizedStatus {
-            txid: txid.to_string(),
+            txid: given.to_string(),
             status: ProvenTxReqStatus::Completed,
             block_height: Some(block_height),
             block_hash: Some(block_hash.to_string()),
