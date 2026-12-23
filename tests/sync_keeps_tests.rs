@@ -579,8 +579,140 @@ async fn a_coin_resolved_by_another_sender_awaits_no_spender() {
         chunk.outputs = row.map(|row| vec![row]);
         apply_from(&s, &other, chunk).await;
         let want = (want.0, want.1.map(str::to_string));
-        assert_eq!(coins(&s).await, [want.clone()]);
         assert_eq!(waiting(&s).await, 0, "{want:?}");
+        assert_eq!(coins(&s).await, [want]);
+    }
+}
+
+/// C spends a coin, backs up to A and gives the spend up. B received the
+/// coin itself, later. A's older row closes it at B, and the release, dated
+/// before B's own row, opens it again.
+#[tokio::test]
+async fn a_release_opens_a_coin_an_older_row_closed() {
+    for with_bytes in [true, false] {
+        let (a, ua) = alices(SRC).await;
+        let (b, ub) = alices(DST).await;
+        let (c, uc) = alices(&"3".repeat(64)).await;
+        let (_, o) = received(&c, uc, 1, "r", D1).await;
+        let t = spend_of(1, 6, "c3BlbmQ=", TransactionStatus::NoSend);
+        let raw = match with_bytes {
+            true => format!("X'{}'", hex::encode(t.raw_tx.unwrap())),
+            false => "NULL".to_string(),
+        };
+        let sp = exec(&c, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({uc},'nosend','c3BlbmQ=',1,-1000,1,0,'spend','{}',{raw},{D9},{D9})", t.txid.unwrap())).await;
+        exec(&c, &format!("UPDATE outputs SET spendable=0, spent_by={sp}, updated_at={D9} WHERE output_id={o}")).await;
+        sync(&c, &a).await;
+        let abort = serde_json::from_value(serde_json::json!({"reference": "c3BlbmQ="})).unwrap();
+        c.abort_action(&AuthId::with_user_id(ALICE, uc), abort)
+            .await
+            .unwrap();
+        let later = "'2099-01-01T00:00:00.000Z'";
+        received(&b, ub, 1, "rB", later).await;
+        sync(&a, &b).await;
+        assert_eq!(listed(&b, ub).await, 0, "the older spend closes it");
+        sync(&c, &a).await;
+        for _ in 0..2 {
+            sync(&a, &b).await;
+            sync(&c, &b).await;
+            let all = (
+                listed(&a, ua).await,
+                listed(&b, ub).await,
+                listed(&c, uc).await,
+            );
+            assert_eq!(all, (1, 1, 1), "bytes {with_bytes}");
+        }
+        MonitorStorage::review_status(&*b).await.unwrap();
+        assert_eq!(coins(&b).await, [(true, None)]);
+        assert_eq!(coin_date(&b).await, "2099-01-01", "no merge dates it");
+    }
+}
+
+/// The day the first coin's row was last written.
+async fn coin_date(s: &StorageSqlx) -> String {
+    ::sqlx::query_scalar("SELECT substr(updated_at, 1, 10) FROM outputs ORDER BY output_id")
+        .fetch_one(s.pool())
+        .await
+        .unwrap()
+}
+
+/// What closes the coin of the test below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Closer {
+    /// The sender's output row, which names the spender it sent.
+    Named,
+    /// The sender's output row, which names a spender it never sends.
+    Unsent,
+    /// The spender's bytes.
+    Bytes,
+}
+
+/// A coin of day 9 an older row of day 5 closed opens for a row of any
+/// sender that offers it, newer than day 5, once its spender is failed; not
+/// for an older one, not while a transaction held here spends it, and not
+/// where this store has spent it since.
+#[tokio::test]
+async fn a_closed_coin_follows_only_a_row_newer_than_its_closing() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Since {
+        Nothing,
+        /// A live transaction here spends the coin by its bytes.
+        Live,
+        /// This store opened the coin, spent it on day 12, and that failed.
+        Mine,
+    }
+    let other = "3".repeat(64);
+    for closer in [Closer::Named, Closer::Unsent, Closer::Bytes] {
+        for (since, offered, opens) in [
+            (Since::Nothing, 7, true),
+            (Since::Nothing, 4, false),
+            (Since::Live, 7, false),
+            (Since::Mine, 7, false),
+        ] {
+            for from in [SRC, other.as_str()] {
+                let case = format!("{closer:?} {since:?} {offered} {from:.1}");
+                let (s, u) = alices(DST).await;
+                let (_, o) = received(&s, u, 1, "r", D9).await;
+                let mut spender = spend_of(1, 6, "spend", TransactionStatus::NoSend);
+                spender.updated_at = at(5);
+                if closer != Closer::Bytes {
+                    spender.raw_tx = None;
+                }
+                let mut first = transactions(vec![spender.clone()]);
+                first.outputs = match closer {
+                    Closer::Named => Some(vec![coin(1, 5, false, Some(6))]),
+                    Closer::Unsent => Some(vec![coin(1, 5, false, Some(99))]),
+                    Closer::Bytes => None,
+                };
+                apply(&s, first).await;
+                assert_eq!(listed(&s, u).await, 0, "{case}");
+                assert_eq!(coin_date(&s).await, "2026-01-10", "{case}");
+                if since == Since::Live {
+                    let mut raw = spend_of(1, 8, "live", TransactionStatus::NoSend)
+                        .raw_tx
+                        .unwrap();
+                    *raw.last_mut().unwrap() ^= 1;
+                    exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,raw_tx,created_at,updated_at) VALUES ({u},'unproven','live',1,-1,'x','{}',X'{}',{D1},{D1})", sixty_four::txid_of(&raw), hex::encode(&raw))).await;
+                }
+                if since == Since::Mine {
+                    let mine = exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,created_at,updated_at) VALUES ({u},'failed','mine',1,-1,'x','{}',{D9},{D9})", "c".repeat(64))).await;
+                    exec(&s, &format!("UPDATE outputs SET spendable=0, spent_by={mine}, updated_at='2026-01-13T00:00:00.000Z' WHERE output_id={o}")).await;
+                }
+                spender.status = TransactionStatus::Failed;
+                spender.updated_at = at(7);
+                let mut release = transactions(vec![spender]);
+                release.outputs = Some(vec![coin(1, offered, true, None)]);
+                apply_from(&s, from, release.clone()).await;
+                assert_eq!(coins(&s).await[0].0, opens, "{case}");
+                assert_eq!(listed(&s, u).await, u32::from(opens), "{case}");
+                // The same rows again move nothing.
+                if opens {
+                    apply_from(&s, from, release).await;
+                    assert_eq!(coins(&s).await, [(true, None)], "{case}");
+                    assert_eq!(waiting(&s).await, 0, "{case}");
+                    assert_eq!(coin_date(&s).await, "2026-01-10", "{case}");
+                }
+            }
+        }
     }
 }
 

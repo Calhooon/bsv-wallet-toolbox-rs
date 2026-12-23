@@ -7,12 +7,12 @@
 //! one object per entity with its `entityName`, `idMap` and `count`. A peer
 //! that drives the sync takes its next offsets from the counts.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
 use super::sync::entity_names as entity;
-use super::sync_spends::Waits;
+use super::sync_spends::{Closing, Waits};
 use crate::error::{Error, Result};
 use crate::storage::{RequestSyncChunkArgs, SyncChunk, SyncMap};
 
@@ -35,6 +35,12 @@ pub(super) const AWAITED: &str = "awaitedSpender";
 /// The stored entry of [`Ids::failed`], the same.
 const FAILED: &str = "failedTransaction";
 
+/// The two stored entries of [`Waits::closings`], the same: for an output, the
+/// date of the row that closed it and the date of its own row, each in
+/// microseconds.
+const CLOSED_AT: &str = "closedAt";
+const CLOSED_ROW: &str = "closedRow";
+
 /// What a sync has mapped so far.
 #[derive(Clone)]
 pub(super) struct Ids {
@@ -52,7 +58,8 @@ pub(super) struct Ids {
 /// The ids a chunk starts with. A run that starts over, no `since` and every
 /// offset 0, starts with none of the stored ones: they are an earlier run's,
 /// and its source may have been rebuilt since. The coins that await their
-/// spender still do, its id forgotten: the run sends their rows again.
+/// spender still do, its id forgotten: the run sends their rows again. What
+/// an older row closed is kept too.
 /// `held` is what the caller carried from its own earlier chunks.
 pub(super) fn ids_before(stored: &str, args: &RequestSyncChunkArgs, held: &SyncMap) -> Result<Ids> {
     let starts_over = args.since.is_none() && args.offsets.iter().all(|o| o.offset == 0);
@@ -67,6 +74,10 @@ pub(super) fn ids_before(stored: &str, args: &RequestSyncChunkArgs, held: &SyncM
     let mut entry = |name: &str| stored.remove(name).map(|entity| entity.id_map);
     let mut ids = SyncMap::default();
     let mut awaited = entry(AWAITED).unwrap_or_default();
+    let closings = closings_of(
+        entry(CLOSED_AT).unwrap_or_default(),
+        &entry(CLOSED_ROW).unwrap_or_default(),
+    );
     let mut failed = HashMap::new();
     let mut sender = None;
     if starts_over {
@@ -87,6 +98,7 @@ pub(super) fn ids_before(stored: &str, args: &RequestSyncChunkArgs, held: &SyncM
         sender,
         waits: Waits {
             awaited,
+            closings,
             ..Waits::default()
         },
         failed,
@@ -120,10 +132,17 @@ pub(super) fn stored_after(
         })
         .collect();
     let sender = ids.sender.map(|sender| (sender, user_id));
+    let (mut closed_at, mut closed_row) = (HashMap::new(), HashMap::new());
+    for (output, closing) in ids.waits.closings {
+        closed_at.insert(output, closing.at);
+        closed_row.insert(output, closing.row);
+    }
     for (name, id_map) in [
         (USER, sender.into_iter().collect()),
         (AWAITED, ids.waits.awaited),
         (FAILED, ids.failed),
+        (CLOSED_AT, closed_at),
+        (CLOSED_ROW, closed_row),
     ] {
         if !id_map.is_empty() {
             let entity = StoredEntity {
@@ -137,45 +156,92 @@ pub(super) fn stored_after(
     Ok(serde_json::to_string(&stored)?)
 }
 
-/// Takes the outputs `resolved` in the sync `state` off the coins that the
-/// user's other senders' maps say await a spender.
-pub(super) async fn resolve_elsewhere(
+/// The closings the two stored entries hold.
+fn closings_of(at: HashMap<i64, i64>, row: &HashMap<i64, i64>) -> HashMap<i64, Closing> {
+    at.into_iter()
+        .filter_map(|(output, at)| {
+            Some((
+                output,
+                Closing {
+                    at,
+                    row: *row.get(&output)?,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The maps of the user's other senders that say something of a coin: the
+/// coins are this store's, whichever sender's sync closed or opens them.
+pub(super) struct Elsewhere(Vec<(i64, Stored)>);
+
+/// The other senders' maps, beside the sync state `state`. One that does
+/// not read says nothing (`sync_spends::awaited_outputs`).
+pub(super) async fn elsewhere(
     conn: &mut sqlx::SqliteConnection,
     user_id: i64,
     state: i64,
-    resolved: &HashSet<i64>,
-) -> Result<()> {
-    if resolved.is_empty() {
-        return Ok(());
-    }
+) -> Result<Elsewhere> {
     let maps: Vec<(i64, String)> = sqlx::query_as(
         "SELECT sync_state_id, sync_map FROM sync_states \
-         WHERE user_id = ? AND sync_state_id <> ? AND instr(sync_map, ?) > 0",
+         WHERE user_id = ? AND sync_state_id <> ? \
+           AND (instr(sync_map, ?) > 0 OR instr(sync_map, ?) > 0)",
     )
     .bind(user_id)
     .bind(state)
     .bind(format!("\"{AWAITED}\""))
+    .bind(format!("\"{CLOSED_AT}\""))
     .fetch_all(&mut *conn)
     .await?;
-    for (other, map) in maps {
-        // One that does not read holds nothing back (`awaited_outputs`).
-        let Ok(mut map) = serde_json::from_str::<Stored>(&map) else {
-            continue;
-        };
-        let Some(awaited) = map.get_mut(AWAITED).map(|entity| &mut entity.id_map) else {
-            continue;
-        };
-        let before = awaited.len();
-        awaited.retain(|output, _| !resolved.contains(output));
-        if awaited.len() != before {
-            sqlx::query("UPDATE sync_states SET sync_map = ? WHERE sync_state_id = ?")
-                .bind(serde_json::to_string(&map)?)
-                .bind(other)
-                .execute(&mut *conn)
-                .await?;
+    let read = |(id, map): (i64, String)| Some((id, serde_json::from_str(&map).ok()?));
+    Ok(Elsewhere(maps.into_iter().filter_map(read).collect()))
+}
+
+impl Elsewhere {
+    /// Adds what the other senders' older rows closed to `waits`; of two
+    /// closings of one coin the later stands.
+    pub(super) fn add_closings(&self, waits: &mut Waits) {
+        for (_, map) in &self.0 {
+            let entry = |name| map.get(name).map(|entity| entity.id_map.clone());
+            let (at, row) = (entry(CLOSED_AT), entry(CLOSED_ROW));
+            for (output, closing) in closings_of(at.unwrap_or_default(), &row.unwrap_or_default()) {
+                let held = waits.closings.entry(output).or_insert(closing);
+                if (closing.row, closing.at) > (held.row, held.at) {
+                    *held = closing;
+                }
+            }
         }
     }
-    Ok(())
+
+    /// Takes the coins this chunk resolved and those it opened off the maps.
+    pub(super) async fn settle(
+        self,
+        conn: &mut sqlx::SqliteConnection,
+        waits: &Waits,
+    ) -> Result<()> {
+        for (id, mut map) in self.0 {
+            let mut moved = false;
+            for (name, over) in [
+                (AWAITED, &waits.resolved),
+                (CLOSED_AT, &waits.reopened),
+                (CLOSED_ROW, &waits.reopened),
+            ] {
+                if let Some(entity) = map.get_mut(name) {
+                    let before = entity.id_map.len();
+                    entity.id_map.retain(|output, _| !over.contains(output));
+                    moved |= entity.id_map.len() != before;
+                }
+            }
+            if moved {
+                sqlx::query("UPDATE sync_states SET sync_map = ? WHERE sync_state_id = ?")
+                    .bind(serde_json::to_string(&map)?)
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The entities whose ids other rows name, each with its map.

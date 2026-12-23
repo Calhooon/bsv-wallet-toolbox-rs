@@ -432,10 +432,11 @@ pub async fn process_sync_chunk_internal(
     )
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
+    let elsewhere =
+        super::sync_map::elsewhere(&mut write, user.user_id, state.sync_state_id).await?;
+    elsewhere.add_closings(&mut ids.waits);
     let result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
-    let resolved = std::mem::take(&mut ids.waits.resolved);
-    super::sync_map::resolve_elsewhere(&mut write, user.user_id, state.sync_state_id, &resolved)
-        .await?;
+    elsewhere.settle(&mut write, &ids.waits).await?;
     let stored = super::sync_map::stored_after(
         ids.clone(),
         user.user_id,
@@ -645,7 +646,7 @@ async fn apply_chunk(
     }
 
     // Process transactions
-    let mut brought: Vec<(i64, &[u8])> = Vec::new();
+    let mut brought: Vec<(i64, &TableTransaction)> = Vec::new();
     if let Some(transactions) = &chunk.transactions {
         let awaiting = super::sync_spends::by_spender(&ids.waits.awaited);
         for tx in transactions {
@@ -666,7 +667,7 @@ async fn apply_chunk(
                 &mut ids.waits,
             )
             .await?;
-            brought.extend(raw.map(|raw| (upsert_result.local_id, raw)));
+            brought.push((upsert_result.local_id, tx));
             remap(
                 transaction_id_map,
                 entity_names::TRANSACTION,
@@ -736,8 +737,15 @@ async fn apply_chunk(
                     },
                 },
             };
-            let (upsert_result, spending) =
-                upsert_output(&mut *conn, user_id, output, tx_id, local_basket_id, named).await?;
+            let (upsert_result, spending) = upsert_output(
+                &mut *conn,
+                user_id,
+                output,
+                (tx_id, local_basket_id),
+                named,
+                &mut ids.waits,
+            )
+            .await?;
             super::sync_spends::keep_awaited(
                 &mut ids.waits,
                 upsert_result.local_id,
@@ -760,8 +768,8 @@ async fn apply_chunk(
     }
 
     // What the chunk's transactions spend, now that its coins are in.
-    for (here, raw) in brought {
-        super::sync_spends::settle_spends(&mut *conn, user_id, here, raw, &mut ids.waits).await?;
+    for (here, tx) in brought {
+        super::sync_spends::settle_spends(&mut *conn, user_id, here, tx, &mut ids.waits).await?;
     }
 
     // Process tx label maps (need transaction and label ID translation)
@@ -2316,9 +2324,9 @@ async fn upsert_output(
     conn: &mut SqliteConnection,
     user_id: i64,
     output: &TableOutput,
-    tx_id: i64,
-    local_basket_id: Option<i64>,
+    (tx_id, local_basket_id): (i64, Option<i64>),
     named: Named,
+    waits: &mut super::sync_spends::Waits,
 ) -> Result<(UpsertResult, Merged)> {
     // The SELECT key must match the schema's UNIQUE constraint exactly.
     // `outputs` is declared `UNIQUE(transaction_id, vout, user_id)`.
@@ -2373,8 +2381,21 @@ async fn upsert_output(
             && held.spent_by.is_some()
             && !held.spendable
             && !held.spent;
+        // One closed by a row older than this store's opens for a row newer
+        // than that one, though this store's own is newer still.
+        let follows = matches!(named, Named::Nobody)
+            && output.spendable
+            && !held.spendable
+            && !held.spent
+            && waits.follows_closing(local_id, local_updated, output.updated_at)
+            && !super::sync_spends::spent_by_a_live_one(conn, local_id, waits).await?;
         let newer = output.updated_at > local_updated;
-        let spending = merged(Some(held), newer || reopens, output.spendable, named);
+        let spending = merged(
+            Some(held),
+            newer || reopens || follows,
+            output.spendable,
+            named,
+        );
 
         // Update if chunk is newer. EntityOutput.mergeExisting (ts-stack
         // edf6e03, :340-357) assigns these columns and no others: it leaves
@@ -2421,6 +2442,12 @@ async fn upsert_output(
                 .bind(local_id)
                 .execute(&mut *conn)
                 .await?;
+            if !spending.spendable {
+                waits.close(local_id, local_updated, output.updated_at, held.spendable);
+            }
+        }
+        if newer || (spending.spendable && !held.spendable) {
+            waits.reopen(local_id);
         }
 
         let merged = UpsertResult {

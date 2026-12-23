@@ -317,7 +317,8 @@
     written over another status only beside a proof whose root this store
     has checked; without one the held status stays, a `failed` one too, and
     the link is kept for the status review. A row held `completed` on such a
-    proof stays `completed`. A row with no proof link does not clear the held
+    proof stays `completed`; one held `completed` on none that takes a newer
+    row's other txid is `unproven` until that txid's proof is checked. A row with no proof link does not clear the held
     link to the proof of its txid. One with no bytes does not clear the bytes
     held of its txid, which the reference and 0.13.10 clear.
   - A stored proof whose root this store has checked is not replaced by an
@@ -330,6 +331,8 @@
     `listOutputs` counts each coin once. A store that already holds two rows
     of one txid keeps both: making them one moves outputs, labels, tags and
     commissions from one row to the other, which this release does not do.
+    An empty txid is none: such a row is found by its reference alone and
+    stored with no txid.
   - A request: the held status, attempts, proof link and bytes stay; the
     history notes and the `notify` ids of both are kept, and `notified` is
     false again where the chunk names a transaction. Where both name a
@@ -346,14 +349,21 @@
     held spender, where the reference clears it, and a coin the sender holds
     spent is stored closed and takes its spender when that transaction
     arrives, in the same chunk or a later one, by its id or by the coin its
-    bytes spend. An older row closes a coin offered here only where it names
-    a spender, one this store does not hold `failed`.
+    bytes spend. The bytes are read once a chunk's rows are in and again at
+    the end of a sync, and only where they hash to the row's txid. An older
+    row closes a coin offered here only where it names a spender, one this
+    store does not hold `failed`.
     Until the spender arrives nothing opens the coin: not the status review
     completing a `failed` transaction, nor a take or the unfail task
-    recovering one. A held spender is let go when it is `failed` here and the
-    sender offers the coin. The coins that wait are kept in
-    `sync_states.sync_map` under `awaitedSpender`, beside
-    `failedTransaction`, the sender's transactions that read `failed`.
+    recovering one. A held spender is let go when it is `failed` here and a
+    sender's newer row offers the coin: newer than this store's row, or, for
+    a coin an older row closed, newer than that one, where no transaction
+    held here and not `failed` spends the coin. The merge leaves this store's
+    row its own date. The coins that wait are kept in `sync_states.sync_map`
+    under `awaitedSpender`, until any sender offers the coin or brings its
+    spender, beside `closedAt` and `closedRow`, the date an older row closed
+    a coin at and the date of the coin's own row, and `failedTransaction`,
+    the sender's transactions that read `failed`.
   - Every note that arrives is kept, where one with a property more than a
     held note was left out, and so was every note beside a held history of
     empty text.
