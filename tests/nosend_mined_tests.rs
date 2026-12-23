@@ -21,6 +21,7 @@ use bsv_wallet_toolbox_rs::monitor::reorg_ops::block_hash_of_header;
 use bsv_wallet_toolbox_rs::monitor::tasks::{CheckNoSendsTask, MonitorTask, TaskType};
 use bsv_wallet_toolbox_rs::monitor::Monitor;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::traits::{merkle_path_note, NOTE_REFUTED};
 use bsv_wallet_toolbox_rs::services::{BlockHeader, GetMerklePathResult};
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet};
 
@@ -79,9 +80,11 @@ fn header(txid: &str) -> BlockHeader {
     header
 }
 
-/// Services whose courier serves `txid`'s path at `HEIGHT`, or none.
+/// Services whose courier serves `txid`'s path at `HEIGHT`, after another's
+/// that the headers refute, or none.
 fn services(txid: &str, mined: bool) -> Arc<MockWalletServices> {
     let path = MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), HEIGHT);
+    let refuted = mined.then(|| merkle_path_note("another", NOTE_REFUTED, None));
     Arc::new(
         MockWalletServices::builder()
             .get_merkle_path_response(MockResponse::Success(GetMerklePathResult {
@@ -89,7 +92,7 @@ fn services(txid: &str, mined: bool) -> Arc<MockWalletServices> {
                 merkle_path: mined.then(|| hex::encode(path.to_binary().unwrap())),
                 header: mined.then(|| header(txid)),
                 error: None,
-                notes: vec![],
+                notes: refuted.into_iter().collect(),
             }))
             .build(),
     )

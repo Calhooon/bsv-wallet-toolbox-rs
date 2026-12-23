@@ -12,7 +12,7 @@ use super::CheckNoSendsTask;
 use crate::monitor::config::TasksConfig;
 use crate::monitor::{Monitor, MonitorOptions, TaskConfig};
 use crate::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
-use crate::services::traits::merkle_path_note;
+use crate::services::traits::{merkle_path_note, NOTE_REFUTED};
 use crate::services::GetMerklePathResult;
 use crate::storage::{MonitorStorage, NoSendAsk, StorageSqlx, WalletStorageWriter};
 
@@ -270,35 +270,49 @@ async fn an_ask_that_failed_is_made_again_after_an_hour() {
     assert_eq!(asked, [1, 1, 2, 2]);
 }
 
-/// One provider failed and the last one has no record of it: the result has
-/// no error, but the ask is a failed one and is made again after an hour.
+/// An ask in which any provider failed, or served a proof the headers refute,
+/// is a failed one and is made again after an hour, whatever the others say
+/// and in whichever order. "Not found" from every provider is an answer.
 #[tokio::test]
-async fn a_failure_before_a_not_found_is_a_failed_ask() {
-    let store = store([30 * DAY]).await;
-    let masked = GetMerklePathResult {
-        name: Some("Services".into()),
-        merkle_path: None,
-        header: None,
-        error: None,
-        notes: vec![
-            merkle_path_note("first", "getMerklePathBadStatus", Some("HTTP 500")),
-            merkle_path_note("last", "getMerklePathNotFound", None),
-        ],
-    };
-    let services = Arc::new(
-        MockWalletServices::builder()
-            .get_merkle_path_response(MockResponse::Success(masked))
-            .build(),
-    );
-    let mut asked = Vec::new();
-    for (block, minute) in [0, 30, 61, 90].into_iter().enumerate() {
-        AHEAD.set(Duration::minutes(minute));
-        let height = TIP + block as u32;
-        store.set_max_acceptable_proof_height(height).await.unwrap();
-        monitor(&store, &services).run_once().await.unwrap();
-        asked.push(services.call_count("get_merkle_path"));
+async fn a_failure_or_a_refuted_proof_beside_a_not_found_is_a_failed_ask() {
+    const NOT_FOUND: &str = "getMerklePathNotFound";
+    const FAILED: &str = "getMerklePathBadStatus";
+    let again = [1, 1, 2, 2];
+    for (says, error, want) in [
+        (vec![FAILED, NOT_FOUND], None, again),
+        (vec![NOTE_REFUTED, NOT_FOUND], None, again),
+        (vec![NOT_FOUND, NOTE_REFUTED, NOT_FOUND], None, again),
+        // The services give the last provider's refusal as the error too.
+        (vec![NOT_FOUND, NOTE_REFUTED], None, again),
+        (vec![NOT_FOUND, NOTE_REFUTED], Some("invalid proof"), again),
+        (vec![NOT_FOUND, NOT_FOUND], None, [1; 4]),
+    ] {
+        let store = store([30 * DAY]).await;
+        let notes = says.iter().enumerate();
+        let found = GetMerklePathResult {
+            name: Some("Services".into()),
+            merkle_path: None,
+            header: None,
+            error: error.map(String::from),
+            notes: notes
+                .map(|(n, what)| merkle_path_note(&format!("provider {n}"), what, None))
+                .collect(),
+        };
+        let services = Arc::new(
+            MockWalletServices::builder()
+                .get_merkle_path_response(MockResponse::Success(found))
+                .build(),
+        );
+        let mut asked = Vec::new();
+        for (block, minute) in [0, 30, 61, 90].into_iter().enumerate() {
+            AHEAD.set(Duration::minutes(minute));
+            let height = TIP + block as u32;
+            store.set_max_acceptable_proof_height(height).await.unwrap();
+            monitor(&store, &services).run_once().await.unwrap();
+            asked.push(services.call_count("get_merkle_path"));
+        }
+        assert_eq!(asked, want, "{says:?}, error {error:?}");
     }
-    assert_eq!(asked, [1, 1, 2, 2]);
 }
 
 /// 1,000 due requests at 166 asks a pass, a pass each two minutes and a block

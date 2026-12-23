@@ -211,13 +211,16 @@ where
             if let Some(error) = &found.error {
                 return Err(error.clone());
             }
-            // An earlier provider's failure is in the notes alone. With none
-            // of either, the chain has not mined it.
-            let faults = found.faults();
-            return if faults.is_empty() {
+            // An earlier provider's failure, or its proof that the headers
+            // refuted, is in the notes alone. With none of these, the chain
+            // has not mined it.
+            let mut failed = found.faults();
+            let refuted = found.refuted_witnesses().into_iter();
+            failed.extend(refuted.map(|name| format!("{name}: the headers refute its proof")));
+            return if failed.is_empty() {
                 Ok(false)
             } else {
-                Err(faults.join("; "))
+                Err(failed.join("; "))
             };
         };
         let path = hex::decode(path).map_err(|e| format!("the path is not hex: {e}"))?;
