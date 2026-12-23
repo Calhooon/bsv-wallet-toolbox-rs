@@ -1,7 +1,8 @@
 use super::super::proof_completion::CheckedProof;
 use super::list_outputs::{bind_all, push_page};
 use super::{
-    commit, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, TableProvenTxReq,
+    commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, Row, StorageSqlx,
+    TableProvenTxReq,
 };
 
 /// Upper bound on the proof-less `transactions` rows ONE
@@ -161,12 +162,12 @@ impl StorageSqlx {
     ///    64 bytes) nothing is linked and no word moves: the req asks for
     ///    the proof as any does, and the ingest links it; a `'completed'`
     ///    req that no check can complete on (it names no proof row, or one
-    ///    without its transaction's bytes) is made to ask again. No header
-    ///    is read here.
+    ///    whose path computes no root for the txid) is made to ask again. No
+    ///    header is read here.
     /// 2. **Adopt.** For up to [`ADOPT_UNPROVEN_TX_LIMIT`] remaining
     ///    proof-less rows (status `'completed'`/`'unproven'`, a txid, NO
     ///    req), create the req as `'unmined'` with the row's bytes, else the
-    ///    held proof row's, else none (the ingest asks for them) — "broadcast
+    ///    held proof row's (with neither, none is created) — "broadcast
     ///    externally, awaiting a proof", the same status the nosend-merge
     ///    path uses for an externally-broadcast tx. From here the ordinary
     ///    triage → fetch → [`StorageSqlx::ingest_merkle_proof`] flow owns
@@ -192,7 +193,7 @@ impl StorageSqlx {
         //    no write; then again inside the write that completes.
         let beside_a_proof: Vec<(i64, String, i64, Vec<u8>)> = sqlx::query_as(
             r#"
-            SELECT t.transaction_id, t.txid, p.proven_tx_id, p.raw_tx
+            SELECT t.transaction_id, t.txid, p.proven_tx_id, p.merkle_path
             FROM transactions t
             JOIN proven_txs p ON p.txid = t.txid
             WHERE t.proven_tx_id IS NULL
@@ -206,15 +207,16 @@ impl StorageSqlx {
         let mut unchecked = Vec::new();
         if !beside_a_proof.is_empty() {
             let mut conn = self.pool().acquire().await?;
-            for (transaction_id, txid, proven_tx_id, raw_tx) in beside_a_proof {
+            for (transaction_id, txid, proven_tx_id, merkle_path) in beside_a_proof {
                 if CheckedProof::read_on(&mut conn, &txid, proven_tx_id)
                     .await?
                     .is_some()
                 {
                     checked.push((transaction_id, txid, proven_tx_id));
                 } else {
-                    let bytes_held = crate::proof_leaf::hashes_to(&raw_tx, &txid);
-                    unchecked.push((txid, bytes_held));
+                    let checkable = MerklePath::from_binary(&merkle_path)
+                        .is_ok_and(|path| crate::txid_text::root_text(&path, &txid).is_some());
+                    unchecked.push((txid, checkable));
                 }
             }
         }
@@ -264,11 +266,11 @@ impl StorageSqlx {
         }
 
         // A req that reads 'completed' beside such a row is asked by nobody:
-        // where it names no proof row, or the one held does not hold its
-        // transaction's bytes (so no check can complete on it), it asks
-        // again, and the ingest brings the bytes with the proof. One that
-        // names a row with its bytes is the status review's to check.
-        for (txid, bytes_held) in unchecked {
+        // where it names no proof row, or the one held has a path that
+        // computes no root for the txid (so no check can complete on it), it
+        // asks again. One that names a row whose path does is the status
+        // review's to check.
+        for (txid, checkable) in unchecked {
             const ASKS_AGAIN: &str = "txid = ? AND status = 'completed' \
                  AND (proven_tx_id IS NULL OR NOT ?) \
                  AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = proven_tx_reqs.txid \
@@ -277,7 +279,7 @@ impl StorageSqlx {
                 "SELECT proven_tx_req_id FROM proven_tx_reqs WHERE {ASKS_AGAIN}"
             )))
             .bind(&txid)
-            .bind(bytes_held)
+            .bind(checkable)
             .fetch_optional(self.pool())
             .await?;
             if found.is_none() {
@@ -289,7 +291,7 @@ impl StorageSqlx {
             )))
             .bind(now)
             .bind(&txid)
-            .bind(bytes_held)
+            .bind(checkable)
             .execute(&mut *self.writer_conn().await?)
             .await?;
         }
@@ -297,12 +299,12 @@ impl StorageSqlx {
         // 2. Adopt the req-less remainder, bounded per pass.
         let candidates: Vec<(String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
             r#"
-            SELECT t.txid, COALESCE(t.raw_tx, p.raw_tx, X''), t.input_beef
+            SELECT t.txid, COALESCE(t.raw_tx, p.raw_tx), t.input_beef
             FROM transactions t
             LEFT JOIN proven_txs p ON p.txid = t.txid
             WHERE t.proven_tx_id IS NULL
               AND t.txid IS NOT NULL
-              AND t.txid <> ''
+              AND (t.raw_tx IS NOT NULL OR length(p.raw_tx) > 0)
               AND t.status IN ('completed', 'unproven')
               AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r WHERE r.txid = t.txid)
             ORDER BY t.transaction_id ASC

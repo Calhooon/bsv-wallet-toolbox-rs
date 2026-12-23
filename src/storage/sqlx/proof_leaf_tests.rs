@@ -222,20 +222,23 @@ async fn the_read_check_confirms_the_stored_row_of_a_65_byte_transaction() {
         .is_some());
 }
 
-/// A stored row whose bytes are not its txid's is not a checked proof.
+/// A stored row that does not hold its transaction's bytes (none, or
+/// another's) is judged by its root alone, as on the stable line.
 #[tokio::test]
-async fn the_read_check_confirms_no_stored_row_whose_bytes_are_anothers() {
+async fn the_read_check_judges_a_stored_row_without_its_bytes_by_its_root() {
+    for held in [Vec::new(), tx_of_len(65, 0x43)] {
+        let (recorded, verdict) = read_check_holding(&held).await;
+        assert_eq!(verdict, ReadCheck::Confirmed, "{} bytes", held.len());
+        assert!(recorded, "{} bytes", held.len());
+    }
+}
+
+/// The read check of a stored row holding `held`, not its transaction's
+/// bytes: whether the root is recorded, and the verdict.
+async fn read_check_holding(held: &[u8]) -> (bool, ReadCheck) {
     let s = storage().await;
     let (_, txid, path, root, tracker) = scene(65);
-    insert_proven(
-        &s,
-        &txid,
-        HEIGHT,
-        &"c".repeat(64),
-        &tx_of_len(65, 0x43),
-        &path,
-    )
-    .await;
+    insert_proven(&s, &txid, HEIGHT, &"c".repeat(64), held, &path).await;
     let path = MerklePath::from_binary(&path).unwrap();
     let mut conn = s.pool().acquire().await.unwrap();
     let verdict = check_unchecked_stored_proof_on(
@@ -249,8 +252,7 @@ async fn the_read_check_confirms_no_stored_row_whose_bytes_are_anothers() {
     .await
     .unwrap();
     drop(conn);
-    assert_eq!(verdict, ReadCheck::ProvesNothing);
-    assert!(!recorded(&s, &txid, &root).await);
+    (recorded(&s, &txid, &root).await, verdict)
 }
 
 /// A held proof row of a transaction of exactly 64 bytes, its root recorded

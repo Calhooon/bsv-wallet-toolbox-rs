@@ -79,54 +79,34 @@ pub(crate) async fn forget_root_check_on(conn: &mut SqliteConnection, txid: &str
     Ok(())
 }
 
-/// The bytes of the stored proof row of `txid`; `None` where no row is
-/// held.
-async fn stored_row_bytes_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Vec<u8>>> {
-    Ok(
-        sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ? AND raw_tx IS NOT NULL")
-            .bind(txid)
-            .fetch_optional(&mut *conn)
-            .await?,
-    )
-}
-
-/// The root `merkle_path` proves for the stored proof row of `txid`, by
-/// the row's own bytes ([`crate::proof_leaf::proven_by`], BRC-237): `None`
-/// where the row's bytes are exactly 64 long or do not hash to `txid`,
-/// where no row is held, or where the path computes no root for it.
-pub(crate) async fn stored_row_root_on(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    merkle_path: &MerklePath,
-) -> Result<Option<String>> {
-    let raw = stored_row_bytes_on(&mut *conn, txid).await?;
-    Ok(raw.and_then(|raw| crate::proof_leaf::proven_by(&raw, txid, merkle_path)))
-}
-
-/// The root `merkle_path` proves for `txid` by the stored proof row's own
-/// bytes where one is held, else by `held_raw` (the read check's bytes).
-async fn proved_root_on(
+/// The root `merkle_path` computes for `txid`, the caller's to put to the
+/// record or the tracker: `None` where it computes none, and where the
+/// transaction is exactly 64 bytes long (BRC-237, `crate::proof_leaf`),
+/// judged as the funnel judges it, by a copy whose bytes hash to the txid
+/// (this store's, or `held_raw`, the read check's). With no such copy held
+/// the proof is judged by its root alone, as on the stable line.
+async fn provable_root_on(
     conn: &mut SqliteConnection,
     txid: &str,
     merkle_path: &MerklePath,
     held_raw: Option<&[u8]>,
 ) -> Result<Option<String>> {
-    Ok(match stored_row_bytes_on(&mut *conn, txid).await? {
-        Some(raw) => crate::proof_leaf::proven_by(&raw, txid, merkle_path),
-        None => held_raw.and_then(|raw| crate::proof_leaf::proven_by(raw, txid, merkle_path)),
-    })
+    let copy = super::storage_sqlx::hashing_copy_on(&mut *conn, txid, held_raw).await?;
+    if copy.is_some_and(|copy| !crate::proof_leaf::path_can_prove(&copy.raw_tx)) {
+        return Ok(None);
+    }
+    Ok(crate::txid_text::root_text(merkle_path, txid))
 }
 
 /// Is the stored proof `merkle_path` for `txid` a checked one? A path whose
-/// root cannot be computed is never checked, and neither is a row whose
-/// own bytes the path does not prove ([`stored_row_root_on`]): a stored row
-/// of a 64-byte transaction is not a checked proof whatever record stands.
+/// root cannot be computed is never checked, and neither is the proof row
+/// of a 64-byte transaction, whatever record stands ([`provable_root_on`]).
 pub(crate) async fn stored_proof_checked_on(
     conn: &mut SqliteConnection,
     txid: &str,
     merkle_path: &MerklePath,
 ) -> Result<bool> {
-    let Some(root) = stored_row_root_on(&mut *conn, txid, merkle_path).await? else {
+    let Some(root) = provable_root_on(&mut *conn, txid, merkle_path, None).await? else {
         return Ok(false);
     };
     root_checked_on(conn, txid, merkle_path.block_height, &root).await
@@ -144,17 +124,17 @@ pub(crate) enum ReadCheck {
     /// No tracker, a tracker fault, or a root that does not compute: the
     /// row is left as it was, unchecked, for the next read.
     Undecided,
-    /// The path proves nothing for the row's own bytes (exactly 64 long,
-    /// or not the txid's; BRC-237, `proof_leaf`): no tracker asked, no
+    /// The transaction is exactly 64 bytes long, so the path proves nothing
+    /// for it (BRC-237, `proof_leaf`): no tracker asked, no
     /// record written, the row left as it is. The reader goes the way it
     /// goes for a transaction with no path.
     ProvesNothing,
 }
 
 impl ReadCheck {
-    /// The verdict where the path proves nothing for the row's own bytes:
-    /// `Undecided` when it computes no root for `txid` at all (as before
-    /// the bytes were read), else `ProvesNothing`.
+    /// The verdict where [`provable_root_on`] answers none: `Undecided`
+    /// when the path computes no root for `txid` at all, else
+    /// `ProvesNothing`.
     fn unproven(merkle_path: &MerklePath, txid: &str) -> Self {
         match crate::txid_text::root_text(merkle_path, txid) {
             Some(_) => ReadCheck::ProvesNothing,
@@ -186,11 +166,8 @@ impl ReadCheck {
 /// lock and its tracker answers from what it checked before taking it) the
 /// verdict is returned and nothing is written.
 ///
-/// The bytes the path must prove: the stored proof row's own where one is
-/// held; where none is (a path the reader found inside a stored bundle,
-/// the transaction's own proof row not stored yet), `held_raw`, the bytes
-/// the reader holds beside the path. With neither, the path proves
-/// nothing here.
+/// `held_raw`: the bytes the reader holds beside the path (one it found
+/// inside a stored bundle), for the length ([`provable_root_on`]).
 pub(crate) async fn check_unchecked_stored_proof_on(
     conn: &mut SqliteConnection,
     writer: Option<&Pool<Sqlite>>,
@@ -202,7 +179,7 @@ pub(crate) async fn check_unchecked_stored_proof_on(
     if stored_proof_checked_on(&mut *conn, txid, merkle_path).await? {
         return Ok(ReadCheck::AlreadyChecked);
     }
-    let Some(root) = proved_root_on(&mut *conn, txid, merkle_path, held_raw).await? else {
+    let Some(root) = provable_root_on(&mut *conn, txid, merkle_path, held_raw).await? else {
         return Ok(ReadCheck::unproven(merkle_path, txid));
     };
     let Some(tracker) = tracker else {
