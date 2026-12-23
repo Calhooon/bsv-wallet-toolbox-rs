@@ -140,6 +140,10 @@
   posted member's own word is read from Arcade, so a child posted with an
   unproven parent is counted in the call when Arcade's word for it
   accepts, and its change funds the next action at once.
+- The hint an immediate post leaves on its request (`createAction`,
+  `signAction`, `internalizeAction`) is written only while the request
+  still reads `unsent`, `sending` or `unprocessed`: a word another write
+  sets meanwhile stands.
 - No entry is written that no broadcaster gave: an ARC batch item that
   names no txid is not attributed to a posted transaction by its
   position, and Arcade's arm for a BEEF whose every transaction carries a
