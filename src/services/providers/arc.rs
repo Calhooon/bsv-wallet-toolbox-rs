@@ -9,6 +9,7 @@
 //! proof delivery and double-spend notifications.
 
 use crate::services::providers::http_client::{self, AnswerRead, Client};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -193,12 +194,8 @@ pub struct Arc {
     client: Client,
     name: String,
     url: String,
-    api_key: Option<String>,
-    deployment_id: String,
-    callback_url: Option<String>,
-    callback_token: Option<String>,
-    wait_for: Option<String>,
-    additional_headers: Option<HashMap<String, String>>,
+    /// The headers of every request, built from the config.
+    headers: HeaderMap,
 }
 
 impl Arc {
@@ -217,20 +214,12 @@ impl Arc {
             http_client::STATUS_ANSWER_MAX_BYTES,
         )?;
 
-        let deployment_id = config
-            .deployment_id
-            .unwrap_or_else(|| format!("rust-wallet-toolbox-{}", Uuid::new_v4()));
-
+        let name = name.unwrap_or("ARC").to_string();
         Ok(Self {
             client,
-            name: name.unwrap_or("ARC").to_string(),
             url,
-            api_key: config.api_key,
-            deployment_id,
-            callback_url: config.callback_url,
-            callback_token: config.callback_token,
-            wait_for: config.wait_for,
-            additional_headers: config.headers,
+            headers: Self::headers_of(&name, config)?,
+            name,
         })
     }
 
@@ -254,46 +243,43 @@ impl Arc {
         &self.name
     }
 
-    /// Get request headers.
-    fn get_headers(&self) -> reqwest::header::HeaderMap {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("Content-Type", "application/json".parse().unwrap());
-        headers.insert("Accept", "application/json".parse().unwrap());
-        headers.insert("XDeployment-ID", self.deployment_id.parse().unwrap());
+    /// The headers of every request, from the config. A value a header cannot
+    /// carry is refused.
+    fn headers_of(name: &str, config: ArcConfig) -> Result<HeaderMap> {
+        let value = |field: &str, value: &str| http_client::configured_header(name, field, value);
+        let json = HeaderValue::from_static("application/json");
+        let deployment_id = config
+            .deployment_id
+            .unwrap_or_else(|| format!("rust-wallet-toolbox-{}", Uuid::new_v4()));
 
-        if let Some(ref api_key) = self.api_key {
-            if !api_key.is_empty() {
-                headers.insert(
-                    "Authorization",
-                    format!("Bearer {}", api_key).parse().unwrap(),
-                );
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Type", json.clone());
+        headers.insert("Accept", json);
+        headers.insert("XDeployment-ID", value("deployment id", &deployment_id)?);
+
+        if let Some(key) = config.api_key.filter(|key| !key.is_empty()) {
+            headers.insert("Authorization", value("API key", &format!("Bearer {key}"))?);
+        }
+        if let Some(url) = config.callback_url {
+            headers.insert("X-CallbackUrl", value("callback URL", &url)?);
+        }
+        if let Some(token) = config.callback_token {
+            headers.insert("X-CallbackToken", value("callback token", &token)?);
+        }
+        if let Some(wait_for) = config.wait_for {
+            headers.insert("X-WaitFor", value("wait-for status", &wait_for)?);
+        }
+
+        for (key, value) in config.headers.into_iter().flatten() {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::try_from(key.as_str()),
+                HeaderValue::from_str(&value),
+            ) {
+                headers.insert(name, value);
             }
         }
 
-        if let Some(ref url) = self.callback_url {
-            headers.insert("X-CallbackUrl", url.parse().unwrap());
-        }
-
-        if let Some(ref token) = self.callback_token {
-            headers.insert("X-CallbackToken", token.parse().unwrap());
-        }
-
-        if let Some(ref wait_for) = self.wait_for {
-            headers.insert("X-WaitFor", wait_for.parse().unwrap());
-        }
-
-        if let Some(ref additional) = self.additional_headers {
-            for (key, value) in additional {
-                if let (Ok(name), Ok(val)) = (
-                    reqwest::header::HeaderName::try_from(key.as_str()),
-                    reqwest::header::HeaderValue::from_str(value),
-                ) {
-                    headers.insert(name, val);
-                }
-            }
-        }
-
-        headers
+        Ok(headers)
     }
 
     // =========================================================================
@@ -322,7 +308,7 @@ impl Arc {
         let response = self
             .client
             .post(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .timeout(Duration::from_secs(30))
             .json(&body)
             .send()
@@ -338,7 +324,7 @@ impl Arc {
     /// `internal/api/handler/parsers.go:20-61`).
     async fn post_tx_bytes(&self, bytes: &[u8], txid: String) -> Result<PostTxResultForTxid> {
         let url = format!("{}/v1/tx", self.url);
-        let mut headers = self.get_headers();
+        let mut headers = self.headers.clone();
         headers.insert(
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/octet-stream"),
@@ -636,7 +622,7 @@ impl Arc {
         let response = self
             .client
             .post(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .timeout(Duration::from_secs(30))
             .json(&body)
             .send()
@@ -1303,7 +1289,7 @@ impl Arc {
         let response = self
             .client
             .get(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .send()
             .await
             .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
@@ -1803,5 +1789,46 @@ mod tests {
         assert!(err.tx_status.is_none());
         assert_eq!(err.status, Some(462));
         assert!(err.detail.unwrap().contains("inputs"));
+    }
+
+    #[test]
+    fn a_configured_value_no_header_can_carry_is_refused_when_arc_is_built() {
+        type Set = fn(&mut ArcConfig, String);
+        let fields: [(&str, Set); 5] = [
+            ("API key", |c, v| c.api_key = Some(v)),
+            ("deployment id", |c, v| c.deployment_id = Some(v)),
+            ("callback URL", |c, v| c.callback_url = Some(v)),
+            ("callback token", |c, v| c.callback_token = Some(v)),
+            ("wait-for status", |c, v| c.wait_for = Some(v)),
+        ];
+        for (field, set) in fields {
+            for bad in ["value-7f\n", "value\r\n-7f", "\0value-7f"] {
+                let mut config = ArcConfig::default();
+                set(&mut config, bad.to_string());
+                match Arc::new("https://arc.example", Some(config), None).map(|_| ()) {
+                    Err(Error::InvalidArgument(why)) => {
+                        assert!(why.contains(&format!("the configured {field} ")), "{why}");
+                        assert!(!why.contains("7f"), "the value is printed: {why}");
+                    }
+                    other => panic!("{field} {bad:?}: {other:?}"),
+                }
+            }
+            let mut config = ArcConfig::default();
+            set(&mut config, "value-7f".to_string());
+            let arc = Arc::new("https://arc.example", Some(config), None).unwrap();
+            assert!(
+                arc.headers
+                    .values()
+                    .any(|v| v.as_bytes().ends_with(b"value-7f")),
+                "{field}"
+            );
+        }
+        // An empty key is no key.
+        let arc = Arc::new(
+            "https://arc.example",
+            Some(ArcConfig::with_api_key("")),
+            None,
+        );
+        assert!(!arc.unwrap().headers.contains_key("Authorization"));
     }
 }

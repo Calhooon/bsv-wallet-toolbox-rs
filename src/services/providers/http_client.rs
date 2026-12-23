@@ -30,6 +30,22 @@ pub(crate) fn door_client(
         .map_err(|e| crate::Error::NetworkError(format!("Failed to create HTTP client: {}", e)))
 }
 
+/// `value`, the provider's configured `field`, as a header's value. One a
+/// header cannot carry (a line end, a control character) is a configuration
+/// error, answered where the provider is built; it names the field and never
+/// the value, which may be a secret.
+pub(crate) fn configured_header(
+    provider: &str,
+    field: &str,
+    value: &str,
+) -> crate::Result<reqwest::header::HeaderValue> {
+    reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+        crate::Error::InvalidArgument(format!(
+            "{provider}: the configured {field} cannot be sent in a header: it holds a line end or another control character"
+        ))
+    })
+}
+
 /// A broadcaster's answer (ARC, Arcade REST): a status document, a batch
 /// of them, a merkle path. The reference's `FetchHttpClient` default.
 pub(crate) const STATUS_ANSWER_MAX_BYTES: usize = 8 * 1024 * 1024;
