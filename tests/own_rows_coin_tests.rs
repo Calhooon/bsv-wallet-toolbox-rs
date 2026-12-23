@@ -11,7 +11,8 @@ mod two_users;
 mod roads;
 
 use bsv_rs::wallet::{
-    AbortActionArgs, InternalizeActionArgs, InternalizeOutput, ListOutputsArgs, WalletPayment,
+    AbortActionArgs, CreateActionInput, InternalizeActionArgs, InternalizeOutput, ListOutputsArgs,
+    Outpoint, WalletPayment,
 };
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::Error;
@@ -189,4 +190,72 @@ async fn an_output_signed_after_its_spend_is_the_spenders() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A transaction that spends one coin twice is no transaction: `signAction`
+/// refuses it as it reads the bytes, with nothing written, the coin one its action holds or a free
+/// one of the caller's.
+#[tokio::test]
+async fn a_transaction_that_spends_a_coin_twice_is_refused() {
+    for spends in [vec![0, 0], vec![0, 1, 1]] {
+        let f = Fixture::with_tracker().await;
+        let coin = open(&"77".repeat(32), &[100_000, 9_000]);
+        let named = beef(&[(&coin, Some(900_001))], None);
+        // Output 0 is a coin to name, output 1 free change.
+        let mut args = payments(named.clone(), &coin.0);
+        args.outputs[0] = receipt(named.clone(), &coin.0, 0).outputs.remove(0);
+        f.store.internalize_action(&f.auth_a(), args).await.unwrap();
+        let (made, t, id) = action_naming(&f, &coin, named, &spends).await;
+        let before = (f.rows().await, f.amount(id).await);
+        let refused = f.store.process_action(&f.auth_a(), sign(&made, &t)).await;
+        let refused = refused.map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains("DuplicateInput"), "{spends:?}: {refused}");
+        assert_eq!((f.rows().await, f.amount(id).await), before);
+    }
+}
+
+/// A coin whose row holds no script (one longer than the store keeps in the
+/// row) is read in bytes of its transaction: the caller's, the request's or
+/// the proof's, and only bytes that hash to its txid.
+#[tokio::test]
+async fn a_long_script_is_read_in_the_transactions_own_bytes() {
+    // Where output 0's script lies in the coin's bytes.
+    const AT: usize = 57;
+    for holds in ["the caller's transaction", "the request", "the proof"] {
+        let f = Fixture::with_tracker().await;
+        let coin = f.coin_a.clone();
+        let mut other = coin.clone();
+        other.1[AT + 5] ^= 0xff;
+        for sql in [
+            "UPDATE outputs SET change = 0, locking_script = NULL, script_offset = 57, script_length = 25 \
+             WHERE user_id = ? AND txid = ?",
+            "UPDATE transactions SET raw_tx = NULL WHERE user_id = ? AND txid = ?",
+        ] {
+            let query = ::sqlx::query(sql).bind(f.a).bind(&coin.0);
+            query.execute(f.store.writer()).await.unwrap();
+        }
+        f.tx(f.b, &other, "completed", "b-copy", true).await;
+        f.req(&other, "completed", &[], 1).await;
+        let held = match holds {
+            "the caller's transaction" => {
+                "UPDATE transactions SET raw_tx = ? WHERE txid = ? AND reference = 'aa'"
+            }
+            "the request" => "UPDATE proven_tx_reqs SET raw_tx = ? WHERE txid = ?",
+            _ => "UPDATE proven_txs SET raw_tx = ? WHERE txid = ?",
+        };
+        let query = ::sqlx::query(held).bind(&coin.1).bind(&coin.0);
+        query.execute(f.store.writer()).await.unwrap();
+        let input = CreateActionInput {
+            outpoint: Outpoint::from_string(&format!("{}.0", coin.0)).unwrap(),
+            input_description: "an input".into(),
+            unlocking_script: None,
+            unlocking_script_length: Some(107),
+            sequence_number: None,
+        };
+        let named = beef(&[(&coin, Some(900))], None).to_binary().unwrap();
+        let args = create(Some(vec![input]), Some(named), None);
+        let made = f.store.create_action(&f.auth_a(), args).await.unwrap();
+        let read = made.inputs.iter().find(|i| i.source_txid == coin.0);
+        assert_eq!(read.unwrap().source_locking_script, LOCK, "{holds}");
+    }
 }
