@@ -1,8 +1,8 @@
 -- 010: the records a wallet needs to get going again by itself
 --
 -- Five tables of records, every one empty when this has run, and the floor.
--- No existing table, column or row is touched. There are no foreign keys, as
--- in 002 to 005.
+-- No existing column or row is touched; outputs gets one index. There are no
+-- foreign keys, as in 002 to 005.
 --
 -- A MISSING ROW AND A NULL ARE "NOT KNOWN", never "no": an earlier version of
 -- this crate that writes to the store leaves none of these rows. So no column
@@ -70,6 +70,10 @@
 -- writer_floor: one row, the lowest generation of this crate that may write
 -- to the store. A version from this one on reads it when it opens the store
 -- (writer_floor.rs); an earlier one does not know it.
+--
+-- idx_outputs_spent_by: the coins an action spends, read when it is aborted,
+-- retired, or listed with its inputs. The spent coins alone, so no read of
+-- the unspent ones is planned over it.
 
 CREATE TABLE IF NOT EXISTS tx_inputs (
     source_txid TEXT NOT NULL CHECK (source_txid = lower(source_txid)),
@@ -156,3 +160,6 @@ CREATE TABLE IF NOT EXISTS writer_floor (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     generation INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_outputs_spent_by ON outputs(spent_by)
+    WHERE spent_by IS NOT NULL;

@@ -99,3 +99,23 @@ async fn a_store_of_0_13_10_gets_the_tables_and_keeps_its_rows() {
     close(storage).await;
     assert_eq!(data_version(&mut c).await, version);
 }
+
+/// The coins an action spends are found by the index 010 adds, and the
+/// unspent ones are not looked for there.
+#[tokio::test]
+async fn the_index_on_spent_by_serves_the_spent_coins_alone() {
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("index", &"a".repeat(66)).await.unwrap();
+    for (sought, used) in [("spent_by = ?", true), ("spent_by IS NULL", false)] {
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN SELECT satoshis FROM outputs WHERE {sought}"
+        )))
+        .fetch_all(storage.pool())
+        .await
+        .unwrap();
+        let by_index = plan
+            .iter()
+            .any(|(.., d)| d.contains("idx_outputs_spent_by"));
+        assert_eq!(by_index, used, "{sought}: {plan:?}");
+    }
+}
