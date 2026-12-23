@@ -690,6 +690,7 @@ This allows the monitor to continue operating even when individual transactions 
 Some tasks coordinate via shared flags:
 - `NewHeaderTask.new_header_received` - Signals proof checking tasks that new blocks arrived
 - `ArcadeEventsTask` reports to the daemon's health itself when its SSE loop ends or an event panics; `run()` starts an ended loop again, once a cycle, and answers an event's panic as its error until a later event is applied
+- `ReorgTask` takes a header whose processing panics as one failed try of that header: it is queued again, the ones after it are processed, and the run is a failed one
 - `CheckForProofsTask` raises its trigger again when a pass panics, so the next cycle makes the pass
 - `PurgeTask.check_now` / `ReviewStatusTask.check_now` / `CheckNoSendsTask.check_now` - Allow external triggering
 
