@@ -65,11 +65,10 @@ pub(crate) enum StoreProofOutcome {
         block_height: u32,
         processed_height: u32,
     },
-    /// No bytes that hash to the txid are held (none in storage, or none
-    /// of the held copies is this transaction): nothing written.
+    /// The transaction's raw bytes are nowhere in storage: nothing written.
     NoRawTx,
     /// The transaction's bytes are exactly 64 long: the path proves nothing
-    /// for it (BRC-237, [`crate::proof_leaf::proven_by`]). Nothing written;
+    /// for it (BRC-237, [`crate::proof_leaf::path_can_prove`]). Nothing written;
     /// the transaction stays as an unproven one stays.
     ProvesNothing,
 }
@@ -90,11 +89,11 @@ pub(crate) struct HashingCopy {
     pub heals_proof_row: bool,
 }
 
-/// THE ONE READ of "the copy that hashes", shared by the funnel and the
-/// proof pass: of the stored proof row's own copy, then `caller`'s, then
-/// this store's copies in the insert's order (a transaction row's, then
-/// the request's), read in that order, the one that hashes to `txid`. `None`: no held copy
-/// is this transaction.
+/// THE ONE READ of "the copy that hashes", shared by the funnel, the
+/// stored-proof reads, the sync door and the proof pass: of the stored
+/// proof row's own copy, then `caller`'s, then this store's copies in the
+/// insert's order (a transaction row's, then the request's), the first that
+/// hashes to `txid`. `None`: no held copy is this transaction.
 pub(crate) async fn hashing_copy_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
@@ -154,37 +153,31 @@ pub(crate) async fn store_validated_proof_on(
             processed_height: gate,
         });
     }
-    // THE RULE OF PROOF (BRC-237, `proof_leaf`): a proof row is stored,
-    // replaced or re-anchored only for a transaction whose bytes hash to
-    // the txid and are not 64 long. The bytes read here are the ones the
-    // insert below writes into the row.
-    let Some(HashingCopy {
-        raw_tx,
-        heals_proof_row,
-    }) = hashing_copy_on(&mut *conn, p.txid, p.raw_tx).await?
-    else {
-        return Ok(StoreProofOutcome::NoRawTx);
-    };
-    let proven = MerklePath::from_binary(p.merkle_path)
-        .ok()
-        .and_then(|path| crate::proof_leaf::proven_by(&raw_tx, p.txid, &path));
-    if proven.is_none() {
+    // THE RULE OF PROOF (BRC-237, `proof_leaf`): no proof row is stored,
+    // replaced or re-anchored for a transaction of exactly 64 bytes, judged
+    // so only by a copy whose bytes hash to the txid. With no such copy
+    // held the proof is stored on its checked root, as the stable line
+    // stores it.
+    let copy = hashing_copy_on(&mut *conn, p.txid, p.raw_tx).await?;
+    if copy
+        .as_ref()
+        .is_some_and(|copy| !crate::proof_leaf::path_can_prove(&copy.raw_tx))
+    {
         tracing::warn!(
             txid = %p.txid,
             block_height = p.block_height,
-            raw_tx_len = raw_tx.len(),
             marker = "proof_path_proves_nothing",
-            "store_validated_proof: the path proves nothing for these bytes; no proof row written, the transaction stays unproven"
+            "store_validated_proof: a transaction of exactly 64 bytes is proven by no merkle path; no proof row written, it stays unproven"
         );
         return Ok(StoreProofOutcome::ProvesNothing);
     }
     let now = chrono::Utc::now();
-    if heals_proof_row {
+    if let Some(copy) = copy.as_ref().filter(|copy| copy.heals_proof_row) {
         // The held proof row's own copy is not this transaction's: it takes
         // the copy that hashes, so this proof and every later one (a
         // re-anchor included) are judged by the right bytes.
         sqlx::query("UPDATE proven_txs SET raw_tx = ?, updated_at = ? WHERE txid = ?")
-            .bind(&raw_tx)
+            .bind(&copy.raw_tx)
             .bind(now)
             .bind(p.txid)
             .execute(&mut *conn)
@@ -195,14 +188,17 @@ pub(crate) async fn store_validated_proof_on(
             "store_validated_proof: the stored proof row held bytes that are not its transaction's; it takes the copy that hashes"
         );
     }
-    let existing: Option<(i64, String, i64, String)> = sqlx::query_as(
-        "SELECT proven_tx_id, block_hash, height, merkle_root FROM proven_txs WHERE txid = ?",
+    let existing: Option<(i64, String, i64, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT proven_tx_id, block_hash, height, merkle_root, merkle_path FROM proven_txs WHERE txid = ?",
     )
     .bind(p.txid)
     .fetch_optional(&mut *conn)
     .await?;
     let outcome = match existing {
-        Some((proven_tx_id, stored_hash, stored_height, stored_root))
+        // The same block, by a path that is this transaction's: one that
+        // computes no root for the txid is replaced, or nothing would ever
+        // complete on the row.
+        Some((proven_tx_id, stored_hash, stored_height, stored_root, stored_path))
             if same_proof_anchor(
                 &stored_hash,
                 stored_height,
@@ -210,7 +206,8 @@ pub(crate) async fn store_validated_proof_on(
                 p.block_hash,
                 p.block_height,
                 p.merkle_root,
-            ) =>
+            ) && MerklePath::from_binary(&stored_path)
+                .is_ok_and(|path| crate::txid_text::root_text(&path, p.txid).is_some()) =>
         {
             if stored_hash.is_empty() && !p.block_hash.is_empty() {
                 sqlx::query(
@@ -237,7 +234,7 @@ pub(crate) async fn store_validated_proof_on(
             }
             StoreProofOutcome::Unchanged { proven_tx_id }
         }
-        Some((proven_tx_id, stored_hash, stored_height, stored_root)) => {
+        Some((proven_tx_id, stored_hash, stored_height, stored_root, _)) => {
             tracing::info!(
                 txid = %p.txid,
                 stored_height,
@@ -270,7 +267,13 @@ pub(crate) async fn store_validated_proof_on(
             sqlx::query(
                 r#"
                 INSERT OR IGNORE INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?,
+                    COALESCE(
+                        ?,
+                        (SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1),
+                        (SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1)
+                    ),
+                    ?, ?)
                 "#,
             )
             .bind(p.txid)
@@ -279,7 +282,9 @@ pub(crate) async fn store_validated_proof_on(
             .bind(p.block_hash)
             .bind(p.merkle_root)
             .bind(p.merkle_path)
-            .bind(&raw_tx)
+            .bind(copy.as_ref().map(|copy| &copy.raw_tx[..]).or(p.raw_tx))
+            .bind(p.txid)
+            .bind(p.txid)
             .bind(now)
             .bind(now)
             .execute(&mut *conn)
@@ -334,31 +339,6 @@ fn anchor_from_row(row: (String, i64, String, String)) -> ProvenTxAnchor {
 }
 
 impl StorageSqlx {
-    /// The bytes of `txid` from the services, where no copy this store
-    /// holds hashes to it ([`hashing_copy_on`]) and theirs does. `None`:
-    /// a copy is held, no services are set, or none answered with the
-    /// transaction (a fault is the next pass's to ask again).
-    async fn bytes_to_prove(&self, txid: &str) -> Result<Option<Vec<u8>>> {
-        let mut conn = self.pool().acquire().await?;
-        let held = hashing_copy_on(&mut conn, txid, None).await?.is_some();
-        drop(conn);
-        if held {
-            return Ok(None);
-        }
-        let Ok(services) = crate::storage::WalletStorageReader::get_services(self) else {
-            return Ok(None);
-        };
-        Ok(match services.get_raw_tx(txid, false).await {
-            Ok(answer) => answer
-                .raw_tx
-                .filter(|raw| crate::proof_leaf::hashes_to(raw, txid)),
-            Err(e) => {
-                tracing::debug!(txid = %txid, error = %e, "ingest_merkle_proof: the transaction's bytes were not fetched");
-                None
-            }
-        })
-    }
-
     /// Validate and store a merkle proof for a transaction, completing its
     /// proven_tx_req and transaction records.
     ///
@@ -473,11 +453,6 @@ impl StorageSqlx {
             .map(|s| s.to_string())
             .unwrap_or_else(|| computed_root.to_string());
 
-        // The proof is judged by, and stored with, the transaction's bytes.
-        // A row synced without them has none here: ask for them, once the
-        // path's root stands and with no lock held.
-        let fetched = self.bytes_to_prove(txid).await?;
-
         // ONE funnel for every proof store (`store_validated_proof_on`): the
         // gate read on the write connection, replace-on-differ (ts-stack
         // `internalizeAction`: "in the event of a reorg, the proof in this
@@ -495,7 +470,7 @@ impl StorageSqlx {
                 merkle_root: &merkle_root,
                 merkle_path: merkle_path_bytes,
                 idx: bump_leaf_index(&bump, txid),
-                raw_tx: fetched.as_deref(),
+                raw_tx: None,
             },
         )
         .await?;

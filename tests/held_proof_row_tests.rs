@@ -5,9 +5,9 @@
 //! before the rule, completes and links nothing: not at the proof task's
 //! opening step, not at the sync door, whichever of the rows carries the
 //! bytes. An honest transaction beside it is completed as before, and one
-//! whose bytes this store does not hold (a row synced without them, a proof
-//! row with empty bytes) is not left unproven for good: the proof task
-//! brings the bytes with the proof.
+//! whose bytes this store does not hold (a request or a proof row with
+//! empty bytes) is judged by its proof's root, as on the stable line: the
+//! bytes are asked of no service.
 //!
 //! Real SQLite storage, mock services and trackers; nothing touches the
 //! network.
@@ -59,6 +59,11 @@ fn silent() -> Arc<MockWalletServices> {
 
 /// Services that hold the transaction of `raw`: mined, its path, its bytes.
 fn chain_holds(raw: &[u8]) -> Arc<MockWalletServices> {
+    chain_answers(raw, Some(raw.to_vec()))
+}
+
+/// Services that prove the transaction of `raw` and answer `bytes` for it.
+fn chain_answers(raw: &[u8], bytes: Option<Vec<u8>>) -> Arc<MockWalletServices> {
     let txid = txid_of(raw);
     let (path, root) = path_of(&txid);
     let services = MockWalletServices::builder()
@@ -92,7 +97,7 @@ fn chain_holds(raw: &[u8]) -> Arc<MockWalletServices> {
         .get_raw_tx_response(MockResponse::Success(GetRawTxResult {
             name: "mock".to_string(),
             txid,
-            raw_tx: Some(raw.to_vec()),
+            raw_tx: bytes,
             error: None,
             could_not_look: false,
         }))
@@ -253,34 +258,185 @@ async fn a_synced_row_without_bytes_is_judged_by_the_bytes_the_store_holds() {
     }
 }
 
-/// ITEM 5, first case. An honest transaction the chain holds whose bytes
-/// this store holds nowhere: its row synced without them, with the request
-/// a sync writes (empty bytes) or with none; two proof tasks.
+/// An honest transaction whose bytes this store holds nowhere, its row
+/// synced without them. With a request that holds none (what a sync writes)
+/// or another transaction's, the proof is asked and stored on its checked
+/// root, as on the stable line; with no request none is made and nothing is
+/// asked. The bytes are asked of nobody.
 #[tokio::test]
-async fn an_honest_row_without_bytes_completes_at_a_later_proof_task() {
-    for with_request in [true, false] {
+async fn an_honest_row_without_bytes_completes_by_its_request_alone() {
+    let requests = [
+        Some(Vec::new()),
+        Some(tx_of_len(65, 0x6e)),
+        Some(tx_of_len(64, 0x6e)),
+        None,
+    ];
+    for request in requests {
         let raw = tx_of_len(65, 0x64);
         let txid = txid_of(&raw);
-        let s = store(chain_holds(&raw)).await;
+        let services = chain_holds(&raw);
+        let s = store(services.clone()).await;
+        sync_transaction(&s, &txid, None, true).await;
+        if let Some(bytes) = &request {
+            request_row(&s, &raw, "unmined").await;
+            let bytes = hex::encode(bytes);
+            exec(
+                &s,
+                &format!("UPDATE proven_tx_reqs SET raw_tx = X'{bytes}'"),
+            )
+            .await;
+        }
+        assert_eq!(rows_of(&s, &txid).await.0, "unproven");
+        for _ in 0..2 {
+            s.synchronize_transaction_statuses().await.unwrap();
+        }
+        let after = rows_of(&s, &txid).await;
+        let holds = request.as_ref().map(Vec::len);
+        println!("A, not held, request holding {holds:?}: {after:?}");
+        let want = if request.is_some() {
+            rows("completed", true, "completed", true)
+        } else {
+            rows("unproven", false, "none", false)
+        };
+        assert_eq!(after, want, "request holding {holds:?}");
+        assert_eq!(services.call_count("get_raw_tx"), 0);
+    }
+}
+
+/// `listActions` with its inputs, how many actions it answers.
+async fn listed(s: &StorageSqlx) -> Result<usize, String> {
+    let (user, _) = s.find_or_insert_user(&"02".repeat(33)).await.unwrap();
+    let auth = AuthId::with_user_id(user.identity_key, user.user_id);
+    let args = bsv_rs::wallet::ListActionsArgs {
+        labels: vec![],
+        label_query_mode: None,
+        include_labels: None,
+        include_inputs: Some(true),
+        include_input_source_locking_scripts: None,
+        include_input_unlocking_scripts: None,
+        include_outputs: None,
+        include_output_locking_scripts: None,
+        limit: None,
+        offset: None,
+        seek_permission: None,
+    };
+    s.list_actions(&auth, args)
+        .await
+        .map(|answer| answer.actions.len())
+        .map_err(|e| e.to_string())
+}
+
+/// A row without bytes gets no request that holds none: `listActions` with
+/// its inputs answers after the proof task as before it.
+#[tokio::test]
+async fn list_actions_answers_a_row_without_bytes_after_the_proof_task() {
+    let raw = tx_of_len(65, 0x68);
+    let s = store(silent()).await;
+    let spender = transaction_row(&s, &raw, "unproven").await;
+    exec(&s, "UPDATE transactions SET raw_tx = NULL").await;
+    let source = transaction_row(&s, &tx_of_len(100, 0x69), "completed").await;
+    exec(
+        &s,
+        &format!(
+            "INSERT INTO outputs (user_id,transaction_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,spent_by,created_at,updated_at) \
+             VALUES (1,{source},0,0,0,1,'you','','custom','{}',{spender},datetime('now'),datetime('now'))",
+            txid_of(&tx_of_len(100, 0x69))
+        ),
+    )
+    .await;
+    let before = listed(&s).await;
+    s.synchronize_transaction_statuses().await.unwrap();
+    let after = listed(&s).await;
+    println!("A1: before {before:?}, after {after:?}");
+    assert_eq!((before, after), (Ok(2), Ok(2)));
+    assert_eq!(rows_of(&s, &txid_of(&raw)).await.2, "none");
+}
+
+/// A proof a provider pushes for a transaction this store has no row of
+/// writes nothing and asks nothing.
+#[tokio::test]
+async fn a_pushed_proof_of_a_transaction_not_held_writes_and_asks_nothing() {
+    let raw = tx_of_len(65, 0x6a);
+    let txid = txid_of(&raw);
+    let services = chain_holds(&raw);
+    let s = store(services.clone()).await;
+    let (path, _) = path_of(&txid);
+    let answer = s
+        .ingest_push_proof(&txid, &path.to_binary().unwrap(), HEIGHT, &"b".repeat(64))
+        .await
+        .unwrap();
+    let seen = held(&s, &txid).await;
+    println!("A2: {answer:?}, held {seen:?}");
+    assert!(
+        matches!(answer, Some(ProofIngestOutcome::InvalidProof(_))),
+        "{answer:?}"
+    );
+    assert_eq!(seen, (0, 0, None, None, String::new()));
+    assert_eq!(services.call_count("get_raw_tx"), 0);
+}
+
+/// No service has the bytes: pass after pass none is asked for them, with
+/// a request of empty bytes or with none.
+#[tokio::test]
+async fn no_pass_asks_a_service_for_the_bytes_of_a_row_without_them() {
+    for with_request in [true, false] {
+        let raw = tx_of_len(65, 0x6b);
+        let txid = txid_of(&raw);
+        let services = chain_answers(&raw, None);
+        let s = store(services.clone()).await;
         sync_transaction(&s, &txid, None, true).await;
         if with_request {
             request_row(&s, &raw, "unmined").await;
             exec(&s, "UPDATE proven_tx_reqs SET raw_tx = X''").await;
         }
-        let before = rows_of(&s, &txid).await;
-        for _ in 0..2 {
+        for _ in 0..3 {
             s.synchronize_transaction_statuses().await.unwrap();
         }
+        let (raw_asks, path_asks) = (
+            services.call_count("get_raw_tx"),
+            services.call_count("get_merkle_path"),
+        );
+        println!("A3, request {with_request}: raw asks {raw_asks}, path asks {path_asks}");
+        assert_eq!(raw_asks, 0);
+        assert_eq!(path_asks, usize::from(with_request), "asked once at most");
+    }
+}
+
+/// A request that reads `completed` and names a proof row whose path is
+/// another transaction's, of another block or of the same one: no check can
+/// complete the honest row on it, so the request asks again and the row
+/// completes on its own proof.
+#[tokio::test]
+async fn an_honest_row_beside_a_proof_row_with_anothers_path_completes() {
+    for same_block in [false, true] {
+        let raw = tx_of_len(65, 0x6c);
+        let txid = txid_of(&raw);
+        let s = store(chain_holds(&raw)).await;
+        let proof = proof_row(&s, &raw).await;
+        let (other, _) = path_of(&txid_of(&tx_of_len(65, 0x6d)));
+        let other = hex::encode(other.to_binary().unwrap());
+        exec(
+            &s,
+            &format!("UPDATE proven_txs SET merkle_path = X'{other}'"),
+        )
+        .await;
+        if same_block {
+            // The block the services name.
+            let hash = "b".repeat(64);
+            exec(&s, &format!("UPDATE proven_txs SET block_hash = '{hash}'")).await;
+        }
+        transaction_row(&s, &raw, "unproven").await;
+        request_row(&s, &raw, "completed").await;
+        exec(
+            &s,
+            &format!("UPDATE proven_tx_reqs SET proven_tx_id = {proof}"),
+        )
+        .await;
+        MonitorStorage::review_status(&*s).await.unwrap();
+        s.synchronize_transaction_statuses().await.unwrap();
         let after = rows_of(&s, &txid).await;
-        println!("ITEM 5a, request {with_request}: {before:?} then {after:?}");
-        assert_eq!(before.0, "unproven");
+        println!("A4, same block {same_block}: {after:?}");
         assert_eq!(after, rows("completed", true, "completed", true));
-        let bytes: Vec<u8> = ::sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?")
-            .bind(&txid)
-            .fetch_one(s.writer())
-            .await
-            .unwrap();
-        assert_eq!(bytes, raw, "the proof row holds the bytes it proves");
     }
 }
 
