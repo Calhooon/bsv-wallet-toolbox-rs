@@ -13,8 +13,8 @@
 -- recorded take (broadcast_seen 'accepted', 'seen' or 'mined') or a stored
 -- proof whose root was checked (a proven_txs row that proof_root_checks
 -- records at its height with its root, migration 005, which runs ahead of
--- this one), never a request's word (held_receipts.rs). Rows this
--- statement reads were written when no record was kept of every take, so
+-- this one; never one of a transaction of exactly 64 bytes, BRC-237),
+-- never a request's word (held_receipts.rs). Rows this statement reads were written when no record was kept of every take, so
 -- it keeps the request's word for them: a row whose request is 'unmined',
 -- 'callback', 'unconfirmed' or 'completed' is left as it is, and so is a
 -- row with a record of a take or a stored proof whose root was checked
@@ -41,4 +41,5 @@ WHERE is_outgoing = 0
   AND txid NOT IN (SELECT txid FROM proven_tx_reqs WHERE status IN ('unmined', 'callback', 'unconfirmed', 'completed'))
   AND txid NOT IN (SELECT txid FROM broadcast_seen WHERE status IN ('accepted', 'seen', 'mined'))
   AND txid NOT IN (SELECT p.txid FROM proven_txs p JOIN proof_root_checks c
-                   ON c.txid = p.txid AND c.height = p.height AND c.merkle_root = lower(p.merkle_root));
+                   ON c.txid = p.txid AND c.height = p.height AND c.merkle_root = lower(p.merkle_root)
+                   AND length(p.raw_tx) <> 64);
