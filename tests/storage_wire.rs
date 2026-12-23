@@ -420,11 +420,6 @@ wire!(
     }
 );
 wire!(
-    mark_internalized_tx_failed,
-    "markInternalizedTxFailed",
-    |c: StorageClient<ProtoWallet>| async move { c.mark_internalized_tx_failed(&txid()).await }
-);
-wire!(
     insert_certificate,
     "insertCertificateAuth",
     |c: StorageClient<ProtoWallet>| async move { c.insert_certificate(&auth(), certificate()).await }

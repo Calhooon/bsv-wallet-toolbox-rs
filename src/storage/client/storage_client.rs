@@ -923,31 +923,6 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageWriter for StorageClient
         .await
     }
 
-    async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
-        let result: Result<()> = self
-            .rpc_call(
-                "markInternalizedTxFailed",
-                vec![Value::String(txid.to_string())],
-            )
-            .await;
-        match result {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // Server may not implement this method yet - treat as non-fatal
-                let msg = e.to_string();
-                if msg.contains("-32601") || msg.contains("Method not found") {
-                    tracing::warn!(
-                        txid = txid,
-                        "Server does not support markInternalizedTxFailed, skipping"
-                    );
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
-        }
-    }
-
     async fn insert_certificate(
         &self,
         auth: &AuthId,

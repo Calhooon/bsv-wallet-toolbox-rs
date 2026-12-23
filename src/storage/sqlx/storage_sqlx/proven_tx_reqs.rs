@@ -1,10 +1,7 @@
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
 use super::list_outputs::{bind_all, push_page};
-use super::{
-    commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, Row, StorageSqlx,
-    TableProvenTxReq,
-};
+use super::{commit, FindProvenTxReqsArgs, MerklePath, Result, Row, StorageSqlx, TableProvenTxReq};
 
 /// Upper bound on the proof-less `transactions` rows ONE
 /// [`StorageSqlx::adopt_unproven_transactions`] pass turns into
@@ -341,33 +338,5 @@ impl StorageSqlx {
         }
 
         Ok(out)
-    }
-}
-
-impl StorageSqlx {
-    pub(super) async fn update_proven_tx_req_status_impl(
-        &self,
-        proven_tx_req_id: i64,
-        new_status: ProvenTxReqStatus,
-    ) -> Result<()> {
-        let now = chrono::Utc::now();
-        let status_str = request_words::stored(new_status);
-
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET status = ?, attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
-        )
-        .bind(status_str)
-        .bind(now)
-        .bind(proven_tx_req_id)
-        .execute(&mut *self.writer_conn().await?)
-        .await?;
-
-        tracing::debug!(
-            proven_tx_req_id = proven_tx_req_id,
-            new_status = status_str,
-            "Updated proven_tx_req status"
-        );
-
-        Ok(())
     }
 }

@@ -1622,61 +1622,6 @@ async fn record_door_take(
 // Failed Broadcast Cleanup
 // =============================================================================
 
-/// Mark an internalized transaction as failed after broadcast failure.
-///
-/// Unlike outgoing transactions (which restore spent inputs on failure),
-/// internalized transactions are *incoming* — their created outputs need to be
-/// marked unspendable so they don't poison future transactions.
-///
-/// This function:
-/// 1. Sets the transaction status to 'failed'
-/// 2. Marks all outputs created by this transaction as unspendable (spendable = 0)
-/// 3. Sets the proven_tx_req status to 'invalid'
-///
-/// NOTE: restoring the INPUT coins this internalize marked spent (Step 9b,
-/// `mark_user_inputs_spent`) is NOT done here — it is transition-scoped and
-/// the transitions are only known to the internalize call itself, so the
-/// broadcast failure path (`broadcast_new_internalized_req`) calls
-/// `restore_inputs_to_spendable` alongside this function. Callers reaching
-/// this via the storage trait (txid only) cannot restore inputs.
-pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> Result<()> {
-    let now = Utc::now();
-
-    // 1. Mark transaction as failed
-    sqlx::query("UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ?")
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *storage.writer_conn().await?)
-        .await?;
-
-    // 2. Mark created outputs as unspendable
-    // Use a subquery to find the transaction_id, then update outputs for that tx.
-    sqlx::query(
-        r#"
-        UPDATE outputs SET spendable = 0, updated_at = ?
-        WHERE txid = ?
-        "#,
-    )
-    .bind(now)
-    .bind(txid)
-    .execute(&mut *storage.writer_conn().await?)
-    .await?;
-
-    // 3. Mark proven_tx_req as invalid
-    sqlx::query("UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE txid = ?")
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *storage.writer_conn().await?)
-        .await?;
-
-    tracing::info!(
-        txid = %txid,
-        "Marked internalized transaction as failed: tx=failed, outputs=unspendable, proven_tx_req=invalid"
-    );
-
-    Ok(())
-}
-
 // =============================================================================
 // Tests
 // =============================================================================

@@ -141,9 +141,6 @@ impl WalletStorageWriter for Forwarding {
             not_delayed_results: None,
         })
     }
-    async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
-        self.inner.mark_internalized_tx_failed(txid).await
-    }
     async fn insert_certificate(
         &self,
         auth: &AuthId,

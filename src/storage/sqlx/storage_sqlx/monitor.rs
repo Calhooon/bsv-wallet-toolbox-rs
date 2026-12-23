@@ -6,8 +6,8 @@ use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
 
 use super::{
     async_trait, Duration, HeaderTrackerState, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor,
-    ProvenTxReqStatus, PurgeParams, PurgeResults, Result, ReviewStatusResult,
-    StorageProcessActionResults, StorageSqlx, TxSynchronizedStatus,
+    PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageProcessActionResults,
+    StorageSqlx, TxSynchronizedStatus,
 };
 
 #[async_trait]
@@ -140,15 +140,6 @@ impl MonitorStorage for StorageSqlx {
             }
         }
         Ok(())
-    }
-
-    async fn update_proven_tx_req_status(
-        &self,
-        proven_tx_req_id: i64,
-        new_status: ProvenTxReqStatus,
-    ) -> Result<()> {
-        self.update_proven_tx_req_status_impl(proven_tx_req_id, new_status)
-            .await
     }
 
     async fn mark_transaction_seen_on_network(&self, txid: &str) -> Result<bool> {

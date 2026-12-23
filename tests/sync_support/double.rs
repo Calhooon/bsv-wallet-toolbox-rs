@@ -285,9 +285,6 @@ impl WalletStorageWriter for Double {
     ) -> Result<StorageInternalizeActionResult> {
         self.inner.internalize_action(auth, args).await
     }
-    async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
-        self.inner.mark_internalized_tx_failed(txid).await
-    }
     async fn insert_certificate(
         &self,
         auth: &AuthId,

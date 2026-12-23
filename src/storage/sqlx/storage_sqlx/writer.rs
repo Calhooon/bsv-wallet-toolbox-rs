@@ -88,10 +88,6 @@ impl WalletStorageWriter for StorageSqlx {
         super::internalize_action::internalize_action_internal(self, user_id, args).await
     }
 
-    async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
-        super::internalize_action::mark_internalized_tx_failed(self, txid).await
-    }
-
     async fn insert_certificate(
         &self,
         auth: &AuthId,

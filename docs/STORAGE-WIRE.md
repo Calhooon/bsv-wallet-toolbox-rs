@@ -44,9 +44,9 @@ Named groups below expand every field in a method cell; fields sharing a row
 share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
-Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
+Counts for the two field tables plus the 16 toolbox-only method rows: same 42;
 differs and fixed 16; moves with bsv-rs #105 6; owner's word 10;
-reference-only 13; toolbox-only 20. The 16 reference-only allowlist names below
+reference-only 13; toolbox-only 19. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
 The reference also negotiates optional binary JSON: C `:888-890`,
@@ -79,7 +79,6 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `createAction` | `[Auth,Create]` | `[Auth,ValidCreateActionArgs]` C478-508 | I190, V714-733 | `CreateResult`; C1-C6, D1-D4, R1 |
 | `processAction` | `[Auth,Process]` | same C521-522 | I352-362 | `ProcessResult`; same |
 | `internalizeAction` | `[Auth,Internalize]` | same names C467-468 | W601-607, I364-377 | `InternalizeResult`; D5 |
-| `markInternalizedTxFailed` | `[txid:H]` | absent | absent | null; toolbox-only; method-not-found ignored |
 | `insertCertificateAuth` | `[Auth,Certificate]`; second caller adds `fields:CertificateField[]`, removes `certificateFieldId` | `[Auth,CertificateX]` C678-680 | I217, T/Certificate | `N`; E1-E3 and reference-only deletion field |
 | `insertCertificateFieldAuth` | `[Auth,CertificateField]` | absent | absent | N; toolbox-only, entity naming still audited |
 | `relinquishCertificate` | `[Auth,{certificateType:B,serialNumber:B,certifier:H}]` | `[Auth,{type:B,serialNumber:B,certifier:H}]` C799-800 | same W936-940 | N; D6 |
@@ -291,7 +290,7 @@ null metadata, stale replays, and a spender sent in an earlier chunk.
 
 ## Boundaries and follow-up
 
-The request audit covers the forty methods, including unsupported extensions.
+The request audit covers the thirty-nine methods, including unsupported extensions.
 Fixed scenes contain synthetic metadata and byte sentinels; they pin JSON
 serialization and do not claim the supplied transaction, certificate, or key
 offset would pass the storage provider's semantic validation.
