@@ -325,11 +325,45 @@ async fn a_held_spender_is_not_cleared() {
         .await;
         apply(&s, outputs(coin(1, day, spendable, spent_by))).await;
         let want = (want.0, want.1.map(str::to_string));
-        assert_eq!(
-            coins(&s).await,
-            [want],
-            "{spender} {spendable} {spent_by:?}"
-        );
+        let case = format!("{spender} {day} {spendable} {spent_by:?}");
+        assert_eq!(coins(&s).await, [want], "{case}");
+    }
+}
+
+/// The sender offers a coin again while its spender is still live here: the
+/// coin stays spent, and the same row opens it at the next run, once the
+/// spender is failed here.
+#[tokio::test]
+async fn a_coin_offered_again_opens_once_its_spender_is_failed_here() {
+    let (s, u) = alices(DST).await;
+    received(&s, u, 1, "r", D1).await;
+    let mut spender = transaction(6, "spend", None);
+    let mut first = transactions(vec![spender.clone()]);
+    first.outputs = Some(vec![coin(1, 5, false, Some(6))]);
+    apply(&s, first).await;
+    let spent = [(false, Some("spend".to_string()))];
+    let offered = outputs(coin(1, 9, true, None));
+    apply(&s, offered.clone()).await;
+    assert_eq!(coins(&s).await, spent);
+    apply(&s, offered.clone()).await;
+    assert_eq!(coins(&s).await, spent);
+    spender.status = TransactionStatus::Failed;
+    spender.updated_at = at(9);
+    let mut next = transactions(vec![spender]);
+    next.outputs = offered.outputs;
+    apply(&s, next).await;
+    assert_eq!(coins(&s).await, [(true, None)]);
+}
+
+/// An older row whose spender has not come closes a coin offered here; one
+/// that names none leaves it, for this store may have released it since.
+#[tokio::test]
+async fn an_older_row_closes_an_offered_coin_only_by_a_named_spender() {
+    for (spent_by, offered) in [(Some(999), false), (None, true)] {
+        let (s, u) = alices(DST).await;
+        received(&s, u, 1, "r", D9).await;
+        apply(&s, outputs(coin(1, 5, false, spent_by))).await;
+        assert_eq!(coins(&s).await, [(offered, None)], "{spent_by:?}");
     }
 }
 

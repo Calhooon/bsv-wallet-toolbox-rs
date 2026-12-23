@@ -116,9 +116,10 @@ fn expected(held: &str, incoming: &str, link: Link, arm: Arm) -> (String, bool) 
     // Every link this table holds names the one proof row of the txid,
     // checked or not.
     let checked = linked_after && link.checked();
-    let status = if arm == Arm::Older || (held == "completed" && checked) {
-        held
-    } else if incoming == "completed" && !checked {
+    let status = if arm == Arm::Older
+        || (held == "completed" && checked)
+        || (incoming == "completed" && !checked)
+    {
         held
     } else {
         incoming
