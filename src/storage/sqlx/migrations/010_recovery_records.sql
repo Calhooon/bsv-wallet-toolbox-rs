@@ -55,7 +55,10 @@
 --   txid             the txid the row was written for
 --   posted           its signed bytes went to a broadcaster, alone or inside
 --                    another's bundle; written before they leave, and found
---                    by the txid
+--                    by the txid. Not written for a transaction this store
+--                    holds a checked proof of: it was mined, so the proof is
+--                    the "yes" and the read takes it from there. The write
+--                    that takes such a proof away writes it
 --   bytes_returned   its signed bytes were given to a caller; this version
 --                    does not write it
 --                    These two answer yes or not known, never no.

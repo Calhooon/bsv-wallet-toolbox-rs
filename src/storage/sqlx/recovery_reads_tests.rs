@@ -4,6 +4,7 @@
 
 use sqlx::{AssertSqlSafe, SqliteConnection};
 
+use super::proof_root_checks::record_root_checked_on;
 use super::recovery_reads::{
     action_fact, held_out, related, spender_proven, spends, ActionFact, Recorded,
 };
@@ -311,6 +312,56 @@ async fn a_post_is_recorded_on_every_row_of_its_txid() {
     .await
     .unwrap();
     assert_eq!(written, [(rows[0], txid.clone(), 1), (rows[1], txid, 1)]);
+}
+
+/// A transaction the store holds a checked proof of gets no row and reads
+/// "yes" from the proof; one with no proof, or with one never checked, gets
+/// its row. The demotion of the proof leaves the row it stood for.
+#[tokio::test]
+async fn a_proof_is_the_yes_and_no_row_is_written_beside_it() {
+    let storage = store().await;
+    let mut c = storage.writer().acquire().await.unwrap();
+    let mut made = Vec::new();
+    for (reference, parent) in [("checked", "ab"), ("unchecked", "cd"), ("unproven", "ef")] {
+        let (raw, txid) = spending(&parent.repeat(32));
+        let id = action(&mut c, reference).await;
+        run(&mut c, &format!("UPDATE transactions SET status = 'unproven', txid = '{txid}' WHERE transaction_id = {id}")).await;
+        if reference != "unproven" {
+            run(&mut c, &format!("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES ('{txid}', 5, 0, '', '{txid}', x'', x'{}')", hex::encode(raw))).await;
+        }
+        made.push((id, txid));
+    }
+    let (checked, txid) = made[0].clone();
+    assert_eq!(
+        action_fact(&mut c, checked, ActionFact::Posted)
+            .await
+            .unwrap(),
+        Unknown
+    );
+    record_root_checked_on(&mut c, &txid, 5, &txid)
+        .await
+        .unwrap();
+
+    let txids: Vec<String> = made.iter().map(|(_, txid)| txid.clone()).collect();
+    record_posted_on(&mut c, &txids).await.unwrap();
+    let rows = "SELECT transaction_id FROM action_records WHERE posted = 1 ORDER BY 1";
+    let written: Vec<i64> = sqlx::query_scalar(rows).fetch_all(&mut *c).await.unwrap();
+    assert_eq!(written, [made[1].0, made[2].0]);
+    for (id, _) in &made {
+        let posted = action_fact(&mut c, *id, ActionFact::Posted).await.unwrap();
+        assert_eq!(posted, Yes);
+        for fact in &ActionFact::ALL[1..] {
+            assert_eq!(action_fact(&mut c, *id, *fact).await.unwrap(), Unknown);
+        }
+    }
+
+    super::storage_sqlx::demote_stale_proof_on(&mut c, &txid)
+        .await
+        .unwrap();
+    let written: Vec<i64> = sqlx::query_scalar(rows).fetch_all(&mut *c).await.unwrap();
+    assert_eq!(written, [checked, made[1].0, made[2].0]);
+    let posted = action_fact(&mut c, checked, ActionFact::Posted).await;
+    assert_eq!(posted.unwrap(), Yes);
 }
 
 /// Two stores migration 010 was run on, with two `noSend` actions made on them,

@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
-use super::recovery_records::record_inputs_on;
+use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::sequence_number_from_row;
 use super::StorageSqlx;
 
@@ -1692,7 +1692,7 @@ async fn upsert_proven_tx(
     // Check if exists by txid
     let existing = sqlx::query(
         r#"
-        SELECT proven_tx_id, updated_at FROM proven_txs
+        SELECT proven_tx_id, height, merkle_root, updated_at FROM proven_txs
         WHERE txid = ?
         "#,
     )
@@ -1706,6 +1706,12 @@ async fn upsert_proven_tx(
 
         // Update if chunk is newer
         if ptx.updated_at > local_updated {
+            let root: String = row.get("merkle_root");
+            if row.get::<i64, _>("height") != ptx.height
+                || !root.eq_ignore_ascii_case(&ptx.merkle_root)
+            {
+                record_posted_of_proof_on(conn, &ptx.txid).await?;
+            }
             sqlx::query(
                 r#"
                 UPDATE proven_txs

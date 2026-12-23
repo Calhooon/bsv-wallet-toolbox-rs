@@ -3,9 +3,9 @@
 //! broadcaster (`action_records.posted`). Each door is driven through a wallet
 //! over a broadcaster that keeps every BEEF it is given, and after it the
 //! transactions recorded as posted are the wallet's own among those the BEEFs
-//! carried whole: no fewer, no more, and each recorded before its post. No
-//! record says that a thing did not happen, and a call that only reads writes
-//! none.
+//! carried whole and the store holds no checked proof of: no fewer, no more,
+//! and each recorded before its post. No record says that a thing did not
+//! happen, and a call that only reads writes none.
 
 #![cfg(feature = "sqlite")]
 
@@ -148,13 +148,16 @@ async fn recorded(store: &StorageSqlx) -> BTreeSet<String> {
     rows.into_iter().collect()
 }
 
-/// Those of `txids` the wallet has a row of.
+/// Those of `txids` the wallet has a row of and no checked proof.
 async fn owned(store: &StorageSqlx, txids: BTreeSet<String>) -> BTreeSet<String> {
-    let rows: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT lower(txid) FROM transactions WHERE txid IS NOT NULL")
-            .fetch_all(store.pool())
-            .await
-            .unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT lower(txid) FROM transactions WHERE txid IS NOT NULL \
+         AND lower(txid) NOT IN (SELECT p.txid FROM proven_txs p JOIN proof_root_checks c \
+             ON c.txid = p.txid AND c.height = p.height AND c.merkle_root = p.merkle_root)",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
     rows.into_iter().filter(|t| txids.contains(t)).collect()
 }
 
@@ -783,4 +786,72 @@ async fn the_calls_that_read_an_actions_bytes_only_read() {
             "opened with {mode:?}, the floor raised by {raised}"
         );
     }
+}
+
+/// The proofs `store` holds are recorded as checked against the headers.
+async fn check_proofs(store: &StorageSqlx) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO proof_root_checks (txid, height, merkle_root) \
+         SELECT txid, height, merkle_root FROM proven_txs",
+    )
+    .execute(store.writer())
+    .await
+    .unwrap();
+}
+
+/// A post carries a proven parent and one with no proof: the first gets no
+/// row, for its proof says it was posted, the second does.
+#[tokio::test]
+async fn an_ancestor_with_a_checked_proof_gets_no_row() {
+    let s = scene().await;
+    check_proofs(&s.store).await;
+    let unproven = s.posted_before(None).await;
+    let child = s.create_over(&unproven, &Ask::default()).await;
+    let carried = s.posts.lock().unwrap()[0].clone();
+    assert_eq!(
+        carried.len(),
+        3,
+        "the action, its parent and the proven one"
+    );
+    let recorded = s.settled(1).await;
+    assert_eq!(recorded, BTreeSet::from([unproven, child]));
+}
+
+/// A sync that puts another block's proof, which this store has not checked,
+/// in the place of a checked one first writes the "yes" the checked one gave;
+/// one that brings the same proof again writes nothing.
+#[tokio::test]
+async fn a_sync_that_changes_a_checked_proof_leaves_the_yes() {
+    let s = scene().await;
+    // A sync carries the proofs a transaction links.
+    sqlx::query(
+        "UPDATE transactions SET proven_tx_id = \
+         (SELECT p.proven_tx_id FROM proven_txs p WHERE p.txid = transactions.txid)",
+    )
+    .execute(s.store.writer())
+    .await
+    .unwrap();
+    let backup = backup_of(&s.root).await;
+    sync(&s.store, &backup, &s.root).await;
+    check_proofs(&backup).await;
+
+    let to = backup.get_settings().storage_identity_key;
+    let args = chunk_args(&s.store, &to, &s.root);
+    let mut chunk = s.store.get_sync_chunk(args.clone()).await.unwrap();
+    let proofs = chunk.proven_txs.as_mut().unwrap();
+    assert!(proofs.len() > 1);
+    for proof in proofs.iter_mut() {
+        proof.updated_at += chrono::Duration::hours(1);
+    }
+    let moved = &mut proofs[0];
+    moved.height += 1;
+    moved.merkle_path = bsv_rs::transaction::MerklePath::from_coinbase_txid(
+        bsv_rs::Txid::from_hex(&moved.txid).unwrap(),
+        u32::try_from(moved.height).unwrap(),
+    )
+    .to_binary()
+    .unwrap();
+    let moved = moved.txid.clone();
+    backup.process_sync_chunk(args, chunk).await.unwrap();
+    assert_eq!(recorded(&backup).await, BTreeSet::from([moved]));
 }
