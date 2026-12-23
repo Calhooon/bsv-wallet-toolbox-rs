@@ -2,10 +2,26 @@ use super::{
     FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, UtxoVerdict, WalletServices,
     WalletStorageReader,
 };
+use crate::storage::sqlx::stored_spenders::{
+    drop_withheld, mark_of, parse_withheld, record_withheld, renew_withheld,
+    stored_spenders_of_output, withheld_to_try,
+};
 
 /// How long a broadcast-memory row counts as another source holding a
 /// transaction one broadcaster refused (Calgooon/zanaadu-v2#357).
 const MEMORY_EVIDENCE_MAX_AGE_SECS: i64 = 2 * 60 * 60;
+
+/// What the unfail task's reopen of an output did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reopen {
+    /// Set spendable.
+    Reopened,
+    /// Withheld: the store holds a spender, or the row moved under the write.
+    SpenderHeld,
+    /// Withheld only for an unread row that could hide a spender, or for
+    /// transactions that moved under the search twice: tried again later.
+    Unread,
+}
 
 /// Private helpers for the `MonitorStorage::un_fail` recovery path.
 impl StorageSqlx {
@@ -106,8 +122,8 @@ impl StorageSqlx {
     /// Restore a false-failed transaction whose chain evidence says it is
     /// known/mined: req → 'unmined' (attempts 0, so
     /// `synchronize_transaction_statuses` re-polls it and completes it with
-    /// a proof), tx → 'unproven', created outputs re-validated against the
-    /// chain (is_utxo) before re-enabling, and the tx's consumed inputs
+    /// a proof), tx → 'unproven', each created output opened only when a
+    /// provider answers it unspent and nothing this store holds spends it, and the tx's consumed inputs
     /// re-marked spent (they were released when the tx was wrongly failed).
     /// Shared by the Phase A canary and Phase B explicit-'unfail' requests.
     async fn recover_false_failed_req(
@@ -151,10 +167,18 @@ impl StorageSqlx {
 
         // Restore outputs of this transaction, but validate each against
         // chain to avoid creating ghost UTXOs (outputs already spent
-        // on-chain). A row the take left `failed` (evidence on record
-        // against it, `abort_recovery`) keeps its outputs closed.
+        // on-chain). A provider's unspent is a word about the chain it
+        // sees, not about a spend this wallet made that is not mined or not
+        // yet seen there: an output is reopened only when (a) a provider
+        // answers it unspent, (b) its row records no spender and (c) no
+        // transaction this store holds that is not failed spends it by its
+        // bytes, and none that could hide a spender is unread
+        // (`reopen_output_if_unspent_here`). One withheld only for an unread
+        // row is recorded and tried again at a later pass
+        // (`retry_withheld_outputs`). A row the take left `failed` (evidence
+        // on record against it, `abort_recovery`) keeps its outputs closed.
         let output_rows = sqlx::query(
-            "SELECT o.output_id, o.vout, o.locking_script FROM outputs o \
+            "SELECT o.output_id, o.vout, o.locking_script, o.spent_by FROM outputs o \
              JOIN transactions t ON t.transaction_id = o.transaction_id \
              WHERE o.txid = ? AND o.spendable = 0 AND t.status <> 'failed'",
         )
@@ -167,17 +191,36 @@ impl StorageSqlx {
             let output_id: i64 = row.get("output_id");
             let vout: i32 = row.get("vout");
             let locking_script: Option<Vec<u8>> = row.get("locking_script");
+            let spent_by: Option<i64> = row.get("spent_by");
+            if let Some(spender) = spent_by {
+                tracing::debug!(
+                    "un_fail: output {}:{} records spender {}, left unspendable",
+                    txid,
+                    vout,
+                    spender
+                );
+                continue;
+            }
             let script = locking_script.as_deref().unwrap_or(&[]);
             match services.is_utxo(txid, vout as u32, script).await {
                 UtxoVerdict::UnspentHint => {
-                    sqlx::query(
-                        "UPDATE outputs SET spendable = 1, updated_at = ? WHERE output_id = ?",
-                    )
-                    .bind(now)
-                    .bind(output_id)
-                    .execute(&mut *self.writer_conn().await?)
-                    .await?;
-                    restored += 1;
+                    match self
+                        .reopen_output_if_unspent_here(output_id, txid, vout as u32, now)
+                        .await?
+                    {
+                        Reopen::Reopened => restored += 1,
+                        Reopen::SpenderHeld => {}
+                        Reopen::Unread => {
+                            record_withheld(
+                                &mut *self.writer_conn().await?,
+                                output_id,
+                                txid,
+                                vout as u32,
+                                now,
+                            )
+                            .await?;
+                        }
+                    }
                 }
                 UtxoVerdict::Spent | UtxoVerdict::SpentHint => {
                     tracing::debug!(
@@ -202,6 +245,169 @@ impl StorageSqlx {
             restored,
             output_rows.len()
         );
+        Ok(())
+    }
+
+    /// Set an output of an unfailed transaction spendable, a provider having
+    /// answered it unspent, only when its row records no spender and no
+    /// transaction this store holds that is not failed spends it by its
+    /// bytes (`stored_spenders`), with none unread. The search runs on a
+    /// reader, outside the writer; inside one `BEGIN IMMEDIATE` the row is
+    /// read again (still not spendable, still no spender) and the store's
+    /// transactions must be as the search read them (the highest id and
+    /// the newest stamp), else the search runs once more and, moved again,
+    /// the output is left unspendable: a coin withheld, never a coin
+    /// offered on a guess. Answers whether the output was reopened, or
+    /// withheld for a spender held or for an unread row only (the case a
+    /// later pass tries again).
+    async fn reopen_output_if_unspent_here(
+        &self,
+        output_id: i64,
+        txid: &str,
+        vout: u32,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Reopen> {
+        for _ in 0..2 {
+            let mut reader = self.pool().acquire().await?;
+            let before = mark_of(&mut reader).await?;
+            let held = stored_spenders_of_output(&mut reader, output_id, txid, vout).await?;
+            drop(reader);
+            if !held.none_held() {
+                tracing::info!(
+                    "un_fail: output {}:{} is spent by {:?} this store holds ({} unread), left unspendable",
+                    txid,
+                    vout,
+                    held.spenders,
+                    held.unreadable
+                );
+                return Ok(if held.spenders.is_empty() {
+                    Reopen::Unread
+                } else {
+                    Reopen::SpenderHeld
+                });
+            }
+            let mut w = self.write_tx().await?;
+            if mark_of(&mut w).await? != before {
+                drop(w);
+                continue;
+            }
+            let reopened = sqlx::query(
+                "UPDATE outputs SET spendable = 1, updated_at = ? \
+                 WHERE output_id = ? AND spendable = 0 AND spent_by IS NULL",
+            )
+            .bind(now)
+            .bind(output_id)
+            .execute(&mut *w)
+            .await?
+            .rows_affected()
+                == 1;
+            super::commit(w).await?;
+            return Ok(if reopened {
+                Reopen::Reopened
+            } else {
+                Reopen::SpenderHeld
+            });
+        }
+        tracing::warn!(
+            "un_fail: output {}:{}: the store's transactions moved under the search twice, left unspendable",
+            txid,
+            vout
+        );
+        Ok(Reopen::Unread)
+    }
+
+    /// The outputs a pass withheld only for an unread row
+    /// (`stored_spenders::WITHHELD_EVENT` records), tried again: at most
+    /// `WITHHELD_PER_PASS` a pass, the longest untried leading. A record is
+    /// dropped once its output is spendable, records a spender, is gone or
+    /// belongs to a failed transaction, once the store holds a spender of
+    /// it, or once a provider answers it spent with proof
+    /// (`UtxoVerdict::Spent`); it is renewed while an unread row is still
+    /// held, or the provider answers a hint (`SpentHint`) or nothing. No
+    /// purge deletes a record (`purge_data` and `cleanup_monitor_events`
+    /// leave the event out), so a record ends only so. The store's
+    /// reads come before the provider: one is asked only when the store holds no
+    /// spender and no unread row.
+    async fn retry_withheld_outputs(
+        &self,
+        services: &dyn WalletServices,
+        records: &[(i64, String)],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        for (event_id, details) in records {
+            let Some(output_id) = parse_withheld(details) else {
+                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
+                continue;
+            };
+            let row = sqlx::query(
+                "SELECT o.txid, o.vout, o.locking_script, o.spendable, o.spent_by, t.status \
+                 FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+                 WHERE o.output_id = ?",
+            )
+            .bind(output_id)
+            .fetch_optional(self.pool())
+            .await?;
+            let Some(row) = row else {
+                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
+                continue;
+            };
+            let txid: Option<String> = row.get("txid");
+            let vout: i32 = row.get("vout");
+            let spendable: bool = row.get("spendable");
+            let spent_by: Option<i64> = row.get("spent_by");
+            let status: String = row.get("status");
+            let Some(txid) = txid.filter(|t| !t.is_empty()) else {
+                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
+                continue;
+            };
+            if spendable || spent_by.is_some() || status == "failed" {
+                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
+                continue;
+            }
+            let held = stored_spenders_of_output(
+                &mut *self.pool().acquire().await?,
+                output_id,
+                &txid,
+                vout as u32,
+            )
+            .await?;
+            if !held.spenders.is_empty() {
+                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
+                continue;
+            }
+            if held.unreadable > 0 {
+                renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?;
+                continue;
+            }
+            let script: Option<Vec<u8>> = row.get("locking_script");
+            match services
+                .is_utxo(&txid, vout as u32, script.as_deref().unwrap_or(&[]))
+                .await
+            {
+                UtxoVerdict::UnspentHint => {
+                    match self
+                        .reopen_output_if_unspent_here(output_id, &txid, vout as u32, now)
+                        .await?
+                    {
+                        Reopen::Reopened | Reopen::SpenderHeld => {
+                            drop_withheld(&mut *self.writer_conn().await?, *event_id).await?
+                        }
+                        Reopen::Unread => {
+                            renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?
+                        }
+                    }
+                }
+                // Only a proven spend ends the record. A hint (a transaction
+                // the explorers have not indexed yet answers so) is never
+                // written as a spend and is asked again, as no answer is.
+                UtxoVerdict::Spent => {
+                    drop_withheld(&mut *self.writer_conn().await?, *event_id).await?
+                }
+                UtxoVerdict::SpentHint | UtxoVerdict::Unknown => {
+                    renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?
+                }
+            }
+        }
         Ok(())
     }
 
@@ -279,10 +485,15 @@ impl StorageSqlx {
                 ..Default::default()
             })
             .await?;
-        if candidates.is_empty() && unfail_reqs.is_empty() {
+        let withheld = withheld_to_try(self.pool()).await?;
+        if candidates.is_empty() && unfail_reqs.is_empty() && withheld.is_empty() {
             return Ok(());
         }
         let services = self.get_services()?;
+
+        // ---- The outputs an earlier pass withheld only for an unread row ----
+        self.retry_withheld_outputs(services.as_ref(), &withheld, now)
+            .await?;
 
         for row in &candidates {
             let req_id: i64 = row.get("proven_tx_req_id");
@@ -354,17 +565,23 @@ impl StorageSqlx {
                     // NOT terminal: the Phase A canary keeps re-checking
                     // 'invalid' reqs whose tx is failed, so a proof that
                     // shows up later still recovers it.
-                    sqlx::query(
-                        "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE proven_tx_req_id = ?"
+                    // Only a request still 'unfail' is written: a word
+                    // another write set while the service was asked stands.
+                    let marked = sqlx::query(
+                        "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
+                         WHERE proven_tx_req_id = ? AND status = 'unfail'",
                     )
                     .bind(now)
                     .bind(req.proven_tx_req_id)
                     .execute(&mut *self.writer_conn().await?)
-                    .await?;
+                    .await?
+                    .rows_affected()
+                        == 1;
 
                     tracing::debug!(
-                        "un_fail: marked {} as invalid (not found on chain)",
-                        req.txid
+                        "un_fail: {} not found on chain, marked invalid: {}",
+                        req.txid,
+                        marked
                     );
                 }
                 Err(e) => {

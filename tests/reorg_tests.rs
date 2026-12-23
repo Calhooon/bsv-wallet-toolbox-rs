@@ -466,6 +466,57 @@ mod reorg {
     }
 
     // =========================================================================
+    // The unfail task's write of a request's word
+    // =========================================================================
+
+    /// The task asks for a merkle path of an `unfail` request; while the
+    /// answer is out another write sets the request's word. The task's
+    /// answer (no path) then writes nothing: the other write's word stands.
+    #[tokio::test]
+    async fn a_word_set_while_the_unfail_task_asks_stands() {
+        use bsv_wallet_toolbox_rs::{MonitorStorage, WalletStorageProvider};
+        for other in [Some("unmined"), Some("nosend"), None] {
+            let (storage, _auth) = setup_monitor_storage().await;
+            let services = Arc::new(MockServices::with_no_proof());
+            WalletStorageProvider::set_services(&*storage, services.clone());
+            let txid = "5".repeat(64);
+            insert_proven_tx_req(&storage, &txid, "unfail").await;
+
+            // The answer waits for the guard.
+            let guard = services.merkle_result.write().await;
+            let task = tokio::spawn({
+                let storage = storage.clone();
+                async move { storage.un_fail().await }
+            });
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while services.get_call_count() == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the path is asked for");
+            if let Some(word) = other {
+                sqlx::query("UPDATE proven_tx_reqs SET status = ? WHERE txid = ?")
+                    .bind(word)
+                    .bind(&txid)
+                    .execute(storage.writer())
+                    .await
+                    .unwrap();
+            }
+            drop(guard);
+            task.await.unwrap().unwrap();
+
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
+                    .bind(&txid)
+                    .fetch_one(storage.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(status, other.unwrap_or("invalid"));
+        }
+    }
+
+    // =========================================================================
     // Test 3: Transaction confirmed in reorg'd block - verify status handling
     // =========================================================================
     #[tokio::test]

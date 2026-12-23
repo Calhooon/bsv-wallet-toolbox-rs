@@ -225,7 +225,7 @@ fn spending_of(found: Vec<(StoredCompetitor, (String, u32))>) -> Vec<SpendingCom
 
 /// The 36 bytes an input spending `outpoint` carries: the source txid in
 /// its wire order (reversed hex) and the vout, little-endian.
-fn outpoint_bytes((source, vout): &(String, u32)) -> Option<Vec<u8>> {
+pub(super) fn outpoint_bytes((source, vout): &(String, u32)) -> Option<Vec<u8>> {
     let mut bytes = hex::decode(source).ok()?;
     if bytes.len() != 32 {
         return None;
@@ -505,7 +505,11 @@ pub(crate) async fn apply_take_on(
         conn,
         txid,
         &failed,
-        super::abort_recovery::RecoveryCause::Take(takers),
+        if rows == TakeRows::LiftFailed {
+            super::abort_recovery::RecoveryCause::Unfail(takers)
+        } else {
+            super::abort_recovery::RecoveryCause::Take(takers)
+        },
         now,
     )
     .await?;

@@ -412,10 +412,12 @@ async fn post_record_on(
 /// descendant's own take, its proof, or a competitor's proof against it).
 /// An output with a `spent-proven` check recorded at its own outpoint is
 /// never released. The descendant stays ended either way; only the
-/// recovered row's own outputs are read. Returns the ids.
+/// recovered row's own outputs are read. With `opens` false (the unfail
+/// task) the spender is cleared and the output stays closed. Returns the ids.
 async fn release_given_up_spends_on(
     conn: &mut SqliteConnection,
     transaction_id: i64,
+    opens: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
     let spent: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
@@ -444,8 +446,9 @@ async fn release_given_up_spends_on(
             continue;
         }
         sqlx::query(
-            "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? WHERE output_id = ?",
+            "UPDATE outputs SET spendable = ?, spent_by = NULL, updated_at = ? WHERE output_id = ?",
         )
+        .bind(opens)
         .bind(now)
         .bind(output_id)
         .execute(&mut *conn)
@@ -488,6 +491,10 @@ async fn queue_holders_on(
 pub(crate) enum RecoveryCause<'a> {
     /// A take heard: each `(provider, word)`.
     Take(&'a [(&'a str, &'a str)]),
+    /// The unfail task's recovery, the takes it heard: the transaction's
+    /// own outputs stay closed in this write, and the task opens each one a
+    /// provider answers unspent (`storage_sqlx/unfail.rs`).
+    Unfail(&'a [(&'a str, &'a str)]),
     /// A request that read `completed` beside a proof the tracker refutes
     /// (`refuted_recovery`).
     RefutedProof,
@@ -497,7 +504,7 @@ impl<'a> RecoveryCause<'a> {
     /// The cause's name on the request's history and the takers it names.
     fn named(self, was_marked: bool) -> (&'static str, Vec<&'a str>) {
         match self {
-            Self::Take(takers) => (
+            Self::Take(takers) | Self::Unfail(takers) => (
                 if was_marked {
                     "takenAfterAbort"
                 } else {
@@ -541,8 +548,13 @@ pub(crate) async fn recover_released_on(
         .bind(transaction_id)
         .execute(&mut *conn)
         .await?;
-        let closed = open_own_outputs(conn, transaction_id, marked, now).await?;
-        let given_up = release_given_up_spends_on(conn, transaction_id, now).await?;
+        let opens = !matches!(cause, RecoveryCause::Unfail(_));
+        let closed = if opens {
+            open_own_outputs(conn, transaction_id, marked, now).await?
+        } else {
+            Vec::new()
+        };
+        let given_up = release_given_up_spends_on(conn, transaction_id, opens, now).await?;
         remark_inputs_spent_on(conn, txid, &skip, now).await?;
         let holders = queue_holders_on(conn, txid, was_marked, now).await?;
         let (what, takers) = cause.named(was_marked);
