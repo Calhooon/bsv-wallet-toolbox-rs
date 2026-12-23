@@ -1,5 +1,16 @@
 use super::{Result, Row, StorageSqlx, TableUser, Utc, WalletStorageReader};
 
+/// The `users` row as the entity.
+fn user_of(row: &sqlx::sqlite::SqliteRow) -> TableUser {
+    TableUser {
+        user_id: row.get("user_id"),
+        identity_key: row.get("identity_key"),
+        active_storage: row.get("active_storage"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
 impl StorageSqlx {
     // =========================================================================
     // User Repository
@@ -18,16 +29,7 @@ impl StorageSqlx {
         .fetch_optional(&self.reader)
         .await?;
 
-        match row {
-            Some(row) => Ok(Some(TableUser {
-                user_id: row.get("user_id"),
-                identity_key: row.get("identity_key"),
-                active_storage: row.get("active_storage"),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            })),
-            None => Ok(None),
-        }
+        Ok(row.as_ref().map(user_of))
     }
 
     /// Find a user by ID.
@@ -43,16 +45,7 @@ impl StorageSqlx {
         .fetch_optional(&self.reader)
         .await?;
 
-        match row {
-            Some(row) => Ok(Some(TableUser {
-                user_id: row.get("user_id"),
-                identity_key: row.get("identity_key"),
-                active_storage: row.get("active_storage"),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            })),
-            None => Ok(None),
-        }
+        Ok(row.as_ref().map(user_of))
     }
 
     /// Insert a new user.
@@ -113,21 +106,49 @@ impl StorageSqlx {
         &self,
         identity_key: &str,
     ) -> Result<(TableUser, bool)> {
-        // Try to find existing user
+        // A user the store holds is answered from a reader.
         if let Some(user) = self.find_user(identity_key).await? {
             return Ok((user, false));
         }
 
-        // Get storage identity key for new user's active storage
-        let settings = self.get_settings();
-        let active_storage = settings.storage_identity_key.clone();
+        // Otherwise one write: the row is inserted only if absent and then
+        // read, so callers at once for one identity are answered the same
+        // row and exactly one is told it is new; that one also writes the
+        // user's default basket, in the same transaction.
+        let active_storage = self.get_settings().storage_identity_key;
+        let now = Utc::now();
+        let mut tx = self.write_tx().await?;
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO users (identity_key, active_storage, created_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(identity_key) DO NOTHING
+            "#,
+        )
+        .bind(identity_key)
+        .bind(&active_storage)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        let row = sqlx::query(
+            r#"
+            SELECT user_id, identity_key, active_storage, created_at, updated_at
+            FROM users
+            WHERE identity_key = ?
+            "#,
+        )
+        .bind(identity_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        let user = user_of(&row);
+        if inserted {
+            super::baskets::insert_default_basket_on(&mut tx, user.user_id, now).await?;
+        }
+        super::commit(tx).await?;
 
-        // Create new user
-        let user = self.insert_user(identity_key, &active_storage).await?;
-
-        // Also create default basket for user
-        self.find_or_create_default_basket(user.user_id).await?;
-
-        Ok((user, true))
+        Ok((user, inserted))
     }
 }
