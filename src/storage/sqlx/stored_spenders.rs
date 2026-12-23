@@ -404,18 +404,6 @@ pub(crate) async fn record_withheld_of(
     Ok(())
 }
 
-/// The withheld records of `txid`'s outputs.
-pub(crate) async fn withheld_of(pool: &sqlx::SqlitePool, txid: &str) -> Result<Vec<(i64, String)>> {
-    Ok(sqlx::query_as::<_, (i64, String)>(
-        "SELECT event_id, details FROM monitor_events \
-         WHERE event = ? AND instr(details, ?) > 0 ORDER BY event_id",
-    )
-    .bind(WITHHELD_EVENT)
-    .bind(format!(" {txid}."))
-    .fetch_all(pool)
-    .await?)
-}
-
 /// The output a withheld record names.
 pub(crate) fn parse_withheld(details: &str) -> Option<i64> {
     details
