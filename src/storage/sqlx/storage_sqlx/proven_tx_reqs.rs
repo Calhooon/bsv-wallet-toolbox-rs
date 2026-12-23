@@ -1,5 +1,8 @@
+use super::super::proof_completion::CheckedProof;
 use super::list_outputs::{bind_all, push_page};
-use super::{FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, TableProvenTxReq};
+use super::{
+    commit, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, TableProvenTxReq,
+};
 
 /// Upper bound on the proof-less `transactions` rows ONE
 /// [`StorageSqlx::adopt_unproven_transactions`] pass turns into
@@ -148,16 +151,22 @@ impl StorageSqlx {
     /// ## What one pass does (bounded, idempotent, additive)
     ///
     /// 1. **Link.** A `transactions` row whose txid ALREADY has a
-    ///    `proven_txs` row gets `proven_tx_id` linked (and `'completed'`,
-    ///    the status a proven tx has by definition); any proof-eligible
-    ///    req for it (`unmined`/`unknown`/`callback`/`sending`/
-    ///    `unconfirmed`) is completed with the same link so it leaves the
-    ///    eligible set. `proven_txs` rows are only ever written through a
-    ///    validated proof (`ingest_merkle_proof`, the BUMP-bearing
-    ///    internalize), so the link asserts nothing new.
+    ///    `proven_txs` row this store has CHECKED (`CheckedProof::read_on`:
+    ///    the path proves the row's own bytes, never exactly 64 of them,
+    ///    BRC-237, and `proof_root_checks` records its root) gets
+    ///    `proven_tx_id` linked and `'completed'`; any proof-eligible req
+    ///    for it (`unmined`/`unknown`/`callback`/`sending`/`unconfirmed`)
+    ///    is completed with the same link so it leaves the eligible set.
+    ///    Beside a proof row that is not checked (one a sync merged, one of
+    ///    64 bytes) nothing is linked and no word moves: the req asks for
+    ///    the proof as any does, and the ingest links it; a `'completed'`
+    ///    req that no check can complete on (it names no proof row, or one
+    ///    without its transaction's bytes) is made to ask again. No header
+    ///    is read here.
     /// 2. **Adopt.** For up to [`ADOPT_UNPROVEN_TX_LIMIT`] remaining
-    ///    proof-less rows (status `'completed'`/`'unproven'`, a txid, raw
-    ///    bytes, NO req), create the req as `'unmined'` — "broadcast
+    ///    proof-less rows (status `'completed'`/`'unproven'`, a txid, NO
+    ///    req), create the req as `'unmined'` with the row's bytes, else the
+    ///    held proof row's, else none (the ingest asks for them) — "broadcast
     ///    externally, awaiting a proof", the same status the nosend-merge
     ///    path uses for an externally-broadcast tx. From here the ordinary
     ///    triage → fetch → [`StorageSqlx::ingest_merkle_proof`] flow owns
@@ -176,43 +185,111 @@ impl StorageSqlx {
         let now = chrono::Utc::now();
         let mut out = UnprovenAdoption::default();
 
-        // 1. Link from an existing proof. Rows in the eligible statuses
+        // 1. Link from a checked proof. Rows in the eligible statuses
         //    only — a 'failed'/'nosend' row is not made 'completed' by the
         //    existence of a proof row somebody else wrote for the same txid.
-        let linked = sqlx::query(
+        //    Judged on a reader first, so a pass with nothing to link takes
+        //    no write; then again inside the write that completes.
+        let beside_a_proof: Vec<(i64, String, i64, Vec<u8>)> = sqlx::query_as(
             r#"
-            UPDATE transactions
-            SET proven_tx_id = (SELECT p.proven_tx_id FROM proven_txs p
-                                WHERE p.txid = transactions.txid LIMIT 1),
-                status = 'completed',
-                updated_at = ?
-            WHERE proven_tx_id IS NULL
-              AND txid IS NOT NULL
-              AND status IN ('completed', 'unproven')
-              AND EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = transactions.txid)
+            SELECT t.transaction_id, t.txid, p.proven_tx_id, p.raw_tx
+            FROM transactions t
+            JOIN proven_txs p ON p.txid = t.txid
+            WHERE t.proven_tx_id IS NULL
+              AND t.status IN ('completed', 'unproven')
+            ORDER BY t.transaction_id ASC
             "#,
         )
-        .bind(now)
-        .execute(&mut *self.writer_conn().await?)
-        .await?
-        .rows_affected();
-        out.linked_from_proven_txs = linked;
-        if linked > 0 {
-            // Retire the proof-eligible req (if any) with the same link so
-            // the next triage does not re-fetch a proof we already hold.
-            sqlx::query(
-                r#"
-                UPDATE proven_tx_reqs
-                SET status = 'completed',
-                    proven_tx_id = (SELECT p.proven_tx_id FROM proven_txs p
-                                    WHERE p.txid = proven_tx_reqs.txid LIMIT 1),
-                    updated_at = ?
-                WHERE proven_tx_id IS NULL
-                  AND status IN ('unmined', 'unknown', 'callback', 'sending', 'unconfirmed')
-                  AND EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = proven_tx_reqs.txid)
-                "#,
-            )
+        .fetch_all(self.pool())
+        .await?;
+        let mut checked = Vec::new();
+        let mut unchecked = Vec::new();
+        if !beside_a_proof.is_empty() {
+            let mut conn = self.pool().acquire().await?;
+            for (transaction_id, txid, proven_tx_id, raw_tx) in beside_a_proof {
+                if CheckedProof::read_on(&mut conn, &txid, proven_tx_id)
+                    .await?
+                    .is_some()
+                {
+                    checked.push((transaction_id, txid, proven_tx_id));
+                } else {
+                    let bytes_held = crate::proof_leaf::hashes_to(&raw_tx, &txid);
+                    unchecked.push((txid, bytes_held));
+                }
+            }
+        }
+        if !checked.is_empty() {
+            let mut wtx = self.write_tx().await?;
+            for (transaction_id, txid, proven_tx_id) in &checked {
+                if CheckedProof::read_on(&mut wtx, txid, *proven_tx_id)
+                    .await?
+                    .is_none()
+                {
+                    continue;
+                }
+                out.linked_from_proven_txs += sqlx::query(
+                    r#"
+                    UPDATE transactions
+                    SET proven_tx_id = ?, status = 'completed', updated_at = ?
+                    WHERE transaction_id = ? AND txid = ?
+                      AND proven_tx_id IS NULL
+                      AND status IN ('completed', 'unproven')
+                    "#,
+                )
+                .bind(proven_tx_id)
+                .bind(now)
+                .bind(transaction_id)
+                .bind(txid)
+                .execute(&mut *wtx)
+                .await?
+                .rows_affected();
+                // Retire the proof-eligible req (if any) with the same link so
+                // the next triage does not re-fetch a proof we already hold.
+                sqlx::query(
+                    r#"
+                    UPDATE proven_tx_reqs
+                    SET status = 'completed', proven_tx_id = ?, updated_at = ?
+                    WHERE txid = ?
+                      AND proven_tx_id IS NULL
+                      AND status IN ('unmined', 'unknown', 'callback', 'sending', 'unconfirmed')
+                    "#,
+                )
+                .bind(proven_tx_id)
+                .bind(now)
+                .bind(txid)
+                .execute(&mut *wtx)
+                .await?;
+            }
+            commit(wtx).await?;
+        }
+
+        // A req that reads 'completed' beside such a row is asked by nobody:
+        // where it names no proof row, or the one held does not hold its
+        // transaction's bytes (so no check can complete on it), it asks
+        // again, and the ingest brings the bytes with the proof. One that
+        // names a row with its bytes is the status review's to check.
+        for (txid, bytes_held) in unchecked {
+            const ASKS_AGAIN: &str = "txid = ? AND status = 'completed' \
+                 AND (proven_tx_id IS NULL OR NOT ?) \
+                 AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = proven_tx_reqs.txid \
+                             AND t.proven_tx_id IS NULL AND t.status IN ('completed', 'unproven'))";
+            let found: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT proven_tx_req_id FROM proven_tx_reqs WHERE {ASKS_AGAIN}"
+            )))
+            .bind(&txid)
+            .bind(bytes_held)
+            .fetch_optional(self.pool())
+            .await?;
+            if found.is_none() {
+                continue;
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE proven_tx_reqs SET status = 'unmined', proven_tx_id = NULL, updated_at = ? \
+                 WHERE {ASKS_AGAIN}"
+            )))
             .bind(now)
+            .bind(&txid)
+            .bind(bytes_held)
             .execute(&mut *self.writer_conn().await?)
             .await?;
         }
@@ -220,11 +297,12 @@ impl StorageSqlx {
         // 2. Adopt the req-less remainder, bounded per pass.
         let candidates: Vec<(String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
             r#"
-            SELECT t.txid, t.raw_tx, t.input_beef
+            SELECT t.txid, COALESCE(t.raw_tx, p.raw_tx, X''), t.input_beef
             FROM transactions t
+            LEFT JOIN proven_txs p ON p.txid = t.txid
             WHERE t.proven_tx_id IS NULL
               AND t.txid IS NOT NULL
-              AND t.raw_tx IS NOT NULL
+              AND t.txid <> ''
               AND t.status IN ('completed', 'unproven')
               AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r WHERE r.txid = t.txid)
             ORDER BY t.transaction_id ASC
