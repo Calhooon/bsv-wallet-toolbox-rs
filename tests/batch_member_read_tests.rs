@@ -151,7 +151,8 @@ async fn seed() -> (StorageSqlx, PrivateKey) {
         1,
         vec![TransactionInput {
             source_transaction: None,
-            source_txid: Some("00".repeat(32)),
+            source_output: None,
+            source_txid: Some(bsv_rs::Txid::from_hex(&"00".repeat(32)).unwrap()),
             source_output_index: 0xffff_ffff,
             unlocking_script: Some(UnlockingScript::from_hex("00").unwrap()),
             unlocking_script_template: None,
@@ -166,7 +167,7 @@ async fn seed() -> (StorageSqlx, PrivateKey) {
     );
     let txid = parent.id();
     let now = chrono::Utc::now();
-    let bump = MerklePath::from_coinbase_txid(&txid, 100_000);
+    let bump = MerklePath::from_coinbase_txid(parent.txid(), 100_000);
     sqlx::query("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at) VALUES (?, 100000, 0, ?, ?, ?, ?, ?, ?)")
         .bind(&txid).bind("aa".repeat(32)).bind(&txid).bind(bump.to_binary().unwrap())
         .bind(parent.to_binary()).bind(now).bind(now).execute(storage.writer()).await.unwrap();
@@ -253,7 +254,7 @@ async fn create_door(word: Word) -> (String, bool) {
         .create_action(pay(false), Some(ORIGIN))
         .await
         .unwrap();
-    let a = hex::encode(a.txid.unwrap());
+    let a = a.txid.unwrap().to_string();
     assert_eq!(status_of(&store, &a).await, "unproven", "A counted");
 
     let mut server = mockito::Server::new_async().await;
@@ -271,7 +272,7 @@ async fn create_door(word: Word) -> (String, bool) {
         .unwrap();
     let t = second.create_action(pay(false), Some(ORIGIN)).await;
     posted.assert_async().await;
-    let t = hex::encode(t.unwrap().txid.unwrap());
+    let t = t.unwrap().txid.unwrap().to_string();
     // Every coin outside T's change leaves the offer: the next action is
     // funded only if T's change is offered.
     sqlx::query("UPDATE outputs SET spendable = 0 WHERE txid <> ?")

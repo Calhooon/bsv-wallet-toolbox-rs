@@ -85,9 +85,12 @@ async fn received(status: usize, body: fn(&str) -> String) -> ((Vec<String>, Str
     .unwrap();
     // The store's own tracker carries the root of the bundle's one proof.
     let store = store("bundle-provider").await;
-    let proof = Beef::from_binary(&beef).unwrap().bumps.remove(0);
+    let proof = Beef::from_binary(&beef).unwrap().bumps()[0].clone();
     let mut tracker = MockChainTracker::new(proof.block_height + 10);
-    tracker.add_root(proof.block_height, proof.compute_root(None).unwrap());
+    tracker.add_root(
+        proof.block_height,
+        proof.compute_root(None).unwrap().to_string(),
+    );
     store.set_chain_tracker(Arc::new(tracker)).await;
     let wallet = Wallet::new(Some(root), store, services).await.unwrap();
     let _ = wallet

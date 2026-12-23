@@ -7,7 +7,7 @@ use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
 use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
 
 pub fn input(txid: &str, vout: u32) -> TransactionInput {
-    let mut input = TransactionInput::new(txid.to_string(), vout);
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(txid).unwrap(), vout);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     input
 }
@@ -28,7 +28,7 @@ pub fn bundle_paying(lock: LockingScript) -> (Vec<u8>, String, String) {
         change: false,
     });
     let bump =
-        MerklePath::from_coinbase_txid(&parent.id(), ProtocolEra::MAINNET_GENESIS_HEIGHT + 101);
+        MerklePath::from_coinbase_txid(parent.txid(), ProtocolEra::MAINNET_GENESIS_HEIGHT + 101);
     let mut a = Transaction::new();
     a.inputs_mut().push(input(&parent.id(), 0));
     a.outputs_mut().push(TransactionOutput {
@@ -48,5 +48,5 @@ pub fn bundle_paying(lock: LockingScript) -> (Vec<u8>, String, String) {
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_raw_tx(a.to_binary(), None).unwrap();
     beef.merge_raw_tx(t.to_binary(), None).unwrap();
-    (beef.to_binary_atomic(&t.id()).unwrap(), a.id(), t.id())
+    (beef.to_binary_atomic(t.txid()).unwrap(), a.id(), t.id())
 }

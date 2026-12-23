@@ -44,7 +44,7 @@ pub(crate) async fn run_handed_pass(pool: &Pool<Sqlite>) -> Result<()> {
     for statement in
         super::broadcast_seen::migration_statements(MIGRATION_009_BROADCAST_MEMORY_HANDED_SQL)
     {
-        sqlx::query(&statement)
+        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
             .execute(&mut *tx)
             .await
             .map_err(|e| super::broadcast_seen::migration_error(name, &e, &statement))?;
