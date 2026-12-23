@@ -24,6 +24,10 @@
 //! Never the half state: a request `unmined` beside a `failed` row whose
 //! inputs are released.
 //!
+//! An abort beside another user's live row leaves the request asking for
+//! that row (its word stands), so the unfail task has nothing to ask there
+//! and the take is send-waiting's, the door's or the post's to hear.
+//!
 //! The matrix: the five writers of a take by the row's five states by
 //! another user's live row of the same txid (a held receipt, `sending`)
 //! present or not. The door's presenter is itself a live row of another
@@ -48,6 +52,18 @@ const STATES: [Cause; 5] = [
     Cause::Evidence,
 ];
 
+/// The request's word beside evidence on record: the abort's `invalid`,
+/// or, where the abort left it `asking` for another user's row, the word of
+/// a request being sent; the retire path writes its own.
+fn evidence_request(act: Act, asking: bool) -> &'static str {
+    match act {
+        Act::Retire => "invalid",
+        _ if !asking => "invalid",
+        Act::SendWaiting => "unsent",
+        _ => "sending",
+    }
+}
+
 /// The cell's rule; `None` when it holds, else what is wrong.
 fn judge(act: Act, cause: Cause, other_live: bool, got: &Reading) -> Option<String> {
     let name = format!("{act:?} {cause:?} other_live={other_live}");
@@ -57,8 +73,13 @@ fn judge(act: Act, cause: Cause, other_live: bool, got: &Reading) -> Option<Stri
     let own = vec![(false, "own".to_string()), (false, "own".to_string())];
     // Whether the take was heard at all: send-waiting selects only a
     // request `unsent` or `sending`, and the retire path's `invalid` is
-    // not one.
-    let heard = !(act == Act::SendWaiting && matches!(cause, Cause::Refusal | Cause::Mixed));
+    // not one; the unfail task asks of no request still being sent.
+    let asking = cause.aborts() && other_live;
+    let heard = match act {
+        Act::SendWaiting => !matches!(cause, Cause::Refusal | Cause::Mixed),
+        Act::Unfail => !asking,
+        _ => true,
+    };
     // Evidence on record refuses the take: another user's row is not
     // lifted (the retire path's own write after its refused promotion
     // fails every row of the txid, as it does for a standing competitor).
@@ -74,6 +95,13 @@ fn judge(act: Act, cause: Cause, other_live: bool, got: &Reading) -> Option<Stri
         _ => false,
     };
     let ok = match cause {
+        Cause::AbortFree | Cause::Unmarked if !heard => {
+            got.row.as_deref() == Some("failed")
+                && got.request.as_deref() == Some("sending")
+                && got.inputs.iter().all(|(s, w)| *s && w == "none")
+                && got.own_output_spendable == Some(false)
+                && !got.recovered_note
+        }
         Cause::AbortFree | Cause::Unmarked => {
             got.row.as_deref() == Some("unproven")
                 && got.request.as_deref() == Some("unmined")
@@ -102,14 +130,14 @@ fn judge(act: Act, cause: Cause, other_live: bool, got: &Reading) -> Option<Stri
         }
         Cause::Evidence => {
             got.row.as_deref() == Some("failed")
-                && got.request.as_deref() == Some("invalid")
+                && got.request.as_deref() == Some(evidence_request(act, asking))
                 // As the release left them; the door consumes the
                 // outpoints its presentation spends (no spender recorded).
                 && got.inputs.iter().all(|(s, w)| *s != (act == Act::Door) && w == "none")
                 && got.own_output_spendable == Some(false)
                 && !got.recovered_note
                 && !got.held_as_hint
-                && got.take_not_counted
+                && got.take_not_counted == heard
         }
         _ => false,
     };
@@ -169,8 +197,9 @@ async fn a_take_of_the_wallets_own_post_reads_the_failed_row_by_its_state() {
 
 /// Evidence on record beside another user's live row: the take lifts
 /// nothing, so that row reads its held word after the take (the retire
-/// path's own write fails it); the status review's check 1 then fails it on
-/// the request's `invalid` word, at every writer.
+/// path's own write fails it). The request still asks for that row, so the
+/// status review leaves it: its end is the proof task's, on the checked
+/// proof of the competitor.
 #[tokio::test]
 async fn evidence_on_record_lifts_no_row_through_a_review_pass() {
     let mut wrong = Vec::new();
@@ -186,9 +215,9 @@ async fn evidence_on_record_lifts_no_row_through_a_review_pass() {
             "sending"
         };
         if got.other_row.as_deref() != Some(after_take)
-            || got.other_after_review.as_deref() != Some("failed")
-            || got.request.as_deref() != Some("invalid")
-            || !got.take_not_counted
+            || got.other_after_review.as_deref() != Some(after_take)
+            || got.request.as_deref() != Some(evidence_request(act, true))
+            || got.take_not_counted != (act != Act::Unfail)
         {
             wrong.push(format!("{act:?}: {got:?}"));
         }

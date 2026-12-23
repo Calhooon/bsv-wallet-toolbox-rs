@@ -451,6 +451,12 @@ async fn a_held_receipt_beside_a_word_ends_on_its_proof_or_a_competitors() {
             MonitorStorage::review_status(&c.s).await.unwrap();
             z_spends_c(&c.s, "unproven").await;
             let r = txid_of(&r_raw());
+            if writer == Writer::Abort {
+                // The abort beside Y's live row leaves the request asking:
+                // the competitor's end is the proof task's.
+                apply_rejected_naming(&c.s, &c.p, &r).await;
+                c.s.synchronize_transaction_statuses().await.unwrap();
+            }
             let bump = single_leaf_bump(HEIGHT, &r);
             c.s.ingest_merkle_proof(&r, &bump, HEIGHT, &"0".repeat(64), None)
                 .await

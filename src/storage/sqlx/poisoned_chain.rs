@@ -52,7 +52,7 @@ use crate::services::broadcast_memory::{
 use crate::services::WalletServices;
 
 use super::locked_inputs::locked_verdict_label;
-use super::storage_sqlx::StorageSqlx;
+use super::storage_sqlx::{other_live_rows_on, StorageSqlx};
 
 /// Transaction statuses a poisoned descendant may be in to be retired.
 /// `completed` refuses the whole retire; creation-time statuses
@@ -256,60 +256,46 @@ impl StorageSqlx {
     /// one of its outputs, recursively, in walk order (depth 1 first). The
     /// root itself is not included. Read-only.
     pub async fn poisoned_descendants(&self, root_txid: &str) -> Result<Vec<PoisonedTx>> {
-        self.poisoned_descendants_with(root_txid, &[]).await
-    }
-
-    /// [`StorageSqlx::poisoned_descendants`], walked also from each of
-    /// `also` (rows of the root's txid ended with it): every row a checked
-    /// proof ended has its own descendants walked.
-    async fn poisoned_descendants_with(
-        &self,
-        root_txid: &str,
-        also: &[i64],
-    ) -> Result<Vec<PoisonedTx>> {
         let root: Option<(i64,)> =
             sqlx::query_as("SELECT transaction_id FROM transactions WHERE txid = ?")
                 .bind(root_txid)
                 .fetch_optional(self.pool())
                 .await?;
 
-        // Frontier: (transaction_id, depth). The root's spenders are found
-        // through its transactions row when this wallet holds one, and
-        // through the outputs' own txid column otherwise (a coin received
-        // from a transaction this wallet never recorded).
-        let mut frontier: Vec<(i64, u32)> = Vec::new();
-        let mut visited: HashSet<i64> = HashSet::new();
-        match root {
-            Some((id,)) => {
-                visited.insert(id);
-                frontier.extend(
-                    self.spenders_of_transaction(id)
-                        .await?
-                        .into_iter()
-                        .map(|c| (c, 1)),
-                );
-            }
-            None => {
-                let rows = sqlx::query(
-                    "SELECT DISTINCT spent_by FROM outputs WHERE txid = ? AND spent_by IS NOT NULL",
-                )
-                .bind(root_txid)
-                .fetch_all(self.pool())
-                .await?;
-                frontier.extend(rows.iter().map(|r| (r.get::<i64, _>("spent_by"), 1)));
-            }
+        // The root's spenders are found through its transactions row when this
+        // wallet holds one, and through the outputs' own txid column otherwise
+        // (a coin received from a transaction this wallet never recorded).
+        if let Some((id,)) = root {
+            return self.descendants_of_rows(&[id]).await;
         }
-        for id in also {
-            if visited.insert(*id) {
-                frontier.extend(
-                    self.spenders_of_transaction(*id)
-                        .await?
-                        .into_iter()
-                        .map(|c| (c, 1)),
-                );
-            }
-        }
+        let spenders = sqlx::query_scalar(
+            "SELECT DISTINCT spent_by FROM outputs WHERE txid = ? AND spent_by IS NOT NULL",
+        )
+        .bind(root_txid)
+        .fetch_all(self.pool())
+        .await?;
+        self.walk_descendants(HashSet::new(), spenders).await
+    }
 
+    /// What is built on the transaction rows `roots`, walked from the rows
+    /// themselves: `spent_by` names a row of the coin's own user, so the walk
+    /// stays in the rows of the users whose rows it starts from.
+    pub(super) async fn descendants_of_rows(&self, roots: &[i64]) -> Result<Vec<PoisonedTx>> {
+        let mut spenders = Vec::new();
+        for id in roots {
+            spenders.extend(self.spenders_of_transaction(*id).await?);
+        }
+        self.walk_descendants(roots.iter().copied().collect(), spenders)
+            .await
+    }
+
+    /// The walk from the depth 1 `spenders`, passing over the rows `visited`.
+    async fn walk_descendants(
+        &self,
+        mut visited: HashSet<i64>,
+        spenders: Vec<i64>,
+    ) -> Result<Vec<PoisonedTx>> {
+        let mut frontier: Vec<(i64, u32)> = spenders.into_iter().map(|id| (id, 1)).collect();
         let mut chain: Vec<PoisonedTx> = Vec::new();
         let mut index = 0usize;
         while index < frontier.len() {
@@ -682,7 +668,9 @@ impl StorageSqlx {
         ended: &[i64],
         now: DateTime<Utc>,
     ) -> Result<(u32, u32)> {
-        let descendants = self.poisoned_descendants_with(root_txid, ended).await?;
+        let mut roots = vec![root_transaction_id];
+        roots.extend(ended);
+        let descendants = self.descendants_of_rows(&roots).await?;
         if descendants.is_empty() {
             return Ok((0, 0));
         }
@@ -903,15 +891,23 @@ impl StorageSqlx {
         // The req, then the transaction: a retire interrupted between the
         // two leaves an `invalid` req on a live row, which review_status's
         // first check fails and its descendants check then retires from.
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? \
-             WHERE txid = ? AND status NOT IN ('completed')",
-        )
-        .bind(req_status)
-        .bind(now)
-        .bind(&tx.txid)
-        .execute(&mut *self.writer_conn().await?)
-        .await?;
+        // A descendant's request another live row of its txid needs keeps its
+        // word, and no provider is told to skip it.
+        let mut writer = self.writer_conn().await?;
+        let shared =
+            tx.depth > 0 && other_live_rows_on(&mut writer, &tx.txid, tx.transaction_id).await?;
+        if !shared {
+            sqlx::query(
+                "UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? \
+                 WHERE txid = ? AND status NOT IN ('completed')",
+            )
+            .bind(req_status)
+            .bind(now)
+            .bind(&tx.txid)
+            .execute(&mut *writer)
+            .await?;
+        }
+        drop(writer);
         #[cfg(test)]
         if self.take_cut_next_retirement() {
             return Err(crate::error::Error::StoreBusy {
@@ -931,7 +927,9 @@ impl StorageSqlx {
         }
 
         // No provider ever skips it again.
-        self.mark_broadcast_rejected_quiet(&tx.txid).await;
+        if !shared {
+            self.mark_broadcast_rejected_quiet(&tx.txid).await;
+        }
 
         tracing::warn!(
             txid = %tx.txid,

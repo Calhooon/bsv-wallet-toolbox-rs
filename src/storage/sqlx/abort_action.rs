@@ -40,6 +40,7 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
+use super::storage_sqlx::other_live_rows_on;
 use super::StorageSqlx;
 
 // =============================================================================
@@ -213,9 +214,9 @@ async fn abort_broadcast(
         ))
     })?;
 
-    // Everything built on it goes with it, unless something is proven,
-    // which means the transaction is on chain after all.
-    let descendants = storage.poisoned_descendants(txid).await?;
+    // Everything this user built on it goes with it, unless something is
+    // proven, which means the transaction is on chain after all.
+    let descendants = storage.descendants_of_rows(&[tx.transaction_id]).await?;
     if let Some(proven) = descendants.iter().find(|d| d.status == "completed") {
         return Err(Error::InvalidTransactionStatus(format!(
             "cannot abort action: transaction {} has a proven descendant {}, so it is on chain",
@@ -246,15 +247,19 @@ async fn abort_broadcast(
     update_transaction_status_to_failed(&mut db_tx, tx.transaction_id).await?;
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
-    // asking for it.
-    sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
-         WHERE txid = ? AND status NOT IN ('completed')",
-    )
-    .bind(now)
-    .bind(txid)
-    .execute(&mut *db_tx)
-    .await?;
+    // asking for it. Beside a live row of the txid that is another's, it
+    // keeps asking for that row.
+    let shared = other_live_rows_on(&mut db_tx, txid, tx.transaction_id).await?;
+    if !shared {
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
+             WHERE txid = ? AND status NOT IN ('completed')",
+        )
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *db_tx)
+        .await?;
+    }
     super::abort_recovery::write_abort_mark(&mut db_tx, txid, tx.transaction_id, &closed, now)
         .await?;
 
@@ -262,7 +267,9 @@ async fn abort_broadcast(
 
     // No provider ever skips it again, and the reconciler treats it as a
     // rejected root rather than a candidate.
-    storage.mark_broadcast_rejected_quiet(txid).await;
+    if !shared {
+        storage.mark_broadcast_rejected_quiet(txid).await;
+    }
 
     // Retire the descendants without a network call. Their outside inputs
     // stay locked and are scheduled for the monitor's later check.

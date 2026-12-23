@@ -14,7 +14,7 @@ macro_rules! may_be_taken {
         "status IN ('unproven', 'sending', 'completed')"
     };
 }
-pub(super) use may_be_taken;
+pub(in crate::storage::sqlx) use may_be_taken;
 
 /// Demote one stored proof on an open connection: REVERT TO THE PRE-PROOF
 /// STATE with the bytes preserved, inside the caller's transaction, in this
@@ -212,6 +212,25 @@ pub(in crate::storage::sqlx) async fn live_rows_on(
     .bind(txid)
     .fetch_one(&mut *conn)
     .await?)
+}
+
+/// The live rows of `txid` beside the row `transaction_id`, any user's: the
+/// rows that still need the request the txid's users share.
+pub(in crate::storage::sqlx) async fn other_live_rows_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    transaction_id: i64,
+) -> Result<bool> {
+    let live: i64 = sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ? AND transaction_id <> ? AND ",
+        may_be_taken!(),
+        ")",
+    ))
+    .bind(txid)
+    .bind(transaction_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(live != 0)
 }
 
 /// Does a request reading `word` take the unfail task's word beside a
