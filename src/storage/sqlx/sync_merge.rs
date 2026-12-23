@@ -7,7 +7,42 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Value};
 
-/// `held` with the notes of `incoming` it does
+/// The properties of a note that name a user by number: this line's
+/// `doorPost` and the reference's `internalizeAction` notes.
+const NOTE_USER: [&str; 2] = ["user", "userId"];
+
+/// A request's `history` with every user its notes name named by this
+/// store's number: the sender's number for the synced user becomes `here`.
+/// No other user comes with a sync, so another number names nobody known
+/// here and is taken off its note. `sender` is `None` where the sender has
+/// not said its number.
+pub(super) fn mapped_history(history: &str, sender: Option<i64>, here: i64) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(history) else {
+        return history.to_string();
+    };
+    let mut moved = false;
+    let notes = value.get_mut("notes").and_then(Value::as_array_mut);
+    for note in notes.into_iter().flatten().filter_map(Value::as_object_mut) {
+        for key in NOTE_USER {
+            let Some(number) = note.get(key).and_then(Value::as_i64) else {
+                continue;
+            };
+            moved = true;
+            if Some(number) == sender {
+                note.insert(key.to_string(), json!(here));
+            } else {
+                note.remove(key);
+            }
+        }
+    }
+    if moved {
+        value.to_string()
+    } else {
+        history.to_string()
+    }
+}
+
+/// `held` with the notes of `incoming` (already [`mapped_history`]) it does
 /// not have, in the reference's order, `when` then `what`. A history that is
 /// not `{"notes": [...]}` adds nothing, and one held is left as it is.
 pub(super) fn merged_history(held: &str, incoming: &str) -> String {
@@ -38,7 +73,8 @@ pub(super) fn merged_history(held: &str, incoming: &str) -> String {
 }
 
 /// Does `note` have every property of `other`? The reference's test of a
-/// note already held. It is asked both ways: a note that says less adds nothing.
+/// note already held. It is asked both ways, for a note whose user was taken
+/// off here and not in the row it is compared with.
 fn says(note: &Value, other: &Value) -> bool {
     other.as_object().is_some_and(|other| {
         other

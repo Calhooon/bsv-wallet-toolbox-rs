@@ -33,6 +33,17 @@ async fn alices() -> (std::sync::Arc<StorageSqlx>, i64) {
     (s, u.user_id)
 }
 
+/// The sender's user row for Alice, whose number there is `user_id`.
+fn sender(user_id: i64) -> TableUser {
+    TableUser {
+        user_id,
+        identity_key: ALICE.to_string(),
+        active_storage: None,
+        created_at: at(0),
+        updated_at: at(0),
+    }
+}
+
 async fn apply(s: &StorageSqlx, chunk: SyncChunk) -> bsv_wallet_toolbox_rs::Result<()> {
     s.process_sync_chunk(args_for(ALICE), chunk)
         .await
@@ -250,6 +261,60 @@ async fn a_newer_row_without_bytes_leaves_the_held_ones() {
             ("synced".to_string(), None, None)
         ]
     );
+}
+
+/// The notes of `t` on `s` as (what, user, userId).
+async fn note_users(s: &StorageSqlx, t: &str) -> Vec<(String, Option<i64>, Option<i64>)> {
+    ::sqlx::query_as("SELECT n.value ->> 'what', n.value ->> 'user', n.value ->> 'userId' FROM proven_tx_reqs r, json_each(r.history, '$.notes') n WHERE r.txid = ? ORDER BY n.key")
+        .bind(t)
+        .fetch_all(s.pool())
+        .await
+        .unwrap()
+}
+
+/// A note names the sender's user by the sender's number; here it names the
+/// same user by this store's. A user this sync does not bring has no number
+/// here, so that note names none. The request comes in a later chunk than
+/// the user row, as it does in a long sync.
+#[tokio::test]
+async fn a_notes_user_is_named_by_this_stores_number() {
+    for held in [false, true] {
+        let s = store(DST).await;
+        s.find_or_insert_user(BOB).await.unwrap();
+        s.find_or_insert_user(BOB.replace('b', "c").as_str())
+            .await
+            .unwrap();
+        let (u, _) = s.find_or_insert_user(ALICE).await.unwrap();
+        let t = "a".repeat(64);
+        if held {
+            held_req(&s, &t, "{}", "{}", None).await;
+        }
+        let mut first = chunk_for(ALICE);
+        first.user = Some(sender(7));
+        first.output_baskets = Some(vec![basket(1, "b")]);
+        let mut r = request(3, &t, None);
+        r.history = r#"{"notes":[{"when":"2026-01-01T00:00:00Z","what":"doorPost","user":7},{"when":"2026-01-02T00:00:00Z","what":"internalizeAction","userId":7},{"when":"2026-01-03T00:00:00Z","what":"doorPost","user":1}]}"#.to_string();
+        let mut second = chunk_for(ALICE);
+        second.proven_tx_reqs = Some(vec![r]);
+        let mut later = args_for(ALICE);
+        later.offsets[1].offset = 1;
+        apply(&s, first).await.unwrap();
+        // Twice: a note already here is not added again.
+        for _ in 0..2 {
+            s.process_sync_chunk(later.clone(), second.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            note_users(&s, &t).await,
+            [
+                ("doorPost".to_string(), Some(u.user_id), None),
+                ("internalizeAction".to_string(), None, Some(u.user_id)),
+                ("doorPost".to_string(), None, None),
+            ],
+            "held {held}"
+        );
+    }
 }
 
 /// A newer output row that carries no `purpose` says nothing of it: a

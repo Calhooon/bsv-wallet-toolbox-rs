@@ -26,17 +26,27 @@ struct StoredEntity {
 
 type Stored = BTreeMap<String, StoredEntity>;
 
+/// The stored entry of the sender's user number. The reference keeps none
+/// and passes over it.
+const USER: &str = "user";
+
+/// What a sync has mapped so far.
+#[derive(Clone)]
+pub(super) struct Ids {
+    pub(super) rows: SyncMap,
+    /// The sender's number for the synced user, from the user row a run
+    /// starts with; a request that names it comes chunks later.
+    pub(super) sender: Option<i64>,
+}
+
 /// The ids a chunk starts with. A run that starts over, no `since` and every
 /// offset 0, starts with none of the stored ones: they are an earlier run's,
 /// and its source may have been rebuilt since. `held` is what the caller
 /// carried from its own earlier chunks.
-pub(super) fn ids_before(
-    stored: &str,
-    args: &RequestSyncChunkArgs,
-    held: &SyncMap,
-) -> Result<SyncMap> {
+pub(super) fn ids_before(stored: &str, args: &RequestSyncChunkArgs, held: &SyncMap) -> Result<Ids> {
     let starts_over = args.since.is_none() && args.offsets.iter().all(|o| o.offset == 0);
     let mut ids = SyncMap::default();
+    let mut sender = None;
     if !starts_over {
         let mut stored: Stored = serde_json::from_str(stored)
             .map_err(|e| Error::SyncError(format!("the stored sync map does not read: {e}")))?;
@@ -45,27 +55,31 @@ pub(super) fn ids_before(
                 *map = entity.id_map;
             }
         }
+        sender = stored
+            .remove(USER)
+            .and_then(|user| user.id_map.into_keys().next());
     }
     let mut held = held.clone();
     for ((_, map), (_, held)) in mapped(&mut ids).into_iter().zip(mapped(&mut held)) {
         map.extend(held.drain());
     }
-    Ok(ids)
+    Ok(Ids { rows: ids, sender })
 }
 
 /// The map to store with `chunk`. A chunk that ends the run leaves the counts
 /// at 0, where the next one starts.
 pub(super) fn stored_after(
-    mut ids: SyncMap,
+    mut ids: Ids,
+    user_id: i64,
     args: &RequestSyncChunkArgs,
     chunk: &SyncChunk,
     done: bool,
 ) -> Result<String> {
-    let mut maps: HashMap<&str, HashMap<i64, i64>> = mapped(&mut ids)
+    let mut maps: HashMap<&str, HashMap<i64, i64>> = mapped(&mut ids.rows)
         .into_iter()
         .map(|(name, map)| (name, std::mem::take(map)))
         .collect();
-    let stored: Stored = row_counts(chunk)
+    let mut stored: Stored = row_counts(chunk)
         .into_iter()
         .map(|(name, rows)| {
             let offset = args.offsets.iter().find(|o| o.name == name);
@@ -78,6 +92,14 @@ pub(super) fn stored_after(
             (name.to_string(), entity)
         })
         .collect();
+    if let Some(sender) = ids.sender {
+        let entity = StoredEntity {
+            entity_name: USER.to_string(),
+            id_map: HashMap::from([(sender, user_id)]),
+            count: 0,
+        };
+        stored.insert(USER.to_string(), entity);
+    }
     Ok(serde_json::to_string(&stored)?)
 }
 

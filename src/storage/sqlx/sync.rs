@@ -432,7 +432,13 @@ pub async fn process_sync_chunk_internal(
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
     let result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
-    let stored = super::sync_map::stored_after(ids.clone(), &args, &checked.chunk, result.done)?;
+    let stored = super::sync_map::stored_after(
+        ids.clone(),
+        user.user_id,
+        &args,
+        &checked.chunk,
+        result.done,
+    )?;
     sqlx::query("UPDATE sync_states SET sync_map = ?, updated_at = ? WHERE sync_state_id = ?")
         .bind(stored)
         .bind(Utc::now())
@@ -440,7 +446,7 @@ pub async fn process_sync_chunk_internal(
         .execute(&mut *write)
         .await?;
     super::storage_sqlx::commit(write).await?;
-    *sync_map = ids;
+    *sync_map = ids.rows;
     Ok(result)
 }
 
@@ -511,7 +517,7 @@ async fn apply_chunk(
     conn: &mut SqliteConnection,
     user_id: i64,
     checked: &CheckedChunk,
-    sync_map: &mut crate::storage::SyncMap,
+    ids: &mut super::sync_map::Ids,
 ) -> Result<ProcessSyncChunkResult> {
     let chunk = &checked.chunk;
     let mut result = ProcessSyncChunkResult {
@@ -524,6 +530,7 @@ async fn apply_chunk(
 
     // The ids mapped so far, earlier chunks' included (disjoint field
     // borrows), so a child row resolves a parent an earlier chunk brought.
+    let sync_map = &mut ids.rows;
     let basket_id_map = &mut sync_map.basket;
     let label_id_map = &mut sync_map.label;
     let tag_id_map = &mut sync_map.tag;
@@ -541,6 +548,7 @@ async fn apply_chunk(
 
     // Process user if included
     if let Some(ref chunk_user) = chunk.user {
+        ids.sender = Some(chunk_user.user_id);
         let merge_result = merge_user(&mut *conn, user_id, chunk_user).await?;
         if merge_result.updated {
             result.updates += 1;
@@ -817,8 +825,9 @@ async fn apply_chunk(
             let raw = req.raw_tx.as_deref();
             let named = req.proven_tx_id.is_some();
             let link = held_proof_link(&mut *conn, named, Some(&req.txid), raw).await?;
+            let history = super::sync_merge::mapped_history(&req.history, ids.sender, user_id);
             let upsert_result =
-                upsert_proven_tx_req(&mut *conn, req, link, transaction_id_map).await?;
+                upsert_proven_tx_req(&mut *conn, req, link, &history, transaction_id_map).await?;
             if upsert_result.is_new {
                 result.inserts += 1;
             } else {
@@ -1752,7 +1761,8 @@ async fn upsert_proven_tx(
     }
 }
 
-/// Writes a synced request.
+/// Writes a synced request, `history` its notes with this store's user
+/// numbers.
 ///
 /// A held request is merged as the reference's
 /// `EntityProvenTxReq.mergeExisting` merges it, whichever row is newer: its
@@ -1764,6 +1774,7 @@ async fn upsert_proven_tx_req(
     conn: &mut SqliteConnection,
     req: &TableProvenTxReq,
     link: ProofLink,
+    history: &str,
     transactions: &HashMap<i64, i64>,
 ) -> Result<UpsertResult> {
     use super::sync_merge::{mapped_notify_ids, merged_history, notify_ids, notify_naming};
@@ -1805,7 +1816,7 @@ async fn upsert_proven_tx_req(
             WHERE proven_tx_req_id = ?
             "#,
         )
-        .bind(merged_history(row.get("history"), &req.history))
+        .bind(merged_history(row.get("history"), history))
         .bind(notify)
         .bind(notified && !names_some)
         .bind(held_batch.as_ref().or(req.batch.as_ref()))
@@ -1838,7 +1849,7 @@ async fn upsert_proven_tx_req(
         .bind(&req.txid)
         .bind(super::request_words::stored(status))
         .bind(req.attempts)
-        .bind(&req.history)
+        .bind(history)
         .bind(req.notified && !names_some)
         .bind(notify)
         .bind(req.raw_tx.clone().unwrap_or_default())
