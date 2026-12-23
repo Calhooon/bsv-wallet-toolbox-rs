@@ -246,6 +246,14 @@ impl WalletStorageWriter for Double {
     ) -> Result<StorageCreateActionResult> {
         self.inner.create_action(auth, args).await
     }
+    async fn create_action_at_door(
+        &self,
+        auth: &AuthId,
+        args: bsv_rs::wallet::CreateActionArgs,
+        door: CreateActionDoor<'_>,
+    ) -> std::result::Result<CreateActionDone, DoorRefusal> {
+        self.inner.create_action_at_door(auth, args, door).await
+    }
     async fn process_action(
         &self,
         auth: &AuthId,
