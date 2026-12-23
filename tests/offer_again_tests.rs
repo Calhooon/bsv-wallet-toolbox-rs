@@ -46,6 +46,8 @@ enum Post {
 enum Status {
     Absent,
     Held,
+    /// Arcade holds it as an orphan, and no other source knows it.
+    Orphan,
     /// An answer that says a source was not heard, and names no transaction.
     Gap,
     Fault,
@@ -93,6 +95,7 @@ fn status_answer(status: Status, txids: &[String]) -> MockResponse<GetStatusForT
             return MockResponse::Error(MockErrorKind::ServiceError, "no source".into());
         }
         Status::Held => "known",
+        Status::Orphan => "orphan",
         _ => "unknown",
     };
     MockResponse::Success(GetStatusForTxidsResult {
@@ -781,4 +784,15 @@ async fn a_payment_no_broadcaster_can_read_keeps_no_other_waiting() {
         .unwrap();
     assert_eq!(w.history(&fine).await["offers"]["posts"], 2);
     assert_eq!(w.history(&odd).await["offers"]["posts"], 2);
+}
+
+/// Arcade holds it as an orphan and no other source knows it: a payment a
+/// broadcaster took is offered again, its ancestors with it.
+#[tokio::test]
+async fn an_orphan_is_offered_again() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    w.after(60, &t[0]).await;
+    assert_eq!(w.block(Post::Orphan, Status::Orphan, &t).await, 1);
+    assert_eq!(w.words(&t[0]).await, taken());
 }

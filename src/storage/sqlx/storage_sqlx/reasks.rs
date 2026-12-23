@@ -247,7 +247,8 @@ impl StorageSqlx {
                     payment.heard(now);
                     payment.state.in_block |= detail.is_some_and(|d| d.status == "mined");
                 }
-                AliveCheck::NotAlive => {
+                // An orphan lacks its ancestors, which an offer carries.
+                AliveCheck::NotAlive | AliveCheck::Orphan => {
                     payment.state.in_block = false;
                     if payment.reask_due {
                         absent.push(req.txid.as_str());

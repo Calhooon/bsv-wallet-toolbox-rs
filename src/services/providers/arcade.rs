@@ -50,7 +50,7 @@ use std::time::Duration;
 
 use crate::services::traits::{
     BlockHeader, GetMerklePathResult, GetStatusForTxidsResult, PostBeefDelivery, PostBeefResult,
-    PostTxResultForTxid, TxStatusDetail, POST_BEEF_NOTHING_SENT,
+    PostTxResultForTxid, TxStatusDetail, POST_BEEF_NOTHING_SENT, TX_STATUS_ORPHAN,
 };
 use crate::{Error, Result};
 
@@ -1853,9 +1853,11 @@ pub(crate) fn status_detail(txid: &str, info: &ArcadeTxInfo) -> TxStatusDetail {
         // made a transaction the network never held `unproven` and its
         // change spendable: bsv-low #831, bsv-wallet-toolbox-rs #42 point
         // 2). UNKNOWN / PENDING_RETRY (no network verdict), REJECTED /
-        // DOUBLE_SPEND_ATTEMPTED, an ORPHAN word, an undefined word: no proof
+        // DOUBLE_SPEND_ATTEMPTED, an undefined word: no proof
         // is coming from here, and the transaction is not known to be in a
         // mempool.
+        // An ORPHAN word: Arcade holds it and lacks its parent.
+        ArcadeVerdict::Orphan => TxStatusDetail::new(txid, TX_STATUS_ORPHAN, None),
         _ => TxStatusDetail::new(txid, "unknown", None),
     }
 }

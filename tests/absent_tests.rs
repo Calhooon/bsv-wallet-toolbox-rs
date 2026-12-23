@@ -26,6 +26,9 @@ const BITAILS: &str = "api.bitails.io";
 const BANANABLOCKS: &str = "bananablocks.com";
 const ARCADE: &str = "arcade-v2-us-1.bsvblockchain.tech";
 
+/// Arcade's word for a transaction whose parent it lacks.
+const ORPHAN: &str = "SEEN_IN_ORPHAN_MEMPOOL";
+
 /// What the four sources answer about one transaction; `None` does not
 /// answer at all.
 struct Says {
@@ -95,6 +98,59 @@ fn cases(t: &str) -> Vec<(&'static str, Says, &'static str)> {
             "bananablocks 429",
             Says {
                 bananablocks: status(429),
+                ..clean()
+            },
+            "",
+        ),
+        (
+            "arcade holds it as an orphan",
+            Says {
+                arcade: arcade_word(t, ORPHAN),
+                ..clean()
+            },
+            "orphan",
+        ),
+        (
+            "arcade holds it as an orphan, bitails 503",
+            Says {
+                arcade: arcade_word(t, ORPHAN),
+                bitails: status(503),
+                ..clean()
+            },
+            "",
+        ),
+        (
+            "arcade holds it as an orphan, bananablocks has it",
+            Says {
+                arcade: arcade_word(t, ORPHAN),
+                bananablocks: Some(Answer::json(
+                    200,
+                    &json!({"txid": t, "block_hash": null, "block_height": null}),
+                )),
+                ..clean()
+            },
+            "known",
+        ),
+        (
+            "arcade 429",
+            Says {
+                arcade: status(429),
+                ..clean()
+            },
+            "",
+        ),
+        (
+            "whatsonchain 429",
+            Says {
+                woc: status(429),
+                ..clean()
+            },
+            "",
+        ),
+        (
+            "bitails 429",
+            Says {
+                bitails: status(429),
                 ..clean()
             },
             "",
@@ -288,7 +344,8 @@ async fn paid(taken: bool) -> (Wallet<StorageSqlx, MockWalletServices>, String) 
 }
 
 /// The ladder's word, and a forgotten payment is offered again on
-/// `unknown` alone.
+/// `unknown`, or on Arcade's orphan word beside three clean absences: an
+/// offer carries the ancestors an orphan lacks.
 #[tokio::test]
 async fn a_payment_is_offered_again_only_when_every_source_answers_that_it_is_absent() {
     let mut wrong = Vec::new();
@@ -315,7 +372,7 @@ async fn a_payment_is_offered_again_only_when_every_source_answers_that_it_is_ab
         store.synchronize_transaction_statuses().await.unwrap();
         let posted = |r: &&String| r.starts_with("POST") && r.contains(ARCADE);
         let offers = table.requests().iter().filter(posted).count();
-        if offers != usize::from(word == "unknown") {
+        if offers != usize::from(matches!(word, "unknown" | "orphan")) {
             wrong.push(format!(
                 "{name}: offered {offers} times, {:?}",
                 table.requests()
@@ -326,7 +383,7 @@ async fn a_payment_is_offered_again_only_when_every_source_answers_that_it_is_ab
 }
 
 /// The retire of a payment nobody took frees its coins on `unknown` alone;
-/// short of it the call ends nothing.
+/// short of it, an orphan included, the call ends nothing.
 #[tokio::test]
 async fn a_payment_is_retired_only_when_every_source_answers_that_it_is_absent() {
     let mut wrong = Vec::new();
@@ -354,10 +411,80 @@ async fn a_payment_is_retired_only_when_every_source_answers_that_it_is_absent()
                 "known" => "unproven",
                 _ => "sending",
             };
-            if row != expected {
+            let says_orphan = answer.contains("as an orphan: nothing retired");
+            if row != expected || says_orphan != (word == "orphan") {
                 wrong.push(format!("{name}, poisoned {poisoned}: {row}, {answer}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A source that stops inside a batch has answered for the transactions
+/// before it and for none after: twenty-one asked, of which WhatsOnChain
+/// answers its first twenty, or Bitails its first ten.
+#[tokio::test]
+async fn a_batch_cut_short_leaves_out_what_it_did_not_reach() {
+    let txids: Vec<String> = (0..21).map(|n| format!("{n:064x}")).collect();
+    let unknown = |of: &[String]| {
+        let entries: Vec<_> = of
+            .iter()
+            .map(|t| json!({ "txid": t, "error": "unknown" }))
+            .collect();
+        Answer::json(200, &json!(entries))
+    };
+    // WhatsOnChain's two chunks draw one recorded answer, so a cut is a list
+    // that ends early.
+    let whole = unknown(&txids);
+    for (name, woc, bitails_stops_at, reached) in [
+        ("none cut", whole.clone(), None, 21),
+        (
+            "whatsonchain's list ends early",
+            unknown(&txids[..20]),
+            None,
+            20,
+        ),
+        (
+            "bitails 429 inside the batch",
+            whole.clone(),
+            Some((10, 429)),
+            10,
+        ),
+        ("bitails 503 inside the batch", whole, Some((10, 503)), 10),
+    ] {
+        let table = LoopbackTable::new();
+        let base = format!("cut-{reached}-{bitails_stops_at:?}")
+            .replace(|c: char| !c.is_alphanumeric(), "");
+        table.on("GET", ARCADE, "/tx/*", Answer::status(404, ""));
+        table.on("POST", WOC, "/v1/bsv/main/txs/status", woc);
+        if let Some((at, code)) = bitails_stops_at {
+            let path = format!("/tx/{}", txids[at]);
+            table.on("GET", BITAILS, &path, Answer::status(code, ""));
+        }
+        table.on("GET", BITAILS, "/tx/*", Answer::status(404, ""));
+        table.on(
+            "GET",
+            BANANABLOCKS,
+            &format!("/{base}/tx/*"),
+            Answer::status(404, ""),
+        );
+        let options = ServicesOptions::mainnet()
+            .with_woc_api_key(&base)
+            .with_bitails_api_key(&base)
+            .with_bananablocks_base(format!("https://{BANANABLOCKS}/{base}"));
+        let services = table.building(|| Services::with_options(Chain::Main, options).unwrap());
+        let answer = services.get_status_for_txids(&txids, false).await.unwrap();
+        let absent: Vec<&String> = answer
+            .results
+            .iter()
+            .inspect(|d| assert_eq!(d.status, "unknown", "{name}"))
+            .map(|d| &d.txid)
+            .collect();
+        assert_eq!(
+            absent,
+            txids[..reached].iter().collect::<Vec<_>>(),
+            "{name}"
+        );
+        assert_eq!(answer.error.is_some(), reached < 21, "{name}: {answer:?}");
+    }
 }

@@ -27,6 +27,7 @@ use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 
 use super::StorageSqlx;
+use crate::services::traits::TX_STATUS_ORPHAN;
 use crate::services::PostBeefResult;
 #[cfg(test)]
 use crate::storage::broadcast::classify_broadcast_results;
@@ -1336,21 +1337,32 @@ pub(crate) enum AliveCheck {
     Alive,
     /// Every source answered that it does not know it.
     NotAlive,
+    /// Every source answered, and a node holds it as an orphan: its parent
+    /// is missing. Held, so nothing is retired or ended on it; not on the
+    /// network, so nothing is raised. An offer may still be made: it brings
+    /// the parent.
+    Orphan,
     /// A source could not look and none holds it, or the call erred: no
     /// answer. Nothing is retired, failed or released on it; the next pass
     /// asks again.
     CouldNotLook,
 }
 
-/// The refusal of a retire whose alive check could not look (not every
-/// status source answered, or the call erred): nothing was retired.
-pub(crate) fn could_not_look(txid: &str) -> crate::Error {
-    crate::Error::ServiceError(format!(
-        "not every status source answered for {txid}: nothing retired, ask again"
-    ))
-}
-
 impl AliveCheck {
+    /// The refusal of a retire on this answer: not every status source
+    /// answered (or the call erred), or a node holds it as an orphan.
+    /// Nothing was retired.
+    pub(crate) fn refuse_unless_answered(self, txid: &str) -> Result<()> {
+        let why = match self {
+            Self::Alive | Self::NotAlive => return Ok(()),
+            Self::Orphan => format!("a status source holds {txid} as an orphan"),
+            Self::CouldNotLook => format!("not every status source answered for {txid}"),
+        };
+        Err(crate::Error::ServiceError(format!(
+            "{why}: nothing retired, ask again"
+        )))
+    }
+
     /// What `answer` says of `txid`: the one place that decides a
     /// transaction is absent, read by the check made at each block and by
     /// every alive check.
@@ -1383,6 +1395,7 @@ impl AliveCheck {
         match detail.map(|d| d.status.as_str()) {
             Some("known" | "mined") => Self::Alive,
             Some("unknown") if answer.status == "success" => Self::NotAlive,
+            Some(TX_STATUS_ORPHAN) if answer.status == "success" => Self::Orphan,
             _ => Self::CouldNotLook,
         }
     }
@@ -1433,6 +1446,10 @@ pub(super) async fn reconcile_tx_status_via_services(
         AliveCheck::NotAlive => tracing::debug!(
             txid = %txid,
             "Reconciliation: tx not found in mempool or chain"
+        ),
+        AliveCheck::Orphan => tracing::debug!(
+            txid = %txid,
+            "Reconciliation: a node holds the tx as an orphan; not in a mempool or the chain"
         ),
         AliveCheck::CouldNotLook => tracing::warn!(
             txid = %txid,

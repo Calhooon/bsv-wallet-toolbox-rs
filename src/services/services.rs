@@ -34,7 +34,7 @@ use crate::services::{
         BlockHeader, BoundSpender, BsvExchangeRate, FiatCurrency, FiatExchangeRates, GetBeefResult,
         GetMerklePathResult, GetRawTxResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
         GetUtxoStatusResult, NLockTimeInput, PostBeefResult, ServicesCallHistory, TxStatusDetail,
-        UnspentPages, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices,
+        UnspentPages, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices, TX_STATUS_ORPHAN,
     },
     ServicesOptions,
 };
@@ -559,8 +559,9 @@ struct StatusWords {
 impl StatusWords {
     fn rank(status: &str) -> u8 {
         match status {
-            "mined" => 2,
-            "known" => 1,
+            "mined" => 3,
+            "known" => 2,
+            TX_STATUS_ORPHAN => 1,
             _ => 0,
         }
     }
@@ -571,28 +572,32 @@ impl StatusWords {
 
     /// Take one provider's answer in.
     fn hear(&mut self, answer: Vec<TxStatusDetail>) {
-        let mut said_absent = HashSet::new();
+        let mut counted = HashSet::new();
         for detail in answer {
-            let absent = detail.status == "unknown" && said_absent.insert(detail.txid.clone());
-            let (held, absences) = self
+            let not_on_network = matches!(detail.status.as_str(), "unknown" | TX_STATUS_ORPHAN)
+                && counted.insert(detail.txid.clone());
+            let (held, answers) = self
                 .at
                 .entry(detail.txid.clone())
                 .or_insert_with(|| (detail.clone(), 0));
-            *absences += usize::from(absent);
+            *answers += usize::from(not_on_network);
             if Self::rank(&detail.status) > Self::rank(&held.status) {
                 *held = detail;
             }
         }
     }
 
-    /// The words that stand, in the order asked: a `mined` or a `known`,
-    /// and an `unknown` that all `providers` answered. Any other txid is
-    /// left out: somebody could not look.
+    /// The words that stand, in the order asked: a `mined` or a `known`, and
+    /// where all `providers` answered that the network does not hold it, an
+    /// orphan's word before an `unknown`. Any other txid is left out:
+    /// somebody could not look.
     fn settle(mut self, txids: &[String], providers: usize) -> Vec<TxStatusDetail> {
         txids
             .iter()
             .filter_map(|txid| self.at.remove(txid))
-            .filter(|(d, absences)| Self::rank(&d.status) > 0 || *absences == providers)
+            .filter(|(d, answers)| {
+                matches!(d.status.as_str(), "mined" | "known") || *answers == providers
+            })
             .map(|(d, _)| d)
             .collect()
     }
@@ -3723,6 +3728,7 @@ mod tests {
             (statuses::PENDING_RETRY, None),
             (statuses::SEEN_ON_NETWORK, Some("known")),
             (statuses::SEEN_MULTIPLE_NODES, Some("known")),
+            ("SEEN_IN_ORPHAN_MEMPOOL", Some(TX_STATUS_ORPHAN)),
             (statuses::REJECTED, Some("unknown")),
             (statuses::DOUBLE_SPEND_ATTEMPTED, Some("unknown")),
         ];

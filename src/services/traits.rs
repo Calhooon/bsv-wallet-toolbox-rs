@@ -198,8 +198,9 @@ pub trait WalletServices: Send + Sync {
     ///
     /// `unknown` is an absence, which a caller may act on (it frees the
     /// coins of a payment): answer it only where every source asked said it
-    /// does not know the transaction. Where one could not look, leave the
-    /// txid out of `results` and say so in `error`.
+    /// does not know the transaction. Where all answered and one holds it as
+    /// an orphan, answer `orphan`. Where one could not look, leave the txid
+    /// out of `results` and say so in `error`.
     ///
     /// # Arguments
     /// * `txids` - List of transaction IDs to check
@@ -1259,6 +1260,13 @@ pub struct GetStatusForTxidsResult {
     pub results: Vec<TxStatusDetail>,
 }
 
+/// The status of a transaction a node holds as an orphan, its parent
+/// missing, while no source has it in a mempool or a block. It is neither
+/// absent (never end or retire a payment on it) nor held by the network
+/// (never spend its outputs on it); an offer with its ancestors is what it
+/// lacks.
+pub(crate) const TX_STATUS_ORPHAN: &str = "orphan";
+
 /// Status detail for a single transaction.
 ///
 /// `merkle_path` / `block_height` / `block_hash` are populated only by a
@@ -1272,7 +1280,8 @@ pub struct TxStatusDetail {
     /// Transaction ID.
     pub txid: String,
 
-    /// Status: "unknown", "known", "mined".
+    /// Status: "unknown", "known", "mined", or "orphan" (a node holds it and
+    /// lacks its parent; no source has it in a mempool or a block).
     pub status: String,
 
     /// Confirmation depth (if mined).
