@@ -274,14 +274,18 @@ fn same_chain(a: &str, b: &str) -> bool {
     canonical(a) == canonical(b)
 }
 
-/// A row or a filter that names the caller's user by the caller's number
-/// names it by the active's.
-fn renumber(user_id: &mut i64, caller: &AuthId, on_active: &AuthId) {
-    if let (Some(from), Some(to)) = (caller.user_id, on_active.user_id) {
-        if *user_id == from {
-            *user_id = to;
-        }
+/// A row that names the caller's user by the number the caller holds for it
+/// names it by the active's (a caller that holds none, by the active's
+/// already); one that names another user is refused, in the store's words.
+fn renumber(what: &str, user_id: &mut i64, caller: &AuthId, on_active: &AuthId) -> Result<()> {
+    let to = on_active.user_id.ok_or(Error::AuthenticationRequired)?;
+    if *user_id != caller.user_id.unwrap_or(to) {
+        return Err(Error::AccessDenied(format!(
+            "{what} user_id does not match auth"
+        )));
     }
+    *user_id = to;
+    Ok(())
 }
 
 async fn drain_sync_chunks(
@@ -790,28 +794,27 @@ impl WalletStorageManager {
         ))
     }
 
-    /// The caller's auth as `active` numbers its user. A caller (a `Wallet`)
-    /// holds the user id of the store that was active when it was built, and
-    /// stores number their users independently: under that id a call after a
-    /// `set_active` would act for another user of the new active. The
-    /// reference's manager hands its writer its own auth for the same reason.
-    /// The auth of another identity goes as it came.
-    async fn auth_on(&self, active: &Arc<dyn MonitorStorage>, auth: &AuthId) -> AuthId {
-        let mut auth = auth.clone();
-        if auth.user_id.is_none() {
-            return auth;
-        }
-        let stores = self.stores.read().await;
-        if auth.identity_key == self.auth_id.read().await.identity_key {
-            let user = stores
-                .iter()
-                .find(|s| Arc::ptr_eq(&s.storage, active))
-                .and_then(|s| s.user.as_ref());
-            if let Some(user) = user {
-                auth.user_id = Some(user.user_id);
-            }
-        }
-        auth
+    /// The caller's auth as `active` numbers its user. The manager acts for
+    /// its own identity alone, as the reference's hands its writer its own
+    /// auth: another's is refused. The number is the one the active holds
+    /// for that identity, never the caller's: stores number their users
+    /// independently, and a caller (a `Wallet`) keeps the number of the
+    /// store it was built on.
+    async fn auth_on(&self, active: &Arc<dyn MonitorStorage>, auth: &AuthId) -> Result<AuthId> {
+        self.check_identity(&auth.identity_key).await?;
+        let user_id = self
+            .stores
+            .read()
+            .await
+            .iter()
+            .find(|s| Arc::ptr_eq(&s.storage, active))
+            .and_then(|s| s.user.as_ref())
+            .map(|user| user.user_id)
+            .ok_or(Error::StorageNotAvailable)?;
+        Ok(AuthId {
+            user_id: Some(user_id),
+            ..auth.clone()
+        })
     }
 
     /// Acquires a lock from the specified queue with a timeout.
@@ -1047,10 +1050,11 @@ impl WalletStorageManager {
             .collect()
     }
 
-    /// The manager's sync entries serve its own identity alone, as the
-    /// reference's StorageSyncReader and syncToWriter refuse another
-    /// identity: every entry that takes an identity calls this before anything else.
-    async fn check_sync_identity(&self, identity_key: &str) -> Result<()> {
+    /// The manager serves its own identity alone, as the reference's
+    /// StorageSyncReader and syncToWriter refuse another: every sync entry
+    /// that takes an identity calls this before anything else, and every
+    /// call that carries an auth by `auth_on`.
+    async fn check_identity(&self, identity_key: &str) -> Result<()> {
         if identity_key != self.auth_id.read().await.identity_key {
             return Err(Error::AccessDenied("Identity key mismatch".to_string()));
         }
@@ -1070,7 +1074,7 @@ impl WalletStorageManager {
         identity_key: &str,
         reader: Arc<dyn MonitorStorage>,
     ) -> Result<SyncResult> {
-        self.check_sync_identity(identity_key).await?;
+        self.check_identity(identity_key).await?;
         self.get_auth(false).await?;
 
         let reader_settings = reader.make_available().await?;
@@ -1175,7 +1179,7 @@ impl WalletStorageManager {
         writer: Arc<dyn MonitorStorage>,
         backups_only: bool,
     ) -> Result<Option<SyncResult>> {
-        self.check_sync_identity(identity_key).await?;
+        self.check_identity(identity_key).await?;
         let writer_settings = writer.make_available().await?;
 
         self.run_as_sync(|active| async move {
@@ -1521,10 +1525,8 @@ impl WalletStorageReader for WalletStorageManager {
         mut args: FindCertificatesArgs,
     ) -> Result<Vec<TableCertificate>> {
         self.run_as_reader(|active| async move {
-            let on_active = self.auth_on(&active, auth).await;
-            if let Some(id) = args.user_id.as_mut() {
-                renumber(id, auth, &on_active);
-            }
+            let on_active = self.auth_on(&active, auth).await?;
+            args.user_id = args.user_id.and(on_active.user_id);
             active.find_certificates(&on_active, args).await
         })
         .await
@@ -1536,10 +1538,8 @@ impl WalletStorageReader for WalletStorageManager {
         mut args: FindOutputBasketsArgs,
     ) -> Result<Vec<TableOutputBasket>> {
         self.run_as_reader(|active| async move {
-            let on_active = self.auth_on(&active, auth).await;
-            if let Some(id) = args.user_id.as_mut() {
-                renumber(id, auth, &on_active);
-            }
+            let on_active = self.auth_on(&active, auth).await?;
+            args.user_id = args.user_id.and(on_active.user_id);
             active.find_output_baskets(&on_active, args).await
         })
         .await
@@ -1551,10 +1551,8 @@ impl WalletStorageReader for WalletStorageManager {
         mut args: FindOutputsArgs,
     ) -> Result<Vec<TableOutput>> {
         self.run_as_reader(|active| async move {
-            let on_active = self.auth_on(&active, auth).await;
-            if let Some(id) = args.user_id.as_mut() {
-                renumber(id, auth, &on_active);
-            }
+            let on_active = self.auth_on(&active, auth).await?;
+            args.user_id = args.user_id.and(on_active.user_id);
             active.find_outputs(&on_active, args).await
         })
         .await
@@ -1579,7 +1577,7 @@ impl WalletStorageReader for WalletStorageManager {
         args: ListActionsArgs,
     ) -> Result<ListActionsResult> {
         self.run_as_reader(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active.list_actions(auth, args).await
         })
         .await
@@ -1591,7 +1589,7 @@ impl WalletStorageReader for WalletStorageManager {
         args: ListCertificatesArgs,
     ) -> Result<ListCertificatesResult> {
         self.run_as_reader(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active.list_certificates(auth, args).await
         })
         .await
@@ -1603,7 +1601,7 @@ impl WalletStorageReader for WalletStorageManager {
         args: ListOutputsArgs,
     ) -> Result<ListOutputsResult> {
         self.run_as_reader(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active.list_outputs(auth, args).await
         })
         .await
@@ -1654,7 +1652,7 @@ impl WalletStorageWriter for WalletStorageManager {
         args: AbortActionArgs,
     ) -> Result<AbortActionResult> {
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active.abort_action(auth, args).await
         })
         .await
@@ -1666,7 +1664,7 @@ impl WalletStorageWriter for WalletStorageManager {
         args: CreateActionArgs,
     ) -> Result<StorageCreateActionResult> {
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active.create_action(auth, args).await
         })
         .await
@@ -1680,7 +1678,7 @@ impl WalletStorageWriter for WalletStorageManager {
     ) -> std::result::Result<crate::storage::CreateActionDone, crate::storage::DoorRefusal> {
         // The active storage's own door (one transaction on the SQL storage).
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             Ok(active.create_action_at_door(auth, args, door).await)
         })
         .await?
@@ -1692,7 +1690,7 @@ impl WalletStorageWriter for WalletStorageManager {
         args: StorageProcessActionArgs,
     ) -> Result<StorageProcessActionResults> {
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active.process_action(auth, args).await
         })
         .await
@@ -1704,7 +1702,7 @@ impl WalletStorageWriter for WalletStorageManager {
         args: InternalizeActionArgs,
     ) -> Result<StorageInternalizeActionResult> {
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active.internalize_action(auth, args).await
         })
         .await
@@ -1724,8 +1722,8 @@ impl WalletStorageWriter for WalletStorageManager {
         mut certificate: TableCertificate,
     ) -> Result<i64> {
         self.run_as_writer(|active| async move {
-            let on_active = self.auth_on(&active, auth).await;
-            renumber(&mut certificate.user_id, auth, &on_active);
+            let on_active = self.auth_on(&active, auth).await?;
+            renumber("Certificate", &mut certificate.user_id, auth, &on_active)?;
             active.insert_certificate(&on_active, certificate).await
         })
         .await
@@ -1737,8 +1735,8 @@ impl WalletStorageWriter for WalletStorageManager {
         mut field: TableCertificateField,
     ) -> Result<i64> {
         self.run_as_writer(|active| async move {
-            let on_active = self.auth_on(&active, auth).await;
-            renumber(&mut field.user_id, auth, &on_active);
+            let on_active = self.auth_on(&active, auth).await?;
+            renumber("Certificate field", &mut field.user_id, auth, &on_active)?;
             active.insert_certificate_field(&on_active, field).await
         })
         .await
@@ -1751,10 +1749,10 @@ impl WalletStorageWriter for WalletStorageManager {
         mut fields: Vec<TableCertificateField>,
     ) -> Result<i64> {
         self.run_as_writer(|active| async move {
-            let on_active = self.auth_on(&active, auth).await;
-            renumber(&mut certificate.user_id, auth, &on_active);
+            let on_active = self.auth_on(&active, auth).await?;
+            renumber("Certificate", &mut certificate.user_id, auth, &on_active)?;
             for field in &mut fields {
-                renumber(&mut field.user_id, auth, &on_active);
+                renumber("Certificate field", &mut field.user_id, auth, &on_active)?;
             }
             active
                 .insert_certificate_with_fields(&on_active, certificate, fields)
@@ -1769,7 +1767,7 @@ impl WalletStorageWriter for WalletStorageManager {
         args: RelinquishCertificateArgs,
     ) -> Result<i64> {
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active.relinquish_certificate(auth, args).await
         })
         .await
@@ -1777,7 +1775,7 @@ impl WalletStorageWriter for WalletStorageManager {
 
     async fn relinquish_output(&self, auth: &AuthId, args: RelinquishOutputArgs) -> Result<i64> {
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active.relinquish_output(auth, args).await
         })
         .await
@@ -1828,7 +1826,7 @@ impl WalletStorageWriter for WalletStorageManager {
         aged_limit: DateTime<Utc>,
     ) -> Result<ReviewStatusResult> {
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             WalletStorageWriter::review_status(active.as_ref(), auth, aged_limit).await
         })
         .await
@@ -1836,7 +1834,7 @@ impl WalletStorageWriter for WalletStorageManager {
 
     async fn purge_data(&self, auth: &AuthId, params: PurgeParams) -> Result<PurgeResults> {
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             WalletStorageWriter::purge_data(active.as_ref(), auth, params).await
         })
         .await
@@ -1865,9 +1863,9 @@ impl WalletStorageSync for WalletStorageManager {
         storage_identity_key: &str,
         storage_name: &str,
     ) -> Result<(TableSyncState, bool)> {
-        self.check_sync_identity(&auth.identity_key).await?;
+        self.check_identity(&auth.identity_key).await?;
         self.run_as_sync(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active
                 .find_or_insert_sync_state(auth, storage_identity_key, storage_name)
                 .await
@@ -1880,9 +1878,9 @@ impl WalletStorageSync for WalletStorageManager {
         auth: &AuthId,
         new_active_storage_identity_key: &str,
     ) -> Result<i64> {
-        self.check_sync_identity(&auth.identity_key).await?;
+        self.check_identity(&auth.identity_key).await?;
         self.run_as_sync(|active| async move {
-            let auth = &self.auth_on(&active, auth).await;
+            let auth = &self.auth_on(&active, auth).await?;
             active
                 .set_active(auth, new_active_storage_identity_key)
                 .await
@@ -1891,7 +1889,7 @@ impl WalletStorageSync for WalletStorageManager {
     }
 
     async fn get_sync_chunk(&self, args: RequestSyncChunkArgs) -> Result<SyncChunk> {
-        self.check_sync_identity(&args.identity_key).await?;
+        self.check_identity(&args.identity_key).await?;
         self.run_as_sync(|active| async move { active.get_sync_chunk(args).await })
             .await
     }
@@ -1901,7 +1899,7 @@ impl WalletStorageSync for WalletStorageManager {
         args: RequestSyncChunkArgs,
         chunk: SyncChunk,
     ) -> Result<ProcessSyncChunkResult> {
-        self.check_sync_identity(&args.identity_key).await?;
+        self.check_identity(&args.identity_key).await?;
         self.run_as_sync(|active| async move { active.process_sync_chunk(args, chunk).await })
             .await
     }
