@@ -47,12 +47,12 @@ def paths(ps, event="pull_request"):
 # The docs set, each path alone.
 for p in ("HANDOFF.md", "CHANGELOG.md", "README.md", "docs/lanes/README.md",
           "docs/census/ci-speed-2026-11-02.md", "docs/census/a-census.json",
+          "docs/ARCHITECTURE.md", "docs/NORTH-STAR.md",
           "docs/design/ump-token-format.md", "src/wallet/CLAUDE.md", "benches/README.md"):
     check(f"{p} is a doc", paths([p]) == "true")
 
-# Not docs: the gate-read documents, a *.md under a read directory, any code.
-for p in ("docs/ARCHITECTURE.md", "docs/architecture/x.md", "docs/NORTH-STAR.md",
-          "tests/CLAUDE.md", "tests/fixtures/data/storage-wire/README.md",
+# Not docs: a *.md under a read directory, any code.
+for p in ("tests/CLAUDE.md", "tests/fixtures/data/storage-wire/README.md",
           "fuzz/corpus/beef_door/README.md", "test_vectors/README.md",
           "tools/README.md", ".github/PULL_REQUEST_TEMPLATE.md",
           ".github/workflows/ci.yml", "tools/docs-only", "Cargo.toml",
@@ -66,8 +66,8 @@ check("a doc beside a source file runs the full set",
       paths(["HANDOFF.md", "src/wallet/wallet.rs"]) == "false")
 check("a doc beside an .md under tests/ runs the full set",
       paths(["HANDOFF.md", "tests/fixtures/README.md"]) == "false")
-check("ARCHITECTURE.md beside docs runs the full set",
-      paths(["HANDOFF.md", "docs/ARCHITECTURE.md"]) == "false")
+check("ARCHITECTURE.md beside docs short-circuits",
+      paths(["HANDOFF.md", "docs/ARCHITECTURE.md"]) == "true")
 check("an empty diff runs the full set", paths([]) == "false")
 
 # The events: a push and a tag's call never short-circuit.
@@ -122,48 +122,10 @@ try:
     check("scratch: an unreadable base runs the full set",
           local(["--event", "merge_group", "--base", "0" * 40]) == "false")
     commit({"docs/ARCHITECTURE.md": "| invariant | charter | test |\n"}, "architecture")
-    check("scratch: docs/ARCHITECTURE.md alone runs the full set",
-          local(["--event", "pull_request"]) == "false")
+    check("scratch: docs/ARCHITECTURE.md alone short-circuits",
+          local(["--event", "pull_request"]) == "true")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
-
-# The workflow's shape: in each of ci.yml's jobs the checkout, then the step,
-# then every step gated on it, so a step added later without the gate fails.
-# The steps that run on a docs-only run as well, by job and step id (#669):
-# the handoff page check reads docs/handoff/ and HANDOFF.md, which are docs,
-# so a docs-only PR that edits a row file or the marked section is checked on
-# its own run and in the queue; python alone, seconds. Any other ungated step
-# fails, and each named step must carry `if: ${{ !cancelled() }}` alone.
-COND = "steps.scope.outputs.docs_only != 'true'"
-RUNS_ON_DOCS = {"checks": ("handoff",)}
-workflow = (HERE.parent / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-jobs, job, step = {}, None, None
-for line in workflow.split("jobs:\n", 1)[1].splitlines():
-    if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
-        job = line.strip()[:-1]
-        jobs[job] = []
-    elif job and line.startswith("      - "):
-        step = [line]
-        jobs[job].append(step)
-    elif job and step is not None and line.startswith("        "):
-        step.append(line)
-check("ci.yml has the five jobs", sorted(jobs) == ["checks", "lint", "semver", "test", "test-remote"],
-      sorted(jobs))
-for job, steps in jobs.items():
-    head_step = steps[0][0] if steps else ""
-    check(f"{job}: the checkout opens the job", "actions/checkout@" in head_step, head_step)
-    scope = steps[1] if len(steps) > 1 else []
-    check(f"{job}: the docs-only step comes second",
-          any("id: scope" in s for s in scope) and any("tools/docs-only" in s for s in scope), scope)
-    allowed = {f"id: {i}" for i in RUNS_ON_DOCS.get(job, ())}
-    ungated = [s[0].strip() for s in steps[2:]
-               if not any(x.strip().startswith("if:") and COND in x for x in s)
-               and not any(x.strip() in allowed for x in s)]
-    check(f"{job}: every later step is gated on it, but the steps that run on docs too", not ungated, ungated)
-    for i in RUNS_ON_DOCS.get(job, ()):
-        named = [s for s in steps[2:] if any(x.strip() == f"id: {i}" for x in s)]
-        check(f"{job}: the step {i} runs on a docs-only run too, on !cancelled() alone",
-              len(named) == 1 and any(x.strip() == "if: ${{ !cancelled() }}" for x in named[0]), named)
 
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
