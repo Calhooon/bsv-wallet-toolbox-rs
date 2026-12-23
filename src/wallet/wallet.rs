@@ -345,7 +345,8 @@ pub struct StoredCertificateReverification {
 #[derive(Debug, Clone)]
 pub struct WalletOptions {
     /// Optional host script verifier (ts-stack `Wallet.ts:308`). This wallet
-    /// delegates script judgement to storage and has no in-process reader of
+    /// delegates script judgement to a local store and runs the interpreter
+    /// itself on a payment received over a remote one; it does not read
     /// this field. Configure `StorageSqlxOptions::script_verifier` on the store.
     pub script_verifier: Option<Arc<dyn crate::SpendVerifier>>,
 
@@ -2769,6 +2770,22 @@ where
                     }
                 }
             }
+        }
+
+        // The received BEEF is checked once, in this process: at the
+        // storage's own door where it says so (a local store, or a manager
+        // whose active store is one), else here with the services' chain
+        // tracker, before storage is called (the reference's wallet
+        // `validateAtomicBeef`). One function, one set of answers.
+        if !self.storage.checks_received_beef_in_process().await {
+            crate::storage::beef_verification::check_received_beef(
+                &args.tx,
+                None,
+                Some(&*self.services),
+                self.chain.as_str(),
+                None,
+            )
+            .await?;
         }
 
         let auth = self.auth();

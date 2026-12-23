@@ -792,7 +792,7 @@ The `Wallet` implements all 28 methods from `WalletInterface`:
 | `sign_action` | Sign previously created transaction from pending cache |
 | `abort_action` | Cancel transaction in progress |
 | `list_actions` | List transactions matching labels |
-| `internalize_action` | Import external transaction into wallet (validates BRC-29 derivation params) |
+| `internalize_action` | Import external transaction into wallet (validates BRC-29 derivation params; checks the received BEEF itself, with the services' chain tracker, unless the storage's `checks_received_beef_in_process` is true) |
 
 ### Output Operations (delegated to storage)
 

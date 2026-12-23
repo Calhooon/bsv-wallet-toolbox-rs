@@ -1245,6 +1245,20 @@ impl WalletStorageProvider for WalletStorageManager {
         false // Manager is not a direct storage provider
     }
 
+    /// The active store's answer, since its `internalize_action` is the one
+    /// called; false with no active store chosen yet (the wallet checks).
+    async fn checks_received_beef_in_process(&self) -> bool {
+        let active = {
+            let stores = self.stores.read().await;
+            let active = *self.active_index.read().await;
+            active.and_then(|idx| stores.get(idx).map(|store| store.storage.clone()))
+        };
+        match active {
+            Some(store) => store.checks_received_beef_in_process().await,
+            None => false,
+        }
+    }
+
     fn storage_identity_key(&self) -> String {
         // This is sync - use get_active_store() for async access
         unimplemented!("Use async get_active_store() method instead")

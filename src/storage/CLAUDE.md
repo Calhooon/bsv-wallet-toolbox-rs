@@ -10,6 +10,7 @@ This module provides the storage layer for the wallet toolbox, defining traits f
 | File | Purpose |
 |------|---------|
 | `mod.rs` | Module root; exports traits and conditionally compiles storage backends |
+| `beef_verification.rs` | BEEF verification; `beef_verification/received.rs` is the one check of a received BEEF both `internalizeAction` doors call |
 | `traits.rs` | Core trait definitions, associated types, and `TrxToken` (921 lines) |
 
 ## Submodules
@@ -98,6 +99,7 @@ Full provider interface (extends `WalletStorageSync`):
 | `is_storage_provider()` | Always returns `true` |
 | `storage_identity_key()` | Get storage's identity key |
 | `storage_name()` | Get storage's display name |
+| `checks_received_beef_in_process()` | Whether this storage's own `internalize_action` checks a received BEEF in the wallet's process (default false: the wallet checks it first; `StorageSqlx` true; `WalletStorageManager` answers for its active store) |
 | `set_services()` | Set `WalletServices` instance (required before blockchain operations) |
 
 ### MonitorStorage

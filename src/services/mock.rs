@@ -131,9 +131,11 @@ pub struct MockCallRecord {
 // Mock Chain Tracker
 // =============================================================================
 
-/// A mock ChainTracker that returns configurable height and always validates roots.
+/// A mock ChainTracker that returns configurable height and answers
+/// `roots_valid` for every root (true unless the builder sets it).
 struct MockChainTracker {
     height: u32,
+    roots_valid: bool,
 }
 
 #[async_trait]
@@ -143,7 +145,7 @@ impl ChainTracker for MockChainTracker {
         _root: &str,
         _height: u32,
     ) -> std::result::Result<bool, ChainTrackerError> {
-        Ok(true)
+        Ok(self.roots_valid)
     }
 
     async fn current_height(&self) -> std::result::Result<u32, ChainTrackerError> {
@@ -367,6 +369,7 @@ impl Default for MockWalletServices {
 /// Builder for constructing `MockWalletServices` with configurable responses.
 pub struct MockWalletServicesBuilder {
     height: u32,
+    roots_valid: bool,
     post_beef_response: MockResponse<Vec<PostBeefResult>>,
     get_raw_tx_response: MockResponse<GetRawTxResult>,
     get_merkle_path_response: MockResponse<GetMerklePathResult>,
@@ -384,6 +387,7 @@ impl Default for MockWalletServicesBuilder {
     fn default() -> Self {
         Self {
             height: 880_000,
+            roots_valid: true,
             post_beef_response: MockResponse::Success(vec![PostBeefResult {
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
@@ -604,11 +608,18 @@ impl MockWalletServicesBuilder {
         self
     }
 
+    /// The chain tracker's answer for every root (default true).
+    pub fn roots_valid(mut self, valid: bool) -> Self {
+        self.roots_valid = valid;
+        self
+    }
+
     /// Build the MockWalletServices.
     pub fn build(self) -> MockWalletServices {
         MockWalletServices {
             chain_tracker: MockChainTracker {
                 height: self.height,
+                roots_valid: self.roots_valid,
             },
             height: self.height,
             post_beef_response: Mutex::new(self.post_beef_response),
