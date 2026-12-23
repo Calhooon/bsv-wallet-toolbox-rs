@@ -27,8 +27,9 @@ use super::{
 /// 4. the `proven_txs` row is deleted.
 /// 5. the wallet's own `failed` outgoing row of the txid is read by its
 ///    state (`refuted_recovery`): released on no evidence, it is recovered
-///    as a take recovers it; an input still locked, it stays ended with
-///    every free input marked again and the request at `invalid` unless a
+///    as a take recovers it; an input still locked, or spent by another
+///    action that is not `failed`, it stays ended with every free input of
+///    its user's marked again and the request at `invalid` unless a
 ///    live row needs it asking; evidence on record, not recovered, the
 ///    request `invalid`.
 ///

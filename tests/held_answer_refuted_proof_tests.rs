@@ -10,10 +10,10 @@
 //!
 //! - released (with the abort's mark or with none): recovered by the one
 //!   recovery: the row `unproven`, each free input marked spent by it
-//!   again, an input another action spent meanwhile left with that action,
-//!   its own outputs opened, the cause `recoveredOnRefutedProof` on the
+//!   again, its own outputs opened, the cause `recoveredOnRefutedProof` on the
 //!   request's history, the request `unmined`;
-//! - an input still locked by it (all of them, or some): it stays ended,
+//! - an input still locked by it (all of them, or some), or spent
+//!   meanwhile by another action that is not `failed`: it stays ended,
 //!   every free input of it marked spent by it again, the request at the
 //!   ended row's word (`invalid`) unless a live row of the txid needs it
 //!   asking;
@@ -208,10 +208,13 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
                 && recovered
         }
         Cause::AbortSpentByOther => {
-            got.row.as_deref() == Some("unproven")
-                && got.request.as_deref() == Some("unmined")
+            let word = if other_live { "unmined" } else { "invalid" };
+            got.row.as_deref() == Some("failed")
+                && got.request.as_deref() == Some(word)
                 && got.inputs == pairs((false, "other"), (false, "own"))
-                && recovered
+                && got.own_output_spendable == Some(false)
+                && got.balance == 0
+                && !recovered
         }
         Cause::Mixed | Cause::Refusal => {
             let word = if other_live { "unmined" } else { "invalid" };
