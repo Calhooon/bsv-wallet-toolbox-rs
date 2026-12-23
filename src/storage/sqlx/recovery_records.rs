@@ -100,19 +100,41 @@ pub(crate) async fn record_inputs_on(
 /// are about to be given to a broadcaster: on every row the wallet has of
 /// each, in a write that commits before the post. A cut between the two
 /// leaves a "yes" whose post did not happen. A txid the wallet has no row of
-/// is left out.
+/// is left out, and so is one the store holds a checked proof of: the proof
+/// says it (`recovery_reads::action_fact`).
 pub(crate) async fn record_posted_on(conn: &mut SqliteConnection, txids: &[String]) -> Result<()> {
+    write_posted_on(conn, txids, "NOT").await
+}
+
+/// The checked proof of `txid` is about to be taken away, or changed for one
+/// not checked: the "yes" it gave is written on the wallet's rows, in the same
+/// write and ahead of it. Nothing where the proof held is not a checked one.
+pub(crate) async fn record_posted_of_proof_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<()> {
+    write_posted_on(conn, &[txid.to_ascii_lowercase()], "").await
+}
+
+/// Write `posted` on the rows of `txids` that have a checked proof, or
+/// (`negated`, a `NOT`) that have none.
+async fn write_posted_on(
+    conn: &mut SqliteConnection,
+    txids: &[String],
+    negated: &str,
+) -> Result<()> {
     if txids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
+    let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO action_records (transaction_id, txid, posted) \
          SELECT t.transaction_id, lower(t.txid), 1 FROM json_each(?) carried \
          CROSS JOIN transactions t ON t.txid IN (carried.value, upper(carried.value)) \
-         WHERE true \
+         WHERE {negated} {proven} \
          ON CONFLICT(transaction_id) DO UPDATE SET txid = excluded.txid, posted = 1 \
-         WHERE posted IS NOT 1 OR txid IS NOT excluded.txid",
-    )
+         WHERE posted IS NOT 1 OR txid IS NOT excluded.txid"
+    )))
     .bind(serde_json::to_string(txids)?)
     .execute(conn)
     .await?;

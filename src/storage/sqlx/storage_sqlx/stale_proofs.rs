@@ -3,7 +3,9 @@ use super::{
     WalletStorageReader,
 };
 use crate::storage::entities::ProvenTxReqStatus as Word;
-use crate::storage::sqlx::recovery_records::{carried_whole, record_posted_on};
+use crate::storage::sqlx::recovery_records::{
+    carried_whole, record_posted_of_proof_on, record_posted_on,
+};
 use crate::storage::sqlx::request_words;
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
@@ -184,12 +186,14 @@ async fn remove_request_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Res
 
 /// Forget the mined memory of `txid` (the one sanctioned downgrade), then
 /// delete its proof row, whose links are cleared, and its root-check record.
-/// Returns how many memory rows were forgotten.
+/// What the proof said of a post is recorded first. Returns how many memory
+/// rows were forgotten.
 async fn remove_proof_row_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     proven_tx_id: i64,
 ) -> Result<u64> {
+    record_posted_of_proof_on(&mut *conn, txid).await?;
     let forgotten = super::broadcast_seen::forget_mined_on(&mut *conn, txid).await?;
     sqlx::query("DELETE FROM proven_txs WHERE proven_tx_id = ?")
         .bind(proven_tx_id)

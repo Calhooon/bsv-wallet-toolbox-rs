@@ -171,7 +171,8 @@ impl ActionFact {
 
 /// Is `fact` so of the action? Yes where it was written, else not known.
 /// Whether its bytes left is asked of its txid, so a row made again for the
-/// same transaction answers what the one before it did.
+/// same transaction answers what the one before it did. One this store holds a
+/// checked proof of was posted: the proof says it, and no row is written.
 pub(crate) async fn action_fact(
     conn: &mut SqliteConnection,
     transaction_id: i64,
@@ -179,12 +180,20 @@ pub(crate) async fn action_fact(
 ) -> Result<Recorded> {
     let of_the_action = match fact {
         ActionFact::Posted | ActionFact::BytesReturned => {
-            "r.txid = (SELECT lower(txid) FROM transactions WHERE transaction_id = ?)"
+            "r.txid = (SELECT lower(txid) FROM transactions WHERE transaction_id = ?1)"
         }
-        _ => "r.transaction_id = ?",
+        _ => "r.transaction_id = ?1",
+    };
+    let or_proven = if fact == ActionFact::Posted {
+        let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
+        format!(
+            " OR EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = ?1 AND {proven})"
+        )
+    } else {
+        String::new()
     };
     let written: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM action_records r WHERE {of_the_action} AND r.{} <> 0)",
+        "SELECT EXISTS (SELECT 1 FROM action_records r WHERE {of_the_action} AND r.{} <> 0){or_proven}",
         fact.column()
     )))
     .bind(transaction_id)
