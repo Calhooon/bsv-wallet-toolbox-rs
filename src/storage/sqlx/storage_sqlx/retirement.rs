@@ -2,6 +2,7 @@ use super::{
     Result, Row, StorageSqlx, WalletServices, LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN,
 };
 
+use super::super::competitor_proof::TakeRows;
 use super::super::process_action::{could_not_look, AliveCheck};
 
 /// Outcome of `StorageSqlx::retire_undeliverable_tx`.
@@ -124,7 +125,7 @@ impl StorageSqlx {
         match basis {
             RetireBasis::Undelivered => {
                 match self
-                    .promote_if_alive(services, txid, proven_tx_req_id, now)
+                    .promote_if_alive(services, txid, TakeRows::Held, now)
                     .await?
                 {
                     AliveCheck::Alive => return Ok(RetireOutcome::Alive),
@@ -300,14 +301,13 @@ impl StorageSqlx {
         &self,
         services: &dyn WalletServices,
         txid: &str,
-        proven_tx_req_id: i64,
+        rows: TakeRows,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<AliveCheck> {
         let answer = super::process_action::reconcile_tx_status_via_services(services, txid).await;
         if answer != AliveCheck::Alive {
             return Ok(answer);
         }
-        let _ = proven_tx_req_id;
         // The status source's word, through the one write that applies a
         // take: nothing raised while a competitor's checked proof stands.
         let applied = self
@@ -317,6 +317,7 @@ impl StorageSqlx {
                     crate::services::broadcast_memory::BROADCAST_PROVIDER_CHAIN,
                     crate::services::broadcast_memory::BROADCAST_STATUS_SEEN,
                 )],
+                rows,
                 now,
             )
             .await?;
@@ -329,21 +330,21 @@ impl StorageSqlx {
 
     /// A take observed by the send-waiting task, through the one write that
     /// applies a take (`competitor_proof::apply_take_on`): the request
-    /// `unmined` from every word but `completed`, every row of the txid
+    /// `unmined` from every word but `completed` (and from no word that
+    /// ended it beside rows none of which is live), every row of the txid
     /// neither `failed` nor `completed` `unproven`, each `provider` recorded
     /// with `word`. Returns whether it was applied (a competitor's checked
     /// proof standing raises nothing).
     pub(super) async fn promote_taken(
         &self,
-        proven_tx_req_id: i64,
         txid: &str,
         providers: &[&str],
         word: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool> {
-        let _ = proven_tx_req_id;
         let takers: Vec<(&str, &str)> = providers.iter().map(|p| (*p, word)).collect();
-        self.apply_take(txid, &takers, now).await
+        self.apply_take(txid, &takers, TakeRows::HeldAndOpen, now)
+            .await
     }
 
     /// The competitor lookup, then the one write that applies a take.
@@ -351,18 +352,14 @@ impl StorageSqlx {
         &self,
         txid: &str,
         takers: &[(&str, &str)],
+        rows: TakeRows,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool> {
         let check = self.competitor_check(txid, None).await?;
         let mut tx = self.write_tx().await?;
-        let applied = super::super::competitor_proof::apply_take_on(
-            &mut tx,
-            &check,
-            takers,
-            super::super::competitor_proof::TakeRows::Held,
-            now,
-        )
-        .await?;
+        let applied =
+            super::super::competitor_proof::apply_take_on(&mut tx, &check, takers, rows, now)
+                .await?;
         super::commit(tx).await?;
         Ok(applied.applied())
     }

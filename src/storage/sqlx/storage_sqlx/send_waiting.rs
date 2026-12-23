@@ -7,6 +7,8 @@ use crate::services::broadcast_memory::{
     BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
 };
 
+use super::super::competitor_proof::TakeRows;
+
 /// How many notes a request's history keeps, the newest.
 pub(in crate::storage::sqlx) const REQ_HISTORY_NOTES_KEPT: usize = 32;
 
@@ -114,6 +116,43 @@ impl StorageSqlx {
             .execute(&mut *self.writer_conn().await?)
             .await?;
         Ok(())
+    }
+
+    /// The answer for `req` after a take, from what the store holds then:
+    /// `unproven` where the take lifted a row (or the txid has none), else
+    /// the word of the row it left alone (`failed`, `completed`), `sending`
+    /// while one still waits. A take that raised nothing (`applied` false,
+    /// a competitor's checked proof standing) or that is a hint beside an
+    /// ended row is an attempt on the cadence, as a word short of an
+    /// acceptance is, never a re-post at every pass.
+    async fn after_take(
+        &self,
+        req: &TableProvenTxReq,
+        applied: bool,
+        results: &[crate::services::PostBeefResult],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<SendWithResult> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+                .bind(&req.txid)
+                .fetch_all(self.pool())
+                .await?;
+        let any = |word: &str| rows.iter().any(|r| r == word);
+        let live = rows.iter().any(|r| r != "failed" && r != "completed");
+        let word = match applied {
+            true if rows.is_empty() || any("unproven") => "unproven",
+            _ if rows.is_empty() || live => "sending",
+            _ if any("completed") => "completed",
+            _ => "failed",
+        };
+        if !applied || word == "failed" {
+            self.record_send_waiting_hint(req, req.attempts + 1, post_beef_words(results), now)
+                .await?;
+        }
+        Ok(SendWithResult {
+            txid: req.txid.clone(),
+            status: word.to_string(),
+        })
     }
 
     /// The immediate post of `createAction`, `signAction` or
@@ -364,12 +403,22 @@ impl StorageSqlx {
                 }
             };
 
-            // Update status to sending
-            sqlx::query("UPDATE proven_tx_reqs SET status = 'sending', updated_at = ? WHERE proven_tx_req_id = ?")
+            // Update status to sending: only a request still waiting. One
+            // another write moved since this pass picked it (a retire, a
+            // take, a proof) keeps its word and is not posted.
+            let waiting = sqlx::query("UPDATE proven_tx_reqs SET status = 'sending', updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
                 .bind(now)
                 .bind(req.proven_tx_req_id)
                 .execute(&mut *self.writer_conn().await?)
-                .await?;
+                .await?
+                .rows_affected();
+            if waiting == 0 {
+                tracing::debug!(
+                    txid = %req.txid,
+                    "send_waiting: the request moved since this pass picked it; not posted"
+                );
+                continue;
+            }
 
             // Broadcast via services - returns Vec<PostBeefResult> (one per provider)
             match services
@@ -393,32 +442,11 @@ impl StorageSqlx {
                         // Nothing raised while a competitor's checked proof
                         // stands: the result stays `sending`.
                         let applied = self
-                            .promote_taken(
-                                req.proven_tx_req_id,
-                                &req.txid,
-                                &takers,
-                                BROADCAST_STATUS_ACCEPTED,
-                                now,
-                            )
+                            .promote_taken(&req.txid, &takers, BROADCAST_STATUS_ACCEPTED, now)
                             .await?;
 
-                        if !applied {
-                            // A take heard while a competitor's checked
-                            // proof stands counts for nothing: the post is an
-                            // attempt on the cadence, as a word short of an
-                            // acceptance is, never a re-post at every pass.
-                            self.record_send_waiting_hint(
-                                req,
-                                req.attempts + 1,
-                                post_beef_words(&results_vec),
-                                now,
-                            )
-                            .await?;
-                        }
-                        send_with_results.push(SendWithResult {
-                            txid: req.txid.clone(),
-                            status: if applied { "unproven" } else { "sending" }.to_string(),
-                        });
+                        send_with_results
+                            .push(self.after_take(req, applied, &results_vec, now).await?);
                     } else {
                         // Check for orphan mempool (parent not propagated — NOT double-spend)
                         let is_orphan_mempool = results_vec
@@ -466,31 +494,18 @@ impl StorageSqlx {
                                 // success, the status source's word recorded.
                                 let applied = self
                                     .promote_taken(
-                                        req.proven_tx_req_id,
                                         &req.txid,
                                         &[BROADCAST_PROVIDER_CHAIN],
                                         BROADCAST_STATUS_SEEN,
                                         now,
                                     )
                                     .await?;
-                                if !applied {
-                                    self.record_send_waiting_hint(
-                                        req,
-                                        attempts,
-                                        post_beef_words(&results_vec),
-                                        now,
-                                    )
-                                    .await?;
-                                }
                                 tracing::info!(
                                     "send_waiting: tx {} reported as orphan mempool but found alive on chain — treating as success",
                                     req.txid
                                 );
-                                send_with_results.push(SendWithResult {
-                                    txid: req.txid.clone(),
-                                    status: if applied { "unproven" } else { "sending" }
-                                        .to_string(),
-                                });
+                                send_with_results
+                                    .push(self.after_take(req, applied, &results_vec, now).await?);
                                 continue;
                             }
 
@@ -544,7 +559,7 @@ impl StorageSqlx {
                             // their word. Until 0.7.4 this took the release
                             // rule to `failed`.
                             if self
-                                .promote_if_alive(&*services, &req.txid, req.proven_tx_req_id, now)
+                                .promote_if_alive(&*services, &req.txid, TakeRows::HeldAndOpen, now)
                                 .await?
                                 .is_alive()
                             {
@@ -552,10 +567,8 @@ impl StorageSqlx {
                                     "send_waiting: tx {} drew a definitive word but a status source holds it: treating as success",
                                     req.txid
                                 );
-                                send_with_results.push(SendWithResult {
-                                    txid: req.txid.clone(),
-                                    status: "unproven".to_string(),
-                                });
+                                send_with_results
+                                    .push(self.after_take(req, true, &results_vec, now).await?);
                                 continue;
                             }
                             self.record_send_waiting_hint(
