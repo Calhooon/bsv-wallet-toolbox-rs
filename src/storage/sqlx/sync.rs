@@ -504,7 +504,9 @@ fn remap(map: &mut HashMap<i64, i64>, entity: &str, from: i64, to: i64) -> Resul
 
 /// Writes a checked chunk on `conn`, the caller's open write. For each row:
 /// inserted when this store holds none of its key, else updated when the
-/// chunk's `updated_at` is newer than the stored one.
+/// chunk's `updated_at` is newer than the stored one. A transaction and a
+/// request are merged field by field ([`upsert_transaction`],
+/// [`upsert_proven_tx_req`]).
 async fn apply_chunk(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -632,20 +634,10 @@ async fn apply_chunk(
     // Process transactions
     if let Some(transactions) = &chunk.transactions {
         for tx in transactions {
-            let mut tx = tx.clone();
             let raw = tx.raw_tx.as_deref();
             let named = tx.proof_txid.is_some();
-            match held_proof_link(&mut *conn, named, tx.txid.as_deref(), raw).await? {
-                ProofLink::Held(id) => tx.proof_txid = id.map(|id| id.to_string()),
-                ProofLink::NotHeld => {
-                    tx.proof_txid = None;
-                    if tx.status == TransactionStatus::Completed {
-                        tx.status = TransactionStatus::Unproven;
-                    }
-                }
-            }
-            let tx = &tx;
-            let upsert_result = upsert_transaction(&mut *conn, user_id, tx).await?;
+            let link = held_proof_link(&mut *conn, named, tx.txid.as_deref(), raw).await?;
+            let upsert_result = upsert_transaction(&mut *conn, user_id, tx, link).await?;
             remap(
                 transaction_id_map,
                 entity_names::TRANSACTION,
@@ -827,7 +819,7 @@ async fn apply_chunk(
             let named = req.proven_tx_id.is_some();
             match held_proof_link(&mut *conn, named, Some(&req.txid), raw).await? {
                 ProofLink::Held(id) => req.proven_tx_id = id,
-                ProofLink::NotHeld => {
+                ProofLink::NotHeld | ProofLink::Unprovable => {
                     req.proven_tx_id = None;
                     if req.status == ProvenTxReqStatus::Completed {
                         req.status = ProvenTxReqStatus::Unmined;
@@ -1634,17 +1626,33 @@ fn same_root_bytes(computed: &str, worded: &str) -> bool {
 }
 
 /// What a synced row's link to a proof row becomes here.
+#[derive(Clone, Copy, PartialEq)]
 enum ProofLink {
-    /// The link to write: the local id of the proof row of the row's txid
-    /// this store holds, or none where the row named none.
+    /// The local id of the proof row of the row's txid this store holds, or
+    /// none where the row named none.
     Held(Option<i64>),
-    /// No proof this store can hold for the row: it names a proof row and
-    /// none of its txid is held (the door refused it, or it was never sent),
-    /// or its transaction is exactly 64 bytes long, which no path proves
-    /// (BRC-237, `crate::proof_leaf`), by its own bytes or, where the row
-    /// carries none, by the copy this store holds. The row is written without a link and without
-    /// a word that says completed.
+    /// The row names a proof row and none of its txid is held (the door
+    /// refused it, or it was never sent).
     NotHeld,
+    /// The transaction is exactly 64 bytes long, which no path proves
+    /// (BRC-237, `crate::proof_leaf`), by the row's own bytes or by the copy
+    /// this store holds, whichever hash to its txid.
+    Unprovable,
+}
+
+impl ProofLink {
+    /// The link to write.
+    fn id(self) -> Option<i64> {
+        match self {
+            ProofLink::Held(id) => id,
+            ProofLink::NotHeld | ProofLink::Unprovable => None,
+        }
+    }
+
+    /// May a new row be written with a word that says completed?
+    fn may_complete(self) -> bool {
+        matches!(self, ProofLink::Held(_))
+    }
 }
 
 /// The link a synced transaction or request of `txid` and bytes `raw_tx`
@@ -1657,14 +1665,14 @@ async fn held_proof_link(
     txid: Option<&str>,
     raw_tx: Option<&[u8]>,
 ) -> Result<ProofLink> {
-    if raw_tx.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
-        return Ok(ProofLink::NotHeld);
-    }
     if let Some(txid) = txid {
         let copy = super::storage_sqlx::hashing_copy_on(&mut *conn, txid, raw_tx).await?;
         if copy.is_some_and(|copy| !crate::proof_leaf::path_can_prove(&copy.raw_tx)) {
-            return Ok(ProofLink::NotHeld);
+            return Ok(ProofLink::Unprovable);
         }
+    }
+    if raw_tx.is_some_and(|raw| !crate::proof_leaf::path_can_prove(raw)) {
+        return Ok(ProofLink::NotHeld);
     }
     if !named {
         return Ok(ProofLink::Held(None));
@@ -1983,15 +1991,58 @@ async fn upsert_output_tag(
     }
 }
 
+/// The txid of the proof row `proven_tx_id`, and whether this store has
+/// checked its root against its own headers (`proof_root_checks`).
+async fn proof_row_of(
+    conn: &mut SqliteConnection,
+    proven_tx_id: i64,
+) -> Result<Option<(String, bool)>> {
+    let row: Option<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT txid, merkle_path FROM proven_txs WHERE proven_tx_id = ?")
+            .bind(proven_tx_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((txid, path)) = row else {
+        return Ok(None);
+    };
+    let checked = match bsv_rs::transaction::MerklePath::from_binary(&path) {
+        Ok(path) => {
+            super::proof_root_checks::stored_proof_checked_on(&mut *conn, &txid, &path).await?
+        }
+        Err(_) => false,
+    };
+    Ok(Some((txid, checked)))
+}
+
+/// Writes a synced transaction, `link` its proof here.
+///
+/// A held transaction is merged as the reference's
+/// `EntityTransaction.mergeExisting` merges it: a newer row brings its
+/// fields (never the reference); an older one that links a proof where the
+/// held row links none brings that proof evidence alone. What this store has
+/// proved stands against both:
+///
+/// - `completed` is written only beside a proof whose root this store has
+///   checked; without one the held status stays, and the status review
+///   completes the row once it has checked the proof;
+/// - a row held `completed` on such a proof stays `completed` on that link,
+///   and a row of the same reference and another txid, which is another
+///   transaction, changes nothing of it;
+/// - a row that brings no link leaves the held link to the proof of its
+///   txid, and one that brings no bytes leaves the bytes held of its txid.
+///
+/// A transaction no path proves ([`ProofLink::Unprovable`]) is never written
+/// `completed`, and keeps no link.
 async fn upsert_transaction(
     conn: &mut SqliteConnection,
     user_id: i64,
     tx: &TableTransaction,
+    link: ProofLink,
 ) -> Result<UpsertResult> {
     // Check if exists by reference (unique per user)
     let existing = sqlx::query(
         r#"
-        SELECT transaction_id, updated_at FROM transactions
+        SELECT transaction_id, updated_at, proven_tx_id, status, txid FROM transactions
         WHERE user_id = ? AND reference = ?
         "#,
     )
@@ -2000,44 +2051,108 @@ async fn upsert_transaction(
     .fetch_optional(&mut *conn)
     .await?;
 
-    let status_str = tx.status.as_str();
-
     if let Some(row) = existing {
         let local_id: i64 = row.get("transaction_id");
         let local_updated: DateTime<Utc> = row.get("updated_at");
+        let held_link: Option<i64> = row.get("proven_tx_id");
+        let held_txid: Option<String> = row.get("txid");
+        let held_status: String = row.get("status");
+        let completed = TransactionStatus::Completed.as_str();
+        let merged = UpsertResult {
+            local_id,
+            is_new: false,
+        };
 
-        // Update if chunk is newer
+        let same_txid = tx.txid.is_some() && tx.txid == held_txid;
+        let held_proof = match held_link {
+            Some(id) => proof_row_of(&mut *conn, id).await?,
+            None => None,
+        };
+        let proved_here = held_status == completed
+            && held_proof
+                .as_ref()
+                .is_some_and(|(txid, checked)| *checked && held_txid.as_ref() == Some(txid));
+        if proved_here && !same_txid {
+            return Ok(merged);
+        }
+        let held_link_is_of_the_row = held_proof
+            .as_ref()
+            .is_some_and(|(txid, _)| tx.txid.as_ref() == Some(txid));
+        let kept_link = match link {
+            _ if proved_here => held_link,
+            ProofLink::Unprovable => None,
+            ProofLink::Held(Some(id)) => Some(id),
+            _ => held_link.filter(|_| held_link_is_of_the_row),
+        };
+        let checked = match kept_link {
+            Some(id) if Some(id) == held_link => held_proof.is_some_and(|(_, checked)| checked),
+            Some(id) => (proof_row_of(&mut *conn, id).await?).is_some_and(|(_, checked)| checked),
+            None => false,
+        };
+        let status = if checked && held_status == completed {
+            completed
+        } else if tx.status.as_str() == completed && !checked {
+            held_status.as_str()
+        } else {
+            tx.status.as_str()
+        };
+        let status = match link {
+            ProofLink::Unprovable if status == completed => TransactionStatus::Unproven.as_str(),
+            _ => status,
+        };
+
         if tx.updated_at > local_updated {
             sqlx::query(
                 r#"
                 UPDATE transactions
-                SET txid = ?, status = ?, description = ?, satoshis = ?, version = ?, lock_time = ?,
-                    raw_tx = ?, input_beef = ?, is_outgoing = ?, proven_tx_id = ?, updated_at = ?
-                WHERE transaction_id = ?
+                SET txid = ?1, status = ?2, description = ?3,
+                    satoshis = ?4, version = ?5, lock_time = ?6,
+                    raw_tx = COALESCE(?7, CASE WHEN ?8 THEN raw_tx END),
+                    input_beef = COALESCE(?9, CASE WHEN ?8 THEN input_beef END),
+                    is_outgoing = ?10, proven_tx_id = ?11, updated_at = ?12
+                WHERE transaction_id = ?13
                 "#,
             )
             .bind(&tx.txid)
-            .bind(status_str)
+            .bind(status)
             .bind(&tx.description)
             .bind(tx.satoshis)
             .bind(tx.version)
             .bind(tx.lock_time)
+            .bind(tx.raw_tx.as_ref().filter(|raw| !raw.is_empty()))
+            .bind(same_txid)
+            .bind(tx.input_beef.as_ref().filter(|beef| !beef.is_empty()))
+            .bind(tx.is_outgoing)
+            .bind(kept_link)
+            .bind(tx.updated_at)
+            .bind(local_id)
+            .execute(&mut *conn)
+            .await?;
+        } else if link.id().is_some() && held_link.is_none() && same_txid {
+            sqlx::query(
+                r#"
+                UPDATE transactions
+                SET status = ?, proven_tx_id = ?,
+                    raw_tx = COALESCE(raw_tx, ?), input_beef = COALESCE(input_beef, ?)
+                WHERE transaction_id = ?
+                "#,
+            )
+            .bind(status)
+            .bind(link.id())
             .bind(&tx.raw_tx)
             .bind(&tx.input_beef)
-            .bind(tx.is_outgoing)
-            .bind(&tx.proof_txid)
-            .bind(tx.updated_at)
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
         }
 
-        Ok(UpsertResult {
-            local_id,
-            is_new: false,
-        })
+        Ok(merged)
     } else {
-        // Insert new
+        // A new row says `completed` only where its proof can be held here.
+        let status = match tx.status {
+            TransactionStatus::Completed if !link.may_complete() => TransactionStatus::Unproven,
+            status => status,
+        };
         let result = sqlx::query(
             r#"
             INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, version, lock_time, raw_tx, input_beef, is_outgoing, proven_tx_id, created_at, updated_at)
@@ -2046,7 +2161,7 @@ async fn upsert_transaction(
         )
         .bind(user_id)
         .bind(&tx.txid)
-        .bind(status_str)
+        .bind(status.as_str())
         .bind(&tx.reference)
         .bind(&tx.description)
         .bind(tx.satoshis)
@@ -2055,7 +2170,7 @@ async fn upsert_transaction(
         .bind(&tx.raw_tx)
         .bind(&tx.input_beef)
         .bind(tx.is_outgoing)
-        .bind(&tx.proof_txid)
+        .bind(link.id())
         .bind(tx.created_at)
         .bind(tx.updated_at)
         .execute(&mut *conn)
