@@ -3070,11 +3070,7 @@ impl WalletServices for Services {
 
         if n_lock_time >= BLOCK_LIMIT {
             // Time-based locktime
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as u32;
-            return Ok(n_lock_time < now);
+            return is_past(n_lock_time, std::time::SystemTime::now());
         }
 
         // Block-based locktime
@@ -4805,6 +4801,37 @@ mod tests {
 #[cfg(test)]
 #[path = "served_path_tests.rs"]
 mod served_path_tests;
+
+/// Whether a lock time in seconds since 1970 is before `now`. A clock that
+/// reads a time before 1970 cannot say: an error, not a guess either way.
+fn is_past(lock_seconds: u32, now: std::time::SystemTime) -> Result<bool> {
+    let now = now.duration_since(std::time::UNIX_EPOCH).map_err(|_| {
+        Error::Internal(
+            "the system clock reads a time before 1970: a lock time cannot be judged".to_string(),
+        )
+    })?;
+    Ok(u64::from(lock_seconds) < now.as_secs())
+}
+
+#[cfg(test)]
+mod lock_time_tests {
+    use super::is_past;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn a_lock_time_is_judged_at_any_time_the_clock_reads() {
+        const LOCK: u32 = 1_700_000_000;
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        assert!(!is_past(LOCK, at(1_700_000_000)).unwrap());
+        assert!(is_past(LOCK, at(1_700_000_001)).unwrap());
+        // Past 2106 the seconds no longer fit 32 bits.
+        assert!(is_past(LOCK, at((1 << 32) + 5)).unwrap());
+        assert!(!is_past(u32::MAX, at(u64::from(u32::MAX))).unwrap());
+
+        let refused = is_past(LOCK, UNIX_EPOCH - Duration::from_secs(1)).unwrap_err();
+        assert!(refused.to_string().contains("before 1970"), "{refused}");
+    }
+}
 
 #[cfg(test)]
 mod lock_tests {
