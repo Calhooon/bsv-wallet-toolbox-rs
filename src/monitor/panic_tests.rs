@@ -443,3 +443,39 @@ async fn a_panicking_arcade_event_is_told_until_an_event_is_handled() {
         );
     }
 }
+
+/// A header whose processing panics is one failed try of that header.
+#[tokio::test]
+async fn a_reorged_header_that_panics_is_tried_again_and_the_ones_after_it_are_processed() {
+    use crate::monitor::tasks::{DeactivatedHeader, PANICS_HASH};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = store(&dir).await;
+    let services = Arc::new(MockWalletServices::builder().build());
+    let queue = crate::monitor::reorg_ops::new_reorg_queue();
+    let task = ReorgTask::with_queue(storage, services, queue.clone());
+    let aged = |hash: &str| DeactivatedHeader {
+        hash: hash.to_string(),
+        height: 7,
+        deactivated_at: chrono::Utc::now() - chrono::Duration::hours(1),
+        retry_count: 0,
+    };
+    queue
+        .lock()
+        .await
+        .extend([aged(PANICS_HASH), aged(&"ab".repeat(32))]);
+
+    let ran = caught(task.run())
+        .await
+        .unwrap_or_else(|message| Err(failed_by_panic(&message)));
+    assert_eq!(
+        ran.map(|_| ()).unwrap_err().to_string(),
+        "Internal error: panicked: planted in the header"
+    );
+    let left: Vec<(String, u32)> = queue
+        .lock()
+        .await
+        .iter()
+        .map(|h| (h.hash.clone(), h.retry_count))
+        .collect();
+    assert_eq!(left, [(PANICS_HASH.to_string(), 1)]);
+}

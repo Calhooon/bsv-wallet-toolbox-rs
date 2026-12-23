@@ -26,7 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{MonitorTask, TaskResult};
-use crate::monitor::reorg_ops::{new_reorg_queue, reprove_block_hash, ReorgQueue};
+use crate::monitor::caught::{caught, failed_by_panic};
+use crate::monitor::reorg_ops::{new_reorg_queue, reprove_block_hash, ReorgQueue, ReproveTally};
 use crate::services::WalletServices;
 use crate::storage::MonitorStorage;
 use crate::Result;
@@ -40,6 +41,10 @@ pub const MAX_RETRY_COUNT: u32 = 3;
 /// How long a deactivated header ages before each processing (the
 /// reference's `agedMsecs`, ten minutes).
 pub const REORG_PROCESS_DELAY_SECS: i64 = 10 * 60;
+
+/// Tests only: processing the header of this hash panics.
+#[cfg(test)]
+pub(in crate::monitor) const PANICS_HASH: &str = "panics";
 
 /// Task that handles blockchain reorganizations.
 pub struct ReorgTask<S, V>
@@ -117,6 +122,7 @@ where
         };
 
         let mut requeue = Vec::new();
+        let mut panicked = None;
         for header in due {
             tracing::info!(
                 task = "reorg",
@@ -125,13 +131,31 @@ where
                 retry_count = header.retry_count,
                 "Processing deactivated header"
             );
-            let tally = reprove_block_hash(
-                self.storage.as_ref(),
-                self.services.as_ref(),
-                &header.hash,
-                header.height,
-            )
+            // A panic is a failed try of this header alone: the ones after it
+            // are out of the queue and would be lost with the pass.
+            let tried = caught(async {
+                #[cfg(test)]
+                if header.hash == PANICS_HASH {
+                    panic!("planted in the header");
+                }
+                reprove_block_hash(
+                    self.storage.as_ref(),
+                    self.services.as_ref(),
+                    &header.hash,
+                    header.height,
+                )
+                .await
+            })
             .await;
+            let tally = tried.unwrap_or_else(|message| {
+                let failed = failed_by_panic(&message);
+                let tally = ReproveTally {
+                    errors: vec![failed.to_string()],
+                    ..Default::default()
+                };
+                panicked = Some(failed);
+                tally
+            });
             tracing::info!(
                 task = "reorg",
                 hash = %header.hash,
@@ -174,7 +198,8 @@ where
         if !requeue.is_empty() {
             self.queue.lock().await.extend(requeue);
         }
-        Ok(result)
+        // The pass went to its end; it is a failed run all the same.
+        panicked.map_or(Ok(result), Err)
     }
 }
 

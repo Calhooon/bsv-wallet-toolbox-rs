@@ -30,6 +30,8 @@ pub use fail_abandoned::FailAbandonedTask;
 pub use monitor_call_history::MonitorCallHistoryTask;
 pub use new_header::NewHeaderTask;
 pub use purge::{PurgeConfig, PurgeTask};
+#[cfg(all(test, feature = "sqlite"))]
+pub(super) use reorg::PANICS_HASH;
 pub use reorg::{DeactivatedHeader, ReorgTask};
 pub use review_proven_txs::{ReviewProvenTxsTask, REVIEW_HEIGHTS};
 pub use review_status::ReviewStatusTask;
