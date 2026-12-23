@@ -342,3 +342,47 @@ async fn a_newer_output_without_a_purpose_keeps_the_stored_one() {
         assert_eq!((got.0.as_str(), got.1.as_str()), want, "day {day}");
     }
 }
+
+/// A `completed` transaction of `len` bytes that links no proof, its bytes
+/// only in its request, which comes in the next chunk (or, `held`, that this
+/// store already holds when the request comes): its status after each.
+async fn bytes_in_the_request(len: usize, held: bool) -> [String; 2] {
+    let (s, user) = alices().await;
+    let raw = sixty_four::tx_of_len(len, 0x51);
+    let txid = sixty_four::txid_of(&raw);
+    if held {
+        exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,created_at,updated_at) VALUES ({user},'completed','r',0,0,'held','{txid}',{THEN},{THEN})")).await;
+    } else {
+        let mut t = transaction(5, "r", Some(&txid));
+        t.status = TransactionStatus::Completed;
+        let mut first = chunk_for(ALICE);
+        first.transactions = Some(vec![t]);
+        apply(&s, first).await.unwrap();
+    }
+    let before = status_of(&s, "r").await;
+    let mut r = request(3, &txid, None);
+    r.status = ProvenTxReqStatus::Completed;
+    r.raw_tx = Some(raw);
+    let mut second = chunk_for(ALICE);
+    second.proven_tx_reqs = Some(vec![r]);
+    apply(&s, second).await.unwrap();
+    [before, status_of(&s, "r").await]
+}
+
+/// No path proves a transaction of exactly 64 bytes, so it is not
+/// `completed` once its bytes are here, whichever row brought them.
+#[tokio::test]
+async fn a_64_byte_transaction_is_unproven_once_its_request_brings_its_bytes() {
+    for held in [false, true] {
+        assert_eq!(
+            bytes_in_the_request(64, held).await,
+            ["completed", "unproven"],
+            "held {held}"
+        );
+        assert_eq!(
+            bytes_in_the_request(65, held).await,
+            ["completed", "completed"],
+            "held {held}"
+        );
+    }
+}
