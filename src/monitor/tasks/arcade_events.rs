@@ -81,6 +81,12 @@ const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
 #[cfg(test)]
 pub(in crate::monitor) const PANICS_TXID: &str = "panics";
 
+/// The text held, whether or not a holder of the lock panicked: it is only
+/// ever replaced whole.
+fn lock(text: &std::sync::Mutex<Option<String>>) -> std::sync::MutexGuard<'_, Option<String>> {
+    text.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Extract inline proof material from an enriched MINED frame:
 /// `(BUMP bytes, block height, block hash)`.
 ///
@@ -124,6 +130,10 @@ where
     handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Why the SSE loop ended, until `run()` starts it again.
     ended: Arc<std::sync::Mutex<Option<String>>>,
+    /// What the health tells of an event that panicked, until a later event is
+    /// applied. While it is here every `run()` answers it as its error, so a
+    /// cycle in which no event was applied clears nothing.
+    panicked: Arc<std::sync::Mutex<Option<String>>>,
     /// The daemon's health map: a loop that ends, or an event that panics, is
     /// told there when it happens, not at the next run.
     health: HealthMap,
@@ -156,6 +166,7 @@ where
             last_reported: AtomicU64::new(0),
             handle: std::sync::Mutex::new(None),
             ended: Arc::default(),
+            panicked: Arc::default(),
             health: HealthMap::default(),
             #[cfg(test)]
             panic_loop: Arc::default(),
@@ -179,6 +190,7 @@ where
             self.proof_trigger.clone(),
             self.shutdown.clone(),
             self.events_processed.clone(),
+            self.panicked.clone(),
             self.health.clone(),
             #[cfg(test)]
             self.panic_loop.clone(),
@@ -192,7 +204,7 @@ where
             };
             let reason = format!("arcade_events SSE loop ended: {reason}");
             tracing::error!(error = %reason, "arcade_events: started again at the next cycle");
-            *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
+            *lock(&ended) = Some(reason.clone());
             record_run(
                 &health,
                 TaskType::ArcadeEvents,
@@ -392,7 +404,7 @@ where
 
     /// The background SSE loop: connect → forward events → reconnect with
     /// exponential backoff. Runs until `shutdown` is set.
-    #[cfg_attr(test, allow(clippy::too_many_arguments))] // the planted panic
+    #[allow(clippy::too_many_arguments)] // what one task shares with its loop
     async fn sse_loop(
         storage: Arc<S>,
         arcade_url: String,
@@ -400,6 +412,7 @@ where
         proof_trigger: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
         events_processed: Arc<AtomicU64>,
+        panicked: Arc<std::sync::Mutex<Option<String>>>,
         health: HealthMap,
         #[cfg(test)] panic_loop: Arc<AtomicBool>,
     ) -> Result<()> {
@@ -446,16 +459,18 @@ where
                                     Ok(applied) => applied,
                                     Err(message) => {
                                         let failed = failed_by_panic(&message);
-                                        let told = Err(Error::Internal(format!(
-                                            "arcade_events event of {}: {failed}",
-                                            ev.txid
-                                        )));
+                                        let told =
+                                            format!("arcade_events event of {}: {failed}", ev.txid);
+                                        // Kept until a later event is applied (`panicked`).
+                                        *lock(&panicked) = Some(told.clone());
+                                        let told = Err(Error::Internal(told));
                                         record_run(&health, TaskType::ArcadeEvents, &told).await;
                                         Err(failed)
                                     }
                                 };
                                 match applied {
                                     Ok(updated) => {
+                                        *lock(&panicked) = None;
                                         events_processed.fetch_add(1, Ordering::Relaxed);
                                         tracing::debug!(
                                             txid = %ev.txid,
@@ -533,12 +548,16 @@ where
     /// Periodic health report: the actual work happens in the background SSE
     /// loop; run() surfaces how many events were processed since last run. A
     /// loop that ended is started again here, once a cycle, and that run is a
-    /// failed one with the reason.
+    /// failed one with the reason. So is every run after an event that
+    /// panicked, until a later event is applied.
     async fn run(&self) -> Result<TaskResult> {
-        let ended = self.ended.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let ended = lock(&self.ended).take();
         if let Some(reason) = ended {
             self.start_loop();
             return Err(Error::Internal(reason));
+        }
+        if let Some(told) = lock(&self.panicked).clone() {
+            return Err(Error::Internal(told));
         }
 
         let total = self.events_processed.load(Ordering::Relaxed);
