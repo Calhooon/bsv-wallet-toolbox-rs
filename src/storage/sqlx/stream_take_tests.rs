@@ -280,3 +280,94 @@ async fn a_seen_frame_with_no_competitor_is_the_doors_take_for_each_user() {
     assert_eq!(request(&framed, "").await.0, "unmined");
     assert_eq!(seen_by(&framed).await, vec!["ArcadeV2".to_string()]);
 }
+
+/// X's action released by its own abort, no live row beside it, its
+/// request as `req` (`gone`: deleted, as the purge does).
+async fn released(req: &str) -> Cell {
+    let c = seed("sending").await;
+    assert!(write_word(&c, Writer::Abort).await);
+    sqlx::query("UPDATE transactions SET status = 'failed' WHERE transaction_id = ?")
+        .bind(c.y_row)
+        .execute(c.s.writer())
+        .await
+        .unwrap();
+    let sql = if req == "gone" {
+        "DELETE FROM proven_tx_reqs WHERE txid = ?1 AND ?2 = 'gone'"
+    } else {
+        "UPDATE proven_tx_reqs SET status = ?2 WHERE txid = ?1"
+    };
+    sqlx::query(sql)
+        .bind(&c.p)
+        .bind(req)
+        .execute(c.s.writer())
+        .await
+        .unwrap();
+    c
+}
+
+/// X's coin C: spendable, and whether X's action spends it.
+async fn coin(c: &Cell) -> (bool, bool) {
+    sqlx::query_as(
+        "SELECT spendable, COALESCE(spent_by = ?, 0) FROM outputs \
+         WHERE txid = ? AND vout = 0 AND user_id = ?",
+    )
+    .bind(c.x_row)
+    .bind(super::reorg_tests::COINBASE_TXID)
+    .bind(c.x.user_id.unwrap())
+    .fetch_one(c.s.pool())
+    .await
+    .unwrap()
+}
+
+/// Beside a `failed` outgoing row released on no evidence, and no live row,
+/// the frame recovers the row and spends its input again as the door's take
+/// does, whatever became of the request; a replay then lifts nothing.
+#[tokio::test]
+async fn a_seen_frame_recovers_a_released_row_as_the_doors_take_does() {
+    for req in ["invalid", "unmined", "completed", "gone"] {
+        let framed = released(req).await;
+        assert_eq!(coin(&framed).await, (true, false), "{req}: released");
+        assert!(seen_frame(&framed).await, "{req}: the frame lifted the row");
+
+        let taken = released(req).await;
+        assert_eq!(take(&taken).await, TakeApplied::Applied, "{req}");
+
+        let got = read(&framed).await;
+        assert_eq!(got, read(&taken).await, "{req}");
+        assert_eq!(got.x_row, "unproven", "{req}");
+        assert_eq!(coin(&framed).await, (false, true), "{req}: spent again");
+        assert_eq!(coin(&taken).await, (false, true), "{req}");
+        assert_eq!(seen_by(&framed).await, vec!["ArcadeV2".to_string()]);
+        assert!(!seen_frame(&framed).await, "{req}: a replay lifts nothing");
+    }
+}
+
+/// Beside a `failed` outgoing row with a `spent-proven` verdict on record
+/// the frame is refused, as the door's take is: the row stays, and no
+/// `seen` is recorded over the evidence.
+#[tokio::test]
+async fn a_seen_frame_records_nothing_over_a_proven_spent_verdict() {
+    for req in ["unmined", "gone"] {
+        for by_frame in [true, false] {
+            let c = released(req).await;
+            sqlx::query(
+                "INSERT INTO locked_input_checks (output_id, attempts, last_verdict) \
+                 SELECT output_id, 1, 'spent-proven' FROM outputs \
+                 WHERE txid = ? AND vout = 0 AND user_id = ?",
+            )
+            .bind(super::reorg_tests::COINBASE_TXID)
+            .bind(c.x.user_id.unwrap())
+            .execute(c.s.writer())
+            .await
+            .unwrap();
+            if by_frame {
+                assert!(!seen_frame(&c).await, "{req}");
+            } else {
+                let refused = TakeApplied::Refused { competitor: None };
+                assert_eq!(take(&c).await, refused, "{req}");
+            }
+            assert_eq!(read(&c).await.x_row, "failed", "{req} {by_frame}");
+            assert!(seen_by(&c).await.is_empty(), "{req} {by_frame}");
+        }
+    }
+}

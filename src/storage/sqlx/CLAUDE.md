@@ -115,7 +115,10 @@ row raised, no take recorded, the note `takeNotCounted` with why
 `storedProofNotChecked`; with no competitor the request goes to `unmined`
 from every word but `completed`, every row of the txid neither `failed` nor
 `completed` to `unproven`, and the provider's `seen` is recorded in the same
-write. A replayed frame with nothing to lift records the provider's take and
+write. A `failed` outgoing row is read by its state there as at every take,
+whatever its request reads or with the request gone: released on no evidence
+it is recovered, beside a `spent-proven` verdict the frame is refused and
+records nothing. A replayed frame with nothing to lift and no such row records the provider's take and
 writes nothing else, and a record failure rolls the group back. The wrapper
 `mark_transaction_seen_on_network` delegates to it. WHERE A WAITING LIFT
 HEALS: in the send-waiting pass (`send_waiting_transactions`, the monitor's

@@ -144,6 +144,11 @@
   `signAction`, `internalizeAction`) is written only while the request
   still reads `unsent`, `sending` or `unprocessed`: a word another write
   sets meanwhile stands.
+- An event-stream seen frame recovers a `failed` outgoing row released on
+  no evidence (`unproven` again, its free inputs spent by it) also where
+  the transaction has no live row and its request is `unmined`, `completed`
+  or purged, and records no `seen` beside a `failed` row with a proven
+  spend of its input on record, as every other take answers.
 - No entry is written that no broadcaster gave: an ARC batch item that
   names no txid is not attributed to a posted transaction by its
   position, and Arcade's arm for a BEEF whose every transaction carries a

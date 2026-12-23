@@ -182,12 +182,13 @@ impl MonitorStorage for StorageSqlx {
         let mut tx = self.write_tx().await?;
         let check = super::super::competitor_proof::recorded_check_on(&mut tx, txid).await?;
         let now = chrono::Utc::now();
-        let (rows, reqs, held) = seen_counts_on(&mut tx, txid).await?;
-        if held > 0 && rows == 0 && reqs == 0 {
-            // The store holds the txid and nothing of it is left to lift (a
-            // replayed frame, a txid another take lifted): the provider's
-            // take is recorded unless a competitor stands or waits beside it,
-            // and nothing else is written.
+        let (rows, reqs, failed, held) = seen_counts_on(&mut tx, txid).await?;
+        if held > 0 && rows == 0 && reqs == 0 && failed == 0 {
+            // The store holds the txid and nothing of it is left for a take
+            // to read (a replayed frame, a txid another take lifted): the
+            // provider's take is recorded unless a competitor stands or
+            // waits beside it, and nothing else is written. A `failed`
+            // outgoing row is the take write's to judge by its state.
             if check.standing.is_none() && check.undecided.is_none() {
                 super::super::held_receipts::record_take_on(
                     &mut tx,
@@ -208,8 +209,9 @@ impl MonitorStorage for StorageSqlx {
             now,
         )
         .await?;
+        let recovered = failed > 0 && seen_counts_on(&mut tx, txid).await?.2 < failed;
         super::commit(tx).await?;
-        let updated = applied.applied() && (rows > 0 || reqs > 0);
+        let updated = applied.applied() && (rows > 0 || reqs > 0 || recovered);
         if updated {
             tracing::info!(txid = %txid, provider = %provider, "seen on the network: the take applied");
         } else if !applied.applied() {
@@ -280,14 +282,20 @@ impl MonitorStorage for StorageSqlx {
     }
 }
 /// Of `txid`: its rows a take would lift, its requests a take would raise,
-/// and every row and request the store holds of it.
-async fn seen_counts_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<(i64, i64, i64)> {
+/// its `failed` outgoing rows, which a take reads by their state
+/// (`abort_recovery`), and every row and request the store holds of it.
+async fn seen_counts_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+) -> Result<(i64, i64, i64, i64)> {
     Ok(sqlx::query_as(
         "SELECT \
            (SELECT COUNT(*) FROM transactions WHERE txid = ?1 \
               AND status NOT IN ('failed', 'completed', 'unproven')), \
            (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1 \
               AND status NOT IN ('completed', 'unmined')), \
+           (SELECT COUNT(*) FROM transactions WHERE txid = ?1 \
+              AND status = 'failed' AND is_outgoing = 1), \
            (SELECT COUNT(*) FROM transactions WHERE txid = ?1) \
              + (SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?1)",
     )
