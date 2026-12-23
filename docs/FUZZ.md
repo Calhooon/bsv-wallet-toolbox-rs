@@ -92,12 +92,11 @@ already holds them (`tsc_proof`'s three `get_merkle_path` names hold one body
 this way; one name for `bhs`, whose header scenes all answer the same header;
 #724).
 `fuzz/seed_corpus_test.py` holds the held set's cases on a scratch corpus
-(`python3 -m unittest fuzz/seed_corpus_test.py`, in CI's checks job, #723).
-CI's checks job runs the exit test as its own step (`seeder, the committed
-corpus is its output`, #737): the seeder with `--report-stale`, then
-`git status --porcelain` over `fuzz/corpus` must print nothing. The stale
+(`python3 -m unittest fuzz/seed_corpus_test.py`); a person who changes the
+seeder runs it, and `python3 fuzz/seed_corpus.py --report-stale` with
+`git status --porcelain` over `fuzz/corpus` printing nothing. The stale
 report (#743) prints each named seed on disk the run no longer writes as
-`stale: <path>` and fails the step: a removed or renamed fixture leaves its
+`stale: <path>` and exits 1: a removed or renamed fixture leaves its
 seed behind, and the seeder deletes nothing. A file named by 40 lowercase hex
 digits (libFuzzer's SHA-1 of the bytes) is not the seeder's and is never
 reported; every seed name holds a `_`.

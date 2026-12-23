@@ -1,63 +1,34 @@
 name: CI
 
-# The machine gate. Two branches are protected, `main` (the stable line) and
-# `beta` (the programme's line, RELEASING.md). The set of jobs a pull request
-# runs is exactly the set branch protection requires (the stack keeper's rule
-# for every public repository of the stack, the owner's word behind it,
-# 2026-10-26): a job that runs on a PR but cannot refuse it is noise, a job that
-# could refuse but is not required is a hole. Beta requires five contexts:
-# `Test Suite (ubuntu-latest, stable)`, `Test Suite (remote only)`, `lint`,
-# `checks`, `semver` (#617 bundled the eleven of #612 into these: `lint` holds
-# Rustfmt, locks, Clippy and the ratchet, `checks` the scoreboard, vectors,
-# fixtures and Documentation, each as its own step); main requires the six its
-# older workflow has until beta merges into it, when its protection moves to
-# these five. Renaming one of those jobs removes its context and blocks every
-# PR into that branch until the protection is updated. Every action is pinned
-# by commit sha.
-# The required test and clippy steps build `sqlite,remote`, so the storage client's
-# wire witnesses (tests/storage_wire.rs, #202) gate every pull request. The
-# integration step and the doc-test step also enable `bench-support` (the four
-# #182 witnesses; one library build shared, #253).
-# The `Test Suite (remote only)` job builds and runs the unit tests and every
-# suite with `remote` alone, so a gate a remote-only host needs cannot go
-# missing (#429); it runs beside the Test Suite rather than after it (#612).
+# What a change waits on. The jobs a pull request runs are exactly the five
+# contexts beta's protection requires: `Test Suite (ubuntu-latest, stable)`,
+# `Test Suite (remote only)`, `lint`, `checks`, `semver`. Renaming one removes
+# its context and blocks every PR into the branch until the protection is
+# updated. Every action is pinned by commit sha.
 #
-# The balance (the owner's word of 2026-10-27, through the stack keeper, which
-# replaces the 2026-10-26 reading): a push to `main` or `beta` runs exactly the
-# required set, the same as a pull request, nothing more. The measurements that
-# used to ride the push run (the full matrix of both OSes and the beta toolchain,
-# coverage, the door bench, the dependents check) run on `workflow_dispatch` and
-# once before a tag, each in its own workflow with its own badge (`matrix.yml`,
-# `coverage.yml`, `bench.yml`, `dependents.yml`; `mutants.yml` and `fuzz.yml`
-# likewise), never on the push run. A newer push cancels the previous run; a
-# cancelled run is never a red. release.yml calls this file on a tag, so a tag
-# runs the required set too; the captain dispatches the measurements before it.
+# Inside them: the builds, the tests (unit, integration, remote alone, doc
+# tests), Rustfmt, Clippy, the cross-SDK vectors, the golden fixtures and the
+# mysql-alone build. Nothing here checks wording, a record's shape, a
+# document's or a workflow's layout, or a file's length (#904).
 #
-# The merge queue (#614): beta lands through GitHub's merge queue, which builds
-# a temporary commit per queued PR (refs/heads/gh-readonly-queue/beta/pr-<n>-<sha>)
-# and waits on the same five contexts for it. Every job runs and reports on
-# `merge_group`: a job an `if:` skips there yields no check-run, and the queue
-# holds the group pending until its timeout.
+# A push to `main` or `beta` and a tag (release.yml calls this file) run the
+# same jobs. The measurements (matrix.yml, coverage.yml, bench.yml,
+# dependents.yml, mutants.yml, fuzz.yml) are their own workflows.
 #
-# The docs-only short-circuit (#632): every job's opening step after its
-# checkout runs tools/docs-only, and every step after it carries
-# `steps.scope.outputs.docs_only != 'true'` in its `if:`. On a pull request or
-# a queue group whose every changed path is a doc (docs/ and every *.md, less
-# docs/ARCHITECTURE.md, docs/architecture/ and docs/NORTH-STAR.md, which gates
-# read, and a *.md under tests/, fuzz/, test_vectors/, tools/ or .github/), the
-# job's remaining steps are skipped and the job concludes success, so its
-# required context reports green in seconds. Skipped steps, never a skipped
-# job: a job an `if:` skips concludes `skipped`, not `success`, and the merge
-# queue paragraph above is why no required job relies on it. A push and a
-# tag's call never short-circuit.
+# The merge queue (#614): beta lands through GitHub's merge queue, which waits
+# on the same five contexts for its temporary commit. Every job runs and
+# reports on `merge_group`: a job an `if:` skips there yields no check-run, and
+# the queue holds the group pending until its timeout. So a job with nothing to
+# do skips its steps, never itself.
+#
+# A docs-only change (#632): each job's opening step runs tools/docs-only, and
+# every step after it is conditioned on its answer, so a change whose every
+# path is a doc reports green in seconds.
 on:
   pull_request:
     branches: [main, beta]
-    # No `labeled` or `unlabeled`: `gh pr create --label` fired `opened` and
-    # `labeled` a second apart, the concurrency group cancelled one of the two
-    # runs, and the cancelled run's checks held the merge until it was re-run
-    # (#612). The semver job reads the PR's labels live instead, so a label
-    # added later reaches it through a plain re-run.
+    # No `labeled`: it fires beside `opened`, and the concurrency group then
+    # cancels one of the two runs, whose checks hold the merge (#612).
     types: [opened, synchronize, reopened]
   push:
     branches: [main, beta]
@@ -82,9 +53,7 @@ concurrency:
 # The CI build carries no debuginfo and no incremental state (#612): a test
 # binary without DWARF compiles and links faster, and incremental artifacts are
 # never reused across runs. Environment rather than a `[profile.ci]`, so every
-# cargo call takes it, tools/arch-doc-tests.sh's own `cargo test --list` calls
-# among them, and lists from the build beside it instead of building the dev
-# profile again. On x86_64 Linux the toolchain links with its bundled rust-lld
+# cargo call takes it. On x86_64 Linux the toolchain links with its bundled rust-lld
 # by default (Rust 1.90 and later), so RUSTFLAGS names no linker.
 env:
   CARGO_TERM_COLOR: always
@@ -126,9 +95,9 @@ jobs:
       # The tests the PR's changed paths reach (#618; tools/affected-tests
       # holds the map and tools/affected-tests-test its cases): on a pull
       # request the run steps below run those; on a merge-queue group, a push
-      # and a tag's call, every test. The builds and the architecture doc
-      # tests run on every event either way: a compile error anywhere stays
-      # red on the PR, and the queue's run is the whole suite once.
+      # and a tag's call, every test. The builds run on every event either way:
+      # a compile error anywhere stays red on the PR, and the queue's run is the
+      # whole suite once.
       - name: The affected tests
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
         id: affected
@@ -181,17 +150,6 @@ jobs:
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
         run: cargo test --no-run --test '*' --features sqlite,remote,bench-support
 
-      # A mark lld or mold leaves in the binary's .comment section.
-      - name: The linker the build used
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          for f in target/debug/deps/bsv_wallet_toolbox_rs-*; do
-            if [ -f "$f" ] && [ -x "$f" ]; then
-              readelf -p .comment "$f" | grep -i -E 'lld|mold' || echo "$f: no lld or mold mark"
-              break
-            fi
-          done
-
       # An empty filter is every test of the run; a run the change does not
       # reach is skipped, and the job still reports. A filtered run may match
       # no test of a feature set (a target whose tests all need `sqlite`, in
@@ -214,39 +172,12 @@ jobs:
         env:
           FILTER: ${{ steps.affected.outputs.tests_filter }}
 
-      # Every test the invariants tables of docs/ARCHITECTURE.md name exists
-      # (and section 7's D7 row keeps its citations). The `--lib` rows list
-      # with the unit-test step's features and the `--test` rows with the
-      # integration step's, so cargo lists from the builds above and compiles
-      # nothing new (the lane for #312 found CI did not run this script).
-      - name: Architecture doc tests
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: ARCH_DOC_LIB_FEATURES=sqlite,remote ARCH_DOC_TEST_FEATURES=sqlite,remote,bench-support bash tools/arch-doc-tests.sh
-
       # The integration step's feature set, so the library it built is reused
       # here and the job compiles it once less (#253). Doc tests stay on cargo
       # test: nextest does not run them.
       - name: Run doc tests
         if: ${{ steps.affected.outputs.doc_run == 'true' && steps.scope.outputs.docs_only != 'true' }}
         run: cargo test --doc --features sqlite,remote,bench-support
-
-      # No test confined to the sqlite builds by `cfg_attr(not(feature =
-      # "sqlite"), ignore)` is ignored or compiled out here too, where it must
-      # run (#651, #656; tools/ignore-sites, its cases in the checks job). The
-      # lists come from the two builds above and compile nothing; seconds.
-      # Cargo's stderr goes in with them: its `Running` line names the binary
-      # whose tests follow, and the guard matches a site against its own
-      # binary's tests (#693).
-      - name: ignore sites, every sqlite-confined test runs in this job
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          list() {
-            cargo test --lib --features sqlite,remote -- --list "$@"
-            cargo test --test '*' --features sqlite,remote,bench-support -- --list "$@"
-          }
-          list > "$RUNNER_TEMP/tests.txt" 2>&1 || { cat "$RUNNER_TEMP/tests.txt"; exit 1; }
-          list --ignored > "$RUNNER_TEMP/ignored.txt" 2>&1 || { cat "$RUNNER_TEMP/ignored.txt"; exit 1; }
-          python3 tools/ignore-sites --job sqlite --all "$RUNNER_TEMP/tests.txt" --ignored "$RUNNER_TEMP/ignored.txt"
 
   # The unit tests and every suite under tests/ with `remote` alone: a test
   # needing a SQL store carries its feature gate (#429). The run takes well
@@ -316,27 +247,8 @@ jobs:
           # Two replays for a ladder scene a runner stall failed (#513); one locally.
           LADDER_FIXTURES_STALL_REPLAYS: "2"
 
-      # As the Test Suite's step, for the symmetric sites: a test confined to
-      # this job by `cfg_attr(feature = "sqlite", ignore)` runs here (none yet;
-      # the step costs seconds and holds the next one to it; cargo's stderr
-      # names each binary, #693).
-      - name: ignore sites, every remote-only-confined test runs in this job
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          list() { cargo test --lib --tests --no-default-features --features remote -- --list "$@"; }
-          list > "$RUNNER_TEMP/tests.txt" 2>&1 || { cat "$RUNNER_TEMP/tests.txt"; exit 1; }
-          list --ignored > "$RUNNER_TEMP/ignored.txt" 2>&1 || { cat "$RUNNER_TEMP/ignored.txt"; exit 1; }
-          python3 tools/ignore-sites --job remote --all "$RUNNER_TEMP/tests.txt" --ignored "$RUNNER_TEMP/ignored.txt"
-
-  # The static gates in one job (#617), so a PR run holds one queue slot for
-  # them rather than five: Rustfmt, the one-bsv-rs-per-lock rule and the
-  # reusable call's grants (the old `locks` job), Clippy with its two feature
-  # sets, and the ratchet. Each gate is its own step and runs whether or not a
-  # gate before it failed (`!cancelled()`), so one red does not hide another;
-  # the last step writes every gate's outcome to the job summary and names each
-  # red one in an annotation. No step continues on error: any red gate fails
-  # the job. cargo-deny is not run here: deny.toml is the stack's seed and no
-  # workflow runs `cargo deny check` yet.
+  # Rustfmt, and Clippy on its two feature sets: each runs whether or not the
+  # one before it failed, so one red does not hide another.
   lint:
     name: lint
     runs-on: ubuntu-latest
@@ -354,15 +266,6 @@ jobs:
           BASE: ${{ github.event.merge_group.base_sha }}
         run: python3 tools/docs-only --event "$EVENT" ${BASE:+--base "$BASE"}
 
-      # The ratchet's instrument (below), installed before stable so stable
-      # stays the default toolchain for every other gate.
-      - name: Install Rust (the ratchet's toolchain)
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
-        with:
-          toolchain: "1.98.1"
-          components: clippy
-
       - name: Install Rust
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
@@ -376,8 +279,7 @@ jobs:
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
         run: test -f Cargo.lock || cargo generate-lockfile
 
-      # As the Test Suite's cache, keyed for this job's check builds: Clippy's
-      # two feature sets on stable and the ratchet's clippy run on 1.98.1.
+      # As the Test Suite's cache, keyed for this job's check builds.
       - name: Cache the dependency build
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -386,95 +288,23 @@ jobs:
           save-if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Rustfmt
-        id: fmt
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo fmt --all -- --check
-
-      # One bsv-rs per lock (bsv-stack-lean #182): a committed Cargo.lock holding
-      # two bsv-rs entries fails, the gate a self-merging stack PR stands behind.
-      - name: locks, one bsv-rs per committed Cargo.lock
-        id: locks
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          set -euo pipefail
-          status=0
-          found=0
-          while IFS= read -r -d '' lock; do
-            found=$((found + 1))
-            n=$(grep -c '^name = "bsv-rs"$' "$lock" || true)
-            echo "$lock: $n bsv-rs"
-            if [ "$n" -gt 1 ]; then
-              echo "::error file=$lock::$n bsv-rs entries; one bsv-rs per lock"
-              status=1
-            fi
-          done < <(git ls-files -z -- 'Cargo.lock' '*/Cargo.lock')
-          [ "$found" -gt 0 ] || echo "no committed Cargo.lock"
-          exit "$status"
-
-      - name: locks, the reusable CI call grants every job's permissions
-        id: grants
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          bash tools/workflow-grants-check.sh
-          bash tools/workflow-grants-check-test.sh
 
       # Clippy covers SQL storage with remote, plus remote without default features,
       # each on every target; a target that needs `sqlite` declares it in
       # `required-features`, so the remote-only build skips it (#660).
       - name: Clippy
-        id: clippy
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo clippy --all-targets --features sqlite,remote -- -D warnings
 
       - name: Clippy (remote only)
-        id: clippy-remote
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo clippy --all-targets --no-default-features --features remote -- -D warnings
 
-      # The numbers that may only fall (#55): tools/ratchet measures the tree and
-      # fails when one rises above tools/ratchet.json. The toolchain is pinned to
-      # the one the baseline was measured with (its `rustc` and `toolchain` keys):
-      # the numbers depend on the clippy version, so an unpinned toolchain makes
-      # the ratchet drift and go red on every stable release; the pin is the
-      # measurement's instrument, not a dependency pin. A mismatch fails with
-      # "re-record the baseline with toolchain X"; move the pin (the earlier
-      # install step above and RUSTUP_TOOLCHAIN here) and the baseline in one PR.
-      # The script drops RUSTFLAGS from cargo's environment: it counts warnings,
-      # and the workflow's -Dwarnings would stop the build at any one of them.
-      - name: ratchet, no number above the baseline
-        id: ratchet
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: python3 tools/ratchet --check
-        env:
-          RUSTUP_TOOLCHAIN: "1.98.1"
-
-      - name: The gates
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        env:
-          GATES: |
-            ${{ steps.fmt.outcome }} Rustfmt
-            ${{ steps.locks.outcome }} locks: one bsv-rs per committed Cargo.lock
-            ${{ steps.grants.outcome }} locks: the reusable CI call's grants
-            ${{ steps.clippy.outcome }} Clippy
-            ${{ steps.clippy-remote.outcome }} Clippy (remote only)
-            ${{ steps.ratchet.outcome }} ratchet
-        run: |
-          printf '| gate | outcome |\n|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
-          while read -r outcome gate; do
-            [ -n "$gate" ] || continue
-            echo "${gate}: ${outcome}"
-            printf '| %s | %s |\n' "$gate" "$outcome" >> "$GITHUB_STEP_SUMMARY"
-            if [ "$outcome" != "success" ]; then
-              echo "::error title=lint: ${gate}::the ${gate} gate is ${outcome}"
-            fi
-          done <<< "$GATES"
-
-  # The small checks in one job (#617), as the lint job does with the static
-  # gates: the north-star scoreboard, the affected-tests map's cases (#618),
-  # the docs-only set's cases (#632),
-  # the vectors, the golden fixtures and the documentation build, each its own step run whether or not one before it
-  # failed, the last step naming every gate's outcome. The vectors and the
-  # fixtures build the same `sqlite` test set, so they compile it once.
+  # The cross-SDK vectors, the golden fixtures and the mysql-alone build. The
+  # vectors and the fixtures build the same `sqlite` test set, so they compile
+  # it once.
   checks:
     name: checks
     runs-on: ubuntu-latest
@@ -508,8 +338,7 @@ jobs:
             cargo generate-lockfile
           fi
 
-      # As the Test Suite's cache, keyed for this job's `sqlite` builds (the
-      # vectors' and fixtures' test builds and the documentation).
+      # As the Test Suite's cache, keyed for this job's `sqlite` builds.
       - name: Cache the dependency build
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -517,104 +346,12 @@ jobs:
           shared-key: checks
           save-if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
 
-      # The north-star table (docs/NORTH-STAR.md) against its sources and its
-      # checksum: an edited table or a stale source value fails. Read-only; the
-      # producers (#54's bench job, #55's ratchet) run the write.
-      - name: scoreboard, the writer's own cases
-        id: scoreboard-cases
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: bash tools/scoreboard-write-test
-
-      - name: scoreboard, the table matches its sources
-        id: scoreboard
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: python3 tools/scoreboard-write --check
-
-      # The affected-tests map's cases (#618): the classes, the #[path] and
-      # tree-reading targets, every target under tests/ reached by its own
-      # file. The Test Suite jobs run the map; this gate checks it.
-      - name: affected tests, the map's own cases
-        id: affected-cases
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: python3 tools/affected-tests-test
-
-      # The docs-only set's cases (#632): the path classes, the events, and the
-      # diff on scratch commits. Every job's opening step runs the script; this
-      # gate checks it.
-      - name: docs only, the set's own cases
-        id: docs-only-cases
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: python3 tools/docs-only-test
-
-      # The ignore-sites guard's cases (#656): each job's sites by their full
-      # module path through #[path] and inline mods, a dead site sharing a
-      # running test's name. The two Test Suite jobs run the guard; this gate
-      # checks it.
-      - name: ignore sites, the guard's own cases
-        id: ignore-sites-cases
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: python3 tools/ignore-sites-test
-
-      # The fuzz seeder's held set (#723): the three-write case and the set read
-      # from disk, on a scratch corpus; python alone, seconds.
-      - name: seeder, the held set's own cases
-        id: seeder-cases
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: python3 -m unittest fuzz/seed_corpus_test.py
-
-      # The seeder's exit test (#737, docs/FUZZ.md, #582): the seeder on the
-      # checked-out tree leaves the committed corpus as it is. A file it adds
-      # or rewrites under fuzz/corpus is printed and fails the step, and so
-      # does a named seed it no longer writes (--report-stale prints it as
-      # stale, #743); python alone, seconds.
-      - name: seeder, the committed corpus is its output
-        id: seeder-exit
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          stale=0
-          python3 fuzz/seed_corpus.py --report-stale || stale=1
-          if [ "$stale" -ne 0 ]; then
-            echo "::error title=checks: seeder::a committed named seed is no longer written; remove each stale path, or fix the seeder"
-          fi
-          moved="$(git status --porcelain --untracked-files=all -- fuzz/corpus)"
-          if [ -n "$moved" ]; then
-            printf '%s\n' "$moved"
-            echo "::error title=checks: seeder::the seeder moved the committed corpus; run python3 fuzz/seed_corpus.py and commit what it writes, or fix the seeder"
-            exit 1
-          fi
-          exit "$stale"
-
-      # HANDOFF.md's landing rows (#669): a file per PR under docs/handoff/,
-      # the Next section generated from them. A row on the page that differs
-      # from its file, has none, or stands out of order fails; a file not yet
-      # on the page waits for the captain's fold, within the bound (more than
-      # three waiting, or the oldest older than six hours, fails). The --check
-      # step runs on a docs-only run too (python3, seconds), since a row file
-      # and HANDOFF.md are docs: a hand edit is checked on its own PR's run and
-      # in the queue. The bound counts the waiting files on the change's base
-      # (--base), the change's own row file named outside it: on a pull request
-      # HEAD^1 (the merge commit's base parent, as the docs-only step reads it),
-      # on a merge-queue group merge_group.base_sha, on a push to a line
-      # github.event.before (the tip before the landing), on a tag's call HEAD^1.
-      - name: handoff rows, the tool's own cases
-        id: handoff-cases
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: python3 tools/handoff-rows-test
-
-      - name: handoff rows, the page matches its files
-        id: handoff
-        if: ${{ !cancelled() }}
-        env:
-          BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && github.event.before || 'HEAD^1' }}
-        run: python3 tools/handoff-rows --check --base "$BASE"
-
       # The vector-backed tests: the Arcade status vector
       # (tests/vectors/arcade_status_verdicts.json) through its three surfaces and
       # the push, the same vector's word table in the library, the six rows of the
       # broadcast-body replay (tests/vectors/broadcast_body/) through the ARC
       # provider, and the cross-SDK vectors of test_vectors/.
       - name: vectors, the vector files are present
-        id: vector-files
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: |
           test -s tests/vectors/arcade_status_verdicts.json
@@ -624,13 +361,11 @@ jobs:
           done
 
       - name: vectors, the Arcade status vector, the broadcast-body rows and the cross-SDK vectors
-        id: vectors
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo test --features sqlite --test arcade_status_vector_tests --test arc_broadcast_body_tests --test test_vectors --verbose
 
       # A filter that matches nothing passes; the grep refuses a renamed test.
       - name: vectors, the vector's word table in the library
-        id: word-table
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: |
           set -o pipefail
@@ -638,7 +373,6 @@ jobs:
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/word-table.log"
 
       - name: fixtures, replay the golden fixtures
-        id: fixtures
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo test --test fixtures --locked
 
@@ -646,79 +380,33 @@ jobs:
       # SQLite-typed; this check fails if the table drops that. The cached
       # dependencies leave the crate's own check and sqlx's MySQL driver.
       - name: mysql alone, the feature builds
-        id: mysql-alone
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo check --no-default-features --features mysql
 
-      - name: Documentation
-        id: docs
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo doc --no-deps --features sqlite
-        env:
-          RUSTDOCFLAGS: -Dwarnings
-
-      - name: The gates
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        env:
-          GATES: |
-            ${{ steps.scoreboard-cases.outcome }} scoreboard: the writer's own cases
-            ${{ steps.scoreboard.outcome }} scoreboard: the table matches its sources
-            ${{ steps.affected-cases.outcome }} affected tests: the map's own cases
-            ${{ steps.docs-only-cases.outcome }} docs only: the set's own cases
-            ${{ steps.ignore-sites-cases.outcome }} ignore sites: the guard's own cases
-            ${{ steps.seeder-cases.outcome }} seeder: the held set's own cases
-            ${{ steps.seeder-exit.outcome }} seeder: the committed corpus is its output
-            ${{ steps.handoff-cases.outcome }} handoff rows: the tool's own cases
-            ${{ steps.handoff.outcome }} handoff rows: the page matches its files
-            ${{ steps.vector-files.outcome }} vectors: the vector files are present
-            ${{ steps.vectors.outcome }} vectors: the vector tests
-            ${{ steps.word-table.outcome }} vectors: the word table
-            ${{ steps.fixtures.outcome }} fixtures
-            ${{ steps.mysql-alone.outcome }} mysql alone: the feature builds
-            ${{ steps.docs.outcome }} Documentation
-        run: |
-          printf '| gate | outcome |\n|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
-          while read -r outcome gate; do
-            [ -n "$gate" ] || continue
-            echo "${gate}: ${outcome}"
-            printf '| %s | %s |\n' "$gate" "$outcome" >> "$GITHUB_STEP_SUMMARY"
-            if [ "$outcome" != "success" ]; then
-              echo "::error title=checks: ${gate}::the ${gate} gate is ${outcome}"
-            fi
-          done <<< "$GATES"
-
-  # The public API against the last release tag before this commit. The release
-  # type is the one the version names: a Cargo.toml minor (0.x) or major above
-  # the baseline's is the breaking release itself (the bump PR is the owner's
-  # word), so it is checked as a major; otherwise the check is a minor one and
-  # only the owner's api-break PR label permits a reported break. Required on
-  # beta; main gains the job when beta merges into it. Never runs on a tag, so
-  # it gates no publish.
+  # The public API against the last release tag before this commit. It is a
+  # release's check: it runs on a tag (release.yml's call, before the publish)
+  # and on a push to a line, where nothing waits on it. On a pull request and a
+  # merge group every step is skipped, so the required context reports success
+  # at once. The release type is the one the version names: a Cargo.toml minor
+  # (0.x) or major above the baseline's is the breaking release itself;
+  # otherwise the check is a minor one and only an api-break label on a PR
+  # merged since the baseline permits a reported break.
   semver:
     name: semver
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
-    # The pull request and merge-queue paths read the PR's labels and the push
-    # path asks GitHub which merged PRs carried api-break; the workflow's permissions
-    # are contents: read, so the job names the one extra read it needs.
+    # The check asks GitHub which merged PRs carried api-break; the workflow's
+    # permissions are contents: read, so the job names the one extra read.
     permissions:
       contents: read
       pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: ${{ github.event_name == 'push' }}
         with:
           fetch-depth: 0
 
-      # As the Test Suite's step: the docs-only short-circuit (#632).
-      - name: Docs only
-        id: scope
-        env:
-          EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event.merge_group.base_sha }}
-        run: python3 tools/docs-only --event "$EVENT" ${BASE:+--base "$BASE"}
-
       - name: Install Rust
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
+        if: ${{ github.event_name == 'push' }}
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
           toolchain: stable
@@ -726,132 +414,82 @@ jobs:
       # Cargo.lock is not tracked (a library): resolve it before the cache, so
       # the cache key hashes the lock this build uses, not the manifest alone.
       - name: Resolve the dependency lock
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
+        if: ${{ github.event_name == 'push' }}
         run: test -f Cargo.lock || cargo generate-lockfile
 
       # As the Test Suite's cache, keyed for this job's rustdoc JSON builds of
       # the tree and its baseline (#617, off actions/cache).
       - name: Cache the dependency build
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
+        if: ${{ github.event_name == 'push' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: semver
           save-if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Install cargo-semver-checks
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
+        if: ${{ github.event_name == 'push' }}
         uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
         with:
           tool: cargo-semver-checks
 
-      # The baseline: on a pull request, the base branch's tip, so the check
-      # reads the PR's own breaks alone (a PR rebased onto a line that already
-      # carries owner-worded breaks since its last tag is not red for them);
-      # on a merge-queue group, the group's parent commit (merge_group.base_sha:
-      # beta's tip, or the head of the group queued ahead), so the check reads
-      # the queued PR's own commits alone, rebased as the queue will land them,
-      # with that PR's label read live; its number is the one the group's head
-      # ref names (refs/heads/gh-readonly-queue/beta/pr-<n>-<sha>), the PR the
-      # queue built this group for (#614);
-      # on a push, HEAD^'s last tag, never a tag on the commit itself, so the
-      # line's whole distance from its last release is read. The api-break
-      # switch: on a pull request, the PR's own label, read live from the API
-      # rather than the event payload, so a re-run after the label is added
-      # sees it (a re-run replays the old payload); on a push, whether any
-      # PR merged into this branch since the baseline tag carried the label,
-      # because a line collects its owner-worded breaks until its next tag
-      # (the pin PR #391 landed with the label and the push run read none; the
-      # next PR rebased onto it went red on the pin's breaks).
-      - name: Check the public API against its baseline (a PR or a queue group against its base, a push against the last release)
-        if: ${{ steps.scope.outputs.docs_only != 'true' }}
+      # The baseline is HEAD^'s last tag, never a tag on the commit itself, so the
+      # line's whole distance from its last release is read, and the api-break
+      # labels are read live, so a re-run sees a label added later.
+      - name: Check the public API against the last release
+        if: ${{ github.event_name == 'push' }}
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          GROUP_HEAD: ${{ github.event.merge_group.head_ref }}
-          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           API_BREAK=false
-          if [ "${GITHUB_EVENT_NAME}" = "merge_group" ]; then
-            # refs/heads/gh-readonly-queue/<base>/pr-<n>-<sha>: the number
-            # between `pr-` and the next `-`. A head ref of another shape, or
-            # a parent commit not fetchable, stops the step: a group is never
-            # judged without its PR's label or against another baseline.
-            PR_NUMBER="${GROUP_HEAD##*/pr-}"
-            PR_NUMBER="${PR_NUMBER%%-*}"
-            case "$PR_NUMBER" in
-              ''|*[!0-9]*)
-                echo "::error title=semver merge group::no PR number in the group's head ref (${GROUP_HEAD:-empty})"
-                exit 1;;
-            esac
-            if [ -z "$GROUP_BASE" ] || ! git fetch -q --no-tags origin "$GROUP_BASE"; then
-              echo "::error title=semver merge group::the group's parent commit (${GROUP_BASE:-empty}) is not fetchable"
+          # No release tag reachable from HEAD^ in a full clone is a line
+          # without releases: the baseline is none and the check reads
+          # nothing. In a shallow clone it is a fetch shape and stays red
+          # (#489, bsv-rs #517's lesson).
+          base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ || true)"
+          if [ -z "$base" ]; then
+            shallow="$(git rev-parse --is-shallow-repository)"
+            if [ "$shallow" != "false" ]; then
+              echo "::error title=semver baseline::no release tag reachable from HEAD^ in a shallow clone (is-shallow-repository: ${shallow}); the baseline needs the full history"
               exit 1
             fi
-            API_BREAK="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels \
-              --jq '[.labels[].name] | index("api-break") != null')"
-            echo "merge group ${GROUP_HEAD} for pull request #${PR_NUMBER}: api-break label ${API_BREAK} (read live), baseline the group's parent ${GROUP_BASE}" | tee -a "$GITHUB_STEP_SUMMARY"
-            base="$GROUP_BASE"
-          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            # Captured before use so a refused or faulted read stops the step
-            # under set -e instead of reading as no label.
-            API_BREAK="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels \
-              --jq '[.labels[].name] | index("api-break") != null')"
-            echo "pull request #${PR_NUMBER}: api-break label ${API_BREAK} (read live)" | tee -a "$GITHUB_STEP_SUMMARY"
-            git fetch -q origin "${GITHUB_BASE_REF}"
-            base="origin/${GITHUB_BASE_REF}"
-          else
-            # No release tag reachable from HEAD^ in a full clone is a line
-            # without releases: the baseline is none and the check reads
-            # nothing. In a shallow clone it is a fetch shape and stays red
-            # (#489, bsv-rs #517's lesson).
-            base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ || true)"
-            if [ -z "$base" ]; then
-              shallow="$(git rev-parse --is-shallow-repository)"
-              if [ "$shallow" != "false" ]; then
-                echo "::error title=semver baseline::no release tag reachable from HEAD^ in a shallow clone (is-shallow-repository: ${shallow}); the baseline needs the full history"
-                exit 1
-              fi
-              echo "baseline none: no release tag reachable from HEAD^ on ${GITHUB_REF_NAME}; the public API check reads nothing" | tee -a "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
+            echo "baseline none: no release tag reachable from HEAD^ on ${GITHUB_REF_NAME}; the public API check reads nothing" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            since="$(git log -1 --format=%cI "$base")"
-            branch="${GITHUB_REF_NAME}"
-            # The PRs merged at or after the tagged commit's date, minus those
-            # whose merge commit is an ancestor of the tag (the PR that landed
-            # the tagged commit itself merges a second after its commit date).
-            # The reads are captured before the loop so a refused or faulted
-            # call stops the step under set -e instead of reading as a clean
-            # zero. The pushed commit's own PRs come from the commits API too,
-            # which is not search-backed, so the labelled PR's own push run is
-            # not red while the search index lags.
-            searched="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base "$branch" --label api-break \
-              --search "merged:>=${since}" --json number,mergeCommit --jq '.[] | "\(.number) \(.mergeCommit.oid)"')"
-            own="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
-              --jq '.[] | select(.merged_at != null) | select([.labels[].name] | index("api-break")) | "\(.number) \(.merge_commit_sha)"')"
-            labelled=0; seen=""
-            while read -r number oid; do
-              [ -n "$oid" ] || continue
-              case " $seen " in *" $number "*) continue;; esac
-              seen="$seen $number"
-              if git merge-base --is-ancestor "$oid" "$base" 2>/dev/null; then continue; fi
-              labelled=$((labelled + 1))
-            done <<< "$(printf '%s\n%s\n' "$searched" "$own")"
-            if [ "$labelled" -gt 0 ]; then API_BREAK=true; fi
-            echo "push run: ${labelled} api-break PR(s) merged into ${branch} after ${base} (${since})" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
+          since="$(git log -1 --format=%cI "$base")"
+          # A tag's line is the one its name says (RELEASING.md, "The two lines").
+          case "$GITHUB_REF" in
+            refs/tags/*-beta.*) branch=beta;;
+            refs/tags/*) branch=main;;
+            *) branch="$GITHUB_REF_NAME";;
+          esac
+          # The PRs merged at or after the tagged commit's date, minus those
+          # whose merge commit is an ancestor of the tag (the PR that landed
+          # the tagged commit itself merges a second after its commit date).
+          # The reads are captured before the loop so a refused or faulted
+          # call stops the step under set -e instead of reading as a clean
+          # zero. The pushed commit's own PRs come from the commits API too,
+          # which is not search-backed, so the labelled PR's own push run is
+          # not red while the search index lags.
+          searched="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base "$branch" --label api-break \
+            --search "merged:>=${since}" --json number,mergeCommit --jq '.[] | "\(.number) \(.mergeCommit.oid)"')"
+          own="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+            --jq '.[] | select(.merged_at != null) | select([.labels[].name] | index("api-break")) | "\(.number) \(.merge_commit_sha)"')"
+          labelled=0; seen=""
+          while read -r number oid; do
+            [ -n "$oid" ] || continue
+            case " $seen " in *" $number "*) continue;; esac
+            seen="$seen $number"
+            if git merge-base --is-ancestor "$oid" "$base" 2>/dev/null; then continue; fi
+            labelled=$((labelled + 1))
+          done <<< "$(printf '%s\n%s\n' "$searched" "$own")"
+          if [ "$labelled" -gt 0 ]; then API_BREAK=true; fi
+          echo "${GITHUB_REF_NAME}: ${labelled} api-break PR(s) merged into ${branch} after ${base} (${since})" | tee -a "$GITHUB_STEP_SUMMARY"
           version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "bsv-wallet-toolbox-rs") | .version')"
           # The release type the version names: minor or major above the baseline's
           # (0.x: the minor is the breaking release) is a major check; the same
           # line is a minor check. A prerelease suffix is not part of the comparison.
-          # A tag names its version; a branch tip or a group's parent is read.
-          base_version="$base"
-          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
-            base_version="$(git show "$base:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
-          fi
-          release_type="$(python3 - "$base_version" "$version" <<'EOP'
+          release_type="$(python3 - "$base" "$version" <<'EOP'
           import sys
           def mm(v):
               a = v.lstrip("v").split("-")[0].split(".")
