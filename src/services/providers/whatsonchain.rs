@@ -826,12 +826,19 @@ impl WhatsOnChain {
                         depth: None,
                         ..Default::default()
                     },
-                    Some(d) if d.error.as_deref() == Some("unknown") => TxStatusDetail {
-                        txid: txid.clone(),
-                        status: "unknown".to_string(),
-                        depth: None,
-                        ..Default::default()
-                    },
+                    // An error word without a block is no word that the
+                    // transaction is held.
+                    Some(d)
+                        if d.error.as_deref() == Some("unknown")
+                            || (d.confirmations.is_none() && d.has_error()) =>
+                    {
+                        TxStatusDetail {
+                            txid: txid.clone(),
+                            status: "unknown".to_string(),
+                            depth: None,
+                            ..Default::default()
+                        }
+                    }
                     Some(d) if d.confirmations.is_none() => TxStatusDetail {
                         txid: txid.clone(),
                         status: "known".to_string(),
@@ -1136,6 +1143,13 @@ struct WocTxStatus {
     blocktime: Option<u64>,
     confirmations: Option<u32>,
     error: Option<String>,
+}
+
+impl WocTxStatus {
+    /// Does the entry carry an error word?
+    fn has_error(&self) -> bool {
+        self.error.as_deref().is_some_and(|e| !e.is_empty())
+    }
 }
 
 #[cfg(feature = "break-glass-script-history")]

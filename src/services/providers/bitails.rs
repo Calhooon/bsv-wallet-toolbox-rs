@@ -923,7 +923,9 @@ impl Bitails {
         let mut results = Vec::new();
 
         for txid in txids {
-            match self.get_tx_info(txid).await? {
+            // A document about another txid is no word about this one.
+            let info = self.get_tx_info(txid).await?;
+            match info.filter(|i| i.txid.eq_ignore_ascii_case(txid)) {
                 Some(info) => {
                     let (status, depth) = if info.block_height.is_some() {
                         ("mined".to_string(), Some(1))
