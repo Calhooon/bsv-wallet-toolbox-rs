@@ -46,6 +46,14 @@ async fn apply_later(s: &StorageSqlx, chunk: SyncChunk) {
     s.process_sync_chunk(args, chunk).await.unwrap();
 }
 
+/// The first chunk of a run of the sender `from`.
+async fn apply_from(s: &StorageSqlx, from: &str, mut chunk: SyncChunk) {
+    let mut args = args_for(ALICE);
+    args.from_storage_identity_key = from.to_string();
+    chunk.from_storage_identity_key = from.to_string();
+    s.process_sync_chunk(args, chunk).await.unwrap();
+}
+
 /// A coin of 1000 received in transaction `n` under `reference`: the
 /// transaction's id and the output's.
 async fn received(s: &StorageSqlx, u: i64, n: u8, reference: &str, day: &str) -> (i64, i64) {
@@ -543,6 +551,37 @@ async fn waiting(s: &StorageSqlx) -> i64 {
         "SELECT COUNT(*) FROM sync_states s, json_each(s.sync_map, '$.awaitedSpender.idMap')",
     )
     .await
+}
+
+/// A coin one sender closed without its spender awaits it no more once
+/// another sender offers it or brings the spender, by name or by bytes.
+#[tokio::test]
+async fn a_coin_resolved_by_another_sender_awaits_no_spender() {
+    let other = "3".repeat(64);
+    let spend = || spend_of(1, 6, "spend", TransactionStatus::Unproven);
+    for (row, spender, want) in [
+        (Some(coin(1, 9, true, None)), None, (true, None)),
+        (
+            Some(coin(1, 9, false, Some(6))),
+            Some(transaction(6, "spend", None)),
+            (false, Some("spend")),
+        ),
+        (None, Some(spend()), (false, Some("spend"))),
+    ] {
+        let (s, u) = alices(DST).await;
+        received(&s, u, 1, "r", D1).await;
+        apply(&s, outputs(coin(1, 5, false, None))).await;
+        assert_eq!(
+            (coins(&s).await, waiting(&s).await),
+            (vec![(false, None)], 1)
+        );
+        let mut chunk = transactions(spender.into_iter().collect());
+        chunk.outputs = row.map(|row| vec![row]);
+        apply_from(&s, &other, chunk).await;
+        let want = (want.0, want.1.map(str::to_string));
+        assert_eq!(coins(&s).await, [want.clone()]);
+        assert_eq!(waiting(&s).await, 0, "{want:?}");
+    }
 }
 
 // 6. A purpose and a history.

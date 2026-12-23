@@ -4,7 +4,7 @@
 //! A coin the sender holds closed (not spendable) may come before the
 //! transaction that spends it, or from a sender that names no spender. It is
 //! stored closed and AWAITS its spender: the sync's stored map keeps it
-//! (`sync_map::Ids::awaited`), the spender is set when it arrives, by its
+//! ([`Waits`]), the spender is set when it arrives, by its
 //! id ([`settle_named`]) or by the coin its bytes spend, asked once a chunk's
 //! rows are in ([`settle_spends`]) and at the end of a run
 //! ([`settle_waiting`]), and until then nothing here that opens a transaction's own
@@ -39,6 +39,25 @@ pub(super) struct Held {
     pub(super) spent_by: Option<i64>,
     /// `spent_by` is a transaction that is not `failed` here.
     pub(super) spent: bool,
+}
+
+/// The coins that await their spender, as one sender's sync knows them.
+#[derive(Clone, Default)]
+pub(super) struct Waits {
+    /// This store's outputs, each with the sender's id of the spender it
+    /// awaits, [`UNNAMED`] where none is named.
+    pub(super) awaited: HashMap<i64, i64>,
+    /// The outputs this chunk opened or gave their spender: no sender's sync
+    /// awaits one for them any more.
+    pub(super) resolved: HashSet<i64>,
+}
+
+impl Waits {
+    /// The output `id` is offered or has its spender.
+    fn resolve(&mut self, id: i64) {
+        self.awaited.remove(&id);
+        self.resolved.insert(id);
+    }
 }
 
 /// What the merge writes.
@@ -93,19 +112,22 @@ pub(super) fn merged(held: Option<Held>, newer: bool, spendable: bool, named: Na
     }
 }
 
-/// Keeps or drops the output `id` among the coins that await their spender,
-/// after `merged`. `void`: the sender's own row of the coin's transaction is
+/// Keeps or drops the output `id` among the coins that await their spender
+/// (`waits`), after `merged`. `void`: the sender's own row of the coin's transaction is
 /// `failed`, which closes the coin unspent.
-pub(super) fn keep_awaited(awaited: &mut HashMap<i64, i64>, id: i64, merged: Merged, void: bool) {
+pub(super) fn keep_awaited(waits: &mut Waits, id: i64, merged: Merged, void: bool) {
     match merged.awaits {
-        Awaits::Spender(UNNAMED) if !void => {
-            awaited.entry(id).or_insert(UNNAMED);
-        }
-        Awaits::Spender(UNNAMED) | Awaits::Nothing => {
-            awaited.remove(&id);
+        Awaits::Nothing => waits.resolve(id),
+        Awaits::Spender(UNNAMED) if void => {
+            waits.awaited.remove(&id);
         }
         Awaits::Spender(spender) => {
-            awaited.insert(id, spender);
+            waits.resolved.remove(&id);
+            if spender == UNNAMED {
+                waits.awaited.entry(id).or_insert(UNNAMED);
+            } else {
+                waits.awaited.insert(id, spender);
+            }
         }
         Awaits::AsBefore => {}
     }
@@ -130,7 +152,7 @@ pub(super) async fn settle_named(
     (theirs, here): (i64, i64),
     status: &str,
     coins: &HashMap<i64, Vec<i64>>,
-    awaited: &mut HashMap<i64, i64>,
+    waits: &mut Waits,
 ) -> Result<()> {
     if status == TransactionStatus::Failed.as_str() {
         return Ok(());
@@ -141,7 +163,7 @@ pub(super) async fn settle_named(
             .bind(output)
             .execute(&mut *conn)
             .await?;
-        awaited.remove(output);
+        waits.resolve(*output);
     }
     Ok(())
 }
@@ -156,7 +178,7 @@ pub(super) async fn settle_spends(
     user_id: i64,
     here: i64,
     raw: &[u8],
-    awaited: &mut HashMap<i64, i64>,
+    waits: &mut Waits,
 ) -> Result<()> {
     let txid: Option<String> = sqlx::query_scalar(
         "SELECT txid FROM transactions \
@@ -169,7 +191,7 @@ pub(super) async fn settle_spends(
         .and_then(|txid| super::abort_recovery::transaction_of(&txid, raw))
         .map(|tx| extract_input_outpoints(&tx));
     for outpoint in spends.into_iter().flatten() {
-        spend(&mut *conn, user_id, here, &outpoint, awaited).await?;
+        spend(&mut *conn, user_id, here, &outpoint, waits).await?;
     }
     Ok(())
 }
@@ -181,13 +203,13 @@ pub(super) async fn settle_spends(
 pub(super) async fn settle_waiting(
     conn: &mut SqliteConnection,
     user_id: i64,
-    awaited: &mut HashMap<i64, i64>,
+    waits: &mut Waits,
 ) -> Result<()> {
     const PAGE: i64 = 500;
-    if awaited.is_empty() {
+    if waits.awaited.is_empty() {
         return Ok(());
     }
-    let ids: Vec<i64> = awaited.keys().copied().collect();
+    let ids: Vec<i64> = waits.awaited.keys().copied().collect();
     let waiting: Vec<(String, u32)> = sqlx::query_as(
         "SELECT t.txid, o.vout FROM outputs o \
          JOIN transactions t ON t.transaction_id = o.transaction_id \
@@ -227,7 +249,7 @@ pub(super) async fn settle_waiting(
                 continue;
             }
             for outpoint in &spends {
-                spend(&mut *conn, user_id, *here, outpoint, awaited).await?;
+                spend(&mut *conn, user_id, *here, outpoint, waits).await?;
             }
         }
     }
@@ -241,7 +263,7 @@ async fn spend(
     user_id: i64,
     here: i64,
     (txid, vout): &(String, u32),
-    awaited: &mut HashMap<i64, i64>,
+    waits: &mut Waits,
 ) -> Result<()> {
     let spent: Vec<i64> = sqlx::query_scalar(
         "UPDATE outputs SET spendable = 0, spent_by = ? \
@@ -257,7 +279,7 @@ async fn spend(
     .fetch_all(&mut *conn)
     .await?;
     for output in spent {
-        awaited.remove(&output);
+        waits.resolve(output);
     }
     Ok(())
 }

@@ -7,11 +7,12 @@
 //! one object per entity with its `entityName`, `idMap` and `count`. A peer
 //! that drives the sync takes its next offsets from the counts.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::sync::entity_names as entity;
+use super::sync_spends::Waits;
 use crate::error::{Error, Result};
 use crate::storage::{RequestSyncChunkArgs, SyncChunk, SyncMap};
 
@@ -29,7 +30,7 @@ type Stored = BTreeMap<String, StoredEntity>;
 /// The stored entry of the sender's user number. The reference keeps none
 /// and passes over it.
 const USER: &str = "user";
-/// The stored entry of [`Ids::awaited`], which the reference passes over too.
+/// The stored entry of [`Waits::awaited`], which the reference passes over too.
 pub(super) const AWAITED: &str = "awaitedSpender";
 /// The stored entry of [`Ids::failed`], the same.
 const FAILED: &str = "failedTransaction";
@@ -41,10 +42,8 @@ pub(super) struct Ids {
     /// The sender's number for the synced user, from the user row a run
     /// starts with; a request that names it comes chunks later.
     pub(super) sender: Option<i64>,
-    /// This store's outputs that a sync closed and whose spender has not
-    /// come, each with the sender's id of it, 0 where none is named
-    /// (`sync_spends`).
-    pub(super) awaited: HashMap<i64, i64>,
+    /// The coins that await their spender (`sync_spends`).
+    pub(super) waits: Waits,
     /// The sender's transactions whose own rows read `failed`, each with
     /// this store's row.
     pub(super) failed: HashMap<i64, i64>,
@@ -86,7 +85,10 @@ pub(super) fn ids_before(stored: &str, args: &RequestSyncChunkArgs, held: &SyncM
     Ok(Ids {
         rows: ids,
         sender,
-        awaited,
+        waits: Waits {
+            awaited,
+            ..Waits::default()
+        },
         failed,
     })
 }
@@ -120,7 +122,7 @@ pub(super) fn stored_after(
     let sender = ids.sender.map(|sender| (sender, user_id));
     for (name, id_map) in [
         (USER, sender.into_iter().collect()),
-        (AWAITED, ids.awaited),
+        (AWAITED, ids.waits.awaited),
         (FAILED, ids.failed),
     ] {
         if !id_map.is_empty() {
@@ -133,6 +135,47 @@ pub(super) fn stored_after(
         }
     }
     Ok(serde_json::to_string(&stored)?)
+}
+
+/// Takes the outputs `resolved` in the sync `state` off the coins that the
+/// user's other senders' maps say await a spender.
+pub(super) async fn resolve_elsewhere(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: i64,
+    state: i64,
+    resolved: &HashSet<i64>,
+) -> Result<()> {
+    if resolved.is_empty() {
+        return Ok(());
+    }
+    let maps: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT sync_state_id, sync_map FROM sync_states \
+         WHERE user_id = ? AND sync_state_id <> ? AND instr(sync_map, ?) > 0",
+    )
+    .bind(user_id)
+    .bind(state)
+    .bind(format!("\"{AWAITED}\""))
+    .fetch_all(&mut *conn)
+    .await?;
+    for (other, map) in maps {
+        // One that does not read holds nothing back (`awaited_outputs`).
+        let Ok(mut map) = serde_json::from_str::<Stored>(&map) else {
+            continue;
+        };
+        let Some(awaited) = map.get_mut(AWAITED).map(|entity| &mut entity.id_map) else {
+            continue;
+        };
+        let before = awaited.len();
+        awaited.retain(|output, _| !resolved.contains(output));
+        if awaited.len() != before {
+            sqlx::query("UPDATE sync_states SET sync_map = ? WHERE sync_state_id = ?")
+                .bind(serde_json::to_string(&map)?)
+                .bind(other)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// The entities whose ids other rows name, each with its map.

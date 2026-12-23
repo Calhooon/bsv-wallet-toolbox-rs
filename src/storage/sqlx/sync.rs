@@ -433,6 +433,9 @@ pub async fn process_sync_chunk_internal(
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
     let result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
+    let resolved = std::mem::take(&mut ids.waits.resolved);
+    super::sync_map::resolve_elsewhere(&mut write, user.user_id, state.sync_state_id, &resolved)
+        .await?;
     let stored = super::sync_map::stored_after(
         ids.clone(),
         user.user_id,
@@ -558,7 +561,7 @@ async fn apply_chunk(
     }
 
     if chunk_is_empty {
-        super::sync_spends::settle_waiting(&mut *conn, user_id, &mut ids.awaited).await?;
+        super::sync_spends::settle_waiting(&mut *conn, user_id, &mut ids.waits).await?;
         result.done = true;
         return Ok(result);
     }
@@ -644,7 +647,7 @@ async fn apply_chunk(
     // Process transactions
     let mut brought: Vec<(i64, &[u8])> = Vec::new();
     if let Some(transactions) = &chunk.transactions {
-        let awaiting = super::sync_spends::by_spender(&ids.awaited);
+        let awaiting = super::sync_spends::by_spender(&ids.waits.awaited);
         for tx in transactions {
             let raw = tx.raw_tx.as_deref();
             let named = tx.proof_txid.is_some();
@@ -660,7 +663,7 @@ async fn apply_chunk(
                 (tx.transaction_id, upsert_result.local_id),
                 &status,
                 &awaiting,
-                &mut ids.awaited,
+                &mut ids.waits,
             )
             .await?;
             brought.extend(raw.map(|raw| (upsert_result.local_id, raw)));
@@ -736,7 +739,7 @@ async fn apply_chunk(
             let (upsert_result, spending) =
                 upsert_output(&mut *conn, user_id, output, tx_id, local_basket_id, named).await?;
             super::sync_spends::keep_awaited(
-                &mut ids.awaited,
+                &mut ids.waits,
                 upsert_result.local_id,
                 spending,
                 ids.failed.contains_key(&output.transaction_id),
@@ -758,7 +761,7 @@ async fn apply_chunk(
 
     // What the chunk's transactions spend, now that its coins are in.
     for (here, raw) in brought {
-        super::sync_spends::settle_spends(&mut *conn, user_id, here, raw, &mut ids.awaited).await?;
+        super::sync_spends::settle_spends(&mut *conn, user_id, here, raw, &mut ids.waits).await?;
     }
 
     // Process tx label maps (need transaction and label ID translation)
