@@ -280,3 +280,56 @@ async fn a_request_with_no_batch_reads_as_none() {
         assert_eq!(read[0].batch, None, "{stored}");
     }
 }
+
+// 6. A purpose and a history.
+
+/// An empty purpose is no purpose: the stored one stays, and `provided_by`.
+#[tokio::test]
+async fn an_empty_purpose_keeps_the_stored_one() {
+    let (s, u) = alices(DST).await;
+    received(&s, u, 1, "r", D1).await;
+    let mut o = coin(1, 9, true, None);
+    o.purpose = Some(String::new());
+    apply(&s, outputs(o)).await;
+    let got: (String, String) = ::sqlx::query_as("SELECT provided_by, purpose FROM outputs")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(got, ("storage".to_string(), "receive".to_string()));
+}
+
+/// Every note of a history that arrives is kept beside the held ones, a
+/// second time adding none.
+#[tokio::test]
+async fn a_history_with_more_notes_is_united() {
+    const A: &str = r#"{"what":"a","when":"2026-01-01T00:00:00Z"}"#;
+    const A_MORE: &str = r#"{"what":"a","when":"2026-01-01T00:00:00Z","x":1}"#;
+    const B: &str = r#"{"what":"b","when":"2026-01-02T00:00:00Z"}"#;
+    let of = |notes: &[&str]| format!(r#"{{"notes":[{}]}}"#, notes.join(","));
+    for (held, theirs, want) in [
+        (of(&[A]), of(&[A, A_MORE, B]), of(&[A, A_MORE, B])),
+        (of(&[A]), of(&[A_MORE]), of(&[A_MORE])),
+        (of(&[A_MORE]), of(&[A]), of(&[A_MORE])),
+        (String::new(), of(&[A, B]), of(&[A, B])),
+        (r#"{"notes":null}"#.to_string(), of(&[A, B]), of(&[A, B])),
+        (
+            "[]".to_string(),
+            of(&[A]),
+            format!(r#"{{"notes":[{A}],"previous":"[]"}}"#),
+        ),
+    ] {
+        let (s, _) = alices(DST).await;
+        let t = "a".repeat(64);
+        exec(&s, &format!("INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,created_at,updated_at) VALUES ('{t}','unmined',2,'{held}',1,'{{}}',X'aa',{D1},{D1})")).await;
+        let mut r = request(3, &t, None);
+        r.history = theirs;
+        let mut chunk = chunk_for(ALICE);
+        chunk.proven_tx_reqs = Some(vec![r]);
+        for _ in 0..2 {
+            apply(&s, chunk.clone()).await;
+            let got: serde_json::Value =
+                serde_json::from_str(&req_row(&s, &t).await.5).expect(&held);
+            assert_eq!(got, serde_json::from_str::<serde_json::Value>(&want).unwrap());
+        }
+    }
+}

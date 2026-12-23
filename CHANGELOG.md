@@ -341,8 +341,11 @@
     this store's number, where the reference and 0.13.10 keep the sender's.
     A user the sync does not bring has none here, so its number is left out
     of the note.
-  - A newer output row without a `purpose` keeps the stored `purpose` and
-    `provided_by`: a received coin stays one.
+  - Every note that arrives is kept, where one with a property more than a
+    held note was left out, and so was every note beside a held history of
+    empty text.
+  - A newer output row without a `purpose`, or with an empty one, keeps the
+    stored `purpose` and `provided_by`: a received coin stays one.
   - A `completed` transaction of exactly 64 bytes whose bytes come only with
     its request, in the same chunk or a later one, is `unproven` once the
     request is stored (`tests/sync_row_merge_tests.rs`).

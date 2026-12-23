@@ -2298,8 +2298,9 @@ async fn upsert_output(
         // edf6e03, :340-357) assigns these columns and no others: it leaves
         // transaction_id (the match key), satoshis, derivation_prefix,
         // derivation_suffix and sequence_number as stored (#276, #298). A
-        // store that does not send `purpose` says nothing of it, nor of
+        // store that sends no `purpose`, or `''`, says nothing of it, nor of
         // `provided_by`: both stay, so a received coin is still one.
+        let purpose = super::sync_merge::said(output.purpose.clone());
         if output.updated_at > local_updated {
             sqlx::query(
                 r#"
@@ -2322,8 +2323,8 @@ async fn upsert_output(
             .bind(output.change)
             .bind(&output.sender_identity_key)
             .bind(&output.custom_instructions)
-            .bind(output.purpose.as_ref().map(|_| &output.provided_by))
-            .bind(&output.purpose)
+            .bind(purpose.as_ref().map(|_| &output.provided_by))
+            .bind(&purpose)
             .bind(&output.output_description)
             .bind(local_spent_by)
             .bind(&output.spending_description)

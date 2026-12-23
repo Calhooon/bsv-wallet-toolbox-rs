@@ -72,38 +72,54 @@ pub(super) fn mapped_history(history: &str, sender: Option<i64>, here: i64) -> S
 }
 
 /// `held` with the notes of `incoming` (already [`mapped_history`]) it does
-/// not have, in the reference's order, `when` then `what`. A history that is
-/// not `{"notes": [...]}` adds nothing, and one held is left as it is.
+/// not have, in the reference's order, `when` then `what`. A note is held
+/// where an equal one is, or one that differs only by properties one of the
+/// two lacks: the fuller stands, and one held note answers for one incoming.
+/// A held text that is no history is kept under `previous`, as
+/// `append_req_history_note` keeps it; an incoming one adds nothing.
 pub(super) fn merged_history(held: &str, incoming: &str) -> String {
-    let merge = || {
-        let mut value: Value = serde_json::from_str(held).ok()?;
-        let theirs: Value = serde_json::from_str(incoming).ok()?;
-        let notes = value
-            .as_object_mut()?
-            .entry("notes")
-            .or_insert_with(|| json!([]))
-            .as_array_mut()?;
-        let before = notes.len();
-        for note in theirs.get("notes")?.as_array()? {
-            if note.is_object() && !notes.iter().any(|n| says(n, note) || says(note, n)) {
-                notes.push(note.clone());
-            }
-        }
-        if notes.len() == before {
-            return None;
-        }
-        notes.sort_by_cached_key(|note| {
-            let word = |key| note.get(key).and_then(Value::as_str).unwrap_or_default();
-            format!("{} {}", word("when"), word("what"))
-        });
-        Some(value.to_string())
+    let theirs: Value = serde_json::from_str(incoming).unwrap_or_default();
+    let theirs = theirs.get("notes").and_then(Value::as_array);
+    let mut theirs: Vec<&Value> = theirs.into_iter().flatten().collect();
+    theirs.retain(|note| note.is_object());
+    let mut history = match serde_json::from_str(held) {
+        Ok(Value::Object(history)) => history,
+        _ if held.trim().is_empty() => serde_json::Map::new(),
+        _ => serde_json::Map::from_iter([("previous".to_string(), json!(held))]),
     };
-    merge().unwrap_or_else(|| held.to_string())
+    let mut notes = match history.remove("notes") {
+        Some(Value::Array(notes)) => notes,
+        _ => Vec::new(),
+    };
+    let before = notes.clone();
+    let mut answered: Vec<bool> = notes.iter().map(|n| theirs.contains(&n)).collect();
+    theirs.retain(|note| !before.contains(note));
+    for note in theirs {
+        let like = (0..answered.len())
+            .find(|&i| !answered[i] && (says(&notes[i], note) || says(note, &notes[i])));
+        if let Some(i) = like {
+            answered[i] = true;
+            if says(note, &notes[i]) {
+                notes[i] = note.clone();
+            }
+        } else if !notes.contains(note) {
+            notes.push(note.clone());
+        }
+    }
+    if notes == before {
+        return held.to_string();
+    }
+    notes.sort_by_cached_key(|note| {
+        let word = |key| note.get(key).and_then(Value::as_str).unwrap_or_default();
+        format!("{} {}", word("when"), word("what"))
+    });
+    history.insert("notes".to_string(), Value::Array(notes));
+    Value::Object(history).to_string()
 }
 
 /// Does `note` have every property of `other`? The reference's test of a
 /// note already held. It is asked both ways, for a note whose user was taken
-/// off here and not in the row it is compared with.
+/// off in one of the two rows.
 fn says(note: &Value, other: &Value) -> bool {
     other.as_object().is_some_and(|other| {
         other
