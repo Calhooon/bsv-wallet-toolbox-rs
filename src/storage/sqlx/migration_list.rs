@@ -4,7 +4,9 @@ use sqlx::{Pool, Sqlite};
 
 use crate::error::Result;
 
-/// Every schema migration, in order. Each schema statement is `IF NOT
+/// Every schema migration, in the order they run. 009 runs ahead of 006:
+/// 006 spares a row whose memory reads `accepted`, so the memory's old rows
+/// are turned first and one open settles both. Each schema statement is `IF NOT
 /// EXISTS`, 006's one data statement finds nothing to move a second time,
 /// and 009 runs once a store behind its marker (`handed_pass`), so the
 /// whole list is idempotent on a database at any earlier schema.
@@ -34,14 +36,24 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         super::proof_root_checks::MIGRATION_005_PROOF_ROOT_CHECKS_SQL,
     ),
     (
-        super::held_receipts::MIGRATION_006_HELD_RECEIPTS_NAME,
-        super::held_receipts::MIGRATION_006_HELD_RECEIPTS_SQL,
-    ),
-    (
         super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME,
         super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_SQL,
     ),
+    (
+        super::held_receipts::MIGRATION_006_HELD_RECEIPTS_NAME,
+        super::held_receipts::MIGRATION_006_HELD_RECEIPTS_SQL,
+    ),
 ];
+
+/// The newest migration's name, as `migrate()` reports it: the highest
+/// number, which is not the last to run.
+pub(crate) fn newest_name() -> &'static str {
+    MIGRATIONS
+        .iter()
+        .map(|(name, _)| *name)
+        .max()
+        .unwrap_or_default()
+}
 
 /// Apply one entry of [`MIGRATIONS`]: 009 as one write behind the read of
 /// its marker (`handed_pass`), every other statement by statement behind

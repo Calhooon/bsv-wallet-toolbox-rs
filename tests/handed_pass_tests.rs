@@ -364,3 +364,97 @@ async fn a_store_of_this_line_before_009_opens_with_no_manual_step() {
     c.close().await.unwrap();
     opens_with_no_manual_step(&path).await;
 }
+
+/// The received payment's row and its memory row.
+async fn held_words(path: &str) -> (String, String) {
+    let mut c = raw(path).await;
+    let words = sqlx::query_as(
+        "SELECT t.status, b.status FROM transactions t JOIN broadcast_seen b ON b.txid = t.txid \
+         WHERE t.txid = ?",
+    )
+    .bind(HELD)
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    c.close().await.unwrap();
+    words
+}
+
+/// Moves when another connection commits a write to the store.
+async fn data_version(c: &mut SqliteConnection) -> i64 {
+    sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(c)
+        .await
+        .unwrap()
+}
+
+/// A received `unproven` row beside an old `accepted` row settles in ONE
+/// open whatever its request's word, and every later open writes nothing:
+/// `data_version`, read on a connection of its own, does not move, and the
+/// open succeeds at once under another process's held write lock.
+#[tokio::test]
+async fn one_open_settles_a_received_row_beside_an_old_accepted_row() {
+    // (the request's word, the row after the first open)
+    for (word, want) in [
+        ("unsent", "sending"),
+        ("sending", "sending"),
+        ("unmined", "unproven"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        std::fs::write(&path, include_bytes!("stores/v0_13_10.bin")).unwrap();
+        let mut other = raw(&path).await;
+        sqlx::query("UPDATE proven_tx_reqs SET status = ? WHERE txid = ?")
+            .bind(word)
+            .bind(HELD)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        record(&mut other, HELD, "accepted").await;
+
+        close(open(&path).await.unwrap()).await;
+        let settled = (want.to_string(), "handed".to_string());
+        assert_eq!(held_words(&path).await, settled, "{word}: the first open");
+
+        let before = data_version(&mut other).await;
+        close(open(&path).await.unwrap()).await;
+        assert_eq!(held_words(&path).await, settled, "{word}: the second open");
+        assert_eq!(
+            data_version(&mut other).await,
+            before,
+            "{word}: the second open writes nothing"
+        );
+
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut other)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let locked = open(&path).await;
+        let waited = started.elapsed();
+        close(locked.expect("a later open needs no write lock")).await;
+        assert!(waited < QUICK, "{word}: waited {waited:?}");
+        sqlx::query("ROLLBACK").execute(&mut other).await.unwrap();
+        other.close().await.unwrap();
+    }
+}
+
+/// The store 0.13.10 wrote, unmodified: its received row, whose request is
+/// `unmined`, stays `unproven` across opens.
+#[tokio::test]
+async fn the_unmodified_store_keeps_its_received_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    std::fs::write(&path, include_bytes!("stores/v0_13_10.bin")).unwrap();
+    for _ in 0..2 {
+        close(open(&path).await.unwrap()).await;
+        let mut c = raw(&path).await;
+        let row: String = sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+            .bind(HELD)
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        c.close().await.unwrap();
+        assert_eq!(row, "unproven");
+    }
+}
