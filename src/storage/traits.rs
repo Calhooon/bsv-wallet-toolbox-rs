@@ -1625,7 +1625,7 @@ pub trait MonitorStorage: WalletStorageProvider {
     /// read back in the request's `history` ([`NoSendAsk::of`]).
     ///
     /// `Some(true)`: kept. `Some(false)`: nothing written, the request was
-    /// asked about since `last` or is gone. `None`, the default, for a storage
+    /// asked about since `last`, is `nosend` no longer or is gone. `None`, the default, for a storage
     /// outside this crate: it keeps no asks, and the task then remembers its
     /// own for as long as it lives.
     async fn note_no_send_ask(

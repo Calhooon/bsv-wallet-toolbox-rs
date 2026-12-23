@@ -188,7 +188,7 @@ where
 
     /// Put `ask` in place of the request's `last` one: on the request, or
     /// here where the storage keeps none. `Ok(false)`: another run has asked
-    /// since `last`, and nothing is written.
+    /// since `last` or the request is `nosend` no longer: nothing is written.
     async fn note(&self, txid: &str, last: Option<&NoSendAsk>, ask: &NoSendAsk) -> Result<bool> {
         let kept = self.storage.note_no_send_ask(txid, last, ask).await?;
         if kept.is_some() {
@@ -319,7 +319,7 @@ where
             };
             match self.note(txid, last.as_ref(), &ask).await {
                 Ok(true) => {}
-                Ok(false) => continue, // another run has just asked
+                Ok(false) => continue, // asked by another run, or `nosend` no longer
                 Err(e) => {
                     result.add_error(format!("not asked about {txid}: {e}"));
                     continue;

@@ -3,6 +3,7 @@ use super::{
     ProvenTxReqStatus, Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus,
     WalletServices, WalletStorageReader,
 };
+use crate::storage::sqlx::request_words;
 use crate::storage::traits::with_history_key;
 
 /// The key of a request's history that holds the competitors queued for a
@@ -81,13 +82,14 @@ async fn competitor_proof_meets_our_header(
 /// The competitor's word for our transaction: the proof path's evidence.
 impl StorageSqlx {
     /// Rewrite the history of `txid`'s request, read and written in one
-    /// write transaction, so a note another write adds stands. Answers
+    /// write transaction, so a note another write adds stands; `rewrite` is
+    /// given the history and the status the request has there. Answers
     /// whether it was written: not when `rewrite` answers `None`, nor when
     /// there is no request, for which the writer is not taken.
     async fn rewrite_req_history(
         &self,
         txid: &str,
-        rewrite: impl FnOnce(&str) -> Option<String> + Send,
+        rewrite: impl FnOnce(&str, ProvenTxReqStatus) -> Option<String> + Send,
     ) -> Result<bool> {
         let held: Option<i64> =
             sqlx::query_scalar("SELECT proven_tx_req_id FROM proven_tx_reqs WHERE txid = ?")
@@ -98,15 +100,16 @@ impl StorageSqlx {
             return Ok(false);
         }
         let mut tx = self.write_tx().await?;
-        let row: Option<(i64, String)> =
-            sqlx::query_as("SELECT proven_tx_req_id, history FROM proven_tx_reqs WHERE txid = ?")
-                .bind(txid)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((proven_tx_req_id, history)) = row else {
+        let row: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT proven_tx_req_id, history, status FROM proven_tx_reqs WHERE txid = ?",
+        )
+        .bind(txid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((proven_tx_req_id, history, status)) = row else {
             return Ok(false);
         };
-        let Some(history) = rewrite(&history) else {
+        let Some(history) = rewrite(&history, request_words::read(&status)) else {
             return Ok(false);
         };
         sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
@@ -124,12 +127,14 @@ impl StorageSqlx {
         txid: &str,
         note: serde_json::Value,
     ) -> Result<()> {
-        self.rewrite_req_history(txid, |history| Some(append_req_history_note(history, note)))
-            .await?;
+        self.rewrite_req_history(txid, |history, _| {
+            Some(append_req_history_note(history, note))
+        })
+        .await?;
         Ok(())
     }
 
-    /// Keep `ask` on `txid`'s request while it still holds `last`. Its
+    /// Keep `ask` on `txid`'s request while it is `nosend` and holds `last`. Its
     /// `updated_at` stays, so a sync does not send the request again for it.
     pub(super) async fn note_no_send_ask_impl(
         &self,
@@ -138,8 +143,8 @@ impl StorageSqlx {
         ask: &NoSendAsk,
     ) -> Result<bool> {
         let ask = serde_json::to_value(ask)?;
-        self.rewrite_req_history(txid, |history| {
-            (NoSendAsk::of(history).as_ref() == last)
+        self.rewrite_req_history(txid, |history, status| {
+            (status == ProvenTxReqStatus::NoSend && NoSendAsk::of(history).as_ref() == last)
                 .then(|| with_history_key(history, NoSendAsk::KEY, ask))
         })
         .await
@@ -164,7 +169,7 @@ impl StorageSqlx {
         }
         let mut queued = Vec::new();
         let found = self
-            .rewrite_req_history(txid, |history| {
+            .rewrite_req_history(txid, |history, _| {
                 queued = queued_competitors(history);
                 for c in fresh {
                     if !queued.contains(&c) {

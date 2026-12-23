@@ -338,6 +338,35 @@ async fn two_runs_at_once_over_a_remote_store_ask_once() {
     assert_eq!(asked, clocks.map(once));
 }
 
+/// A request that is no longer `nosend` takes no note, and the caller is told
+/// so: whatever else is written of it, its history stays.
+#[tokio::test]
+async fn a_request_that_is_no_longer_nosend_takes_no_note() {
+    let ask = NoSendAsk {
+        at: Utc::now(),
+        height: TIP,
+        answered: false,
+    };
+    let mut kept = Vec::new();
+    let words = ["nosend", "unsent", "unmined", "completed", "invalid"];
+    for word in words {
+        let store = store([30 * DAY]).await;
+        sqlx::query("UPDATE proven_tx_reqs SET status = ?")
+            .bind(word)
+            .execute(store.writer())
+            .await
+            .unwrap();
+        let answer = store.note_no_send_ask(&txid(0), None, &ask).await.unwrap();
+        let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        kept.push((word, answer, NoSendAsk::of(&history).is_some()));
+    }
+    let want = words.map(|word| (word, Some(word == "nosend"), word == "nosend"));
+    assert_eq!(kept, want);
+}
+
 /// A daemon's task and one-shot runs beside it ask no more than one of them:
 /// the last ask is on the request, beside what its history held, and the
 /// request is no newer for a sync.
