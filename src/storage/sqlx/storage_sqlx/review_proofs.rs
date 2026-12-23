@@ -31,7 +31,8 @@
 //!   `failed` row and an `invalid` request, is left to the unfail task.
 //! - REFUTED (the tracker says the root is not at that height): INVALID and
 //!   COMPLETED are demoted as every refuted unchecked proof is
-//!   (`demote_stale_proof_on`: the request `unmined`, the rows `unproven`).
+//!   (`demote_stale_proof_on`: the rows that link it `unproven`, the request
+//!   `unmined` for a live row, `stale_proofs::live_rows_on`).
 //!   LINKED (`demote_linked_proof_on`): the proof row and its record go and
 //!   the link is cleared, and the row keeps its word. For a live row of the
 //!   txid an `invalid` request asks again (`unmined`) and one that asks is

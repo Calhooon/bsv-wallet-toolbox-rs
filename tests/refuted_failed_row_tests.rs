@@ -18,6 +18,11 @@
 
 use std::sync::Arc;
 
+use bsv_rs::wallet::{AbortActionArgs, ListOutputsArgs};
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::{
+    GetMerklePathResult, GetStatusForTxidsResult, TxStatusDetail,
+};
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::StorageSqlx;
 
@@ -391,4 +396,147 @@ async fn a_live_row_brings_an_invalid_request_back_to_asking() {
             }
         }
     }
+}
+
+/// Providers that answer and know nothing of `n`.
+fn chain_knows_nothing_of(n: u8) -> MockWalletServices {
+    MockWalletServices::builder()
+        .post_beef_service_unavailable()
+        .is_utxo_response(MockResponse::Success(false))
+        .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            name: "status".to_string(),
+            status: "success".to_string(),
+            error: None,
+            results: vec![TxStatusDetail {
+                txid: mined(n).0,
+                status: "unknown".to_string(),
+                ..Default::default()
+            }],
+        }))
+        .get_merkle_path_response(MockResponse::Success(GetMerklePathResult {
+            name: Some("path".to_string()),
+            merkle_path: None,
+            header: None,
+            error: None,
+            notes: vec![],
+        }))
+        .build()
+}
+
+/// Bob's action of `n` at `word`, never broadcast, holding his coin of 2000,
+/// beside `n`'s refuted proof as `kind`: beside the wallet's own `failed`
+/// row as `failed` names it, or with no `failed` row of the txid. After the
+/// passes the request does not ask for the proof, Bob's abort is honoured,
+/// and he counts his coin again and nothing of the action. Returns what is
+/// off.
+async fn a_never_broadcast_row_is_let_go(
+    kind: Kind,
+    failed: Option<Row>,
+    word: &str,
+    n: u8,
+) -> Vec<String> {
+    let (w, _, t, _, _) = shape(kind, failed.unwrap_or(Row::Released), n).await;
+    let (txid, raw, _, _) = mined(n);
+    let (src, vout) = input_of(n);
+    let raw = hex::encode(raw);
+    let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
+    let b = bob.user_id;
+    let basket = w.find_or_create_default_basket(b).await.unwrap().basket_id;
+    let source = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES ({b},'completed','bsrc',0,2000,1,0,'in','{src}',{NOW},{NOW})")).await;
+    let action = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({b},'{word}','action',1,-1000,1,0,'pay','{txid}',X'{raw}',{NOW},{NOW})")).await;
+    let coin = exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,spent_by,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{source},{basket},0,{action},1,{vout},2000,'storage','change','P2PKH','{src}',1,0,X'51',{NOW},{NOW})")).await;
+    exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{action},{basket},1,1,0,1000,'storage','change','P2PKH','{txid}',1,0,X'51',{NOW},{NOW})")).await;
+    if failed.is_none() {
+        exec(
+            &w,
+            &format!("DELETE FROM outputs WHERE transaction_id = {t}"),
+        )
+        .await;
+        if kind == Kind::LinkedNoRequest {
+            // With no request a proof is a candidate by the row that links it.
+            exec(&w, &format!("UPDATE transactions SET proven_tx_id = (SELECT proven_tx_id FROM transactions WHERE transaction_id = {t}) WHERE transaction_id = {action}")).await;
+        }
+        exec(
+            &w,
+            &format!("DELETE FROM transactions WHERE transaction_id = {t}"),
+        )
+        .await;
+    }
+    w.set_services(Arc::new(chain_knows_nothing_of(n)));
+
+    MonitorStorage::review_status(&*w).await.unwrap();
+    w.synchronize_transaction_statuses().await.unwrap();
+    w.un_fail().await.unwrap();
+    w.synchronize_transaction_statuses().await.unwrap();
+
+    let mut wrong = Vec::new();
+    let after = view(&w, n).await;
+    println!("NEVER {kind:?} {failed:?} {word}: {after}");
+    if after.contains("req unmined") {
+        wrong.push(format!("the request asks: {after}"));
+    }
+    let auth = AuthId::with_user_id(BOB, b);
+    let abort = AbortActionArgs {
+        reference: "action".to_string(),
+    };
+    if let Err(e) = w.abort_action(&auth, abort).await {
+        wrong.push(format!("the abort: {e}"));
+    }
+    let held = coin_state(&w, coin, action).await;
+    if held != "spendable 1 spent_by none" {
+        wrong.push(format!("the input: {held}"));
+    }
+    let listed = w
+        .list_outputs(
+            &auth,
+            ListOutputsArgs {
+                basket: "default".to_string(),
+                tags: None,
+                tag_query_mode: None,
+                include: None,
+                include_custom_instructions: None,
+                include_tags: None,
+                include_labels: None,
+                limit: None,
+                offset: None,
+                seek_permission: None,
+            },
+        )
+        .await
+        .unwrap();
+    let listed: Vec<u64> = listed.outputs.iter().map(|o| o.satoshis).collect();
+    if listed != [2000] {
+        wrong.push(format!("listOutputs: {listed:?}"));
+    }
+    wrong
+        .into_iter()
+        .map(|e| format!("{kind:?} failed row {failed:?} {word}: {e}"))
+        .collect()
+}
+
+/// The three failed-row shapes by the four words no broadcaster was given.
+async fn never_broadcast_rows_are_let_go(kind: Kind, mut n: u8) {
+    let mut wrong = Vec::new();
+    for failed in [Some(Row::Released), Some(Row::Locked), None] {
+        for word in ["nosend", "unsigned", "unprocessed", "nonfinal"] {
+            n += 1;
+            wrong.extend(a_never_broadcast_row_is_let_go(kind, failed, word, n).await);
+        }
+    }
+    assert!(wrong.is_empty(), "off the rule:\n{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_never_broadcast_row_is_let_go_beside_a_completed_request() {
+    never_broadcast_rows_are_let_go(Kind::Check3, 110).await;
+}
+
+#[tokio::test]
+async fn a_never_broadcast_row_is_let_go_beside_an_invalid_request() {
+    never_broadcast_rows_are_let_go(Kind::Linked, 130).await;
+}
+
+#[tokio::test]
+async fn a_never_broadcast_row_is_let_go_beside_no_request() {
+    never_broadcast_rows_are_let_go(Kind::LinkedNoRequest, 150).await;
 }
