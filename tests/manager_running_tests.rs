@@ -1,6 +1,7 @@
 //! A wallet over a `WalletStorageManager` that is running: the wallet is
-//! built on the runtime it runs on, and a `set_active` is acted on by the
-//! next call without a new manager. In-memory stores, a mock broadcaster; nothing
+//! built on the runtime it runs on, a `set_active` is acted on by the next
+//! call without a new manager, and a sync asks its reader by the offsets in
+//! the reference's order. In-memory stores, a mock broadcaster; nothing
 //! touches the network.
 #![cfg(feature = "sqlite")]
 
@@ -23,7 +24,8 @@ use bsv_wallet_toolbox_rs::{
 };
 
 use common::{other_lock, paying_derived, payment, wallet_on_manager};
-use sync_support::{count, store, ALICE, BOB, DST, SRC};
+use sync_support::double::Double;
+use sync_support::{count, store, ALICE, BOB, DST, ENTITIES, SRC};
 
 const PREFIX: &str = "cnVubmluZy1wcmVmaXg=";
 const SUFFIX: &str = "cnVubmluZy1zdWZmaXg=";
@@ -221,4 +223,23 @@ async fn a_wallet_over_a_manager_is_built_on_a_current_thread_runtime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wallet_over_a_manager_is_built_on_a_multi_thread_runtime() {
     built_on_this_runtime().await;
+}
+
+/// The reference's reader takes the offsets in its own order alone
+/// (`getSyncChunk.ts`): the manager asks by that order.
+#[tokio::test]
+async fn a_sync_asks_by_the_offsets_in_the_references_order() {
+    let reader = Arc::new(Double::new((*store(SRC).await).clone()));
+    reader.inner.find_or_insert_user(ALICE).await.unwrap();
+    let mgr = WalletStorageManager::new(
+        ALICE.to_string(),
+        Some(reader.clone() as Arc<dyn MonitorStorage>),
+        None,
+    );
+    mgr.sync_to_writer(ALICE, store(DST).await).await.unwrap();
+    let asked = reader.offsets.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    for offsets in asked {
+        assert_eq!(offsets, ENTITIES);
+    }
 }

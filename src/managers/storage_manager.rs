@@ -211,12 +211,13 @@ pub struct WalletStorageManager {
     rows_in_doubt: std::sync::atomic::AtomicBool,
 }
 
+/// The synced entities in the order the reference's reader takes their
+/// offsets (`getSyncChunk.ts`, "in dependency order"): it refuses another.
 const ENTITY_NAMES: [&str; 12] = [
-    "outputBasket",
     "provenTx",
-    "provenTxReq",
-    "txLabel",
+    "outputBasket",
     "outputTag",
+    "txLabel",
     "transaction",
     "output",
     "txLabelMap",
@@ -224,6 +225,7 @@ const ENTITY_NAMES: [&str; 12] = [
     "certificate",
     "certificateField",
     "commission",
+    "provenTxReq",
 ];
 
 fn entity_row_count(chunk: &SyncChunk, entity: &str) -> u32 {
