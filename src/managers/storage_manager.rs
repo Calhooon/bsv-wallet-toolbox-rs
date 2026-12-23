@@ -1116,9 +1116,11 @@ impl WalletStorageManager {
 
         let reader_settings = reader.make_available().await?;
         let mut log = String::new();
-        let local_active = self.active_user_active_storage().await;
 
         self.run_as_sync(|active| async move {
+            // Read under the sync lock, as the reference does: a switch that
+            // ran while this call waited has moved the active.
+            let local_active = self.active_user_active_storage().await;
             let writer_settings = active.get_settings();
             log.push_str(&format!(
                 "syncFromReader from {} to {}\n",
@@ -1159,21 +1161,23 @@ impl WalletStorageManager {
 
     /// Updates all backup storages from the active storage.
     pub async fn update_backups(&self) -> Result<String> {
-        let auth = self.get_auth(true).await?;
+        // Under the sync lock: a switch this call waited behind has moved the
+        // backups.
+        let (auth, backups) = self
+            .run_as_sync(|_| async { Ok((self.get_auth(true).await?, self.backups().await)) })
+            .await?;
         let mut log = String::new();
-
-        let backups = self.backups().await;
         log.push_str(&format!(
             "BACKUP CURRENT ACTIVE TO {} STORES\n",
             backups.len()
         ));
 
         // A `set_active` from another task can run between two of these
-        // syncs: each backup is synced only while it is still one of the
-        // manager's stores and not its active, as read under the sync lock.
+        // syncs: each backup is synced only while it is still a backup, as
+        // read under the sync lock.
         for backup in backups {
             match self
-                .sync_to_writer_unless_active(&auth.identity_key, backup.clone())
+                .sync_to_writer_from_active(&auth.identity_key, backup.clone(), true)
                 .await?
             {
                 Some(sync_result) => log.push_str(&sync_result.log),
@@ -1198,18 +1202,9 @@ impl WalletStorageManager {
             .and_then(|synced| synced.ok_or(Error::StorageNotAvailable))
     }
 
-    /// `sync_to_writer` for a backup: `None` (no sync) when the writer is
-    /// the manager's active, or no longer one of its stores, once the sync
-    /// lock is held.
-    async fn sync_to_writer_unless_active(
-        &self,
-        identity_key: &str,
-        writer: Arc<dyn MonitorStorage>,
-    ) -> Result<Option<SyncResult>> {
-        self.sync_to_writer_from_active(identity_key, writer, true)
-            .await
-    }
-
+    /// The body of `sync_to_writer`; with `backups_only`, `None` (no sync)
+    /// when the writer is not one of the manager's backups once the sync lock
+    /// is held.
     async fn sync_to_writer_from_active(
         &self,
         identity_key: &str,
@@ -1220,16 +1215,14 @@ impl WalletStorageManager {
         let writer_settings = writer.make_available().await?;
 
         self.run_as_sync(|active| async move {
-            if backups_only {
-                let managed = self
-                    .stores
-                    .read()
+            if backups_only
+                && !self
+                    .backups()
                     .await
                     .iter()
-                    .any(|s| Arc::ptr_eq(&s.storage, &writer));
-                if !managed || Arc::ptr_eq(&active, &writer) {
-                    return Ok(None);
-                }
+                    .any(|backup| Arc::ptr_eq(backup, &writer))
+            {
+                return Ok(None);
             }
             Self::push_to(active, writer, &writer_settings, identity_key)
                 .await

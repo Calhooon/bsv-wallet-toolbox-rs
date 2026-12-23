@@ -227,7 +227,8 @@
     `Error::LockTimeout`; the lock is held about 6 seconds on a store of
     10,000 transactions with one empty backup, and 3.5 with one that holds
     them). A switch whose backup did not end leaves the manager on the active
-    it had.
+    it had. A sync that waited behind a switch acts on the active and the
+    backups the switch left.
   - The manager acts for its own identity alone: a call whose `AuthId` names
     another is refused, `Access denied: Identity key mismatch`. For its own
     it sets the user number the active store holds, whatever number the

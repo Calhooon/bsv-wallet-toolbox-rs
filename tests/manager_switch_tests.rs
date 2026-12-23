@@ -29,7 +29,7 @@ use bsv_wallet_toolbox_rs::{
 };
 
 use common::{other_lock, paying_derived, payment, wallet_on_manager};
-use sync_support::cells::{arm, rows, setup, state, Cell, Fails, Role, THIRD};
+use sync_support::cells::{arm, manager_over, rows, setup, state, Cell, Fails, Role, THIRD};
 use sync_support::double::Double;
 use sync_support::{count, exec, refusal, store, ALICE, DST, SRC};
 
@@ -339,6 +339,80 @@ async fn a_call_made_during_a_switch_is_answered_by_the_new_active() {
     assert!(waited);
     assert_eq!(switched, "ok");
     assert_eq!(answered_by, DST);
+}
+
+/// A pull that waits behind a switch from B to A hands A, the new active, the
+/// name A: the rows agree, and a manager made over the stores after is on A,
+/// enabled, and takes `set_active(A)`.
+#[tokio::test]
+async fn a_pull_queued_behind_a_switch_keeps_the_new_actives_name() {
+    let cell = Cell {
+        n: 2,
+        switched: true,
+        role: Role::Active,
+        fails: Fails::SetActive,
+    };
+    let (doubles, mgr) = setup(cell).await;
+    doubles[0].hold_sync.store(true, Ordering::SeqCst);
+    let switch = {
+        let mgr = mgr.clone();
+        tokio::spawn(async move { mgr.set_active(SRC).await })
+    };
+    doubles[0].sync_entered.notified().await;
+    let pull = {
+        let (mgr, reader) = (mgr.clone(), doubles[1].clone());
+        tokio::spawn(async move { mgr.sync_from_reader(ALICE, reader).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let waited = !pull.is_finished();
+    doubles[0].sync_release.notify_one();
+    let switched = refusal(&switch.await.unwrap());
+    let pulled = refusal(&pull.await.unwrap());
+    let after = (rows(&doubles).await, state(&mgr).await);
+    let restarted = manager_over(&doubles);
+    restarted.make_available().await.unwrap();
+    let fresh = state(&restarted).await;
+    let again = refusal(&restarted.set_active(SRC).await);
+    println!("WITNESS the pull waited {waited}; switch {switched}; pull {pulled}: {after:?}; restarted {fresh:?}, set_active(A) {again}");
+    assert!(waited);
+    assert_eq!([switched, pulled], ["ok"; 2].map(str::to_string));
+    let on_a = ("A".to_string(), true);
+    assert_eq!(after, (vec!["A".to_string(); 2], on_a.clone()));
+    assert_eq!((fresh, again.as_str()), (on_a, "ok"));
+}
+
+/// `update_backups` that waits behind a switch from A to B syncs the backup
+/// the switch left, A, and not the one it had when it was called.
+#[tokio::test]
+async fn update_backups_queued_behind_a_switch_syncs_the_backups_it_left() {
+    let cell = Cell {
+        n: 2,
+        switched: false,
+        role: Role::Target,
+        fails: Fails::SetActive,
+    };
+    let (doubles, mgr) = setup(cell).await;
+    doubles[1].hold_sync.store(true, Ordering::SeqCst);
+    let switch = {
+        let mgr = mgr.clone();
+        tokio::spawn(async move { mgr.set_active(DST).await })
+    };
+    doubles[1].sync_entered.notified().await;
+    let backups = {
+        let mgr = mgr.clone();
+        tokio::spawn(async move { mgr.update_backups().await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    doubles[0].syncs.lock().unwrap().clear();
+    doubles[1].sync_release.notify_one();
+    let switched = refusal(&switch.await.unwrap());
+    let log = backups.await.unwrap().unwrap();
+    let mut to_a = doubles[0].syncs.lock().unwrap().clone();
+    to_a.dedup();
+    println!("WITNESS switch {switched}; syncs to A {to_a:?}; {log}");
+    assert_eq!(switched, "ok");
+    assert_eq!(to_a, vec![(DST.to_string(), SRC.to_string())]);
+    assert_eq!(log.matches("syncToWriter complete").count(), 1, "{log}");
 }
 
 /// A store of `sik` whose row of ALICE names `active`.
