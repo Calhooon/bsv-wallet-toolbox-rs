@@ -287,3 +287,158 @@ async fn an_add_ahead_of_the_first_open_lists_a_store_once() {
     assert_eq!((dropped.as_str(), after_drop), ("dropped", 2));
     assert!(wrong.is_empty());
 }
+
+/// The manager built over the stores `order` names (A is 0, B 1, C 2), the
+/// ones named again by the same object or, with `other`, by another handle.
+/// The handles listed, the ones given again and the manager.
+async fn built_over(
+    order: &[usize],
+    other: bool,
+) -> (Vec<Arc<Double>>, Vec<Arc<Double>>, WalletStorageManager) {
+    let keys = [SRC, DST, THIRD];
+    let mut listed = Vec::new();
+    for key in keys {
+        listed.push(handle(&*naming_a(key).await));
+    }
+    let (mut given, mut again) = (Vec::new(), Vec::new());
+    for (at, &i) in order.iter().enumerate() {
+        if other && order[..at].contains(&i) {
+            // A second store of that key, so what each is given is told apart.
+            again.push(handle(&*naming_a(keys[i]).await));
+            given.push(again[again.len() - 1].clone());
+        } else {
+            given.push(listed[i].clone());
+        }
+    }
+    let mgr = manager_over(&given);
+    (listed, again, mgr)
+}
+
+/// What `wrong` finds, and each handle given again that the manager synced to
+/// or hands its services.
+async fn wrong_built(
+    mgr: &WalletStorageManager,
+    listed: &[Arc<Double>],
+    again: &[Arc<Double>],
+) -> Vec<String> {
+    let all: Vec<_> = listed.iter().chain(again).collect();
+    let mut wrong = wrong(mgr, &all).await;
+    mgr.set_services(Arc::new(MockWalletServices::new())).await;
+    for d in listed {
+        if d.get_services().is_err() {
+            wrong.push("a listed handle has no services".into());
+        }
+    }
+    for d in again {
+        if !d.syncs.lock().unwrap().is_empty() || d.get_services().is_ok() {
+            wrong.push("a handle given again is used".into());
+        }
+    }
+    wrong
+}
+
+/// A store given to `new` twice, as the active and a backup or twice among
+/// the backups: the same object is listed once from the start, another handle
+/// from the first open on. The first listing stands.
+#[tokio::test]
+async fn a_store_given_twice_to_new_is_listed_once() {
+    let mut bad = Vec::new();
+    for order in [[0, 0, 1, 2], [0, 1, 2, 0], [0, 1, 1, 2], [0, 1, 2, 1]] {
+        for other in [false, true] {
+            let (listed, again, mgr) = built_over(&order, other).await;
+            let built = mgr.get_stores().await.len();
+            mgr.make_available().await.unwrap();
+            let wrong = wrong_built(&mgr, &listed, &again).await;
+            println!("WITNESS {order:?} other handle {other}: built {built}, {wrong:?}");
+            if built != if other { 4 } else { 3 } || !wrong.is_empty() {
+                bad.push((order, other));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// The first open dropped at each await, or failed by a store, then run
+/// again; and an add of C ahead of the first open, dropped the same way.
+#[tokio::test]
+async fn a_store_given_twice_to_new_is_listed_once_after_a_first_open_that_did_not_end() {
+    let (mut drops, mut bad) = (0, Vec::new());
+    for add in [false, true] {
+        let order: &[usize] = if add { &[0, 1, 0, 1] } else { &[0, 1, 0, 1, 2] };
+        for polls in 1.. {
+            let (listed, again, mgr) = built_over(order, true).await;
+            let call = || async {
+                if add {
+                    mgr.add_wallet_storage_provider(listed[2].clone()).await
+                } else {
+                    mgr.make_available().await.map(|_| ())
+                }
+            };
+            // At 127 a lock that is free is an await to be dropped at too.
+            let ended = dropped_after(polls, 127, call()).await;
+            tokio::task::yield_now().await;
+            bounded("the call again", call()).await.unwrap();
+            let wrong = wrong_built(&mgr, &listed, &again).await;
+            if !wrong.is_empty() {
+                bad.push((add, polls, wrong));
+            }
+            if ended {
+                break;
+            }
+            drops += 1;
+        }
+    }
+    // Each store's failure in turn, one given again among them.
+    for refuses in 0..5 {
+        let (listed, again, mgr) = built_over(&[0, 1, 0, 1, 2], true).await;
+        let d = listed.iter().chain(&again).nth(refuses).unwrap();
+        d.refuse_user_reads.store(true, Ordering::SeqCst);
+        let first = refusal(&mgr.make_available().await);
+        d.refuse_user_reads.store(false, Ordering::SeqCst);
+        mgr.make_available().await.unwrap();
+        let mut wrong = wrong_built(&mgr, &listed, &again).await;
+        // A handle given again is not asked for its row.
+        if first != if refuses < 3 { REFUSED } else { "ok" } {
+            wrong.push(format!("store {refuses} refused: {first}"));
+        }
+        if !wrong.is_empty() {
+            bad.push((false, refuses, wrong));
+        }
+    }
+    println!(
+        "WITNESS {drops} drop points, wrong after {}: {:?}",
+        bad.len(),
+        bad.first()
+    );
+    assert!(drops > 0);
+    assert!(bad.is_empty());
+}
+
+/// An add of C while the first open waits on A: the add asks every store for
+/// its key and drops the handles given again, then the open goes on over the
+/// stores it had copied out.
+#[tokio::test]
+async fn an_add_beside_the_first_open_of_stores_given_twice_lists_each_once() {
+    let (listed, again, mgr) = built_over(&[0, 1, 0, 1], true).await;
+    let (a, c) = (&listed[0], &listed[2]);
+    a.hold_make_available.store(true, Ordering::SeqCst);
+    let (open, add, _) = bounded("an open and an add", async {
+        tokio::join!(
+            mgr.make_available(),
+            mgr.add_wallet_storage_provider(c.clone()),
+            async {
+                a.make_available_entered.notified().await;
+                while mgr.get_stores().await.len() != 3
+                    || c.make_available_calls.load(Ordering::SeqCst) == 0
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                a.make_available_release.notify_one();
+            }
+        )
+    })
+    .await;
+    let wrong = wrong_built(&mgr, &listed, &again).await;
+    println!("WITNESS an add beside the open: {open:?} {add:?} {wrong:?}");
+    assert!(open.is_ok() && add.is_ok() && wrong.is_empty());
+}
