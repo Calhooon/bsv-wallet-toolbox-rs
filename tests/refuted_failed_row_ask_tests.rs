@@ -30,10 +30,11 @@ use bsv_rs::wallet::{
     AbortActionArgs, CreateActionArgs, CreateActionOptions, CreateActionOutput, ListOutputsArgs,
     WalletInterface,
 };
+use bsv_wallet_toolbox_rs::monitor::{reask_lost_proof, LostProofReask};
 use bsv_wallet_toolbox_rs::services::mock::{
     MockErrorKind, MockResponse, MockWalletServices, MockWalletServicesBuilder,
 };
-use bsv_wallet_toolbox_rs::services::{GetMerklePathResult, TxStatusDetail};
+use bsv_wallet_toolbox_rs::services::{BroadcastStatus, GetMerklePathResult, TxStatusDetail};
 use bsv_wallet_toolbox_rs::{
     GetStatusForTxidsResult, MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider,
     WalletStorageWriter,
@@ -477,4 +478,28 @@ async fn the_recovery_finds_the_input_whichever_column_and_case_name_it() {
         assert_eq!(s.row().await, "unproven", "{write}");
         assert_eq!(s.coin().await, (false, Some(s.t)), "{write}");
     }
+}
+
+/// The reorg path's one announce of a lost proof posts no transaction whose
+/// every row is `failed`: its coins are the user's again.
+#[tokio::test]
+async fn a_failed_transaction_is_not_announced_when_its_proof_is_lost() {
+    let s = scene(Road::Completed).await;
+    assert!(MonitorStorage::demote_stale_proof(&s.store, &s.txid)
+        .await
+        .unwrap());
+    let services = Arc::new(
+        MockWalletServices::builder()
+            .post_beef_success()
+            .broadcaster_statuses(vec![("arc".to_string(), BroadcastStatus::Unknown)])
+            .build(),
+    );
+    s.store.set_services(services.clone());
+    let reask = reask_lost_proof(&s.store, services.as_ref(), &s.txid).await;
+    assert!(
+        matches!(reask, LostProofReask::AnnounceFailed(_)),
+        "{reask:?}"
+    );
+    assert_eq!(services.call_count("post_beef"), 0);
+    assert_eq!(s.row().await, "failed");
 }
