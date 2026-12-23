@@ -33,8 +33,9 @@
 //!   COMPLETED are demoted as every refuted unchecked proof is
 //!   (`demote_stale_proof_on`: the request `unmined`, the rows `unproven`).
 //!   LINKED (`demote_linked_proof_on`): the proof row and its record go and
-//!   the link is cleared, the row and a request the txid holds keep their
-//!   words, and one that asks is made where the txid holds none.
+//!   the link is cleared, and the row keeps its word. For a live row of the
+//!   txid an `invalid` request asks again (`unmined`) and one that asks is
+//!   made where the txid holds none; any other request keeps its word.
 //! - UNDECIDED (no tracker, a tracker fault, a path that does not parse or
 //!   compute), or a path that proves nothing (a held copy of the transaction
 //!   is exactly 64 bytes long): no write taken; the same at a later pass.

@@ -309,54 +309,86 @@ async fn a_refuted_proof_leaves_the_row_failed_and_asks_of_a_released_one() {
     );
 }
 
+/// `n` `failed` as `row` beside its refuted proof as `kind`, and another
+/// user's row of the txid, `outgoing` or received, at `word`: the review
+/// leaves that row live beside a request that asks for the proof, its next
+/// pass moves nothing, and a proof the headers carry completes it.
+async fn a_live_row_is_asked_for(kind: Kind, row_kind: Row, word: &str, outgoing: i64, n: u8) {
+    let cell = format!("{kind:?} {row_kind:?} live {word} outgoing {outgoing}");
+    let (w, headers, _, _, _) = shape(kind, row_kind, n).await;
+    let (txid, raw, _, _) = mined(n);
+    let hashes = row_kind != Row::OtherBytes;
+    let bytes = hex::encode(if hashes { raw } else { mined(n + 100).1 });
+    let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
+    let b = bob.user_id;
+    let live = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({b},'{word}','live',{outgoing},1000,1,0,'live','{txid}',X'{bytes}',{NOW},{NOW})")).await;
+    exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{live},1,1,0,1000,'storage','change','P2PKH','{txid}',1,0,X'51',{NOW},{NOW})")).await;
+    for table in ["proven_txs", "proven_tx_reqs"] {
+        exec(
+            &w,
+            &format!("UPDATE {table} SET raw_tx = X'{bytes}' WHERE txid = '{txid}'"),
+        )
+        .await;
+    }
+    // A row that read `completed` has lost its proof.
+    let left = if word == "completed" {
+        "unproven"
+    } else {
+        word
+    };
+    for pass in 1..=2 {
+        MonitorStorage::review_status(&*w).await.unwrap();
+        assert_eq!(
+            view(&w, n).await,
+            format!("wf:failed:- live:{left}:- | req unmined | checked 0"),
+            "{cell} pass {pass}"
+        );
+    }
+    assert_eq!(
+        history(&w, n).await.contains("noHeldBytesHashToTxid"),
+        !hashes,
+        "{cell}"
+    );
+
+    headers.carry(n);
+    w.set_services(Arc::new(chain_holds(n)));
+    w.synchronize_transaction_statuses().await.unwrap();
+    assert_eq!(row(&w, "live").await, "completed:linked", "{cell}");
+    let open = count(
+        &w,
+        &format!("SELECT spendable FROM outputs WHERE transaction_id = {live}"),
+    )
+    .await;
+    assert_eq!(open, 1, "{cell}");
+}
+
 /// Another user's live row of the txid keeps the request that asks for its
 /// proof when no copy the store holds hashes to the txid: received or
-/// outgoing, linked by a `completed` request or beside none. The review's
-/// next pass leaves the row, and a proof the headers carry completes it.
+/// outgoing, linked by a `completed` request, beside an `invalid` one or
+/// beside none.
 #[tokio::test]
 async fn a_live_row_keeps_its_request_where_no_held_copy_hashes_to_the_txid() {
     let mut n = 60u8;
-    for kind in [Kind::Check3, Kind::LinkedNoRequest] {
+    for kind in [Kind::Check3, Kind::Linked, Kind::LinkedNoRequest] {
         for outgoing in [0, 1] {
             n += 1;
-            let cell = format!("{kind:?} outgoing {outgoing}");
-            let (w, headers, _, _, _) = shape(kind, Row::OtherBytes, n).await;
-            let (txid, _, _, _) = mined(n);
-            let other = hex::encode(mined(n + 100).1);
-            let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
-            let b = bob.user_id;
-            let live = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({b},'unproven','live',{outgoing},1000,1,0,'live','{txid}',X'{other}',{NOW},{NOW})")).await;
-            exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{live},1,1,0,1000,'storage','change','P2PKH','{txid}',1,0,X'51',{NOW},{NOW})")).await;
-            for table in ["proven_txs", "proven_tx_reqs"] {
-                exec(
-                    &w,
-                    &format!("UPDATE {table} SET raw_tx = X'{other}' WHERE txid = '{txid}'"),
-                )
-                .await;
-            }
-            for pass in 1..=2 {
-                MonitorStorage::review_status(&*w).await.unwrap();
-                let got = view(&w, n).await;
-                assert_eq!(
-                    got, "wf:failed:- live:unproven:- | req unmined | checked 0",
-                    "{cell} pass {pass}"
-                );
-            }
-            assert!(
-                history(&w, n).await.contains("noHeldBytesHashToTxid"),
-                "{cell}"
-            );
+            a_live_row_is_asked_for(kind, Row::OtherBytes, "unproven", outgoing, n).await;
+        }
+    }
+}
 
-            headers.carry(n);
-            w.set_services(Arc::new(chain_holds(n)));
-            w.synchronize_transaction_statuses().await.unwrap();
-            assert_eq!(row(&w, "live").await, "completed:linked", "{cell}");
-            let open = count(
-                &w,
-                &format!("SELECT spendable FROM outputs WHERE transaction_id = {live}"),
-            )
-            .await;
-            assert_eq!(open, 1, "{cell}");
+/// The same beside an `invalid` request where the stored bytes hash to the
+/// txid, at every word a live row holds, the wallet's own `failed` row
+/// released or still holding its input.
+#[tokio::test]
+async fn a_live_row_brings_an_invalid_request_back_to_asking() {
+    let mut n = 70u8;
+    for row_kind in [Row::Released, Row::Locked] {
+        for word in ["unproven", "sending", "completed"] {
+            for outgoing in [0, 1] {
+                n += 1;
+                a_live_row_is_asked_for(Kind::Linked, row_kind, word, outgoing, n).await;
+            }
         }
     }
 }
