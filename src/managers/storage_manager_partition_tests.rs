@@ -390,3 +390,21 @@ async fn a_store_added_again_after_a_dropped_add_is_in_each_list_once() {
     eprintln!("WITNESS (poll, lists after the drop, after the second add) {wrong:?}");
     assert!(wrong.is_empty());
 }
+
+/// The identity key and the name are the active store's, and follow it.
+#[tokio::test]
+async fn the_identity_key_and_the_name_are_the_active_stores() {
+    let (_stores, mgr, _, _) = manager().await;
+    let named = |mgr: &WalletStorageManager| {
+        (
+            WalletStorageProvider::storage_identity_key(mgr),
+            WalletStorageProvider::storage_name(mgr),
+        )
+    };
+    assert_eq!(named(&mgr), (A.to_string(), A.to_string()));
+    mgr.set_active(B).await.unwrap();
+    assert_eq!(named(&mgr), (B.to_string(), B.to_string()));
+
+    let none = WalletStorageManager::new(ALICE.to_string(), None, None);
+    assert_eq!(named(&none), (String::new(), String::new()));
+}

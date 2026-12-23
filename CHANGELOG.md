@@ -202,6 +202,7 @@
 
 ### Fixed
 
+- `WalletStorageManager` answers `storage_identity_key()` and `storage_name()` for its active store; before the first open for the store ahead in its order, and with no store the empty text.
 - `n_lock_time_is_final` compares a lock time in seconds with the whole clock, past 2106 too, and answers an error where the system clock reads a time before 1970.
 - `Arc::new`, `WhatsOnChain::new` and `Bitails::new`, and so `Services`, answer `Error::InvalidArgument` for a configured API key, deployment id, callback URL, callback token or wait-for status that a header cannot carry (a line end or another control character). The error names the provider and the field, never the value. The headers are built once, with the provider.
 - A stored transaction whose bytes do not read as one whole transaction costs its own chain, not the pass or the wallet:
