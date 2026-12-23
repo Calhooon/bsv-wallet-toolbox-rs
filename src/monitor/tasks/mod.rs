@@ -20,6 +20,8 @@ mod sync_when_idle;
 mod unfail;
 
 pub use arcade_events::ArcadeEventsTask;
+#[cfg(all(test, feature = "sqlite"))]
+pub(super) use arcade_events::PANICS_TXID;
 pub use check_for_proofs::CheckForProofsTask;
 pub use check_no_sends::CheckNoSendsTask;
 pub use clock::ClockTask;
