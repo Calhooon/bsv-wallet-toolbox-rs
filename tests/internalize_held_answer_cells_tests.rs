@@ -297,44 +297,27 @@ async fn a_take_beats_a_refusal_but_no_double_spend_word() {
     }
 }
 
-/// A wallet over a `WalletStorageManager`, built off the runtime (a std
-/// thread entering the runtime's handle, `Wallet::new` driven by
-/// `futures::executor::block_on`: issue #855 is why it cannot be built on
-/// the runtime). Nobody takes the payment: the review-actions refusal, the
+/// A wallet over a `WalletStorageManager`. Nobody takes the payment: the review-actions refusal, the
 /// txid `sending`, `serviceError`, the txid named.
-#[test]
-fn a_wallet_over_a_manager_answers_held() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+#[tokio::test]
+async fn a_wallet_over_a_manager_answers_held() {
     let root = PrivateKey::random();
     let identity = root.public_key().to_hex();
     let sender = PrivateKey::random().public_key();
     let key = common::derived_key(&root, &sender, PREFIX, "bQ==");
     let (beef, txid) =
         common::beef_paying(LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap());
-    let manager = runtime.block_on(async {
-        let store = Arc::new(StorageSqlx::in_memory().await.unwrap());
-        store.migrate("cells", &identity).await.unwrap();
-        store.make_available().await.unwrap();
-        let manager = WalletStorageManager::new(identity.clone(), Some(store), None);
-        manager.make_available().await.unwrap();
-        manager
-    });
+    let store = Arc::new(StorageSqlx::in_memory().await.unwrap());
+    store.migrate("cells", &identity).await.unwrap();
+    store.make_available().await.unwrap();
+    let manager = WalletStorageManager::new(identity, Some(store), None);
+    manager.make_available().await.unwrap();
     let services = MockWalletServices::builder()
         .post_beef_response(no_answer())
         .build();
-    let handle = runtime.handle().clone();
-    let key_root = root.clone();
-    let wallet = std::thread::spawn(move || {
-        let _entered = handle.enter();
-        futures::executor::block_on(Wallet::new(Some(key_root), manager, services)).unwrap()
-    })
-    .join()
-    .unwrap();
+    let wallet = Wallet::new(Some(root), manager, services).await.unwrap();
     let args = common::args(beef, common::payment(&sender, PREFIX, "bQ=="));
-    let answer = runtime.block_on(wallet.internalize_action(args, Some(ORIGIN)));
+    let answer = wallet.internalize_action(args, Some(ORIGIN)).await;
     let named = match &answer {
         Err(bsv_rs::Error::WalletReviewActions(r)) => r.txid.map(|t| t.to_string()),
         _ => None,

@@ -166,12 +166,16 @@ pub struct WalletStorageManager {
     /// Authentication identifier for the user.
     auth_id: RwLock<AuthId>,
 
-    /// Configured services (shared with stores), async access.
-    services: RwLock<Option<Arc<dyn WalletServices>>>,
-
-    /// Cached services for synchronous `WalletStorageReader::get_services()`.
-    /// Updated whenever `set_services()` is called.
+    /// The configured services, shared with the stores.
     services_sync: std::sync::RwLock<Option<Arc<dyn WalletServices>>>,
+
+    /// Every store the services go to, in `stores`' order. `set_services` is
+    /// a sync trait method that a caller may run on a runtime's thread, where
+    /// waiting on an async lock panics: it reads this list and never
+    /// `stores`. Held by `set_services` and by an added store's hand-over, so
+    /// no store is left with services older than the manager's; never across
+    /// an await.
+    service_stores: std::sync::Mutex<Vec<Arc<dyn MonitorStorage>>>,
 
     /// Cached settings from the active store for synchronous
     /// `WalletStorageReader::get_settings()`. Updated when `make_available()` completes.
@@ -411,6 +415,7 @@ impl WalletStorageManager {
             }
         }
 
+        let service_stores = stores.iter().map(|s| s.storage.clone()).collect();
         Self {
             stores: RwLock::new(stores),
             is_available: RwLock::new(false),
@@ -418,8 +423,8 @@ impl WalletStorageManager {
             backup_indices: RwLock::new(Vec::new()),
             conflicting_indices: RwLock::new(Vec::new()),
             auth_id: RwLock::new(AuthId::new(identity_key)),
-            services: RwLock::new(None),
             services_sync: std::sync::RwLock::new(None),
+            service_stores: std::sync::Mutex::new(service_stores),
             cached_settings: std::sync::RwLock::new(None),
             reader_locks: Arc::new(tokio::sync::Semaphore::new(1)),
             writer_locks: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -653,7 +658,7 @@ impl WalletStorageManager {
     /// across store calls, by design; none is ever taken while a state lock
     /// is held, an open takes no permit and never the transition lock, and
     /// an open changes the roles only through this partition. A state lock (`stores`, `active_index`, `backup_indices`,
-    /// `conflicting_indices`, `auth_id`, `is_available`, `services`) is held
+    /// `conflicting_indices`, `auth_id`, `is_available`) is held
     /// only to copy out what a function needs (the stores it will call,
     /// cloned; the indices; the auth) or to write the manager's own fields:
     /// never across a store's call, and never across a call that takes one
@@ -888,30 +893,22 @@ impl WalletStorageManager {
 
     /// Sets the wallet services for all storage providers.
     pub async fn set_services(&self, services: Arc<dyn WalletServices>) {
-        let storages: Vec<_> = self
-            .stores
-            .read()
-            .await
-            .iter()
-            .map(|s| s.storage.clone())
-            .collect();
-        for storage in storages {
-            storage.set_services(services.clone());
-        }
-        // Update sync-accessible cache for WalletStorageReader::get_services()
-        if let Ok(mut guard) = lock_write(&self.services_sync) {
-            *guard = Some(services.clone());
-        }
-        *self.services.write().await = Some(services);
+        WalletStorageProvider::set_services(self, services);
     }
 
     /// Gets the wallet services.
     pub async fn get_services(&self) -> Result<Arc<dyn WalletServices>> {
-        self.services
-            .read()
-            .await
+        lock_read(&self.services_sync)?
             .clone()
             .ok_or_else(|| Error::InvalidOperation("Must call set_services first".to_string()))
+    }
+
+    /// The stores the services go to (`service_stores`). A panic of a store
+    /// taking its services leaves the list whole, so a poisoned lock is read.
+    fn lock_service_stores(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn MonitorStorage>>> {
+        self.service_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Adds a new storage provider.
@@ -921,9 +918,13 @@ impl WalletStorageManager {
     ) -> Result<()> {
         provider.make_available().await?;
 
-        let services = self.services.read().await.clone();
-        if let Some(services) = services {
-            provider.set_services(services);
+        {
+            let mut service_stores = self.lock_service_stores();
+            let services = lock_read(&self.services_sync)?.clone();
+            if let Some(services) = services {
+                provider.set_services(services);
+            }
+            service_stores.push(provider.clone());
         }
 
         // The store is pushed not open: it holds no role until the open
@@ -1900,22 +1901,13 @@ impl WalletStorageProvider for WalletStorageManager {
     }
 
     fn set_services(&self, services: Arc<dyn WalletServices>) {
-        // Use blocking write since this trait method is sync
-        // Note: This may block if the lock is held by an async task
-        let storages: Vec<_> = self
-            .stores
-            .blocking_read()
-            .iter()
-            .map(|s| s.storage.clone())
-            .collect();
-        for storage in storages {
-            storage.set_services(services.clone());
-        }
-        // Update sync-accessible cache for WalletStorageReader::get_services()
+        let service_stores = self.lock_service_stores();
         if let Ok(mut guard) = lock_write(&self.services_sync) {
             *guard = Some(services.clone());
         }
-        *self.services.blocking_write() = Some(services);
+        for storage in service_stores.iter() {
+            storage.set_services(services.clone());
+        }
     }
 }
 

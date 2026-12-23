@@ -577,15 +577,7 @@ async fn the_payers_two_calls_through_a_storage_manager() {
     seed::seed_coins(&store, &root, user.user_id, 1, 100_000).await;
     let manager = WalletStorageManager::new(identity, Some(store.clone()), None);
     manager.make_available().await.unwrap();
-    // The manager's `set_services` blocks, so the wallet is made on a
-    // thread of its own, inside the runtime's context.
-    let handle = tokio::runtime::Handle::current();
-    let wallet = std::thread::spawn(move || {
-        let _entered = handle.enter();
-        futures::executor::block_on(Wallet::new(Some(root), manager, accepting())).unwrap()
-    })
-    .join()
-    .unwrap();
+    let wallet = Wallet::new(Some(root), manager, accepting()).await.unwrap();
 
     let txid = prepared(&wallet).await;
     let before = counts(&store).await;
