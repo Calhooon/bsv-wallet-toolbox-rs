@@ -90,15 +90,54 @@ async fn what_a_transaction_spends() {
     record_inputs_on(&mut c, &txid.to_uppercase(), &raw)
         .await
         .unwrap();
-    for (vout, answer) in [(0, Yes), (7, Yes), (1, No)] {
-        for spelling in [parent.clone(), parent.to_uppercase()] {
-            assert_eq!(
-                spends(&mut c, &txid, &spelling, vout).await.unwrap(),
-                answer,
-                "{vout}"
-            );
+    // The bytes, in each place the store holds a transaction's: the "no" is
+    // read from its first input, the "yes" needs none.
+    let upper = txid.to_uppercase();
+    let bytes = hex::encode(&raw);
+    let id = action(&mut c, "held").await;
+    for (put, take) in [
+        (
+            format!("UPDATE transactions SET txid = '{upper}', raw_tx = x'{bytes}' WHERE transaction_id = {id}"),
+            "UPDATE transactions SET raw_tx = NULL",
+        ),
+        (
+            format!("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES ('{txid}', 1, 0, '', '', x'', x'{bytes}')"),
+            "DELETE FROM proven_txs",
+        ),
+        (
+            format!("INSERT INTO proven_tx_reqs (txid, raw_tx) VALUES ('{txid}', x'{bytes}')"),
+            "DELETE FROM proven_tx_reqs",
+        ),
+        (
+            format!("INSERT INTO spenders (txid, raw_tx, status) VALUES ('{txid}', x'{bytes}', 'named')"),
+            "DELETE FROM spenders",
+        ),
+    ] {
+        run(&mut c, &put).await;
+        for (vout, answer) in [(0, Yes), (7, Yes), (1, No)] {
+            for spelling in [parent.clone(), parent.to_uppercase()] {
+                assert_eq!(
+                    spends(&mut c, &txid, &spelling, vout).await.unwrap(),
+                    answer,
+                    "{vout} {put}"
+                );
+            }
         }
+        run(&mut c, take).await;
+        assert_eq!(spends(&mut c, &txid, &parent, 7).await.unwrap(), Yes);
+        assert_eq!(spends(&mut c, &txid, &parent, 1).await.unwrap(), Unknown);
     }
+    // Bytes held and nothing recorded of them, as an earlier version leaves.
+    run(&mut c, "DELETE FROM tx_inputs").await;
+    run(
+        &mut c,
+        &format!("UPDATE transactions SET raw_tx = x'{bytes}'"),
+    )
+    .await;
+    for vout in [0, 1] {
+        assert_eq!(spends(&mut c, &txid, &parent, vout).await.unwrap(), Unknown);
+    }
+    record_inputs_on(&mut c, &txid, &raw).await.unwrap();
     let vins: Vec<i64> =
         sqlx::query_scalar("SELECT vin FROM tx_inputs WHERE txid = ? ORDER BY source_vout")
             .bind(&txid)

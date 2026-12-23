@@ -100,22 +100,69 @@ async fn a_store_of_0_13_10_gets_the_tables_and_keeps_its_rows() {
     assert_eq!(data_version(&mut c).await, version);
 }
 
-/// The coins an action spends are found by the index 010 adds, and the
-/// unspent ones are not looked for there.
+/// Each index over a column that is empty for nearly every row holds the rows
+/// that have it, and is what finds them; the others are not looked for there.
 #[tokio::test]
-async fn the_index_on_spent_by_serves_the_spent_coins_alone() {
+async fn an_index_on_a_column_mostly_empty_serves_the_rows_that_have_it() {
     let storage = StorageSqlx::in_memory().await.unwrap();
     storage.migrate("index", &"a".repeat(66)).await.unwrap();
-    for (sought, used) in [("spent_by = ?", true), ("spent_by IS NULL", false)] {
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN SELECT satoshis FROM outputs WHERE {sought}"
+    for (table, column, index) in [
+        ("outputs", "spent_by", "idx_outputs_spent_by"),
+        (
+            "action_records",
+            "ended_by_txid",
+            "idx_action_records_ended_by",
+        ),
+        ("output_marks", "spender_txid", "idx_output_marks_spender"),
+    ] {
+        for (sought, used) in [("= ?", true), ("= lower(?)", true), ("IS NULL", false)] {
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE {column} {sought}"
+            )))
+            .fetch_all(storage.pool())
+            .await
+            .unwrap();
+            let by_index = plan
+                .iter()
+                .any(|(.., d)| d.contains(&format!("SEARCH {table} USING INDEX {index} ")));
+            assert_eq!(by_index, used, "{column} {sought}: {plan:?}");
+        }
+    }
+}
+
+/// The two stores of earlier releases the reads are tested on hold what this
+/// version's migration makes: the same tables and indexes, word for word.
+#[tokio::test]
+async fn the_stores_of_earlier_releases_hold_the_schema_a_fresh_one_gets() {
+    async fn schema(c: &mut SqliteConnection) -> Vec<(String, String, Option<String>)> {
+        let tables = RECOVERY_TABLES.map(|table| format!("'{table}'")).join(", ");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT type, name, sql FROM sqlite_master WHERE tbl_name IN ({tables}) \
+             OR name = 'idx_outputs_spent_by' ORDER BY type, name"
         )))
-        .fetch_all(storage.pool())
+        .fetch_all(c)
         .await
-        .unwrap();
-        let by_index = plan
-            .iter()
-            .any(|(.., d)| d.contains("idx_outputs_spent_by"));
-        assert_eq!(by_index, used, "{sought}: {plan:?}");
+        .unwrap()
+    }
+    let storage = StorageSqlx::in_memory().await.unwrap();
+    storage.migrate("fresh", &"a".repeat(66)).await.unwrap();
+    let fresh = schema(&mut storage.writer().acquire().await.unwrap()).await;
+    let stores: [(&str, &[u8]); 2] = [
+        (
+            "0.13.1",
+            include_bytes!("../../../tests/stores/v0_13_1_on_010.bin"),
+        ),
+        (
+            "0.14.0-beta.10",
+            include_bytes!("../../../tests/stores/v0_14_0_beta_10_on_010.bin"),
+        ),
+    ];
+    for (release, bytes) in stores {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        std::fs::write(&path, bytes).unwrap();
+        // Read as it is: opened as a store it would be migrated.
+        let mut c = plain(&path).connect().await.unwrap();
+        assert_eq!(schema(&mut c).await, fresh, "{release}");
     }
 }

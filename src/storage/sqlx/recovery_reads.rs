@@ -33,30 +33,58 @@ impl Recorded {
     }
 }
 
-/// Does the transaction `txid` spend the coin? No only where its inputs were
-/// read from its bytes and the coin is not among them; one only named as the
-/// coin's spender is unknown.
+/// Does the transaction `txid` spend the coin? No only where its inputs are
+/// recorded and the coin is not among them; one only named as the coin's
+/// spender is unknown. Whether they are recorded is asked of its first input,
+/// taken from the bytes the store holds: the rows of a transaction are written
+/// all in one write, so one stands for the rest.
 pub(crate) async fn spends(
     conn: &mut SqliteConnection,
     txid: &str,
     source_txid: &str,
     source_vout: u32,
 ) -> Result<Recorded> {
-    let (at_the_coin, read): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = lower(?2) \
-                 AND source_vout = ?3 AND txid = lower(?1) AND vin IS NOT NULL), \
-             EXISTS (SELECT 1 FROM tx_inputs WHERE txid = lower(?1) AND vin IS NOT NULL)",
+    if input_recorded(&mut *conn, txid, source_txid, source_vout).await? {
+        return Ok(Recorded::Yes);
+    }
+    let copies: Vec<Vec<u8>> = sqlx::query_scalar(HELD_BYTES_SQL)
+        .bind(txid)
+        .fetch_all(&mut *conn)
+        .await?;
+    let first = copies
+        .iter()
+        .find_map(|raw| super::abort_recovery::transaction_of(txid, raw))
+        .and_then(|tx| super::competitor_proof::inputs_of(&tx).into_iter().next());
+    Ok(match first {
+        Some((source, vout)) if input_recorded(conn, txid, &source, vout).await? => Recorded::No,
+        _ => Recorded::Unknown,
+    })
+}
+
+/// Every copy of a transaction's bytes the store holds.
+const HELD_BYTES_SQL: &str = "\
+    SELECT raw_tx FROM transactions WHERE txid IN (lower(?1), upper(?1)) AND raw_tx IS NOT NULL \
+    UNION ALL SELECT raw_tx FROM proven_txs WHERE txid IN (lower(?1), upper(?1)) \
+    UNION ALL SELECT raw_tx FROM proven_tx_reqs WHERE txid IN (lower(?1), upper(?1)) \
+    UNION ALL SELECT raw_tx FROM spenders WHERE txid = lower(?1) AND raw_tx IS NOT NULL";
+
+/// Is the coin recorded as an input read from the bytes of `txid`? One row,
+/// by the primary key.
+async fn input_recorded(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    source_txid: &str,
+    source_vout: u32,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = lower(?) \
+             AND source_vout = ? AND txid = lower(?) AND vin IS NOT NULL)",
     )
-    .bind(txid)
     .bind(source_txid)
     .bind(i64::from(source_vout))
+    .bind(txid)
     .fetch_one(conn)
-    .await?;
-    Ok(match (at_the_coin, read) {
-        (true, _) => Recorded::Yes,
-        (false, true) => Recorded::No,
-        (false, false) => Recorded::Unknown,
-    })
+    .await?)
 }
 
 /// Is the stranger's transaction `txid` proven, by its last check?
