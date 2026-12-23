@@ -168,8 +168,11 @@ async fn the_door_refuses_an_input_past_its_work_budget() {
 /// The doors bound the transaction's total with bsv-rs's per-transaction
 /// budget and cause (#519): the input whose charge carries the total past the
 /// bound is not judged, `TransactionWorkBudgetExceeded` naming it, the bound
-/// and the total including its whole charge. A P2PKH input spends a few
-/// hundred units (#487's corpus: 546 at most), so 600 admits one and not two.
+/// and the total including its whole charge. At bsv-rs 0.10,
+/// whose budget also charges the bytes written onto either stack, the pair's
+/// inputs spend 677 and 491 units at most (1,165 to 1,168 together over 400
+/// signings), so 900 admits one and not two; at 0.9 they spent 497 and 311,
+/// and the bound was 600.
 /// Before the beta.5 re-pin the port's own sum answered `WorkBudgetExceeded`
 /// with the total as its budget, the crossing input run under what was left;
 /// since the beta.6 re-pin the charge is bsv-rs's `WorkBudget::charge` (#567).
@@ -177,18 +180,18 @@ async fn the_door_refuses_an_input_past_its_work_budget() {
 fn the_word_pass_bounds_the_transactions_total_work() {
     let (parent, child) = p2pkh_spends(2);
     with_work((u64::MAX, 1_200), || word_pass(&parent, &child)).unwrap();
-    let result = with_work((u64::MAX, 600), || word_pass(&parent, &child));
+    let result = with_work((u64::MAX, 900), || word_pass(&parent, &child));
     let text = result.as_ref().unwrap_err().to_string();
     match work_cause(result, 1) {
         NotJudgedCause::TransactionWorkBudgetExceeded {
             input: 1,
-            limit: 600,
+            limit: 900,
             total,
         } => {
-            assert!((601..=1_200).contains(&total), "{total}");
+            assert!((901..=1_200).contains(&total), "{total}");
             assert!(
                 text.contains(&format!(
-                    "exceeded transaction work budget 600 units after {total} units of work."
+                    "exceeded transaction work budget 900 units after {total} units of work."
                 )),
                 "{text}"
             );
@@ -202,12 +205,12 @@ fn the_word_pass_bounds_the_transactions_total_work() {
 #[test]
 fn a_transaction_bound_alone_still_charges_each_input() {
     let (parent, child) = p2pkh_spends(2);
-    let only_total = WorkBudget::new().with_per_transaction(Some(600));
+    let only_total = WorkBudget::new().with_per_transaction(Some(900));
     let cause = work_cause(with_budget(only_total, || word_pass(&parent, &child)), 1);
     let NotJudgedCause::TransactionWorkBudgetExceeded { input, limit, .. } = cause else {
         panic!("expected the total's refusal, got {cause:?}");
     };
-    assert_eq!((input, limit), (1, 600));
+    assert_eq!((input, limit), (1, 900));
 }
 
 #[cfg(test)]
