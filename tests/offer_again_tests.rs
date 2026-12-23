@@ -38,6 +38,8 @@ enum Post {
     Refuses,
     /// It names another spend of the coin.
     NamesRival,
+    /// One broadcaster takes it while another names a rival.
+    TakesBesideRival,
     /// A 503.
     Unavailable,
     /// The call itself fails.
@@ -59,6 +61,13 @@ enum Status {
 const RIVAL: &str = "cc";
 
 fn post_answer(post: Post, txid: &str) -> MockResponse<Vec<PostBeefResult>> {
+    if post == Post::TakesBesideRival {
+        let both = [Post::Takes, Post::NamesRival].map(|p| match post_answer(p, txid) {
+            MockResponse::Success(words) => words,
+            other => panic!("{other:?}"),
+        });
+        return MockResponse::Success(both.concat());
+    }
     if post == Post::Unreachable {
         return MockResponse::Error(MockErrorKind::NetworkError, "connection refused".into());
     }
@@ -587,6 +596,24 @@ async fn a_received_payment_nobody_took_ends_at_its_eighth_offer() {
     w.after(10_000, &t[0]).await;
     assert_eq!(w.send_waiting(Post::Refuses, &t).await, 0);
     assert_eq!(w.block(Post::Refuses, Status::Absent, &t).await, 0);
+}
+
+/// Where one broadcaster takes a payment while another names a rival, that
+/// is an answer and no take: eight such offers, every source answering that
+/// it is absent, end a received payment.
+#[tokio::test]
+async fn a_take_beside_a_named_rival_is_no_take() {
+    let w = World::new(Post::Refuses).await;
+    let t = [w.pay().await];
+    w.received(&t[0]).await;
+    for pause in [60, 120, 240, 480, 960, 1440, 1440, 1440] {
+        let words = w.words(&t[0]).await;
+        assert_eq!(words, ("sending".to_string(), "unsent".to_string()));
+        w.after(pause, &t[0]).await;
+        assert_eq!(w.send_waiting(Post::TakesBesideRival, &t).await, 1);
+    }
+    let words = w.words(&t[0]).await;
+    assert_eq!(words, ("failed".to_string(), "invalid".to_string()));
 }
 
 /// Where a source could not look, holds it as an orphan, or a broadcaster's
