@@ -1334,19 +1334,19 @@ fn named_txid_not_sent(word: Option<&str>) -> &'static str {
 pub(crate) enum AliveCheck {
     /// A source that answered says the network holds it or it is mined.
     Alive,
-    /// A source that answered says it does not know it (the absence the
-    /// status ladder lets stand).
+    /// Every source answered that it does not know it.
     NotAlive,
-    /// No source answered for it, or the call erred: no answer. Nothing is
-    /// retired, failed or released on it; the next pass asks again.
+    /// A source could not look and none holds it, or the call erred: no
+    /// answer. Nothing is retired, failed or released on it; the next pass
+    /// asks again.
     CouldNotLook,
 }
 
-/// The refusal of a retire whose alive check could not look (no status
-/// source answered, or the call erred): nothing was retired.
+/// The refusal of a retire whose alive check could not look (not every
+/// status source answered, or the call erred): nothing was retired.
 pub(crate) fn could_not_look(txid: &str) -> crate::Error {
     crate::Error::ServiceError(format!(
-        "no status source answered for {txid}: nothing retired, ask again"
+        "not every status source answered for {txid}: nothing retired, ask again"
     ))
 }
 
@@ -1356,11 +1356,10 @@ impl AliveCheck {
     /// every alive check.
     ///
     /// Absent ([`Self::NotAlive`]) is an answer: a detail for `txid` reading
-    /// `unknown` in an answer that succeeded. The status ladder lets that
-    /// word stand only on the clean answers of two chain indexes. A source
-    /// that erred or was not reached answers nothing, so a txid with no
-    /// detail, any other word or a failed answer is could-not-look, never
-    /// absent.
+    /// `unknown` in an answer that succeeded. The status ladder gives
+    /// that word only where every source answered it. A source that erred or
+    /// was not reached answers nothing, so a txid with no detail, any other
+    /// word or a failed answer is could-not-look, never absent.
     pub(crate) fn of(
         answer: &Result<crate::services::GetStatusForTxidsResult>,
         txid: &str,
@@ -1426,7 +1425,7 @@ pub(super) async fn reconcile_tx_status_via_services(
         AliveCheck::CouldNotLook => tracing::warn!(
             txid = %txid,
             answer = ?answer.map(|a| a.error),
-            "Reconciliation: no status source answered for the tx: could not look"
+            "Reconciliation: not every status source answered for the tx: could not look"
         ),
     }
     check

@@ -449,8 +449,9 @@ unspent beside one not listed, a lone answer) is `status: "error"` with
 outpoint only: for a script's question it is neither asked nor counted.
 `get_raw_tx` is "not found" only when every explorer says no such
 transaction; one fault makes the absence unknown (`could_not_look`).
-`get_status_for_txids` is could-not-look when no chain index answered; two
-chain indexes saying unknown override a broadcaster's known.
+`get_status_for_txids` is `unknown` only when every configured source
+answered that it does not know the transaction; one that holds it makes it
+`known`, and one that could not look makes it could-not-look.
 
 **The spender words (#96).** `is_utxo` binds, then proves (`spend_evidence`):
 a provider names the spender (WhatsOnChain's spent route, BananaBlocks' txo
@@ -572,7 +573,7 @@ proof checked against our headers writes `doubleSpend`.
 | the default tracker never takes an explorer's root | `tracker.md section 2` | `the_default_tracker_never_takes_an_explorers_root` |
 | no proof is fetched from an explorer without a header service | `tracker.md section 2` | `no_proof_is_fetched_from_an_explorer_without_a_header_service` |
 | a served path the tracker refuted is a refutation, not a proof | `tracker.md section 4` (`proofFailed`) | `a_served_path_the_tracker_refuted_is_a_refutation_not_a_proof` |
-| two chain indexes saying unknown override a broadcaster's known | `broadcaster.md section 1 B1` | `test_two_chain_indexes_unknown_override_a_broadcasters_known` |
+| absent is every status source's clean answer, and any source that holds the transaction ends the question | `broadcaster.md section 1 B1` | `test_the_status_verdict_is_the_rule_over_all_81_rows_from_both_starts`, `tests/absent_tests.rs` |
 | every rejection code is a hint that keeps the word | `broadcaster.md section 1 B5` | `every_rejection_code_is_a_hint_that_keeps_the_word` |
 | a 465 naming a competitor without its proof writes no word and queues it | `broadcaster.md section 1 B5`; `tracker.md section 1` (`conflicted`) | `a_465_naming_a_competitor_without_its_proof_writes_no_word_and_queues_it` |
 | a 465 naming a competitor whose proof meets our header writes `doubleSpend` | `tracker.md section 1` (`conflicted`) | `a_465_naming_a_competitor_whose_proof_meets_our_header_writes_the_double_spend_word` |

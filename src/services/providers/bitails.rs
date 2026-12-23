@@ -919,42 +919,34 @@ impl Bitails {
     /// transaction this index places in a block is reported at depth 1, "in
     /// a block by this index's word"; the proof, checked against the header
     /// service's root, is what says mined.
+    ///
+    /// A document about another txid is no word about this one: it is left
+    /// out. A fault stops the batch, as at BananaBlocks: the txids not yet
+    /// looked at are left out, and a batch where nothing was looked at is
+    /// the fault.
     pub async fn get_status_for_txids(&self, txids: &[String]) -> Result<GetStatusForTxidsResult> {
         let mut results = Vec::new();
+        let mut fault: Option<Error> = None;
 
-        for txid in txids {
-            // A document about another txid is no word about this one.
-            let info = self.get_tx_info(txid).await?;
-            match info.filter(|i| i.txid.eq_ignore_ascii_case(txid)) {
-                Some(info) => {
-                    let (status, depth) = if info.block_height.is_some() {
-                        ("mined".to_string(), Some(1))
-                    } else {
-                        ("known".to_string(), Some(0))
-                    };
-
-                    results.push(TxStatusDetail {
-                        txid: txid.clone(),
-                        status,
-                        depth,
-                        ..Default::default()
-                    });
+        for (looked_at, txid) in txids.iter().enumerate() {
+            let (status, depth) = match self.get_tx_info(txid).await {
+                Ok(None) => ("unknown", None),
+                Ok(Some(info)) if !info.txid.eq_ignore_ascii_case(txid) => continue,
+                Ok(Some(info)) if info.block_height.is_some() => ("mined", Some(1)),
+                Ok(Some(_)) => ("known", Some(0)),
+                Err(e) if looked_at == 0 => return Err(e),
+                Err(e) => {
+                    fault = Some(e);
+                    break;
                 }
-                None => {
-                    results.push(TxStatusDetail {
-                        txid: txid.clone(),
-                        status: "unknown".to_string(),
-                        depth: None,
-                        ..Default::default()
-                    });
-                }
-            }
+            };
+            results.push(TxStatusDetail::new(txid.clone(), status, depth));
         }
 
         Ok(GetStatusForTxidsResult {
             name: "Bitails".to_string(),
             status: "success".to_string(),
-            error: None,
+            error: fault.map(|e| format!("stopped early: {}", e)),
             results,
         })
     }

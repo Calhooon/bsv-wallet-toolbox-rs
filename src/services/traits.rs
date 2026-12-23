@@ -196,6 +196,11 @@ pub trait WalletServices: Send + Sync {
 
     /// Get status for multiple transaction IDs.
     ///
+    /// `unknown` is an absence, which a caller may act on (it frees the
+    /// coins of a payment): answer it only where every source asked said it
+    /// does not know the transaction. Where one could not look, leave the
+    /// txid out of `results` and say so in `error`.
+    ///
     /// # Arguments
     /// * `txids` - List of transaction IDs to check
     /// * `use_next` - If true, skip to next service before starting service requests cycle

@@ -917,6 +917,13 @@ impl Arcade {
     /// txid is not `txid` (letter case aside) is no word about it: `None`,
     /// as for a transaction Arcade does not hold.
     pub async fn get_tx_status(&self, txid: &str) -> Result<Option<ArcadeTxInfo>> {
+        let document = self.status_document(txid).await?;
+        Ok(document.filter(|d| d.txid.eq_ignore_ascii_case(txid)))
+    }
+
+    /// The document Arcade answers for `txid`, whichever transaction it
+    /// names; `None` is its 404.
+    async fn status_document(&self, txid: &str) -> Result<Option<ArcadeTxInfo>> {
         let url = format!("{}/tx/{}", self.url, txid);
         let response = self
             .client
@@ -931,7 +938,7 @@ impl Arcade {
                 let data: ArcadeTxInfo = response.json().await.or_door(|e| {
                     Error::ServiceError(format!("Failed to parse Arcade tx info: {}", e))
                 })?;
-                Ok(Some(data).filter(|d| d.txid.eq_ignore_ascii_case(txid)))
+                Ok(Some(data))
             }
             reqwest::StatusCode::NOT_FOUND => Ok(None),
             status => Err(Error::ServiceError(format!(
@@ -1028,24 +1035,29 @@ impl Arcade {
     /// round trip per transaction.
     ///
     /// A txid Arcade has never seen (404) is reported `unknown`: that is an
-    /// answer, not a failure. A txid whose own call failed at the transport
-    /// is also reported `unknown` and never fails the batch. Only a batch in
-    /// which EVERY call failed at the transport comes back as an error, so
-    /// the collection falls through to the next status provider instead of
-    /// mistaking silence for "nothing is mined".
+    /// answer, not a failure. A txid whose own call failed, or was answered
+    /// about another transaction, is left out (no word about it) and never
+    /// fails the batch. Only a batch in which EVERY call failed comes back
+    /// as an error, so the collection falls through to the next status
+    /// provider instead of mistaking silence for "nothing is mined".
+    ///
+    /// `unknown` is also the word for a transaction Arcade holds and has no
+    /// network word for (`RECEIVED` and the like); the status ladder, which
+    /// must not read those as absent, asks through [`Self::status_words`].
     pub async fn get_status_for_txids(&self, txids: &[String]) -> Result<GetStatusForTxidsResult> {
-        if txids.is_empty() {
-            return Ok(GetStatusForTxidsResult {
-                name: self.name.clone(),
-                status: "success".to_string(),
-                error: None,
-                results: Vec::new(),
-            });
-        }
+        Ok(self.status_words(txids).await.0)
+    }
 
-        let answers: HashMap<String, std::result::Result<Option<ArcadeTxInfo>, String>> =
+    /// [`Self::get_status_for_txids`], and the txids reported `unknown` that
+    /// Arcade did not answer it lacks: it holds them without a network word,
+    /// or its word is none of its own.
+    pub(crate) async fn status_words(
+        &self,
+        txids: &[String],
+    ) -> (GetStatusForTxidsResult, HashSet<String>) {
+        let answers: HashMap<String, Result<Option<ArcadeTxInfo>>> =
             futures::stream::iter(txids.iter().cloned().map(|txid| async move {
-                let answer = self.get_tx_status(&txid).await.map_err(|e| e.to_string());
+                let answer = self.status_document(&txid).await;
                 (txid, answer)
             }))
             .buffer_unordered(ARCADE_STATUS_CONCURRENCY)
@@ -1053,46 +1065,55 @@ impl Arcade {
             .await;
 
         let mut unreachable = 0usize;
-        let mut last_error = None;
+        let mut fault = None;
+        let mut undecided = HashSet::new();
         let mut results = Vec::with_capacity(txids.len());
 
         for txid in txids {
             match answers.get(txid) {
-                Some(Ok(Some(info))) => results.push(status_detail(txid, info)),
                 Some(Ok(None)) => results.push(TxStatusDetail::new(txid, "unknown", None)),
+                Some(Ok(Some(info))) if info.txid.eq_ignore_ascii_case(txid) => {
+                    results.push(status_detail(txid, info));
+                    if matches!(
+                        arcade_verdict(&info.tx_status),
+                        ArcadeVerdict::Pending | ArcadeVerdict::Parked | ArcadeVerdict::Invalid
+                    ) {
+                        undecided.insert(txid.clone());
+                    }
+                }
+                Some(Ok(Some(info))) => {
+                    fault = Some(format!("a document about {} for {txid}", info.txid));
+                }
                 Some(Err(e)) => {
                     unreachable += 1;
-                    last_error = Some(e.clone());
                     tracing::debug!(
                         txid = %txid,
                         error = %e,
-                        "Arcade status call failed for one txid; reported unknown, batch continues"
+                        "Arcade status call failed for one txid; left out, batch continues"
                     );
-                    results.push(TxStatusDetail::new(txid, "unknown", None));
+                    fault = Some(e.to_string());
                 }
-                None => results.push(TxStatusDetail::new(txid, "unknown", None)),
+                None => {}
             }
         }
 
-        if unreachable == txids.len() {
-            return Ok(GetStatusForTxidsResult {
-                name: self.name.clone(),
-                status: "error".to_string(),
-                error: Some(format!(
-                    "Arcade could not answer any of {} status calls: {}",
-                    txids.len(),
-                    last_error.unwrap_or_else(|| "unknown error".to_string())
-                )),
-                results: Vec::new(),
-            });
-        }
-
-        Ok(GetStatusForTxidsResult {
+        let nothing_answered = unreachable > 0 && unreachable == txids.len();
+        let result = GetStatusForTxidsResult {
             name: self.name.clone(),
-            status: "success".to_string(),
-            error: None,
+            status: if nothing_answered { "error" } else { "success" }.to_string(),
+            error: fault.map(|e| {
+                if nothing_answered {
+                    format!(
+                        "Arcade could not answer any of {} status calls: {e}",
+                        txids.len()
+                    )
+                } else {
+                    e
+                }
+            }),
             results,
-        })
+        };
+        (result, undecided)
     }
 
     /// A "no proof from here" merkle path result (never an error the
