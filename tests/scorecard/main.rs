@@ -11,6 +11,10 @@
 //! minute. On a Mac only: the clock is moved by standing in for the C
 //! library's clock functions, which `net.rs` does with a call macOS alone has.
 //!
+//! A row asserts that what it is about happened, so none passes over a step
+//! that did nothing: with `SCORECARD_SKIP_STEP=1` every row's step is left out,
+//! and every row fails. `SCORECARD_DAYS=30` runs a month, for its `POSTS` line.
+//!
 //! A row asserts today's answer. One that reads `StillWrong` is a payment that
 //! needs a person: the change that heals it changes the assertion.
 #![cfg(all(target_os = "macos", feature = "sqlite"))]
@@ -36,7 +40,25 @@ use world::*;
 const COINS: [u64; 3] = [50_000, 20_000, 10_000];
 const ONE: [u64; 1] = [80_000];
 
+/// Does what the row is about happen? Always, but for the run that shows each
+/// row fails when it does not.
+fn happens() -> bool {
+    std::env::var_os("SCORECARD_SKIP_STEP").is_none()
+}
+
+/// The word the store gives `txid`: `listActions` lists none that failed.
+async fn word_of(h: &Host, txid: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(h.storage.pool())
+        .await
+        .expect("the transaction")
+}
+
 fn drop_from_net(w: &World, txid: &str, for_ever: bool) {
+    if !happens() {
+        return;
+    }
     w.net.with(|s| {
         s.forget(txid);
         if for_ever {
@@ -56,7 +78,13 @@ async fn s1(name: &str, for_ever: bool, coins: &[u64], event: bool) -> Row {
     let mut watch = Watch::new(name, vec![txid.clone()]);
     if event {
         w.net.with(|s| s.rejected.insert(txid.clone()));
-        apply_event(&h, &txid, "REJECTED", None).await;
+        if happens() {
+            apply_event(&h, &txid, "REJECTED", None).await;
+        }
+        assert!(
+            history(&h, &txid).await.contains("broadcasterRefusalHint"),
+            "the stream's word is on the request"
+        );
     }
     let row = watch.run(&mut w, &h).await;
     let abort = abort(&h, &txid).await;
@@ -82,7 +110,18 @@ async fn apply_event(h: &Host, txid: &str, word: &str, rivals: Option<Vec<String
     println!("NOTE | the event stream's {word} applied: {r:?}");
 }
 
+async fn history(h: &Host, txid: &str) -> String {
+    sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(h.storage.pool())
+        .await
+        .expect("the request")
+}
+
 async fn abort(h: &Host, txid: &str) -> String {
+    if !happens() {
+        return "not asked".into();
+    }
     let args = AbortActionArgs {
         reference: txid.into(),
     };
@@ -98,7 +137,9 @@ async fn abort(h: &Host, txid: &str) -> String {
 /// Row 2. No broadcaster for an hour.
 async fn s2(name: &str, mode: Post, how: How) -> Row {
     let (mut w, h) = ready(name, &COINS).await;
-    w.net.with(|s| s.post = mode);
+    if happens() {
+        w.net.with(|s| s.post = mode);
+    }
     let sent = w.pay(&h, 5_000, how).await;
     println!("NOTE {name} | createAction answered {sent:?}");
     let txid = sent.map(|s| s.0).unwrap_or_default();
@@ -113,6 +154,7 @@ async fn s2(name: &str, mode: Post, how: How) -> Row {
             w.net.with(|s| s.post = Post::Up);
         }
         if back.is_none() && w.net.with(|s| s.holds(&txid)) {
+            assert!(next >= 60, "nobody had it for the hour: minute {next}");
             back = Some(next);
             println!("NOTE {name} | the network has it at minute {next}");
         }
@@ -121,6 +163,7 @@ async fn s2(name: &str, mode: Post, how: How) -> Row {
             None => watch.look(&mut w, &h).await,
         }
     }
+    assert!(back.is_some(), "the network got it");
     watch.run(&mut w, &h).await
 }
 
@@ -129,6 +172,9 @@ async fn s3(name: &str, event: bool, coins: &[u64]) -> Row {
     let (mut w, h) = ready(name, coins).await;
     let (txid, _) = w.pay(&h, 5_000, How::Now).await.unwrap();
     let rival = w.net.with(|s| {
+        if !happens() {
+            return "none".to_string();
+        }
         let (parent, vout) = s.txs[&txid].inputs[0].clone();
         s.forget(&txid);
         s.rejected.insert(txid.clone());
@@ -140,14 +186,34 @@ async fn s3(name: &str, event: bool, coins: &[u64]) -> Row {
         id
     });
     let mut watch = Watch::new(name, vec![txid.clone()]);
-    if event {
+    if event && happens() {
         apply_event(&h, &txid, "DOUBLE_SPEND_ATTEMPTED", Some(vec![rival])).await;
     }
     let row = watch.run(&mut w, &h).await;
+    assert_eq!(
+        word_of(&h, &txid).await,
+        "failed",
+        "the stranger's spend won"
+    );
     println!(
         "NOTE {name} | abortAction after a week: {}",
         abort(&h, &txid).await
     );
+    row
+}
+
+/// Row 4, taken by nobody: every broadcaster refuses it, from the door on.
+async fn s4_untaken(name: &str) -> Row {
+    let (mut w, h) = ready(name, &COINS).await;
+    if happens() {
+        w.net.with(|s| s.post = Post::Refuse);
+    }
+    let (txid, _, answer) = w.receive_unmined(&h, 30_000).await;
+    println!("NOTE {name} | internalizeAction answered {answer:?}");
+    let mut watch = Watch::new(name, vec![txid.clone()]);
+    let row = watch.run(&mut w, &h).await;
+    assert_eq!(word_of(&h, &txid).await, "failed", "its hold ended");
+    assert!(history(&h, &txid).await.contains("noBroadcasterTookIt"));
     row
 }
 
@@ -158,11 +224,15 @@ async fn s4(name: &str, forgotten: bool, coins: &[u64]) -> Row {
     println!("NOTE {name} | internalizeAction answered {answer:?}");
     if forgotten {
         drop_from_net(&w, &txid, true);
-    } else {
+    } else if happens() {
         w.net.with(|s| s.unmineable.insert(txid.clone()));
     }
     let mut watch = Watch::new(name, vec![txid.clone()]);
     let row = watch.run(&mut w, &h).await;
+    assert!(
+        !w.net.with(|s| s.mined.contains_key(&txid)),
+        "it never confirms"
+    );
     println!(
         "NOTE {name} | abortAction after a week: {}",
         abort(&h, &txid).await
@@ -184,12 +254,21 @@ async fn s5(name: &str) -> Row {
     let txid = Tx::read(&tx).0;
     let net = w.net.clone();
     wait(&net, &h, 3 * MIN).await;
+    let chain = |w: &World| {
+        w.net
+            .with(|s| (s.mined.get(&pid).copied(), s.mined.get(&coin).copied()))
+    };
+    let before = chain(&w);
     w.net.with(|s| {
+        if !happens() {
+            return;
+        }
         let fund_parent = s.txs[&coin].inputs[0].0.clone();
         s.reorg(height, &[pid.clone(), coin.clone(), fund_parent]);
         assert!(!s.mined.contains_key(&pid));
         s.unmineable.clear(); // in the next block after the two
     });
+    assert_ne!(chain(&w), before, "their block left the chain");
     let mut watch = Watch::new(name, vec![txid, coin]);
     watch.run(&mut w, &h).await
 }
@@ -199,8 +278,9 @@ async fn s6(name: &str, headers: bool) -> Row {
     let coins = [20_000u64; 12];
     let (mut w, h) = ready(name, &coins).await;
     w.net.with(|s| {
-        s.status_down = true;
-        s.headers_down = headers;
+        s.status_down = happens();
+        s.headers_down = headers && happens();
+        s.refused.clear();
     });
     let mut watch = Watch::new(name, vec![]);
     let net = w.net.clone();
@@ -231,6 +311,10 @@ async fn s6(name: &str, headers: bool) -> Row {
     }
     watch.mark(&mut w, &h, "outage, 6 hours").await;
     w.net.with(|s| {
+        // With the headers down no payment is made or taken in, so no status
+        // is asked for.
+        let refused = if headers { "headers" } else { "status" };
+        assert!(s.refused.contains_key(refused), "asked, and no answer");
         s.status_down = false;
         s.headers_down = false;
     });
@@ -314,7 +398,11 @@ fn s7(name: &str) -> Row {
         net.answered.store(false, Ordering::SeqCst);
         net.with(|s| s.post = mode);
         let finished = rt.block_on(async {
-            if how == How::Now {
+            if !happens() {
+                net.with(|s| s.post = Post::Up);
+                pay(&h.wallet, 3_000, How::Now).await.unwrap();
+                true
+            } else if how == How::Now {
                 cut(net.clone(), polls, pay(&h.wallet, 3_000, how))
                     .await
                     .is_some()
@@ -343,6 +431,8 @@ fn s7(name: &str) -> Row {
             "NOTE {name} | killed {what}: call finished {finished}; after the restart listActions says {:?}, on the network {on_net:?}",
             last.as_ref().map(|l| l.1.clone())
         );
+        assert!(!finished, "killed {what}");
+        assert_eq!(on_net, Some(mode != Post::HangBefore), "killed {what}");
         cut_txids.extend(last.map(|l| l.0));
         kill(rt, h);
     }
@@ -373,7 +463,8 @@ fn kill(rt: tokio::runtime::Runtime, h: Host) {
 }
 
 /// Row 8. Aborted a second after it was sent.
-async fn s8(name: &str, how: How, mode: Post, again: bool) -> Row {
+/// `granted`: the abort is granted, for no broadcaster's take is on record.
+async fn s8(name: &str, how: How, mode: Post, again: bool, granted: bool) -> Row {
     let (mut w, h) = ready(name, &COINS).await;
     w.net.with(|s| s.post = mode);
     let sent = w.pay(&h, 5_000, how).await;
@@ -381,10 +472,15 @@ async fn s8(name: &str, how: How, mode: Post, again: bool) -> Row {
     let txid = sent.unwrap().0;
     let net = w.net.clone();
     wait(&net, &h, 1).await;
-    println!(
-        "NOTE {name} | abortAction a second later: {}",
-        abort(&h, &txid).await
-    );
+    let answer = abort(&h, &txid).await;
+    println!("NOTE {name} | abortAction a second later: {answer}");
+    let expected = if granted {
+        "aborted: true"
+    } else {
+        "refused: "
+    };
+    assert!(answer.starts_with(expected), "{answer}");
+    assert_eq!(word_of(&h, &txid).await == "failed", granted);
     w.net.with(|s| s.post = Post::Up);
     let mut asked = vec![txid.clone()];
     if again {
@@ -399,13 +495,18 @@ async fn s8(name: &str, how: How, mode: Post, again: bool) -> Row {
         "NOTE {name} | the first payment on the network: {}",
         w.net.with(|s| s.holds(&txid))
     );
+    if how == How::Delayed {
+        // Aborted before the monitor's first post: nobody ever had it.
+        assert_eq!(row.posts, [0]);
+        assert_eq!(word_of(&h, &txid).await, "failed");
+    }
     row
 }
 
 /// Row 9. Fifty at once, one provider rate-limiting.
 async fn s9(name: &str, coins: &[u64]) -> Row {
     let (mut w, h) = ready(name, coins).await;
-    w.net.with(|s| s.rate_limited = true);
+    w.net.with(|s| s.rate_limited = happens());
     let sent = futures::future::join_all((0..50).map(|_| pay(&h.wallet, 2_000, How::Now))).await;
     let ok: Vec<String> = sent.iter().flatten().map(|s| s.0.clone()).collect();
     let mut errs: BTreeMap<String, usize> = BTreeMap::new();
@@ -416,6 +517,8 @@ async fn s9(name: &str, coins: &[u64]) -> Row {
         "NOTE {name} | 50 at once: {} made, refused {errs:?}",
         ok.len()
     );
+    let refused = w.net.with(|s| s.refused.get("posts").copied());
+    assert!(refused.is_some_and(|n| n > 0), "one provider refused some");
     let mut watch = Watch::new(name, ok);
     watch.run(&mut w, &h).await
 }
@@ -423,7 +526,8 @@ async fn s9(name: &str, coins: &[u64]) -> Row {
 /// Row 10. A `noSend` payment nobody sends and nobody aborts.
 async fn s10(name: &str, coins: &[u64]) -> Row {
     let (mut w, h) = ready(name, coins).await;
-    let sent = w.pay(&h, 5_000, How::NoSend).await;
+    let how = if happens() { How::NoSend } else { How::Now };
+    let sent = w.pay(&h, 5_000, how).await;
     println!("NOTE {name} | createAction answered {sent:?}");
     let txid = sent.unwrap().0;
     let mut watch = Watch::new(name, vec![txid.clone()]);
@@ -556,6 +660,16 @@ fn row_4_received_then_gone() {
     );
 }
 
+/// Its hold ends at the eighth offer nobody took, four days and seven hours
+/// after the door's post.
+#[test]
+#[ignore = "a simulated week, about a minute"]
+fn row_4_received_and_never_taken() {
+    let row = run(s4_untaken("4-untaken"));
+    right_by(&row, 103 * 60 + 60);
+    assert_eq!(row.posts, [9], "the door's post, and eight offers");
+}
+
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_4_received_and_never_mined() {
@@ -589,26 +703,32 @@ fn row_7_killed_between_the_post_and_its_record() {
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_8_aborted_after_it_was_sent() {
-    right_by(&run(s8("8-sent", How::Now, Post::Up, false)), 15);
+    right_by(&run(s8("8-sent", How::Now, Post::Up, false, false)), 15);
 }
 
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_8_aborted_before_it_was_sent() {
-    right_by(&run(s8("8-delayed", How::Delayed, Post::Up, false)), 15);
+    right_by(
+        &run(s8("8-delayed", How::Delayed, Post::Up, false, true)),
+        15,
+    );
 }
 
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_8_aborted_after_its_answer_was_lost() {
-    right_by(&run(s8("8-lost", How::Now, Post::AnswerLost, false)), 75);
+    right_by(
+        &run(s8("8-lost", How::Now, Post::AnswerLost, false, true)),
+        75,
+    );
 }
 
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_8_aborted_after_its_answer_was_lost_and_paid_again() {
     right_by(
-        &run(s8("8-lost-again", How::Now, Post::AnswerLost, true)),
+        &run(s8("8-lost-again", How::Now, Post::AnswerLost, true, true)),
         75,
     );
 }

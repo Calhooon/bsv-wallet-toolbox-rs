@@ -162,6 +162,9 @@ pub struct State {
     pub headers_down: bool,
     /// One broadcaster and one proof source answer 429 two times in three.
     pub rate_limited: bool,
+    /// Answers refused under `status_down`, `headers_down` and
+    /// `rate_limited`: that an outage was one is asserted by it.
+    pub refused: BTreeMap<&'static str, u64>,
     /// Proof sources hold no path although the status says mined.
     pub proofless: bool,
     pub mining: bool,
@@ -169,7 +172,7 @@ pub struct State {
     pub salt: u64,
     pub calls: BTreeMap<&'static str, u64>,
     /// How often each broadcaster was handed the transaction as the one to send.
-    pub posted: BTreeMap<String, u64>,
+    pub posted: BTreeMap<String, Vec<i64>>,
 }
 
 pub struct Net {
@@ -392,6 +395,7 @@ impl Net {
             status_down: false,
             headers_down: false,
             rate_limited: false,
+            refused: BTreeMap::new(),
             proofless: false,
             mining: true,
             next_block_at: now() + 600,
@@ -460,8 +464,9 @@ impl ChainTracker for Net {
         root: &str,
         height: u32,
     ) -> std::result::Result<bool, ChainTrackerError> {
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.headers_down {
+            *s.refused.entry("headers").or_default() += 1;
             return Err(ChainTrackerError::NetworkError("connection refused".into()));
         }
         Ok(s.blocks
@@ -469,8 +474,9 @@ impl ChainTracker for Net {
             .is_some_and(|b| b.header.merkle_root == root))
     }
     async fn current_height(&self) -> std::result::Result<u32, ChainTrackerError> {
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.headers_down {
+            *s.refused.entry("headers").or_default() += 1;
             return Err(ChainTrackerError::NetworkError("connection refused".into()));
         }
         Ok(s.tip())
@@ -493,15 +499,17 @@ impl WalletServices for Net {
         Ok(self)
     }
     async fn get_height(&self) -> Result<u32> {
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.headers_down {
+            *s.refused.entry("headers").or_default() += 1;
             return down();
         }
         Ok(s.tip())
     }
     async fn get_header_for_height(&self, height: u32) -> Result<Vec<u8>> {
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.headers_down {
+            *s.refused.entry("headers").or_default() += 1;
             return down();
         }
         s.blocks
@@ -510,15 +518,17 @@ impl WalletServices for Net {
             .ok_or_else(|| Error::ServiceError(format!("no header at {height}")))
     }
     async fn get_chain_tip_header(&self) -> Result<BlockHeader> {
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.headers_down {
+            *s.refused.entry("headers").or_default() += 1;
             return down();
         }
         Ok(s.blocks[&s.tip()].header.clone())
     }
     async fn hash_to_header(&self, hash: &str) -> Result<BlockHeader> {
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.headers_down {
+            *s.refused.entry("headers").or_default() += 1;
             return down();
         }
         s.blocks
@@ -545,8 +555,9 @@ impl WalletServices for Net {
     }
     async fn get_merkle_path(&self, txid: &str, _next: bool) -> Result<GetMerklePathResult> {
         let n = self.count("proof");
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.status_down || (s.rate_limited && !n.is_multiple_of(3)) {
+            *s.refused.entry("status").or_default() += 1;
             return Err(Error::ServiceError(
                 "429 or no answer from any proof source".into(),
             ));
@@ -571,7 +582,7 @@ impl WalletServices for Net {
         let mode = {
             let mut s = self.s.lock().unwrap();
             for t in txids {
-                *s.posted.entry(t.clone()).or_default() += 1;
+                s.posted.entry(t.clone()).or_default().push(now());
             }
             s.post
         };
@@ -665,6 +676,7 @@ impl WalletServices for Net {
         let mut words = Vec::new();
         for name in [ARCADE, TAAL] {
             if name == TAAL && limited {
+                *self.s.lock().unwrap().refused.entry("posts").or_default() += 1;
                 words.push(fault(name, "429 Too Many Requests"));
                 continue;
             }
@@ -704,8 +716,9 @@ impl WalletServices for Net {
         outpoint: Option<&str>,
         _next: bool,
     ) -> Result<GetUtxoStatusResult> {
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.status_down {
+            *s.refused.entry("status").or_default() += 1;
             return down();
         }
         let is_utxo = outpoint.and_then(|o| o.split_once('.')).map(|(t, v)| {
@@ -725,8 +738,9 @@ impl WalletServices for Net {
         _next: bool,
     ) -> Result<GetStatusForTxidsResult> {
         self.count("status");
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.status_down {
+            *s.refused.entry("status").or_default() += 1;
             return down();
         }
         let results = txids
@@ -775,8 +789,9 @@ impl WalletServices for Net {
         _script: &[u8],
     ) -> (UtxoVerdict, Option<BoundSpender>) {
         self.count("utxo");
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.status_down {
+            *s.refused.entry("status").or_default() += 1;
             return (UtxoVerdict::Unknown, None);
         }
         if !s.holds(txid) {
@@ -817,8 +832,9 @@ impl WalletServices for Net {
         })
     }
     async fn get_broadcaster_statuses(&self, txid: &str) -> Vec<(String, BroadcastStatus)> {
-        let s = self.s.lock().unwrap();
+        let mut s = self.s.lock().unwrap();
         if s.status_down {
+            *s.refused.entry("status").or_default() += 1;
             return vec![];
         }
         let word = if s.mined.contains_key(txid) {

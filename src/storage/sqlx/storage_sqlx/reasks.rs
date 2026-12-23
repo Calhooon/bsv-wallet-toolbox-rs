@@ -66,7 +66,8 @@ pub(super) struct OfferClock {
 struct Reasks {
     /// The re-asks that settled nothing.
     reasks: u32,
-    /// The height the new blocks since the take are counted from.
+    /// The first new block since the last take; `None` until a pass meets
+    /// it.
     from: Option<u32>,
     /// When it was last asked after, or a source last held it.
     last_at: Option<DateTime<Utc>>,
@@ -149,6 +150,12 @@ impl StorageSqlx {
         let now = Utc::now();
         let pace = self.offer_pace()?;
         let mut taken = self.taken_and_unproven().await?;
+        // The first new block of a payment met now: this one, or the next.
+        let first_block = if new_block {
+            gate
+        } else {
+            gate.saturating_add(1)
+        };
         let mut asked = Vec::with_capacity(reqs.len());
         let mut scheduled = HashMap::with_capacity(taken.len());
         for req in reqs {
@@ -157,14 +164,14 @@ impl StorageSqlx {
                 continue;
             };
             let mut state = Reasks::read(&req.history);
-            let from = *state.from.get_or_insert(gate);
+            let from = *state.from.get_or_insert(first_block);
             let last = state.last_at.max(hint).unwrap_or(req.created_at);
             let act = next_act(
                 &pace,
                 Whose::Own,
                 Standing::Taken {
                     pushes,
-                    // The blocks before the one this pass may be made at.
+                    // Those before the one this pass may be made at.
                     blocks_since_take: gate.saturating_sub(from),
                     reasks_made: state.reasks,
                 },
@@ -336,8 +343,13 @@ impl StorageSqlx {
             if was_answered || heard {
                 payment.heard(now);
             }
-            let state = payment.state;
             let takers = accepting_instances(&words, txid);
+            if !takers.is_empty() {
+                // The new blocks are counted from this take. The re-asks are
+                // not: nothing lowers that count.
+                payment.state.from = None;
+            }
+            let state = payment.state;
             if !takers.is_empty() {
                 self.write_offer(txid, state, None).await?;
                 self.promote_taken(txid, &takers, BROADCAST_STATUS_ACCEPTED)

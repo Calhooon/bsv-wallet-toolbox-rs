@@ -580,6 +580,29 @@ async fn a_taken_payment_is_read_at_six_blocks_and_then_asked_after() {
     }
 }
 
+/// Offered again and taken, its six blocks are counted from that take: the
+/// proof of one mined ten minutes later is asked for at the next block, not
+/// two hours on.
+#[tokio::test]
+async fn a_payment_taken_again_is_read_at_the_blocks_after_that_take() {
+    let mut w = World::new(Post::Takes).await;
+    let t = [w.pay().await];
+    for _ in 0..7 {
+        w.pass_at_block(Post::Takes, Status::Absent, &t).await;
+    }
+    let read = w.pass_at_block(Post::Takes, Status::Absent, &t).await;
+    assert_eq!(read, (0, 0), "past the first take's blocks");
+    w.after(60, &t[0]).await;
+    assert_eq!(w.pass(Post::Takes, Status::Absent, &t).await, (1, 1));
+    for block in 1..=6 {
+        let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+        assert_eq!(read, (1, 0), "block {block}");
+    }
+    let read = w.pass_at_block(Post::Takes, Status::Held, &t).await;
+    assert_eq!(read, (0, 0), "a seventh block");
+    assert_eq!(w.history(&t[0]).await["reasks"]["reasks"], 1);
+}
+
 /// Whichever comes first: the wait of a payment still in its first blocks
 /// passes with no block, and it is asked after then.
 #[tokio::test]

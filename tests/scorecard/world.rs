@@ -40,6 +40,12 @@ pub const MARKS: [(i64, &str); 5] = [
     (WEEK, "1 week"),
 ];
 
+/// How many simulated days a row runs: seven, or `SCORECARD_DAYS` for what a
+/// payment costs over a longer time. The rows assert a week's answer.
+pub fn days() -> i64 {
+    std::env::var("SCORECARD_DAYS").map_or(7, |days| days.parse().expect("a number of days"))
+}
+
 pub type W = Wallet<StorageSqlx, NetRef>;
 
 pub struct World {
@@ -518,7 +524,7 @@ impl<'a> Watch<'a> {
             name,
             stuck,
             t0: now(),
-            until: WEEK,
+            until: days() * DAY,
             last_bad: None,
             last_bad_balance: None,
             last_bad_why: String::new(),
@@ -626,10 +632,26 @@ impl<'a> Watch<'a> {
                 let posts = self
                     .stuck
                     .iter()
-                    .map(|t| s.posted.get(t).copied().unwrap_or(0));
+                    .map(|t| s.posted.get(t).map_or(0, |at| at.len() as u64));
                 posts.collect()
             }),
         };
+        // What the first watched payment costs each broadcaster.
+        if let Some(at) = self
+            .stuck
+            .first()
+            .and_then(|t| w.net.with(|s| s.posted.get(t).cloned()))
+        {
+            let within = |days| at.iter().filter(|a| **a - self.t0 < days * DAY).count();
+            println!(
+                "POSTS {} | in a day {} | in a week {} | in all {} days {}",
+                self.name,
+                within(1),
+                within(7),
+                days(),
+                at.len()
+            );
+        }
         println!(
             "VERDICT {} | {row:?} | last wrong: {}",
             self.name, self.last_bad_why
