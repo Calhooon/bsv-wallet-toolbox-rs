@@ -552,12 +552,16 @@ async fn queue_request(
     Ok(())
 }
 
-/// The signed transaction spends what its action does: the inputs of the
-/// `template` in the create step's own write; else every coin the store holds
-/// for the action, no other coin of the caller's, and beside them only
-/// outputs of transactions in the action's input BEEF. The references check
-/// no input here (ts-stack 4d0ea63c8 `processAction.ts` carries a TODO).
-async fn refuse_other_inputs(
+/// The signed transaction spends the inputs its action recorded when it was
+/// made: those of the `template` in the create step's own write; else every
+/// coin the store holds for the action, and beside them the inputs it named
+/// from its input BEEF. An input so named was no coin of the caller's then;
+/// one that has become a coin since is the action's, and is closed here with
+/// the action its spender. A coin the caller held before the action
+/// ([`take_named_coin`]), or that another action spends, is refused. The
+/// references check no input here (ts-stack 4d0ea63c8 `processAction.ts`
+/// carries a TODO).
+async fn take_recorded_inputs(
     conn: &mut SqliteConnection,
     action: &TransactionRecord,
     raw_tx: &[u8],
@@ -601,28 +605,56 @@ async fn refuse_other_inputs(
     if others.is_empty() {
         return Ok(());
     }
-    for (txid, vout) in &others {
-        let coin: Option<i64> = sqlx::query_scalar(
-            "SELECT output_id FROM outputs WHERE user_id = ? AND txid = ? AND vout = ?",
-        )
-        .bind(action.user_id)
-        .bind(txid)
-        .bind(vout)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if coin.is_some() {
-            return Err(not_its_actions(txid, *vout));
-        }
-    }
     let beef = action.input_beef.as_deref().map(Beef::from_binary);
     let beef = beef.transpose()?;
     for (txid, vout) in &others {
         let source = beef.as_ref().and_then(|beef| beef.find_txid_text(txid));
-        if source.is_none() {
+        if source.is_none() || !take_named_coin(&mut *conn, action, txid, *vout).await? {
             return Err(not_its_actions(txid, *vout));
         }
     }
     Ok(())
+}
+
+/// The caller's coin at `txid:vout`, an input `action` named, closed with
+/// the action its spender. `false` for a coin that is not the action's to
+/// take: one that another transaction spends, or one the caller held when
+/// the action was made (its row is older than the action's own outputs'),
+/// which the create step reserves where the action names it. A coin closed
+/// with no spender stays so, and no coin at all is an outside input.
+async fn take_named_coin(
+    conn: &mut SqliteConnection,
+    action: &TransactionRecord,
+    txid: &str,
+    vout: u32,
+) -> Result<bool> {
+    let coins: Vec<(i64, bool, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT output_id, spendable, spent_by, output_id > COALESCE( \
+           (SELECT MAX(own.output_id) FROM outputs own WHERE own.transaction_id = ?), output_id) \
+         FROM outputs WHERE user_id = ? AND txid = ? AND vout = ?",
+    )
+    .bind(action.transaction_id)
+    .bind(action.user_id)
+    .bind(txid)
+    .bind(vout)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (output_id, spendable, spent_by, since) in coins {
+        if !since || spent_by.is_some() {
+            return Ok(false);
+        }
+        if spendable {
+            sqlx::query(
+                "UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ? WHERE output_id = ?",
+            )
+            .bind(action.transaction_id)
+            .bind(Utc::now())
+            .bind(output_id)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(true)
 }
 
 fn not_its_actions(txid: &str, vout: u32) -> Error {
@@ -1262,7 +1294,7 @@ pub(super) async fn process_action_writes(
             }
         }
 
-        refuse_other_inputs(&mut *tx, &found_tx, raw_tx, template).await?;
+        take_recorded_inputs(&mut *tx, &found_tx, raw_tx, template).await?;
 
         let (tx_status, req_status) = determine_statuses(args);
         update_transaction_with_signed_data(
