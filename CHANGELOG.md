@@ -126,6 +126,18 @@
   explorer. With an API key nothing waits, as before: a key's rate is its
   plan's, and a 429 closes the gate for its Retry-After. Processes that share
   one address each count their own three.
+- For hosts: a call that builds a BEEF (`listOutputs` with whole transactions,
+  the BEEF rebuilt for a broadcast) no longer waits at that gate for proofs it
+  can answer without. Its asks for the merkle paths of transactions the store
+  holds share one second; one not answered by then is dropped, unsent where
+  its turn had not come, and the transaction travels without its proof, its
+  ancestors with it, as when no provider has the proof. A transaction asked
+  about is not asked about again by any such call for 90 seconds, unless its
+  proof was stored; the proof task keeps its own schedule and its proofs are
+  read from the store at once. `listOutputs` with eight transactions waiting
+  for their block, beside a pass of the unfail task: the first call 1.0 s
+  (4.0 s before), the next 3 ms with no request (4.4 s), three at once 1.0 s
+  (9.0 to 10.1 s).
 - sqlx is required as `"0.9.1"`, a caret range, where this line asked `"0.8"`; it takes the bundled SQLite that RUSTSEC-2026-0459 asks for (`libsqlite3-sys` 0.39.0 or later). A host that names sqlx's types (`StorageSqlx::pool()`, `writer()` and `write_tx()` hand them out) moves its own sqlx to 0.9, and builds with Rust 1.94 or later. A host that keeps a lock runs `cargo update -p libsqlite3-sys` as well: a lock made before the move can keep the older SQLite, which sqlx 0.9.1 still accepts. A store written before the move opens unchanged.
 - Nothing is pinned exactly: a host of this line builds against `bsv-rs` 0.10.x from the registry, and `cargo update -p bsv-rs` takes the library's patches. A host built on this crate's published prerelease moves its own `bsv-rs` requirement to `"0.10"`: a host still asking `=0.9.0-beta.10`, any other 0.9.0 prerelease or `"0.9"` does not share this crate's `bsv-rs`. The key library's types this crate hands out changed with it: `Outpoint::txid` and the action and output txids are `Txid`, `ListOutputsResult::total_outputs` is a `u64`, `ReviewActionResult::txid` is an `Option<Txid>`, and the certificate field maps are `SeededIndexMap`. The library's `docs/MIGRATION-0.9.md`, then its `docs/MIGRATION-0.10.md`, is the guide to each and to a host's own call sites; two of its answers a host of this crate may meet: the default BEEF link bound takes a plain single-parent sweep of 616 outputs (587 was refused at `=0.9.0-beta.10`), and `Transaction::from_ef` holds each input's spent output aside (`input.spent_output()`) rather than linking a source transaction.
 - The storage client reads a remote store's double-spend review whose result names no txid (the empty text, the reference's `''`, as this crate's own create door now writes it) as the review, `ReviewActions` (`WalletReviewActions` at the boundary), in the reference's bounded case: one `doubleSpend` result with its competing txids and competing BEEF, no send results and no transaction beside it. It answered the generic storage error. A result of 64 zeros, as a store on the 0.9.0 prereleases writes it, still reads as the review, its txid 32 zero bytes; a txid neither empty nor 64 hex digits, or the empty text outside that case, is refused as before.

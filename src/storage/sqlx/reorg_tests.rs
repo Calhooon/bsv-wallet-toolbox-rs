@@ -1020,7 +1020,9 @@ async fn the_walks_own_proof_fetch_goes_through_the_funnel_and_the_gate() {
     assert_eq!(status, "unmined");
 
     // Gate open: stored through the funnel, the walk terminates on the bump.
+    // The deferred ask is held for the walk's interval, which has passed.
     open_gate(&s, 100).await;
+    s.proof_asks().backdate(std::time::Duration::from_secs(90));
     {
         let mut conn = s.pool().acquire().await.unwrap();
         let mut beef = Beef::new();

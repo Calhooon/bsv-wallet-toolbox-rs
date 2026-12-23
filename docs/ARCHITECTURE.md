@@ -556,6 +556,7 @@ proof checked against our headers writes `doubleSpend`.
 | a header-service fault names the bound spender unconfirmed | `tracker.md section 2` (fail closed) | `a_header_service_fault_names_the_bound_spender_unconfirmed` |
 | no site names an explorer's unspent as a verdict | `wallet.md section 2` | `no_site_names_an_explorers_unspent_as_a_verdict` (`--test rule_28_unspent_hint_tests`) |
 | WhatsOnChain gets at most three keyless requests in any one second, a pass of the unfail task and a door's own read together | (no charter; #927) | `a_pass_sends_whatsonchain_at_most_three_requests_a_second` |
+| a door that builds a BEEF asks for the proofs of ancestors it holds for one second at most, and for each once in 90 seconds | (no charter; #927) | `a_door_does_not_queue_for_proofs_beside_a_pass` |
 | a 429 closes the rung for its Retry-After and is the fault returned | `wallet.md section 4` (the re-ask is the tracker's, never a sleep) | `a_429_closes_the_rung_for_its_retry_after` |
 | a 429 without Retry-After uses the default; huge values are held | `wallet.md section 4` | `a_429_without_retry_after_uses_the_default_and_huge_values_are_held` |
 | a 429 is a fault at once and the rung is skipped until Retry-After | `wallet.md section 4` | `a_429_is_a_fault_at_once_and_the_rung_is_skipped_until_retry_after` |
