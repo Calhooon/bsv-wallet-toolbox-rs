@@ -428,6 +428,8 @@ mod sync_received {
             .await
             .unwrap();
         storage.make_available().await.unwrap();
+        let identity_key = sync_args().identity_key;
+        storage.find_or_insert_user(&identity_key).await.unwrap();
         storage
     }
 

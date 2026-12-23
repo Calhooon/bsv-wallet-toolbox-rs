@@ -313,6 +313,7 @@ async fn a_request_word_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
         let (beef, output, txid) = paying(&root, &PrivateKey::random().public_key(), "c3luYw==");
         let wallet = common::wallet_posting("taken-record", &root, no_answer()).await;
         let other = PrivateKey::random().public_key().to_hex();
+        wallet.storage().find_or_insert_user(&other).await.unwrap();
         let sync_args = RequestSyncChunkArgs {
             from_storage_identity_key: "elsewhere".into(),
             to_storage_identity_key: "here".into(),
@@ -488,6 +489,11 @@ async fn a_proof_row_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
     let (beef, output, txid) = paying(&root_b, &PrivateKey::random().public_key(), "cHJvb2Y=");
     let wallet_b = common::wallet_posting("taken-record", &root_b, no_answer()).await;
     let user_a = PrivateKey::random().public_key().to_hex();
+    wallet_b
+        .storage()
+        .find_or_insert_user(&user_a)
+        .await
+        .unwrap();
     let (sync_args, mut chunk) = chunk_for(&user_a);
     let now = chrono::Utc::now();
     // A row the sync door stores: its path proves its own bytes with its

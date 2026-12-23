@@ -126,6 +126,7 @@ async fn sync_chunk_offset_past_i32_max_is_an_empty_chunk() {
     storage.migrate("bounds", &"a".repeat(66)).await.unwrap();
     storage.make_available().await.unwrap();
     let identity_key = "b".repeat(66);
+    storage.find_or_insert_user(&identity_key).await.unwrap();
     let mut seed = args(&identity_key, 0);
     (seed.from_storage_identity_key, seed.to_storage_identity_key) =
         (seed.to_storage_identity_key, seed.from_storage_identity_key);
@@ -223,6 +224,7 @@ async fn synced_proof_rows(len: usize, root: Option<&str>) -> i64 {
     storage.migrate("bounds", &"a".repeat(66)).await.unwrap();
     storage.make_available().await.unwrap();
     let identity_key = "b".repeat(66);
+    storage.find_or_insert_user(&identity_key).await.unwrap();
     let mut seed = args(&identity_key, 0);
     (seed.from_storage_identity_key, seed.to_storage_identity_key) =
         (seed.to_storage_identity_key, seed.from_storage_identity_key);

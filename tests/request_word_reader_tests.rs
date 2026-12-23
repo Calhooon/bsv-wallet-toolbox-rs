@@ -113,6 +113,7 @@ async fn a_synced_request_is_stored_in_the_one_spelling() {
             updated_at: now,
         });
     }
+    store.find_or_insert_user(&user).await.unwrap();
     let args = RequestSyncChunkArgs {
         from_storage_identity_key: "elsewhere".into(),
         to_storage_identity_key: "here".into(),

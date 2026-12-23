@@ -262,6 +262,7 @@ async fn a_held_block_hash_that_is_not_hex_travels_empty() {
     )
     .await;
     let backup = store(DST).await;
+    backup.find_or_insert_user(ALICE).await.unwrap();
     let mgr = bsv_wallet_toolbox_rs::managers::WalletStorageManager::new(
         ALICE.to_string(),
         Some(act.clone() as Arc<dyn MonitorStorage>),
@@ -388,6 +389,32 @@ async fn sync_from_a_reader_keeps_the_active_storage() {
     assert_eq!(active, Some(SRC.to_string()));
 }
 
+/// A backup of a wallet to a fresh store completes: the manager makes the
+/// store's user before any chunk.
+#[tokio::test]
+async fn a_backup_to_a_fresh_store_completes() {
+    let act = store(SRC).await;
+    let (u, _) = act.find_or_insert_user(ALICE).await.unwrap();
+    seed_all(&act, u.user_id, 'a', true, true).await;
+    let mgr = bsv_wallet_toolbox_rs::managers::WalletStorageManager::new(
+        ALICE.to_string(),
+        Some(act.clone() as Arc<dyn MonitorStorage>),
+        None,
+    );
+    mgr.make_available().await.unwrap();
+    let fresh = store(DST).await;
+    let r = mgr.sync_to_writer(ALICE, fresh.clone()).await;
+    let rows = count(&fresh, "SELECT COUNT(*) FROM transactions").await;
+    println!(
+        "WITNESS B2 sync_to_writer to a fresh store: {:?}; transactions rows {rows}",
+        r.as_ref()
+            .map(|r| (r.inserts, r.updates))
+            .map_err(|e| e.to_string())
+    );
+    assert!(r.is_ok());
+    assert_eq!(rows, 1);
+}
+
 /// One chunk, one transaction: a chunk whose transaction row fails leaves none
 /// of the rows it wrote before it.
 #[tokio::test]
@@ -424,30 +451,143 @@ async fn a_failing_chunk_leaves_none_of_its_rows() {
     assert_eq!((left, states), (0, 0));
 }
 
-/// A backup of a wallet to a fresh store completes: the manager makes the
-/// store's user before any chunk.
+/// Two rows of one chunk that claim one source id are refused, and nothing
+/// of the chunk is written.
 #[tokio::test]
-async fn a_backup_to_a_fresh_store_completes() {
-    let act = store(SRC).await;
-    let (u, _) = act.find_or_insert_user(ALICE).await.unwrap();
-    seed_all(&act, u.user_id, 'a', true, true).await;
-    let mgr = bsv_wallet_toolbox_rs::managers::WalletStorageManager::new(
-        ALICE.to_string(),
-        Some(act.clone() as Arc<dyn MonitorStorage>),
-        None,
-    );
-    mgr.make_available().await.unwrap();
-    let fresh = store(DST).await;
-    let r = mgr.sync_to_writer(ALICE, fresh.clone()).await;
-    let rows = count(&fresh, "SELECT COUNT(*) FROM transactions").await;
+async fn a_chunk_mapping_one_source_id_twice_is_refused() {
+    let s = store(DST).await;
+    s.find_or_insert_user(ALICE).await.unwrap();
+    let mut chunk = chunk_for(ALICE);
+    chunk.output_baskets = Some(vec![basket(5, "one"), basket(5, "two")]);
+    let r = s.process_sync_chunk(args_for(ALICE), chunk).await;
+    let rows = count(
+        &s,
+        "SELECT COUNT(*) FROM output_baskets WHERE name IN ('one','two')",
+    )
+    .await;
     println!(
-        "WITNESS B2 sync_to_writer to a fresh store: {:?}; transactions rows {rows}",
-        r.as_ref()
-            .map(|r| (r.inserts, r.updates))
-            .map_err(|e| e.to_string())
+        "WITNESS B22 chunk: {:?} rows={rows}",
+        r.as_ref().map(|r| r.inserts).map_err(|e| e.to_string())
     );
-    assert!(r.is_ok());
-    assert_eq!(rows, 1);
+    assert_eq!(
+        refusal(&r),
+        "Sync error: sync chunk outputBasket id 5 maps to local id 2 and 3"
+    );
+    assert_eq!(rows, 0);
+}
+
+/// The chunk's user row is merged for the chunk's user alone: a row naming
+/// another user of the store, or an identity the store does not hold,
+/// refuses the chunk, and no user row is written or made.
+#[tokio::test]
+async fn a_chunk_user_row_naming_another_user_is_refused() {
+    let s = store(DST).await;
+    s.find_or_insert_user(ALICE).await.unwrap();
+    s.find_or_insert_user(BOB).await.unwrap();
+    let mut alice_row = s.find_user(ALICE).await.unwrap().unwrap();
+    alice_row.active_storage = Some("f".repeat(64));
+    alice_row.updated_at = Utc::now() + Duration::days(1);
+    let mut chunk = chunk_for(BOB);
+    chunk.user = Some(alice_row.clone());
+    let named = s.process_sync_chunk(args_for(BOB), chunk).await;
+    let mut stranger = alice_row;
+    stranger.identity_key = format!("03{}", "c".repeat(64));
+    let mut chunk = chunk_for(BOB);
+    chunk.user = Some(stranger);
+    let unknown = s.process_sync_chunk(args_for(BOB), chunk).await;
+    let actives = (
+        active_storage_of(&s, ALICE).await,
+        active_storage_of(&s, BOB).await,
+    );
+    let users = count(&s, "SELECT COUNT(*) FROM users").await;
+    let text = |r: &bsv_wallet_toolbox_rs::Result<ProcessSyncChunkResult>| match r {
+        Ok(r) => format!("Ok({}, {})", r.inserts, r.updates),
+        Err(e) => e.to_string(),
+    };
+    println!(
+        "WITNESS B1 chunk for bob naming alice: {}; naming an unknown identity: {}; active storage (alice, bob) = {actives:?}; users {users}",
+        text(&named),
+        text(&unknown)
+    );
+    let refusal = "Sync error: sync chunk user row names an identity other than the chunk's";
+    assert_eq!(text(&named), refusal);
+    assert_eq!(text(&unknown), refusal);
+    assert_eq!(actives, (Some(DST.to_string()), Some(DST.to_string())));
+    assert_eq!(users, 2);
+}
+
+/// A chunk never creates its user: a chunk for a user the store does not
+/// hold is refused and the store holds no user after it.
+#[tokio::test]
+async fn a_chunk_for_an_unknown_user_is_refused() {
+    let s = store(DST).await;
+    let r = s
+        .process_sync_chunk(args_for(ALICE), chunk_for(ALICE))
+        .await;
+    let users = count(&s, "SELECT COUNT(*) FROM users").await;
+    println!(
+        "WITNESS B2 empty chunk for an unknown user: {:?}; users rows {users}",
+        r.as_ref().map(|r| r.done).map_err(|e| e.to_string())
+    );
+    assert_eq!(refusal(&r), format!("User not found: {ALICE}"));
+    assert_eq!(users, 0);
+}
+
+/// An output naming a basket the chunk does not map refuses the chunk; none
+/// of the chunk is written.
+#[tokio::test]
+async fn an_output_naming_an_unmapped_basket_is_refused() {
+    let s = store(DST).await;
+    s.find_or_insert_user(ALICE).await.unwrap();
+    let t = "a".repeat(64);
+    let mut out = output_row(9, 5, &t);
+    out.basket_id = Some(77);
+    let mut chunk = chunk_for(ALICE);
+    chunk.transactions = Some(vec![transaction(5, "r1", Some(&t))]);
+    chunk.outputs = Some(vec![out]);
+    let r = s.process_sync_chunk(args_for(ALICE), chunk).await;
+    let rows = count(&s, "SELECT COUNT(*) FROM outputs").await;
+    println!(
+        "WITNESS B15 output in an unmapped basket: {:?}; outputs rows {rows}",
+        r.as_ref().map(|_| "ok").map_err(|e| e.to_string())
+    );
+    assert_eq!(
+        refusal(&r),
+        "Sync error: sync chunk output 9 names basket 77, which the chunk does not map"
+    );
+    assert_eq!(rows, 0);
+}
+
+/// A chunk whose source storage key, destination storage key or user
+/// identity key differs from its request's is refused and writes nothing.
+#[tokio::test]
+async fn a_chunk_bound_to_another_request_is_refused() {
+    let text = "Sync error: The chunk parameter must be bound to this sync source, destination and wallet identity";
+    let nine = "9".repeat(64);
+    let mut answers = Vec::new();
+    for field in ["from", "to", "user"] {
+        let s = store(DST).await;
+        s.find_or_insert_user(ALICE).await.unwrap();
+        let mut chunk = chunk_for(ALICE);
+        match field {
+            "from" => chunk.from_storage_identity_key = nine.clone(),
+            "to" => chunk.to_storage_identity_key = nine.clone(),
+            _ => chunk.user_identity_key = BOB.to_string(),
+        }
+        chunk.output_baskets = Some(vec![basket(1, "planted")]);
+        let r = s.process_sync_chunk(args_for(ALICE), chunk).await;
+        let planted = count(
+            &s,
+            "SELECT COUNT(*) FROM output_baskets WHERE name = 'planted'",
+        )
+        .await;
+        answers.push((field, refusal(&r), planted));
+    }
+    println!("WITNESS M5 a chunk bound to another request: {answers:?}");
+    for (field, answer, planted) in answers {
+        assert_eq!(answer, text, "{field}");
+        assert_eq!(planted, 0, "{field}");
+    }
 }
 
 /// A transaction's and a request's proof link name the proof of the row's
