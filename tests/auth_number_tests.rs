@@ -10,6 +10,7 @@ use bsv_rs::wallet::{
     InternalizeOutput, ListActionsArgs, ListCertificatesArgs, ListOutputsArgs, Outpoint,
     RelinquishCertificateArgs, RelinquishOutputArgs,
 };
+use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
 use bsv_wallet_toolbox_rs::storage::entities::{TableCertificate, TableCertificateField};
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{Error, Result, StorageSqlx};
@@ -51,6 +52,8 @@ enum Door {
     InsertCertificateWithFields,
     RelinquishCertificate,
     RelinquishOutput,
+    AfterBroadcast,
+    AfterPost,
     ReviewStatus,
     PurgeData,
     FindOrInsertSyncState,
@@ -59,7 +62,7 @@ enum Door {
 
 use Door::*;
 
-const DOORS: [Door; 21] = [
+const DOORS: [Door; 23] = [
     FindCertificates,
     FindOutputBaskets,
     FindOutputs,
@@ -77,6 +80,8 @@ const DOORS: [Door; 21] = [
     InsertCertificateWithFields,
     RelinquishCertificate,
     RelinquishOutput,
+    AfterBroadcast,
+    AfterPost,
     ReviewStatus,
     PurgeData,
     FindOrInsertSyncState,
@@ -325,6 +330,24 @@ impl Fixture {
                 )
                 .await
                 .map(|n| assert_eq!(n, 1)),
+            AfterBroadcast => {
+                s.update_transaction_status_after_broadcast(
+                    auth,
+                    &txid(),
+                    &BroadcastOutcome::Success,
+                )
+                .await
+            }
+            AfterPost => {
+                s.update_transaction_status_after_post(
+                    auth,
+                    &txid(),
+                    &BroadcastOutcome::Success,
+                    &[],
+                    None,
+                )
+                .await
+            }
             ReviewStatus => WalletStorageWriter::review_status(s, auth, Utc::now())
                 .await
                 .map(drop),
@@ -432,6 +455,11 @@ async fn the_pair_the_store_gave_is_answered_at_every_door() {
             ),
             ProcessAction | InternalizeAction => assert!(
                 matches!(&answer, Err(e) if !matches!(e, Error::AuthenticationRequired)),
+                "{door:?}: {answer:?}"
+            ),
+            // Bob's action has no txid yet: past the pair, not found.
+            AfterBroadcast | AfterPost => assert!(
+                matches!(answer, Err(Error::NotFound { .. })),
                 "{door:?}: {answer:?}"
             ),
             _ => assert!(answer.is_ok(), "{door:?}: {answer:?}"),

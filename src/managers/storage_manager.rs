@@ -1970,14 +1970,16 @@ impl WalletStorageWriter for WalletStorageManager {
 
     async fn update_transaction_status_after_broadcast(
         &self,
+        auth: &AuthId,
         txid: &str,
         outcome: &crate::storage::broadcast::BroadcastOutcome,
     ) -> Result<()> {
         let txid_owned = txid.to_string();
         let outcome_owned = outcome.clone();
         self.run_as_writer(|active| async move {
+            let auth = &self.auth_on(&active, auth).await?;
             active
-                .update_transaction_status_after_broadcast(&txid_owned, &outcome_owned)
+                .update_transaction_status_after_broadcast(auth, &txid_owned, &outcome_owned)
                 .await
         })
         .await
@@ -1985,6 +1987,7 @@ impl WalletStorageWriter for WalletStorageManager {
 
     async fn update_transaction_status_after_post(
         &self,
+        auth: &AuthId,
         txid: &str,
         outcome: &crate::storage::broadcast::BroadcastOutcome,
         words: &[crate::services::PostBeefResult],
@@ -1995,8 +1998,10 @@ impl WalletStorageWriter for WalletStorageManager {
         let words_owned = words.to_vec();
         let fault_owned = service_error.map(str::to_string);
         self.run_as_writer(|active| async move {
+            let auth = &self.auth_on(&active, auth).await?;
             active
                 .update_transaction_status_after_post(
+                    auth,
                     &txid_owned,
                     &outcome_owned,
                     &words_owned,

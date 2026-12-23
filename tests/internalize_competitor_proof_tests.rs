@@ -37,8 +37,8 @@ use bsv_rs::transaction::{ChainTracker, ChainTrackerError, MerklePath};
 use bsv_rs::wallet::WalletInterface;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::{
-    BroadcastOutcome, GetStatusForTxidsResult, MonitorStorage, StorageSqlx, TxStatusDetail, Wallet,
-    WalletStorageWriter,
+    AuthId, BroadcastOutcome, GetStatusForTxidsResult, MonitorStorage, StorageSqlx, TxStatusDetail,
+    Wallet, WalletStorageWriter,
 };
 
 type TestWallet = Wallet<StorageSqlx, MockWalletServices>;
@@ -349,14 +349,28 @@ async fn run_act(
             store.un_fail().await.unwrap();
         }
         Act::OwnPost => {
-            let _ = store
-                .update_transaction_status_after_post(
-                    txid,
-                    &BroadcastOutcome::Success,
-                    &[taken],
-                    None,
-                )
-                .await;
+            // The caller: the user that made the transaction, else one that holds it.
+            let maker: Option<(String, i64)> = sqlx::query_as(
+                "SELECT u.identity_key, u.user_id FROM transactions t \
+                 JOIN users u ON u.user_id = t.user_id WHERE t.txid = ? \
+                 ORDER BY t.is_outgoing DESC, t.transaction_id LIMIT 1",
+            )
+            .bind(txid)
+            .fetch_optional(store.pool())
+            .await
+            .unwrap();
+            if let Some((key, user)) = maker {
+                store
+                    .update_transaction_status_after_post(
+                        &AuthId::with_user_id(key, user),
+                        txid,
+                        &BroadcastOutcome::Success,
+                        &[taken],
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
         }
     }
 
@@ -484,10 +498,10 @@ fn raised(word: Option<&str>, got: &Reading) -> bool {
 /// (the column the rule leaves as it was)?
 fn reaches(act: Act, word: Option<&str>) -> bool {
     match act {
-        // The wallet's own post with no request and no row: the store holds
-        // no bytes of the transaction, the take is recorded and moves
-        // nothing.
-        Act::Door | Act::OwnPost => true,
+        Act::Door => true,
+        // The call about a post names its caller's transaction: with no row
+        // there is no caller to make it.
+        Act::OwnPost => word.is_some(),
         Act::SendWaiting | Act::SendWaitingTwice => matches!(word, Some("unsent" | "sending")),
         Act::Retire => matches!(word, Some(w) if w != "unmined"),
         Act::Unfail => matches!(word, Some("invalid" | "doubleSpend")),
@@ -530,15 +544,7 @@ async fn matrix(act: Act) {
                     }
                 }
                 Proof::Checking => {
-                    // The lookup reads the transaction's inputs from its
-                    // bytes; for a txid the store holds no bytes of (the
-                    // wallet's own post with no request and no row) it has
-                    // nothing to compare, so the take is recorded as with
-                    // none held. Such a take moves no word, and the door's
-                    // own lookup on the presented bytes still refutes any
-                    // later presentation (the door column).
-                    let no_bytes = act == Act::OwnPost && word.is_none();
-                    if raised(word, &got) && !no_bytes {
+                    if raised(word, &got) {
                         wrong.push(format!("{word:?} checking: a word raised: {got:?}"));
                     }
                     if act == Act::Door {

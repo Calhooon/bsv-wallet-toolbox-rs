@@ -19,7 +19,7 @@ use bsv_rs::transaction::Beef;
 
 use crate::services::{PostBeefResult, WalletServices};
 use crate::storage::broadcast::{classify_broadcast_results, classify_for_txid, BroadcastOutcome};
-use crate::storage::{FindProvenTxReqsArgs, SendWithResult, WalletStorageProvider};
+use crate::storage::{AuthId, FindProvenTxReqsArgs, SendWithResult, WalletStorageProvider};
 
 /// The named transactions the process step moved to `sending` in this call:
 /// an entry `sending` whose request carries the action's own batch.
@@ -171,6 +171,7 @@ fn the_set(
 pub(super) async fn post_action_with_named<S, V>(
     storage: &S,
     services: &V,
+    auth: &AuthId,
     txid: &str,
     beef_bytes: &[u8],
     send_with_results: &mut Option<Vec<SendWithResult>>,
@@ -190,6 +191,7 @@ pub(super) async fn post_action_with_named<S, V>(
         let outcome = outcome_of(posted, txids.len(), &words, fault.as_deref());
         super::wallet::record_post(
             storage,
+            auth,
             posted,
             &outcome,
             (&words, fault.as_deref()),

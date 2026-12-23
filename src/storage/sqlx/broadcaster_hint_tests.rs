@@ -493,6 +493,7 @@ async fn an_immediate_hint_leaves_a_word_set_after_its_read() {
         // The writer is held, so the hint reads the request and then waits.
         let mut held = s.write_tx().await.unwrap();
         let hint = s.record_immediate_broadcast_hint(
+            1,
             &ours.txid,
             "serviceError",
             serde_json::json!([]),
@@ -625,6 +626,7 @@ async fn a_hint_keeps_a_note_written_while_it_waits() {
                 }
                 "immediateBroadcastHint" => {
                     s.record_immediate_broadcast_hint(
+                        1,
                         &ours.txid,
                         "serviceError",
                         serde_json::json!([]),
@@ -691,6 +693,7 @@ async fn queueing_a_competitor_keeps_a_note_written_behind_the_hint() {
                     .await
                 } else {
                     s.record_immediate_broadcast_hint(
+                        1,
                         &ours.txid,
                         "doubleSpend",
                         serde_json::json!([]),

@@ -9,6 +9,8 @@ use bsv_rs::wallet::{
     AbortActionArgs, CreateActionArgs, CreateActionInput, CreateActionOptions, CreateActionOutput,
     Outpoint, TrustSelf,
 };
+use bsv_wallet_toolbox_rs::services::{PostBeefResult, PostTxResultForTxid};
+use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
 use bsv_wallet_toolbox_rs::storage::entities::{TableCertificate, TableCertificateField};
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{Error, StorageSqlx};
@@ -729,4 +731,254 @@ async fn a_known_txid_is_one_the_caller_holds_or_a_proven_one() {
         let made = f.store.create_action(&f.auth_a(), args).await.unwrap();
         assert!(holds(&made.input_beef.unwrap(), parent));
     }
+}
+
+// --- the two calls after the wallet's post ----------------------------------
+
+/// What the maker's post heard, by the word this file names it by.
+fn heard(name: &str, txid: &str) -> (BroadcastOutcome, Vec<PostBeefResult>) {
+    let details = vec!["a word".to_string()];
+    let taken = PostTxResultForTxid {
+        txid: txid.into(),
+        status: "success".into(),
+        double_spend: false,
+        competing_txs: None,
+        data: None,
+        service_error: false,
+        orphan_mempool: false,
+        block_hash: None,
+        block_height: None,
+        notes: vec![],
+    };
+    let word = PostBeefResult {
+        name: "an-instance".into(),
+        status: "success".into(),
+        txid_results: vec![taken],
+        error: None,
+        notes: vec![],
+    };
+    match name {
+        "taken" => (BroadcastOutcome::Success, vec![word]),
+        "taken, unnamed" => (BroadcastOutcome::Success, vec![]),
+        "refused" => (BroadcastOutcome::InvalidTx { details }, vec![]),
+        "double spend" => (
+            BroadcastOutcome::DoubleSpend {
+                competing_txs: vec!["cd".repeat(32)],
+                details,
+            },
+            vec![],
+        ),
+        "orphan" => (BroadcastOutcome::OrphanMempool { details }, vec![]),
+        _ => (BroadcastOutcome::ServiceError { details }, vec![]),
+    }
+}
+
+impl Fixture {
+    /// A user's call after the post of `txid`: `update_transaction_status_after_post`
+    /// where `with_words`, else `update_transaction_status_after_broadcast`.
+    async fn after(
+        &self,
+        auth: &AuthId,
+        with_words: bool,
+        txid: &str,
+        name: &str,
+    ) -> Result<(), Error> {
+        let (outcome, words) = heard(name, txid);
+        let store = &self.store;
+        if with_words {
+            let fault = (name == "nothing sent").then_some("no instance answered");
+            store
+                .update_transaction_status_after_post(auth, txid, &outcome, &words, fault)
+                .await
+        } else {
+            store
+                .update_transaction_status_after_broadcast(auth, txid, &outcome)
+                .await
+        }
+    }
+
+    /// `txid`'s request: its word, its attempts and its re-ask clock.
+    async fn clock(&self, txid: &str) -> (String, i64, String) {
+        ::sqlx::query_as(
+            "SELECT status, attempts, CAST(updated_at AS TEXT) FROM proven_tx_reqs WHERE txid = ?",
+        )
+        .bind(txid)
+        .fetch_one(self.store.writer())
+        .await
+        .unwrap()
+    }
+}
+
+/// Each cell of `rows` that differs in `now`.
+fn moved(rows: &Rows, now: &Rows) -> Vec<String> {
+    let mut all = Vec::new();
+    for (at, row) in rows {
+        let new = now.get(at).cloned().unwrap_or_default();
+        for (column, was) in row {
+            let is = new.get(column).map_or("gone", String::as_str);
+            if is != was && column != "updated_at" {
+                all.push(format!("{}.{column} {was} -> {is}", at.0));
+            }
+        }
+    }
+    if now.len() != rows.len() {
+        all.push(format!("{} rows -> {}", rows.len(), now.len()));
+    }
+    all
+}
+
+const HEARD: [&str; 6] = [
+    "taken",
+    "taken, unnamed",
+    "refused",
+    "double spend",
+    "orphan",
+    "nothing sent",
+];
+
+/// The maker's call moves the maker's transaction; the receiver's row, its
+/// coins and the re-ask of the request the two share stay. An instance's
+/// take is the request's word.
+#[tokio::test]
+async fn the_word_of_a_post_moves_the_callers_transaction_alone() {
+    let mut wrong = Vec::new();
+    for with_words in [false, true] {
+        for name in HEARD {
+            for b_word in ["sending", "unproven", "nosend", "failed"] {
+                let f = Fixture::new().await;
+                let t = raw(Some(&f.coin_a.0), 0x11, 5_000);
+                let ours = f.tx(f.a, &t, "sending", "a-made", true).await;
+                // B received it, or made it too and gave it up, its own row
+                // of the coin the transaction spends free again.
+                let theirs = f
+                    .tx(
+                        f.b,
+                        &t,
+                        b_word,
+                        "b-row",
+                        b_word == "failed" || b_word == "nosend",
+                    )
+                    .await;
+                f.out(f.b, theirs, &t.0, 5_000, b_word == "unproven", None)
+                    .await;
+                let coin = f.tx(f.b, &f.coin_a, "completed", "b-coin", false).await;
+                f.out(f.b, coin, &f.coin_a.0, 100_000, true, None).await;
+                f.req(&t, "unsent", &[ours, theirs], 1).await;
+                let before = f.of_b().await;
+                let clock = f.clock(&t.0).await;
+                f.after(&f.auth_a(), with_words, &t.0, name).await.unwrap();
+
+                let case = format!("with words {with_words}, {name}, B's row {b_word}");
+                let b_moved = moved(&before, &f.of_b().await);
+                if !b_moved.is_empty() {
+                    wrong.push(format!("{case}: {b_moved:?}"));
+                }
+                let taken = name.starts_with("taken");
+                let ours = f.word(ours).await;
+                if ours != if taken { "unproven" } else { "sending" } {
+                    wrong.push(format!("{case}: A's row {ours}"));
+                }
+                let now = f.clock(&t.0).await;
+                let b_live = ["sending", "unproven"].contains(&b_word);
+                let named = with_words && name == "taken";
+                let right = match (taken, b_live) {
+                    (true, _) if named || !b_live => now.0 == "unmined",
+                    (false, false) => (now.0.as_str(), now.1) == ("unsent", 1),
+                    _ => now == clock,
+                };
+                if !right {
+                    wrong.push(format!("{case}: the request {clock:?} -> {now:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A take heard after the caller gave its transaction up brings the caller's
+/// back, with its coin; the other user's row that was given up too, and its
+/// own row of that coin, stay.
+#[tokio::test]
+async fn a_take_after_a_release_recovers_the_callers_transaction_alone() {
+    let mut wrong = Vec::new();
+    for with_words in [false, true] {
+        let f = Fixture::new().await;
+        let t = raw(Some(&f.coin_a.0), 0x11, 5_000);
+        let ours = f.tx(f.a, &t, "failed", "a-made", true).await;
+        let theirs = f.tx(f.b, &t, "failed", "b-made", true).await;
+        f.out(f.a, ours, &t.0, 5_000, false, None).await;
+        f.out(f.b, theirs, &t.0, 5_000, false, None).await;
+        let coin = f.tx(f.b, &f.coin_a, "completed", "b-coin", false).await;
+        f.out(f.b, coin, &f.coin_a.0, 100_000, true, None).await;
+        f.req(&t, "invalid", &[ours, theirs], 1).await;
+        let before = f.of_b().await;
+        f.after(&f.auth_a(), with_words, &t.0, "taken")
+            .await
+            .unwrap();
+        let b_moved = moved(&before, &f.of_b().await);
+        if !b_moved.is_empty() {
+            wrong.push(format!("with words {with_words}: {b_moved:?}"));
+        }
+        assert_eq!(f.word(ours).await, "unproven");
+        assert_eq!(f.clock(&t.0).await.0, "unmined");
+        let coin: (bool, Option<i64>) = ::sqlx::query_as(
+            "SELECT spendable, spent_by FROM outputs WHERE user_id = ? AND txid = ?",
+        )
+        .bind(f.a)
+        .bind(&f.coin_a.0)
+        .fetch_one(f.store.writer())
+        .await
+        .unwrap();
+        assert_eq!(coin, (false, Some(ours)));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The other user's transaction follows the request the take moved by the
+/// monitor: a status frame about the txid lifts it, and brings back one that
+/// was given up.
+#[tokio::test]
+async fn the_other_users_transaction_follows_by_the_monitor() {
+    for (b_word, made) in [("sending", false), ("failed", true)] {
+        let f = Fixture::new().await;
+        let t = raw(Some(&f.coin_a.0), 0x11, 5_000);
+        let ours = f.tx(f.a, &t, "sending", "a-made", true).await;
+        let theirs = f.tx(f.b, &t, b_word, "b-row", made).await;
+        f.req(&t, "unsent", &[ours, theirs], 1).await;
+        f.after(&f.auth_a(), true, &t.0, "taken").await.unwrap();
+        assert_eq!(f.word(ours).await, "unproven");
+        assert_eq!(f.word(theirs).await, b_word);
+        f.store
+            .mark_transaction_seen_on_network(&t.0)
+            .await
+            .unwrap();
+        assert_eq!(f.word(theirs).await, "unproven", "{b_word}");
+        assert_eq!(f.clock(&t.0).await.0, "unmined");
+    }
+}
+
+/// A txid the caller has no transaction of is not found, whether the store
+/// holds it or not, and nothing is written.
+#[tokio::test]
+async fn the_word_of_a_post_needs_a_transaction_of_the_callers() {
+    let mut wrong = Vec::new();
+    for with_words in [false, true] {
+        for name in HEARD {
+            let f = Fixture::new().await;
+            let t = raw(Some(&f.coin_b.0), 0x11, 5_000);
+            let theirs = f.tx(f.b, &t, "sending", "b-made", true).await;
+            f.req(&t, "unsent", &[theirs], 1).await;
+            let before = f.rows().await;
+            for txid in [t.0.clone(), "ef".repeat(32)] {
+                let answer = f.after(&f.auth_a(), with_words, &txid, name).await;
+                let changed = moved(&before, &f.rows().await);
+                if !matches!(answer, Err(Error::NotFound { .. })) || !changed.is_empty() {
+                    wrong.push(format!(
+                        "with words {with_words}, {name}: {answer:?} {changed:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

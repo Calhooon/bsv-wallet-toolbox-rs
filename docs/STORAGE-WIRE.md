@@ -83,7 +83,7 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `insertCertificateFieldAuth` | `[Auth,CertificateField]` | absent | absent | N; toolbox-only, entity naming still audited |
 | `relinquishCertificate` | `[Auth,{certificateType:B,serialNumber:B,certifier:H}]` | `[Auth,{type:B,serialNumber:B,certifier:H}]` C799-800 | same W936-940 | N; D6 |
 | `relinquishOutput` | `[Auth,{basket:S,output:S}]` | same C812-813 | W648-651 | N; same (output is `H.N`) |
-| `updateTransactionStatusAfterBroadcast` | `[txid:H,success:F]` | absent | absent | null; toolbox-only; method-not-found ignored |
+| `updateTransactionStatusAfterBroadcast` | `[Auth,txid:H,success:F]` | absent | absent | null; toolbox-only; method-not-found ignored; since 0.14.0 the caller goes first (`[txid:H,success:F]` before) |
 | `reviewStatus` | `[Auth,agedLimit:D]` | absent | absent | `{log:S}`; toolbox-only |
 | `purgeData` | `[Auth,{maxAgeDays:N,purgeCompleted:F,purgeFailed:F}]` | absent | absent | `{count:N,log:S}`; toolbox-only; I414-434 uses separate millisecond ages and `purgeSpent` locally |
 | `beginStorageTransaction` | `[]` | absent | absent | Value discarded; toolbox-only |
@@ -102,6 +102,15 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `tryAcquireTaskLock` | `[taskName:S,instanceId:S,ttl:N milliseconds]` | absent | absent | F; toolbox-only |
 | `releaseTaskLock` | `[taskName:S,instanceId:S]` | absent | absent | null; toolbox-only |
 | `updateProvenTxReqWithNewProvenTx` | `[{provenTxReqId:N,provenTx:ProvenTx}]` | flat object C1040-1044, I552-563 | flat object; server supplies Auth S1054-1060 | M2-M3; existing shape cannot supply the reference's arguments |
+
+`updateTransactionStatusAfterBroadcast` is this crate's own method, so it takes
+its caller as every `Auth` method does. `StorageClient` sends the `AuthId` its
+caller hands it (a `Wallet`'s, or the manager's for its active store). A server
+takes the identity of the authenticated connection and puts it over the one in
+`params[0]`, as the reference's binds it (S `:1121-1147`), then calls the
+storage with that user. `update_transaction_status_after_post` has no wire
+method: a `StorageClient` answers it with this one, the per-instance words left
+out, so a server's store hears a success that names no instance.
 
 The reference-only method names in the storage allowlist are `abortActionBatch`,
 `activateNoSendExpiry`, `adminStats`, `armNoSendExpiry`, `beginActionBatch`,

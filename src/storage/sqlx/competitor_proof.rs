@@ -46,7 +46,8 @@
 //! the wallet's own post (`process_action`). The rule: the request to
 //! `unmined` from every word but `completed`; every row of the txid that is
 //! neither `failed` nor `completed` to `unproven` (the unfail task alone
-//! lifts `failed`, its recovery); each take recorded; never while a
+//! lifts `failed`, its recovery; the wallet's own post moves its caller's
+//! rows alone); each take recorded; never while a
 //! competitor's checked proof stands, or is on record as a verdict against
 //! a `failed` row of the txid (`abort_recovery::FailedState::Evidence`). A
 //! take heard while one stands raises nothing: no word moves, no row is
@@ -454,6 +455,21 @@ pub(crate) enum TakeRows {
     /// meanwhile (`invalid`, `doubleSpend`) keeps its word unless a row of
     /// the txid is live after the lift.
     HeldAndOpen,
+    /// [`Self::Held`]'s rows of one user, for that user's own call after a
+    /// post: another user's row of the txid, and its coins, follow by the
+    /// monitor's passes. With no instance named as the taker the request
+    /// waits for its send while another user's row needs it.
+    HeldOf(i64),
+}
+
+impl TakeRows {
+    /// The one user whose rows the take moves, where it names one.
+    fn owner(self) -> Option<i64> {
+        match self {
+            Self::HeldOf(user_id) => Some(user_id),
+            Self::Held | Self::LiftFailed | Self::HeldAndOpen => None,
+        }
+    }
 }
 
 /// What [`apply_take_on`] did.
@@ -497,7 +513,15 @@ pub(crate) async fn apply_take_on(
     // the txid is read in this write. Released on no evidence, a row is
     // recovered here; its inputs still locked, it stays ended with its free
     // inputs marked spent by it again.
-    let failed = super::abort_recovery::failed_outgoing_rows(conn, txid, &check.outpoints).await?;
+    // Evidence against any row of the txid is evidence against the txid; the
+    // rest reads the rows the take is to move.
+    let owner = rows.owner();
+    let mut failed =
+        super::abort_recovery::failed_outgoing_rows(conn, txid, &check.outpoints).await?;
+    failed.retain(|r| {
+        r.state == super::abort_recovery::FailedState::Evidence
+            || owner.is_none_or(|owner| owner == r.user_id)
+    });
     if let Some(refused) = row_refusal_on(conn, txid, &failed, takers, now).await? {
         return Ok(refused);
     }
@@ -510,6 +534,7 @@ pub(crate) async fn apply_take_on(
         } else {
             super::abort_recovery::RecoveryCause::Take(takers)
         },
+        owner,
         now,
     )
     .await?;
@@ -521,7 +546,7 @@ pub(crate) async fn apply_take_on(
         .iter()
         .any(|r| r.state == super::abort_recovery::FailedState::Locked)
     {
-        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
+        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], owner, now).await?;
     }
     lift_rows_on(conn, txid, rows, now).await?;
     raise_or_hold_on(conn, txid, takers, rows, now).await?;
@@ -655,23 +680,26 @@ async fn lift_rows_on(
         rows
     };
     let rows_sql = match rows {
-        TakeRows::Held | TakeRows::HeldAndOpen => {
+        TakeRows::Held | TakeRows::HeldAndOpen | TakeRows::HeldOf(_) => {
             "UPDATE transactions SET status = 'unproven', updated_at = ? \
-             WHERE txid = ? AND status NOT IN ('failed', 'completed')"
+             WHERE txid = ? AND (? IS NULL OR user_id = ?) \
+               AND status NOT IN ('failed', 'completed')"
         }
         TakeRows::LiftFailed => {
             "UPDATE transactions SET status = 'unproven', updated_at = ? \
-             WHERE txid = ? AND status <> 'completed'"
+             WHERE txid = ? AND (? IS NULL OR user_id = ?) AND status <> 'completed'"
         }
     };
     sqlx::query(rows_sql)
         .bind(now)
         .bind(txid)
+        .bind(rows.owner())
+        .bind(rows.owner())
         .execute(&mut *conn)
         .await?;
     if rows == TakeRows::LiftFailed {
         // The one recovery of a failed transaction's inputs, in this write.
-        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
+        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], None, now).await?;
     }
     Ok(())
 }
@@ -680,7 +708,9 @@ async fn lift_rows_on(
 /// unrecovered (its inputs locked): then it keeps its word, raised only for
 /// a live row of another user, and the take is a hint on its history. The
 /// send-waiting pass's take ([`TakeRows::HeldAndOpen`]) reopens no ended
-/// request beside rows that are all ended or proven.
+/// request beside rows that are all ended or proven. One user's word that
+/// names no taker ([`TakeRows::HeldOf`]) leaves a request still to be sent
+/// to its send while another user's live row needs it.
 async fn raise_or_hold_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -688,6 +718,11 @@ async fn raise_or_hold_on(
     rows: TakeRows,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    if let (Some(owner), true) = (rows.owner(), takers.is_empty()) {
+        if waits_for_another_on(conn, txid, owner).await? {
+            return Ok(());
+        }
+    }
     let (stands, live): (i64, i64) = sqlx::query_as(
         "SELECT \
            (SELECT COUNT(*) FROM transactions WHERE txid = ?1 AND status = 'failed' AND is_outgoing = 1), \
@@ -721,6 +756,26 @@ async fn raise_or_hold_on(
         }),
     )
     .await
+}
+
+/// Is `txid`'s request still to be sent while a live row of a user other
+/// than `user_id` needs that send?
+pub(super) async fn waits_for_another_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    user_id: i64,
+) -> Result<bool> {
+    let waits: i64 = sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM proven_tx_reqs r JOIN transactions t ON t.txid = r.txid \
+         WHERE r.txid = ? AND r.status IN ('unsent', 'sending') AND t.user_id <> ? AND t.",
+        super::storage_sqlx::may_be_taken!(),
+        ")",
+    ))
+    .bind(txid)
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(waits != 0)
 }
 
 /// The note of a take that waits on a stored competitor whose root no

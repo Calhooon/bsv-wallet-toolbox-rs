@@ -21,7 +21,8 @@ use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::storage::entities::{TableCertificate, TableCertificateField};
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{
-    PostBeefResult, PostTxResultForTxid, StorageSqlx, Wallet, WalletStorageManager,
+    BroadcastOutcome, PostBeefResult, PostTxResultForTxid, StorageSqlx, Wallet,
+    WalletStorageManager,
 };
 
 use sync_support::{at, count, exec, refusal, seed_all, store, ALICE, BOB, DST, SRC};
@@ -328,6 +329,15 @@ async fn every_door(
         "relinquishOutput",
         refusal(&mgr.relinquish_output(auth, args).await),
     ));
+    let taken = BroadcastOutcome::Success;
+    let r = mgr
+        .update_transaction_status_after_broadcast(auth, bobs, &taken)
+        .await;
+    out.push(("updateTransactionStatusAfterBroadcast", refusal(&r)));
+    let r = mgr
+        .update_transaction_status_after_post(auth, bobs, &taken, &[], None)
+        .await;
+    out.push(("updateTransactionStatusAfterPost", refusal(&r)));
     let r = WalletStorageWriter::review_status(mgr, auth, at(0)).await;
     out.push(("reviewStatus", refusal(&r)));
     let purge = PurgeParams {
@@ -393,7 +403,9 @@ async fn no_door_reads_or_writes_a_row_of_another_user_after_a_switch() {
                         answer.contains("aty") && !answer.contains("bty")
                     }
                     "findOutputBaskets" => answer.contains("abk") && !answer.contains("bbk"),
-                    "abortAction" => answer.contains("not found"),
+                    "abortAction"
+                    | "updateTransactionStatusAfterBroadcast"
+                    | "updateTransactionStatusAfterPost" => answer.contains("not found"),
                     "processAction" => answer.contains("txid mismatch"),
                     "createAction" => answer.contains("Insufficient funds"),
                     "relinquishCertificate" => answer.contains("must exist and be unique"),

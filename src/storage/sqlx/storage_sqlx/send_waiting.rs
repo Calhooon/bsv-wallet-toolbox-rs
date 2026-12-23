@@ -166,9 +166,12 @@ impl StorageSqlx {
     /// history, the next re-ask on the cadence, and a competitor the word
     /// names queued for a proof ask. The transaction's word, its inputs and
     /// its outputs do not move (bsv-stack-lean #66). A request already past
-    /// the post (`unmined`, `completed`, a host's retire) is not touched.
+    /// the post (`unmined`, `completed`, a host's retire) is not touched. One
+    /// a live row of another user than `user_id` waits on keeps its word, its
+    /// attempts and its clock: the word of this user's post is a note there.
     pub(in crate::storage::sqlx) async fn record_immediate_broadcast_hint(
         &self,
+        user_id: i64,
         txid: &str,
         outcome: &str,
         words: serde_json::Value,
@@ -189,7 +192,9 @@ impl StorageSqlx {
         if !matches!(status.as_str(), "unsent" | "sending" | "unprocessed") {
             return Ok(());
         }
-        let attempts = attempts.saturating_add(1);
+        let shared =
+            super::super::competitor_proof::waits_for_another_on(&mut tx, txid, user_id).await?;
+        let attempts = attempts.saturating_add(i64::from(!shared));
         let now = chrono::Utc::now();
         let next = crate::services::cadence::send_waiting_reask_minutes(
             u32::try_from(attempts).unwrap_or(u32::MAX),
@@ -205,13 +210,21 @@ impl StorageSqlx {
                 "nextReaskMinutes": next,
             }),
         );
-        sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
-            .bind(attempts)
-            .bind(history)
-            .bind(now)
-            .bind(proven_tx_req_id)
-            .execute(&mut *tx)
-            .await?;
+        if shared {
+            sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
+                .bind(history)
+                .bind(proven_tx_req_id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
+                .bind(attempts)
+                .bind(history)
+                .bind(now)
+                .bind(proven_tx_req_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         commit(tx).await?;
         self.queue_competitors(txid, competitors).await?;
         Ok(())

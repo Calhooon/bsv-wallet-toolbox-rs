@@ -105,7 +105,7 @@ pub(crate) async fn complete_on_proof(
     }
     // The inputs and the losers are read from the store's own copy of the
     // transaction that hashes to the txid; without one neither is read.
-    let marked = super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
+    let marked = super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], None, now).await?;
     let losers = if marked {
         losers_of(conn, txid).await?
     } else {

@@ -267,6 +267,7 @@ async fn scene(posted: Posted, grand: bool) -> Scene {
     // An instance takes R.
     store
         .update_transaction_status_after_post(
+            &f.x,
             &f.txid,
             &BroadcastOutcome::Success,
             &[common::accepted(&f.txid)],

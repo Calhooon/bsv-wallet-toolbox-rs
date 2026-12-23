@@ -1000,6 +1000,7 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageWriter for StorageClient
 
     async fn update_transaction_status_after_broadcast(
         &self,
+        auth: &AuthId,
         txid: &str,
         outcome: &crate::storage::broadcast::BroadcastOutcome,
     ) -> Result<()> {
@@ -1009,7 +1010,11 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageWriter for StorageClient
         let result: Result<()> = self
             .rpc_call(
                 "updateTransactionStatusAfterBroadcast",
-                vec![Value::String(txid.to_string()), Value::Bool(success)],
+                vec![
+                    Self::to_value(auth)?,
+                    Value::String(txid.to_string()),
+                    Value::Bool(success),
+                ],
             )
             .await;
         match result {

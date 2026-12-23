@@ -36,7 +36,10 @@
 //! A refusal of the wallet's own run leaves no record on an outgoing row:
 //! the signing check refuses before anything is written. So a request
 //! `unmined` beside a `failed` row whose inputs are released never stands
-//! after a take: a coin offered while the network holds a spend of it.
+//! after a take: a coin offered while the network holds a spend of it. The
+//! one take that moves a single user's rows (`TakeRows::HeldOf`, that user's
+//! call after a post) keeps this for that user's; another user's `failed`
+//! row is recovered by the next take the monitor hears, or by the proof.
 //!
 //! THE ABORT'S MARK: the abort writes, in its own write, the request's
 //! history key `abort` naming the transaction row it failed and the
@@ -136,6 +139,7 @@ pub(crate) enum FailedState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FailedRow {
     pub(crate) transaction_id: i64,
+    pub(crate) user_id: i64,
     pub(crate) state: FailedState,
 }
 
@@ -146,15 +150,15 @@ pub(crate) async fn failed_outgoing_rows(
     txid: &str,
     outpoints: &[(String, u32)],
 ) -> Result<Vec<FailedRow>> {
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT transaction_id FROM transactions \
+    let ids: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT transaction_id, user_id FROM transactions \
          WHERE txid = ? AND status = 'failed' AND is_outgoing = 1 ORDER BY transaction_id",
     )
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
     let mut rows = Vec::with_capacity(ids.len());
-    for transaction_id in ids {
+    for (transaction_id, user_id) in ids {
         let mut evidence = false;
         for outpoint in outpoints {
             if super::word_scope::spent_proven_against_on(
@@ -182,6 +186,7 @@ pub(crate) async fn failed_outgoing_rows(
         };
         rows.push(FailedRow {
             transaction_id,
+            user_id,
             state,
         });
     }
@@ -515,13 +520,15 @@ impl<'a> RecoveryCause<'a> {
 
 /// THE RECOVERY OF A ROW RELEASED ON NO EVIDENCE, on the caller's write
 /// (see the module): every `failed` outgoing row of `txid` in
-/// [`FailedState::Released`] is recovered. One caller: the take's write.
+/// [`FailedState::Released`] is recovered, with the coins of `owner` alone
+/// where one is named. One caller: the take's write.
 /// Returns the rows recovered.
 pub(crate) async fn recover_released_on(
     conn: &mut SqliteConnection,
     txid: &str,
     rows: &[FailedRow],
     cause: RecoveryCause<'_>,
+    owner: Option<i64>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<usize> {
     let evidence: Vec<i64> = rows
@@ -551,7 +558,7 @@ pub(crate) async fn recover_released_on(
             Vec::new()
         };
         let given_up = release_given_up_spends_on(conn, transaction_id, opens, now).await?;
-        remark_inputs_spent_on(conn, txid, &evidence, now).await?;
+        remark_inputs_spent_on(conn, txid, &evidence, owner, now).await?;
         let holders = queue_holders_on(conn, txid, was_marked, now).await?;
         let (what, takers) = cause.named(was_marked);
         note_request_on(
@@ -624,18 +631,20 @@ pub(crate) async fn held_transaction_on(
 /// from it. A row's outpoint is named by its own txid, else by its
 /// transaction's, in any case. The outpoints are read from the store's own
 /// copy of the transaction that hashes to `txid` ([`held_transaction_on`]);
-/// without one nothing is marked. Returns whether such a copy was held.
+/// without one nothing is marked. With an `owner`, that user's coins alone.
+/// Returns whether such a copy was held.
 pub(crate) async fn remark_inputs_spent_on(
     conn: &mut SqliteConnection,
     txid: &str,
     skip: &[i64],
+    owner: Option<i64>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
     let Some(tx) = held_transaction_on(conn, txid).await? else {
         return Ok(false);
     };
     for (source_txid, vout) in super::internalize_action::extract_input_outpoints(&tx) {
-        remark_outpoint(conn, txid, (&source_txid, vout), skip, now).await?;
+        remark_outpoint(conn, txid, (&source_txid, vout), skip, owner, now).await?;
     }
     Ok(true)
 }
@@ -648,15 +657,18 @@ async fn remark_outpoint(
     txid: &str,
     (source_txid, vout): (&str, u32),
     skip: &[i64],
+    owner: Option<i64>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let rows = sqlx::query(
         "SELECT o.output_id, o.user_id, o.spendable, o.spent_by FROM outputs o \
-         WHERE o.vout = ? \
+         WHERE o.vout = ? AND (? IS NULL OR o.user_id = ?) \
            AND lower(COALESCE(NULLIF(o.txid, ''), (SELECT s.txid FROM transactions s \
                  WHERE s.transaction_id = o.transaction_id))) = lower(?)",
     )
     .bind(i64::from(vout))
+    .bind(owner)
+    .bind(owner)
     .bind(source_txid)
     .fetch_all(&mut *conn)
     .await?;

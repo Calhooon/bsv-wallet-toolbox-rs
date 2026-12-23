@@ -592,14 +592,28 @@ pub async fn act_on(
         }
         Act::Unfail => store.un_fail().await.unwrap(),
         Act::OwnPost => {
-            let _ = store
-                .update_transaction_status_after_post(
-                    &txid,
-                    &BroadcastOutcome::Success,
-                    &[taken],
-                    None,
-                )
-                .await;
+            // The caller: the user that made the transaction, else one that holds it.
+            let maker: Option<(String, i64)> = sqlx::query_as(
+                "SELECT u.identity_key, u.user_id FROM transactions t \
+                 JOIN users u ON u.user_id = t.user_id WHERE t.txid = ? \
+                 ORDER BY t.is_outgoing DESC, t.transaction_id LIMIT 1",
+            )
+            .bind(&txid)
+            .fetch_optional(store.pool())
+            .await
+            .unwrap();
+            if let Some((key, user)) = maker {
+                store
+                    .update_transaction_status_after_post(
+                        &AuthId::with_user_id(key, user),
+                        &txid,
+                        &BroadcastOutcome::Success,
+                        &[taken],
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
         }
     }
 }

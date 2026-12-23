@@ -111,6 +111,7 @@ async fn a_take_reads_no_outpoint_from_bytes_that_do_not_hash() {
     hold(&f, &other).await;
     f.store
         .update_transaction_status_after_post(
+            &f.x,
             &f.txid,
             &BroadcastOutcome::Success,
             &[common::accepted(&f.txid)],
@@ -292,6 +293,7 @@ async fn a_stored_competitor_whose_bytes_do_not_hash_is_no_competitor() {
     .await;
     store
         .update_transaction_status_after_post(
+            &f.x,
             &f.txid,
             &BroadcastOutcome::Success,
             &[common::accepted(&f.txid)],

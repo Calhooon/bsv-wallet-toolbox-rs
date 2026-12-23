@@ -1024,7 +1024,7 @@ async fn post_stored_actions(
         return Ok(result);
     }
     let posted = services.post_beef(&beef, &txids).await;
-    finish_stored_posts(storage, &txids, posted, &mut result).await;
+    finish_stored_posts(storage, user_id, &txids, posted, &mut result).await;
     Ok(result)
 }
 
@@ -1034,6 +1034,7 @@ fn stored_post_outcome(words: &[PostBeefResult], txid: &str) -> BroadcastOutcome
 
 async fn finish_stored_posts(
     storage: &StorageSqlx,
+    user_id: i64,
     txids: &[String],
     posted: Result<Vec<PostBeefResult>>,
     result: &mut StorageProcessActionResults,
@@ -1055,7 +1056,8 @@ async fn finish_stored_posts(
             },
         );
         if let Err(error) =
-            update_transaction_status_after_post_words(storage, txid, &outcome, &words).await
+            update_transaction_status_after_post_words(storage, user_id, txid, &outcome, &words)
+                .await
         {
             crate::storage::broadcast::post_broadcast_status_write_failed(txid, &error);
         }
@@ -1579,6 +1581,12 @@ fn outcome_by_words(
 /// This function is called by the wallet layer after the immediate post of
 /// `createAction` / `signAction`.
 ///
+/// `user_id` is the caller: that user's rows of `txid` move and no other
+/// user's, and a txid the caller has no transaction of is `NotFound`
+/// ([`refuse_unheld`]). The proof request the users of the txid share moves
+/// forward only: one another user's live row waits on is `unmined` on a
+/// named instance's take or a status source, and is else left to its send.
+///
 /// Behavior varies by `BroadcastOutcome`:
 /// - **Success**: tx->'unproven', req->'unmined'.
 /// - **Every other outcome** (a broadcaster's refusal, a 465 and every other
@@ -1596,10 +1604,30 @@ fn outcome_by_words(
 ///   `invalid` / `doubleSpend` here.
 pub async fn update_transaction_status_after_broadcast_internal(
     storage: &StorageSqlx,
+    user_id: i64,
     txid: &str,
     outcome: &BroadcastOutcome,
 ) -> Result<()> {
-    update_transaction_status_after_post_words(storage, txid, outcome, &[]).await
+    update_transaction_status_after_post_words(storage, user_id, txid, outcome, &[]).await
+}
+
+/// A call about a post names a transaction of its caller's: with no row of
+/// `txid` of `user_id`'s it is not found, whatever else the store holds.
+pub(super) async fn refuse_unheld(storage: &StorageSqlx, user_id: i64, txid: &str) -> Result<()> {
+    let held: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ? AND user_id = ?)",
+    )
+    .bind(txid)
+    .bind(user_id)
+    .fetch_one(storage.pool())
+    .await?;
+    if held == 0 {
+        return Err(Error::NotFound {
+            entity: "Transaction".to_string(),
+            id: txid.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// [`update_transaction_status_after_broadcast_internal`] with the post's
@@ -1607,17 +1635,18 @@ pub async fn update_transaction_status_after_broadcast_internal(
 /// the status moves (`held_receipts::record_take_on`), each accepting
 /// instance's name with `accepted`, or `chain` with `seen` when a status
 /// source holds a refused transaction, as the internalize door and
-/// send-waiting record theirs. So another user's held receipt of the txid,
-/// moved to `unproven` here, and a later receipt of it read the take
-/// whichever services a host built (DECISIONS 29.1, the held word). With
+/// send-waiting record theirs. So a later receipt of the txid by another
+/// user reads the take whichever services a host built (DECISIONS 29.1, the held word). With
 /// no words and no status source (a host's bare success) nothing is
 /// recorded, as before.
 pub(crate) async fn update_transaction_status_after_post_words(
     storage: &StorageSqlx,
+    user_id: i64,
     txid: &str,
     outcome: &BroadcastOutcome,
     words: &[PostBeefResult],
 ) -> Result<()> {
+    refuse_unheld(storage, user_id, txid).await?;
     // A take is lifted only on an entry naming `txid` with an accepting
     // word: with the per-instance words in hand, a success none of whose
     // entries names `txid` (a bundle accepted with no word about it) is no
@@ -1645,8 +1674,7 @@ pub(crate) async fn update_transaction_status_after_post_words(
         BroadcastOutcome::Success => {
             // The one write that applies a take (`competitor_proof.rs`): the
             // request `unmined` from every word but `completed`, every row of
-            // the txid neither `failed` nor `completed` `unproven` (an abort
-            // or a retire that landed earlier stands, 0.3.60), the take
+            // the caller's neither `failed` nor `completed` `unproven`, the take
             // recorded in the same write: each accepting instance's name, or
             // `chain` with `seen` when a status source holds a refused
             // transaction. Never while a competitor's checked proof stands.
@@ -1671,7 +1699,7 @@ pub(crate) async fn update_transaction_status_after_post_words(
                 &mut tx,
                 &check,
                 takers,
-                super::competitor_proof::TakeRows::Held,
+                super::competitor_proof::TakeRows::HeldOf(user_id),
                 Utc::now(),
             )
             .await?;
@@ -1689,6 +1717,7 @@ pub(crate) async fn update_transaction_status_after_post_words(
 
     storage
         .record_immediate_broadcast_hint(
+            user_id,
             txid,
             word,
             serde_json::Value::from(details.to_vec()),
@@ -1719,6 +1748,19 @@ mod script_word_route_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The call of the user whose transaction `txid` is.
+    async fn after_broadcast(
+        storage: &StorageSqlx,
+        txid: &str,
+        outcome: &BroadcastOutcome,
+    ) -> Result<()> {
+        let user_id = sqlx::query_scalar("SELECT user_id FROM transactions WHERE txid = ?")
+            .bind(txid)
+            .fetch_one(storage.pool())
+            .await?;
+        update_transaction_status_after_broadcast_internal(storage, user_id, txid, outcome).await
+    }
 
     #[test]
     fn test_compute_txid() {
@@ -2880,9 +2922,7 @@ mod tests {
         let outcome = BroadcastOutcome::InvalidTx {
             details: vec!["test: ARC rejected transaction".to_string()],
         };
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "invalidTx").await;
     }
@@ -2894,13 +2934,9 @@ mod tests {
         let (storage, txid, transaction_id) = setup_processed_transaction().await;
 
         // --- Act: broadcast succeeded ---
-        update_transaction_status_after_broadcast_internal(
-            &storage,
-            &txid,
-            &BroadcastOutcome::Success,
-        )
-        .await
-        .unwrap();
+        after_broadcast(&storage, &txid, &BroadcastOutcome::Success)
+            .await
+            .unwrap();
 
         // --- Verify: transaction's own output remains spendable ---
         let own_output =
@@ -3156,9 +3192,7 @@ mod tests {
         let outcome = BroadcastOutcome::ServiceError {
             details: vec!["taal: timeout".to_string()],
         };
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         // --- Verify: inputs stay LOCKED (not restored) ---
         let input_after = sqlx::query("SELECT spendable FROM outputs WHERE spent_by = ?")
@@ -3233,9 +3267,7 @@ mod tests {
             competing_txs: vec![competitor.clone()],
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "doubleSpend").await;
         assert_eq!(mock.call_count("is_utxo"), 0, "no input is asked about");
@@ -3261,9 +3293,7 @@ mod tests {
             competing_txs: vec!["competing_abc".to_string()],
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "doubleSpend").await;
     }
@@ -3276,9 +3306,7 @@ mod tests {
         let outcome = BroadcastOutcome::ServiceError {
             details: vec!["network timeout".to_string()],
         };
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         // Own outputs (change) should stay spendable — the tx may still succeed
         let own =
@@ -3351,9 +3379,7 @@ mod tests {
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
 
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         // Should be treated as success: tx→'unproven', req→'unmined'
         let tx_row = sqlx::query("SELECT status FROM transactions WHERE transaction_id = ?")
@@ -3415,9 +3441,7 @@ mod tests {
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
 
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         // Should be treated as success
         let tx_row = sqlx::query("SELECT status FROM transactions WHERE transaction_id = ?")
@@ -3469,9 +3493,7 @@ mod tests {
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
 
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "doubleSpend").await;
     }
@@ -3493,9 +3515,7 @@ mod tests {
             details: vec!["ARC rejected".to_string()],
         };
 
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "invalidTx").await;
     }
@@ -3511,9 +3531,7 @@ mod tests {
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
 
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "doubleSpend").await;
     }
@@ -3543,9 +3561,7 @@ mod tests {
             details: vec!["timeout".to_string()],
         };
 
-        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
-            .await
-            .unwrap();
+        after_broadcast(&storage, &txid, &outcome).await.unwrap();
 
         // ServiceError path: tx stays 'sending', req→'sending'
         let tx_row = sqlx::query("SELECT status FROM transactions WHERE txid = ?")
@@ -3694,7 +3710,7 @@ mod tests {
             competing_txs: vec!["competing_xyz".to_string()],
             details: vec!["double spend detected".to_string()],
         };
-        update_transaction_status_after_broadcast_internal(&storage, spending_txid, &outcome)
+        after_broadcast(&storage, spending_txid, &outcome)
             .await
             .unwrap();
 
@@ -3736,13 +3752,9 @@ mod tests {
 
         // No mock services needed — reconciliation should not be called for Success
 
-        update_transaction_status_after_broadcast_internal(
-            &storage,
-            &txid,
-            &BroadcastOutcome::Success,
-        )
-        .await
-        .unwrap();
+        after_broadcast(&storage, &txid, &BroadcastOutcome::Success)
+            .await
+            .unwrap();
 
         // Success path: tx→'unproven'
         let tx_row = sqlx::query("SELECT status FROM transactions WHERE transaction_id = ?")

@@ -475,6 +475,7 @@ wire!(
     "updateTransactionStatusAfterBroadcast",
     |c: StorageClient<ProtoWallet>| async move {
         c.update_transaction_status_after_broadcast(
+            &auth(),
             &txid(),
             &bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome::Success,
         )

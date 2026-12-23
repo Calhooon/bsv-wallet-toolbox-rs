@@ -773,6 +773,12 @@ pub trait WalletStorageWriter: WalletStorageReader {
     /// This method is called by the wallet layer after attempting to broadcast a transaction.
     /// It updates the transaction and proven_tx_req statuses based on the classified outcome.
     ///
+    /// The caller's transaction of `txid` moves and no other user's; with none of the
+    /// caller's, the call is refused `NotFound` and nothing is written. The proof request
+    /// the users of a txid share moves forward only: while another user's transaction
+    /// waits on its send, it moves on an instance's named take or a status source, and is
+    /// else left to that send with the word on its history.
+    ///
     /// - Success: tx→'unproven', req→'unmined'
     /// - Every other outcome (ServiceError, OrphanMempool, InvalidTx, DoubleSpend): a
     ///   broadcaster's word is a hint (bsv-stack-lean #66). The tx stays 'sending' with its
@@ -783,10 +789,12 @@ pub trait WalletStorageWriter: WalletStorageReader {
     ///   retire ends it.
     ///
     /// # Arguments
+    /// * `auth` - The caller, whose transaction it is
     /// * `txid` - The transaction ID
     /// * `outcome` - The classified broadcast result
     async fn update_transaction_status_after_broadcast(
         &self,
+        auth: &AuthId,
         txid: &str,
         outcome: &crate::storage::broadcast::BroadcastOutcome,
     ) -> Result<()>;
@@ -803,13 +811,14 @@ pub trait WalletStorageWriter: WalletStorageReader {
     /// The default writes no note and only moves the statuses.
     async fn update_transaction_status_after_post(
         &self,
+        auth: &AuthId,
         txid: &str,
         outcome: &crate::storage::broadcast::BroadcastOutcome,
         words: &[crate::services::PostBeefResult],
         service_error: Option<&str>,
     ) -> Result<()> {
         let _ = (words, service_error);
-        self.update_transaction_status_after_broadcast(txid, outcome)
+        self.update_transaction_status_after_broadcast(auth, txid, outcome)
             .await
     }
 

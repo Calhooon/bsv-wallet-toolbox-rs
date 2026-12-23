@@ -177,11 +177,12 @@ impl WalletStorageWriter for Forwarding {
     }
     async fn update_transaction_status_after_broadcast(
         &self,
+        auth: &AuthId,
         txid: &str,
         outcome: &BroadcastOutcome,
     ) -> Result<()> {
         self.inner
-            .update_transaction_status_after_broadcast(txid, outcome)
+            .update_transaction_status_after_broadcast(auth, txid, outcome)
             .await
     }
     async fn review_status(

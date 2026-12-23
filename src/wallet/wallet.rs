@@ -1781,6 +1781,7 @@ where
                     super::send_set::post_action_with_named(
                         &*self.storage,
                         &*self.services,
+                        &auth,
                         &txid,
                         beef_bytes,
                         &mut process_result.send_with_results,
@@ -2539,6 +2540,7 @@ where
             super::send_set::post_action_with_named(
                 &*self.storage,
                 &*self.services,
+                &auth,
                 &txid,
                 &beef_bytes,
                 &mut process_result.send_with_results,
@@ -3434,13 +3436,14 @@ fn mark_send_with_result_after_broadcast(
 /// the sendWith result marked.
 pub(super) async fn record_post<S: WalletStorageProvider>(
     storage: &S,
+    auth: &AuthId,
     txid: &str,
     outcome: &BroadcastOutcome,
     (words, fault): (&[crate::services::PostBeefResult], Option<&str>),
     send_with_results: &mut Option<Vec<crate::storage::SendWithResult>>,
 ) {
     if let Err(e) = storage
-        .update_transaction_status_after_post(txid, outcome, words, fault)
+        .update_transaction_status_after_post(auth, txid, outcome, words, fault)
         .await
     {
         crate::storage::broadcast::post_broadcast_status_write_failed(txid, &e);

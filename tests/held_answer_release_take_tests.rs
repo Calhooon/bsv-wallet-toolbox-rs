@@ -86,6 +86,8 @@ fn judge(act: Act, cause: Cause, other_live: bool, got: &Reading) -> Option<Stri
     let other_want = match cause {
         Cause::Evidence if act == Act::Retire => "failed",
         Cause::Evidence => "sending",
+        // The maker's own call moves the maker's row alone.
+        _ if act == Act::OwnPost => "sending",
         _ if heard => "unproven",
         _ => "sending",
     };
