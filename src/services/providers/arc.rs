@@ -1294,7 +1294,9 @@ impl Arc {
 
     /// Get transaction data/status from ARC.
     ///
-    /// This only works for recently submitted transactions.
+    /// This only works for recently submitted transactions. A document
+    /// whose own txid is not `txid` (letter case aside) is no word about it:
+    /// `None`, as for a transaction ARC does not hold.
     pub async fn get_tx_data(&self, txid: &str) -> Result<Option<ArcTxInfo>> {
         let url = format!("{}/v1/tx/{}", self.url, txid);
 
@@ -1312,7 +1314,7 @@ impl Arc {
                     .json()
                     .await
                     .or_door(|e| Error::ServiceError(format!("Failed to parse response: {}", e)))?;
-                Ok(Some(data))
+                Ok(Some(data).filter(|d| d.txid.eq_ignore_ascii_case(txid)))
             }
             StatusCode::NOT_FOUND => Ok(None),
             status => Err(Error::ServiceError(format!(

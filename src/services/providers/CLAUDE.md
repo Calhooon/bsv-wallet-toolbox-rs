@@ -97,7 +97,7 @@ let config = ArcConfig::with_api_key("key")
 |--------|-------------|
 | `post_raw_tx(hex, txids)` | Broadcast raw/EF/BEEF v1 transaction |
 | `post_beef(beef, txids)` | Broadcast BEEF with auto V2-to-V1 conversion and multi-txid support |
-| `get_tx_data(txid)` | Query transaction status (recent txs only) |
+| `get_tx_data(txid)` | Query transaction status (recent txs only); a document naming another txid is `None`, as a 404 |
 | `get_merkle_path(txid)` | Get BUMP merkle path if available (via `get_tx_data`) |
 | `name()` | Get provider name string |
 

@@ -692,7 +692,8 @@ the txid's own status is read once and decides. Per provider:
 - **Classic ARC** (`arc.rs`): the submit answers for one txid (the entry is
   under the txid the answer names); the status of every other posted txid is
   read from ARC itself (`GET /v1/tx/{txid}`) and its entry is that read's
-  word (a 404 or a failed read a fault entry). A `/v1/txs` item that names
+  word (a 404, a document naming another txid or a failed read a fault
+  entry). A `/v1/txs` item that names
   no txid (or cannot be read) is no entry: never attributed to a posted
   transaction by its position (`ArcBatchPost::unnamed`, read only as a
   missing-parent word about the batch).

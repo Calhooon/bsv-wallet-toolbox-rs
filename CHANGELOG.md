@@ -34,8 +34,11 @@
     is `unproven` only where a status source holds it. The broadcast memory
     records such an acceptance as `handed`.
   - A `WhatsOnChain` status entry with an error word, confirmations or not,
-    and a Bitails document about another txid, read `unknown` where they
-    read `known` or `mined`.
+    and a Bitails, Arcade or ARC status document about another txid, read
+    `unknown` where they read `known` or `mined`: `Arcade::get_tx_status`
+    and `Arc::get_tx_data` answer `None` for such a document, so it credits
+    no transaction, gives no merkle path and is `Unknown` in
+    `get_broadcaster_statuses`.
   - The send-waiting pass posts a request only while it still reads `unsent`
     or `sending`. Its take never reopens a `completed` request, and reopens
     an `invalid` or `doubleSpend` one only where a row of the transaction is
