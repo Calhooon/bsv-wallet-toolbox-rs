@@ -1351,6 +1351,31 @@ pub(crate) fn could_not_look(txid: &str) -> crate::Error {
 }
 
 impl AliveCheck {
+    /// What `answer` says of `txid`: the one place that decides a
+    /// transaction is absent, read by the check made at each block and by
+    /// every alive check.
+    ///
+    /// Absent ([`Self::NotAlive`]) is an answer: a detail for `txid` reading
+    /// `unknown` in an answer that succeeded. The status ladder lets that
+    /// word stand only on the clean answers of two chain indexes. A source
+    /// that erred or was not reached answers nothing, so a txid with no
+    /// detail, any other word or a failed answer is could-not-look, never
+    /// absent.
+    pub(crate) fn of(
+        answer: &Result<crate::services::GetStatusForTxidsResult>,
+        txid: &str,
+    ) -> Self {
+        let Ok(answer) = answer else {
+            return Self::CouldNotLook;
+        };
+        let detail = answer.results.iter().find(|d| d.txid == txid);
+        match detail.map(|d| d.status.as_str()) {
+            Some("known" | "mined") => Self::Alive,
+            Some("unknown") if answer.status == "success" => Self::NotAlive,
+            _ => Self::CouldNotLook,
+        }
+    }
+
     /// Whether a source holds it.
     pub(crate) fn is_alive(self) -> bool {
         self == Self::Alive
@@ -1379,59 +1404,32 @@ async fn reconcile_tx_status(storage: &StorageSqlx, txid: &str) -> AliveCheck {
 }
 
 /// The alive check: what the status sources answer of `txid`, three ways
-/// ([`AliveCheck`]). A detail for `txid` reading `known` or `mined` is alive;
-/// one reading `unknown` (an answered absence) is not alive; no detail for
-/// it, any other word, or an error is could-not-look. The shared
-/// implementation of the immediate broadcast path, the internalize door,
-/// `send_waiting_transactions`, the retire path and the poisoned-chain
-/// retire.
+/// ([`AliveCheck::of`]). The shared implementation of the immediate
+/// broadcast path, the internalize door, `send_waiting_transactions`, the
+/// retire path and the poisoned-chain retire.
 pub(super) async fn reconcile_tx_status_via_services(
     services: &dyn crate::services::WalletServices,
     txid: &str,
 ) -> AliveCheck {
     let txids = vec![txid.to_string()];
-    match services.get_status_for_txids(&txids, false).await {
-        Ok(result) => {
-            let word = result
-                .results
-                .iter()
-                .find(|detail| detail.txid == txid)
-                .map(|detail| detail.status.as_str());
-            match word {
-                Some("known" | "mined") => {
-                    tracing::info!(
-                        txid = %txid,
-                        status = ?word,
-                        "Reconciliation: tx found alive despite broadcast failure — treating as success"
-                    );
-                    AliveCheck::Alive
-                }
-                Some("unknown") => {
-                    tracing::debug!(
-                        txid = %txid,
-                        "Reconciliation: tx not found in mempool or chain"
-                    );
-                    AliveCheck::NotAlive
-                }
-                _ => {
-                    tracing::warn!(
-                        txid = %txid,
-                        status = ?word,
-                        "Reconciliation: no status source answered for the tx: could not look"
-                    );
-                    AliveCheck::CouldNotLook
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                txid = %txid,
-                error = %e,
-                "Reconciliation: status check failed: could not look"
-            );
-            AliveCheck::CouldNotLook
-        }
+    let answer = services.get_status_for_txids(&txids, false).await;
+    let check = AliveCheck::of(&answer, txid);
+    match check {
+        AliveCheck::Alive => tracing::info!(
+            txid = %txid,
+            "Reconciliation: tx found alive despite broadcast failure — treating as success"
+        ),
+        AliveCheck::NotAlive => tracing::debug!(
+            txid = %txid,
+            "Reconciliation: tx not found in mempool or chain"
+        ),
+        AliveCheck::CouldNotLook => tracing::warn!(
+            txid = %txid,
+            answer = ?answer.map(|a| a.error),
+            "Reconciliation: no status source answered for the tx: could not look"
+        ),
     }
+    check
 }
 
 /// The outcome of a post for `txid`, read from its per-instance `words`
