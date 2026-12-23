@@ -2997,7 +2997,7 @@ mod tests {
             .await
             .unwrap();
 
-        // User + transaction + output = 3 inserts
+        // The transaction and the output.
         assert_eq!(result.inserts, 2);
 
         // Verify output was created with correct local transaction_id

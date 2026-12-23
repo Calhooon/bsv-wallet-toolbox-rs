@@ -892,7 +892,8 @@ pub trait WalletStorageSync: WalletStorageWriter {
     /// Get a chunk of data for synchronization.
     async fn get_sync_chunk(&self, args: RequestSyncChunkArgs) -> Result<SyncChunk>;
 
-    /// Process a received sync chunk.
+    /// Process a received sync chunk, whole or not at all. The chunk's user
+    /// must exist: call `find_or_insert_user` on this store first.
     async fn process_sync_chunk(
         &self,
         args: RequestSyncChunkArgs,

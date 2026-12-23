@@ -280,6 +280,28 @@
     `tests/manager_switch_tests.rs`, `tests/manager_open_roles_tests.rs`,
     `tests/manager_identity_tests.rs`).
 
+- The storage sync's writer (`process_sync_chunk`) stores a chunk whole or
+  not at all: its rows, its user row, its sync state and its id map go in
+  one write (#839).
+  - A chunk finds the rows an earlier chunk of the same sync brought when
+    each is a call of its own, as a remote peer makes them (#297): an output
+    keeps its basket and its spender, and labels, tags, certificate fields
+    and commissions are stored, where they were left out. The ids are kept
+    in `sync_states.sync_map` in the reference's form, with the counts a
+    peer takes its next offsets from; a sync with no `since` and every
+    offset 0 starts with none. A new request's `notify` names this store's
+    transactions.
+  - A request's word that another write sets while a chunk waits for the
+    writer is compared with the chunk's, not overwritten unread.
+  - Refused, with nothing stored, as 0.13.10 refuses them: a chunk whose
+    source, destination or user is not its request's; a user row of another
+    identity; a user the store does not hold; an output whose basket the
+    sync has not mapped; one source id for two rows.
+  - The reader sends a block hash in lower case.
+  - For hosts: a chunk no longer creates its user, so a host that calls
+    `process_sync_chunk` directly calls `find_or_insert_user` on that store
+    first (`tests/sync_writer_tests.rs`).
+
 - Opening a store that needs no migration takes no write: a migration's
   data statement (006's `UPDATE`) runs only after a read built from its own
   condition finds a row it would change, so `make_available()` on a store
