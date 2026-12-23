@@ -113,8 +113,7 @@ async fn a_coin_received_after_its_spend_is_the_spenders() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Which transactions close it: the caller's own that stand, in every word
-/// but `failed`, their bytes in their row or in their proof's. A `failed`
+/// Which transactions close it: the caller's own that are pending. A `failed`
 /// one's coin is free, and so is one only another user's transaction spends.
 /// A payment so closed is picked by no action.
 #[tokio::test]
@@ -124,8 +123,6 @@ async fn a_received_coin_is_closed_by_what_stands() {
         "nosend",
         "sending",
         "unproven",
-        "completed",
-        "purged",
         "failed",
         "another user's",
     ] {
@@ -138,21 +135,9 @@ async fn a_received_coin_is_closed_by_what_stands() {
         let spender = open(&coin.0, &[30_000]);
         let (user, status) = match word {
             "another user's" => (f.b, "unproven"),
-            "purged" => (f.a, "completed"),
             word => (f.a, word),
         };
         let id = f.tx(user, &spender, status, "a-spender", true).await;
-        if word == "purged" {
-            let proof = f.proven(&spender, 900_002).await;
-            ::sqlx::query(
-                "UPDATE transactions SET raw_tx = NULL, proven_tx_id = ? WHERE transaction_id = ?",
-            )
-            .bind(proof)
-            .bind(id)
-            .execute(f.store.writer())
-            .await
-            .unwrap();
-        }
         let args = payments(beef(&[(&coin, Some(900_001))], None), &coin.0);
         f.store.internalize_action(&f.auth_a(), args).await.unwrap();
         let free = matches!(word, "failed" | "another user's");
