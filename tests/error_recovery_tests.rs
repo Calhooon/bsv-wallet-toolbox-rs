@@ -93,18 +93,21 @@ async fn test_service_429_rate_limit() {
 // Test 3: Connection failure (loopback port with nothing listening)
 // =============================================================================
 
-/// A loopback port nothing listens on: bind an ephemeral port, read it, drop
-/// the listener.
-fn closed_loopback_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+/// A loopback port that refuses connections: bound and never listening. The
+/// port is refused to every other socket while the returned one lives, so no
+/// other test's mock server can be handed it (#902).
+fn refusing_loopback_port() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 /// Loopback passes the #182 guard, so this proves a real connection failure
 /// in every build, `bench-support` (the CI integration step) included.
 #[tokio::test]
 async fn test_connection_error_on_closed_loopback_port() {
-    let port = closed_loopback_port();
+    let (held, port) = refusing_loopback_port();
     let config = ArcConfig {
         timeout_secs: Some(1), // Short timeout to fail fast
         ..Default::default()
@@ -136,6 +139,7 @@ async fn test_connection_error_on_closed_loopback_port() {
         !data.contains("#182 rule 28"),
         "Loopback must pass the guard, got: {data}"
     );
+    drop(held);
 }
 
 /// Under `bench-support` a non-loopback URL is refused before any transport,
