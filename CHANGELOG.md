@@ -372,6 +372,10 @@
     it once a provider answers it unspent and the re-check's own search finds
     no transaction held that spends it. So a backup lists a coin whose spend was aborted only after
     a pass of its own `Monitor`.
+  - A coin a row offers that is new to this store, or was closed here with no
+    spender, is stored spent where a transaction of the user held here and
+    not `failed` spends it by its bytes. The bytes held are searched once for
+    each such coin.
   - A coin the re-check found spent, with proof, stays closed. The merge leaves
     this store's row its own date. The coins that wait are kept in
     `sync_states.sync_map` under `awaitedSpender`, until any sender offers the

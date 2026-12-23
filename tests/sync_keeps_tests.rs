@@ -1128,6 +1128,40 @@ async fn no_row_changes_a_coin_a_live_transaction_holds() {
     }
 }
 
+/// This store's own live transaction spends an outpoint it holds no coin of,
+/// or a coin closed here with no spender. A sync brings that coin as
+/// spendable, new here or on a newer row: it is stored closed, spent by that
+/// transaction. A `failed` one spends nothing, and another user's is not this
+/// user's spender.
+#[tokio::test]
+async fn a_coin_a_held_transaction_spends_by_its_bytes_is_stored_spent() {
+    for (status, whose, open) in [
+        ("unproven", ALICE, false),
+        ("nosend", ALICE, false),
+        ("failed", ALICE, true),
+        ("unproven", BOB, true),
+    ] {
+        for held in [false, true] {
+            let case = format!("{status} of {whose:.3}, held {held}");
+            let (s, u) = alices(DST).await;
+            let owner = s.find_or_insert_user(whose).await.unwrap().0.user_id;
+            if held {
+                received(&s, u, 1, "r", D1).await;
+                exec(&s, "UPDATE outputs SET spendable = 0").await;
+            }
+            let own = spend_of(1, 8, "own", TransactionStatus::Unproven);
+            exec(&s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,txid,raw_tx,created_at,updated_at) VALUES ({owner},'{status}','own',1,-1,'x','{}',X'{}',{D1},{D1})", own.txid.unwrap(), hex::encode(own.raw_tx.unwrap()))).await;
+            let mut chunk = transactions(vec![transaction(5, "r", Some(&mined(1).0))]);
+            chunk.outputs = Some(vec![coin(1, 9, true, None)]);
+            apply(&s, chunk).await;
+            end_run(&s, SRC).await;
+            let spender = (!open).then(|| "own".to_string());
+            assert_eq!(coins(&s).await, [(open, spender)], "{case}");
+            assert_eq!(waiting(&s).await, 0, "{case}");
+        }
+    }
+}
+
 // 6. A purpose and a history.
 
 /// An empty purpose is no purpose: the stored one stays, and `provided_by`.

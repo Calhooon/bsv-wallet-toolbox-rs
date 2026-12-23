@@ -710,6 +710,7 @@ async fn apply_chunk(
     // `rc=19 UNIQUE constraint failed: outputs.transaction_id,
     // outputs.vout, outputs.user_id` on apply. Making `tx_id` mandatory
     // at the call site makes that substitution structurally impossible.
+    let mut opened = Vec::new();
     if let Some(outputs) = &chunk.outputs {
         for output in outputs {
             // An output is never stored without the basket it names.
@@ -741,6 +742,9 @@ async fn apply_chunk(
             };
             let (upsert_result, spending) =
                 upsert_output(&mut *conn, user_id, output, (tx_id, local_basket_id), named).await?;
+            if let (true, Ok(vout)) = (spending.opened, u32::try_from(output.vout)) {
+                opened.push((upsert_result.local_id, output.txid.as_str(), vout));
+            }
             super::sync_spends::keep_awaited(
                 &mut ids.waits,
                 upsert_result.local_id,
@@ -766,6 +770,7 @@ async fn apply_chunk(
     for (here, tx) in brought {
         super::sync_spends::settle_spends(&mut *conn, user_id, here, tx, &mut ids.waits).await?;
     }
+    super::sync_spends::settle_opened(&mut *conn, user_id, &opened).await?;
 
     // Process tx label maps (need transaction and label ID translation)
     if let Some(maps) = &chunk.tx_label_maps {

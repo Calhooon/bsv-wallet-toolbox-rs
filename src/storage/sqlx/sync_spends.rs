@@ -13,6 +13,9 @@
 //! - A coin whose spender is `failed` here is opened by no row. It stays
 //!   closed, and the end of the run queues it for the locked-input re-check
 //!   (`locked_inputs`), which returns it on a provider's unspent word.
+//! - A coin a row offers that is new here, or was closed with no spender, is
+//!   stored spent where the bytes of a transaction held here and not `failed`
+//!   spend it ([`settle_opened`]).
 //! - A coin the sender holds closed (not spendable) may come before the
 //!   transaction that spends it, or from a sender that names no spender. It is
 //!   stored closed and AWAITS its spender: the sync's stored map keeps it
@@ -26,7 +29,9 @@ use std::collections::{HashMap, HashSet};
 
 use sqlx::SqliteConnection;
 
+use super::competitor_proof::outpoint_bytes;
 use super::internalize_action::extract_input_outpoints;
+use super::stored_spenders::stored_spenders_of_output;
 use crate::error::Result;
 use crate::storage::entities::{TableTransaction, TransactionStatus};
 
@@ -77,6 +82,8 @@ impl Waits {
 pub(super) struct Merged {
     pub(super) spendable: bool,
     pub(super) spent_by: Option<i64>,
+    /// The row offers a coin that was not offered here.
+    pub(super) opened: bool,
     awaits: Awaits,
 }
 
@@ -108,6 +115,7 @@ pub(super) fn merged(held: Option<Held>, newer: bool, spendable: bool, named: Na
     let of = |spendable, spent_by, awaits| Merged {
         spendable,
         spent_by,
+        opened: spendable && !was.spendable,
         awaits,
     };
     if was.spent {
@@ -228,6 +236,36 @@ pub(super) async fn settle_spends(
         .map(|tx| extract_input_outpoints(&tx));
     for outpoint in spends.into_iter().flatten() {
         spend(&mut *conn, user_id, here, &outpoint, waits).await?;
+    }
+    Ok(())
+}
+
+/// The coins a chunk's rows opened (`opened`, each output here with its
+/// outpoint), asked once the chunk's rows are in: one that a transaction of
+/// the user held here and not `failed` spends is spent by it.
+pub(super) async fn settle_opened(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    opened: &[(i64, &str, u32)],
+) -> Result<()> {
+    for &(output, txid, vout) in opened {
+        if outpoint_bytes(&(txid.to_string(), vout)).is_none() {
+            continue;
+        }
+        let held = stored_spenders_of_output(&mut *conn, output, txid, vout).await?;
+        for spender in held.spenders {
+            sqlx::query(
+                "UPDATE outputs SET spendable = 0, spent_by = ?1 \
+                 WHERE output_id = ?2 AND spendable = 1 \
+                   AND EXISTS (SELECT 1 FROM transactions \
+                               WHERE transaction_id = ?1 AND user_id = ?3)",
+            )
+            .bind(spender.transaction_id)
+            .bind(output)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+        }
     }
     Ok(())
 }
