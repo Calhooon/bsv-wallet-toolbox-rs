@@ -347,3 +347,19 @@ async fn the_longest_waiting_are_asked_first() {
     let order: Vec<_> = history.iter().map(|call| call.args[0].clone()).collect();
     assert_eq!(order, [2, 1, 3, 0].map(txid));
 }
+
+/// Two one-shot runs at the same time on clones of one store.
+#[tokio::test]
+async fn two_runs_at_once_ask_once() {
+    let store = store([30 * DAY; 50]).await;
+    let clone = Arc::new((*store).clone());
+    let services = Arc::new(MockWalletServices::new());
+    let (one, other) = (monitor(&store, &services), monitor(&clone, &services));
+
+    let (one, other) = tokio::join!(one.run_once(), other.run_once());
+
+    one.unwrap();
+    other.unwrap();
+    assert_eq!(asks(&services).len(), 50);
+    assert_eq!(services.call_count("get_merkle_path"), 50);
+}

@@ -1255,9 +1255,19 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
     /// Kept in this client's memory, for as long as it lives, and answered in
     /// the `history` of the requests it reads. It is not sent to the server:
     /// the wire is the reference's, which has no method for it, and a server
-    /// that runs its own monitor keeps its own record.
-    async fn note_no_send_ask(&self, txid: &str, ask: &NoSendAsk) -> Result<bool> {
+    /// that runs its own monitor keeps its own record. `last` may be the
+    /// server's, so an ask of this client's is in the way only when newer.
+    async fn note_no_send_ask(
+        &self,
+        txid: &str,
+        last: Option<&NoSendAsk>,
+        ask: &NoSendAsk,
+    ) -> Result<Option<bool>> {
         let mut asks = self.no_send_asks();
+        let last = last.map(|last| last.at);
+        if asks.get(txid).is_some_and(|held| Some(held.at) > last) {
+            return Ok(Some(false));
+        }
         asks.insert(txid.to_string(), ask.clone());
         if asks.len() > MAX_NO_SEND_ASKS {
             let oldest = asks.iter().min_by_key(|(_, ask)| ask.at);
@@ -1265,7 +1275,7 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
                 asks.remove(&txid);
             }
         }
-        Ok(true)
+        Ok(Some(true))
     }
 
     async fn send_waiting_transactions(
@@ -1466,12 +1476,45 @@ mod tests {
                 height: 880_000,
                 answered: true,
             };
-            assert!(client.note_no_send_ask(&n.to_string(), &ask).await.unwrap());
+            let kept = client.note_no_send_ask(&n.to_string(), None, &ask).await;
+            assert_eq!(kept.unwrap(), Some(true));
         }
         let asks = client.no_send_asks();
         assert_eq!(asks.len(), MAX_NO_SEND_ASKS);
         assert!(!asks.contains_key("0"), "the oldest is dropped");
         assert!(asks.contains_key(&MAX_NO_SEND_ASKS.to_string()));
+    }
+
+    /// Of two runs that read the same last ask, the server's or none, one
+    /// claims the next; the claim's holder then writes its answer.
+    #[tokio::test]
+    async fn a_storage_client_keeps_one_of_two_asks_at_once() {
+        let wallet =
+            bsv_rs::wallet::ProtoWallet::new(Some(bsv_rs::primitives::PrivateKey::random()));
+        let client = StorageClient::new(wallet, "http://127.0.0.1:9");
+        let ask = |minute, answered| NoSendAsk {
+            at: Utc::now() + chrono::Duration::minutes(minute),
+            height: 880_000,
+            answered,
+        };
+        let (servers, claim) = (ask(-60, true), ask(0, false));
+        let answer = NoSendAsk {
+            answered: true,
+            ..claim.clone()
+        };
+        for (n, last) in [None, Some(&servers)].into_iter().enumerate() {
+            let txid = n.to_string();
+            let mut kept = Vec::new();
+            for (last, ask) in [
+                (last, &claim),
+                (last, &ask(1, false)),
+                (Some(&claim), &answer),
+            ] {
+                kept.push(client.note_no_send_ask(&txid, last, ask).await.unwrap());
+            }
+            assert_eq!(kept, [Some(true), Some(false), Some(true)]);
+            assert_eq!(client.no_send_asks().get(&txid), Some(&answer));
+        }
     }
 
     /// A storage client's door is a server's: a wallet on it checks a

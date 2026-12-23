@@ -82,11 +82,12 @@ async fn competitor_proof_meets_our_header(
 impl StorageSqlx {
     /// Rewrite the history of `txid`'s request, read and written in one
     /// write transaction, so a note another write adds stands. Answers
-    /// whether there is a request; with none the writer is not taken.
+    /// whether it was written: not when `rewrite` answers `None`, nor when
+    /// there is no request, for which the writer is not taken.
     async fn rewrite_req_history(
         &self,
         txid: &str,
-        rewrite: impl FnOnce(&str) -> String + Send,
+        rewrite: impl FnOnce(&str) -> Option<String> + Send,
     ) -> Result<bool> {
         let held: Option<i64> =
             sqlx::query_scalar("SELECT proven_tx_req_id FROM proven_tx_reqs WHERE txid = ?")
@@ -105,8 +106,11 @@ impl StorageSqlx {
         let Some((proven_tx_req_id, history)) = row else {
             return Ok(false);
         };
+        let Some(history) = rewrite(&history) else {
+            return Ok(false);
+        };
         sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
-            .bind(rewrite(&history))
+            .bind(history)
             .bind(proven_tx_req_id)
             .execute(&mut *tx)
             .await?;
@@ -120,17 +124,23 @@ impl StorageSqlx {
         txid: &str,
         note: serde_json::Value,
     ) -> Result<()> {
-        self.rewrite_req_history(txid, |history| append_req_history_note(history, note))
+        self.rewrite_req_history(txid, |history| Some(append_req_history_note(history, note)))
             .await?;
         Ok(())
     }
 
-    /// Keep `ask` on `txid`'s request. Its `updated_at` stays, so a sync
-    /// does not send the request again for it.
-    pub(super) async fn note_no_send_ask_impl(&self, txid: &str, ask: &NoSendAsk) -> Result<bool> {
+    /// Keep `ask` on `txid`'s request while it still holds `last`. Its
+    /// `updated_at` stays, so a sync does not send the request again for it.
+    pub(super) async fn note_no_send_ask_impl(
+        &self,
+        txid: &str,
+        last: Option<&NoSendAsk>,
+        ask: &NoSendAsk,
+    ) -> Result<bool> {
         let ask = serde_json::to_value(ask)?;
         self.rewrite_req_history(txid, |history| {
-            with_history_key(history, NoSendAsk::KEY, ask)
+            (NoSendAsk::of(history).as_ref() == last)
+                .then(|| with_history_key(history, NoSendAsk::KEY, ask))
         })
         .await
     }
@@ -161,7 +171,7 @@ impl StorageSqlx {
                         queued.push(c);
                     }
                 }
-                with_competitors_queued(history, &queued)
+                Some(with_competitors_queued(history, &queued))
             })
             .await?;
         if !found {

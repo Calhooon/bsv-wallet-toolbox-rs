@@ -281,8 +281,13 @@ impl MonitorStorage for StorageSqlx {
             .await
     }
 
-    async fn note_no_send_ask(&self, txid: &str, ask: &NoSendAsk) -> Result<bool> {
-        self.note_no_send_ask_impl(txid, ask).await
+    async fn note_no_send_ask(
+        &self,
+        txid: &str,
+        last: Option<&NoSendAsk>,
+        ask: &NoSendAsk,
+    ) -> Result<Option<bool>> {
+        self.note_no_send_ask_impl(txid, last, ask).await.map(Some)
     }
 }
 /// Of `txid`: its rows a take would lift, its requests a take would raise,

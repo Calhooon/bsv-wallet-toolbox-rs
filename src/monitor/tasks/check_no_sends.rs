@@ -187,16 +187,17 @@ where
         }
     }
 
-    /// Record an ask that completed nothing: on the request, or here where
-    /// the storage does not keep it.
-    async fn note(&self, txid: &str, ask: NoSendAsk) -> Result<()> {
-        let kept = self.storage.note_no_send_ask(txid, &ask).await;
-        if matches!(kept, Ok(true)) {
+    /// Put `ask` in place of the request's `last` one: on the request, or
+    /// here where the storage keeps none. `Ok(false)`: another run has asked
+    /// since `last`, and nothing is written.
+    async fn note(&self, txid: &str, last: Option<&NoSendAsk>, ask: &NoSendAsk) -> Result<bool> {
+        let kept = self.storage.note_no_send_ask(txid, last, ask).await?;
+        if kept.is_some() {
             self.not_kept().remove(txid);
         } else {
-            self.not_kept().insert(txid.to_string(), ask);
+            self.not_kept().insert(txid.to_string(), ask.clone());
         }
-        kept.map(|_| ())
+        Ok(kept.unwrap_or(true))
     }
 
     /// Hand a found path to the store, which checks its root against its own
@@ -296,7 +297,7 @@ where
         );
 
         let began = Instant::now();
-        for (asked, (txid, _)) in due.iter().enumerate() {
+        for (asked, (txid, last)) in due.iter().enumerate() {
             if asked > 0 && self.is_spent(began, asked) {
                 self.trigger_check(); // the rest, at the next run
                 tracing::debug!(
@@ -307,26 +308,35 @@ where
                 );
                 break;
             }
+            // Claimed before it is made, as one not answered: another run
+            // leaves it, and one cut short is made again after an hour.
+            let mut ask = NoSendAsk {
+                at: now(),
+                height,
+                answered: false,
+            };
+            match self.note(txid, last.as_ref(), &ask).await {
+                Ok(true) => {}
+                Ok(false) => continue, // another run has just asked
+                Err(e) => {
+                    result.add_error(format!("not asked about {txid}: {e}"));
+                    continue;
+                }
+            }
             let answer = match self.services.get_merkle_path(txid, false).await {
                 Ok(found) => self.complete(txid, &found).await,
                 Err(e) => Err(e.to_string()),
             };
-            let answered = answer.is_ok();
             match answer {
-                Ok(true) => {
-                    result.items_processed += 1;
-                    continue;
+                Ok(true) => result.items_processed += 1,
+                Ok(false) => {
+                    let claim = ask.clone();
+                    ask.answered = true;
+                    if let Err(e) = self.note(txid, Some(&claim), &ask).await {
+                        result.add_error(format!("could not keep the answer about {txid}: {e}"));
+                    }
                 }
-                Ok(false) => {}
                 Err(e) => result.add_error(format!("Error checking {txid}: {e}")),
-            }
-            let ask = NoSendAsk {
-                at: now(),
-                height,
-                answered,
-            };
-            if let Err(e) = self.note(txid, ask).await {
-                result.add_error(format!("could not keep the ask about {txid}: {e}"));
             }
         }
 

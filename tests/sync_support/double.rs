@@ -647,8 +647,13 @@ impl MonitorStorage for Double {
             answer,
         )
     }
-    async fn note_no_send_ask(&self, txid: &str, ask: &NoSendAsk) -> Result<bool> {
-        let answer = MonitorStorage::note_no_send_ask(&self.inner, txid, ask).await;
-        self.heard("note_no_send_ask", (txid, ask), answer)
+    async fn note_no_send_ask(
+        &self,
+        txid: &str,
+        last: Option<&NoSendAsk>,
+        ask: &NoSendAsk,
+    ) -> Result<Option<bool>> {
+        let answer = MonitorStorage::note_no_send_ask(&self.inner, txid, last, ask).await;
+        self.heard("note_no_send_ask", (txid, last, ask), answer)
     }
 }

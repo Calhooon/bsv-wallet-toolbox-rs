@@ -1161,8 +1161,8 @@ pub struct NoSendAsk {
     pub at: DateTime<Utc>,
     /// The processed height it was asked at.
     pub height: u32,
-    /// Whether the ask was answered. Not when the provider failed, nor when
-    /// the store could not take the proof it served.
+    /// Whether the ask was answered. Not while it is being made, nor when a
+    /// provider failed or the store could not take the proof it served.
     pub answered: bool,
 }
 
@@ -1620,15 +1620,21 @@ pub trait MonitorStorage: WalletStorageProvider {
         Ok(None)
     }
 
-    /// Keep `ask` on `txid`'s request in place of the one before it, so that
-    /// every process on the store asks only what is due. Answers whether it
-    /// is kept; a kept one is read back in the request's `history`
-    /// ([`NoSendAsk::of`]).
+    /// Keep `ask` on `txid`'s request in place of `last`, the one the caller
+    /// read there, in one step: of two runs at once, one writes. A kept ask is
+    /// read back in the request's `history` ([`NoSendAsk::of`]).
     ///
-    /// The default keeps nothing, for a storage outside this crate: the task
-    /// then remembers its own asks for as long as it lives.
-    async fn note_no_send_ask(&self, txid: &str, ask: &NoSendAsk) -> Result<bool> {
-        let _ = (txid, ask);
-        Ok(false)
+    /// `Some(true)`: kept. `Some(false)`: nothing written, the request was
+    /// asked about since `last` or is gone. `None`, the default, for a storage
+    /// outside this crate: it keeps no asks, and the task then remembers its
+    /// own for as long as it lives.
+    async fn note_no_send_ask(
+        &self,
+        txid: &str,
+        last: Option<&NoSendAsk>,
+        ask: &NoSendAsk,
+    ) -> Result<Option<bool>> {
+        let _ = (txid, last, ask);
+        Ok(None)
     }
 }
