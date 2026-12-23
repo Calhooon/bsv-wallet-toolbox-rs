@@ -53,15 +53,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
         return Ok(false);
     };
     // 1. the request: back to unmined with its bytes.
-    let updated = sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ? WHERE txid = ?",
-    )
-    .bind(&raw_tx)
-    .bind(now)
-    .bind(txid)
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
+    let updated = ask_again_on(&mut *conn, txid, &raw_tx, now).await?;
     // A request is made only for a txid the store holds a transaction row
     // of: a competitor's proof row alone (the competitor ask's) is no
     // transaction of this store's to ask after.
@@ -71,16 +63,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
             .fetch_one(&mut *conn)
             .await?;
     if updated == 0 && held {
-        sqlx::query(
-            "INSERT INTO proven_tx_reqs (txid, status, attempts, notified, history, notify, raw_tx, input_beef, created_at, updated_at) \
-             VALUES (?, 'unmined', 0, 0, '{}', '{}', ?, NULL, ?, ?)",
-        )
-        .bind(txid)
-        .bind(&raw_tx)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *conn)
-        .await?;
+        make_request_on(&mut *conn, txid, &raw_tx, now).await?;
     }
     // 2. the transactions: back to unproven, bytes restored.
     sqlx::query(
@@ -108,14 +91,8 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     .bind(proven_tx_id)
     .execute(&mut *conn)
     .await?;
-    // 3. the mined memory: the one sanctioned downgrade.
-    let forgotten = super::broadcast_seen::forget_mined_on(&mut *conn, txid).await?;
-    // 4. the proof row, and its root-check record.
-    sqlx::query("DELETE FROM proven_txs WHERE proven_tx_id = ?")
-        .bind(proven_tx_id)
-        .execute(&mut *conn)
-        .await?;
-    super::proof_root_checks::forget_root_check_on(&mut *conn, txid).await?;
+    // 3 and 4. the mined memory, the proof row and its root-check record.
+    let forgotten = remove_proof_row_on(&mut *conn, txid, proven_tx_id).await?;
     // 5. the wallet's own `failed` row of the txid, by its state: no
     // request is left asking beside a `failed` row with a free input.
     crate::storage::sqlx::refuted_recovery::recover_beside_refuted_proof_on(&mut *conn, txid, now)
@@ -127,6 +104,153 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
         mined_rows_forgotten = forgotten,
         marker = "stale_proof_demoted",
         "demote_stale_proof: the stored proof is gone; the transaction is unproven again with its bytes in the request and will be re-proved"
+    );
+    Ok(true)
+}
+
+/// The request of `txid` back to `unmined`, attempts 0, no proof link, its
+/// bytes kept. Returns how many rows it wrote.
+async fn ask_again_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    raw_tx: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ? WHERE txid = ?",
+    )
+    .bind(raw_tx)
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected())
+}
+
+/// A new `unmined` request for `txid`, with the proof row's bytes.
+async fn make_request_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    raw_tx: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO proven_tx_reqs (txid, status, attempts, notified, history, notify, raw_tx, input_beef, created_at, updated_at) \
+         VALUES (?, 'unmined', 0, 0, '{}', '{}', ?, NULL, ?, ?)",
+    )
+    .bind(txid)
+    .bind(raw_tx)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Forget the mined memory of `txid` (the one sanctioned downgrade), then
+/// delete its proof row, whose links are cleared, and its root-check record.
+/// Returns how many memory rows were forgotten.
+async fn remove_proof_row_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    proven_tx_id: i64,
+) -> Result<u64> {
+    let forgotten = super::broadcast_seen::forget_mined_on(&mut *conn, txid).await?;
+    sqlx::query("DELETE FROM proven_txs WHERE proven_tx_id = ?")
+        .bind(proven_tx_id)
+        .execute(&mut *conn)
+        .await?;
+    super::proof_root_checks::forget_root_check_on(&mut *conn, txid).await?;
+    Ok(forgotten)
+}
+
+/// How many rows of `txid` do not read `failed`.
+async fn live_rows_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transactions WHERE txid = ? AND status <> 'failed'",
+    )
+    .bind(txid)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// The demotion of a refuted proof that a row links beside a request no
+/// task asks, or beside none (the status review's LINKED kind,
+/// `review_proofs`), in the caller's write. The proof row and its record go,
+/// as in [`demote_stale_proof_on`], and the link of every row that named it
+/// is cleared; what differs is the words. A row keeps its status (a
+/// `completed` one reads `unproven`: its proof is gone). A request the txid
+/// holds keeps its word; where it holds none, one that asks (`unmined`) is
+/// made for a row that is not `failed`. The wallet's own released `failed`
+/// row is recovered by its state (`refuted_recovery`) unless the request
+/// reads `doubleSpend`, and its request then asks.
+pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+) -> Result<bool> {
+    let now = chrono::Utc::now();
+    let existing: Option<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT proven_tx_id, raw_tx FROM proven_txs WHERE txid = ?")
+            .bind(txid)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((proven_tx_id, raw_tx)) = existing else {
+        return Ok(false);
+    };
+    let word: Option<String> =
+        sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
+            .bind(txid)
+            .fetch_optional(&mut *conn)
+            .await?;
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET proven_tx_id = NULL, updated_at = ? \
+         WHERE txid = ? AND proven_tx_id = ?",
+    )
+    .bind(now)
+    .bind(txid)
+    .bind(proven_tx_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE transactions SET proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ?, \
+           status = CASE status WHEN 'completed' THEN 'unproven' ELSE status END \
+         WHERE proven_tx_id = ? OR (txid = ? AND status = 'completed' AND proven_tx_id IS NULL)",
+    )
+    .bind(&raw_tx)
+    .bind(now)
+    .bind(proven_tx_id)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    remove_proof_row_on(&mut *conn, txid, proven_tx_id).await?;
+    let live = live_rows_on(&mut *conn, txid).await?;
+    if word.is_none() {
+        // Made ahead of the recovery, whose cause is written on it.
+        make_request_on(&mut *conn, txid, &raw_tx, now).await?;
+    }
+    if word.as_deref() != Some("doubleSpend") {
+        crate::storage::sqlx::refuted_recovery::recover_beside_refuted_proof_on(
+            &mut *conn, txid, now,
+        )
+        .await?;
+    }
+    let live_now = live_rows_on(&mut *conn, txid).await?;
+    if live_now > live {
+        ask_again_on(&mut *conn, txid, &raw_tx, now).await?;
+    } else if word.is_none() && live_now == 0 {
+        // `failed` rows alone: nothing asks.
+        sqlx::query("DELETE FROM proven_tx_reqs WHERE txid = ?")
+            .bind(txid)
+            .execute(&mut *conn)
+            .await?;
+    }
+    tracing::warn!(
+        txid = %txid,
+        proven_tx_id,
+        request = word.as_deref().unwrap_or("none"),
+        recovered = live_now - live,
+        marker = "linked_proof_demoted",
+        "review_status: the chain tracker refutes a linked proof that was never checked; the link is cleared, the proof row and its record removed"
     );
     Ok(true)
 }

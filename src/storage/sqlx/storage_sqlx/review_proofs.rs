@@ -29,9 +29,12 @@
 //!   note `invalidRequestProofStands` or `linkedProofCompletesRequest`
 //!   where its word moved. A LINKED proof checked before the pass, beside a
 //!   `failed` row and an `invalid` request, is left to the unfail task.
-//! - REFUTED (the tracker says the root is not at that height): demoted as
-//!   every refuted unchecked proof is (`demote_stale_proof_on`: the request
-//!   `unmined`, the rows `unproven`).
+//! - REFUTED (the tracker says the root is not at that height): INVALID and
+//!   COMPLETED are demoted as every refuted unchecked proof is
+//!   (`demote_stale_proof_on`: the request `unmined`, the rows `unproven`).
+//!   LINKED (`demote_linked_proof_on`): the proof row and its record go and
+//!   the link is cleared, the row and a request the txid holds keep their
+//!   words, and one that asks is made where the txid holds none.
 //! - UNDECIDED (no tracker, a tracker fault, a path that does not parse or
 //!   compute), or a path that proves nothing (a held copy of the transaction
 //!   is exactly 64 bytes long): no write taken; the same at a later pass.
@@ -56,7 +59,7 @@ use super::super::super::proof_completion::{complete_on_proof, CheckedProof};
 use super::super::super::proof_root_checks::{
     check_unchecked_stored_proof_on, record_root_checked_on, ReadCheck,
 };
-use super::super::{commit, demote_stale_proof_on, Result, StorageSqlx};
+use super::super::{commit, demote_linked_proof_on, demote_stale_proof_on, Result, StorageSqlx};
 
 /// At most this many header reads a pass.
 const HEADERS_PER_PASS: usize = 100;
@@ -259,7 +262,10 @@ impl StorageSqlx {
             {
                 return Ok(());
             }
-            demote_stale_proof_on(&mut tx, txid).await?;
+            match read.kind {
+                Kind::Linked => demote_linked_proof_on(&mut tx, txid).await?,
+                Kind::Invalid | Kind::Completed => demote_stale_proof_on(&mut tx, txid).await?,
+            };
             commit(tx).await?;
             let _ = writeln!(
                 log,
