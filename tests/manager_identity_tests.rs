@@ -11,15 +11,18 @@ mod sync_support;
 
 use std::sync::Arc;
 
+use bsv_rs::primitives::PrivateKey;
 use bsv_rs::wallet::{
     AbortActionArgs, BasketInsertion, CreateActionArgs, CreateActionOutput, InternalizeActionArgs,
     InternalizeOutput, ListActionsArgs, ListCertificatesArgs, ListOutputsArgs, Outpoint,
-    RelinquishCertificateArgs, RelinquishOutputArgs,
+    RelinquishCertificateArgs, RelinquishOutputArgs, WalletInterface,
 };
-use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::storage::entities::{TableCertificate, TableCertificateField};
 use bsv_wallet_toolbox_rs::storage::*;
-use bsv_wallet_toolbox_rs::{StorageSqlx, WalletStorageManager};
+use bsv_wallet_toolbox_rs::{
+    PostBeefResult, PostTxResultForTxid, StorageSqlx, Wallet, WalletStorageManager,
+};
 
 use sync_support::{at, count, exec, refusal, seed_all, store, ALICE, BOB, DST, SRC};
 
@@ -433,4 +436,78 @@ async fn a_row_that_names_another_user_is_refused() {
     let field = "Access denied: Certificate field user_id does not match auth";
     assert_eq!([&one, &two, &three], [certificate, field, field]);
     assert_eq!(written, 0);
+}
+
+/// One instance's refusal of `txid`, in its words.
+fn refusing(name: &str, txid: &str, words: &str) -> MockWalletServices {
+    MockWalletServices::builder()
+        .post_beef_response(MockResponse::Success(vec![PostBeefResult {
+            name: name.to_string(),
+            status: "error".to_string(),
+            txid_results: vec![PostTxResultForTxid {
+                txid: txid.to_string(),
+                status: "rejected".to_string(),
+                double_spend: false,
+                orphan_mempool: false,
+                competing_txs: None,
+                data: Some(words.to_string()),
+                service_error: false,
+                block_hash: None,
+                block_height: None,
+                notes: vec![],
+            }],
+            error: None,
+            notes: vec![],
+        }]))
+        .build()
+}
+
+/// Two wallets present one transaction on B, where the number Alice's wallet
+/// was built with is Bob's: the refusal each reads quotes the words its own
+/// post drew, whether Alice's manager was opened on B or switched to it.
+#[tokio::test]
+async fn a_refusal_quotes_the_words_of_the_callers_own_post_after_a_switch() {
+    for switched in [false, true] {
+        let (alice, bob) = (PrivateKey::random(), PrivateKey::random());
+        let (alice_id, bob_id) = (alice.public_key().to_hex(), bob.public_key().to_hex());
+        let stores = crosswise(&alice_id, &bob_id).await;
+        if !switched {
+            for s in &stores {
+                for id in [1, 2] {
+                    s.update_user_active_storage(id, DST).await.unwrap();
+                }
+            }
+        }
+        let (tx, txid) = common::beef_paying(common::other_lock());
+        let mgr = manager(&alice_id, &stores);
+        mgr.make_available().await.unwrap();
+        let alices = Wallet::new(Some(alice), mgr, refusing("arcade", &txid, "ALICE-WORDS"))
+            .await
+            .unwrap();
+        if switched {
+            alices.storage().set_active(DST).await.unwrap();
+        }
+        assert_eq!(alices.storage().get_active_store().await.unwrap(), DST);
+        let on_b = stores[1].as_ref().clone();
+        let bobs = Wallet::new(Some(bob), on_b, refusing("node", &txid, "BOB-WORDS"))
+            .await
+            .unwrap();
+        let args = || common::args(tx.clone(), insertion());
+        let origin = Some("test.local");
+        let bob_reads = refusal_text(bobs.internalize_action(args(), origin).await);
+        // The store's services are the last wallet's: hand Alice's back.
+        let services = Arc::new(refusing("arcade", &txid, "ALICE-WORDS"));
+        alices.storage().set_services(services).await;
+        let alice_reads = refusal_text(alices.internalize_action(args(), origin).await);
+        println!("WITNESS switched {switched}: alice reads {alice_reads}; bob reads {bob_reads}");
+        assert!(alice_reads.contains("ALICE-WORDS") && !alice_reads.contains("BOB-WORDS"));
+        assert!(bob_reads.contains("BOB-WORDS") && !bob_reads.contains("ALICE-WORDS"));
+    }
+}
+
+fn refusal_text(r: bsv_rs::Result<bsv_rs::wallet::InternalizeActionResult>) -> String {
+    match r {
+        Ok(r) => format!("{r:?}"),
+        Err(e) => e.to_string(),
+    }
 }

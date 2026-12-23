@@ -2802,21 +2802,25 @@ where
         // each instance's words from this user's door notes on the
         // request's history (`door_words_for`).
         if super::internalize_answer::needs_review(&result) {
-            let words = match self
+            // The notes name the user by the number the store that wrote
+            // them gives it, asked of the storage now: a storage manager may
+            // have changed its active store since this wallet was built.
+            let user = self.storage.find_or_insert_user(&self.identity_key).await;
+            let reqs = self
                 .storage
                 .find_proven_tx_reqs(crate::storage::FindProvenTxReqsArgs {
                     txids: Some(vec![result.txid.clone()]),
                     ..Default::default()
                 })
-                .await
-            {
-                Ok(reqs) => reqs
+                .await;
+            let words = match (user, reqs) {
+                (Ok((user, _)), Ok(reqs)) => reqs
                     .first()
                     .map(|req| {
-                        super::internalize_answer::door_words_for(&req.history, self.user_id)
+                        super::internalize_answer::door_words_for(&req.history, user.user_id)
                     })
                     .unwrap_or_default(),
-                Err(_) => Vec::new(),
+                _ => Vec::new(),
             };
             if let Some(refusal) = super::internalize_answer::held_refusal(&result, &words) {
                 return Err(Error::ReviewActions(Box::new(refusal)).into());
