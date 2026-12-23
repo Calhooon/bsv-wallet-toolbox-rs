@@ -6,44 +6,68 @@
 //! to the store, which checks it against its own headers and completes the
 //! transaction, as the reference's `TaskCheckNoSends` does.
 //!
-//! When it asks (ts-stack `TaskCheckNoSends.ts:81-180`): at each processed
-//! block, by the request's age ([`due_at_block`]), and once a day, the first
-//! pass included, about every request.
+//! When it asks: at each processed block, about the requests due by their age
+//! and their last ask ([`is_due`]). The last ask is kept on the request
+//! ([`NoSendAsk`]), so a one-shot run asks no more than a daemon does. The
+//! ages are the reference's (`TaskCheckNoSends.ts`), which keeps no last ask.
 
 use async_trait::async_trait;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use bsv_rs::transaction::MerklePath;
+use chrono::{DateTime, TimeDelta, Utc};
 
 use super::{MonitorTask, TaskResult};
 use crate::services::{GetMerklePathResult, WalletServices};
 use crate::storage::entities::ProvenTxReqStatus;
 use crate::storage::{
-    FindProvenTxReqsArgs, FindSincePagedArgs, MonitorStorage, Paged, ProofIngestOutcome,
+    FindProvenTxReqsArgs, FindSincePagedArgs, MonitorStorage, NoSendAsk, Paged, ProofIngestOutcome,
 };
 use crate::Result;
 
-/// The time between two passes over every request, whatever its age.
-const FULL_PASS_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// The task's interval.
+const INTERVAL: Duration = Duration::from_secs(60);
 
 /// Requests read at a time: each row carries its transaction's bytes.
 const PAGE: u32 = 100;
 
-/// Whether a request of this age is asked about at the block `height`: none
-/// under five minutes (a batch may still be in the making), every block up to
-/// an hour, then one block in 6 up to a day, in 144 up to a week, in 1008
-/// after it. The request's id spreads those of one age over the blocks.
-fn due_at_block(age: chrono::Duration, height: u32, req_id: i64) -> bool {
-    let every = match age.num_minutes() {
-        ..=4 => return false,
-        5..=59 => return true,
-        60..=1_439 => 6,
-        1_440..=10_079 => 144,
-        _ => 1_008,
+/// The time by which a request's age and its last ask are read.
+fn now() -> DateTime<Utc> {
+    #[cfg(all(test, feature = "sqlite"))]
+    let ahead = one_shot_tests::AHEAD.get();
+    #[cfg(not(all(test, feature = "sqlite")))]
+    let ahead = TimeDelta::zero();
+    Utc::now() + ahead
+}
+
+/// Whether a request made at `made` and last asked about at `last` is due at
+/// the processed `height`: never under five minutes (a batch may still be in
+/// the making) nor twice at one height; else at each block up to an hour old,
+/// hourly up to a day, daily up to a week, weekly after it. An ask that was
+/// not answered is made again after an hour, however old the request is.
+fn is_due(made: DateTime<Utc>, last: Option<&NoSendAsk>, height: u32, now: DateTime<Utc>) -> bool {
+    let age = now - made;
+    if age < TimeDelta::minutes(5) {
+        return false;
+    }
+    let Some(last) = last else {
+        return true;
     };
-    (i64::from(height) + req_id) % every == 0
+    let wait = if age < TimeDelta::hours(1) {
+        TimeDelta::zero()
+    } else if age < TimeDelta::days(1) || !last.answered {
+        TimeDelta::hours(1)
+    } else if age < TimeDelta::weeks(1) {
+        TimeDelta::days(1)
+    } else {
+        TimeDelta::weeks(1)
+    };
+    let since = now - last.at;
+    // A last ask in the future is a clock set back: it holds nothing up.
+    height != last.height && (since >= wait || since < TimeDelta::zero())
 }
 
 /// Task that completes 'nosend' transactions the chain has mined.
@@ -54,12 +78,14 @@ where
 {
     storage: Arc<S>,
     services: Arc<V>,
-    /// Raised at each processed header: the next run is a block's pass.
-    pub check_now: Arc<AtomicBool>,
+    /// Flag to look for due requests at the next run, with no new block.
+    pub check_now: AtomicBool,
     /// The height of the last header the header task processed, 0 before one.
     processed_height: Arc<AtomicU32>,
-    /// When the last pass over every request began.
-    last_full_pass: Mutex<Option<Instant>>,
+    /// The height the last pass was made at, 0 before one.
+    last_pass: AtomicU32,
+    /// The last asks the storage did not keep, by txid.
+    not_kept: Mutex<HashMap<String, NoSendAsk>>,
 }
 
 impl<S, V> CheckNoSendsTask<S, V>
@@ -69,44 +95,42 @@ where
 {
     /// Create a new check no-sends task.
     pub fn new(storage: Arc<S>, services: Arc<V>) -> Self {
-        Self::with_trigger(storage, services, Arc::default(), Arc::default())
+        Self::with_processed_height(storage, services, Arc::default())
     }
 
-    /// Create the task on the header task's flag and height
-    /// (`NewHeaderTask::no_sends_trigger`).
-    pub fn with_trigger(
+    /// Create the task on the header task's height
+    /// (`NewHeaderTask::processed_height`), the one it goes by where the
+    /// storage keeps no proof gate of its own.
+    pub fn with_processed_height(
         storage: Arc<S>,
         services: Arc<V>,
-        check_now: Arc<AtomicBool>,
         processed_height: Arc<AtomicU32>,
     ) -> Self {
         Self {
             storage,
             services,
-            check_now,
+            check_now: AtomicBool::new(false),
             processed_height,
-            last_full_pass: Mutex::new(None),
+            last_pass: AtomicU32::new(0),
+            not_kept: Mutex::default(),
         }
     }
 
-    /// Make the next run a block's pass.
+    /// Look for due requests at the next run, with no new block.
     pub fn trigger_check(&self) {
         self.check_now.store(true, Ordering::SeqCst);
     }
 
-    fn full_pass_due(&self) -> bool {
-        self.last_full_pass
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none_or(|at| at.elapsed() >= FULL_PASS_INTERVAL)
+    fn not_kept(&self) -> MutexGuard<'_, HashMap<String, NoSendAsk>> {
+        self.not_kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The txids to ask about: every `nosend` request's, or those due at the
-    /// block `at_block`. All are read before the first ask, so a completed
-    /// request does not shift the pages after it.
-    async fn due(&self, at_block: Option<u32>) -> Result<Vec<String>> {
-        let now = chrono::Utc::now();
+    /// The txids due at `height`. All are read before the first ask, so a
+    /// completed request does not shift the pages after it.
+    async fn due(&self, height: u32) -> Result<Vec<String>> {
+        let now = now();
         let mut due = Vec::new();
+        let mut held = HashSet::new();
         let mut offset = 0;
         loop {
             let page = self
@@ -124,20 +148,33 @@ where
                 })
                 .await?;
             let read = page.len() as u32;
-            due.extend(
-                page.into_iter()
-                    .filter(|req| {
-                        at_block.is_none_or(|height| {
-                            due_at_block(now - req.created_at, height, req.proven_tx_req_id)
-                        })
-                    })
-                    .map(|req| req.txid),
-            );
+            let mut not_kept = self.not_kept();
+            for req in page {
+                let kept = NoSendAsk::of(&req.history);
+                let last = not_kept.get(&req.txid).or(kept.as_ref());
+                if is_due(req.created_at, last, height, now) {
+                    due.push(req.txid.clone());
+                }
+                held.insert(req.txid);
+            }
             if read < PAGE {
+                not_kept.retain(|txid, _| held.contains(txid));
                 return Ok(due);
             }
             offset += read;
         }
+    }
+
+    /// Record an ask that completed nothing: on the request, or here where
+    /// the storage does not keep it.
+    async fn note(&self, txid: &str, ask: NoSendAsk) -> Result<()> {
+        let kept = self.storage.note_no_send_ask(txid, &ask).await;
+        if matches!(kept, Ok(true)) {
+            self.not_kept().remove(txid);
+        } else {
+            self.not_kept().insert(txid.to_string(), ask);
+        }
+        kept.map(|_| ())
     }
 
     /// Hand a found path to the store, which checks its root against its own
@@ -148,7 +185,8 @@ where
         found: &GetMerklePathResult,
     ) -> std::result::Result<bool, String> {
         let Some(path) = &found.merkle_path else {
-            return Ok(false);
+            // No path and no error: the chain has not mined it.
+            return found.error.clone().map_or(Ok(false), Err);
         };
         let path = hex::decode(path).map_err(|e| format!("the path is not hex: {e}"))?;
         // The path's own height is the one its root is checked at.
@@ -170,8 +208,6 @@ where
                 );
                 Ok(true)
             }
-            // Its block is not processed yet: a later pass asks again.
-            Ok(Some(ProofIngestOutcome::DeferredAboveProcessedHeight { .. })) => Ok(false),
             Ok(Some(refused)) => Err(format!("the proof was not stored: {refused:?}")),
             Ok(None) => Err("this storage takes no proof (ingest_push_proof)".to_string()),
             Err(e) => Err(e.to_string()),
@@ -190,18 +226,14 @@ where
     }
 
     fn default_interval(&self) -> Duration {
-        Duration::from_secs(60) // the look for a new block
+        INTERVAL // the look for a new block
     }
 
     async fn run(&self) -> Result<TaskResult> {
         let mut result = TaskResult::new();
-        let full = self.full_pass_due();
-        if !full && !self.check_now.load(Ordering::SeqCst) {
-            return Ok(result);
-        }
         // No proof is stored before a header is processed, so nothing is
-        // asked and the pass is still due. A remote store keeps its own gate:
-        // there the header task's height answers.
+        // asked. A remote store keeps its own gate: there the header task's
+        // height answers.
         let height = match self.storage.max_acceptable_proof_height().await {
             Ok(gate) => gate.max(self.processed_height.load(Ordering::SeqCst)),
             Err(e) => {
@@ -212,10 +244,12 @@ where
         if height == 0 {
             return Ok(result);
         }
-        // Lowered before the read: a header processed during this pass starts
-        // the next one.
-        self.check_now.store(false, Ordering::SeqCst);
-        let due = match self.due((!full).then_some(height)).await {
+        let triggered = self.check_now.swap(false, Ordering::SeqCst);
+        let new_block = self.last_pass.swap(height, Ordering::SeqCst) != height;
+        if !triggered && !new_block {
+            return Ok(result);
+        }
+        let due = match self.due(height).await {
             Ok(due) => due,
             Err(e) => {
                 self.trigger_check(); // the same pass, at the next run
@@ -223,15 +257,9 @@ where
                 return Ok(result);
             }
         };
-        if full {
-            *self
-                .last_full_pass
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        }
         tracing::debug!(
             task = "check_no_sends",
-            full,
+            height,
             count = due.len(),
             "Asking about nosend transactions"
         );
@@ -241,10 +269,22 @@ where
                 Ok(found) => self.complete(txid, &found).await,
                 Err(e) => Err(e.to_string()),
             };
+            let answered = answer.is_ok();
             match answer {
-                Ok(true) => result.items_processed += 1,
+                Ok(true) => {
+                    result.items_processed += 1;
+                    continue;
+                }
                 Ok(false) => {}
                 Err(e) => result.add_error(format!("Error checking {txid}: {e}")),
+            }
+            let ask = NoSendAsk {
+                at: now(),
+                height,
+                answered,
+            };
+            if let Err(e) = self.note(txid, ask).await {
+                result.add_error(format!("could not keep the ask about {txid}: {e}"));
             }
         }
 
@@ -256,50 +296,44 @@ where
 mod tests {
     use super::*;
 
-    const HEIGHT: u32 = 880_000;
-
-    fn asked(minutes: i64, height: u32, ids: std::ops::Range<i64>) -> usize {
-        ids.filter(|id| due_at_block(chrono::Duration::minutes(minutes), height, *id))
-            .count()
-    }
+    const HOUR: i64 = 60;
+    const DAY: i64 = 24 * HOUR;
 
     #[test]
-    fn a_request_is_asked_about_by_its_age() {
-        const HOUR: i64 = 60;
-        const DAY: i64 = 24 * HOUR;
-        for (minutes, asked_of_1008) in [
-            (0, 0),
-            (4, 0),
-            (5, 1_008),
-            (HOUR - 1, 1_008),
-            (HOUR, 168),
-            (DAY - 1, 168),
-            (DAY, 7),
-            (7 * DAY - 1, 7),
-            (7 * DAY, 1),
-            (365 * DAY, 1),
-        ] {
-            assert_eq!(asked(minutes, HEIGHT, 0..1_008), asked_of_1008, "{minutes}");
-        }
-        // One request, over a week of blocks: about hourly, daily, weekly.
-        for (minutes, times) in [(HOUR, 168), (DAY, 7), (7 * DAY, 1)] {
-            let blocks = (HEIGHT..HEIGHT + 1_008).filter(|h| asked(minutes, *h, 41..42) == 1);
-            assert_eq!(blocks.count(), times, "{minutes}");
-        }
-    }
-
-    /// 1,000 requests, 200 of each age: 234 to 237 asks in a block's
-    /// pass.
-    #[test]
-    fn a_blocks_pass_over_a_thousand_mixed_ages_is_bounded() {
-        let ages = [2, 30, 5 * 60, 3 * 24 * 60, 30 * 24 * 60];
-        let asks = |height| -> usize {
-            (0..5)
-                .map(|n| asked(ages[n as usize], height, n * 200..(n + 1) * 200))
-                .sum()
+    fn a_request_is_due_by_its_age_and_its_last_ask() {
+        let now = Utc::now();
+        let ago = |minutes| now - TimeDelta::minutes(minutes);
+        let due = |age, since: Option<i64>, blocks: u32, answered| {
+            let last = since.map(|since| NoSendAsk {
+                at: ago(since),
+                height: 880_000,
+                answered,
+            });
+            is_due(ago(age), last.as_ref(), 880_000 + blocks, now)
         };
-        let counts: Vec<usize> = (HEIGHT..HEIGHT + 1_008).map(asks).collect();
-        assert_eq!(counts.iter().min(), Some(&234));
-        assert_eq!(counts.iter().max(), Some(&237));
+        assert!(!due(4, None, 1, true));
+        for age in [5, HOUR, DAY, 7 * DAY, 365 * DAY] {
+            assert!(due(age, None, 0, true), "{age}: never asked");
+            assert!(!due(age, Some(8 * DAY), 0, true), "{age}: no new block");
+            assert!(due(age, Some(-1), 1, true), "{age}: the clock set back");
+        }
+        assert!(due(5, Some(0), 1, true));
+        assert!(due(HOUR - 1, Some(0), 1, true));
+        for (from, to, wait) in [
+            (HOUR, DAY - 1, HOUR),
+            (DAY, 7 * DAY - 1, DAY),
+            (7 * DAY, 365 * DAY, 7 * DAY),
+        ] {
+            for age in [from, to] {
+                assert!(!due(age, Some(wait - 1), 1, true), "{age}");
+                assert!(due(age, Some(wait), 1, true), "{age}");
+                assert!(!due(age, Some(HOUR - 1), 1, false), "{age}: not answered");
+                assert!(due(age, Some(HOUR), 1, false), "{age}: not answered");
+            }
+        }
     }
 }
+
+#[cfg(all(test, feature = "sqlite"))]
+#[path = "check_no_sends_tests.rs"]
+mod one_shot_tests;

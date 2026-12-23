@@ -58,8 +58,6 @@ where
     /// Flag indicating a header was PROCESSED (for proof checking).
     /// Arc-wrapped so it can be shared with CheckForProofsTask (TS pattern: checkNow).
     pub new_header_received: Arc<AtomicBool>,
-    /// The same signal for `CheckNoSendsTask`, which takes it apart.
-    check_no_sends: Arc<AtomicBool>,
     /// The height of the last header PROCESSED by this task; 0 before one.
     processed_height: Arc<AtomicU32>,
 }
@@ -84,7 +82,6 @@ where
             queue,
             last_height: AtomicU32::new(0),
             new_header_received: Arc::new(AtomicBool::new(false)),
-            check_no_sends: Arc::new(AtomicBool::new(false)),
             processed_height: Arc::new(AtomicU32::new(0)),
         }
     }
@@ -115,11 +112,11 @@ where
         self.new_header_received.clone()
     }
 
-    /// The flag raised and the height written at each processed header, for
-    /// `CheckNoSendsTask::with_trigger` (the reference's
+    /// The height of the last processed header, for
+    /// `CheckNoSendsTask::with_processed_height` (the reference's
     /// `Monitor.processNewBlockHeader` sets `TaskCheckNoSends.checkNow`).
-    pub fn no_sends_trigger(&self) -> (Arc<AtomicBool>, Arc<AtomicU32>) {
-        (self.check_no_sends.clone(), self.processed_height.clone())
+    pub fn processed_height(&self) -> Arc<AtomicU32> {
+        self.processed_height.clone()
     }
 
     async fn tracker(&self) -> HeaderTracker {
@@ -231,7 +228,6 @@ where
                 marker = "header_processed",
                 "Header processed: proofs up to this height may be stored"
             );
-            self.processed_height.store(*h, Ordering::SeqCst);
             self.new_header_received.store(true, Ordering::SeqCst);
             result.items_processed = 1;
             // The persisted gate only ever rises.
@@ -244,8 +240,8 @@ where
                 }
                 Err(e) => result.add_error(format!("could not read the proof gate: {e}")),
             }
-            // Raised after the gate, so the pass it starts finds it open.
-            self.check_no_sends.store(true, Ordering::SeqCst);
+            // Written after the gate, so the pass it starts finds it open.
+            self.processed_height.store(*h, Ordering::SeqCst);
         }
 
         if let Err(e) = self

@@ -1,7 +1,7 @@
 use super::{
-    append_req_history_note, commit, GetRawTxResult, MerklePath, MonitorStorage, ProvenTxReqStatus,
-    Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus, WalletServices,
-    WalletStorageReader,
+    append_req_history_note, commit, GetRawTxResult, MerklePath, MonitorStorage, NoSendAsk,
+    ProvenTxReqStatus, Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus,
+    WalletServices, WalletStorageReader,
 };
 
 /// The key of a request's history that holds the competitors queued for a
@@ -28,6 +28,16 @@ pub(crate) fn queued_competitors(history: &str) -> Vec<String> {
 
 /// `history` with `queued` as its queued competitors.
 fn with_competitors_queued(history: &str, queued: &[String]) -> String {
+    with_history_key(
+        history,
+        COMPETITORS_QUEUED,
+        serde_json::Value::from(queued.to_vec()),
+    )
+}
+
+/// `history` with `value` under `key`, its notes untouched. A history that is
+/// not a JSON object is kept whole under `previous`.
+fn with_history_key(history: &str, key: &str, value: serde_json::Value) -> String {
     let mut object = match serde_json::from_str::<serde_json::Value>(history) {
         Ok(serde_json::Value::Object(map)) => map,
         _ if history.trim().is_empty() => serde_json::Map::new(),
@@ -37,10 +47,7 @@ fn with_competitors_queued(history: &str, queued: &[String]) -> String {
             map
         }
     };
-    object.insert(
-        COMPETITORS_QUEUED.to_string(),
-        serde_json::Value::from(queued.to_vec()),
-    );
+    object.insert(key.to_string(), value);
     serde_json::Value::Object(object).to_string()
 }
 
@@ -131,6 +138,16 @@ impl StorageSqlx {
         self.rewrite_req_history(txid, |history| append_req_history_note(history, note))
             .await?;
         Ok(())
+    }
+
+    /// Keep `ask` on `txid`'s request. Its `updated_at` stays, so a sync
+    /// does not send the request again for it.
+    pub(super) async fn note_no_send_ask_impl(&self, txid: &str, ask: &NoSendAsk) -> Result<bool> {
+        let ask = serde_json::to_value(ask)?;
+        self.rewrite_req_history(txid, |history| {
+            with_history_key(history, NoSendAsk::KEY, ask)
+        })
+        .await
     }
 
     /// Queue `competitors` (well-formed txids other than `txid`) on the

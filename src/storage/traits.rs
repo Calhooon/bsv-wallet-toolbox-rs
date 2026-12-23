@@ -1152,6 +1152,31 @@ pub struct HeaderTrackerState {
     pub ring: Vec<(u32, String)>,
 }
 
+/// When the no-sends task last asked a provider about a `nosend` request.
+/// `StorageSqlx` keeps it on the request, under [`NoSendAsk::KEY`] of its
+/// `history`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoSendAsk {
+    /// When it was asked.
+    pub at: DateTime<Utc>,
+    /// The processed height it was asked at.
+    pub height: u32,
+    /// Whether the ask was answered. Not when the provider failed, nor when
+    /// the store could not take the proof it served.
+    pub answered: bool,
+}
+
+impl NoSendAsk {
+    /// The key of a request's `history` that holds it.
+    pub const KEY: &'static str = "noSendAsk";
+
+    /// The ask a request's `history` holds.
+    pub fn of(history: &str) -> Option<Self> {
+        let mut history: serde_json::Value = serde_json::from_str(history).ok()?;
+        serde_json::from_value(history.get_mut(Self::KEY)?.take()).ok()
+    }
+}
+
 /// Storage operations used by the monitor daemon.
 ///
 /// This trait provides dedicated methods for background monitoring tasks.
@@ -1576,5 +1601,16 @@ pub trait MonitorStorage: WalletStorageProvider {
     ) -> Result<Option<ProofIngestOutcome>> {
         let _ = (txid, merkle_path, block_height, block_hash);
         Ok(None)
+    }
+
+    /// Keep `ask` on `txid`'s request in place of the one before it, so that
+    /// every process on the store asks only what is due. Answers whether it
+    /// is kept.
+    ///
+    /// The default keeps nothing (a remote store): the task then remembers
+    /// its own asks for as long as it lives.
+    async fn note_no_send_ask(&self, txid: &str, ask: &NoSendAsk) -> Result<bool> {
+        let _ = (txid, ask);
+        Ok(false)
     }
 }

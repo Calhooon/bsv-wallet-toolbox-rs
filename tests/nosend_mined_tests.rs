@@ -95,7 +95,7 @@ fn services(txid: &str, mined: bool) -> Arc<MockWalletServices> {
     )
 }
 
-/// A wallet with one signed `noSend` transaction. The store's tracker
+/// A wallet with one signed `noSend` transaction, half an hour old. The store's tracker
 /// confirms the block of its funding coin, and its own when `confirmed`.
 async fn made(confirmed: bool) -> (TestWallet, String) {
     let wallet = insertion::funded(&PrivateKey::random()).await.0;
@@ -116,6 +116,7 @@ async fn made(confirmed: bool) -> (TestWallet, String) {
         tracker.add_root(620_538 + offset, hex::encode(&parent));
     }
     wallet.storage().set_chain_tracker(Arc::new(tracker)).await;
+    age(&wallet, 30).await;
     (wallet, txid)
 }
 
@@ -226,6 +227,25 @@ async fn a_monitor_over_a_manager_completes_it() {
     assert_eq!(words(&wallet, &txid).await, both("completed", true));
 }
 
+/// One-shot runs over a manager: its active store keeps the last ask.
+#[tokio::test]
+async fn a_manager_keeps_the_last_ask() {
+    let (wallet, txid) = made(true).await;
+    let store = Arc::new(wallet.storage().clone());
+    store.set_max_acceptable_proof_height(TIP).await.unwrap();
+    let key = wallet.identity_key().to_string();
+    let manager = Arc::new(WalletStorageManager::new(key, Some(store), None));
+    manager.make_available().await.unwrap();
+    let services = services(&txid, false);
+
+    for _ in 0..3 {
+        let task = CheckNoSendsTask::new(manager.clone(), services.clone());
+        task.run().await.unwrap();
+    }
+
+    assert_eq!(services.call_count("get_merkle_path"), 1);
+}
+
 #[tokio::test]
 async fn one_that_is_not_mined_is_left_and_can_be_aborted() {
     let (wallet, txid) = made(true).await;
@@ -262,11 +282,12 @@ async fn a_proof_the_tracker_refutes_completes_nothing() {
     assert_eq!(proofs, 0);
 }
 
-/// The first pass asks about every request and does not count while no
-/// header is processed; after it a pass is a block's, by the request's age.
+/// Nothing is asked while no header is processed; after one a pass is a
+/// block's, by the request's age.
 #[tokio::test]
 async fn a_pass_follows_the_header_and_the_age() {
     let (wallet, txid) = made(true).await;
+    age(&wallet, 4).await;
     let store = Arc::new(wallet.storage().clone());
     let services = services(&txid, false);
     let task = CheckNoSendsTask::new(store.clone(), services.clone());
@@ -276,18 +297,17 @@ async fn a_pass_follows_the_header_and_the_age() {
     assert_eq!(asks(), 0, "no header processed: nothing is asked");
     store.set_max_acceptable_proof_height(TIP).await.unwrap();
     task.run().await.unwrap();
-    assert_eq!(asks(), 1, "the first pass, whatever the age");
-    task.run().await.unwrap();
-    assert_eq!(asks(), 1, "no new block");
-    task.trigger_check();
-    task.run().await.unwrap();
-    assert_eq!(asks(), 1, "a block, the request under five minutes old");
+    assert_eq!(asks(), 0, "a block, the request under five minutes old");
     age(&wallet, 30).await;
     task.run().await.unwrap();
-    assert_eq!(asks(), 1, "no new block");
+    assert_eq!(asks(), 0, "no new block");
+    let next = TIP + 1;
+    store.set_max_acceptable_proof_height(next).await.unwrap();
+    task.run().await.unwrap();
+    assert_eq!(asks(), 1, "a block, the request under an hour old");
     task.trigger_check();
     task.run().await.unwrap();
-    assert_eq!(asks(), 2, "a block, the request under an hour old");
+    assert_eq!(asks(), 1, "asked at this block already");
 }
 
 /// The daemon's header task starts the block's pass.
@@ -297,7 +317,6 @@ async fn a_new_header_starts_a_pass() {
     use std::time::Duration;
 
     let (wallet, txid) = made(true).await;
-    age(&wallet, 30).await;
     let services = services(&txid, false);
     let tip = |height| BlockHeader {
         height,
@@ -311,7 +330,6 @@ async fn a_new_header_starts_a_pass() {
     let monitor = Monitor::with_options(store, services.clone(), options);
     monitor.start().await.unwrap();
 
-    // The first pass and the first header's are one pass or two.
     let settled = |asks: usize| {
         let services = services.clone();
         async move {
@@ -325,14 +343,13 @@ async fn a_new_header_starts_a_pass() {
             services.call_count("get_merkle_path")
         }
     };
-    let first = settled(1).await;
-    assert!((1..=2).contains(&first), "{first}");
+    assert_eq!(settled(1).await, 1);
     services.set_tip_header(BlockHeader {
         nonce: 8,
         hash: "8".repeat(64),
         ..tip(TIP + 1)
     });
-    assert_eq!(settled(first + 1).await, first + 1);
+    assert_eq!(settled(2).await, 2);
     monitor.stop().await.unwrap();
 }
 
@@ -349,7 +366,7 @@ async fn a_remote_store_is_handed_the_proof() {
         let mut server = mockito::Server::new_async().await;
         let request = json!([{
             "provenTxReqId": 9, "txid": txid, "status": "nosend",
-            "createdAt": chrono::Utc::now(), "updatedAt": chrono::Utc::now()
+            "createdAt": chrono::Utc::now() - chrono::Duration::minutes(30), "updatedAt": chrono::Utc::now()
         }]);
         let handed = Arc::new(std::sync::Mutex::new(0));
         let (count, txid) = (handed.clone(), txid.to_string());
@@ -379,12 +396,7 @@ async fn a_remote_store_is_handed_the_proof() {
         let wallet = ProtoWallet::new(Some(PrivateKey::random()));
         let client = StorageClient::new_unauthenticated(wallet, server.url());
         let headers = Arc::new(std::sync::atomic::AtomicU32::new(TIP));
-        let task = CheckNoSendsTask::with_trigger(
-            Arc::new(client),
-            services,
-            Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            headers,
-        );
+        let task = CheckNoSendsTask::with_processed_height(Arc::new(client), services, headers);
         let result = task.run().await.unwrap();
         let handed = *handed.lock().unwrap();
         (result, handed)

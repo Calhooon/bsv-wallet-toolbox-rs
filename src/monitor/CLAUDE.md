@@ -406,9 +406,9 @@ Retrieves proofs for 'nosend' transactions (not broadcast by wallet but may be m
 | Property | Value |
 |----------|-------|
 | Default interval | 1 minute, the look for a new block |
-| Storage calls | `find_proven_tx_reqs` with status: nosend, 100 at a time; `ingest_push_proof` |
+| Storage calls | `find_proven_tx_reqs` with status: nosend, 100 at a time; `ingest_push_proof`; `note_no_send_ask` |
 | Service calls | `get_merkle_path()` for each request due, at the provider's own pace |
-| State | `check_now` and the processed height, shared with `NewHeaderTask`; when the last pass over all began |
+| State | the processed height, shared with `NewHeaderTask`; each request's last ask, on the request |
 
 **Workflow:** see `tasks/CLAUDE.md`.
 
@@ -619,7 +619,7 @@ for (task_type, result) in results {
 | monitor_call_history | 12 minutes | No |
 | review_status | 15 minutes | No |
 | purge | 1 hour | No |
-| check_no_sends | 1 minute (by age at each block, all once a day) | No |
+| check_no_sends | 1 minute (at each block, those due by their age) | No |
 
 ## Dependencies
 
@@ -684,7 +684,7 @@ This allows the monitor to continue operating even when individual transactions 
 
 Some tasks coordinate via shared flags:
 - `NewHeaderTask.new_header_received` - Signals proof checking tasks that new blocks arrived
-- `NewHeaderTask::no_sends_trigger()` - The same signal, and the block's height, for `CheckNoSendsTask`
+- `NewHeaderTask::processed_height()` - The processed block's height, at which `CheckNoSendsTask` makes a pass
 - `PurgeTask.check_now` / `ReviewStatusTask.check_now` / `CheckNoSendsTask.check_now` - Allow external triggering
 
 ## Related Documentation

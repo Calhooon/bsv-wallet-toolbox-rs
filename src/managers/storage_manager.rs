@@ -2395,6 +2395,13 @@ impl MonitorStorage for WalletStorageManager {
         })
         .await
     }
+
+    async fn note_no_send_ask(&self, txid: &str, ask: &crate::storage::NoSendAsk) -> Result<bool> {
+        let txid = txid.to_string();
+        let ask = ask.clone();
+        self.run_as_writer(|active| async move { active.note_no_send_ask(&txid, &ask).await })
+            .await
+    }
 }
 
 #[cfg(test)]

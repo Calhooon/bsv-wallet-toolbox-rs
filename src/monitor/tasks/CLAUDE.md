@@ -45,7 +45,7 @@ This module defines the monitor task system that runs periodic background operat
 |------|-------|---------|
 | `mod.rs` | 186 | Module root with `MonitorTask` trait, `TaskResult`, and `TaskType` enum (12 variants) |
 | `check_for_proofs.rs` | 165 | `CheckForProofsTask` - fetches merkle proofs for unconfirmed transactions |
-| `check_no_sends.rs` | 330 | `CheckNoSendsTask` - completes mined 'nosend' transactions |
+| `check_no_sends.rs` | 361 | `CheckNoSendsTask` - completes mined 'nosend' transactions |
 | `clock.rs` | 113 | `ClockTask` - tracks minute-level clock events |
 | `fail_abandoned.rs` | 91 | `FailAbandonedTask` - marks abandoned transactions as failed |
 | `monitor_call_history.rs` | 181 | `MonitorCallHistoryTask<V>` - generic service call statistics logger |
@@ -279,16 +279,16 @@ Retrieves proofs for 'nosend' transactions that may have been mined externally.
 CheckNoSendsTask::new(storage: Arc<S>, services: Arc<V>) -> Self
 ```
 
-`with_trigger(storage, services, check_now, processed_height)` takes the header task's flag and height (`NewHeaderTask::no_sends_trigger`); the daemon uses it.
+`with_processed_height(storage, services, height)` takes the header task's height (`NewHeaderTask::processed_height`); the daemon uses it.
 
 **Public Methods:**
-- `trigger_check()` - Make the next run a block's pass
+- `trigger_check()` - Look for due requests at the next run, with no new block
 
-**Behavior** (the reference's `TaskCheckNoSends`):
-1. A run does nothing without a new processed block unless the daily pass is due; the first pass is due at once. While no header is processed (the proof gate closed) nothing is asked and the pass stays due.
-2. A block's pass asks by the request's age: none under 5 minutes, all up to an hour, then one block in 6 (to a day), 144 (to a week), 1008. The daily pass asks about every request. (The reference's daily timer restarts at every run, so it rarely comes due there.)
-3. `get_merkle_path` for each, one after another (the provider's own gate paces it); a path goes to `MonitorStorage::ingest_push_proof`, the one proof funnel: its root is checked by the store's own tracker, then the proof stored and the request and transaction `completed`. A refuted proof, or no tracker, is an error in the result and changes nothing.
-4. `run_once` makes a new task, so each of its runs is a pass over every request.
+**Behavior** (the reference's `TaskCheckNoSends` by its ages; it keeps no last ask, picks the older requests by the block's height, and once a day asks about every one):
+1. A run makes a pass when the processed height is not the last pass's. While no header is processed (the proof gate closed) nothing is asked.
+2. A pass asks what is due (`is_due`) by the request's age (`created_at`) and its last ask: none under 5 minutes, at each block up to an hour, then hourly (to a day), daily (to a week), weekly; never twice at one height. An ask that was not answered (the provider failed, or the store could not take the proof) is made again after an hour.
+3. The last ask (`NoSendAsk`: when, the height, whether answered) is kept on the request, under `noSendAsk` in its `history`, by `MonitorStorage::note_no_send_ask`; the request's `updated_at` stays. So `run_once`, which makes a new task, asks no more than a daemon. Where the storage keeps none (`StorageClient`) the task holds it in memory.
+4. `get_merkle_path` for each, one after another (the provider's own gate paces it); a path goes to `MonitorStorage::ingest_push_proof`, the one proof funnel: its root is checked by the store's own tracker, then the proof stored and the request and transaction `completed`. A refuted proof, or no tracker, is an error in the result and changes nothing.
 
 #### SendWaitingTask (send_waiting.rs)
 
@@ -557,7 +557,7 @@ Used by: `NewHeaderTask`, `MonitorCallHistoryTask`
 
 - `mod.rs`: 4 unit tests — `TaskResult` constructors and `TaskType::as_str()` for all 12 variants
 - `check_for_proofs.rs`: 5 unit tests — `TaskResult` methods
-- `check_no_sends.rs`: 2 unit tests — the age schedule, the asks of a block's pass; the rest in `tests/nosend_mined_tests.rs`
+- `check_no_sends.rs`: 1 unit test, when a request is due; `check_no_sends_tests.rs`: 3 over the SQLite store on a moved clock (an hour of one-shot runs, the kept ask, a failed ask); the rest in `tests/nosend_mined_tests.rs`
 - `clock.rs`: 3 tests (2 async) — first-run, same-minute, and default behavior
 - `fail_abandoned.rs`: 2 unit tests — name and interval
 - `monitor_call_history.rs`: 4 tests (1 async) — name, interval, run on fresh services, `ServicesCallHistory` default
