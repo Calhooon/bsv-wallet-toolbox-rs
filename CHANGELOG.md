@@ -237,16 +237,11 @@
     no role until the next `make_available`, or a `set_active` to it, opens
     it and gives it one; that `set_active` then copies the active's rows to
     it before it moves there.
-  - A store is listed once, by its storage identity key: adding one the
-    manager already lists finishes what an earlier add left (opens it, gives
-    it its role) and answers as that add would have, where a second add
-    listed it twice. Another handle with a listed store's key is answered the
-    same, `Ok` once that store is open: the manager keeps the handle it
-    listed, and the one given is not used. A store given twice to
-    `WalletStorageManager::new`, as the active and a backup or twice among
-    the backups, is listed once too, at its earliest place: the same object
-    from the start, another handle with its key from the first
-    `make_available` on (`tests/manager_added_again_tests.rs`).
+  - The manager tells stores apart by the object it is given: give it each
+    store once. An object already listed is not listed again, by
+    `WalletStorageManager::new` or by an add, which finishes what an earlier
+    add left (opens it, gives it its role); two objects are two stores, one
+    storage identity key or not (`tests/manager_added_again_tests.rs`).
   - The manager acts for its own identity alone: a call whose `AuthId` names
     another is refused, `Access denied: Identity key mismatch`. For its own
     it sets the user number the active store holds, whatever number the

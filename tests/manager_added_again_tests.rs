@@ -1,7 +1,8 @@
-//! A store is listed once: one added again, after an add dropped at any
-//! await or after one that ended, or by another handle with its storage
-//! identity key, holds one place and one role, is written once by a backup,
-//! and is never synced onto itself. In-memory stores.
+//! A store is the object the manager is given, listed once: one added again,
+//! after an add dropped at any await or after one that ended, holds one place
+//! and one role, is written once by a backup, and is never synced onto
+//! itself. Two objects are two stores, one storage identity key or not: each
+//! is listed, holds a role and is written by a backup. In-memory stores.
 #![cfg(feature = "sqlite")]
 
 use std::future::Future;
@@ -11,7 +12,7 @@ use std::task::Poll;
 
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::storage::*;
-use bsv_wallet_toolbox_rs::{StorageSqlx, WalletStorageManager};
+use bsv_wallet_toolbox_rs::{Result, StorageSqlx, WalletStorageManager};
 
 mod sync_support;
 use sync_support::cells::*;
@@ -92,24 +93,37 @@ async fn backup(mgr: &WalletStorageManager) -> usize {
 /// What the manager over A, B and C, all listed, answers wrong: nothing when
 /// each store is listed once.
 async fn wrong(mgr: &WalletStorageManager, stores: &[&Arc<Double>]) -> Vec<String> {
+    wrong_listing(mgr, stores, &["A", "B", "C"]).await
+}
+
+/// What the manager whose stores are `names`, in that order and A ahead,
+/// answers wrong: nothing when each holds one role and each backup is written
+/// once.
+async fn wrong_listing(
+    mgr: &WalletStorageManager,
+    stores: &[&Arc<Double>],
+    names: &[&str],
+) -> Vec<String> {
+    let syncs = (names.len() - 1).to_string();
+    let one_key_each = (1..names.len()).all(|i| !names[..i].contains(&names[i]));
     let mut wrong = Vec::new();
     let mut check = |what: &str, is: String, want: String| {
         if is != want {
             wrong.push(format!("{what}: {is}, not {want}"));
         }
     };
-    let once = format!("{:?}", [("A", 1), ("B", 1), ("C", 1)]);
+    let once = format!("{:?}", names.iter().map(|n| (*n, 1)).collect::<Vec<_>>());
     check("listed", format!("{:?}", roles(mgr).await), once.clone());
     let backups = mgr.get_backup_stores().await;
     check(
         "backups",
         format!("{:?}", backups.iter().map(|k| name(k)).collect::<Vec<_>>()),
-        format!("{:?}", ["B", "C"]),
+        format!("{:?}", &names[1..]),
     );
     check(
         "backup syncs on A",
         backup(mgr).await.to_string(),
-        "2".into(),
+        syncs.clone(),
     );
     for to in [THIRD, SRC] {
         let on = name(to);
@@ -131,12 +145,12 @@ async fn wrong(mgr: &WalletStorageManager, stores: &[&Arc<Double>]) -> Vec<Strin
         check(
             &format!("backup syncs on {on}"),
             backup(mgr).await.to_string(),
-            "2".into(),
+            syncs.clone(),
         );
     }
     for store in stores {
         for (from, to) in store.syncs.lock().unwrap().iter() {
-            if from == to {
+            if one_key_each && from == to {
                 wrong.push(format!("{} synced onto itself", name(to)));
             }
         }
@@ -229,56 +243,128 @@ async fn a_store_that_refuses_its_open_answers_each_add_the_same() {
 
 const REFUSED: &str = "Storage error: rows refused the user read";
 
-/// Another handle with a listed store's key, whether that store is open or
-/// its add failed: the add answers `Ok` with the listed store open. The
-/// handle listed is the one the manager uses; the one given gets no services
-/// and no sync.
+/// Another object with a listed store's key, whether that store is open or
+/// its add failed, is a store of its own: listed beside it, with a role, the
+/// services and the backups' rows.
 #[tokio::test]
-async fn another_handle_on_a_listed_store_answers_ok_and_is_not_used() {
+async fn another_store_with_a_listed_stores_key_is_listed_beside_it() {
     for first_fails in [false, true] {
         let (doubles, mgr, _) = before_an_add().await;
         mgr.set_services(Arc::new(MockWalletServices::new())).await;
-        let c = naming_a(THIRD).await;
-        // A second store of C's key, so what each is given is told apart.
-        let (listed, given) = (handle(&c), handle(&*naming_a(THIRD).await));
+        let (listed, given) = (
+            handle(&*naming_a(THIRD).await),
+            handle(&*naming_a(THIRD).await),
+        );
         listed
             .refuse_user_reads
             .store(first_fails, Ordering::SeqCst);
         let first = refusal(&mgr.add_wallet_storage_provider(listed.clone()).await);
         listed.refuse_user_reads.store(false, Ordering::SeqCst);
         let second = refusal(&mgr.add_wallet_storage_provider(given.clone()).await);
-        let wrong = wrong(&mgr, &[&doubles[0], &doubles[1], &listed, &given]).await;
+        let all = [&doubles[0], &doubles[1], &listed, &given];
+        let wrong = wrong_listing(&mgr, &all, &["A", "B", "C", "C"]).await;
         let synced = [&listed, &given].map(|d| !d.syncs.lock().unwrap().is_empty());
         let services = [&listed, &given].map(|d| d.get_services().is_ok());
-        println!("WITNESS first {first}; another handle {second}: {wrong:?}; (listed, given) synced {synced:?}, services {services:?}");
+        println!("WITNESS first {first}; another store {second}: {wrong:?}; (listed, given) synced {synced:?}, services {services:?}");
         assert_eq!(first, if first_fails { REFUSED } else { "ok" });
         assert_eq!(second, "ok");
         assert!(wrong.is_empty());
-        assert_eq!((synced, services), ([true, false], [true, false]));
+        assert_eq!((synced, services), ([true; 2], [true; 2]));
     }
 }
 
-/// A manager not yet opened: its stores' keys are asked for, so an add of a
-/// store it was built with, by the same object or another handle, lists
-/// nothing, and a new one is listed. A store that does not answer for its key
-/// is the add's answer, and nothing is listed.
+/// `n` transactions of the store's user, dated `day` of January 2026.
+async fn fill(s: &StorageSqlx, tag: &str, n: usize, day: usize) {
+    exec(
+        s,
+        &format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n}) \
+             INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
+             version, lock_time, description, created_at, updated_at) \
+             SELECT 1, 'completed', '{tag}' || i, 0, 5, 1, 0, 'a row', \
+             '2026-01-0{day} 00:00:00', '2026-01-0{day} 00:00:00' FROM n"
+        ),
+    )
+    .await;
+}
+
+/// Two databases with one storage identity key, 40 rows and 7, given to `new`
+/// or added: both are listed, each with its role, and a backup copies the
+/// active's rows to the other. So it does on either side of a `set_active`
+/// to a third store and one back.
+#[tokio::test]
+async fn two_databases_with_one_key_are_two_stores_and_the_backup_copies() {
+    let mut seen = Vec::new();
+    for add in [false, true] {
+        let (a, b, c) = (
+            naming_a(SRC).await,
+            naming_a(SRC).await,
+            naming_a(THIRD).await,
+        );
+        fill(&a, "a", 40, 1).await;
+        fill(&b, "b", 7, 1).await;
+        let (da, db, dc) = (handle(&a), handle(&b), handle(&c));
+        let mgr = if add {
+            manager_over(&[da])
+        } else {
+            manager_over(&[da, db.clone()])
+        };
+        mgr.make_available().await.unwrap();
+        if add {
+            mgr.add_wallet_storage_provider(db).await.unwrap();
+        }
+        let held: Vec<_> = mgr
+            .get_stores()
+            .await
+            .iter()
+            .map(|s| (name(&s.storage_identity_key), s.is_active, s.is_backup))
+            .collect();
+        let rows = || async {
+            let mut rows = Vec::new();
+            for s in [&a, &b, &c] {
+                rows.push(count(s, "SELECT COUNT(*) FROM transactions").await);
+            }
+            rows
+        };
+        let first = (backup(&mgr).await, rows().await);
+        mgr.add_wallet_storage_provider(dc).await.unwrap();
+        let to_c = word(&mgr.set_active(THIRD).await);
+        fill(&c, "c", 3, 2).await;
+        let on_c = (backup(&mgr).await, rows().await);
+        let to_a = word(&mgr.set_active(SRC).await);
+        fill(&a, "d", 2, 3).await;
+        let on_a = (backup(&mgr).await, rows().await);
+        println!("WITNESS add {add}: {held:?}; backups and rows {first:?}; set_active(C) {to_c} {on_c:?}; set_active(A) {to_a} {on_a:?}");
+        seen.push((held, first, to_c, on_c, to_a, on_a));
+    }
+    for (held, first, to_c, on_c, to_a, on_a) in seen {
+        assert_eq!(held, [("A", true, false), ("A", false, true)]);
+        assert_eq!(first, (1, vec![40, 47, 0]));
+        assert_eq!((to_c.as_str(), to_a.as_str()), ("ok", "ok"));
+        assert_eq!(on_c, (2, vec![43, 50, 43]));
+        assert_eq!(on_a, (2, vec![45, 52, 45]));
+    }
+}
+
+/// A manager not yet opened: an add of a store it was built with lists
+/// nothing, and a new one is listed. An add dropped while its store does not
+/// answer lists nothing.
 #[tokio::test]
 async fn an_add_ahead_of_the_first_open_lists_a_store_once() {
-    let (a, b, c) = (
-        naming_a(SRC).await,
-        naming_a(DST).await,
-        naming_a(THIRD).await,
+    let (one, two, three) = (
+        handle(&*naming_a(SRC).await),
+        handle(&*naming_a(DST).await),
+        handle(&*naming_a(THIRD).await),
     );
-    let (one, two, three) = (handle(&a), handle(&b), handle(&c));
     let mgr = manager_over(&[one.clone(), two.clone()]);
     two.hang_make_available.store(true, Ordering::SeqCst);
     let dropped = tokio::select! {
-        r = mgr.add_wallet_storage_provider(handle(&b)) => refusal(&r),
+        r = mgr.add_wallet_storage_provider(two.clone()) => refusal(&r),
         _ = two.make_available_entered.notified() => "dropped".to_string(),
     };
     let after_drop = mgr.get_stores().await.len();
     two.hang_make_available.store(false, Ordering::SeqCst);
-    for d in [&handle(&b), &two, &three, &one] {
+    for d in [&two, &three, &one] {
         let add = mgr.add_wallet_storage_provider(d.clone());
         bounded("an add", add).await.unwrap();
     }
@@ -288,69 +374,72 @@ async fn an_add_ahead_of_the_first_open_lists_a_store_once() {
     assert!(wrong.is_empty());
 }
 
-/// The manager built over the stores `order` names (A is 0, B 1, C 2), the
-/// ones named again by the same object or, with `other`, by another handle.
-/// The handles listed, the ones given again and the manager.
-async fn built_over(
-    order: &[usize],
-    other: bool,
-) -> (Vec<Arc<Double>>, Vec<Arc<Double>>, WalletStorageManager) {
-    let keys = [SRC, DST, THIRD];
-    let mut listed = Vec::new();
-    for key in keys {
-        listed.push(handle(&*naming_a(key).await));
-    }
-    let (mut given, mut again) = (Vec::new(), Vec::new());
-    for (at, &i) in order.iter().enumerate() {
-        if other && order[..at].contains(&i) {
-            // A second store of that key, so what each is given is told apart.
-            again.push(handle(&*naming_a(keys[i]).await));
-            given.push(again[again.len() - 1].clone());
-        } else {
-            given.push(listed[i].clone());
-        }
-    }
-    let mgr = manager_over(&given);
-    (listed, again, mgr)
+/// A manager built over stores some of which are named twice.
+struct Built {
+    mgr: WalletStorageManager,
+    /// The objects given, each once, in the order given.
+    stores: Vec<Arc<Double>>,
+    /// Their names.
+    names: Vec<&'static str>,
 }
 
-/// What `wrong` finds, and each handle given again that the manager synced to
-/// or hands its services.
-async fn wrong_built(
-    mgr: &WalletStorageManager,
-    listed: &[Arc<Double>],
-    again: &[Arc<Double>],
-) -> Vec<String> {
-    let all: Vec<_> = listed.iter().chain(again).collect();
-    let mut wrong = wrong(mgr, &all).await;
-    mgr.set_services(Arc::new(MockWalletServices::new())).await;
-    for d in listed {
-        if d.get_services().is_err() {
-            wrong.push("a listed handle has no services".into());
+/// The manager built over the stores `order` names (A is 0, B 1, C 2), the
+/// ones named again by the same object or, with `other`, by another store
+/// with the same key.
+async fn built_over(order: &[usize], other: bool) -> Built {
+    let keys = [SRC, DST, THIRD];
+    let (mut given, mut stores, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    for (at, &i) in order.iter().enumerate() {
+        let first = order[..at].iter().position(|&n| n == i);
+        if let (Some(first), false) = (first, other) {
+            given.push(Arc::clone(&given[first]));
+            continue;
         }
+        let store = handle(&*naming_a(keys[i]).await);
+        given.push(store.clone());
+        stores.push(store);
+        names.push(name(keys[i]));
     }
-    for d in again {
-        if !d.syncs.lock().unwrap().is_empty() || d.get_services().is_ok() {
-            wrong.push("a handle given again is used".into());
+    let mgr = manager_over(&given);
+    Built { mgr, stores, names }
+}
+
+impl Built {
+    /// Adds the store.
+    async fn add(&self, c: &Arc<Double>) -> Result<()> {
+        self.mgr.add_wallet_storage_provider(c.clone()).await
+    }
+
+    /// What `wrong_listing` finds, and each store without the services.
+    async fn wrong(&self) -> Vec<String> {
+        let all: Vec<_> = self.stores.iter().collect();
+        let mut wrong = wrong_listing(&self.mgr, &all, &self.names).await;
+        self.mgr
+            .set_services(Arc::new(MockWalletServices::new()))
+            .await;
+        for (d, name) in self.stores.iter().zip(&self.names) {
+            if d.get_services().is_err() {
+                wrong.push(format!("{name} has no services"));
+            }
         }
+        wrong
     }
-    wrong
 }
 
 /// A store given to `new` twice, as the active and a backup or twice among
-/// the backups: the same object is listed once from the start, another handle
-/// from the first open on. The first listing stands.
+/// the backups: the same object is listed once, at its earliest place;
+/// another store with its key is listed beside it.
 #[tokio::test]
-async fn a_store_given_twice_to_new_is_listed_once() {
+async fn an_object_given_twice_to_new_is_listed_once() {
     let mut bad = Vec::new();
     for order in [[0, 0, 1, 2], [0, 1, 2, 0], [0, 1, 1, 2], [0, 1, 2, 1]] {
         for other in [false, true] {
-            let (listed, again, mgr) = built_over(&order, other).await;
-            let built = mgr.get_stores().await.len();
-            mgr.make_available().await.unwrap();
-            let wrong = wrong_built(&mgr, &listed, &again).await;
-            println!("WITNESS {order:?} other handle {other}: built {built}, {wrong:?}");
-            if built != if other { 4 } else { 3 } || !wrong.is_empty() {
+            let built = built_over(&order, other).await;
+            let listed = built.mgr.get_stores().await.len();
+            built.mgr.make_available().await.unwrap();
+            let wrong = built.wrong().await;
+            println!("WITNESS {order:?} another store {other}: listed {listed}, {wrong:?}");
+            if listed != if other { 4 } else { 3 } || !wrong.is_empty() {
                 bad.push((order, other));
             }
         }
@@ -361,26 +450,31 @@ async fn a_store_given_twice_to_new_is_listed_once() {
 /// The first open dropped at each await, or failed by a store, then run
 /// again; and an add of C ahead of the first open, dropped the same way.
 #[tokio::test]
-async fn a_store_given_twice_to_new_is_listed_once_after_a_first_open_that_did_not_end() {
+async fn stores_given_twice_to_new_are_listed_right_after_a_first_open_that_did_not_end() {
     let (mut drops, mut bad) = (0, Vec::new());
     for add in [false, true] {
         let order: &[usize] = if add { &[0, 1, 0, 1] } else { &[0, 1, 0, 1, 2] };
         for polls in 1.. {
-            let (listed, again, mgr) = built_over(order, true).await;
+            let mut built = built_over(order, true).await;
+            let c = handle(&*naming_a(THIRD).await);
             let call = || async {
                 if add {
-                    mgr.add_wallet_storage_provider(listed[2].clone()).await
+                    built.add(&c).await
                 } else {
-                    mgr.make_available().await.map(|_| ())
+                    built.mgr.make_available().await.map(|_| ())
                 }
             };
             // At 127 a lock that is free is an await to be dropped at too.
             let ended = dropped_after(polls, 127, call()).await;
             tokio::task::yield_now().await;
             bounded("the call again", call()).await.unwrap();
-            let wrong = wrong_built(&mgr, &listed, &again).await;
+            if add {
+                built.stores.push(c.clone());
+                built.names.push("C");
+            }
+            let wrong = built.wrong().await;
             if !wrong.is_empty() {
-                bad.push((add, polls, wrong));
+                bad.push((add, true, polls, wrong));
             }
             if ended {
                 break;
@@ -388,21 +482,22 @@ async fn a_store_given_twice_to_new_is_listed_once_after_a_first_open_that_did_n
             drops += 1;
         }
     }
-    // Each store's failure in turn, one given again among them.
-    for refuses in 0..5 {
-        let (listed, again, mgr) = built_over(&[0, 1, 0, 1, 2], true).await;
-        let d = listed.iter().chain(&again).nth(refuses).unwrap();
-        d.refuse_user_reads.store(true, Ordering::SeqCst);
-        let first = refusal(&mgr.make_available().await);
-        d.refuse_user_reads.store(false, Ordering::SeqCst);
-        mgr.make_available().await.unwrap();
-        let mut wrong = wrong_built(&mgr, &listed, &again).await;
-        // A handle given again is not asked for its row.
-        if first != if refuses < 3 { REFUSED } else { "ok" } {
-            wrong.push(format!("store {refuses} refused: {first}"));
-        }
-        if !wrong.is_empty() {
-            bad.push((false, refuses, wrong));
+    // Each store's failure in turn.
+    for (other, stores) in [(false, 3), (true, 5)] {
+        for refuses in 0..stores {
+            let built = built_over(&[0, 1, 0, 1, 2], other).await;
+            let d = &built.stores[refuses];
+            d.refuse_user_reads.store(true, Ordering::SeqCst);
+            let first = refusal(&built.mgr.make_available().await);
+            d.refuse_user_reads.store(false, Ordering::SeqCst);
+            built.mgr.make_available().await.unwrap();
+            let mut wrong = built.wrong().await;
+            if first != REFUSED {
+                wrong.push(format!("store {refuses} refused: {first}"));
+            }
+            if !wrong.is_empty() {
+                bad.push((false, other, refuses, wrong));
+            }
         }
     }
     println!(
@@ -414,31 +509,30 @@ async fn a_store_given_twice_to_new_is_listed_once_after_a_first_open_that_did_n
     assert!(bad.is_empty());
 }
 
-/// An add of C while the first open waits on A: the add asks every store for
-/// its key and drops the handles given again, then the open goes on over the
-/// stores it had copied out.
+/// An add of C while the first open waits on A: C is listed beside the
+/// stores the open had copied out, and each takes one role.
 #[tokio::test]
-async fn an_add_beside_the_first_open_of_stores_given_twice_lists_each_once() {
-    let (listed, again, mgr) = built_over(&[0, 1, 0, 1], true).await;
-    let (a, c) = (&listed[0], &listed[2]);
-    a.hold_make_available.store(true, Ordering::SeqCst);
-    let (open, add, _) = bounded("an open and an add", async {
-        tokio::join!(
-            mgr.make_available(),
-            mgr.add_wallet_storage_provider(c.clone()),
-            async {
+async fn an_add_beside_the_first_open_lists_each_store_once() {
+    for other in [false, true] {
+        let mut built = built_over(&[0, 1, 0, 1], other).await;
+        let (a, c) = (built.stores[0].clone(), handle(&*naming_a(THIRD).await));
+        built.stores.push(c.clone());
+        built.names.push("C");
+        a.hold_make_available.store(true, Ordering::SeqCst);
+        let (open, add, _) = bounded("an open and an add", async {
+            tokio::join!(built.mgr.make_available(), built.add(&c), async {
                 a.make_available_entered.notified().await;
-                while mgr.get_stores().await.len() != 3
-                    || c.make_available_calls.load(Ordering::SeqCst) == 0
-                {
+                while built.mgr.get_stores().await.len() != built.stores.len() {
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
                 a.make_available_release.notify_one();
-            }
-        )
-    })
-    .await;
-    let wrong = wrong_built(&mgr, &listed, &again).await;
-    println!("WITNESS an add beside the open: {open:?} {add:?} {wrong:?}");
-    assert!(open.is_ok() && add.is_ok() && wrong.is_empty());
+            })
+        })
+        .await;
+        let wrong = built.wrong().await;
+        println!(
+            "WITNESS an add beside the open, another store {other}: {open:?} {add:?} {wrong:?}"
+        );
+        assert!(open.is_ok() && add.is_ok() && wrong.is_empty());
+    }
 }
