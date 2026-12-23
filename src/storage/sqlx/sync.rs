@@ -2103,7 +2103,9 @@ async fn held_transaction(
 ///   completes the row once it has checked the proof;
 /// - a row held `completed` on such a proof stays `completed` on that link,
 ///   and a row of the same reference and another txid, which is another
-///   transaction, changes nothing of it;
+///   transaction, changes nothing of it; held `completed` on no such proof,
+///   the row takes the newer one's txid and is `unproven` where that one
+///   reads `completed`;
 /// - a row that brings no link leaves the held link to the proof of its
 ///   txid, and one that brings no bytes leaves the bytes held of its txid.
 ///
@@ -2161,6 +2163,10 @@ async fn upsert_transaction(
             super::sync_merge::merged_status(&held_status, tx.status.as_str(), newer, checked);
         let status = match link {
             ProofLink::Unprovable if status == completed => TransactionStatus::Unproven.as_str(),
+            // The held `completed` was of the held txid, not of this one.
+            _ if newer && !same_txid && status == completed && !checked => {
+                TransactionStatus::Unproven.as_str()
+            }
             _ => status,
         };
 

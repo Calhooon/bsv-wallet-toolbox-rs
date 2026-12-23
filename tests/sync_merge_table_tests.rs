@@ -361,11 +361,12 @@ fn expected_other_txid(
     }
     // The incoming row is written; its proof, where it links one, is a row
     // this store has not checked, so an incoming `completed` leaves the
-    // held status.
-    let status = if incoming == "completed" {
-        held
-    } else {
-        incoming
+    // held status, and a held `completed`, which was of the held txid, is
+    // `unproven`.
+    let status = match (held, incoming) {
+        ("completed", "completed") => "unproven",
+        (held, "completed") => held,
+        (_, incoming) => incoming,
     };
     format!(
         "{status}:incoming:incoming:{}",
