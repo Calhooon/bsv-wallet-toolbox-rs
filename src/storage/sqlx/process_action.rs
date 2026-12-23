@@ -31,7 +31,7 @@ use crate::services::PostBeefResult;
 #[cfg(test)]
 use crate::storage::broadcast::classify_broadcast_results;
 use crate::storage::broadcast::BroadcastOutcome;
-use bsv_rs::transaction::{Beef, BeefTx};
+use bsv_rs::transaction::{Beef, BeefTx, ScriptOffset, ScriptOffsets, Transaction};
 
 // =============================================================================
 // Constants
@@ -49,19 +49,6 @@ mod proven_tx_req_status {
 // =============================================================================
 // Internal Types
 // =============================================================================
-
-#[derive(Debug, Clone)]
-struct TxScriptOffset {
-    offset: usize,
-    length: usize,
-}
-
-#[derive(Debug)]
-struct TxScriptOffsets {
-    #[allow(dead_code)]
-    inputs: Vec<TxScriptOffset>,
-    outputs: Vec<TxScriptOffset>,
-}
 
 #[derive(Debug)]
 struct TransactionRecord {
@@ -119,6 +106,7 @@ fn validate_process_action_args(args: &StorageProcessActionArgs) -> Result<()> {
     if raw_tx.is_empty() {
         return Err(Error::ValidationError("raw_tx cannot be empty".to_string()));
     }
+    script_offsets_of(raw_tx)?;
 
     Ok(())
 }
@@ -144,132 +132,38 @@ fn validate_txid_matches_raw_tx(txid: &str, raw_tx: &[u8]) -> Result<()> {
 // Transaction Parsing
 // =============================================================================
 
-fn read_var_int(data: &[u8], offset: &mut usize) -> Result<u64> {
-    if *offset >= data.len() {
-        return Err(Error::ValidationError(
-            "Unexpected end of transaction data".to_string(),
-        ));
-    }
-
-    let first = data[*offset];
-    *offset += 1;
-
-    if first < 0xfd {
-        Ok(first as u64)
-    } else if first == 0xfd {
-        if *offset + 2 > data.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let val = u16::from_le_bytes([data[*offset], data[*offset + 1]]) as u64;
-        *offset += 2;
-        Ok(val)
-    } else if first == 0xfe {
-        if *offset + 4 > data.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let val = u32::from_le_bytes([
-            data[*offset],
-            data[*offset + 1],
-            data[*offset + 2],
-            data[*offset + 3],
-        ]) as u64;
-        *offset += 4;
-        Ok(val)
-    } else {
-        if *offset + 8 > data.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let val = u64::from_le_bytes([
-            data[*offset],
-            data[*offset + 1],
-            data[*offset + 2],
-            data[*offset + 3],
-            data[*offset + 4],
-            data[*offset + 5],
-            data[*offset + 6],
-            data[*offset + 7],
-        ]);
-        *offset += 8;
-        Ok(val)
-    }
+/// Where the scripts of `raw_tx` stand, read by `bsv-rs`'s own reader, which
+/// takes exactly one transaction: a count or a length past the bytes that are
+/// there, bytes that end early and bytes left over are each refused, and
+/// nothing is allocated from a number the bytes claim.
+fn script_offsets_of(raw_tx: &[u8]) -> Result<ScriptOffsets> {
+    Transaction::parse_script_offsets(raw_tx)
+        .map_err(|e| Error::ValidationError(format!("raw_tx is not one whole transaction: {e}")))
 }
 
-fn parse_tx_script_offsets(raw_tx: &[u8]) -> Result<TxScriptOffsets> {
-    let mut offset = 0;
+/// The bytes of one script of `raw_tx`.
+fn script_at<'a>(raw_tx: &'a [u8], script: &ScriptOffset) -> Result<&'a [u8]> {
+    script
+        .offset
+        .checked_add(script.length)
+        .and_then(|end| raw_tx.get(script.offset..end))
+        .ok_or_else(|| Error::ValidationError("a script is not inside raw_tx".to_string()))
+}
 
-    if raw_tx.len() < 4 {
-        return Err(Error::ValidationError("Transaction too short".to_string()));
-    }
-    offset += 4;
+/// The script of output `vout`, if the transaction has that output.
+fn output_script(scripts: &ScriptOffsets, vout: i32) -> Option<&ScriptOffset> {
+    usize::try_from(vout)
+        .ok()
+        .and_then(|vout| scripts.outputs.get(vout))
+}
 
-    let input_count = read_var_int(raw_tx, &mut offset)?;
-    let mut inputs = Vec::with_capacity(input_count as usize);
-
-    for _ in 0..input_count {
-        if offset + 36 > raw_tx.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        offset += 36;
-
-        let script_len = read_var_int(raw_tx, &mut offset)? as usize;
-        let script_offset = offset;
-
-        if offset + script_len > raw_tx.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        offset += script_len;
-
-        if offset + 4 > raw_tx.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        offset += 4;
-
-        inputs.push(TxScriptOffset {
-            offset: script_offset,
-            length: script_len,
-        });
-    }
-
-    let output_count = read_var_int(raw_tx, &mut offset)?;
-    let mut outputs = Vec::with_capacity(output_count as usize);
-
-    for _ in 0..output_count {
-        if offset + 8 > raw_tx.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        offset += 8;
-
-        let script_len = read_var_int(raw_tx, &mut offset)? as usize;
-        let script_offset = offset;
-
-        if offset + script_len > raw_tx.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        offset += script_len;
-
-        outputs.push(TxScriptOffset {
-            offset: script_offset,
-            length: script_len,
-        });
-    }
-
-    Ok(TxScriptOffsets { inputs, outputs })
+/// A script's offset or length as the `outputs` table keeps it.
+fn stored_place(place: usize) -> Result<i32> {
+    i32::try_from(place).map_err(|_| {
+        Error::ValidationError(format!(
+            "a script place of {place} is past the outputs table"
+        ))
+    })
 }
 
 // =============================================================================
@@ -1047,7 +941,7 @@ pub(super) async fn process_action_writes(
         if !crate::proof_leaf::path_can_prove(raw_tx) {
             return Err(Error::ValidationError(SIXTY_FOUR_BYTE_ACTION.into()));
         }
-        let script_offsets = parse_tx_script_offsets(raw_tx)?;
+        let script_offsets = script_offsets_of(raw_tx)?;
 
         let found_tx = find_transaction_by_reference(&mut *tx, user_id, reference).await?;
         let found_tx = found_tx.ok_or_else(|| Error::NotFound {
@@ -1092,15 +986,11 @@ pub(super) async fn process_action_writes(
                 continue;
             }
             if let Some(ref db_script) = output.locking_script {
-                let vout = output.vout as usize;
-                if vout >= script_offsets.outputs.len() {
-                    return Err(Error::ValidationError(format!(
-                        "Output vout {} is out of range",
-                        vout
-                    )));
-                }
-                let offset = &script_offsets.outputs[vout];
-                let raw_script = &raw_tx[offset.offset..offset.offset + offset.length];
+                let vout = output.vout;
+                let script = output_script(&script_offsets, vout).ok_or_else(|| {
+                    Error::ValidationError(format!("Output vout {vout} is out of range"))
+                })?;
+                let raw_script = script_at(raw_tx, script)?;
                 if raw_script != db_script.as_slice() {
                     return Err(Error::ValidationError(format!(
                         "Locking script mismatch at vout {}",
@@ -1126,21 +1016,18 @@ pub(super) async fn process_action_writes(
 
         let settings = storage.get_settings();
         for output in &outputs {
-            let vout = output.vout as usize;
-            if vout < script_offsets.outputs.len() {
-                let offset = &script_offsets.outputs[vout];
-
+            if let Some(script) = output_script(&script_offsets, output.vout) {
                 if output.change {
                     // For change outputs, extract and store the locking script from the
                     // signed transaction. Change outputs are created with empty locking
                     // scripts during create_action, but we need them stored for later spending.
-                    let locking_script = &raw_tx[offset.offset..offset.offset + offset.length];
+                    let locking_script = script_at(raw_tx, script)?;
                     update_change_output_with_locking_script(
                         &mut *tx,
                         output.output_id,
                         txid,
-                        offset.offset as i32,
-                        offset.length as i32,
+                        stored_place(script.offset)?,
+                        stored_place(script.length)?,
                         locking_script,
                         mark_spendable,
                     )
@@ -1151,8 +1038,8 @@ pub(super) async fn process_action_writes(
                         &mut *tx,
                         output.output_id,
                         txid,
-                        offset.offset as i32,
-                        offset.length as i32,
+                        stored_place(script.offset)?,
+                        stored_place(script.length)?,
                         settings.max_output_script,
                         mark_spendable,
                     )
@@ -1630,25 +1517,9 @@ mod tests {
     }
 
     #[test]
-    fn test_read_var_int_single_byte() {
-        let data = vec![0x05, 0x00];
-        let mut offset = 0;
-        assert_eq!(read_var_int(&data, &mut offset).unwrap(), 5);
-        assert_eq!(offset, 1);
-    }
-
-    #[test]
-    fn test_read_var_int_two_bytes() {
-        let data = vec![0xfd, 0x00, 0x01];
-        let mut offset = 0;
-        assert_eq!(read_var_int(&data, &mut offset).unwrap(), 256);
-        assert_eq!(offset, 3);
-    }
-
-    #[test]
     fn test_parse_tx_script_offsets_minimal() {
         let raw_tx = hex::decode("01000000000000000000").unwrap();
-        let result = parse_tx_script_offsets(&raw_tx).unwrap();
+        let result = script_offsets_of(&raw_tx).unwrap();
         assert_eq!(result.inputs.len(), 0);
         assert_eq!(result.outputs.len(), 0);
     }
@@ -1752,7 +1623,7 @@ mod tests {
             is_delayed: false,
             reference: Some("ref123".to_string()),
             txid: Some("abc".to_string()),
-            raw_tx: Some(vec![1, 2, 3]),
+            raw_tx: Some(hex::decode("01000000000000000000").unwrap()),
             send_with: vec![],
         };
         assert!(validate_process_action_args(&args).is_ok());
@@ -1841,7 +1712,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = parse_tx_script_offsets(&raw_tx).unwrap();
+        let result = script_offsets_of(&raw_tx).unwrap();
 
         assert_eq!(result.inputs.len(), 1);
         assert_eq!(result.outputs.len(), 1);

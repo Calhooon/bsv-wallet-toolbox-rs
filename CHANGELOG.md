@@ -202,6 +202,7 @@
 
 ### Fixed
 
+- `processAction` takes a `rawTx` that is exactly one whole transaction, read by `bsv-rs`'s `Transaction::parse_script_offsets`. Any other bytes are refused with `Validation error: raw_tx is not one whole transaction: <reason>` before the action is looked up, and the action stays as it was.
 - After a panic while one of them is held, the provider lists, rates and broadcast memory of `Services`, the store's settings, services, name, identity key and known users, the manager's settings and services, and `InMemoryBroadcastMemory` answer as before it. `lock_utils::lock_read` and `lock_write` take the value back and never answer an error; the module says what each lock holds and why its value stands.
 - A panic in a monitor task costs that task one cycle. It is caught and recorded as a failed run under the task's name, and the task runs again at its next cycle. `Monitor::health()` says so until a run of the task succeeds: `all_tasks_healthy()` is false, `consecutive_errors` counts it and `last_error` reads `Internal error: panicked: <message>`. A `setup()` that fails is recorded the same way and tried again at the next cycle.
   - `Monitor::run_once()` goes on past a task that panics: that task's `TaskResult` has no items and the message as its one error. It now records each task's run in the health. A task that answers an error still ends the run with that error.
