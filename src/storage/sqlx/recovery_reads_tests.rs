@@ -454,6 +454,68 @@ async fn a_checked_proof_beside_its_twin_keeps_its_check() {
     assert_eq!(posted.unwrap(), Yes);
 }
 
+/// A proof stored over a checked one of the same block that leaves the row
+/// with a root the check is not of: the "yes" the checked one gave is written
+/// first, whether the row keeps its own root or takes the new one. A proof
+/// that is itself checked in its place needs none.
+#[tokio::test]
+async fn a_proof_stored_over_a_checked_one_leaves_its_yes() {
+    use super::storage_sqlx::{store_validated_proof_on, ValidatedProofRow};
+    use bsv_rs::transaction::MerklePath;
+    // The held block, the new one, and the root the new row is given.
+    for (hash, height, root, checked, row) in [
+        ("aa", 5, "11", "11", true),
+        ("bb", 6, "11", "22", true),
+        ("bb", 6, "11", "11", false),
+    ] {
+        let storage = store().await;
+        crate::MonitorStorage::set_max_acceptable_proof_height(&storage, 100)
+            .await
+            .unwrap();
+        let mut c = storage.writer().acquire().await.unwrap();
+        let (raw, txid) = spending(&"ab".repeat(32));
+        let id = action(&mut c, "ours").await;
+        run(&mut c, &format!("UPDATE transactions SET status = 'completed', txid = '{txid}' WHERE transaction_id = {id}")).await;
+        let path = |height| {
+            MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&txid).unwrap(), height)
+                .to_binary()
+                .unwrap()
+        };
+        for (hash, height, root, checked) in [
+            ("aa".to_string(), 5, txid.clone(), txid.clone()),
+            (
+                hash.to_string(),
+                height,
+                root.repeat(32),
+                checked.repeat(32),
+            ),
+        ] {
+            store_validated_proof_on(
+                &mut c,
+                &ValidatedProofRow {
+                    txid: &txid,
+                    block_height: height,
+                    checked_root: &checked,
+                    block_hash: &hash.repeat(if hash.len() == 2 { 32 } else { 1 }),
+                    merkle_root: &root,
+                    merkle_path: &path(height),
+                    idx: 0,
+                    raw_tx: Some(&raw),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let posted = action_fact(&mut c, id, ActionFact::Posted).await;
+        assert_eq!(posted.unwrap(), Yes, "{hash} {checked}");
+        let written: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_records")
+            .fetch_one(&mut *c)
+            .await
+            .unwrap();
+        assert_eq!(written, i64::from(row), "{hash} {checked}");
+    }
+}
+
 /// Two stores migration 010 was run on, with two `noSend` actions made on them,
 /// and an earlier release then opened and drove through its own wallet: it
 /// kept one action, aborted one and posted two, the second of them with ours
