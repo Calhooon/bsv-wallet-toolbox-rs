@@ -254,42 +254,47 @@ async fn a_deferred_proof_is_accepted_with_no_post() {
     );
 }
 
-/// One instance takes it while another names a competitor: a take beats a
-/// refusal (reading 10), accepted, one post, `unproven`.
+/// One instance takes it while another refuses it: a take beats a refusal
+/// (reading 10), accepted, one post, `unproven`. Not a refusal that names
+/// it a double spend, as at the reference: its own status decides, and with
+/// no source holding it the payment is held.
 #[tokio::test]
-async fn a_take_beats_a_refusal_naming_a_competitor() {
-    let root = PrivateKey::random();
-    let (args, _, txid) = pay(&root, "ZQ==");
-    let mut took = common::accepted(&txid);
-    took.name = "arcade".into();
-    let no = PostBeefResult {
-        name: "bitails".into(),
-        status: "error".into(),
-        txid_results: vec![PostTxResultForTxid {
-            txid: txid.clone(),
+async fn a_take_beats_a_refusal_but_no_double_spend_word() {
+    let held = "review [DoubleSpend] [Sending]";
+    for (double_spend, want) in [
+        (false, ("accepted", 1, Some("unproven"))),
+        (true, (held, 1, Some("sending"))),
+    ] {
+        let root = PrivateKey::random();
+        let (args, _, txid) = pay(&root, "ZQ==");
+        let mut took = common::accepted(&txid);
+        took.name = "arcade".into();
+        let no = PostBeefResult {
+            name: "bitails".into(),
             status: "error".into(),
-            double_spend: true,
-            orphan_mempool: false,
-            competing_txs: Some(vec!["cc".repeat(32)]),
-            data: Some("a competitor".into()),
-            service_error: false,
-            block_hash: None,
-            block_height: None,
+            txid_results: vec![PostTxResultForTxid {
+                txid: txid.clone(),
+                status: if double_spend { "error" } else { "465" }.into(),
+                double_spend,
+                orphan_mempool: false,
+                competing_txs: double_spend.then(|| vec!["cc".repeat(32)]),
+                data: Some("refused".into()),
+                service_error: false,
+                block_hash: None,
+                block_height: None,
+                notes: vec![],
+            }],
+            error: None,
             notes: vec![],
-        }],
-        error: None,
-        notes: vec![],
-    };
-    let wallet =
-        common::wallet_posting("cells", &root, MockResponse::Success(vec![no, took])).await;
-    let answer = common::read_answer(wallet.internalize_action(args, Some(ORIGIN)).await);
-    let posts = wallet.services().call_count("post_beef");
-    let row = mine(&wallet, &txid).await;
-    println!("CELL a take and a competitor: answer {answer} posts {posts} row {row:?}");
-    assert_eq!(
-        (answer.as_str(), posts, row.as_deref()),
-        ("accepted", 1, Some("unproven"))
-    );
+        };
+        let wallet =
+            common::wallet_posting("cells", &root, MockResponse::Success(vec![no, took])).await;
+        let answer = common::read_answer(wallet.internalize_action(args, Some(ORIGIN)).await);
+        let posts = wallet.services().call_count("post_beef");
+        let row = mine(&wallet, &txid).await;
+        println!("CELL a take and a refusal: answer {answer} posts {posts} row {row:?}");
+        assert_eq!((answer.as_str(), posts, row.as_deref()), want);
+    }
 }
 
 /// A wallet over a `WalletStorageManager`, built off the runtime (a std

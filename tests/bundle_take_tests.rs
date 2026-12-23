@@ -49,6 +49,9 @@ enum Post {
     AncestorAlone,
     /// (c) A accepted, T rejected by name.
     ChildRejected,
+    /// (e) one instance accepts T by name, another names T a double spend
+    /// with its competitor.
+    AcceptedBesideDoubleSpend,
 }
 
 /// What T's status read answers.
@@ -106,14 +109,23 @@ impl Bundle {
             ),
             Post::AncestorAlone => ("success", vec![entry(&a, "success")]),
             Post::ChildRejected => ("error", vec![entry(&a, "success"), entry(txid, "rejected")]),
+            Post::AcceptedBesideDoubleSpend => ("success", vec![entry(txid, "success")]),
         };
-        vec![PostBeefResult {
-            name: "arc".to_string(),
+        let answer = |name: &str, status: &str, entries| PostBeefResult {
+            name: name.to_string(),
             status: status.to_string(),
             txid_results: entries,
             error: None,
             notes: vec![],
-        }]
+        };
+        let mut answers = vec![answer("arc", status, entries)];
+        if *self.post.lock().unwrap() == Post::AcceptedBesideDoubleSpend {
+            let mut conflict = entry(txid, "error");
+            conflict.double_spend = true;
+            conflict.competing_txs = Some(vec!["cc".repeat(32)]);
+            answers.push(answer("bitails", "error", vec![conflict]));
+        }
+        answers
     }
 
     fn reads_of(&self, txid: &str) -> usize {
@@ -438,5 +450,40 @@ async fn a_bundle_whose_child_read_fails_waits_for_the_send_waiting_pass() {
         );
         let got = reading(wallet.storage(), &t, balance(door, &wallet).await).await;
         assert!(got.rows.iter().all(|r| r == "sending"), "{door}: {got:?}");
+    }
+}
+
+/// (e) Accepted by one instance and named a double spend by another: T's
+/// own status is read once, and T is lifted only when a source holds it;
+/// the send-waiting pass reads the same two words the same way.
+#[tokio::test]
+async fn an_acceptance_beside_a_named_double_spend_reads_the_status() {
+    for (door, run) in doors() {
+        let (t, wallet) = run(Post::AcceptedBesideDoubleSpend, Status::Unknown).await;
+        let got = reading(wallet.storage(), &t, balance(door, &wallet).await).await;
+        assert!(got.rows.iter().all(|r| r == "sending"), "{door}: {got:?}");
+        assert_ne!(got.request, "unmined", "{door}");
+        assert_eq!((got.offered, got.balance), (0, 0), "{door}");
+        assert_eq!(wallet.services().reads_of(&t), 1, "{door}: one status read");
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET updated_at = datetime('now', '-1 hours') WHERE txid = ?",
+        )
+        .bind(&t)
+        .execute(wallet.storage().writer())
+        .await
+        .unwrap();
+        wallet
+            .storage()
+            .send_waiting_transactions(Duration::ZERO)
+            .await
+            .unwrap();
+        let got = reading(wallet.storage(), &t, balance(door, &wallet).await).await;
+        assert!(got.rows.iter().all(|r| r == "sending"), "{door}: {got:?}");
+        assert_eq!(wallet.services().reads_of(&t), 2, "{door}: read again");
+
+        let (t, wallet) = run(Post::AcceptedBesideDoubleSpend, Status::Known).await;
+        let got = reading(wallet.storage(), &t, balance(door, &wallet).await).await;
+        assert!(got.rows.iter().all(|r| r == "unproven"), "{door}: {got:?}");
+        assert_eq!(got.request, "unmined", "{door}");
     }
 }
