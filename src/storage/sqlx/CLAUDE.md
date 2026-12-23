@@ -271,7 +271,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `find_certificates_internal()` | Internal certificate query |
 | `find_certificate_fields()` | Get fields for a certificate |
 | `find_proven_tx_reqs_internal()` | Internal proven_tx_req query |
-| `get_proven_or_raw_tx()` | Raw tx bytes from `proven_txs`, else a `proven_tx_reqs` row in the reference's six statuses; never `transactions.raw_tx` (#351) |
+| `get_proven_or_raw_tx()` | Raw tx bytes from `proven_txs`, else a `proven_tx_reqs` row in the reference's six statuses; never `transactions.raw_tx` (#351); a row of empty bytes holds none |
 | `find_or_insert_sync_state_internal()` | Internal sync state lookup |
 | `get_labels_for_transaction_id()` | Get labels for a transaction |
 | `get_tags_for_output_id()` | Get tags for an output |
@@ -468,7 +468,7 @@ Constants for sync offsets (exported as `entity_names` module):
 - `CERTIFICATE`, `CERTIFICATE_FIELD`, `COMMISSION`
 
 ### Key Features
-- **get_sync_chunk**: Dependency-ordered entity processing, offset-based resumption, size/item limiting, since filtering
+- **get_sync_chunk**: the reference's order whatever order the offsets are listed in (proofs first, requests last, so a request's `notify` ids name transactions already sent), the user's own proofs and requests alone, a transaction's proof link sent as the proof's txid, a block hash that is not 64 hexadecimal characters sent empty; offset-based resumption, size/item limiting, since filtering (`tests/sync_rows_tests.rs`)
 - **process_sync_chunk**: Upsert logic (INSERT/UPDATE by updated_at), ID translation for foreign keys, empty detection, change tracking
 
 Output sync preserves all 25 `TableOutput` columns, including

@@ -139,6 +139,22 @@
 
 ### Fixed
 
+- The storage sync's reader (`get_sync_chunk`) answers for a store that
+  holds a transaction linked to its proof, where the call failed and such a
+  store could not be backed up (#839). The link travels as the proof's txid.
+  A user's chunk carries the proofs and the requests of that user's
+  transactions alone. The rows are sent in the reference's order, proofs
+  first and requests last, whatever order the offsets are listed in, so in a
+  sync of several chunks a request follows the transactions its `notify`
+  names. A stored block hash that is not 64 hexadecimal characters is sent
+  empty. `listActions` with `includeInputs` reads a stored transaction of
+  empty bytes as none, where it answered a reader underflow. For hosts: a
+  store on 0.13.9 or 0.13.10 takes a chunk in this order and links the
+  proof; one on 0.13.8 or earlier, or on 0.14.0-beta.1 to beta.10, takes the
+  order but refuses a chunk with a linked transaction (it writes the link
+  into its integer column, a foreign key failure), so update the receiving
+  store first (`tests/sync_rows_tests.rs`).
+
 - Opening a store that needs no migration takes no write: a migration's
   data statement (006's `UPDATE`) runs only after a read built from its own
   condition finds a row it would change, so `make_available()` on a store
