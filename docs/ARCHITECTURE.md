@@ -11,8 +11,8 @@ test`. The test column names a test in this repository. A lib test is proved
 with `cargo test --lib <name> -- --list`; an integration test, written
 `` `name` (`--test file`) ``, with `cargo test --test <file> <name> -- --list`;
 each shows one test whose path ends in the name (a lib test is listed with its
-module path). `tools/arch-doc-tests.sh` runs every row and checks that. A row
-whose test column reads `(no test)` is listed again at the end: those rows and
+module path). `tools/arch-doc-tests.sh`, run by hand, checks that for every
+row; no CI job runs it. A row whose test column reads `(no test)` is listed again at the end: those rows and
 the divergences are the findings of the lane that wrote this (#64).
 
 Monitor tasks are counted from `src/monitor/tasks/`: fifteen task files (the
