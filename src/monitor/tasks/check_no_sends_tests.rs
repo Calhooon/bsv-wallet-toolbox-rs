@@ -19,6 +19,8 @@ use crate::storage::{MonitorStorage, NoSendAsk, StorageSqlx, WalletStorageWriter
 thread_local! {
     /// How far the task's clock runs ahead (a test runs on one thread).
     pub(super) static AHEAD: Cell<Duration> = const { Cell::new(Duration::zero()) };
+    /// The asks a pass has time for, as a provider's pace sets it.
+    pub(super) static ASKS_A_PASS: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 const TIP: u32 = 880_000;
@@ -297,4 +299,51 @@ async fn a_failure_before_a_not_found_is_a_failed_ask() {
         asked.push(services.call_count("get_merkle_path"));
     }
     assert_eq!(asked, [1, 1, 2, 2]);
+}
+
+/// 1,000 due requests at 166 asks a pass, a pass each two minutes and a block
+/// each ten: all are asked about within seven passes, whatever their age.
+#[tokio::test]
+async fn a_thousand_requests_are_all_asked_within_seven_passes() {
+    ASKS_A_PASS.set(166);
+    let mut asked = Vec::new();
+    for age in [10, 5 * HOUR, 3 * DAY, 30 * DAY] {
+        let store = store([age; 1000]).await;
+        let services = Arc::new(MockWalletServices::new());
+        let task = CheckNoSendsTask::new(store.clone(), services.clone());
+        for pass in 0..7 {
+            AHEAD.set(Duration::minutes(2 * pass));
+            let height = TIP + pass as u32 / 5;
+            store.set_max_acceptable_proof_height(height).await.unwrap();
+            task.run().await.unwrap();
+        }
+        asked.push(asks(&services).len());
+    }
+    assert_eq!(asked, [1000; 4]);
+}
+
+/// A pass begins with the never asked, then the longest since its last ask.
+#[tokio::test]
+async fn the_longest_waiting_are_asked_first() {
+    let store = store([5 * HOUR; 4]).await;
+    let services = Arc::new(MockWalletServices::new());
+    for (n, hours) in [(0, 2), (1, 4), (3, 3)] {
+        let at = (Utc::now() - Duration::hours(hours)).to_rfc3339();
+        let ask = serde_json::json!({"noSendAsk": {"at": at, "height": 1, "answered": true}});
+        sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+            .bind(ask.to_string())
+            .bind(txid(n))
+            .execute(store.writer())
+            .await
+            .unwrap();
+    }
+
+    CheckNoSendsTask::new(store, services.clone())
+        .run()
+        .await
+        .unwrap();
+
+    let history = services.call_history();
+    let order: Vec<_> = history.iter().map(|call| call.args[0].clone()).collect();
+    assert_eq!(order, [2, 1, 3, 0].map(txid));
 }

@@ -127,6 +127,15 @@ where
         self
     }
 
+    /// Whether a pass that `began` then and made `asked` asks is at its limit.
+    fn is_spent(&self, began: Instant, asked: usize) -> bool {
+        #[cfg(all(test, feature = "sqlite"))]
+        let at_cap = asked >= one_shot_tests::ASKS_A_PASS.get();
+        #[cfg(not(all(test, feature = "sqlite")))]
+        let at_cap = asked == usize::MAX;
+        at_cap || began.elapsed() >= self.pass_limit
+    }
+
     /// Look for due requests at the next run, with no new block.
     pub fn trigger_check(&self) {
         self.check_now.store(true, Ordering::SeqCst);
@@ -136,9 +145,10 @@ where
         self.not_kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The txids due at `height`. All are read before the first ask, so a
-    /// completed request does not shift the pages after it.
-    async fn due(&self, height: u32) -> Result<Vec<String>> {
+    /// The txids due at `height`, each with its last ask: the never asked
+    /// first, then the longest since theirs. All are read before the first
+    /// ask, so a completed request does not shift the pages after it.
+    async fn due(&self, height: u32) -> Result<Vec<(String, Option<NoSendAsk>)>> {
         let now = now();
         let mut due = Vec::new();
         let mut held = HashSet::new();
@@ -164,12 +174,13 @@ where
                 let kept = NoSendAsk::of(&req.history);
                 let last = not_kept.get(&req.txid).or(kept.as_ref());
                 if is_due(req.created_at, last, height, now) {
-                    due.push(req.txid.clone());
+                    due.push((req.txid.clone(), last.cloned()));
                 }
                 held.insert(req.txid);
             }
             if read < PAGE {
                 not_kept.retain(|txid, _| held.contains(txid));
+                due.sort_by_key(|(_, last)| last.as_ref().map(|last| last.at));
                 return Ok(due);
             }
             offset += read;
@@ -285,8 +296,8 @@ where
         );
 
         let began = Instant::now();
-        for (asked, txid) in due.iter().enumerate() {
-            if asked > 0 && began.elapsed() >= self.pass_limit {
+        for (asked, (txid, _)) in due.iter().enumerate() {
+            if asked > 0 && self.is_spent(began, asked) {
                 self.trigger_check(); // the rest, at the next run
                 tracing::debug!(
                     task = "check_no_sends",
