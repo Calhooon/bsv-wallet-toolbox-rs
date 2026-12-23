@@ -52,7 +52,7 @@ use crate::services::broadcast_memory::{
 use crate::services::WalletServices;
 
 use super::locked_inputs::locked_verdict_label;
-use super::storage_sqlx::{other_live_rows_on, StorageSqlx};
+use super::storage_sqlx::{end_request_beside_on, StorageSqlx};
 
 /// Transaction statuses a poisoned descendant may be in to be retired.
 /// `completed` refuses the whole retire; creation-time statuses
@@ -891,12 +891,12 @@ impl StorageSqlx {
         // The req, then the transaction: a retire interrupted between the
         // two leaves an `invalid` req on a live row, which review_status's
         // first check fails and its descendants check then retires from.
-        // A descendant's request another live row of its txid needs keeps its
-        // word, and no provider is told to skip it.
+        // A descendant's request keeps the word another row of its txid
+        // needs, and then no provider is told to skip it.
         let mut writer = self.writer_conn().await?;
-        let shared =
-            tx.depth > 0 && other_live_rows_on(&mut writer, &tx.txid, tx.transaction_id).await?;
-        if !shared {
+        let ended = if tx.depth > 0 {
+            end_request_beside_on(&mut writer, &tx.txid, tx.transaction_id, req_status, now).await?
+        } else {
             sqlx::query(
                 "UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? \
                  WHERE txid = ? AND status NOT IN ('completed')",
@@ -906,7 +906,8 @@ impl StorageSqlx {
             .bind(&tx.txid)
             .execute(&mut *writer)
             .await?;
-        }
+            true
+        };
         drop(writer);
         #[cfg(test)]
         if self.take_cut_next_retirement() {
@@ -927,7 +928,7 @@ impl StorageSqlx {
         }
 
         // No provider ever skips it again.
-        if !shared {
+        if ended {
             self.mark_broadcast_rejected_quiet(&tx.txid).await;
         }
 

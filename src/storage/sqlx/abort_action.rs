@@ -40,7 +40,7 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
-use super::storage_sqlx::other_live_rows_on;
+use super::storage_sqlx::{end_request_beside_on, request_need_on, Beside, RequestNeed};
 use super::StorageSqlx;
 
 // =============================================================================
@@ -179,20 +179,19 @@ async fn abort_pending(
     // A `noSend` transaction's request ends with its row, in this write, as
     // a broadcast abort's does: `invalid`, so no reader of the request alone
     // takes it for a transaction still to send. Left as it is while another
-    // row of the txid that is not failed stands beside it.
+    // row of the txid needs it.
     if let Some(txid) = tx.txid.as_deref().filter(|t| !t.is_empty()) {
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
-             WHERE txid = ? AND status = 'nosend' AND NOT EXISTS \
-             (SELECT 1 FROM transactions WHERE txid = ? AND transaction_id != ? \
-              AND status != 'failed')",
-        )
-        .bind(Utc::now())
-        .bind(txid)
-        .bind(txid)
-        .bind(tx.transaction_id)
-        .execute(&mut *db_tx)
-        .await?;
+        let beside = Beside::Row(tx.transaction_id);
+        if request_need_on(&mut db_tx, txid, beside).await? == RequestNeed::Nothing {
+            sqlx::query(
+                "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
+                 WHERE txid = ? AND status = 'nosend'",
+            )
+            .bind(Utc::now())
+            .bind(txid)
+            .execute(&mut *db_tx)
+            .await?;
+        }
     }
 
     // Commit the transaction to make all changes durable.
@@ -247,19 +246,9 @@ async fn abort_broadcast(
     update_transaction_status_to_failed(&mut db_tx, tx.transaction_id).await?;
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
-    // asking for it. Beside a live row of the txid that is another's, it
-    // keeps asking for that row.
-    let shared = other_live_rows_on(&mut db_tx, txid, tx.transaction_id).await?;
-    if !shared {
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
-             WHERE txid = ? AND status NOT IN ('completed')",
-        )
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *db_tx)
-        .await?;
-    }
+    // asking for it. Beside another row of the txid it keeps the word that
+    // row needs.
+    let ended = end_request_beside_on(&mut db_tx, txid, tx.transaction_id, "invalid", now).await?;
     super::abort_recovery::write_abort_mark(&mut db_tx, txid, tx.transaction_id, &closed, now)
         .await?;
 
@@ -267,7 +256,7 @@ async fn abort_broadcast(
 
     // No provider ever skips it again, and the reconciler treats it as a
     // rejected root rather than a candidate.
-    if !shared {
+    if ended {
         storage.mark_broadcast_rejected_quiet(txid).await;
     }
 

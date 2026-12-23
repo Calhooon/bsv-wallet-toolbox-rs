@@ -59,6 +59,7 @@
 
 use sqlx::SqliteConnection;
 
+use super::storage_sqlx::{request_need_on, Beside, RequestNeed};
 use super::StorageSqlx;
 use crate::storage::traits::WalletStorageReader;
 use crate::Result;
@@ -710,7 +711,7 @@ async fn lift_rows_on(
 /// send-waiting pass's take ([`TakeRows::HeldAndOpen`]) reopens no ended
 /// request beside rows that are all ended or proven. One user's word that
 /// names no taker ([`TakeRows::HeldOf`]) leaves a request still to be sent
-/// to its send while another user's live row needs it.
+/// to its send while another user's transaction needs it.
 async fn raise_or_hold_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -758,24 +759,25 @@ async fn raise_or_hold_on(
     .await
 }
 
-/// Is `txid`'s request still to be sent while a live row of a user other
-/// than `user_id` needs that send?
+/// Is `txid`'s request still to be sent while the transaction of a user
+/// other than `user_id` needs it (`request_need_on`)?
 pub(super) async fn waits_for_another_on(
     conn: &mut SqliteConnection,
     txid: &str,
     user_id: i64,
 ) -> Result<bool> {
-    let waits: i64 = sqlx::query_scalar(concat!(
-        "SELECT EXISTS (SELECT 1 FROM proven_tx_reqs r JOIN transactions t ON t.txid = r.txid \
-         WHERE r.txid = ? AND r.status IN ('unsent', 'sending') AND t.user_id <> ? AND t.",
-        super::storage_sqlx::may_be_taken!(),
-        ")",
-    ))
+    let waits: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM proven_tx_reqs \
+         WHERE txid = ? AND status IN ('unsent', 'sending'))",
+    )
     .bind(txid)
-    .bind(user_id)
     .fetch_one(&mut *conn)
     .await?;
-    Ok(waits != 0)
+    if waits == 0 {
+        return Ok(false);
+    }
+    let need = request_need_on(&mut *conn, txid, Beside::User(user_id)).await?;
+    Ok(need != RequestNeed::Nothing)
 }
 
 /// The note of a take that waits on a stored competitor whose root no

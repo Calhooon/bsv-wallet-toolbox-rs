@@ -214,23 +214,88 @@ pub(in crate::storage::sqlx) async fn live_rows_on(
     .await?)
 }
 
-/// The live rows of `txid` beside the row `transaction_id`, any user's: the
-/// rows that still need the request the txid's users share.
-pub(in crate::storage::sqlx) async fn other_live_rows_on(
+/// Whose rows of a txid a write is about: it asks what the others need.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::storage::sqlx) enum Beside {
+    /// The one row the write ends or signs.
+    Row(i64),
+    /// Every row of the user whose call it is.
+    User(i64),
+}
+
+/// What the other rows of a txid need of the request its users share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::storage::sqlx) enum RequestNeed {
+    /// Nothing: there is no other row, or each is `failed`.
+    Nothing,
+    /// That it stands and asks nothing: each is kept from sending
+    /// (`nosend`, `nonfinal`, `unsigned`) until its user sends it.
+    Kept,
+    /// That it goes on asking: one is sent, proven, or on its way.
+    Asked,
+}
+
+/// THE ONE DEFINITION of another transaction needing the request of its
+/// txid: a row beside `beside`, any user's, needs it in every status but
+/// `failed`. No call of one user takes from the request the word another's
+/// row needs: the abort and its walk, the signing, the send, and the two
+/// calls after a post ask here.
+pub(in crate::storage::sqlx) async fn request_need_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    beside: Beside,
+) -> Result<RequestNeed> {
+    let (row, user) = match beside {
+        Beside::Row(id) => (Some(id), None),
+        Beside::User(id) => (None, Some(id)),
+    };
+    let (others, kept): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(CASE WHEN status IN ('nosend', 'nonfinal', 'unsigned') THEN 1 END) \
+         FROM transactions WHERE txid = ? AND status <> 'failed' \
+           AND transaction_id IS NOT ? AND user_id IS NOT ?",
+    )
+    .bind(txid)
+    .bind(row)
+    .bind(user)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(match others {
+        0 => RequestNeed::Nothing,
+        n if n == kept => RequestNeed::Kept,
+        _ => RequestNeed::Asked,
+    })
+}
+
+/// The request of `txid` once the row `transaction_id` is ended on its
+/// user's word: `ended` where no other row needs it, `nosend` where the
+/// others are kept from sending, and as it is where one asks. Whether it
+/// ended.
+pub(in crate::storage::sqlx) async fn end_request_beside_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     transaction_id: i64,
+    ended: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
-    let live: i64 = sqlx::query_scalar(concat!(
-        "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ? AND transaction_id <> ? AND ",
-        may_be_taken!(),
-        ")",
-    ))
-    .bind(txid)
-    .bind(transaction_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(live != 0)
+    let need = request_need_on(&mut *conn, txid, Beside::Row(transaction_id)).await?;
+    let sql = match need {
+        RequestNeed::Asked => return Ok(false),
+        RequestNeed::Kept => {
+            "UPDATE proven_tx_reqs SET status = 'nosend', updated_at = ?2 \
+             WHERE txid = ?3 AND status <> 'completed'"
+        }
+        RequestNeed::Nothing => {
+            "UPDATE proven_tx_reqs SET status = ?1, attempts = attempts + 1, updated_at = ?2 \
+             WHERE txid = ?3 AND status <> 'completed'"
+        }
+    };
+    sqlx::query(sql)
+        .bind(ended)
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+    Ok(need == RequestNeed::Nothing)
 }
 
 /// Does a request reading `word` take the unfail task's word beside a

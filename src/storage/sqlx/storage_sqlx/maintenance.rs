@@ -284,7 +284,10 @@ impl StorageSqlx {
 
         // 2. Delete proven_tx_reqs for old failed transactions: the ones this
         // user's rows alone name. One another user's row names, or none, is
-        // the monitor's purge's to delete.
+        // the monitor's purge's to delete. A `failed` row of another user's
+        // counts here, where `request_need_on` leaves it out: that one says
+        // whose word a request keeps, this deletes the record, and a failed
+        // row's request is what the unfail task and a later take read.
         if params.purge_failed {
             let result = sqlx::query(
                 r#"

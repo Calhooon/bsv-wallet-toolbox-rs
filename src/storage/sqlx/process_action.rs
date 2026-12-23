@@ -26,7 +26,8 @@ use bsv_rs::primitives::sha256d;
 use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 
-use super::storage_sqlx::{may_be_taken, other_live_rows_on};
+use super::competitor_proof::waits_for_another_on;
+use super::storage_sqlx::{request_need_on, Beside, RequestNeed};
 use super::StorageSqlx;
 use crate::services::PostBeefResult;
 #[cfg(test)]
@@ -444,10 +445,10 @@ async fn update_change_output_with_locking_script(
 
 /// The proof request of a transaction this write signs. The users of a txid
 /// share one request, so one that stands is united with: the ids it notifies
-/// gain this row's, and its word, bytes and clock stay while another live
-/// row of the txid needs them, or once it is `completed`. A word that asks
-/// nothing (`nosend`, or an ended one) gives way to a send, never to a
-/// `noSend`.
+/// gain this row's, and its word, bytes and clock stay while another row of
+/// the txid needs them ([`request_need_on`]), or once it is `completed`. A
+/// word that asks nothing (`nosend`, or an ended one) gives way to a send,
+/// and to a `noSend` only beside rows that are kept from sending too.
 async fn create_or_update_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -477,9 +478,13 @@ async fn create_or_update_proven_tx_req(
         word.as_str(),
         "nosend" | "invalid" | "doubleSpend" | "failed"
     );
+    let need = request_need_on(&mut *conn, txid, Beside::Row(transaction_id)).await?;
     let stands = word == "completed"
-        || (other_live_rows_on(&mut *conn, txid, transaction_id).await?
-            && (status == proven_tx_req_status::NOSEND || !asks_nothing));
+        || match need {
+            RequestNeed::Nothing => false,
+            RequestNeed::Kept => !asks_nothing,
+            RequestNeed::Asked => status == proven_tx_req_status::NOSEND || !asks_nothing,
+        };
     if stands {
         sqlx::query(
             "UPDATE proven_tx_reqs SET notify = ?, input_beef = COALESCE(input_beef, ?) WHERE proven_tx_req_id = ?",
@@ -527,26 +532,24 @@ async fn find_proven_tx_req_by_txid(
     }
 }
 
-/// A request queued for the post, `unsent`. One already on its way for a
-/// live row of another user is left to that send.
+/// `txid`'s request queued for the post, `unsent`. One already on its way
+/// that another user's transaction needs is left to that send.
 async fn queue_request(
     conn: &mut SqliteConnection,
-    proven_tx_req_id: i64,
+    txid: &str,
     user_id: i64,
     batch: Option<&str>,
 ) -> Result<()> {
-    sqlx::query(concat!(
+    if waits_for_another_on(&mut *conn, txid, user_id).await? {
+        return Ok(());
+    }
+    sqlx::query(
         "UPDATE proven_tx_reqs SET status = 'unsent', batch = COALESCE(?, batch), \
-         attempts = attempts + 1, updated_at = ? \
-         WHERE proven_tx_req_id = ? AND NOT (status IN ('unsent', 'sending') AND EXISTS ( \
-           SELECT 1 FROM transactions t WHERE t.txid = proven_tx_reqs.txid AND t.user_id <> ? AND t.",
-        may_be_taken!(),
-        "))",
-    ))
+         attempts = attempts + 1, updated_at = ? WHERE txid = ?",
+    )
     .bind(batch)
     .bind(Utc::now())
-    .bind(proven_tx_req_id)
-    .bind(user_id)
+    .bind(txid)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -911,10 +914,10 @@ async fn prepare_stored_posts(
     }
     let batch = (posts.len() > 1).then(|| storage.rng.base64(16));
     for post in posts.iter().filter(|post| post.status == "sending") {
-        let request_id = post
-            .request_id
-            .ok_or_else(|| Error::Internal("missing post request".into()))?;
-        queue_request(&mut tx, request_id, user_id, batch.as_deref()).await?;
+        if post.request_id.is_none() {
+            return Err(Error::Internal("missing post request".into()));
+        }
+        queue_request(&mut tx, &post.txid, user_id, batch.as_deref()).await?;
         sqlx::query("UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND user_id = ?")
             .bind(Utc::now()).bind(post.transaction_id).bind(user_id).execute(&mut *tx).await?;
     }
@@ -1423,7 +1426,7 @@ async fn queue_sends(
         }
         let req = find_proven_tx_req_by_txid(&mut *tx, txid).await?;
 
-        if let Some((req_id, current_status)) = req {
+        if let Some((_, current_status)) = req {
             // A request already posted: this caller's rows follow it. The
             // monitor completes them beside a proof.
             let already_sent = matches!(
@@ -1437,7 +1440,7 @@ async fn queue_sends(
                 // `unproven`: the wallet's own post records its outcome
                 // after it, and the send-waiting task retries one that never
                 // does.
-                queue_request(&mut *tx, req_id, user_id, batch.as_deref()).await?;
+                queue_request(&mut *tx, txid, user_id, batch.as_deref()).await?;
                 TransactionStatus::Sending
             };
             update_transaction_status_by_txid(&mut *tx, txid, user_id, word.as_str()).await?;
@@ -1616,7 +1619,7 @@ fn outcome_by_words(
 /// `user_id` is the caller: that user's rows of `txid` move and no other
 /// user's, and a txid the caller has no transaction of is `NotFound`
 /// ([`refuse_unheld`]). The proof request the users of the txid share moves
-/// forward only: one another user's live row waits on is `unmined` on a
+/// forward only: one another user's row waits on is `unmined` on a
 /// named instance's take or a status source, and is else left to its send.
 ///
 /// Behavior varies by `BroadcastOutcome`:
