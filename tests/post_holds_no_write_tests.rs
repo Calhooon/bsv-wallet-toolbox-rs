@@ -13,6 +13,11 @@
 //! under `STORE_BUSY_CEILING_MS`), and the door's answer and rows read as
 //! the same road's run with the wrapper disarmed. One in-memory store per
 //! run, a mock broadcaster; nothing touches the network.
+//!
+//! The other side of the post (`a_lock_taken_during_the_post_...`): another
+//! connection takes the file's write lock while the post is out and keeps
+//! it past the call. What the door writes after its post (its note, its
+//! hint) then finds the store busy; the call's answer does not change.
 
 #![cfg(feature = "sqlite")]
 
@@ -33,7 +38,7 @@ use bsv_rs::wallet::{
 };
 use bsv_wallet_toolbox_rs::monitor::reask_lost_proof;
 use bsv_wallet_toolbox_rs::monitor::tasks::SendWaitingTask;
-use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{
     BlockHeader, BoundSpender, BroadcastStatus, FiatCurrency, GetBeefResult, GetMerklePathResult,
     GetRawTxResult, GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult,
@@ -66,6 +71,14 @@ struct HostState {
     store: OnceLock<StorageSqlx>,
     armed: bool,
     holds: Mutex<Vec<Hold>>,
+    other: tokio::sync::Mutex<Option<OtherWriter>>,
+}
+
+/// Another process's connection on the store's file, and the word it sets
+/// on the posted transaction's request before it takes the write lock.
+struct OtherWriter {
+    connection: ::sqlx::SqliteConnection,
+    word: Option<&'static str>,
 }
 
 impl HostState {
@@ -82,6 +95,29 @@ struct HostServices {
 }
 
 impl HostServices {
+    /// The other connection sets its word and then holds the write lock
+    /// until the test lets it go.
+    async fn lock_during_post(&self, txids: &[String]) {
+        let mut other = self.state.other.lock().await;
+        let Some(OtherWriter { connection, word }) = other.as_mut() else {
+            return;
+        };
+        if let Some(word) = word {
+            for txid in txids {
+                ::sqlx::query("UPDATE proven_tx_reqs SET status = ? WHERE txid = ?")
+                    .bind(*word)
+                    .bind(txid)
+                    .execute(&mut *connection)
+                    .await
+                    .unwrap();
+            }
+        }
+        ::sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+
     async fn write_before_post(&self, txids: &[String]) {
         let Some(store) = self.state.store.get().filter(|_| self.state.armed) else {
             return;
@@ -135,6 +171,7 @@ impl WalletServices for HostServices {
     }
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
         self.write_before_post(txids).await;
+        self.lock_during_post(txids).await;
         self.inner.post_beef(beef, txids).await
     }
     async fn get_utxo_status(
@@ -218,6 +255,15 @@ async fn scene(armed: bool, mock: MockWalletServices) -> Scene {
 
 async fn scene_of(armed: bool, mock: MockWalletServices, root: PrivateKey) -> Scene {
     let store = StorageSqlx::in_memory().await.unwrap();
+    scene_on(store, armed, mock, root).await
+}
+
+async fn scene_on(
+    store: StorageSqlx,
+    armed: bool,
+    mock: MockWalletServices,
+    root: PrivateKey,
+) -> Scene {
     store.migrate("post-holds-no-write", SIK).await.unwrap();
     store.make_available().await.unwrap();
     ::sqlx::query("CREATE TABLE host_posts (id INTEGER PRIMARY KEY, txids TEXT NOT NULL)")
@@ -228,6 +274,7 @@ async fn scene_of(armed: bool, mock: MockWalletServices, root: PrivateKey) -> Sc
         store: OnceLock::new(),
         armed,
         holds: Mutex::new(Vec::new()),
+        other: tokio::sync::Mutex::new(None),
     });
     // The host's handle: a clone of the one store, never a second open.
     host.store.set(store.clone()).ok().unwrap();
@@ -551,4 +598,99 @@ async fn lost_proof_announce_holds_no_write() {
 fn the_bound_is_a_tenth_of_the_store_busy_ceiling() {
     assert_eq!(STORE_BUSY_CEILING_MS, 5000);
     assert_eq!(NO_WAIT, Duration::from_millis(500));
+}
+
+/// The writer's wait the cells below give the store.
+const WRITER_WAIT: Duration = Duration::from_millis(300);
+
+/// One call of a door whose post nobody takes, on a store in a file: its
+/// answer, how long it took and the request's status after it. `lock` is
+/// whether another connection holds the write lock from the post on, and
+/// `word` what it sets on the request before.
+async fn untaken_post(
+    internalize: bool,
+    lock: bool,
+    word: Option<&'static str>,
+) -> (String, Duration, String) {
+    use ::sqlx::ConnectOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet.db");
+    let store = StorageSqlx::open(&path.to_string_lossy()).await.unwrap();
+    let mock = MockWalletServices::builder()
+        .post_beef_response(MockResponse::Error(
+            MockErrorKind::ServiceError,
+            "no answer".to_string(),
+        ))
+        .build();
+    let root = PrivateKey::random();
+    let s = scene_on(store, false, mock, root.clone()).await;
+    ::sqlx::query(::sqlx::AssertSqlSafe(format!(
+        "PRAGMA busy_timeout = {}",
+        WRITER_WAIT.as_millis()
+    )))
+    .execute(s.store.writer())
+    .await
+    .unwrap();
+    if lock {
+        let connection = ::sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await
+            .unwrap();
+        *s.host.other.lock().await = Some(OtherWriter { connection, word });
+    }
+
+    let started = Instant::now();
+    let answer = if internalize {
+        let sender = PrivateKey::random().public_key();
+        let key = common::derived_key(&root, &sender, "cHJl", "c3Vm");
+        let (beef, _) =
+            common::beef_paying(LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap());
+        let args = common::args(beef, common::payment(&sender, "cHJl", "c3Vm"));
+        common::read_answer(s.wallet.internalize_action(args, Some(ORIGIN)).await)
+    } else {
+        match s
+            .wallet
+            .create_action(pay(true, false, false), Some(ORIGIN))
+            .await
+        {
+            Ok(made) => format!(
+                "txid {} sendWith [{}]",
+                made.txid.is_some(),
+                send_words(made.send_with_results)
+            ),
+            Err(e) => format!("error {e:?}"),
+        }
+    };
+    let took = started.elapsed();
+    if let Some(mut other) = s.host.other.lock().await.take() {
+        ::sqlx::query("ROLLBACK")
+            .execute(&mut other.connection)
+            .await
+            .expect("the lock was held to the end of the call");
+    }
+    let (status,): (String,) = ::sqlx::query_as("SELECT status FROM proven_tx_reqs")
+        .fetch_one(s.store.pool())
+        .await
+        .unwrap();
+    (answer, took, status)
+}
+
+/// Another connection holds the write lock when `internalizeAction` comes
+/// to its door note and `createAction` to its hint: the call answers what
+/// it answers on a free store, never busy. With the request as the door
+/// left it, and with a word (`unmined`) the other connection set on it.
+#[tokio::test]
+async fn a_lock_taken_during_the_post_leaves_the_calls_answer() {
+    for (door, internalize) in [("internalizeAction", true), ("createAction", false)] {
+        let (free, took, status) = untaken_post(internalize, false, None).await;
+        eprintln!("{door}, free store: {free} in {took:?}, request {status}");
+        assert_eq!(status, "unsent", "{door}");
+        for word in [None, Some("unmined")] {
+            let (answer, took, status) = untaken_post(internalize, true, word).await;
+            eprintln!("{door}, lock held, word {word:?}: {answer} in {took:?}, request {status}");
+            assert_eq!(answer, free, "{door}, {word:?}");
+            assert_eq!(status, word.unwrap_or("unsent"), "{door}, {word:?}");
+        }
+    }
 }
