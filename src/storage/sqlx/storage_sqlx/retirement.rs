@@ -125,7 +125,7 @@ impl StorageSqlx {
         match basis {
             RetireBasis::Undelivered => {
                 match self
-                    .promote_if_alive(services, txid, TakeRows::Held, now)
+                    .promote_if_alive(services, txid, TakeRows::Held)
                     .await?
                 {
                     AliveCheck::Alive => return Ok(RetireOutcome::Alive),
@@ -302,7 +302,6 @@ impl StorageSqlx {
         services: &dyn WalletServices,
         txid: &str,
         rows: TakeRows,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<AliveCheck> {
         let answer = super::process_action::reconcile_tx_status_via_services(services, txid).await;
         if answer != AliveCheck::Alive {
@@ -318,7 +317,6 @@ impl StorageSqlx {
                     crate::services::broadcast_memory::BROADCAST_STATUS_SEEN,
                 )],
                 rows,
-                now,
             )
             .await?;
         Ok(if applied {
@@ -340,11 +338,9 @@ impl StorageSqlx {
         txid: &str,
         providers: &[&str],
         word: &str,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool> {
         let takers: Vec<(&str, &str)> = providers.iter().map(|p| (*p, word)).collect();
-        self.apply_take(txid, &takers, TakeRows::HeldAndOpen, now)
-            .await
+        self.apply_take(txid, &takers, TakeRows::HeldAndOpen).await
     }
 
     /// The competitor lookup, then the one write that applies a take.
@@ -353,10 +349,11 @@ impl StorageSqlx {
         txid: &str,
         takers: &[(&str, &str)],
         rows: TakeRows,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool> {
         let check = self.competitor_check(txid, None).await?;
         let mut tx = self.write_tx().await?;
+        // The time of this write, not of the pass that asks for it.
+        let now = chrono::Utc::now();
         let applied =
             super::super::competitor_proof::apply_take_on(&mut tx, &check, takers, rows, now)
                 .await?;

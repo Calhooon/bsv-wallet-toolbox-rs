@@ -413,7 +413,7 @@ impl StorageSqlx {
 
         // Check 3, the pass over held proofs: a word beside a proof row moves
         // only on a proof this store has checked (`review_proofs`).
-        let proofs = self.review_held_proofs(now, &mut log).await?;
+        let proofs = self.review_held_proofs(&mut log).await?;
         if proofs.invalid_stood > 0 {
             let _ = writeln!(
                 log,

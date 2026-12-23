@@ -125,12 +125,7 @@ impl StorageSqlx {
     /// tries the recorded outputs after its recoveries
     /// (`return_closed_coins`).
     /// Shared by the Phase A canary and Phase B explicit-'unfail' requests.
-    async fn recover_false_failed_req(
-        &self,
-        req_id: i64,
-        txid: &str,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<()> {
+    async fn recover_false_failed_req(&self, req_id: i64, txid: &str) -> Result<()> {
         // The chain evidence that recovered it, through the one write that
         // applies a take (`competitor_proof::apply_take_on`, the rows rule
         // that lifts `failed`; 'completed' rows never move backward), the
@@ -138,6 +133,8 @@ impl StorageSqlx {
         // competitor's checked proof stands.
         let check = self.competitor_check(txid, None).await?;
         let mut tx = self.write_tx().await?;
+        // The time of this write, not of the pass.
+        let now = chrono::Utc::now();
         let applied = super::super::competitor_proof::apply_take_on(
             &mut tx,
             &check,
@@ -250,17 +247,11 @@ impl StorageSqlx {
                 .await
             {
                 UtxoVerdict::UnspentHint => {
-                    match self
-                        .open_if_unspent_here(&output, Some(*event_id), now)
-                        .await?
-                    {
+                    match self.open_if_unspent_here(&output, Some(*event_id)).await? {
                         // The record went in the opening's write.
                         Opening::Opened | Opening::NotClosed => {}
                         Opening::Held(held) => {
                             self.keep_withheld(*event_id, &output, &held, now).await?
-                        }
-                        Opening::StoreMoved => {
-                            renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?
                         }
                     }
                 }
@@ -441,7 +432,7 @@ impl StorageSqlx {
             };
             match evidence {
                 Some(evidence) => {
-                    self.recover_false_failed_req(req_id, &txid, now).await?;
+                    self.recover_false_failed_req(req_id, &txid).await?;
                     tracing::warn!(
                         "un_fail canary: false-failed tx is on network ({}) — recovered txid={}",
                         evidence,
@@ -473,7 +464,7 @@ impl StorageSqlx {
             // Check if transaction has a merkle path on-chain
             match services.get_merkle_path(&req.txid, false).await {
                 Ok(result) if result.merkle_path.is_some() => {
-                    self.recover_false_failed_req(req.proven_tx_req_id, &req.txid, now)
+                    self.recover_false_failed_req(req.proven_tx_req_id, &req.txid)
                         .await?;
                 }
                 Ok(_) => {

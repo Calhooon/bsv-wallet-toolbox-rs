@@ -449,7 +449,7 @@ impl StorageSqlx {
                         // Nothing raised while a competitor's checked proof
                         // stands: the result stays `sending`.
                         let applied = self
-                            .promote_taken(&req.txid, &takers, BROADCAST_STATUS_ACCEPTED, now)
+                            .promote_taken(&req.txid, &takers, BROADCAST_STATUS_ACCEPTED)
                             .await?;
 
                         send_with_results
@@ -504,7 +504,6 @@ impl StorageSqlx {
                                         &req.txid,
                                         &[BROADCAST_PROVIDER_CHAIN],
                                         BROADCAST_STATUS_SEEN,
-                                        now,
                                     )
                                     .await?;
                                 tracing::info!(
@@ -566,7 +565,7 @@ impl StorageSqlx {
                             // their word. Until 0.7.4 this took the release
                             // rule to `failed`.
                             if self
-                                .promote_if_alive(&*services, &req.txid, TakeRows::HeldAndOpen, now)
+                                .promote_if_alive(&*services, &req.txid, TakeRows::HeldAndOpen)
                                 .await?
                                 .is_alive()
                             {

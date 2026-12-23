@@ -334,7 +334,6 @@ impl StorageSqlx {
         };
         let due = self.locked_inputs_due(limit.max(1)).await?;
         report.due = due.len();
-        let now = Utc::now();
 
         for (index, row) in due.iter().enumerate() {
             let source_txid = row.source_txid.clone().unwrap_or_default();
@@ -396,7 +395,7 @@ impl StorageSqlx {
             };
             let returns = verdict.is_unspent_hint()
                 && if execute {
-                    self.open_if_unspent_here(&output, None, now).await? == Opening::Opened
+                    self.open_if_unspent_here(&output, None).await? == Opening::Opened
                 } else {
                     self.stored_spenders_of(&output).await?.none_held()
                 };

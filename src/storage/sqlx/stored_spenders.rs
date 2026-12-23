@@ -252,13 +252,12 @@ pub(crate) enum Opening {
     /// Set spendable, no spender on its row.
     Opened,
     /// Left as it is: it is spendable, its row records another spender than
-    /// the caller read, it is gone, or its transaction is `failed`.
+    /// the caller read or one not `failed`, it is gone, or its transaction is
+    /// `failed`.
     NotClosed,
     /// Left closed: the store holds a spender, or an unread row that could
     /// hide one.
     Held(StoredSpenders),
-    /// Left closed: the store's transactions moved under the search twice.
-    StoreMoved,
 }
 
 impl StorageSqlx {
@@ -275,68 +274,57 @@ impl StorageSqlx {
     /// unfail task's withheld outputs, the locked inputs' re-check): set
     /// spendable only when no transaction this store holds that is not
     /// failed spends it, by its bytes or as a recorded spender, with none
-    /// unread. The search runs on a reader, outside the writer; inside one
-    /// `BEGIN IMMEDIATE` the row is read again (still not spendable, the
-    /// spender still the one the caller read, its own transaction not
-    /// `failed` while the provider was asked) and the store's transactions
-    /// must be as the search read them (the highest id and the newest
-    /// stamp), else the search runs once more and, moved again, the output
-    /// is left closed: a coin withheld, never a coin offered on a guess. The
-    /// withheld record `event_id`, where one is given, goes in the same
-    /// write.
+    /// unread. All of it is read inside the one `BEGIN IMMEDIATE` that opens
+    /// the output, so no other write comes between the reading and the
+    /// opening: the row still not spendable, its spender still the one the
+    /// caller read and none or `failed`, its own transaction not `failed`.
+    /// The withheld
+    /// record `event_id`, where one is given, goes in the same write. The
+    /// search holds the writer for the time it takes to scan the bytes of
+    /// the transactions not failed.
     pub(crate) async fn open_if_unspent_here(
         &self,
         output: &ClosedOutput<'_>,
         event_id: Option<i64>,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Opening> {
-        for _ in 0..2 {
-            let before = mark_of(&mut *self.pool().acquire().await?).await?;
-            let held = self.stored_spenders_of(output).await?;
-            if !held.none_held() {
-                tracing::info!(
-                    "output {}:{} is spent by {:?} this store holds ({} unread), left unspendable",
-                    output.txid,
-                    output.vout,
-                    held.spenders,
-                    held.unreadable
-                );
-                return Ok(Opening::Held(held));
-            }
-            let mut w = self.write_tx().await?;
-            if mark_of(&mut w).await? != before {
-                drop(w);
-                continue;
-            }
-            let opened = sqlx::query(
-                "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? \
-                 WHERE output_id = ? AND spendable = 0 AND spent_by IS ? \
-                   AND transaction_id IN \
-                       (SELECT transaction_id FROM transactions WHERE status <> 'failed')",
-            )
-            .bind(now)
-            .bind(output.output_id)
-            .bind(output.spent_by)
-            .execute(&mut *w)
-            .await?
-            .rows_affected()
-                == 1;
-            if let Some(event_id) = event_id {
-                drop_withheld(&mut w, event_id).await?;
-            }
-            super::storage_sqlx::commit(w).await?;
-            return Ok(if opened {
-                Opening::Opened
-            } else {
-                Opening::NotClosed
-            });
+        let mut w = self.write_tx().await?;
+        let held =
+            stored_spenders_of_output(&mut w, output.output_id, output.txid, output.vout).await?;
+        if !held.none_held() {
+            w.rollback().await?;
+            tracing::info!(
+                "output {}:{} is spent by {:?} this store holds ({} unread), left unspendable",
+                output.txid,
+                output.vout,
+                held.spenders,
+                held.unreadable
+            );
+            return Ok(Opening::Held(held));
         }
-        tracing::warn!(
-            "output {}:{}: the store's transactions moved under the search twice, left unspendable",
-            output.txid,
-            output.vout
-        );
-        Ok(Opening::StoreMoved)
+        let opened = sqlx::query(
+            "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ?1 \
+             WHERE output_id = ?2 AND spendable = 0 AND spent_by IS ?3 \
+               AND (spent_by IS NULL OR spent_by IN \
+                   (SELECT transaction_id FROM transactions WHERE status = 'failed')) \
+               AND transaction_id IN \
+                   (SELECT transaction_id FROM transactions WHERE status <> 'failed')",
+        )
+        .bind(chrono::Utc::now())
+        .bind(output.output_id)
+        .bind(output.spent_by)
+        .execute(&mut *w)
+        .await?
+        .rows_affected()
+            == 1;
+        if let Some(event_id) = event_id {
+            drop_withheld(&mut w, event_id).await?;
+        }
+        super::storage_sqlx::commit(w).await?;
+        Ok(if opened {
+            Opening::Opened
+        } else {
+            Opening::NotClosed
+        })
     }
 
     /// Records on `output`'s row, still as the caller read it, the
@@ -452,7 +440,8 @@ pub(crate) async fn withheld_to_try(pool: &sqlx::SqlitePool) -> Result<Vec<(i64,
     .await?)
 }
 
-/// The migration of the index [`mark_of`] seeks, by the stable line's name.
+/// The migration of an index on `transactions(updated_at)`, by the stable
+/// line's name: no read of this line seeks it, a store of either line holds it.
 pub(crate) const MIGRATION_007_TRANSACTIONS_UPDATED_AT_NAME: &str = "007_transactions_updated_at";
 /// Its one statement: an index, `IF NOT EXISTS`.
 pub(crate) const MIGRATION_007_TRANSACTIONS_UPDATED_AT_SQL: &str =
@@ -466,17 +455,6 @@ pub(crate) async fn ensure_updated_at_index(pool: &sqlx::SqlitePool) -> Result<(
         MIGRATION_007_TRANSACTIONS_UPDATED_AT_SQL,
     )
     .await
-}
-
-/// [`mark_of`]'s read.
-const MARK: &str = "SELECT COALESCE((SELECT MAX(transaction_id) FROM transactions), 0), \
-     COALESCE(CAST((SELECT MAX(updated_at) FROM transactions) AS TEXT), '')";
-
-/// The store's transactions as a search read them: the highest id and the
-/// newest stamp, each read by a seek (the primary key; migration 007's
-/// `idx_transactions_updated_at`), so the read does not grow with the store.
-pub(crate) async fn mark_of(conn: &mut SqliteConnection) -> Result<(i64, String)> {
-    Ok(sqlx::query_as(MARK).fetch_one(&mut *conn).await?)
 }
 
 #[cfg(test)]

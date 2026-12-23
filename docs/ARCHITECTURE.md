@@ -714,6 +714,7 @@ task once for a one-shot process.
 | compaction attaches no unchecked proof without a tracker answer | `tracker.md section 2` | `compaction_attaches_no_unchecked_proof_without_a_tracker_answer` |
 | adoption is bounded per pass and drains | (no charter) | `adoption_is_bounded_per_pass_and_drains` (`--test monitor_tests`) |
 | a kept locked input is re-checked and restored on a later pass | `wallet.md section 4` (a stranger's spend on a cadence) | `a_kept_locked_input_is_rechecked_and_restored_on_a_later_pass` (`--test poisoned_chain_tests`) |
+| an opening that waited behind a recovery reads the store in its own write and opens nothing a live transaction spends | (no charter; #927) | `an_opening_behind_a_recovery_with_an_older_stamp_opens_nothing` (`--test unfail_reopen_spender_tests`) |
 | a Monitor pass returns an input a failed action holds | `wallet.md section 4` (a stranger's spend on a cadence) | `a_monitor_pass_returns_an_input_a_failed_action_holds` (`--test unfail_reopen_spender_tests`) |
 | an outside input the chain cannot vouch for stays locked | `wallet.md section 2` (the lock moves only on evidence) | `an_outside_input_the_chain_cannot_vouch_for_stays_locked` (`--test poisoned_chain_tests`) |
 | `sync_when_idle` runs only when idle | (no charter) | `test_sync_when_idle_skips_when_active` |
