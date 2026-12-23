@@ -64,7 +64,7 @@ pub(in crate::storage::sqlx) async fn stored_bump_refuted(
     )
 }
 
-/// Ask first for the proofs an earlier walk's time did not reach, the longest
+/// Ask first for the proofs an earlier walk's asks did not reach, the longest
 /// waiting first. A proof found is stored, and the walk reads it when it comes
 /// to its transaction.
 async fn ask_for_the_waiting(
@@ -205,14 +205,12 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
         // We hold the ancestor but not its proof. Ask the chain for the merkle
         // path once and record it: a BUMP terminates the walk here instead of
         // dragging this ancestor's whole unproven history into the BEEF. Not
-        // again within the interval, and never past the walk's deadline.
+        // again within the interval, and never past the walk's deadline or
+        // its budget: one they leave out waits for the next interval.
         // `conn` stays held across the ask: a reader connection in every
         // caller that passes `storage`, never the writer.
         if let (Some(data), Some(storage)) = (tx_data_opt.as_mut(), storage) {
-            if data.merkle_path.is_none()
-                && proof_asks.any_left()
-                && storage.proof_asks().due(&txid)
-            {
+            if data.merkle_path.is_none() && storage.proof_asks().due(&txid) {
                 let old_enough = local_record_age_secs(&mut *conn, &txid)
                     .await
                     .map(|age| age >= MIN_AGE_FOR_PROOF_LOOKUP_SECS)
