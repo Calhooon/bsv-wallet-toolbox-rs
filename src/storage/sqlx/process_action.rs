@@ -34,7 +34,6 @@ use crate::services::PostBeefResult;
 use crate::storage::broadcast::classify_broadcast_results;
 use crate::storage::broadcast::BroadcastOutcome;
 use crate::storage::traits::StorageCreateTransactionInput;
-use crate::txid_text::BeefText;
 use bsv_rs::transaction::{Beef, BeefTx, ScriptOffset, ScriptOffsets, Transaction};
 use std::collections::HashSet;
 
@@ -451,6 +450,67 @@ async fn queue_request(
     Ok(())
 }
 
+/// The caller's coin at an outpoint an action names or holds.
+struct CallersCoin {
+    output_id: i64,
+    txid: String,
+    vout: u32,
+    satoshis: i64,
+    free: bool,
+    held: bool,
+}
+
+/// The caller's coins that the signed transaction `spends` or that `action`
+/// holds (`spent_by`), in one read keyed by txid: no index leads to a
+/// spender's coins. Every coin an action holds is an output of a transaction
+/// its input BEEF carries (`sources`, that BEEF's txids; `createAction`
+/// stores it whole), so the read grows with the action, not with the store.
+/// With no BEEF that reads, the store's outputs are walked for them.
+async fn coins_of_action(
+    conn: &mut SqliteConnection,
+    action: &TransactionRecord,
+    spends: &[(String, u32)],
+    sources: &HashSet<String>,
+) -> Result<Vec<CallersCoin>> {
+    let walked: Vec<String> = if sources.is_empty() {
+        sqlx::query_scalar(
+            "SELECT t.txid FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+             WHERE o.spent_by = ? AND t.txid IS NOT NULL",
+        )
+        .bind(action.transaction_id)
+        .fetch_all(&mut *conn)
+        .await?
+    } else {
+        Vec::new()
+    };
+    let named = spends.iter().map(|(txid, _)| txid);
+    let txids: HashSet<&String> = named.chain(sources).chain(&walked).collect();
+    let rows = sqlx::query(
+        "SELECT o.output_id, COALESCE(NULLIF(o.txid, ''), t.txid) AS txid, o.vout, \
+                o.satoshis, \
+                o.spendable = 1 AND o.spent_by IS NULL AS free, o.spent_by IS ?2 AS held \
+         FROM json_each(?1) j CROSS JOIN transactions t ON t.txid = j.value \
+         CROSS JOIN outputs o ON o.transaction_id = t.transaction_id \
+         WHERE t.user_id = ?3 AND o.user_id = ?3",
+    )
+    .bind(serde_json::to_string(&txids)?)
+    .bind(action.transaction_id)
+    .bind(action.user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let spends: HashSet<(&str, u32)> = spends.iter().map(|(t, v)| (t.as_str(), *v)).collect();
+    let named = |coin: &CallersCoin| spends.contains(&(coin.txid.as_str(), coin.vout));
+    let coins = rows.iter().map(|row| CallersCoin {
+        output_id: row.get("output_id"),
+        txid: row.get("txid"),
+        vout: row.get("vout"),
+        satoshis: row.get("satoshis"),
+        free: row.get("free"),
+        held: row.get("held"),
+    });
+    Ok(coins.filter(|coin| coin.held || named(coin)).collect())
+}
+
 /// The signed transaction spends the inputs its action recorded when it was
 /// made: those of the `template` in the create step's own write; else every
 /// coin the store holds for the action, and beside them outputs of the
@@ -469,22 +529,22 @@ async fn take_recorded_inputs(
         let tx = Transaction::from_binary(raw_tx)?;
         super::internalize_action::extract_input_outpoints(&tx)
     };
+    let mut sources = HashSet::new();
+    let mut coins = Vec::new();
     let mut held: HashSet<(String, u32)> = match template {
         Some(inputs) => inputs
             .iter()
             .map(|input| (input.source_txid.clone(), input.source_vout))
             .collect(),
-        // No index leads to a spender's coins: read once for a transaction
-        // signed after its create step, never at the create door.
-        None => sqlx::query_as(
-            "SELECT COALESCE(NULLIF(o.txid, ''), t.txid), o.vout FROM outputs o \
-             JOIN transactions t ON t.transaction_id = o.transaction_id WHERE o.spent_by = ?",
-        )
-        .bind(action.transaction_id)
-        .fetch_all(&mut *conn)
-        .await?
-        .into_iter()
-        .collect(),
+        None => {
+            let beef = action.input_beef.as_deref().map(Beef::from_binary);
+            if let Some(Ok(beef)) = beef {
+                sources.extend(beef.txs().iter().map(BeefTx::id));
+            }
+            coins = coins_of_action(&mut *conn, action, &spends, &sources).await?;
+            let held = coins.iter().filter(|coin| coin.held);
+            held.map(|coin| (coin.txid.clone(), coin.vout)).collect()
+        }
     };
     let mut others = Vec::new();
     for spend in spends {
@@ -500,66 +560,51 @@ async fn take_recorded_inputs(
     if let (Some(_), Some((txid, vout))) = (template, others.first()) {
         return Err(not_its_actions(txid, *vout));
     }
-    if others.is_empty() {
-        return Ok(());
-    }
-    let beef = action.input_beef.as_deref().map(Beef::from_binary);
-    let beef = beef.transpose()?;
     for (txid, vout) in &others {
-        let source = beef.as_ref().and_then(|beef| beef.find_txid_text(txid));
-        if source.is_none() || !take_free_coin(&mut *conn, action, txid, *vout).await? {
+        // None of them: an outside input.
+        let own = coins.iter().filter(|c| c.txid == *txid && c.vout == *vout);
+        let own: Vec<_> = own.collect();
+        if !sources.contains(txid) || !take_free_coin(&mut *conn, action, &own).await? {
             return Err(not_its_actions(txid, *vout));
         }
     }
     Ok(())
 }
 
-/// The caller's coin at `txid:vout`, which `action` spends and did not
-/// reserve, made the action's: closed with the action its spender, its value
-/// out of the action's amount, so that the amount is what was signed. `false`,
-/// nothing written, for one that is not free: not spendable, or spent by a
-/// transaction of the caller's, on record or by its bytes. An outpoint that
-/// is no coin of the caller's is an outside input.
+/// The caller's coin that `action` spends and did not reserve, its `rows`
+/// all of one outpoint, made the action's: closed with the action its
+/// spender, its value out of the action's amount. `false`, nothing written,
+/// for one that is not free: not spendable, or spent by a transaction of the
+/// caller's, on record or by the bytes of a pending one.
 async fn take_free_coin(
     conn: &mut SqliteConnection,
     action: &TransactionRecord,
-    txid: &str,
-    vout: u32,
+    rows: &[&CallersCoin],
 ) -> Result<bool> {
-    let coins: Vec<(i64, i64, bool)> = sqlx::query_as(
-        "SELECT o.output_id, o.satoshis, o.spendable = 1 AND o.spent_by IS NULL \
-         FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
-         WHERE o.user_id = ? AND COALESCE(NULLIF(o.txid, ''), t.txid) = ? AND o.vout = ?",
-    )
-    .bind(action.user_id)
-    .bind(txid)
-    .bind(vout)
-    .fetch_all(&mut *conn)
-    .await?;
-    if coins.is_empty() {
+    let Some(coin) = rows.first() else {
         return Ok(true);
-    }
-    let outpoint = (txid.to_string(), vout);
+    };
+    let outpoint = (coin.txid.clone(), coin.vout);
     let spender = (action.user_id, action.transaction_id);
-    if coins.iter().any(|(.., free)| !free)
+    if rows.iter().any(|coin| !coin.free)
         || super::stored_spenders::another_spends(&mut *conn, spender, &outpoint).await?
     {
         return Ok(false);
     }
     let now = Utc::now();
-    for (output_id, satoshis, _) in coins {
+    for coin in rows {
         sqlx::query(
             "UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ? WHERE output_id = ?",
         )
         .bind(action.transaction_id)
         .bind(now)
-        .bind(output_id)
+        .bind(coin.output_id)
         .execute(&mut *conn)
         .await?;
         sqlx::query(
             "UPDATE transactions SET satoshis = satoshis - ?, updated_at = ? WHERE transaction_id = ?",
         )
-        .bind(satoshis)
+        .bind(coin.satoshis)
         .bind(now)
         .bind(action.transaction_id)
         .execute(&mut *conn)

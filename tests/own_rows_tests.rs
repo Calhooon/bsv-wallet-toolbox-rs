@@ -266,11 +266,23 @@ async fn the_monitors_status_review_counts_the_stores_rows() {
 // --- processAction ---------------------------------------------------------
 
 /// The signed transaction spends the coins the action holds: one that
-/// leaves a held coin out, or spends another, is refused and writes nothing.
+/// leaves a held coin out, or spends another, is refused and writes nothing,
+/// also where the action's stored input BEEF does not read.
 #[tokio::test]
 async fn a_signed_transaction_spends_the_coins_its_action_holds() {
+    for readable in [true, false] {
+        signed_with_the_held_coins(readable).await;
+    }
+}
+
+async fn signed_with_the_held_coins(readable: bool) {
     let f = Fixture::new().await;
     let (made, right, id) = f.action_of_a().await;
+    if !readable {
+        let sql = "UPDATE transactions SET input_beef = X'000100' WHERE transaction_id = ?";
+        let cut = ::sqlx::query(sql).bind(id).execute(f.store.writer()).await;
+        assert_eq!(cut.unwrap().rows_affected(), 1);
+    }
     let outputs: Vec<_> = Transaction::from_binary(&right.1)
         .unwrap()
         .outputs()
