@@ -3,7 +3,7 @@
 //! This module provides the `WalletSigner` struct for signing transaction inputs
 //! using derived keys from the wallet's ProtoWallet.
 
-use bsv_rs::primitives::{from_var_int, hash160, sha256d, to_var_int, PrivateKey};
+use bsv_rs::primitives::{hash160, sha256d, to_var_int, PrivateKey, Reader};
 use bsv_rs::wallet::{Counterparty, KeyDeriverApi, ProtoWallet};
 use serde::{Deserialize, Serialize};
 
@@ -111,7 +111,8 @@ impl WalletSigner {
         inputs: &[SignerInput],
         proto_wallet: &ProtoWallet,
     ) -> Result<Vec<u8>> {
-        // Parse the unsigned transaction
+        // Read whole here: with no input to sign, nothing below reads it.
+        parse_transaction(unsigned_tx)?;
         let mut tx_data = unsigned_tx.to_vec();
 
         // For each input that has derivation info, we need to sign it
@@ -171,7 +172,7 @@ impl WalletSigner {
 
             // Create the sighash for this input
             // This depends on the script type (P2PKH, P2PK, etc.)
-            let sighash = compute_sighash(&tx_data, vin as u32, locking_script, input.satoshis)?;
+            let sighash = compute_sighash(&tx_data, vin, locking_script, input.satoshis)?;
 
             // Sign the sighash
             let signature = signing_key
@@ -191,14 +192,14 @@ impl WalletSigner {
                 build_unlocking_script(locking_script, &signature.to_der(), &pubkey_compressed)?;
 
             // Insert the unlocking script into the transaction
-            tx_data = insert_unlocking_script(&tx_data, vin as u32, &unlocking_script)?;
+            tx_data = insert_unlocking_script(&tx_data, vin, &unlocking_script)?;
         }
 
         // Inject user-provided unlocking scripts for external inputs
         // (these were skipped in the loop above)
         for (vin, input) in inputs.iter().enumerate() {
             if let Some(ref script) = input.unlocking_script {
-                tx_data = insert_unlocking_script(&tx_data, vin as u32, script)?;
+                tx_data = insert_unlocking_script(&tx_data, vin, script)?;
             }
         }
 
@@ -263,7 +264,12 @@ impl WalletSigner {
             .derive_private_key(&brc29_protocol, &key_id, &counterparty)
             .map_err(|e| Error::TransactionError(format!("Key derivation failed: {}", e)))?;
 
-        let sighash = compute_sighash(tx_data, input_index, locking_script, input.satoshis)?;
+        let sighash = compute_sighash(
+            tx_data,
+            input_index as usize,
+            locking_script,
+            input.satoshis,
+        )?;
 
         let signature = signing_key
             .sign(&sighash)
@@ -332,6 +338,8 @@ impl WalletSigner {
         // Full implementation would derive keys per template and sign inputs
         tracing::debug!("Applying {} unlocking script templates", templates.len());
 
+        // Read whole here: with no template, nothing below reads it.
+        parse_transaction(raw_tx)?;
         let mut tx_data = raw_tx.clone();
 
         for (input_index, template) in templates {
@@ -381,12 +389,8 @@ impl WalletSigner {
                 }
             };
 
-            let sighash = compute_sighash(
-                &tx_data,
-                *input_index as u32,
-                &locking_script,
-                template.satoshis,
-            )?;
+            let sighash =
+                compute_sighash(&tx_data, *input_index, &locking_script, template.satoshis)?;
 
             let signature = signing_key
                 .sign(&sighash)
@@ -395,7 +399,7 @@ impl WalletSigner {
             let unlocking_script =
                 build_unlocking_script(&locking_script, &signature.to_der(), &pubkey_bytes)?;
 
-            tx_data = insert_unlocking_script(&tx_data, *input_index as u32, &unlocking_script)?;
+            tx_data = insert_unlocking_script(&tx_data, *input_index, &unlocking_script)?;
         }
 
         Ok(tx_data)
@@ -427,12 +431,12 @@ fn stored_counterparty(sender_identity_key: Option<&str>) -> Result<Counterparty
 /// which BSV uses for all transactions.
 fn compute_sighash(
     tx_data: &[u8],
-    input_index: u32,
+    input_index: usize,
     locking_script: &[u8],
     satoshis: u64,
 ) -> Result<[u8; 32]> {
     // Parse transaction to get components
-    let (version, inputs, outputs, locktime) = parse_transaction(tx_data)?;
+    let (version, mut inputs, outputs, locktime) = parse_transaction(tx_data)?;
 
     // Compute hashPrevouts (double SHA256 of all outpoints)
     let mut prevouts_data = Vec::new();
@@ -471,7 +475,7 @@ fn compute_sighash(
     preimage.extend_from_slice(&hash_sequence);
 
     // outpoint (this input's txid and vout)
-    let input = &inputs[input_index as usize];
+    let input = input_at(&mut inputs, input_index)?;
     preimage.extend_from_slice(&input.txid);
     preimage.extend_from_slice(&input.vout.to_le_bytes());
 
@@ -498,141 +502,54 @@ fn compute_sighash(
     Ok(sha256d(&preimage))
 }
 
-/// Parses a transaction into its components.
+/// Parses exactly one whole transaction into its components; any other bytes
+/// are an `Error::ValidationError`. Every entry of this module that takes a
+/// transaction reads it here. Every count and length is read against the
+/// bytes that are there: nothing is allocated from a count.
 fn parse_transaction(tx_data: &[u8]) -> Result<(u32, Vec<TxInput>, Vec<TxOutput>, u32)> {
-    let mut offset = 0;
-
-    // Version (4 bytes)
-    if tx_data.len() < 4 {
-        return Err(Error::TransactionError("Transaction too short".to_string()));
+    let refused = |why: String| Error::ValidationError(format!("not one whole transaction: {why}"));
+    let mut reader = Reader::new(tx_data);
+    let parts = read_transaction(&mut reader).map_err(|e| refused(e.to_string()))?;
+    match reader.remaining() {
+        0 => Ok(parts),
+        more => Err(refused(format!("{more} bytes follow its lock time"))),
     }
-    let version = u32::from_le_bytes([
-        tx_data[offset],
-        tx_data[offset + 1],
-        tx_data[offset + 2],
-        tx_data[offset + 3],
-    ]);
-    offset += 4;
+}
 
-    // Input count
-    let (input_count, bytes_read) = from_var_int(&tx_data[offset..])?;
-    offset += bytes_read;
+fn read_transaction(
+    reader: &mut Reader<'_>,
+) -> bsv_rs::Result<(u32, Vec<TxInput>, Vec<TxOutput>, u32)> {
+    let version = reader.read_u32_le()?;
 
-    // Inputs
-    let mut inputs = Vec::with_capacity(input_count as usize);
-    for _ in 0..input_count {
-        // txid (32 bytes)
-        if offset + 32 > tx_data.len() {
-            return Err(Error::TransactionError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
+    let mut inputs = Vec::new();
+    for _ in 0..reader.read_var_int()? {
         let mut txid = [0u8; 32];
-        txid.copy_from_slice(&tx_data[offset..offset + 32]);
-        offset += 32;
-
-        // vout (4 bytes)
-        if offset + 4 > tx_data.len() {
-            return Err(Error::TransactionError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let vout = u32::from_le_bytes([
-            tx_data[offset],
-            tx_data[offset + 1],
-            tx_data[offset + 2],
-            tx_data[offset + 3],
-        ]);
-        offset += 4;
-
-        // Script length and script
-        let (script_len, bytes_read) = from_var_int(&tx_data[offset..])?;
-        offset += bytes_read;
-
-        if offset + script_len as usize > tx_data.len() {
-            return Err(Error::TransactionError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let script = tx_data[offset..offset + script_len as usize].to_vec();
-        offset += script_len as usize;
-
-        // Sequence (4 bytes)
-        if offset + 4 > tx_data.len() {
-            return Err(Error::TransactionError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let sequence = u32::from_le_bytes([
-            tx_data[offset],
-            tx_data[offset + 1],
-            tx_data[offset + 2],
-            tx_data[offset + 3],
-        ]);
-        offset += 4;
-
+        txid.copy_from_slice(reader.read_bytes(32)?);
         inputs.push(TxInput {
             txid,
-            vout,
-            script,
-            sequence,
+            vout: reader.read_u32_le()?,
+            script: reader.read_var_bytes()?.to_vec(),
+            sequence: reader.read_u32_le()?,
         });
     }
 
-    // Output count
-    let (output_count, bytes_read) = from_var_int(&tx_data[offset..])?;
-    offset += bytes_read;
-
-    // Outputs
-    let mut outputs = Vec::with_capacity(output_count as usize);
-    for _ in 0..output_count {
-        // Satoshis (8 bytes)
-        if offset + 8 > tx_data.len() {
-            return Err(Error::TransactionError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let satoshis = u64::from_le_bytes([
-            tx_data[offset],
-            tx_data[offset + 1],
-            tx_data[offset + 2],
-            tx_data[offset + 3],
-            tx_data[offset + 4],
-            tx_data[offset + 5],
-            tx_data[offset + 6],
-            tx_data[offset + 7],
-        ]);
-        offset += 8;
-
-        // Script length and script
-        let (script_len, bytes_read) = from_var_int(&tx_data[offset..])?;
-        offset += bytes_read;
-
-        if offset + script_len as usize > tx_data.len() {
-            return Err(Error::TransactionError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let script = tx_data[offset..offset + script_len as usize].to_vec();
-        offset += script_len as usize;
-
-        outputs.push(TxOutput { satoshis, script });
+    let mut outputs = Vec::new();
+    for _ in 0..reader.read_var_int()? {
+        outputs.push(TxOutput {
+            satoshis: reader.read_u64_le()?,
+            script: reader.read_var_bytes()?.to_vec(),
+        });
     }
 
-    // Locktime (4 bytes)
-    if offset + 4 > tx_data.len() {
-        return Err(Error::TransactionError(
-            "Unexpected end of transaction data".to_string(),
-        ));
-    }
-    let locktime = u32::from_le_bytes([
-        tx_data[offset],
-        tx_data[offset + 1],
-        tx_data[offset + 2],
-        tx_data[offset + 3],
-    ]);
+    Ok((version, inputs, outputs, reader.read_u32_le()?))
+}
 
-    Ok((version, inputs, outputs, locktime))
+/// The input at `index`, or an error where the transaction has none there.
+fn input_at(inputs: &mut [TxInput], index: usize) -> Result<&mut TxInput> {
+    let count = inputs.len();
+    inputs.get_mut(index).ok_or_else(|| {
+        Error::ValidationError(format!("input {index} out of range ({count} inputs)"))
+    })
 }
 
 /// Transaction input structure.
@@ -744,97 +661,43 @@ fn build_unlocking_script(
 /// Inserts an unlocking script into a transaction at the specified input index.
 fn insert_unlocking_script(
     tx_data: &[u8],
-    input_index: u32,
+    input_index: usize,
     unlocking_script: &[u8],
 ) -> Result<Vec<u8>> {
-    // Parse the transaction
-    let (version, inputs, outputs, locktime) = parse_transaction(tx_data)?;
-
-    // Rebuild the transaction with the new unlocking script
-    let mut result = Vec::new();
-
-    // Version
-    result.extend_from_slice(&version.to_le_bytes());
-
-    // Input count
-    result.extend_from_slice(&to_var_int(inputs.len() as u64));
-
-    // Inputs
-    for (i, input) in inputs.iter().enumerate() {
-        // txid
-        result.extend_from_slice(&input.txid);
-
-        // vout
-        result.extend_from_slice(&input.vout.to_le_bytes());
-
-        // Script (use new unlocking script for target input)
-        let script = if i == input_index as usize {
-            unlocking_script
-        } else {
-            &input.script
-        };
-
-        // Write varint for script length
-        result.extend_from_slice(&to_var_int(script.len() as u64));
-        result.extend_from_slice(script);
-
-        // Sequence
-        result.extend_from_slice(&input.sequence.to_le_bytes());
-    }
-
-    // Output count
-    result.extend_from_slice(&to_var_int(outputs.len() as u64));
-
-    // Outputs
-    for output in &outputs {
-        // Satoshis
-        result.extend_from_slice(&output.satoshis.to_le_bytes());
-
-        // Script
-        result.extend_from_slice(&to_var_int(output.script.len() as u64));
-        result.extend_from_slice(&output.script);
-    }
-
-    // Locktime
-    result.extend_from_slice(&locktime.to_le_bytes());
-
-    Ok(result)
+    let (version, mut inputs, outputs, locktime) = parse_transaction(tx_data)?;
+    input_at(&mut inputs, input_index)?.script = unlocking_script.to_vec();
+    Ok(serialize(version, &inputs, &outputs, locktime))
 }
 
 /// Rewrite one input's nSequence in serialized transaction bytes (BRC-100
 /// `signAction` spends may carry `sequenceNumber`; covenant spends grind it).
 /// Everything else is copied byte for byte.
 pub fn set_input_sequence(tx_data: &[u8], input_index: u32, sequence: u32) -> Result<Vec<u8>> {
-    let (version, inputs, outputs, locktime) = parse_transaction(tx_data)?;
-    if input_index as usize >= inputs.len() {
-        return Err(Error::ValidationError(format!(
-            "input {input_index} out of range ({} inputs)",
-            inputs.len()
-        )));
-    }
-    let mut result = Vec::with_capacity(tx_data.len());
+    let (version, mut inputs, outputs, locktime) = parse_transaction(tx_data)?;
+    input_at(&mut inputs, input_index as usize)?.sequence = sequence;
+    Ok(serialize(version, &inputs, &outputs, locktime))
+}
+
+/// The transaction's bytes, from its components.
+fn serialize(version: u32, inputs: &[TxInput], outputs: &[TxOutput], locktime: u32) -> Vec<u8> {
+    let mut result = Vec::new();
     result.extend_from_slice(&version.to_le_bytes());
     result.extend_from_slice(&to_var_int(inputs.len() as u64));
-    for (i, input) in inputs.iter().enumerate() {
+    for input in inputs {
         result.extend_from_slice(&input.txid);
         result.extend_from_slice(&input.vout.to_le_bytes());
         result.extend_from_slice(&to_var_int(input.script.len() as u64));
         result.extend_from_slice(&input.script);
-        let seq = if i == input_index as usize {
-            sequence
-        } else {
-            input.sequence
-        };
-        result.extend_from_slice(&seq.to_le_bytes());
+        result.extend_from_slice(&input.sequence.to_le_bytes());
     }
     result.extend_from_slice(&to_var_int(outputs.len() as u64));
-    for output in &outputs {
+    for output in outputs {
         result.extend_from_slice(&output.satoshis.to_le_bytes());
         result.extend_from_slice(&to_var_int(output.script.len() as u64));
         result.extend_from_slice(&output.script);
     }
     result.extend_from_slice(&locktime.to_le_bytes());
-    Ok(result)
+    result
 }
 
 // =============================================================================
@@ -844,6 +707,7 @@ pub fn set_input_sequence(tx_data: &[u8], input_index: u32, sequence: u32) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bsv_rs::primitives::from_var_int;
 
     #[test]
     fn a_stored_sender_names_the_counterparty() {
@@ -869,8 +733,8 @@ mod tests {
     #[test]
     fn test_from_var_int() {
         // Amended (bsv-rs 0.6.0 migration): the local reader is gone; the same
-        // rows now run against `bsv_rs::primitives::from_var_int`, which the
-        // transaction parser above calls. One row is added: 0.6.0 reads the
+        // rows now run against `bsv_rs::primitives::from_var_int`, whose rule
+        // is the one of the `Reader` the transaction parser above uses. One row is added: 0.6.0 reads the
         // node's canonical CompactSize, so 252 in three bytes is refused
         // (bitcoin-sv@6504a3af src/serialize.h:315-340), where the local
         // reader accepted it.
@@ -1098,5 +962,158 @@ mod tests {
             hex::encode(txid),
             "e418f32d280c6e1cc6f62d881a8db88469c3599e0eeb5d2711d6601c55c97a96"
         );
+    }
+
+    /// Version 1, `inputs` empty inputs, one output of 1,000 satoshis.
+    fn unsigned(inputs: u8) -> Vec<u8> {
+        let mut tx = 1u32.to_le_bytes().to_vec();
+        tx.push(inputs);
+        for vout in 0..inputs {
+            tx.extend_from_slice(&[0xab; 32]);
+            tx.extend_from_slice(&u32::from(vout).to_le_bytes());
+            tx.push(0);
+            tx.extend_from_slice(&[0xff; 4]);
+        }
+        tx.push(1);
+        tx.extend_from_slice(&1000u64.to_le_bytes());
+        tx.push(0);
+        tx.extend_from_slice(&[0; 4]);
+        tx
+    }
+
+    /// The wallet's own coin, its script the one its derived key opens.
+    fn own_coin(wallet: &ProtoWallet) -> SignerInput {
+        use bsv_rs::wallet::{Protocol, SecurityLevel};
+        let key = wallet
+            .key_deriver()
+            .derive_private_key(
+                &Protocol::new(SecurityLevel::Counterparty, "3241645161d8"),
+                "prefix suffix",
+                &Counterparty::Self_,
+            )
+            .unwrap();
+        let hash = hash160(&key.public_key().to_compressed());
+        let lock = [&[0x76, 0xa9, 0x14][..], &hash, &[0x88, 0xac]].concat();
+        SignerInput {
+            vin: 0,
+            source_txid: "ab".repeat(32),
+            source_vout: 0,
+            satoshis: 1_000,
+            source_locking_script: Some(lock),
+            unlocking_script: None,
+            derivation_prefix: Some("prefix".to_string()),
+            derivation_suffix: Some("suffix".to_string()),
+            sender_identity_key: None,
+        }
+    }
+
+    #[test]
+    fn sign_input_answers_an_error_for_an_input_the_transaction_does_not_have() {
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_bytes(&[7u8; 32]).unwrap()));
+        let signer = WalletSigner::new(None);
+        let coin = own_coin(&wallet);
+        let tx = unsigned(2);
+        for index in [0, 1] {
+            assert!(!signer
+                .sign_input(&tx, index, &coin, &wallet)
+                .unwrap()
+                .is_empty());
+        }
+        for index in [2, u32::MAX] {
+            match signer.sign_input(&tx, index, &coin, &wallet) {
+                Err(Error::ValidationError(why)) => {
+                    assert_eq!(why, format!("input {index} out of range (2 inputs)"));
+                }
+                other => panic!("input {index}: {other:?}"),
+            }
+        }
+        // A script has nowhere to go in an input that is not there.
+        assert!(insert_unlocking_script(&tx, 2, &[0x51]).is_err());
+    }
+
+    #[test]
+    fn a_count_or_a_length_past_the_bytes_is_an_error() {
+        let most = [0xffu8; 9]; // 2^64-1
+        let wrapping = [&[0xffu8][..], &(u64::MAX - 40).to_le_bytes()].concat();
+        let version = 1u32.to_le_bytes();
+        for (what, tx) in [
+            ("inputs", [&version[..], &most].concat()),
+            (
+                "input script",
+                [&version[..], &[1], &[7; 36], &most].concat(),
+            ),
+            (
+                "input script that wraps",
+                [&version[..], &[1], &[7; 36], &wrapping, &[0; 60]].concat(),
+            ),
+            ("outputs", [&version[..], &[0], &most].concat()),
+            (
+                "output script",
+                [&version[..], &[0], &[1], &[0; 8], &most, &[0; 20]].concat(),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    set_input_sequence(&tx, 0, 1),
+                    Err(Error::ValidationError(_))
+                ),
+                "{what}"
+            );
+        }
+    }
+
+    /// The answer of each entry that is given a transaction's bytes, with an
+    /// input to act on and, where the entry takes a list, with none.
+    fn every_entry(tx: &[u8]) -> Vec<(&'static str, Result<Vec<u8>>)> {
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_bytes(&[7u8; 32]).unwrap()));
+        let signer = WalletSigner::new(None);
+        let coin = own_coin(&wallet);
+        let scripted = SignerInput {
+            unlocking_script: Some(vec![0x51]),
+            ..coin.clone()
+        };
+        let template = signer.create_unlock_template("prefix", "suffix", ScriptType::P2PKH, 1_000);
+        let sign = |inputs: &[SignerInput]| signer.sign_transaction(tx, inputs, &wallet);
+        let apply = |templates: &[(usize, UnlockingScriptTemplate)]| {
+            signer.apply_templates(&mut tx.to_vec(), templates, &wallet)
+        };
+        vec![
+            ("sign_input", signer.sign_input(tx, 0, &coin, &wallet)),
+            ("sign_transaction", sign(std::slice::from_ref(&coin))),
+            ("sign_transaction, a script given", sign(&[scripted])),
+            ("sign_transaction, no inputs", sign(&[])),
+            ("apply_templates", apply(&[(0, template)])),
+            ("apply_templates, no templates", apply(&[])),
+            (
+                "insert_unlocking_script",
+                insert_unlocking_script(tx, 0, &[0x51]),
+            ),
+            ("set_input_sequence", set_input_sequence(tx, 0, 1)),
+        ]
+    }
+
+    #[test]
+    fn every_entry_reads_exactly_one_whole_transaction() {
+        let whole = unsigned(1);
+        for (entry, answer) in every_entry(&whole) {
+            assert!(answer.is_ok(), "{entry}: {answer:?}");
+        }
+        let longer = [&whole[..], &[0]].concat();
+        let twice = [&whole[..], &whole].concat();
+        let shorter = &whole[..whole.len() - 1];
+        let mut wrong = Vec::new();
+        for (what, tx) in [
+            ("one byte more", &longer[..]),
+            ("two transactions", &twice),
+            ("one byte less", shorter),
+            ("no bytes", &[]),
+        ] {
+            for (entry, answer) in every_entry(tx) {
+                if !matches!(answer, Err(Error::ValidationError(_))) {
+                    wrong.push(format!("{what}: {entry}: {:?}", answer.map(|_| "taken")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

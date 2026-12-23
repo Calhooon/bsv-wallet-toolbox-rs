@@ -203,14 +203,12 @@ impl WalletStorageProvider for StorageSqlx {
     }
 
     fn storage_identity_key(&self) -> String {
-        // Empty on a poisoned lock.
         lock_read(&self.storage_identity_key)
             .map(|key| key.clone())
             .unwrap_or_default()
     }
 
     fn storage_name(&self) -> String {
-        // Empty on a poisoned lock.
         lock_read(&self.storage_name)
             .map(|name| name.clone())
             .unwrap_or_default()
@@ -230,7 +228,6 @@ impl WalletStorageProvider for StorageSqlx {
         // broadcasts send each provider only what it has not seen (0.3.56).
         services.set_broadcast_memory(Arc::clone(&self.broadcast_memory)
             as Arc<dyn crate::services::broadcast_memory::BroadcastMemory>);
-        // If lock is poisoned, log and skip rather than panicking
         match lock_write(&self.services) {
             Ok(mut guard) => *guard = Some(services),
             Err(e) => tracing::error!("Failed to set services: {}", e),
@@ -253,6 +250,53 @@ mod tests {
     use super::super::{StorageSqlx, WalletStorageReader, WalletStorageWriter};
     use crate::services::Chain;
     use crate::storage::sqlx::StorageSqlxOptions;
+
+    /// A panic while one of the store's in-memory values is held: the store
+    /// answers from it as before.
+    #[tokio::test]
+    async fn a_store_answers_after_a_panic_with_any_of_its_locks_held() {
+        use crate::storage::{AuthId, WalletStorageProvider};
+        use std::sync::{Arc, RwLock};
+
+        fn panics_while_held<T: Send + Sync>(lock: &RwLock<T>) {
+            std::thread::scope(|threads| {
+                let holder = threads.spawn(|| {
+                    let _held = lock.write().unwrap();
+                    panic!("planted with the lock held");
+                });
+                assert!(holder.join().is_err());
+            });
+        }
+
+        let storage = StorageSqlx::in_memory().await.unwrap();
+        let key = "02".repeat(33);
+        storage.migrate("held", &key).await.unwrap();
+        let settings = storage.make_available().await.unwrap();
+        let services = Arc::new(crate::services::mock::MockWalletServices::builder().build());
+        storage.set_services(services.clone());
+        let (user, _) = storage.find_or_insert_user(&key).await.unwrap();
+        let auth = AuthId {
+            identity_key: key.clone(),
+            user_id: Some(user.user_id),
+            is_active: Some(true),
+        };
+        storage.user_id_of(&auth).await.unwrap();
+
+        panics_while_held(&storage.settings);
+        panics_while_held(&storage.storage_identity_key);
+        panics_while_held(&storage.storage_name);
+        panics_while_held(&storage.known_users);
+        panics_while_held(&storage.services);
+
+        assert!(storage.is_available());
+        assert_eq!(storage.get_settings().storage_name, settings.storage_name);
+        assert_eq!(storage.storage_identity_key(), key);
+        assert_eq!(storage.storage_name(), "held");
+        assert_eq!(storage.user_id_of(&auth).await.unwrap(), user.user_id);
+        assert!(storage.get_services().is_ok());
+        storage.set_services(services);
+        storage.make_available().await.unwrap();
+    }
 
     #[tokio::test]
     async fn test_in_memory_storage() {

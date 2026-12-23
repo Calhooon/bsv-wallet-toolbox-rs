@@ -18,7 +18,7 @@ use crate::services::broadcast_memory::{
     PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
     PROVIDER_WHATSONCHAIN,
 };
-use crate::services::providers::http_client::AnswerRead;
+use crate::services::providers::http_client::{configured_header, AnswerRead};
 #[cfg(feature = "break-glass-script-history")]
 use crate::services::traits::GetScriptHashHistoryResult;
 use crate::services::traits::{merkle_path_note, PostBeefDelivery, NOTE_REFUTED};
@@ -724,6 +724,9 @@ impl Services {
 
         // Create BHS provider if URL is configured
         let bhs = if let Some(ref bhs_url) = options.bhs_url {
+            if let Some(ref key) = options.bhs_api_key {
+                configured_header("BHS", "API key", key)?;
+            }
             let bhs_config = BhsConfig {
                 url: bhs_url.clone(),
                 api_key: options.bhs_api_key.clone(),
@@ -3070,11 +3073,7 @@ impl WalletServices for Services {
 
         if n_lock_time >= BLOCK_LIMIT {
             // Time-based locktime
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as u32;
-            return Ok(n_lock_time < now);
+            return is_past(n_lock_time, std::time::SystemTime::now());
         }
 
         // Block-based locktime
@@ -4805,3 +4804,141 @@ mod tests {
 #[cfg(test)]
 #[path = "served_path_tests.rs"]
 mod served_path_tests;
+
+/// Whether a lock time in seconds since 1970 is before `now`. A clock that
+/// reads a time before 1970 cannot say: an error, not a guess either way.
+fn is_past(lock_seconds: u32, now: std::time::SystemTime) -> Result<bool> {
+    let now = now.duration_since(std::time::UNIX_EPOCH).map_err(|_| {
+        Error::Internal(
+            "the system clock reads a time before 1970: a lock time cannot be judged".to_string(),
+        )
+    })?;
+    Ok(u64::from(lock_seconds) < now.as_secs())
+}
+
+#[cfg(test)]
+mod lock_time_tests {
+    use super::is_past;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn a_lock_time_is_judged_at_any_time_the_clock_reads() {
+        const LOCK: u32 = 1_700_000_000;
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        assert!(!is_past(LOCK, at(1_700_000_000)).unwrap());
+        assert!(is_past(LOCK, at(1_700_000_001)).unwrap());
+        // Past 2106 the seconds no longer fit 32 bits.
+        assert!(is_past(LOCK, at((1 << 32) + 5)).unwrap());
+        assert!(!is_past(u32::MAX, at(u64::from(u32::MAX))).unwrap());
+
+        let refused = is_past(LOCK, UNIX_EPOCH - Duration::from_secs(1)).unwrap_err();
+        assert!(refused.to_string().contains("before 1970"), "{refused}");
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    //! A panic while one of the locks of `Services` is held: the calls after
+    //! it answer as the ones before it did.
+
+    use super::*;
+
+    fn panics_while_held<T: Send + Sync>(lock: &RwLock<T>) {
+        std::thread::scope(|threads| {
+            let holder = threads.spawn(|| {
+                let _held = lock_write(lock).unwrap();
+                panic!("planted with the lock held");
+            });
+            assert!(holder.join().is_err());
+        });
+        assert!(lock.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn services_answer_after_a_panic_with_any_of_their_locks_held() {
+        let services = Services::with_options(
+            crate::services::Chain::Main,
+            crate::services::arcade_test_options(),
+        )
+        .unwrap();
+        let count = |s: &Services| {
+            (
+                s.get_merkle_path_count().unwrap(),
+                s.get_raw_tx_count().unwrap(),
+                s.post_beef_count().unwrap(),
+                s.get_utxo_status_count().unwrap(),
+            )
+        };
+        let before = count(&services);
+        let rate = services
+            .get_fiat_exchange_rate(FiatCurrency::USD, None)
+            .await
+            .unwrap();
+        let memory = StdArc::new(crate::services::InMemoryBroadcastMemory::new());
+        services.set_broadcast_memory(memory);
+
+        panics_while_held(&services.get_merkle_path_services);
+        panics_while_held(&services.get_raw_tx_services);
+        panics_while_held(&services.post_beef_services);
+        panics_while_held(&services.get_utxo_status_services);
+        panics_while_held(&services.get_status_for_txids_services);
+        panics_while_held(&services.fiat_exchange_rates);
+        panics_while_held(&services.broadcast_memory);
+
+        assert_eq!(count(&services), before);
+        services.get_services_call_history(true).unwrap();
+        lock_write(&services.get_status_for_txids_services)
+            .unwrap()
+            .next();
+        assert_eq!(
+            services
+                .get_fiat_exchange_rate(FiatCurrency::USD, None)
+                .await
+                .unwrap(),
+            rate
+        );
+        assert!(WalletServices::broadcast_memory(&services).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_in_memory_broadcast_memory_answers_after_a_panic_with_it_held() {
+        use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
+        let memory = crate::services::InMemoryBroadcastMemory::new();
+        memory
+            .record_broadcast_status("ab", "p", BROADCAST_STATUS_SEEN)
+            .await
+            .unwrap();
+        memory.panic_while_held();
+        assert_eq!(
+            memory.status_of("ab", "p").as_deref(),
+            Some(BROADCAST_STATUS_SEEN)
+        );
+        memory
+            .record_broadcast_status("cd", "p", BROADCAST_STATUS_SEEN)
+            .await
+            .unwrap();
+        assert_eq!(memory.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod configured_header_tests {
+    use super::*;
+
+    #[test]
+    fn a_header_service_key_no_header_can_carry_is_refused_when_services_are_built() {
+        let build = |key: &str| {
+            let options =
+                ServicesOptions::mainnet().with_bhs("https://bhs.example", Some(key.to_string()));
+            Services::with_options(Chain::Main, options).map(|_| ())
+        };
+        match build("key-7f\n") {
+            Err(Error::InvalidArgument(why)) => {
+                assert!(why.contains("BHS: the configured API key "), "{why}");
+                assert!(!why.contains("7f"), "the value is printed: {why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        build("key-7f").unwrap();
+    }
+}

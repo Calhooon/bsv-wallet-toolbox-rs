@@ -16,6 +16,7 @@
 //! - Purging expired data
 //! - Monitoring service call history
 
+mod caught;
 mod config;
 mod daemon;
 pub mod reorg_ops;

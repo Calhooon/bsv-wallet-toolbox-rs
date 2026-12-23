@@ -121,8 +121,13 @@ where
             *last = Some(Instant::now());
         }
 
+        // A pass that panics is asked for again: the trigger was taken above.
+        let mut unfinished = RaiseAgain(Some(&self.check_now));
+
         // Delegate to storage which does the full triage + proof fetch flow
-        match self.storage.synchronize_transaction_statuses().await {
+        let synchronized = self.storage.synchronize_transaction_statuses().await;
+        unfinished.0 = None;
+        match synchronized {
             Ok(results) => {
                 let items_processed = results.len() as u32;
                 for result in &results {
@@ -151,6 +156,17 @@ where
                     errors,
                 })
             }
+        }
+    }
+}
+
+/// Raises the trigger when dropped with it, as a pass that did not end does.
+struct RaiseAgain<'a>(Option<&'a AtomicBool>);
+
+impl Drop for RaiseAgain<'_> {
+    fn drop(&mut self) {
+        if let Some(trigger) = self.0 {
+            trigger.store(true, Ordering::SeqCst);
         }
     }
 }

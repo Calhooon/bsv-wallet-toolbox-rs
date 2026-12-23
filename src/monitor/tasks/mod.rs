@@ -20,6 +20,8 @@ mod sync_when_idle;
 mod unfail;
 
 pub use arcade_events::ArcadeEventsTask;
+#[cfg(all(test, feature = "sqlite"))]
+pub(super) use arcade_events::PANICS_TXID;
 pub use check_for_proofs::CheckForProofsTask;
 pub use check_no_sends::CheckNoSendsTask;
 pub use clock::ClockTask;
@@ -28,6 +30,8 @@ pub use fail_abandoned::FailAbandonedTask;
 pub use monitor_call_history::MonitorCallHistoryTask;
 pub use new_header::NewHeaderTask;
 pub use purge::{PurgeConfig, PurgeTask};
+#[cfg(all(test, feature = "sqlite"))]
+pub(super) use reorg::PANICS_HASH;
 pub use reorg::{DeactivatedHeader, ReorgTask};
 pub use review_proven_txs::{ReviewProvenTxsTask, REVIEW_HEIGHTS};
 pub use review_status::ReviewStatusTask;

@@ -2121,13 +2121,23 @@ impl WalletStorageProvider for WalletStorageManager {
         }
     }
 
+    /// The active store's; before the first open, the store ahead in the
+    /// order. Empty with no store, as a store answers before `migrate`.
     fn storage_identity_key(&self) -> String {
-        // This is sync - use get_active_store() for async access
-        unimplemented!("Use async get_active_store() method instead")
+        self.lock_service_stores()
+            .active
+            .as_ref()
+            .map(|active| active.storage_identity_key())
+            .unwrap_or_default()
     }
 
+    /// As [`Self::storage_identity_key`].
     fn storage_name(&self) -> String {
-        unimplemented!("Use async get_settings() method instead")
+        self.lock_service_stores()
+            .active
+            .as_ref()
+            .map(|active| active.storage_name())
+            .unwrap_or_default()
     }
 
     fn broadcast_memory(
@@ -2428,6 +2438,33 @@ mod tests {
         assert_eq!(settings.settings_id, 1);
         assert_eq!(settings.chain, "main");
         assert!(settings.storage_identity_key.is_empty());
+    }
+
+    /// A panic while the manager's settings or services are held: both are
+    /// answered as before.
+    #[test]
+    fn the_settings_and_the_services_are_answered_after_a_panic_with_them_held() {
+        fn panics_while_held<T: Send + Sync>(lock: &std::sync::RwLock<T>) {
+            std::thread::scope(|threads| {
+                let holder = threads.spawn(|| {
+                    let _held = lock.write().unwrap();
+                    panic!("planted with the lock held");
+                });
+                assert!(holder.join().is_err());
+            });
+        }
+
+        let manager = WalletStorageManager::new("02dummy_identity_key".to_string(), None, None);
+        *lock_write(&manager.cached_settings).unwrap() = Some(TableSettings {
+            settings_id: 42,
+            ..TableSettings::default()
+        });
+        let services = Arc::new(crate::services::mock::MockWalletServices::builder().build());
+        WalletStorageProvider::set_services(&manager, services);
+        panics_while_held(&manager.cached_settings);
+        panics_while_held(&manager.services_sync);
+        assert_eq!(WalletStorageReader::get_settings(&manager).settings_id, 42);
+        assert!(WalletStorageReader::get_services(&manager).is_ok());
     }
 
     #[test]

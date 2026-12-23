@@ -374,7 +374,7 @@ pub async fn process_action_internal(
 ```
 
 ### Functionality (1:1 Parity with Go/TypeScript)
-- Args validation (reference, txid, raw_tx)
+- Args validation (reference, txid, raw_tx: exactly one whole transaction, before any lookup)
 - txid validation via double SHA256 hash
 - Transaction lookup by reference with isOutgoing validation
 - The signed inputs are the action's (`take_recorded_inputs`): every coin the action holds is spent, and any other input is an output of a transaction its stored input BEEF carries. Where that output is a coin of the caller's it must be free (spendable, no recorded spender, no other transaction of the caller's that is not `failed` spending it by its bytes, `stored_spenders::another_spends`), and the same write closes it, the action its spender, and takes its value out of the action's `satoshis` (`take_free_coin`); else `ValidationError`, nothing written. When the coin was received, and row ids, decide nothing. The create door hands its template's inputs, `signAction` reads the coins by `spent_by`. The reference checks no input here

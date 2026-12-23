@@ -1,6 +1,8 @@
 use crate::error::{Error, Result};
 use crate::txid_text::BeefText;
-use bsv_rs::transaction::Beef;
+use bsv_rs::primitives::encoding::Reader;
+use bsv_rs::transaction::{Beef, Transaction};
+use bsv_rs::Txid;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::Row;
 
@@ -14,112 +16,32 @@ pub(in crate::storage::sqlx) struct BeefTxData {
     pub(in crate::storage::sqlx) merkle_path: Option<Vec<u8>>,
 }
 
-/// Parses a raw transaction and extracts the txids of its inputs.
-///
-/// # Arguments
-/// * `raw_tx` - The raw transaction bytes
-///
-/// # Returns
-/// * `Ok(Vec<String>)` - List of input txids (hex strings)
-/// * `Err` - If parsing fails
+/// The txids `raw_tx` spends from, in input order, a coinbase input's (all
+/// zeros) left out. The bytes are read by `bsv-rs`'s own reader, which takes
+/// exactly one transaction: any other bytes are an error, not an empty list.
 pub(in crate::storage::sqlx) fn parse_input_txids(raw_tx: &[u8]) -> Result<Vec<String>> {
+    const COINBASE: [u8; 32] = [0; 32];
+    let scripts = Transaction::parse_script_offsets(raw_tx)?;
+
+    // Past the version and the count: the first input. Each next one follows
+    // the script and the sequence of the one before it.
+    let mut reader = Reader::new(raw_tx);
+    reader.read_u32_le()?;
+    reader.read_var_int()?;
+
     let mut txids = Vec::new();
-    let mut offset = 4; // Skip version
-
-    if raw_tx.len() < 5 {
-        return Ok(txids);
-    }
-
-    // Read input count
-    let input_count = read_var_int_for_beef(raw_tx, &mut offset)?;
-
-    for _ in 0..input_count {
-        if offset + 32 > raw_tx.len() {
-            break;
-        }
-
-        // Read the 32-byte txid (little-endian in transaction, we need to reverse for display)
-        let mut txid_bytes = raw_tx[offset..offset + 32].to_vec();
-        txid_bytes.reverse();
-        let txid = hex::encode(&txid_bytes);
-
-        // Skip past txid (32) + vout (4)
-        offset += 36;
-
-        // Skip script
-        let script_len = read_var_int_for_beef(raw_tx, &mut offset)? as usize;
-        offset += script_len;
-
-        // Skip sequence (4 bytes)
-        offset += 4;
-
-        // Don't include coinbase inputs (all zeros)
-        if txid != "0000000000000000000000000000000000000000000000000000000000000000" {
-            txids.push(txid);
+    for script in &scripts.inputs {
+        let mut txid = [0u8; 32];
+        txid.copy_from_slice(reader.read_bytes(32)?);
+        reader.read_u32_le()?;
+        reader.read_var_int()?;
+        reader.read_bytes(script.length)?;
+        reader.read_u32_le()?;
+        if txid != COINBASE {
+            txids.push(Txid::from_wire_bytes(txid).to_string());
         }
     }
-
     Ok(txids)
-}
-
-/// Reads a variable-length integer from transaction data.
-pub(in crate::storage::sqlx) fn read_var_int_for_beef(
-    data: &[u8],
-    offset: &mut usize,
-) -> Result<u64> {
-    if *offset >= data.len() {
-        return Err(Error::ValidationError(
-            "Unexpected end of transaction data".to_string(),
-        ));
-    }
-
-    let first = data[*offset];
-    *offset += 1;
-
-    if first < 0xfd {
-        Ok(first as u64)
-    } else if first == 0xfd {
-        if *offset + 2 > data.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let val = u16::from_le_bytes([data[*offset], data[*offset + 1]]) as u64;
-        *offset += 2;
-        Ok(val)
-    } else if first == 0xfe {
-        if *offset + 4 > data.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let val = u32::from_le_bytes([
-            data[*offset],
-            data[*offset + 1],
-            data[*offset + 2],
-            data[*offset + 3],
-        ]) as u64;
-        *offset += 4;
-        Ok(val)
-    } else {
-        if *offset + 8 > data.len() {
-            return Err(Error::ValidationError(
-                "Unexpected end of transaction data".to_string(),
-            ));
-        }
-        let val = u64::from_le_bytes([
-            data[*offset],
-            data[*offset + 1],
-            data[*offset + 2],
-            data[*offset + 3],
-            data[*offset + 4],
-            data[*offset + 5],
-            data[*offset + 6],
-            data[*offset + 7],
-        ]);
-        *offset += 8;
-        Ok(val)
-    }
 }
 
 /// Fetches transaction raw bytes and merkle proof from storage.

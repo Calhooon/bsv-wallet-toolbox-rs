@@ -15,6 +15,7 @@
 
 use crate::services::providers::http_client::{self, AnswerRead, Client};
 use crate::txid_text::BeefText;
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -99,7 +100,8 @@ pub struct WhatsOnChain {
     base_url: String,
     #[allow(dead_code)]
     chain: Chain,
-    api_key: Option<String>,
+    /// The headers of every request, built from the config.
+    headers: HeaderMap,
     exchange_rate: RwLock<Option<BsvExchangeRate>>,
     /// A 429 closes the rung until its Retry-After passes; never slept on.
     /// The process's gate for this base and key ([`RateGate::shared`]).
@@ -120,12 +122,13 @@ impl WhatsOnChain {
             http_client::TX_ANSWER_MAX_BYTES,
         )?;
 
+        let headers = Self::headers_of(config.api_key.as_deref())?;
         let gate = Self::shared_gate(&base_url, config.api_key.as_deref());
         Ok(Self {
             client,
             base_url,
             chain,
-            api_key: config.api_key,
+            headers,
             exchange_rate: RwLock::new(None),
             gate,
         })
@@ -134,12 +137,19 @@ impl WhatsOnChain {
     /// A gate of its own. With no API key it gives the requests turns, three
     /// a second; a key's rate is its plan's, which this crate does not know,
     /// so a keyed gate only closes on a 429.
-    fn gate(api_key: Option<&str>) -> RateGate {
+    fn gate(keyed: bool) -> RateGate {
         let gate = RateGate::new("WhatsOnChain", WOC_DEFAULT_RETRY_AFTER);
-        match api_key {
-            Some(key) if !key.is_empty() => gate,
-            _ => gate.with_per_second(WOC_KEYLESS_PER_SECOND),
+        if keyed {
+            gate
+        } else {
+            gate.with_per_second(WOC_KEYLESS_PER_SECOND)
         }
+    }
+
+    /// Whether this provider's requests carry an API key.
+    #[cfg(any(test, feature = "bench-support"))]
+    fn keyed(&self) -> bool {
+        self.headers.contains_key(WOC_API_KEY_HEADER)
     }
 
     /// The process's gate for a base and key: a key is its own budget. Every
@@ -147,7 +157,7 @@ impl WhatsOnChain {
     /// the break-glass root read's (`fallback_chain_tracker`).
     pub(crate) fn shared_gate(base_url: &str, api_key: Option<&str>) -> Arc<RateGate> {
         RateGate::shared(&shared_key("WhatsOnChain", base_url, api_key), || {
-            Self::gate(api_key)
+            Self::gate(api_key.is_some_and(|key| !key.is_empty()))
         })
     }
 
@@ -180,7 +190,7 @@ impl WhatsOnChain {
         // by their URL would carry one test's 429 into the next.
         let mut woc = Self::new(chain, config).expect("client");
         woc.base_url = base_url.trim_end_matches('/').to_string();
-        woc.gate = Arc::new(Self::gate(woc.api_key.as_deref()));
+        woc.gate = Arc::new(Self::gate(woc.keyed()));
         woc
     }
 
@@ -194,28 +204,22 @@ impl WhatsOnChain {
     /// This test provider with a gate of its own reading now from `clock`.
     #[cfg(test)]
     pub(crate) fn with_clock(mut self, clock: Clock) -> Self {
-        self.gate = Arc::new(Self::gate(self.api_key.as_deref()).with_clock(clock));
+        self.gate = Arc::new(Self::gate(self.keyed()).with_clock(clock));
         self
     }
 
-    /// Get HTTP headers including optional API key.
-    fn get_headers(&self) -> reqwest::header::HeaderMap {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("Accept", "application/json".parse().unwrap());
-
-        if let Some(ref api_key) = self.api_key {
-            if !api_key.is_empty() {
-                headers.insert(
-                    "Authorization",
-                    format!("Bearer {}", api_key).parse().unwrap(),
-                );
-                if let Ok(value) = api_key.parse() {
-                    headers.insert(WOC_API_KEY_HEADER, value);
-                }
-            }
+    /// The headers of every request: the API key where there is one, refused
+    /// when a header cannot carry it.
+    fn headers_of(api_key: Option<&str>) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert("Accept", HeaderValue::from_static("application/json"));
+        if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+            let value =
+                |value: &str| http_client::configured_header("WhatsOnChain", "API key", value);
+            headers.insert("Authorization", value(&format!("Bearer {key}"))?);
+            headers.insert(WOC_API_KEY_HEADER, value(key)?);
         }
-
-        headers
+        Ok(headers)
     }
 
     /// One GET through the rate gate, in its turn. A 429 is not slept on: it is
@@ -228,7 +232,7 @@ impl WhatsOnChain {
         let response = self
             .client
             .get(url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .send()
             .await
             .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
@@ -424,7 +428,7 @@ impl WhatsOnChain {
         let response = self
             .client
             .post(&url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .header("Content-Type", "application/json")
             .header("Accept", "text/plain")
             .json(&body)
@@ -884,7 +888,7 @@ impl WhatsOnChain {
         let response = self
             .client
             .post(url)
-            .headers(self.get_headers())
+            .headers(self.headers.clone())
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
@@ -1423,5 +1427,29 @@ mod tests {
         assert_eq!(all_data[19], "txid_19");
         assert_eq!(all_data[20], "txid_20");
         assert_eq!(all_data[24], "txid_24");
+    }
+
+    #[test]
+    fn an_api_key_no_header_can_carry_is_refused_when_the_provider_is_built() {
+        let build = |key: &str| {
+            let config = WhatsOnChainConfig {
+                api_key: Some(key.to_string()),
+                ..Default::default()
+            };
+            WhatsOnChain::new(Chain::Main, config)
+        };
+        for bad in ["key-7f\n", "key\r\n-7f", "\0key-7f"] {
+            match build(bad).map(|_| ()) {
+                Err(Error::InvalidArgument(why)) => {
+                    assert!(why.contains("the configured API key "), "{why}");
+                    assert!(!why.contains("7f"), "the value is printed: {why}");
+                }
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+        let built = build("key-7f").unwrap();
+        assert_eq!(built.headers["Authorization"], "Bearer key-7f");
+        assert_eq!(built.headers[WOC_API_KEY_HEADER], "key-7f");
+        assert!(!build("").unwrap().headers.contains_key("Authorization"));
     }
 }

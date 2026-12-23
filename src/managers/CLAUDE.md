@@ -206,7 +206,7 @@ These use `std::sync::RwLock` (not `tokio::sync::RwLock`) because the trait meth
 - `WalletStorageReader` - Delegates reads to active storage with reader lock; `get_settings()` and `get_services()` use sync caches
 - `WalletStorageWriter` - Delegates writes to active storage with writer lock (includes `review_status`, `purge_data`, `update_transaction_status_after_broadcast`, `begin_transaction`, `commit_transaction`, `rollback_transaction`)
 - `WalletStorageSync` - Delegates sync operations with sync lock
-- `WalletStorageProvider` - Partial implementation (`storage_identity_key()` and `storage_name()` panic with "use async method" message)
+- `WalletStorageProvider` - `storage_identity_key()`, `storage_name()` and `broadcast_memory()` answer for the active store
 - `MonitorStorage` - Passes every method to the active store under the writer lock (reader and writer permits, held for the whole call; a switch of the active takes both). `tests/manager_monitor_calls_tests.rs` holds the list to the trait's source
 
 ## SimpleWalletManager Authentication Flow

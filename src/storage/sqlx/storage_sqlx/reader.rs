@@ -19,8 +19,7 @@ impl WalletStorageReader for StorageSqlx {
     }
 
     fn get_settings(&self) -> TableSettings {
-        // A copy taken under the lock; the defaults before make_available()
-        // (or on a poisoned lock).
+        // A copy taken under the lock; the defaults before make_available().
         lock_read(&self.settings)
             .ok()
             .and_then(|settings| settings.clone())

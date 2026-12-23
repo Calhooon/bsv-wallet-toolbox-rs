@@ -398,21 +398,28 @@ pub(in crate::storage::sqlx) async fn beef_walk_for(
                 None
             };
 
-            // Add the raw transaction to BEEF
-            beef.merge_raw_tx(tx_data.raw_tx.clone(), bump_index)?;
+            // Add the raw transaction to BEEF. Bytes that are not a
+            // transaction end the walk: nothing that spends it can be built.
+            let not_a_transaction = |e: String| {
+                Error::TransactionError(format!(
+                    "the stored bytes of {txid} are not a transaction: {e}"
+                ))
+            };
+            beef.merge_raw_tx(tx_data.raw_tx.clone(), bump_index)
+                .map_err(|e| not_a_transaction(e.to_string()))?;
 
             // If no merkle proof, we need to recurse to this transaction's inputs
             // so the recipient can trace back to proven transactions
             if bump_index.is_none() {
                 // Parse the transaction to get its input txids
                 // Children are one level deeper in the chain
-                if let Ok(input_txids) = parse_input_txids(&tx_data.raw_tx) {
-                    for input_txid in input_txids {
-                        if !processed_txids.contains(&input_txid)
-                            && !pending_txids.iter().any(|(t, _)| t == &input_txid)
-                        {
-                            pending_txids.push((input_txid, depth + 1));
-                        }
+                let input_txids = parse_input_txids(&tx_data.raw_tx)
+                    .map_err(|e| not_a_transaction(e.to_string()))?;
+                for input_txid in input_txids {
+                    if !processed_txids.contains(&input_txid)
+                        && !pending_txids.iter().any(|(t, _)| t == &input_txid)
+                    {
+                        pending_txids.push((input_txid, depth + 1));
                     }
                 }
             }
