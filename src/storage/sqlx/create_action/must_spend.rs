@@ -38,7 +38,6 @@ pub(super) async fn allocate_named_change_input(
     user_id: i64,
     basket_id: i64,
     transaction_id: i64,
-    require_spendable: bool,
     pick: &mut ChangePick<'_>,
     index: usize,
     output_id: i64,
@@ -48,7 +47,6 @@ pub(super) async fn allocate_named_change_input(
         output_id,
         user_id,
         basket_id,
-        require_spendable,
         allow_received: pick.allows_received(),
     };
     let input = named.read(conn).await?;
@@ -84,7 +82,6 @@ struct NamedCoin {
     output_id: i64,
     user_id: i64,
     basket_id: i64,
-    require_spendable: bool,
     allow_received: bool,
 }
 
@@ -128,7 +125,7 @@ impl NamedCoin {
             return Err(refusal(index, outpoint, "is not wallet-managed change"));
         }
         let spent_by: Option<i64> = row.get("spent_by");
-        if spent_by.is_some() || (self.require_spendable && !row.get::<bool, _>("spendable")) {
+        if spent_by.is_some() || !row.get::<bool, _>("spendable") {
             return Err(refusal(index, outpoint, "is spent or reserved"));
         }
         let status: String = row.get("tx_status");

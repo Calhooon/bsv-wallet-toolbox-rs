@@ -54,7 +54,6 @@ pub(super) async fn plan_change(
     extended_inputs: &[ExtendedInput],
     extended_outputs: &[ExtendedOutput],
     available_change_count: usize,
-    is_delayed: bool,
     pick: &mut ChangePick<'_>,
     rng: &RandomSource,
 ) -> Result<(GenerateChangeResult, String)> {
@@ -167,7 +166,6 @@ pub(super) async fn plan_change(
                     transaction_id,
                     &params,
                     &derivation_prefix,
-                    is_delayed,
                     pick,
                     rng,
                 )
@@ -182,7 +180,6 @@ pub(super) async fn plan_change(
             transaction_id,
             &params,
             &derivation_prefix,
-            is_delayed,
             pick,
             rng,
         )
@@ -275,7 +272,6 @@ async fn generate_change(
     transaction_id: i64,
     params: &GenerateChangeParams,
     derivation_prefix: &str,
-    is_delayed: bool,
     pick: &mut ChangePick<'_>,
     rng: &RandomSource,
 ) -> Result<GenerateChangeResult> {
@@ -389,7 +385,6 @@ async fn generate_change(
                         user_id,
                         basket_id,
                         transaction_id,
-                        !is_delayed,
                         pick,
                         index,
                         *output_id,
@@ -410,7 +405,6 @@ async fn generate_change(
                     basket_id,
                     transaction_id,
                     target_sats,
-                    !is_delayed,
                     pick,
                 )
                 .await?

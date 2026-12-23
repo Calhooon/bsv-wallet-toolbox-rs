@@ -50,25 +50,19 @@ pub(super) async fn count_change_inputs(
     conn: &mut SqliteConnection,
     user_id: i64,
     basket_id: i64,
-    require_spendable: bool,
 ) -> Result<usize> {
-    count_change_inputs_under_rule(conn, user_id, basket_id, require_spendable, false).await
+    count_change_inputs_under_rule(conn, user_id, basket_id, false).await
 }
 
-/// Counts change inputs eligible under this action's received rule.
+/// Counts change inputs eligible under this action's received rule: only
+/// coins the store holds as spendable, whether or not the action accepts
+/// delayed broadcast, as the pick takes them.
 pub(super) async fn count_change_inputs_under_rule(
     conn: &mut SqliteConnection,
     user_id: i64,
     basket_id: i64,
-    require_spendable: bool,
     allow_received: bool,
 ) -> Result<usize> {
-    let spendable_clause = if require_spendable {
-        "AND o.spendable = 1"
-    } else {
-        ""
-    };
-
     let sql = format!(
         r#"
         SELECT COUNT(*) as count
@@ -77,12 +71,11 @@ pub(super) async fn count_change_inputs_under_rule(
         WHERE o.user_id = ?
           AND o.basket_id = ?
           AND o.change = 1
+          AND o.spendable = 1
           AND t.status IN ('completed', 'unproven')
           {MANAGED_CHANGE_CLAUSE}
           {RECEIVED_COIN_CLAUSE}
-          {}
-        "#,
-        spendable_clause
+        "#
     );
 
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -286,7 +279,6 @@ pub(in crate::storage::sqlx) async fn allocate_change_input(
     basket_id: i64,
     transaction_id: i64,
     target_satoshis: u64,
-    require_spendable: bool,
 ) -> Result<Option<AllocatedChangeInput>> {
     allocate_change_input_by(
         conn,
@@ -294,7 +286,6 @@ pub(in crate::storage::sqlx) async fn allocate_change_input(
         basket_id,
         transaction_id,
         target_satoshis,
-        require_spendable,
         &mut ChangePick::Allocate,
     )
     .await
@@ -310,19 +301,15 @@ pub(crate) async fn benchmark_allocate_change_input(
     transaction_id: i64,
     target_satoshis: u64,
 ) -> Result<Option<i64>> {
-    allocate_change_input(
-        conn,
-        user_id,
-        basket_id,
-        transaction_id,
-        target_satoshis,
-        true,
-    )
-    .await
-    .map(|input| input.map(|input| input.output_id))
+    allocate_change_input(conn, user_id, basket_id, transaction_id, target_satoshis)
+        .await
+        .map(|input| input.map(|input| input.output_id))
 }
 
-/// Picks a change input from the default basket as `pick` says.
+/// Picks a change input from the default basket as `pick` says: only a coin
+/// the store holds as spendable, whether or not the action accepts delayed
+/// broadcast (a coin not spendable with no spender recorded was consumed by
+/// a spend the store could not name).
 ///
 /// The order: a coin covering the target before one that does not, a
 /// `completed` coin before an `unproven` one, the nearest value to the
@@ -340,14 +327,8 @@ pub(super) async fn allocate_change_input_by(
     basket_id: i64,
     transaction_id: i64,
     target_satoshis: u64,
-    require_spendable: bool,
     pick: &mut ChangePick<'_>,
 ) -> Result<Option<AllocatedChangeInput>> {
-    let spendable_clause = if require_spendable {
-        "AND o.spendable = 1"
-    } else {
-        ""
-    };
     // A dry run reserves each coin it picks; a coin another call reserved
     // between the query and the reservation is passed over and the query
     // asked again (each pass over adds the coin to the unavailable set, so
@@ -400,20 +381,19 @@ pub(super) async fn allocate_change_input_by(
             WHERE o.user_id = ?
               AND o.basket_id = ?
               AND o.change = 1
+              AND o.spendable = 1
               AND o.spent_by IS NULL
               AND t.status IN ('completed', 'unproven')
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
-              {}
-              {}
+              {pick_clause}
             ORDER BY
                 CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
                 CASE WHEN t.status = 'completed' THEN 0 ELSE 1 END,
                 ABS(o.satoshis - ?) ASC,
                 o.output_id ASC
             LIMIT 1
-            "#,
-            spendable_clause, pick_clause
+            "#
         );
 
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -518,7 +498,6 @@ impl Door<'_> {
             &mut conn,
             self.user_id,
             self.change_basket.basket_id,
-            !self.is_delayed(),
             self.allows_received(),
         )
         .await?;
@@ -556,7 +535,6 @@ impl Door<'_> {
                 &extended_inputs,
                 &extended_outputs,
                 available_change_count,
-                self.is_delayed(),
                 &mut self.dry_run(&mut *reserved, &skip),
                 &self.storage.rng,
             )
@@ -579,7 +557,6 @@ impl Door<'_> {
                     &extended_inputs,
                     &extended_outputs,
                     available_change_count,
-                    self.is_delayed(),
                     &mut self.dry_run(&mut own_only, &skip),
                     &self.storage.rng,
                 )
@@ -704,7 +681,7 @@ mod received_rule_tests {
     async fn received_unproven_change_is_not_offered_without_the_action_rule() {
         let (storage, user_id, basket_id) = received_change().await;
         let mut conn = storage.pool().acquire().await.unwrap();
-        let count = count_change_inputs(&mut conn, user_id, basket_id, true)
+        let count = count_change_inputs(&mut conn, user_id, basket_id)
             .await
             .unwrap();
         let mut reserved = PickReservation::new(Default::default());
@@ -714,7 +691,6 @@ mod received_rule_tests {
             basket_id,
             0,
             1000,
-            true,
             &mut ChangePick::DryRun {
                 reserved: &mut reserved,
                 skip: &[],
@@ -753,37 +729,32 @@ mod received_rule_tests {
                 .await
                 .unwrap();
             let mut conn = storage.pool().acquire().await.unwrap();
-            for require_spendable in [false, true] {
-                let count = count_change_inputs_under_rule(
-                    &mut conn,
-                    user_id,
-                    basket_id,
-                    require_spendable,
+            let count =
+                count_change_inputs_under_rule(&mut conn, user_id, basket_id, allow_received)
+                    .await
+                    .unwrap();
+            let mut reserved = PickReservation::new(Default::default());
+            let picked = allocate_change_input_by(
+                &mut conn,
+                user_id,
+                basket_id,
+                0,
+                1000,
+                &mut ChangePick::DryRun {
+                    reserved: &mut reserved,
+                    skip: &[],
+                    offer: Some(&[1]),
                     allow_received,
-                )
-                .await
-                .unwrap();
-                let mut reserved = PickReservation::new(Default::default());
-                let picked = allocate_change_input_by(
-                    &mut conn,
-                    user_id,
-                    basket_id,
-                    0,
-                    1000,
-                    require_spendable,
-                    &mut ChangePick::DryRun {
-                        reserved: &mut reserved,
-                        skip: &[],
-                        offer: Some(&[1]),
-                        allow_received,
-                        must_spend: &[],
-                    },
-                )
-                .await
-                .unwrap();
-                assert_eq!((count, picked.is_some()), (expected, expected == 1),
-                    "status={status}, purpose={purpose}, rule={allow_received}, spendable={require_spendable}");
-            }
+                    must_spend: &[],
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (count, picked.is_some()),
+                (expected, expected == 1),
+                "status={status}, purpose={purpose}, rule={allow_received}"
+            );
         }
     }
 }

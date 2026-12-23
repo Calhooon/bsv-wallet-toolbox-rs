@@ -335,12 +335,6 @@ impl Door<'_> {
         self.args.options.as_ref()
     }
 
-    fn is_delayed(&self) -> bool {
-        self.options()
-            .and_then(|o| o.accept_delayed_broadcast)
-            .unwrap_or(false)
-    }
-
     fn return_txid_only(&self) -> bool {
         self.options()
             .and_then(|o| o.return_txid_only)
@@ -370,7 +364,6 @@ impl Door<'_> {
         let args = self.args;
         let change_basket = self.change_basket;
         let is_no_send = self.options().and_then(|o| o.no_send).unwrap_or(false);
-        let is_delayed = self.is_delayed();
         // The coins the allocation may take: the pre-checked ones, within
         // the host's offer.
         let allowed: Vec<i64> = prechecked
@@ -396,7 +389,6 @@ impl Door<'_> {
             &mut tx,
             user_id,
             change_basket.basket_id,
-            !is_delayed,
             self.allows_received(),
         )
         .await?;
@@ -425,7 +417,6 @@ impl Door<'_> {
             &extended_inputs,
             &extended_outputs,
             available_change_count,
-            is_delayed,
             &mut ChangePick::Within {
                 allowed: &allowed,
                 allow_received: self.allows_received(),
