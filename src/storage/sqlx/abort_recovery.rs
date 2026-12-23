@@ -276,7 +276,12 @@ pub(crate) async fn open_own_outputs(
     .bind(serde_json::Value::from(closed.clone()).to_string())
     .execute(&mut *conn)
     .await?;
-    Ok(closed)
+    // Nothing by its row; a transaction that stands may spend it by its bytes.
+    let spent = super::stored_spenders::close_if_spent_here(conn, &closed, None).await?;
+    Ok(closed
+        .into_iter()
+        .filter(|id| !spent.contains(id))
+        .collect())
 }
 
 /// The notes on a request's history that record bytes handed to an
@@ -411,7 +416,8 @@ async fn post_record_on(
 /// of which the store cannot tell, stays as it is (it returns by that
 /// descendant's own take, its proof, or a competitor's proof against it).
 /// An output with a `spent-proven` check recorded at its own outpoint is
-/// never released. The descendant stays ended either way; only the
+/// never released, nor one another transaction that stands spends by its
+/// bytes (`stored_spenders::close_if_spent_here`). The descendant stays ended either way; only the
 /// recovered row's own outputs are read. With `opens` false (the unfail
 /// task) the spender is cleared and the output stays closed. Returns the ids.
 async fn release_given_up_spends_on(
@@ -455,6 +461,8 @@ async fn release_given_up_spends_on(
         .await?;
         released.push(output_id);
     }
+    let spent = super::stored_spenders::close_if_spent_here(conn, &released, None).await?;
+    released.retain(|id| !spent.contains(id));
     Ok(released)
 }
 

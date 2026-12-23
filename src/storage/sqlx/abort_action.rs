@@ -28,6 +28,10 @@
 //! invalidates its outputs, records `rejected` in broadcast memory, and
 //! retires unproven descendants through `retire_poisoned_descendants`.
 //! Descendants' outside inputs stay locked for the monitor's later check.
+//! An input that another transaction of the wallet spends by its bytes, one
+//! that stands (any status but `failed`), is not released: it is spent by
+//! that one (`stored_spenders::close_if_spent_here`, the same rule at every
+//! release and every opening of a transaction's own outputs).
 //! A proven descendant refuses the abort too. The monitor still uses
 //! `chain_evidence_for`; that check is not the abort rule.
 
@@ -718,24 +722,28 @@ async fn check_outputs_not_spent(conn: &mut SqliteConnection, transaction_id: i6
 /// Release outputs that were locked (marked as spent) by this transaction.
 ///
 /// This sets `spendable = true` and `spent_by = NULL` for outputs that
-/// were being spent by this transaction.
+/// were being spent by this transaction, but for one that another
+/// transaction still standing spends by its bytes, which is spent by that one.
 async fn release_locked_outputs(conn: &mut SqliteConnection, transaction_id: i64) -> Result<()> {
     let now = Utc::now();
 
     // Find outputs that were being spent by this transaction and release them
     // These are change outputs from previous transactions that were reserved
     // for this (now aborted) transaction.
-    sqlx::query(
+    let released: Vec<i64> = sqlx::query_scalar(
         r#"
         UPDATE outputs
         SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ?
         WHERE spent_by = ?
+        RETURNING output_id
         "#,
     )
     .bind(now)
     .bind(transaction_id)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
+    super::stored_spenders::close_if_spent_here(&mut *conn, &released, Some(transaction_id))
+        .await?;
 
     Ok(())
 }

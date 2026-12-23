@@ -92,6 +92,12 @@
     crate wrote. A synced request is stored in the spelling every query
     reads (`inProgress`, `notFound`, `doubleSpend`); rows an earlier sync
     left in lower case are found too. No variant was added.
+- A coin that a transaction of the wallet still standing spends is opened by
+  no `abortAction` and no release. Where the network takes a transaction the
+  wallet had aborted, after the coin went to another action, and that other
+  one is aborted, the coin is now recorded as spent by the first, which the
+  store finds by its bytes; it was offered again. An abort reads the user's
+  transactions that are not `failed` once for it.
 - A closed coin comes back by the `Monitor` alone, and only while its
   transaction stands:
   - For hosts: the Monitor now runs the re-check of the inputs a failed
