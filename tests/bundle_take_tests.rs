@@ -335,7 +335,7 @@ async fn create(post: Post, status: Status) -> (String, Wallet<StorageSqlx, Bund
         )
         .await
         .expect("T made and posted");
-    (hex::encode(made.txid.expect("txid")), wallet)
+    (made.txid.expect("txid").to_string(), wallet)
 }
 
 type Door = fn(

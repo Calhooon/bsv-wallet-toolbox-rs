@@ -41,10 +41,12 @@ async fn store(url: &str) -> StorageSqlx {
     .execute(s.writer())
     .await
     .unwrap();
-    sqlx::query(&format!("PRAGMA busy_timeout = {WRITER_WAIT_MS}"))
-        .execute(s.writer())
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA busy_timeout = {WRITER_WAIT_MS}"
+    )))
+    .execute(s.writer())
+    .await
+    .unwrap();
     s
 }
 

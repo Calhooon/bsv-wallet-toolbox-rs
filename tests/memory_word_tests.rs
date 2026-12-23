@@ -97,9 +97,12 @@ async fn scene(build: fn(&mockito::ServerGuard) -> Services) -> Scene {
     let store = StorageSqlx::in_memory().await.unwrap();
     store.migrate("memory-word", &"1".repeat(64)).await.unwrap();
     store.make_available().await.unwrap();
-    let proof = Beef::from_binary(&beef).unwrap().bumps.remove(0);
+    let proof = Beef::from_binary(&beef).unwrap().bumps()[0].clone();
     let mut tracker = MockChainTracker::new(proof.block_height + 10);
-    tracker.add_root(proof.block_height, proof.compute_root(None).unwrap());
+    tracker.add_root(
+        proof.block_height,
+        proof.compute_root(None).unwrap().to_string(),
+    );
     store.set_chain_tracker(Arc::new(tracker)).await;
     let wallet = Wallet::new(Some(root.clone()), store, build(&server))
         .await

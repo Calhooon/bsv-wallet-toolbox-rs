@@ -16,7 +16,7 @@ fn one() -> (Vec<u8>, String, Vec<u8>) {
     let parent = spending(&"11".repeat(32), 5_000);
     let t = spending(&parent.id(), 4_500);
     let mut beef = Beef::new();
-    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(&parent.id(), 800_000));
+    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(parent.txid(), 800_000));
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_raw_tx(t.to_binary(), None).unwrap();
     (beef.to_binary().unwrap(), t.id(), t.to_binary())

@@ -203,9 +203,12 @@ async fn the_receive_door_does_not_read_a_turned_row_as_taken() {
     earlier_store(&path, &[&a, &t]).await;
 
     let store = open(&path).await.unwrap();
-    let proof = Beef::from_binary(&beef).unwrap().bumps.remove(0);
+    let proof = Beef::from_binary(&beef).unwrap().bumps()[0].clone();
     let mut tracker = MockChainTracker::new(proof.block_height + 10);
-    tracker.add_root(proof.block_height, proof.compute_root(None).unwrap());
+    tracker.add_root(
+        proof.block_height,
+        proof.compute_root(None).unwrap().to_string(),
+    );
     store.set_chain_tracker(Arc::new(tracker)).await;
     let services = MockWalletServices::builder()
         .post_beef_network_error("connection refused")

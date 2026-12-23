@@ -17,7 +17,7 @@ use super::providers::arcade::Arcade;
 use super::{Arc, Bitails, Chain, PostBeefResult, PostTxResultForTxid, WhatsOnChain};
 
 fn input(txid: &str, vout: u32) -> TransactionInput {
-    let mut input = TransactionInput::new(txid.to_string(), vout);
+    let mut input = TransactionInput::new(crate::tid(txid), vout);
     input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
     input
 }
@@ -48,7 +48,7 @@ fn bundle() -> Bundle {
     let a = spending(&parent.id(), 4_500);
     let t = spending(&a.id(), 4_000);
     let mut beef = Beef::new();
-    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(&parent.id(), 800_000));
+    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(parent.txid(), 800_000));
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_raw_tx(a.to_binary(), None).unwrap();
     beef.merge_raw_tx(t.to_binary(), None).unwrap();
