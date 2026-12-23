@@ -1265,7 +1265,7 @@ pub struct GetStatusForTxidsResult {
 /// absent (never end or retire a payment on it) nor held by the network
 /// (never spend its outputs on it); an offer with its ancestors is what it
 /// lacks.
-pub(crate) const TX_STATUS_ORPHAN: &str = "orphan";
+pub const TX_STATUS_ORPHAN: &str = "orphan";
 
 /// Status detail for a single transaction.
 ///
