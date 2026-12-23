@@ -6,7 +6,7 @@ state/done/N, logs/rounds.log, logs/load.log, logs/baseline.log, and the artifac
 run's state/artifact-timeout/N and artifact/runs/iN) and writes
 docs/census/mutants-complete-2026-11-02.{md,json} and the mutation cell's source
 in tools/ratchet.json (metrics.mutation_score_pct and its mutation_score
-section), which tools/scoreboard-write reads. Counting is tools/mutants-score's
+section). Counting is tools/mutants-score's
 own collect() with the skipped baseline accepted; score = caught / (caught +
 missed + timeout), unviable excluded. Floors are the base commit's
 tools/mutants-floor.json, read and never written.
