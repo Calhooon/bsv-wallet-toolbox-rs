@@ -14,7 +14,7 @@
 //! another version wrote:
 //!
 //! - `stores/v0_13_10.bin`, by the published 0.13.10 (which holds the index
-//!   of `007_transactions_updated_at` and neither 006 nor 009): the wallet of
+//!   of `007_transactions_updated_at` and has run neither 006 nor 009): the wallet of
 //!   private key 7 received 4500 satoshis from private key 9, and its
 //!   broadcast memory recorded `accepted` for `aa..` and `bb..`; its SQLite
 //!   then rebuilt the file at the 512-byte page, for size alone, and set WAL
@@ -277,15 +277,20 @@ async fn the_abort_still_refuses_on_a_turned_row() {
     close(store).await;
 }
 
+/// 007's index as a store of either line records it.
+const INDEX_007: &str = "CREATE INDEX idx_transactions_updated_at ON transactions(updated_at)";
+
 /// The txid of the payment both stored files hold.
 const HELD: &str = "f107553c73a95ee909949408cc0f975309262a792c8eb8929d99c19df49a64f3";
 
-async fn holds_007(path: &str) -> bool {
+/// The statement of 007's index as the store records it, if it holds it.
+async fn index_007(path: &str) -> Option<String> {
     let mut c = raw(path).await;
     let held = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'idx_transactions_updated_at')",
+        "SELECT sql FROM sqlite_master \
+         WHERE type = 'index' AND name = 'idx_transactions_updated_at'",
     )
-    .fetch_one(&mut c)
+    .fetch_optional(&mut c)
     .await
     .unwrap();
     c.close().await.unwrap();
@@ -294,7 +299,8 @@ async fn holds_007(path: &str) -> bool {
 
 /// A store with `accepted` rows for `aa..` and `bb..` and no marker opens
 /// with `make_available` alone: the rows read `handed`, the payment it held
-/// is there, `migrate` then answers 009 and changes nothing, and a later
+/// is there, 007's index is held as either line makes it, `migrate` then
+/// answers 009 and changes nothing, and a later
 /// open writes nothing (it opens under another process's held write lock).
 async fn opens_with_no_manual_step(path: &str) {
     let txids = ["aa".repeat(32), "bb".repeat(32)];
@@ -302,8 +308,6 @@ async fn opens_with_no_manual_step(path: &str) {
     for txid in &txids {
         assert_eq!(words(path, txid).await, vec!["accepted"]);
     }
-    let index = holds_007(path).await;
-
     let store = open(path).await.unwrap();
     assert!(marked(path).await);
     for txid in &txids {
@@ -323,11 +327,7 @@ async fn opens_with_no_manual_step(path: &str) {
         .unwrap();
     assert_eq!(integrity, "ok");
     close(store).await;
-    assert_eq!(
-        holds_007(path).await,
-        index,
-        "007's index is as it was found"
-    );
+    assert_eq!(index_007(path).await.as_deref(), Some(INDEX_007));
 
     let mut other = raw(path).await;
     sqlx::query("BEGIN IMMEDIATE")
@@ -346,7 +346,7 @@ async fn a_store_of_0_13_10_opens_with_no_manual_step() {
     let dir = tempfile::tempdir().unwrap();
     let path = db_path(&dir);
     std::fs::write(&path, include_bytes!("stores/v0_13_10.bin")).unwrap();
-    assert!(holds_007(&path).await);
+    assert_eq!(index_007(&path).await.as_deref(), Some(INDEX_007));
     opens_with_no_manual_step(&path).await;
 }
 
@@ -356,13 +356,40 @@ async fn a_store_of_this_line_before_009_opens_with_no_manual_step() {
     let dir = tempfile::tempdir().unwrap();
     let path = db_path(&dir);
     std::fs::write(&path, include_bytes!("stores/sqlx_0_8_6.bin")).unwrap();
-    assert!(!holds_007(&path).await);
+    assert_eq!(index_007(&path).await, None);
     let mut c = raw(&path).await;
     for txid in ["aa".repeat(32), "bb".repeat(32)] {
         record(&mut c, &txid, "accepted").await;
     }
     c.close().await.unwrap();
     opens_with_no_manual_step(&path).await;
+}
+
+/// A store this line makes holds 007's index; one it made before the list
+/// held 007 (the index dropped, all else current) gets it at the next open
+/// with `make_available` alone, and the open after that writes nothing.
+#[tokio::test]
+async fn a_store_this_line_made_holds_007_and_an_earlier_one_gets_it_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let storage = StorageSqlx::open(&path).await.unwrap();
+    storage.migrate("handed-pass", STORAGE_KEY).await.unwrap();
+    close(storage).await;
+    assert_eq!(index_007(&path).await.as_deref(), Some(INDEX_007));
+
+    let mut other = raw(&path).await;
+    sqlx::query("DROP INDEX idx_transactions_updated_at")
+        .execute(&mut other)
+        .await
+        .unwrap();
+    assert_eq!(index_007(&path).await, None);
+    close(open(&path).await.unwrap()).await;
+    assert_eq!(index_007(&path).await.as_deref(), Some(INDEX_007));
+
+    let before = data_version(&mut other).await;
+    close(open(&path).await.unwrap()).await;
+    assert_eq!(data_version(&mut other).await, before);
+    other.close().await.unwrap();
 }
 
 /// The received payment's row and its memory row.

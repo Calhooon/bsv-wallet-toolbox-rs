@@ -13,10 +13,10 @@ use crate::error::Result;
 ///
 /// The store keeps no record of a migration's name or number: whether one
 /// has run is read from what it leaves (the table or index is there, no row
-/// is left to move, 009's marker is present). So a store on which the
-/// stable line ran `007_transactions_updated_at`, which this list does not
-/// hold, opens as any other: its index stays, nothing here reads its
-/// absence or presence, and 006 and 009 run on it.
+/// is left to move, 009's marker is present). `007_transactions_updated_at`
+/// has run where its index is there, whichever line made it: a store the
+/// stable line opened keeps its own, and one this line made before the list
+/// held 007 gets it at the next open.
 pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("001_initial", include_str!("migrations/001_initial.sql")),
     (
@@ -34,6 +34,10 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     (
         super::proof_root_checks::MIGRATION_005_PROOF_ROOT_CHECKS_NAME,
         super::proof_root_checks::MIGRATION_005_PROOF_ROOT_CHECKS_SQL,
+    ),
+    (
+        super::stored_spenders::MIGRATION_007_TRANSACTIONS_UPDATED_AT_NAME,
+        super::stored_spenders::MIGRATION_007_TRANSACTIONS_UPDATED_AT_SQL,
     ),
     (
         super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME,
