@@ -64,6 +64,7 @@
 ### Removed
 
 - `WalletStorageWriter::mark_internalized_tx_failed` and `MonitorStorage::update_proven_tx_req_status`, on every store, the manager and the storage client, and `markInternalizedTxFailed` on the storage wire: each named a transaction by its txid with no caller. Nothing in the crate called them. A host ends a transaction of its own with `abortAction`; a transaction the network refuses is ended by the monitor.
+- `MonitorStorage::mark_transaction_rejected`, on the trait, `StorageSqlx` and the manager. Nothing in the crate called it but the trait's default of `mark_transaction_rejected_by`, which now changes nothing and answers `false`; `StorageSqlx` records the named broadcaster's refusal on the request, as before, and fails no transaction. A host passes on a broadcaster's refusal with `mark_transaction_rejected_by`, ends a transaction of its own with `abortAction`, and one that never reached the network with `StorageSqlx::retire_undeliverable_txid`.
 
 ### Hosts
 
@@ -234,8 +235,8 @@
   store first (`tests/sync_rows_tests.rs`).
 
 - A `Monitor` over a `WalletStorageManager` works as one over its active store
-  (#839): the manager passes `mark_transaction_seen_on_network`,
-  `mark_transaction_rejected`, the `_by` form of each,
+  (#839): the manager passes `mark_transaction_seen_on_network`, its
+  `_by` form, `mark_transaction_rejected_by`,
   `queue_competitor_proof_asks` and `ingest_push_proof` to it, where the
   trait's defaults answered, so a status frame is taken and a proof it
   carries is checked and stored (`tests/manager_monitor_calls_tests.rs`).
@@ -429,8 +430,7 @@
   (`failed`, its outputs voided). Evidence the store holds on record (a
   stored competitor whose bytes spend one of the transaction's input
   outpoints, or a `spent-proven` check at one) ends every row of the
-  txid. The status review's check 1, the retire write, the
-  broadcaster's fatal verdict (`mark_transaction_rejected`) and the
+  txid. The status review's check 1, the retire write and the
   `sendWith` send of a named txid (which now moves the caller's own rows
   of it alone) follow the rule
   (`src/storage/sqlx/held_receipt_scope_tests.rs`,

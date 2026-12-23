@@ -119,6 +119,20 @@ Background monitoring operations (extends `WalletStorageProvider`). Used by the 
 
 This trait mirrors Go's `MonitoredStorage` interface and encapsulates the full logic for each operation: querying, calling external services, and updating records. Note that `review_status()` and `purge_data()` here are monitor-level variants that operate without an `AuthId`, unlike the per-user versions on `WalletStorageWriter`. The `try_acquire_task_lock` / `release_task_lock` methods enable multi-instance monitor support where only one daemon executes each task at a time; they default to single-instance mode (always acquire, no-op release).
 
+### Whose transaction a call changes
+
+Every trait method that changes the status of a transaction or of its proof request knows whose it is. There are 19, and `mark_transaction_rejected_by`, which hears a status word and changes none. A new one takes its place in this table; a method that names a transaction by its txid alone and changes it on the caller's word is not added.
+
+| How it knows | Methods |
+|--------------|---------|
+| By its caller, an `AuthId`: that user's rows (8, `WalletStorageWriter`) | `abort_action`, `create_action`, `create_action_at_door`, `process_action`, `internalize_action`, `update_transaction_status_after_broadcast`, `update_transaction_status_after_post`, `review_status(auth)` |
+| By the identity key in its arguments, a user the store already has; a server binds it to the connection (2, `WalletStorageSync`) | `process_sync_chunk`, `process_sync_chunk_mapped` |
+| By evidence about the txid, for every row of it the evidence reaches (8, `MonitorStorage`) | a checked proof: `synchronize_transaction_statuses`, `ingest_push_proof`; the answer to its own post: `send_waiting_transactions`; a provider's answer: `un_fail`; the request's word and checked proofs: `review_status()`; a root gone from the headers: `demote_stale_proof`; a status frame that the network holds it: `mark_transaction_seen_on_network`, `mark_transaction_seen_on_network_by` |
+| By the row: each stale one is aborted for the user it names (1, `MonitorStorage`) | `abort_abandoned` |
+| It changes no status: `StorageSqlx` notes the broadcaster's refusal on the request, `WalletStorageManager` passes it to the active store, the trait's default (`StorageClient`'s too) does nothing (1, `MonitorStorage`) | `mark_transaction_rejected_by` |
+
+Both `purge_data` calls delete rows and clear bytes and change no status.
+
 ## Key Types
 
 ### Transaction Token
