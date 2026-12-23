@@ -65,8 +65,8 @@ pub(super) async fn local_record_age_secs(conn: &mut SqliteConnection, txid: &st
 /// providers and the tracker are asked until its deadline and no longer, an
 /// ask still waiting its turn at a provider's gate is dropped unsent, and one
 /// asked within the interval is not asked again (`ProofAsks`). One the walk's
-/// time did not reach is not asked about within the interval either, and is
-/// among the first after it.
+/// time or budget did not reach is not asked about within the interval
+/// either, and is among the first after it.
 /// The store's write is outside the deadline, so a checked proof is kept.
 ///
 /// Returns the BUMP bytes only when the proof validated and was stored.

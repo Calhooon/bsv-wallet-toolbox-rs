@@ -6,10 +6,11 @@
 //! stored no proof (none served, a fault, one the proof gate defers) stands
 //! for [`MIN_AGE_FOR_PROOF_LOOKUP_SECS`], the age the walk asks at in the
 //! first place; the monitor's proof task asks on its own schedule and does
-//! not read this. A walk has [`PROOF_FETCH_TIME_PER_WALK`] for its asks. A
-//! transaction its time did not reach is held as long, WAITING: the first
-//! walk after the interval begins with those, the longest waiting first, so
-//! each comes to its turn however long the others stay unmined.
+//! not read this. A walk has [`MAX_PROOF_FETCHES_PER_WALK`] asks and
+//! [`PROOF_FETCH_TIME_PER_WALK`] for them. A transaction they did not reach is
+//! held as long, WAITING: the first walk after the interval begins with those,
+//! the longest waiting first, so each comes to its turn however long the
+//! others stay unmined.
 
 use super::broadcast::MIN_AGE_FOR_PROOF_LOOKUP_SECS;
 use std::collections::HashMap;
@@ -50,15 +51,18 @@ impl WalkAsks {
         self.left > 0
     }
 
-    /// The turn of the next ask. One past the deadline costs none of the
-    /// budget: it is not sent.
+    /// The turn of the next ask. One past the deadline is not sent and costs
+    /// none of the budget; with the budget spent, the deadline has passed.
     pub(super) fn next(&mut self) -> Turn {
         let now = tokio::time::Instant::now();
         let first = self.began.is_none();
         let began = *self.began.get_or_insert(now);
-        let deadline = began + PROOF_FETCH_TIME_PER_WALK;
+        let deadline = match self.left {
+            0 => began,
+            _ => began + PROOF_FETCH_TIME_PER_WALK,
+        };
         if now < deadline {
-            self.left = self.left.saturating_sub(1);
+            self.left -= 1;
         }
         Turn {
             began: began.into_std(),
