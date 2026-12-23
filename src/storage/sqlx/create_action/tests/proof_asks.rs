@@ -126,15 +126,37 @@ async fn an_ask_with_no_tracker_to_check_it_is_not_held() {
 
 #[test]
 fn the_asks_held_are_bounded_and_the_oldest_goes_first() {
-    let asks = ProofAsks::default();
+    let (asks, now) = (ProofAsks::default(), Instant::now());
     for i in 0..=MAX_HELD {
-        assert!(asks.take(&i.to_string()));
+        assert!(asks.take(&i.to_string(), now));
+        asks.asked(&i.to_string());
     }
-    assert_eq!(asks.asks().txids.len(), MAX_HELD);
-    assert_eq!(asks.asks().order.len(), MAX_HELD);
+    assert_eq!(asks.asks().held.len(), MAX_HELD);
     assert!(asks.due("0"));
-    assert!(!asks.take("1"));
+    assert!(!asks.take("1", now));
     asks.backdate(INTERVAL);
     assert!(asks.due("1"));
-    assert!(asks.asks().txids.is_empty() && asks.asks().order.is_empty());
+    assert!(asks.waiting().is_empty());
+    assert!(asks.asks().held.is_empty());
+}
+
+#[test]
+fn a_waiting_one_keeps_its_place_until_it_is_asked() {
+    let asks = ProofAsks::default();
+    for txid in ["a", "b", "c"] {
+        assert!(asks.take(txid, Instant::now()));
+    }
+    asks.asked("a");
+    assert!(asks.waiting().is_empty(), "held within the interval");
+    asks.backdate(INTERVAL);
+    assert_eq!(asks.waiting(), ["b", "c"]);
+    // The next walk asks for `b`, and its time reaches neither `c` nor `a`.
+    for txid in ["b", "c", "a"] {
+        assert!(asks.take(txid, Instant::now()));
+    }
+    asks.asked("b");
+    asks.backdate(INTERVAL);
+    assert_eq!(asks.waiting(), ["c", "a"]);
+    asks.answered("c");
+    assert_eq!(asks.waiting(), ["a"]);
 }

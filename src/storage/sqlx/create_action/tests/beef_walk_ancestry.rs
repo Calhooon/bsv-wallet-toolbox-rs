@@ -1,3 +1,4 @@
+use super::super::proof_asks::MAX_PROOF_FETCHES_PER_WALK;
 use super::super::*;
 use super::*;
 use crate::storage::traits::WalletStorageWriter;

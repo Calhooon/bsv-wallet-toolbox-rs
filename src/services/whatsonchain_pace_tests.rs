@@ -10,6 +10,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Arrivals = StdArc<Mutex<Vec<Instant>>>;
 
+/// The status of a request that is never answered.
+const NEVER: u16 = 0;
+
 /// A server that answers each path by `answer` after 50 ms, and the times
 /// its requests arrived.
 async fn server(
@@ -36,6 +39,9 @@ async fn server(
                 let head = String::from_utf8_lossy(&head).to_string();
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let (status, body) = answer(head.split(' ').nth(1).unwrap());
+                if status == NEVER {
+                    std::future::pending::<()>().await;
+                }
                 let _ = c
                     .write_all(
                         format!(
@@ -283,10 +289,10 @@ async fn eight_payments_beside_a_pass() -> (crate::StorageSqlx, i64, Arrivals) {
     (s, user, woc)
 }
 
-/// `listOutputs` with whole transactions: how long it took. Its BEEF holds
-/// the eight and their parent, and passes the crate's own check.
+/// `listOutputs` with whole transactions: how long it took, and its BEEF,
+/// which passes the crate's own check.
 #[cfg(feature = "sqlite")]
-async fn listed(s: &crate::StorageSqlx, user: i64) -> Duration {
+async fn listed_beef(s: &crate::StorageSqlx, user: i64) -> (Duration, bsv_rs::transaction::Beef) {
     use crate::storage::{beef_verification::verify_beef_merkle_proofs, BeefVerificationMode};
     use bsv_rs::transaction::{Beef, MockChainTracker};
     let args = bsv_rs::wallet::ListOutputsArgs {
@@ -308,7 +314,6 @@ async fn listed(s: &crate::StorageSqlx, user: i64) -> Duration {
         .unwrap();
     let took = asked.elapsed();
     let mut beef = Beef::from_binary(&listed.beef.unwrap()).unwrap();
-    assert_eq!(beef.txs().len(), 9);
     assert!(beef.verify_valid(false).valid);
     let tracker = MockChainTracker::always_valid(900_000);
     let known = Default::default();
@@ -316,6 +321,14 @@ async fn listed(s: &crate::StorageSqlx, user: i64) -> Duration {
     assert!(verify_beef_merkle_proofs(&mut beef, &tracker, mode, &known)
         .await
         .unwrap());
+    (took, beef)
+}
+
+/// [`listed_beef`]'s time, its BEEF holding the eight and their parent.
+#[cfg(feature = "sqlite")]
+async fn listed(s: &crate::StorageSqlx, user: i64) -> Duration {
+    let (took, beef) = listed_beef(s, user).await;
+    assert_eq!(beef.txs().len(), 9);
     took
 }
 
@@ -364,6 +377,202 @@ async fn a_door_does_not_queue_for_proofs_beside_a_pass() {
         "{at_once:?}"
     );
     assert_eq!(more, 0, "a call after them sends no request");
+}
+
+/// Eight transactions waiting for their block, of which only the last a walk
+/// comes to is mined, and no monitor pass: the gate lets a call ask for three,
+/// and each interval's call begins with those the one before did not come to.
+/// `chained`: each spends the next and the wallet lists the newest alone, so
+/// a walk meets the mined one only at the end of the chain.
+#[cfg(feature = "sqlite")]
+async fn the_eighths_proof_is_carried_by_the_third_interval(chained: bool) {
+    use crate::storage::{MonitorStorage, WalletStorageProvider};
+    use bsv_rs::transaction::{MerklePath, MerklePathLeaf};
+    let (s, user, _) = eight_payments_beside_a_pass().await;
+    s.set_max_acceptable_proof_height(u32::MAX).await.unwrap();
+    if chained {
+        chain_the_eight(&s).await;
+    }
+    // In the order a walk comes to them.
+    let order = if chained { "DESC" } else { "ASC" };
+    let waiting: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT txid FROM transactions WHERE status = 'unproven' ORDER BY transaction_id {order}"
+    )))
+    .fetch_all(s.pool())
+    .await
+    .unwrap();
+    assert_eq!(waiting.len(), 8);
+    let mined = waiting[7].clone();
+
+    let asked = StdArc::new(Mutex::new(Vec::<usize>::new()));
+    let (seen, of, block) = (asked.clone(), mined.clone(), "b".repeat(64));
+    let sibling = "c".repeat(64);
+    let id = bsv_rs::Txid::from_hex(&mined).unwrap();
+    let leaves = vec![
+        MerklePathLeaf::new_txid(0, id),
+        MerklePathLeaf::new(
+            1,
+            bsv_rs::transaction::MerkleHash::from_hex(&sibling).unwrap(),
+        ),
+    ];
+    let path = MerklePath {
+        block_height: 800_001,
+        path: vec![leaves],
+    };
+    let root = path.compute_root(Some(id)).unwrap().to_string();
+    let (woc_url, woc) = server(move |path| {
+        let Some(i) = waiting.iter().position(|t| path.contains(t.as_str())) else {
+            return (404, String::new());
+        };
+        seen.lock().unwrap().push(i + 1);
+        if !path.contains("proof/tsc") || !path.contains(&of) {
+            return (404, String::new());
+        }
+        let proof =
+            format!(r#"[{{"index":0,"txOrId":"{of}","target":"{block}","nodes":["{sibling}"]}}]"#);
+        (200, proof)
+    })
+    .await;
+    let (headers_url, _) = server(move |_| {
+        let header = serde_json::json!({
+            "status": "success",
+            "value": {
+                "version": 536870912u32, "previousHash": "0".repeat(64), "merkleRoot": root,
+                "time": 1700000000u32, "bits": 402917821u32, "nonce": 7u32,
+                "height": 800001, "hash": "b".repeat(64),
+            },
+        });
+        (200, header.to_string())
+    })
+    .await;
+    let (none_url, _) = server(|_| (404, String::new())).await;
+    s.set_services(StdArc::new(super::rule_28_tests::services_with_three(
+        crate::services::arcade_test_options().with_chaintracks_url(&headers_url),
+        &woc_url,
+        &none_url,
+        &none_url,
+    )));
+
+    let mut carried_by = None;
+    for interval in 1..=3 {
+        asked.lock().unwrap().clear();
+        let (first, beef) = listed_beef(&s, user).await;
+        let sent = woc.lock().unwrap().len();
+        let (second, _) = listed_beef(&s, user).await;
+        let more = woc.lock().unwrap().len() - sent;
+        let proven = beef.find_txid(id).unwrap().bump_index().is_some();
+        println!(
+            "chained {chained}, interval {interval}: first {first:?} asked {:?}, \
+             second {second:?} {more} requests, the eighth's proof carried {proven}",
+            asked.lock().unwrap()
+        );
+        assert!(first < Duration::from_millis(1500), "{first:?}");
+        assert!(second < Duration::from_millis(100), "{second:?}");
+        assert_eq!(more, 0, "a call within the interval sends no request");
+        if proven {
+            carried_by.get_or_insert(interval);
+        }
+        // The interval passes, and the gate's second with it.
+        s.proof_asks().backdate(Duration::from_secs(90));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(carried_by.is_some(), "not within three intervals");
+}
+
+/// [`eight_payments_beside_a_pass`]'s eight made a chain, each spending the
+/// one before it, and only the newest one's output listed.
+#[cfg(feature = "sqlite")]
+async fn chain_the_eight(s: &crate::StorageSqlx) {
+    let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT transaction_id, raw_tx FROM transactions WHERE status = 'unproven' \
+         ORDER BY transaction_id",
+    )
+    .fetch_all(s.pool())
+    .await
+    .unwrap();
+    let mut before = None;
+    for (id, raw) in rows {
+        let mut tx = bsv_rs::transaction::Transaction::from_binary(&raw).unwrap();
+        if let Some(parent) = before {
+            let mut input = bsv_rs::transaction::TransactionInput::new(parent, 0);
+            input.unlocking_script = Some(bsv_rs::script::UnlockingScript::from_hex("51").unwrap());
+            *tx.inputs_mut() = vec![input];
+        }
+        let raw = tx.to_binary();
+        let txid = bsv_rs::transaction::Transaction::from_binary(&raw)
+            .unwrap()
+            .id();
+        before = Some(bsv_rs::Txid::from_hex(&txid).unwrap());
+        for (sql, blob) in [
+            (
+                "UPDATE transactions SET txid = ?, raw_tx = ? WHERE transaction_id = ?",
+                raw,
+            ),
+            (
+                "UPDATE outputs SET txid = ?, locking_script = ? WHERE transaction_id = ?",
+                vec![0x51],
+            ),
+        ] {
+            sqlx::query(sql)
+                .bind(&txid)
+                .bind(blob)
+                .bind(id)
+                .execute(s.writer())
+                .await
+                .unwrap();
+        }
+    }
+    sqlx::query(
+        "DELETE FROM outputs WHERE purpose = 'receive' \
+         AND output_id < (SELECT MAX(output_id) FROM outputs)",
+    )
+    .execute(s.writer())
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walks_asks_take_turns_across_intervals() {
+    the_eighths_proof_is_carried_by_the_third_interval(false).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walks_asks_down_a_chain_take_turns_across_intervals() {
+    the_eighths_proof_is_carried_by_the_third_interval(true).await;
+}
+
+/// WhatsOnChain answers no request: the ask that had a call's whole second
+/// had its turn, and the next interval's call begins with another.
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ask_never_answered_does_not_keep_its_place() {
+    use crate::storage::WalletStorageProvider;
+    let (s, user, _) = eight_payments_beside_a_pass().await;
+    let asked = StdArc::new(Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    let (woc_url, _) = server(move |path| {
+        seen.lock().unwrap().push(path.to_string());
+        (NEVER, String::new())
+    })
+    .await;
+    let (none_url, _) = server(|_| (404, String::new())).await;
+    s.set_services(StdArc::new(super::rule_28_tests::services_with_three(
+        crate::services::arcade_test_options().with_chaintracks_url("http://127.0.0.1:9"),
+        &woc_url,
+        &none_url,
+        &none_url,
+    )));
+    for _ in 0..3 {
+        listed(&s, user).await;
+        s.proof_asks().backdate(Duration::from_secs(90));
+    }
+    // The server notes a path 50 ms after it came.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let asked = asked.lock().unwrap();
+    let different: std::collections::HashSet<_> = asked.iter().collect();
+    assert_eq!((asked.len(), different.len()), (3, 3), "{asked:?}");
 }
 
 /// The break-glass header read of WhatsOnChain waits its turn too.
