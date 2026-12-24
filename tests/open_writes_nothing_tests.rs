@@ -109,6 +109,16 @@ async fn current_store(path: &str) {
     close(storage).await;
 }
 
+/// The store's pools were closed a moment ago and their connections may still
+/// be letting go of the file: `c` waits for them, where [`raw`]'s own zero
+/// timeout answers "database is locked" at once.
+async fn wait_for_closing_connections(c: &mut SqliteConnection) {
+    sqlx::query("PRAGMA busy_timeout = 5000")
+        .execute(c)
+        .await
+        .unwrap();
+}
+
 /// A received row `unproven` with no proof linked, its request `unsent`, no
 /// record of a take and no checked proof: what 006 moves. PLANTED: on this
 /// line the internalize door writes such a receipt held (`sending`), and no
@@ -117,13 +127,7 @@ async fn current_store(path: &str) {
 async fn plant_held_receipt(path: &str) -> String {
     let txid = "ab".repeat(32);
     let mut c = raw(path).await;
-    // The store's pools were closed a moment ago and their connections may
-    // still be letting go of the file: this connection waits for them, where
-    // `raw`'s own zero timeout answered "database is locked" at once.
-    sqlx::query("PRAGMA busy_timeout = 5000")
-        .execute(&mut c)
-        .await
-        .unwrap();
+    wait_for_closing_connections(&mut c).await;
     sqlx::query("INSERT INTO users (identity_key, active_storage) VALUES (?, ?)")
         .bind("03".to_string() + &"cd".repeat(32))
         .bind(STORAGE_KEY)
@@ -149,6 +153,7 @@ async fn plant_held_receipt(path: &str) -> String {
 
 async fn status_of(path: &str, txid: &str) -> String {
     let mut c = raw(path).await;
+    wait_for_closing_connections(&mut c).await;
     let status: String = sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
         .bind(txid)
         .fetch_one(&mut c)
