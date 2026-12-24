@@ -79,12 +79,15 @@ const OPTIONS: [&str; 6] = [
     "knownTxids",
 ];
 
+/// Each post: the txids asked, and the BEEF.
+type Posts = Arc<Mutex<Vec<(Vec<String>, Vec<u8>)>>>;
+
 /// A broadcaster that takes every post and keeps it; a status source that
 /// holds every transaction, or none.
 struct Net {
     inner: MockWalletServices,
     holds: bool,
-    posts: Arc<Mutex<Vec<(Vec<String>, Vec<u8>)>>>,
+    posts: Posts,
 }
 
 #[async_trait]
@@ -244,7 +247,7 @@ struct Subject {
 struct Scene {
     store: StorageSqlx,
     wallet: Wallet<StorageSqlx, Net>,
-    posts: Arc<Mutex<Vec<(Vec<String>, Vec<u8>)>>>,
+    posts: Posts,
 }
 
 async fn open(file: &str, root: &PrivateKey, draws: u8, holds: bool) -> Scene {
