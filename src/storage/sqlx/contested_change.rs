@@ -6,9 +6,10 @@
 //! and a payment funded by the loser's change is lost with it. So of all
 //! that share a coin one is offered: the one that is mined, else the one the
 //! coin's row names, else (the row names one that ended) the oldest. In the
-//! same way a transaction built on an output of one that is ended is not
-//! offered while that one is. What is built on a withheld change is withheld
-//! with it.
+//! same way what is built on a transaction that is ended is not offered while
+//! that one is, whatever a mined sibling shows of it: a mined child says
+//! nothing of the others. What is built on a withheld change is withheld with
+//! it. Both stop at a transaction that is `completed`.
 //!
 //! A CHILD THAT IS MINED SHOWS ITS PARENTS. A transaction with a descendant
 //! `completed` on a proof this store checked is in the chain ahead of it,
@@ -16,16 +17,20 @@
 //! [`shown_mined_on`] is asked by every write that would end it or free a
 //! coin it spends.
 //!
-//! What a transaction spends is in its bytes, which no index reads. So each
-//! write in which a transaction COMES TO STAND calls [`record_standing_on`]
-//! and each in which one ENDS calls [`record_ended_on`]; between them they
-//! keep one `monitor_events` row for each transaction and coin that may be
-//! withheld. Everything else is read when a coin is looked for
+//! What a transaction spends is read from its bytes (`spends`): a coin's row
+//! names one spender of it, and may name the wrong one. Each write in which a
+//! transaction COMES TO STAND calls [`record_standing_on`] and each in which
+//! one ENDS calls [`record_ended_on`]; between them they keep one
+//! `monitor_events` row for each transaction and coin that may be withheld.
+//! Everything else is read when a coin is looked for
 //! ([`withheld_change_on`]), so nothing has to be opened again and no
 //! provider is asked. A store with no such row pays one seek of an index.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
 use sqlx::{Row, SqliteConnection};
 
+use super::spends::{Outpoint, Spends};
 use crate::error::Result;
 
 /// The `monitor_events` name of the record. Its details:
@@ -34,82 +39,42 @@ use crate::error::Result;
 /// deletes it; the end of the transaction does.
 pub(crate) const CONTESTED_INPUT_EVENT: &str = "inputHeldByAnother";
 
-/// The records as rows `(tx, coin)`.
-const PAIRS: &str = "SELECT \
-       CASE WHEN json_valid(e.details) THEN json_extract(e.details, '$.transactionId') END AS tx, \
-       CASE WHEN json_valid(e.details) THEN json_extract(e.details, '$.outputId') END AS coin \
-     FROM monitor_events e WHERE e.event = 'inputHeldByAnother'";
+/// The records of the user `?1`: the transaction, the coin's own row (its
+/// id, its place in the chain, who it names) and its maker. The records are
+/// read first, and the rows they name by key.
+const RECORDED_SQL: &str = "\
+    WITH pair(tx, coin) AS MATERIALIZED (SELECT \
+      CASE WHEN json_valid(details) THEN json_extract(details, '$.transactionId') END, \
+      CASE WHEN json_valid(details) THEN json_extract(details, '$.outputId') END \
+      FROM monitor_events WHERE event = 'inputHeldByAnother') \
+    SELECT pair.tx, o.output_id, o.spent_by, o.vout, maker.transaction_id AS maker, \
+           lower(COALESCE(NULLIF(o.txid, ''), maker.txid)) AS source \
+    FROM pair CROSS JOIN outputs o ON o.output_id = pair.coin \
+      CROSS JOIN transactions maker ON maker.transaction_id = o.transaction_id \
+    WHERE o.user_id = ?1 AND pair.tx IS NOT NULL";
 
-/// The free change of the user `?1` that no pick takes and no listing shows,
-/// by `output_id`. Its cost grows with the records and with what is built on
-/// the transactions they name, never with the coins:
-///
-/// - `line`: every transaction a record names, every spender and maker of
-///   its coin, and what is built on them, no further than a `completed` one;
-/// - `mined`: those of the line `completed`, and each that one is built on
-///   where that proof is checked;
-/// - `member`: what stands or is mined and spends a recorded coin;
-/// - `ranked`: each coin's members in order, the one whose change is offered
-///   first;
-/// - `withheld`: the others, what is built on an ended one, and what is
-///   built on either.
-///
-/// A `CROSS JOIN` and a unary plus here hold the planner to the order written:
-/// from the records to the rows they name, by key.
-fn withheld_sql() -> String {
-    let checked = super::held_receipts::checked_proof_condition("t.txid");
-    format!(
-        "WITH RECURSIVE \
-         pair(tx, coin) AS MATERIALIZED ({PAIRS}), \
-         line(id) AS ( \
-           SELECT tx FROM pair \
-           UNION SELECT o.spent_by FROM pair JOIN outputs o ON o.output_id = pair.coin \
-                 WHERE o.spent_by IS NOT NULL \
-           UNION SELECT o.transaction_id FROM pair JOIN outputs o ON o.output_id = pair.coin \
-           UNION SELECT made.spent_by FROM line \
-                 JOIN transactions t ON t.transaction_id = line.id AND t.status <> 'completed' \
-                 JOIN outputs made ON made.transaction_id = line.id \
-                 WHERE made.spent_by IS NOT NULL), \
-         shown(id) AS ( \
-           SELECT t.transaction_id FROM line JOIN transactions t ON t.transaction_id = line.id \
-             WHERE t.status = 'completed' AND {checked} \
-           UNION SELECT o.transaction_id FROM shown JOIN outputs o ON o.spent_by = shown.id \
-             WHERE o.transaction_id IN (SELECT id FROM line)), \
-         mined(id) AS ( \
-           SELECT id FROM shown \
-           UNION SELECT t.transaction_id FROM line \
-             CROSS JOIN transactions t ON t.transaction_id = line.id \
-             WHERE +t.status = 'completed'), \
-         member(coin, id, named) AS ( \
-           SELECT DISTINCT pair.coin, t.transaction_id, t.transaction_id IS o.spent_by \
-             FROM pair JOIN outputs o ON o.output_id = pair.coin \
-             JOIN transactions t ON t.transaction_id IN (pair.tx, o.spent_by) \
-             WHERE t.user_id = ?1 \
-               AND (t.status <> 'failed' OR t.transaction_id IN (SELECT id FROM mined))), \
-         ranked(id, place) AS ( \
-           SELECT id, ROW_NUMBER() OVER (PARTITION BY coin \
-             ORDER BY id IN (SELECT id FROM mined) DESC, named DESC, id) FROM member), \
-         withheld(id) AS ( \
-           SELECT id FROM ranked WHERE place > 1 AND id NOT IN (SELECT id FROM mined) \
-           UNION SELECT pair.tx FROM pair JOIN outputs o ON o.output_id = pair.coin \
-             JOIN transactions maker ON maker.transaction_id = o.transaction_id \
-             WHERE maker.status = 'failed' AND maker.user_id = ?1 \
-               AND maker.transaction_id NOT IN (SELECT id FROM mined) \
-               AND pair.tx NOT IN (SELECT id FROM mined) \
-           UNION SELECT made.spent_by FROM withheld \
-             JOIN outputs made ON made.transaction_id = withheld.id \
-             WHERE made.spent_by IS NOT NULL AND made.spent_by NOT IN (SELECT id FROM mined)) \
-         SELECT o.output_id FROM withheld CROSS JOIN outputs o ON o.transaction_id = withheld.id \
-         WHERE o.user_id = ?1 AND o.change = 1 AND +o.spendable = 1 ORDER BY o.output_id"
-    )
+/// The free change of the user `?1` that the transactions `?2` made.
+const FREE_CHANGE_SQL: &str = "\
+    SELECT o.output_id FROM json_each(?2) made \
+      CROSS JOIN outputs o ON o.transaction_id = made.value \
+    WHERE o.user_id = ?1 AND o.change = 1 AND +o.spendable = 1 ORDER BY o.output_id";
+
+/// A coin a record names.
+struct Coin {
+    outpoint: Outpoint,
+    named: Option<i64>,
+    /// Who spends it, as the records and the bytes say.
+    by: BTreeSet<i64>,
 }
 
 /// Whether the store holds any record: one seek of the event's index.
 pub(crate) const ANY_RECORD: &str =
     "EXISTS (SELECT 1 FROM monitor_events WHERE event = 'inputHeldByAnother')";
 
-/// The change of `user_id` withheld now ([`withheld_sql`]), read ahead of a
-/// pick, a count or a listing on its own connection.
+/// The free change of `user_id` that no pick takes and no listing shows, by
+/// `output_id`, read ahead of a pick, a count or a listing on its own
+/// connection; nothing is written. Its cost grows with the records and with
+/// what is built on the transactions they name, never with the coins.
 pub(crate) async fn withheld_change_on(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -120,8 +85,52 @@ pub(crate) async fn withheld_change_on(
     if !any {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(withheld_sql()))
+    let records = sqlx::query(RECORDED_SQL)
         .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut line_of: BTreeSet<i64> = BTreeSet::new();
+    let mut coins: BTreeMap<i64, Coin> = BTreeMap::new();
+    for row in &records {
+        let coin = coins.entry(row.get("output_id")).or_insert_with(|| Coin {
+            outpoint: (
+                row.get::<Option<String>, _>("source").unwrap_or_default(),
+                row.get("vout"),
+            ),
+            named: row.get("spent_by"),
+            by: row.get::<Option<i64>, _>("spent_by").into_iter().collect(),
+        });
+        coin.by.insert(row.get("tx"));
+        line_of.insert(row.get("maker"));
+    }
+    let spends = Spends::on_read(conn).await?;
+    let outpoints: Vec<Outpoint> = coins.values().map(|c| c.outpoint.clone()).collect();
+    let by_bytes = spends.named_at(conn, user_id, &outpoints).await?;
+    for (coin, by_bytes) in coins.values_mut().zip(by_bytes) {
+        coin.by.extend(by_bytes);
+        line_of.extend(&coin.by);
+    }
+    let line = spends.line_from(conn, &line_of, false).await?;
+    let mined = line.mined();
+    let mut withheld: HashSet<i64> = HashSet::new();
+    for coin in coins.values() {
+        let mut standing: Vec<i64> = coin.by.iter().copied().collect();
+        standing.retain(|id| line.stands(*id, &mined));
+        standing.sort_by_key(|id| (!mined.contains(id), Some(*id) != coin.named, *id));
+        let others = standing.into_iter().skip(1);
+        withheld.extend(others.filter(|id| !mined.contains(id)));
+    }
+    let ended = line.members.iter().filter(|(_, m)| m.status == "failed");
+    let from = ended.map(|(id, _)| *id).chain(withheld.iter().copied());
+    let open = |id| {
+        line.members
+            .get(&id)
+            .is_some_and(|m| m.status != "completed")
+    };
+    let made_by: BTreeSet<i64> = line.built_on(from, open).into_iter().collect();
+    Ok(sqlx::query_scalar(FREE_CHANGE_SQL)
+        .bind(user_id)
+        .bind(serde_json::to_string(&made_by)?)
         .fetch_all(&mut *conn)
         .await?)
 }
@@ -136,30 +145,17 @@ pub(crate) fn leaving_out(withheld: &[i64]) -> String {
     format!("AND o.output_id NOT IN ({})", ids.join(","))
 }
 
-/// Is `transaction_id` shown to be in the chain by a transaction built on
-/// it: some descendant `completed` on a proof this store checked? Read down
-/// the coins' recorded spenders, through what is not `completed`.
+/// Which of `ids` are shown to be in the chain by a transaction built on
+/// them: some descendant `completed` on a proof this store checked.
 pub(crate) async fn shown_mined_on(
     conn: &mut SqliteConnection,
-    transaction_id: i64,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(shown_mined_sql()))
-        .bind(transaction_id)
-        .fetch_one(&mut *conn)
-        .await?)
-}
-
-fn shown_mined_sql() -> String {
-    let checked = super::held_receipts::checked_proof_condition("t.txid");
-    format!(
-        "WITH RECURSIVE built(id) AS ( \
-           SELECT spent_by FROM outputs WHERE transaction_id = ?1 AND spent_by IS NOT NULL \
-           UNION SELECT o.spent_by FROM built \
-             CROSS JOIN transactions t ON t.transaction_id = built.id AND +t.status <> 'completed' \
-             CROSS JOIN outputs o ON o.transaction_id = built.id WHERE o.spent_by IS NOT NULL) \
-         SELECT EXISTS (SELECT 1 FROM built CROSS JOIN transactions t ON t.transaction_id = built.id \
-                        WHERE +t.status = 'completed' AND {checked})"
-    )
+    ids: &[i64],
+) -> Result<HashSet<i64>> {
+    let line = Spends::on_read(conn).await?.built_on(conn, ids).await?;
+    let shown = line.shown();
+    // One proven itself is not shown by its own proof.
+    let by_another = |id: &i64| line.children(*id).any(|(_, by)| shown.contains(&by));
+    Ok(ids.iter().copied().filter(by_another).collect())
 }
 
 /// [`shown_mined_on`] of any row of `txid`.
@@ -169,18 +165,14 @@ pub(crate) async fn shown_mined_txid_on(conn: &mut SqliteConnection, txid: &str)
             .bind(txid)
             .fetch_all(&mut *conn)
             .await?;
-    for id in rows {
-        if shown_mined_on(conn, id).await? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(!rows.is_empty() && !shown_mined_on(conn, &rows).await?.is_empty())
 }
 
 /// A coin of the wallet that a transaction spends, as its row reads.
 #[derive(Debug)]
 struct Input {
     output_id: i64,
+    outpoint: Outpoint,
     spent_by: Option<i64>,
     /// The spender the row names, not ended.
     held: bool,
@@ -208,7 +200,7 @@ async fn inputs_on(
                  LEFT JOIN transactions by ON by.transaction_id = o.spent_by \
                  WHERE maker.txid IN (?1, upper(?1)) AND maker.user_id = ?3 AND o.user_id = ?3",
             )
-            .bind(source)
+            .bind(&source)
             .bind(i64::from(vout))
             .bind(user_id)
             .fetch_all(&mut *conn)
@@ -216,6 +208,7 @@ async fn inputs_on(
             .iter()
             .map(|row| Input {
                 output_id: row.get("output_id"),
+                outpoint: (source.clone(), vout),
                 spent_by: row.get("spent_by"),
                 held: row.get("held"),
                 maker: row.get("maker"),
@@ -232,15 +225,44 @@ async fn inputs_on(
 /// stands, stores a new row that stands, or completes one: a take (a status
 /// frame, a post's answer, the unfail task), a checked proof, a row a sync
 /// brings, a payment received. For each row of the txid that stands, each
-/// coin it spends whose row names another, or whose maker is ended, is
-/// recorded for it, and for the other too while that one stands, since the
-/// row of a coin may come to name either. A row `completed` on a checked
-/// proof then shows its parents ([`show_parents_on`]).
+/// coin it spends that another standing transaction spends too, or whose
+/// maker is ended, is recorded for it, and for each of the others. A row
+/// `completed` on a checked proof then shows its parents
+/// ([`show_parents_on`]).
 pub(crate) async fn record_standing_on(
     conn: &mut SqliteConnection,
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    let standing = standing_on(conn, txid).await?;
+    if standing.iter().all(|(.., inputs)| inputs.is_empty()) {
+        return Ok(());
+    }
+    let spends = Spends::on_write(conn).await?;
+    record_rows_on(conn, &spends, txid, standing, now).await
+}
+
+/// [`record_standing_on`] for a row a sync brought, `spends` read once for
+/// the chunk: each coin it spends that is free is closed as spent by it.
+pub(crate) async fn record_brought_on(
+    conn: &mut SqliteConnection,
+    spends: &Spends,
+    txid: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let standing = standing_on(conn, txid).await?;
+    let coins: Vec<i64> = standing
+        .iter()
+        .flat_map(|(.., inputs)| inputs.iter().map(|i| i.output_id))
+        .collect();
+    super::stored_spenders::close_spent_on(conn, spends, &coins, None).await?;
+    record_rows_on(conn, spends, txid, standing, now).await
+}
+
+/// A row that stands: its id, its user, its word and the coins it spends.
+type Standing = (i64, i64, String, Vec<Input>);
+
+async fn standing_on(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<Standing>> {
     let rows: Vec<(i64, i64, String)> = sqlx::query_as(
         "SELECT transaction_id, user_id, status FROM transactions \
          WHERE txid = ? AND status <> 'failed'",
@@ -248,20 +270,33 @@ pub(crate) async fn record_standing_on(
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
+    let mut standing = Vec::new();
     if rows.is_empty() {
-        return Ok(());
+        return Ok(standing);
     }
     let Some(tx) = super::abort_recovery::held_transaction_on(conn, txid).await? else {
-        return Ok(());
+        return Ok(standing);
     };
     for (id, user_id, status) in rows {
-        let inputs = inputs_on(conn, user_id, &tx).await?;
-        record_inputs_of(conn, id, &inputs, now).await?;
+        standing.push((id, user_id, status, inputs_on(conn, user_id, &tx).await?));
+    }
+    Ok(standing)
+}
+
+async fn record_rows_on(
+    conn: &mut SqliteConnection,
+    spends: &Spends,
+    txid: &str,
+    standing: Vec<Standing>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    for (id, user_id, status, inputs) in standing {
+        record_inputs_of(conn, spends, user_id, id, &inputs, now).await?;
         let proven = status == "completed"
             && inputs.iter().any(|i| i.maker_status != "completed")
             && has_checked_proof(conn, txid).await?;
         if proven {
-            show_parents_on(conn, user_id, inputs, now).await?;
+            show_parents_on(conn, spends, user_id, inputs, now).await?;
         }
     }
     Ok(())
@@ -277,20 +312,31 @@ async fn has_checked_proof(conn: &mut SqliteConnection, txid: &str) -> Result<bo
     )
 }
 
-/// The records of `id` for `inputs`, the coins its bytes spend.
+/// The records of `id` for `inputs`, the coins its bytes spend, and those of
+/// each other transaction that stands and spends one of them: by its bytes,
+/// or, with none yet, as the coin's row names it.
 async fn record_inputs_of(
     conn: &mut SqliteConnection,
+    spends: &Spends,
+    user_id: i64,
     id: i64,
     inputs: &[Input],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    for input in inputs {
-        let named = input.spent_by.filter(|by| *by != id);
-        if named.is_some() || input.maker_status == "failed" {
+    let coins: Vec<Outpoint> = inputs.iter().map(|i| i.outpoint.clone()).collect();
+    let others = spends.who_spends(conn, user_id, &coins, Some(id)).await?;
+    for (input, others) in inputs.iter().zip(others) {
+        let holder = input.spent_by.filter(|by| input.held && *by != id);
+        let others: BTreeSet<i64> = others
+            .iter()
+            .map(|other| other.transaction_id)
+            .chain(holder)
+            .collect();
+        if !others.is_empty() || input.maker_status == "failed" {
             record_on(conn, id, input.output_id, now).await?;
         }
-        if let Some(holder) = named.filter(|_| input.held) {
-            record_on(conn, holder, input.output_id, now).await?;
+        for other in others {
+            record_on(conn, other, input.output_id, now).await?;
         }
     }
     Ok(())
@@ -311,11 +357,12 @@ async fn record_inputs_of(
 /// back that the chain has already shown.)
 async fn show_parents_on(
     conn: &mut SqliteConnection,
+    spends: &Spends,
     user_id: i64,
     inputs: Vec<Input>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut to_show = inputs;
     while let Some(input) = to_show.pop() {
         if input.maker_status == "completed" || !seen.insert(input.maker) {
@@ -324,15 +371,16 @@ async fn show_parents_on(
         let Some(txid) = input.maker_txid.filter(|t| !t.is_empty()) else {
             continue;
         };
-        ask_for_proof_on(conn, &txid, now).await?;
         // Of bytes the store does not hold, or that are not this
-        // transaction's, nothing is known to be spent.
+        // transaction's, nothing is known to be spent, and a proof of it
+        // could not be stored.
         let Some(tx) = super::abort_recovery::held_transaction_on(conn, &txid).await? else {
             continue;
         };
+        ask_for_proof_on(conn, &txid, now).await?;
         super::abort_recovery::remark_inputs_spent_on(conn, &txid, &[], now).await?;
         let parents = inputs_on(conn, user_id, &tx).await?;
-        record_inputs_of(conn, input.maker, &parents, now).await?;
+        record_inputs_of(conn, spends, user_id, input.maker, &parents, now).await?;
         tracing::warn!(
             txid = %txid,
             was = %input.maker_status,
@@ -347,10 +395,8 @@ async fn show_parents_on(
 /// Puts the request of `txid` where the proof task asks at its own pace,
 /// `unmined`, until a proof is stored: a fetch, never a post (the send task
 /// reads no such request). One that is asked already keeps its word and its
-/// count; a purged one is made again from the bytes the store holds. A
-/// transaction the store has no bytes of is not asked for: its proof could
-/// not be stored.
-async fn ask_for_proof_on(
+/// count; a purged one is made again from the bytes the store holds.
+pub(crate) async fn ask_for_proof_on(
     conn: &mut SqliteConnection,
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
@@ -387,6 +433,17 @@ pub(crate) async fn record_ended_on(
     transaction_id: i64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    let spends = Spends::on_write(conn).await?;
+    record_ended_with(conn, &spends, transaction_id, now).await
+}
+
+/// [`record_ended_on`], `spends` read once for a sync's chunk.
+pub(crate) async fn record_ended_with(
+    conn: &mut SqliteConnection,
+    spends: &Spends,
+    transaction_id: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
     sqlx::query(
         "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother' \
          AND CASE WHEN json_valid(details) THEN json_extract(details, '$.transactionId') END = ?",
@@ -394,16 +451,22 @@ pub(crate) async fn record_ended_on(
     .bind(transaction_id)
     .execute(&mut *conn)
     .await?;
-    let children: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT t.transaction_id, o.output_id FROM outputs o \
-         JOIN transactions t ON t.transaction_id = o.spent_by \
-         WHERE o.transaction_id = ? AND t.status <> 'failed'",
-    )
-    .bind(transaction_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (child, coin) in children {
-        record_on(conn, child, coin, now).await?;
+    let line = spends.built_on(conn, &[transaction_id]).await?;
+    let mined = line.mined();
+    for (vout, child) in line.children(transaction_id) {
+        if !line.stands(child, &mined) {
+            continue;
+        }
+        let coin: Option<i64> = sqlx::query_scalar(
+            "SELECT output_id FROM outputs WHERE transaction_id = ? AND vout = ?",
+        )
+        .bind(transaction_id)
+        .bind(i64::from(vout))
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(coin) = coin {
+            record_on(conn, child, coin, now).await?;
+        }
     }
     Ok(())
 }

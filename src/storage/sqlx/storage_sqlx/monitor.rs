@@ -79,6 +79,11 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
+        // First the index of what transactions spend is brought up to date
+        // (`spends`): the passes below ask it. Not done, they ask the bytes.
+        if let Err(e) = self.catch_up_inputs().await {
+            tracing::warn!(error = %e, "the inputs of stored transactions were not all indexed; the next pass goes on");
+        }
         // A competitor a broadcaster's word named is asked for first: its
         // checked proof is the one evidence for the double-spend word
         // (bsv-stack-lean #66). Then this wallet's own requests.

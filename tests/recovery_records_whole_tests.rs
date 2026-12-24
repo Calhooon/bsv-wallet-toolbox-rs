@@ -160,10 +160,14 @@ async fn held(store: &StorageSqlx) -> (Vec<(String, String, i64, String)>, i64) 
     .fetch_all(store.pool())
     .await
     .unwrap();
-    let inputs = sqlx::query_scalar("SELECT COUNT(*) FROM tx_inputs")
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let inputs = sqlx::query_scalar(
+        // Not the coin the store was seeded with, whose inputs the first
+        // write that asks who spends a coin reads in.
+        "SELECT COUNT(*) FROM tx_inputs WHERE txid NOT IN (SELECT txid FROM proven_txs)",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     (bytes, inputs)
 }
 

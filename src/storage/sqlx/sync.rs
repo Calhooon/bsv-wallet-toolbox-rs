@@ -633,6 +633,7 @@ async fn apply_chunk(
     // The transactions whose coins this chunk may have moved, for the last
     // step ahead of the requests.
     let mut moved = BTreeSet::new();
+    let mut coins = Vec::new();
 
     // Process transactions
     if let Some(transactions) = &chunk.transactions {
@@ -723,7 +724,7 @@ async fn apply_chunk(
                 local_spent_by,
             )
             .await?;
-            moved.extend(other_spenders_on(&mut *conn, upsert_result.local_id).await?);
+            coins.push(upsert_result.local_id);
             remap(
                 output_id_map,
                 entity_names::OUTPUT,
@@ -826,8 +827,8 @@ async fn apply_chunk(
         }
     }
 
-    if !moved.is_empty() || chunk.outputs.as_ref().is_some_and(|o| !o.is_empty()) {
-        record_moved(&mut *conn, user_id, &moved).await?;
+    if !moved.is_empty() || !coins.is_empty() {
+        record_moved(&mut *conn, user_id, &moved, &coins).await?;
     }
 
     // Process proven tx reqs last: `notify` names transactions by id.
@@ -861,47 +862,55 @@ async fn apply_chunk(
     Ok(result)
 }
 
-/// The transactions that stand and spend the coin `output_id` beside the one
-/// its row names, as the records of inputs have them (`tx_inputs`, written
-/// with the bytes): a transaction comes in a chunk ahead of the coins it
-/// spends, so one brought `completed` is looked for again from its coin.
-async fn other_spenders_on(conn: &mut SqliteConnection, output_id: i64) -> Result<Vec<i64>> {
-    Ok(sqlx::query_scalar(
-        "SELECT t.transaction_id FROM outputs o \
-         JOIN tx_inputs i ON i.source_txid = lower(o.txid) AND i.source_vout = o.vout \
-         JOIN transactions t ON t.txid = i.txid AND t.user_id = o.user_id \
-         WHERE o.output_id = ? AND t.transaction_id IS NOT o.spent_by AND t.status <> 'failed'",
-    )
-    .bind(output_id)
-    .fetch_all(&mut *conn)
-    .await?)
-}
-
-/// What a chunk's rows do to the change offered (`contested_change`), read
-/// once its transactions and its outputs are written: each transaction it
-/// brought or whose coin it brought that ended or stands, and each one in
-/// flight here, whose coins its outputs may have given to another.
+/// What a chunk's rows do to the coins and to the change offered, read once
+/// its transactions and its outputs are written (`contested_change`): each
+/// of `moved`, the transactions it brought, that ended or stands; each that
+/// stands and spends one of `coins`, the outputs it brought, since a
+/// transaction comes in a chunk ahead of the coins it spends; and each
+/// `completed` one built on one it brought. A coin that reads free and that
+/// one of them spends is closed as spent by it.
 async fn record_moved(
     conn: &mut SqliteConnection,
     user_id: i64,
     moved: &BTreeSet<i64>,
+    coins: &[i64],
 ) -> Result<()> {
+    let spends = super::spends::Spends::on_write(conn).await?;
+    super::stored_spenders::close_spent_on(conn, &spends, coins, None).await?;
+    let outpoints: Vec<(String, u32)> = sqlx::query_as(
+        "SELECT lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
+         FROM json_each(?) brought CROSS JOIN outputs o ON o.output_id = brought.value \
+         CROSS JOIN transactions t ON t.transaction_id = o.transaction_id \
+         WHERE source IS NOT NULL",
+    )
+    .bind(serde_json::to_string(coins)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut touched = moved.clone();
+    let named = spends.named_at(conn, user_id, &outpoints).await?;
+    touched.extend(named.into_iter().flatten());
+    let brought: Vec<i64> = moved.iter().copied().collect();
+    let line = spends.built_on(conn, &brought).await?;
+    let proven = line.members.iter().filter(|(_, member)| member.proven);
+    touched.extend(proven.map(|(id, _)| *id));
+
     let rows: Vec<(i64, Option<String>, String)> = sqlx::query_as(
-        "SELECT transaction_id, txid, status FROM transactions WHERE user_id = ?1 \
-         AND (transaction_id IN (SELECT value FROM json_each(?2)) \
-              OR status IN ('sending', 'unproven', 'nosend', 'unprocessed', 'nonfinal', 'unfail')) \
-         ORDER BY transaction_id",
+        "SELECT transaction_id, txid, status FROM json_each(?2) \
+         CROSS JOIN transactions ON transaction_id = value \
+         WHERE user_id = ?1 ORDER BY transaction_id",
     )
     .bind(user_id)
-    .bind(serde_json::to_string(moved)?)
+    .bind(serde_json::to_string(&touched)?)
     .fetch_all(&mut *conn)
     .await?;
     let now = Utc::now();
     for (id, txid, status) in rows {
         if status == "failed" {
-            super::contested_change::record_ended_on(conn, id, now).await?;
+            if moved.contains(&id) {
+                super::contested_change::record_ended_with(conn, &spends, id, now).await?;
+            }
         } else if let Some(txid) = txid.filter(|t| !t.is_empty()) {
-            super::contested_change::record_standing_on(conn, &txid, now).await?;
+            super::contested_change::record_brought_on(conn, &spends, &txid, now).await?;
         }
     }
     Ok(())

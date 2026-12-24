@@ -256,9 +256,10 @@ pub async fn utxo_verdict(
 }
 
 impl StorageSqlx {
-    /// The transactions of this wallet built on `root_txid`: every spender of
-    /// one of its outputs, recursively, in walk order (depth 1 first). The
-    /// root itself is not included. Read-only.
+    /// The transactions of this wallet built on `root_txid`: every one whose
+    /// bytes spend one of its outputs, recursively, no further than a
+    /// `completed` one, in walk order (depth 1 first). The root itself is not
+    /// included. Read-only.
     pub async fn poisoned_descendants(&self, root_txid: &str) -> Result<Vec<PoisonedTx>> {
         self.poisoned_descendants_with(root_txid, &[]).await
     }
@@ -271,62 +272,42 @@ impl StorageSqlx {
         root_txid: &str,
         also: &[i64],
     ) -> Result<Vec<PoisonedTx>> {
-        let root: Option<(i64,)> =
-            sqlx::query_as("SELECT transaction_id FROM transactions WHERE txid = ?")
+        let mut conn = self.pool().acquire().await?;
+        let spends = super::spends::Spends::on_read(&mut conn).await?;
+        let mut roots: Vec<i64> =
+            sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ? LIMIT 1")
                 .bind(root_txid)
-                .fetch_optional(self.pool())
+                .fetch_all(&mut *conn)
                 .await?;
-
-        // Frontier: (transaction_id, depth). The root's spenders are found
-        // through its transactions row when this wallet holds one, and
-        // through the outputs' own txid column otherwise (a coin received
-        // from a transaction this wallet never recorded).
-        let mut frontier: Vec<(i64, u32)> = Vec::new();
-        let mut visited: HashSet<i64> = HashSet::new();
-        match root {
-            Some((id,)) => {
-                visited.insert(id);
-                frontier.extend(
-                    self.spenders_of_transaction(id)
-                        .await?
-                        .into_iter()
-                        .map(|c| (c, 1)),
-                );
-            }
-            None => {
-                let rows = sqlx::query(
-                    "SELECT DISTINCT spent_by FROM outputs WHERE txid = ? AND spent_by IS NOT NULL",
-                )
-                .bind(root_txid)
-                .fetch_all(self.pool())
-                .await?;
-                frontier.extend(rows.iter().map(|r| (r.get::<i64, _>("spent_by"), 1)));
-            }
+        // A root this wallet holds no row of (a coin received from a
+        // transaction it never recorded) is found by its own outputs, and
+        // what spends them is the walk's first step.
+        let held = !roots.is_empty();
+        roots.extend(also);
+        if !held {
+            roots.extend(spends.spenders_of(&mut conn, root_txid).await?);
         }
-        for id in also {
-            if visited.insert(*id) {
-                frontier.extend(
-                    self.spenders_of_transaction(*id)
-                        .await?
-                        .into_iter()
-                        .map(|c| (c, 1)),
-                );
-            }
+        let line = spends.built_on(&mut conn, &roots).await?;
+        let mut walked = line.walk(&roots);
+        if !held {
+            let first = roots.iter().filter(|id| !also.contains(id));
+            walked = first
+                .map(|id| (*id, 1))
+                .chain(walked.iter().map(|(id, depth)| (*id, depth + 1)))
+                .collect();
         }
 
         let mut chain: Vec<PoisonedTx> = Vec::new();
-        let mut index = 0usize;
-        while index < frontier.len() {
-            let (id, depth) = frontier[index];
-            index += 1;
-            if !visited.insert(id) {
-                continue;
-            }
+        for (id, depth) in walked {
+            // One ended and given its coins back is walked through and has
+            // nothing left to retire.
             let row = sqlx::query(
-                "SELECT txid, status, is_outgoing FROM transactions WHERE transaction_id = ?",
+                "SELECT txid, status, is_outgoing FROM transactions t WHERE transaction_id = ? \
+                 AND (status <> 'failed' OR EXISTS \
+                      (SELECT 1 FROM outputs o WHERE o.spent_by = t.transaction_id))",
             )
             .bind(id)
-            .fetch_optional(self.pool())
+            .fetch_optional(&mut *conn)
             .await?;
             let Some(row) = row else {
                 continue;
@@ -339,9 +320,6 @@ impl StorageSqlx {
                 is_outgoing: is_outgoing != 0,
                 depth,
             });
-            for child in self.spenders_of_transaction(id).await? {
-                frontier.push((child, depth + 1));
-            }
         }
         Ok(chain)
     }
@@ -361,19 +339,6 @@ impl StorageSqlx {
         .fetch_optional(self.pool())
         .await?;
         Ok(ended.is_some())
-    }
-
-    /// `transaction_id`s of the transactions spending an output of
-    /// `transaction_id`.
-    async fn spenders_of_transaction(&self, transaction_id: i64) -> Result<Vec<i64>> {
-        let rows = sqlx::query(
-            "SELECT DISTINCT spent_by FROM outputs \
-             WHERE transaction_id = ? AND spent_by IS NOT NULL ORDER BY spent_by",
-        )
-        .bind(transaction_id)
-        .fetch_all(self.pool())
-        .await?;
-        Ok(rows.iter().map(|r| r.get::<i64, _>("spent_by")).collect())
     }
 
     /// The unproven (or failed) transactions of this wallet whose outputs
@@ -873,7 +838,13 @@ impl StorageSqlx {
 
         // The req, then the transaction: a retire interrupted between the
         // two leaves an `invalid` req on a live row, which review_status's
-        // first check fails and its descendants check then retires from.
+        // first check fails and its descendants check then retires from. One
+        // proven since the walk, itself or by one built on it, is left whole.
+        let mut write = self.write_tx().await?;
+        if !self.may_end_on(&mut write, tx).await? {
+            write.rollback().await?;
+            return Ok(());
+        }
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? \
              WHERE txid = ? AND status NOT IN ('completed')",
@@ -881,8 +852,9 @@ impl StorageSqlx {
         .bind(req_status)
         .bind(now)
         .bind(&tx.txid)
-        .execute(&mut *self.writer_conn().await?)
+        .execute(&mut *write)
         .await?;
+        super::storage_sqlx::commit(write).await?;
         #[cfg(test)]
         if self.take_cut_next_retirement() {
             return Err(crate::error::Error::StoreBusy {
@@ -909,6 +881,27 @@ impl StorageSqlx {
         Ok(())
     }
 
+    /// Whether the walk may still end `tx`: its row is there, not
+    /// `completed`, and no transaction built on it shows it in the chain.
+    async fn may_end_on(&self, conn: &mut sqlx::SqliteConnection, tx: &PoisonedTx) -> Result<bool> {
+        let word: Option<String> =
+            sqlx::query_scalar("SELECT status FROM transactions WHERE transaction_id = ?")
+                .bind(tx.transaction_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let proven = word.is_none_or(|word| word == "completed")
+            || !super::contested_change::shown_mined_on(conn, &[tx.transaction_id])
+                .await?
+                .is_empty();
+        if proven {
+            tracing::warn!(
+                txid = %tx.txid,
+                "poisoned chain: proven since the walk, left as it is"
+            );
+        }
+        Ok(!proven)
+    }
+
     /// THE WRITE THAT ENDS ONE OF THE CHAIN, all of it or none: a coin is
     /// freed only in the write that ends the transaction it was held for.
     /// `tx` `failed` (one ended already stays so), its own outputs
@@ -923,19 +916,8 @@ impl StorageSqlx {
         report: &mut PoisonReport,
     ) -> Result<bool> {
         let mut write = self.write_tx().await?;
-        let word: Option<String> =
-            sqlx::query_scalar("SELECT status FROM transactions WHERE transaction_id = ?")
-                .bind(tx.transaction_id)
-                .fetch_optional(&mut *write)
-                .await?;
-        if word.is_none_or(|word| word == "completed")
-            || super::contested_change::shown_mined_on(&mut write, tx.transaction_id).await?
-        {
+        if !self.may_end_on(&mut write, tx).await? {
             write.rollback().await?;
-            tracing::warn!(
-                txid = %tx.txid,
-                "poisoned chain: proven since the walk, left as it is"
-            );
             return Ok(false);
         }
         let failed = sqlx::query(

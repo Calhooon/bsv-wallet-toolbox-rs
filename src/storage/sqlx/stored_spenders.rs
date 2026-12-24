@@ -63,12 +63,12 @@
 //!
 //! A caller that would free a coin frees none while a counted row is held.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
-use futures::TryStreamExt;
 use sqlx::{Row, SqliteConnection};
 
 use super::contested_change::shown_mined_on;
+use super::spends::{Outpoint, Spends};
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
 
@@ -112,7 +112,9 @@ async fn stands_or_is_shown(
     row: &sqlx::sqlite::SqliteRow,
 ) -> Result<bool> {
     Ok(row.get::<String, _>("status") != "failed"
-        || shown_mined_on(conn, row.get("transaction_id")).await?)
+        || !shown_mined_on(conn, &[row.get("transaction_id")])
+            .await?
+            .is_empty())
 }
 
 /// Which transactions of this store that are not failed (or are, and a
@@ -120,8 +122,8 @@ async fn stands_or_is_shown(
 /// by their bytes (`transactions.raw_tx`, else the linked `proven_txs.raw_tx`)
 /// or recorded as `spent_by` on a row of the outpoint, and how many
 /// transactions that could hide a spender cannot be read. Four reads on
-/// `conn`: a byte search (`instr`, a scan of the bytes of every transaction
-/// not failed, no index) whose candidates are each parsed, the recorded
+/// `conn`: a byte search (`instr`, a scan of the bytes of every transaction;
+/// not the index of `spends`, which says nothing of a row it could not read) whose candidates are each parsed, the recorded
 /// spenders, the bytes of the outpoint's own transaction, and a count of
 /// the rows that could hide a spender (module docs).
 ///
@@ -139,9 +141,7 @@ pub(crate) async fn stored_spenders_of_output(
     let candidates = sqlx::query(
         "SELECT t.transaction_id, t.txid, t.status, t.raw_tx AS t_raw, p.raw_tx AS p_raw \
          FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
-         WHERE (t.status != 'failed' OR EXISTS (SELECT 1 FROM outputs made \
-                WHERE made.transaction_id = t.transaction_id AND made.spent_by IS NOT NULL)) \
-           AND (instr(t.raw_tx, ?) > 0 OR instr(p.raw_tx, ?) > 0) \
+         WHERE instr(t.raw_tx, ?) > 0 OR instr(p.raw_tx, ?) > 0 \
          ORDER BY t.transaction_id",
     )
     .bind(&needle)
@@ -257,105 +257,64 @@ pub(crate) async fn stored_spenders_of_output(
     Ok(answer)
 }
 
-/// The user's transactions, but `?2`, whose bytes carry one of the coins
-/// `?3`: every one that stands, whatever its row's dates, and of the
-/// `failed` ones those an output of which is spent, since a child that is
-/// mined shows its parent mined (`contested_change::shown_mined_on`).
-const STANDING_SPENDERS_SQL: &str =
-    "WITH coin(bytes) AS MATERIALIZED (SELECT unhex(value) FROM json_each(?3)) \
-     SELECT t.transaction_id, t.status, COALESCE(NULLIF(t.raw_tx, X''), p.raw_tx) AS raw \
-     FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
-     WHERE t.user_id = ?1 AND t.transaction_id IS NOT ?2 \
-       AND (t.status <> 'failed' OR EXISTS (SELECT 1 FROM outputs made \
-            WHERE made.transaction_id = t.transaction_id AND made.spent_by IS NOT NULL)) \
-       AND raw IS NOT NULL \
-       AND EXISTS (SELECT 1 FROM coin WHERE instr(raw, coin.bytes) > 0) \
-     ORDER BY t.transaction_id";
-
 /// A COIN A STANDING TRANSACTION SPENDS IS OPENED BY NO ABORT AND NO
 /// RELEASE. Called in the write that opened `outputs`, whatever opened them:
-/// each one that a transaction of its own user spends by its bytes, whatever
-/// that one's status but `failed` (and a `failed` one a mined child shows),
-/// is closed again as spent by it, a mined one ahead of any other. Two
-/// transactions of the wallet spend one coin where the network took one the
-/// wallet had given up, after the coin went to another: the coin's row names
-/// one of them, and only the bytes tell of the other once that one ends.
-///
-/// NO DATE DECIDES IT: a row's dates are a host's clock, or those of the
-/// store a sync read. One pass over the bytes of the user's transactions
-/// ([`STANDING_SPENDERS_SQL`]), those that carry an outpoint parsed, so it
-/// grows with the wallet's past; a read keyed by the coin is #967's next
-/// step. `ending` is the transaction whose end opened them. Returns the
+/// each one that a transaction of its own user but `ending`, whose end opened
+/// them, spends by its bytes and stands (`spends`) is closed again as spent
+/// by it, a mined one ahead of any other. Two transactions of the wallet
+/// spend one coin where the network took one the wallet had given up, after
+/// the coin went to another: the coin's row names one of them, and only the
+/// bytes tell of the other once that one ends. No date decides it: a row's
+/// dates are a host's clock, or those of the store a sync read. Returns the
 /// outputs closed.
 pub(crate) async fn close_if_spent_here(
     conn: &mut SqliteConnection,
     outputs: &[i64],
     ending: Option<i64>,
 ) -> Result<HashSet<i64>> {
-    let mut closed = HashSet::new();
     if outputs.is_empty() {
-        return Ok(closed);
+        return Ok(HashSet::new());
     }
-    let opened: Vec<(i64, i64, String, u32)> = sqlx::query_as(
+    let spends = Spends::on_write(conn).await?;
+    close_spent_on(conn, &spends, outputs, ending).await
+}
+
+/// [`close_if_spent_here`], `spends` read by the caller.
+pub(crate) async fn close_spent_on(
+    conn: &mut SqliteConnection,
+    spends: &Spends,
+    outputs: &[i64],
+    ending: Option<i64>,
+) -> Result<HashSet<i64>> {
+    let mut closed = HashSet::new();
+    let open: Vec<(i64, i64, String, u32)> = sqlx::query_as(
         "SELECT o.output_id, o.user_id, \
                 lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
-         FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
-         WHERE o.output_id IN (SELECT value FROM json_each(?)) AND o.spendable = 1 \
-           AND source IS NOT NULL",
+         FROM json_each(?) asked CROSS JOIN outputs o ON o.output_id = asked.value \
+         CROSS JOIN transactions t ON t.transaction_id = o.transaction_id \
+         WHERE o.spendable = 1 AND source IS NOT NULL",
     )
     .bind(serde_json::to_string(outputs)?)
     .fetch_all(&mut *conn)
     .await?;
-    if opened.is_empty() {
-        return Ok(closed);
-    }
-    let users: BTreeSet<i64> = opened.iter().map(|(_, user, ..)| *user).collect();
+    let users: BTreeSet<i64> = open.iter().map(|(_, user, ..)| *user).collect();
     for user in users {
-        let coins: HashMap<(String, u32), i64> = opened
+        let (ids, coins): (Vec<i64>, Vec<Outpoint>) = open
             .iter()
             .filter(|(_, of, ..)| *of == user)
-            .map(|(id, _, txid, vout)| ((txid.clone(), *vout), *id))
-            .collect();
-        let needles: Vec<String> = coins
-            .keys()
-            .filter_map(super::competitor_proof::outpoint_bytes)
-            .map(hex::encode)
-            .collect();
-        let needles = serde_json::to_string(&needles)?;
-        let mut spent = Vec::new();
-        {
-            let mut standing = sqlx::query_as::<_, (i64, String, Vec<u8>)>(STANDING_SPENDERS_SQL)
-                .bind(user)
-                .bind(ending)
-                .bind(&needles)
-                .fetch(&mut *conn);
-            while let Some((spender, status, raw)) = standing.try_next().await? {
-                let Ok(tx) = bsv_rs::transaction::Transaction::from_binary(&raw) else {
-                    continue;
-                };
-                for outpoint in super::internalize_action::extract_input_outpoints(&tx) {
-                    if let Some(output) = coins.get(&outpoint) {
-                        spent.push((*output, spender, status.clone()));
-                    }
-                }
-            }
-        }
-        let mut standing = Vec::new();
-        for (output, spender, status) in spent {
-            let mined = status == "completed" || shown_mined_on(conn, spender).await?;
-            if mined || status != "failed" {
-                standing.push((!mined, output, spender));
-            }
-        }
-        standing.sort_unstable();
-        for (_, output, spender) in standing {
-            if closed.insert(output) {
-                sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
-                    .bind(spender)
-                    .bind(output)
-                    .execute(&mut *conn)
-                    .await?;
-            }
+            .map(|(id, _, txid, vout)| (*id, (txid.clone(), *vout)))
+            .unzip();
+        let spenders = spends.who_spends(conn, user, &coins, ending).await?;
+        for (output, spenders) in ids.into_iter().zip(spenders) {
+            let Some(first) = spenders.first() else {
+                continue;
+            };
+            sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
+                .bind(first.transaction_id)
+                .bind(output)
+                .execute(&mut *conn)
+                .await?;
+            closed.insert(output);
         }
     }
     Ok(closed)
