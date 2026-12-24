@@ -113,3 +113,93 @@ async fn what_was_kept_follows_every_commit_to_a_file() {
     let other = StorageSqlx::open(path).await.unwrap();
     follows_every_commit(&s, &other).await;
 }
+
+/// An ordinary write keeps what was read: another payment, its request, a
+/// coin of its own, an event, a mark, and one rolled back.
+#[tokio::test]
+async fn a_write_that_cannot_change_it_keeps_it() {
+    let s = crate::storage::sqlx::reorg_tests::storage().await;
+    let (user, _) = withholding(&s).await;
+    let tx = |n: u8| {
+        let mut tx = bsv_rs::transaction::Transaction::new();
+        let source = bsv_rs::transaction::TransactionInput::new(
+            format!("{:064x}", 0xff - n).parse().unwrap(),
+            0,
+        );
+        tx.add_input(source).unwrap();
+        tx
+    };
+    let first = s.withheld_change_of(user).await.unwrap();
+    let raw = tx(1).to_binary();
+    let insert = "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
+           description, txid, raw_tx, created_at, updated_at) \
+         VALUES (?1, 'unproven', ?2, 1, 0, 'a payment', ?2, ?3, '2026-01-01', '2026-01-01')";
+    sqlx::query(insert)
+        .bind(user)
+        .bind(tx(1).id())
+        .bind(&raw)
+        .execute(s.writer())
+        .await
+        .unwrap();
+    for write in [
+        "INSERT INTO outputs (user_id, transaction_id, spendable, change, vout, satoshis, \
+           provided_by, purpose, type, created_at, updated_at) \
+         SELECT 1, MAX(transaction_id), 1, 1, 0, 100, 'storage', 'change', 'P2PKH', '2026-01-01', \
+           '2026-01-01' FROM transactions",
+        "INSERT INTO proven_tx_reqs (txid, status, history, notify, raw_tx, created_at, updated_at) \
+         SELECT txid, 'unmined', '{}', '{}', raw_tx, '2026-01-01', '2026-01-01' \
+         FROM transactions ORDER BY transaction_id DESC LIMIT 1",
+        "UPDATE proven_tx_reqs SET attempts = attempts + 1",
+        "UPDATE transactions SET status = 'completed' WHERE raw_tx IS NOT NULL",
+        "INSERT INTO monitor_events (event, details, created_at, updated_at) \
+         VALUES ('other', '', '2026-01-01', '2026-01-01')",
+        "INSERT INTO monitor_state (key, value) VALUES ('other', 1)",
+    ] {
+        sqlx::query(write).execute(s.writer()).await.unwrap();
+        let kept = s.withheld_change_of(user).await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &kept), "read again after {write}");
+    }
+    // A payment that spends the withheld change, by its bytes alone.
+    let mut child = bsv_rs::transaction::Transaction::new();
+    let withheld =
+        bsv_rs::transaction::TransactionInput::new(format!("{:064x}", 2).parse().unwrap(), 0);
+    child.add_input(withheld).unwrap();
+    sqlx::query(insert)
+        .bind(user)
+        .bind(child.id())
+        .bind(child.to_binary())
+        .execute(s.writer())
+        .await
+        .unwrap();
+    let after = s.withheld_change_of(user).await.unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &after), "not read again");
+}
+
+/// A read during a write answers what is committed, and keeps nothing that a
+/// later one would take for the state after it.
+#[tokio::test]
+async fn a_read_during_a_write_is_not_taken_for_one_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.db");
+    let s = StorageSqlx::open(path.to_str().unwrap()).await.unwrap();
+    s.migrate("w", &"1".repeat(64)).await.unwrap();
+    let (user, output) = withholding(&s).await;
+    for kept_before in [false, true] {
+        if kept_before {
+            s.withheld_change_of(user).await.unwrap();
+        }
+        let mut write = s.write_tx().await.unwrap();
+        sqlx::query("UPDATE transactions SET status = 'completed' WHERE reference = 'r0'")
+            .execute(&mut *write)
+            .await
+            .unwrap();
+        assert_eq!(s.withheld_change_of(user).await.unwrap().ids, [output]);
+        write.commit().await.unwrap();
+        assert!(s.withheld_change_of(user).await.unwrap().ids.is_empty());
+        sqlx::query("UPDATE transactions SET status = 'failed' WHERE reference = 'r0'")
+            .execute(s.writer())
+            .await
+            .unwrap();
+        assert_eq!(s.withheld_change_of(user).await.unwrap().ids, [output]);
+    }
+}

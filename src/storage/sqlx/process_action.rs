@@ -1023,7 +1023,6 @@ pub(super) async fn process_action_writes(
             raw_tx,
         )
         .await?;
-        recovery_records::record_inputs_on(&mut *tx, txid, raw_tx).await?;
 
         // The reference marks every signed output spendable, including noSend.
         // Its transaction status gates allocation until the action is posted.
@@ -1072,6 +1071,7 @@ pub(super) async fn process_action_writes(
             found_tx.transaction_id,
         )
         .await?;
+        super::spends::index_on(&mut *tx, txid, raw_tx).await?;
 
         if args.is_no_send && !args.is_send_with {
             txids_to_broadcast = Vec::new();

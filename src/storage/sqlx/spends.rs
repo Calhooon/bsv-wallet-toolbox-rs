@@ -15,9 +15,10 @@
 //!
 //! THE CATCH-UP moves them: beside the Monitor's proof pass, in batches with the
 //! writer let go between two and a bounded time a pass
-//! ([`StorageSqlx::catch_up_inputs`]), and a write
-//! that asks a question and finds more than a [`HANDFUL`] of rows past them
-//! and no more than [`FEW`].
+//! ([`StorageSqlx::catch_up_inputs`]); a door that stores bytes moves them
+//! over its own rows ([`index_on`]); and a write that asks a question reads
+//! in what it finds past them, where that is more than a [`HANDFUL`] and no
+//! more than [`FEW`].
 //!
 //! What it cannot see: bytes a version from before 010 writes, on a store
 //! this one has read, into a row that was there already.
@@ -142,6 +143,35 @@ async fn read_in(conn: &mut SqliteConnection, rows: &[Held]) -> Result<()> {
         );
         upsert.build().execute(&mut *conn).await?;
     }
+    Ok(())
+}
+
+/// Puts what `raw_tx`, the bytes `txid`'s rows hold from this write on,
+/// spends in the index, and moves each mark over its rows: to the end where
+/// no other row with bytes stands past it, else to the first of those.
+/// Called by each door that stores bytes, after the last row that takes them.
+pub(crate) async fn index_on(conn: &mut SqliteConnection, txid: &str, raw_tx: &[u8]) -> Result<()> {
+    super::recovery_records::record_inputs_on(&mut *conn, txid, raw_tx).await?;
+    let to = HOLDERS.iter().map(|(table, id)| {
+        let key = mark(table);
+        let read = format!("COALESCE((SELECT value FROM monitor_state WHERE key = '{key}'), 0)");
+        format!(
+            "SELECT '{key}' AS key, {read} AS read, COALESCE( \
+               (SELECT {id} - 1 FROM {table} WHERE {id} > {read} AND length(raw_tx) > 0 \
+                  AND lower(txid) <> ?1 ORDER BY {id} LIMIT 1), \
+               (SELECT MAX({id}) FROM {table})) AS past"
+        )
+    });
+    let sql = format!(
+        "INSERT INTO monitor_state (key, value) \
+         SELECT key, past FROM ({}) WHERE past > read \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+        to.collect::<Vec<_>>().join(" UNION ALL ")
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(txid.to_ascii_lowercase())
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -428,6 +458,16 @@ impl Spends {
     /// For a question asked in a write: a handful of rows past the marks is
     /// parsed, and a few more are read into the index first.
     pub async fn on_write(conn: &mut SqliteConnection) -> Result<Self> {
+        Self::on_write_past(conn, HANDFUL).await
+    }
+
+    /// [`Self::on_write`] in a write that has stored rows of its own and put
+    /// their inputs in the index: the marks go over them.
+    pub async fn on_own_write(conn: &mut SqliteConnection) -> Result<Self> {
+        Self::on_write_past(conn, 0).await
+    }
+
+    async fn on_write_past(conn: &mut SqliteConnection, handful: usize) -> Result<Self> {
         let sql = format!(
             "{} UNION ALL SELECT {RECORDS}, 0, NULL, NULL WHERE {} \
              UNION ALL SELECT {NOTES}, 0, NULL, NULL WHERE {}",
@@ -453,7 +493,7 @@ impl Spends {
                 super::unread_bytes::note_on(conn, txid).await?;
             }
             noted |= !spends.unread.is_empty();
-        } else if rows.len() > HANDFUL || !rows.iter().all(|row| spends.pass(row)) {
+        } else if rows.len() > handful || !rows.iter().all(|row| spends.pass(row)) {
             spends.past.clear();
             read_in(conn, &rows).await?;
             noted = true;

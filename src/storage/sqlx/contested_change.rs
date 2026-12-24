@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use sqlx::{Row, SqliteConnection};
 
+use super::competitor_proof::inputs_of;
 use super::spends::{Line, Outpoint, Spends};
 use crate::error::Result;
 
@@ -79,11 +80,188 @@ pub(crate) async fn withheld_change_on(
     conn: &mut SqliteConnection,
     user_id: i64,
 ) -> Result<Vec<i64>> {
+    Ok(withheld_from_on(conn, user_id).await?.0)
+}
+
+/// WHAT THE ANSWER WAS READ FROM: the rows and the coins that, unchanged,
+/// leave it as it is ([`Self::holds`]).
+#[derive(Default)]
+pub(crate) struct ReadFrom {
+    /// The transactions looked at, and their txids.
+    members: HashSet<i64>,
+    txids: HashSet<String>,
+    /// Those of them that are not `completed`: what spends their outputs,
+    /// and the outputs themselves, matter.
+    open: HashSet<i64>,
+    open_txids: HashSet<String>,
+    /// The coins the records name.
+    coins: HashSet<i64>,
+    outpoints: HashSet<Outpoint>,
+    /// Who was known to spend one of those, by the outpoint.
+    spends: HashSet<(Outpoint, String)>,
+}
+
+/// Rows of the store that were written, by their row numbers; of the
+/// transactions, those deleted too.
+#[derive(Default)]
+pub(crate) struct Written {
+    pub transactions: Vec<i64>,
+    pub outputs: Vec<i64>,
+    pub monitor_events: Vec<i64>,
+    pub proven_txs: Vec<i64>,
+    pub proven_tx_reqs: Vec<i64>,
+    pub proof_root_checks: Vec<i64>,
+}
+
+/// What rows [`Written`] say now.
+#[derive(Default)]
+pub(crate) struct Said {
+    /// One is a record of a coin two transactions want.
+    record: bool,
+    transactions: Vec<i64>,
+    /// Each output and its maker.
+    outputs: Vec<(i64, i64)>,
+    /// The txids of the proofs and of their checks.
+    proofs: Vec<String>,
+    /// What each transaction spends whose bytes, or whose row, were written;
+    /// `None` where no copy of its bytes can be read.
+    spends: Vec<(String, Option<Vec<Outpoint>>)>,
+}
+
+/// One statement, since a listing waits for it: SQLite's `data_version` (0),
+/// then the rows of [`Written`]: a record (1), an output and its maker (2),
+/// a proof's check (3), a proof (4), a transaction (5) and a request (6), the
+/// last three with their bytes.
+const WRITTEN_SQL: &str = "\
+    SELECT 0, data_version, NULL, NULL, NULL FROM pragma_data_version \
+    UNION ALL SELECT 1, event_id, NULL, NULL, NULL FROM json_each(?1) CROSS JOIN monitor_events \
+      ON event_id = value WHERE +event = 'inputHeldByAnother' \
+    UNION ALL SELECT 2, output_id, transaction_id, NULL, NULL FROM json_each(?2) \
+      CROSS JOIN outputs ON output_id = value \
+    UNION ALL SELECT 3, 0, NULL, lower(txid), NULL FROM json_each(?3) \
+      CROSS JOIN proof_root_checks c ON c.rowid = value \
+    UNION ALL SELECT 4, 0, NULL, lower(txid), raw_tx FROM json_each(?4) \
+      CROSS JOIN proven_txs ON proven_tx_id = value \
+    UNION ALL SELECT 5, 0, NULL, lower(txid), raw_tx FROM json_each(?5) \
+      CROSS JOIN transactions ON transaction_id = value \
+    UNION ALL SELECT 6, 0, NULL, lower(txid), raw_tx FROM json_each(?6) \
+      CROSS JOIN proven_tx_reqs ON proven_tx_req_id = value";
+
+/// What `written` says now, and the store's `data_version` on `conn`.
+pub(crate) async fn said_on(conn: &mut SqliteConnection, written: Written) -> Result<(i64, Said)> {
+    type Row = (i64, i64, Option<i64>, Option<String>, Option<Vec<u8>>);
+    let rows: Vec<Row> = sqlx::query_as(WRITTEN_SQL)
+        .bind(serde_json::to_string(&written.monitor_events)?)
+        .bind(serde_json::to_string(&written.outputs)?)
+        .bind(serde_json::to_string(&written.proof_root_checks)?)
+        .bind(serde_json::to_string(&written.proven_txs)?)
+        .bind(serde_json::to_string(&written.transactions)?)
+        .bind(serde_json::to_string(&written.proven_tx_reqs)?)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut version = 0;
+    let mut said = Said {
+        transactions: written.transactions,
+        ..Said::default()
+    };
+    let mut spends: BTreeMap<String, Option<Vec<Outpoint>>> = BTreeMap::new();
+    for (what, id, maker, txid, raw) in rows {
+        let txid = txid.filter(|txid| !txid.is_empty());
+        match (what, maker, txid) {
+            (0, ..) => version = id,
+            (1, ..) => said.record = true,
+            (2, Some(maker), _) => said.outputs.push((id, maker)),
+            (3, _, Some(txid)) => said.proofs.push(txid),
+            (4..=6, _, Some(txid)) => {
+                if what == 4 {
+                    said.proofs.push(txid.clone());
+                }
+                let raw = raw.unwrap_or_default();
+                let read = |txid: &str| super::abort_recovery::transaction_of(txid, &raw);
+                match spends.get_mut(&txid) {
+                    Some(Some(_)) => {}
+                    Some(none) => *none = read(&txid).map(|tx| inputs_of(&tx)),
+                    None => {
+                        let inputs = read(&txid).map(|tx| inputs_of(&tx));
+                        spends.insert(txid, inputs);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (txid, inputs) in spends {
+        let inputs = match inputs {
+            Some(inputs) => Some(inputs),
+            None => {
+                let held = super::abort_recovery::held_transaction_on(conn, &txid).await?;
+                held.map(|tx| inputs_of(&tx))
+            }
+        };
+        said.spends.push((txid, inputs));
+    }
+    Ok((version, said))
+}
+
+impl ReadFrom {
+    fn of(line: &Line, coins: &BTreeMap<i64, Coin>) -> Self {
+        let txid = |id: &i64| {
+            let txid = line.members.get(id)?.txid.as_deref()?;
+            (!txid.is_empty()).then(|| txid.to_ascii_lowercase())
+        };
+        let still = line.members.iter().filter(|(_, m)| m.status != "completed");
+        let open: HashSet<i64> = still.map(|(id, _)| *id).collect();
+        let built = line.spends.iter();
+        let built = built.filter_map(|(maker, vout, by)| Some(((txid(maker)?, *vout), txid(by)?)));
+        let at_coins = coins.values().flat_map(|coin| {
+            let by = coin.by.iter().filter_map(txid);
+            by.map(|by| (coin.outpoint.clone(), by))
+        });
+        Self {
+            members: line.members.keys().copied().collect(),
+            txids: line.members.keys().filter_map(txid).collect(),
+            open_txids: open.iter().filter_map(txid).collect(),
+            open,
+            coins: coins.keys().copied().collect(),
+            outpoints: coins.values().map(|coin| coin.outpoint.clone()).collect(),
+            spends: built.chain(at_coins).collect(),
+        }
+    }
+
+    /// Whether nothing written since the answer was read can change it. A no
+    /// may be more than there is.
+    pub fn holds(&self, said: &Said) -> bool {
+        let known = |by: &String, coin: &Outpoint| {
+            let looked_at = self.open_txids.contains(&coin.0) || self.outpoints.contains(coin);
+            !looked_at || self.spends.contains(&(coin.clone(), by.clone()))
+        };
+        !said.record
+            && !said.transactions.iter().any(|id| self.members.contains(id))
+            && !said.proofs.iter().any(|txid| self.txids.contains(txid))
+            && !said
+                .outputs
+                .iter()
+                .any(|(id, maker)| self.coins.contains(id) || self.open.contains(maker))
+            // One more that spends a coin looked at.
+            && said.spends.iter().all(|(by, coins)| {
+                let mut coins = coins.iter().flatten();
+                coins.all(|coin| known(by, coin))
+            })
+            && said.spends.iter().all(|(_, coins)| coins.is_some())
+    }
+}
+
+/// [`withheld_change_on`], and what it was read from: `None` where the store
+/// holds no record.
+pub(crate) async fn withheld_from_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<(Vec<i64>, Option<ReadFrom>)> {
     let any: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {ANY_RECORD}")))
         .fetch_one(&mut *conn)
         .await?;
     if !any {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let records = sqlx::query(RECORDED_SQL)
         .bind(user_id)
@@ -122,17 +300,15 @@ pub(crate) async fn withheld_change_on(
     }
     let ended = line.members.iter().filter(|(_, m)| m.status == "failed");
     let from = ended.map(|(id, _)| *id).chain(withheld.iter().copied());
-    let open = |id| {
-        line.members
-            .get(&id)
-            .is_some_and(|m| m.status != "completed")
-    };
+    let read_from = ReadFrom::of(&line, &coins);
+    let open = |id| read_from.open.contains(&id);
     let made_by: BTreeSet<i64> = line.built_on(from, open).into_iter().collect();
-    Ok(sqlx::query_scalar(FREE_CHANGE_SQL)
+    let withheld = sqlx::query_scalar(FREE_CHANGE_SQL)
         .bind(user_id)
         .bind(serde_json::to_string(&made_by)?)
         .fetch_all(&mut *conn)
-        .await?)
+        .await?;
+    Ok((withheld, Some(read_from)))
 }
 
 /// The condition, over `outputs o`, that leaves `withheld` out: no text at

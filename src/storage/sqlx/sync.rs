@@ -932,7 +932,7 @@ async fn record_moved(
     moved: &BTreeSet<i64>,
     coins: &[i64],
 ) -> Result<Vec<String>> {
-    let mut spends = super::spends::Spends::on_write(conn).await?;
+    let mut spends = super::spends::Spends::on_own_write(conn).await?;
     // The rows below may write some.
     spends.recorded = true;
     super::stored_spenders::close_spent_on(conn, &spends, coins, None).await?;

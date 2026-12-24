@@ -719,10 +719,12 @@ async fn one_pass_catches_the_index_up_and_asks_after_the_payments() {
     let (store, w, _) = funded(1).await;
     let x = pay(&w, 1000).await;
     seen(&store, &x).await;
-    sqlx::query("DELETE FROM tx_inputs")
-        .execute(store.writer())
-        .await
-        .unwrap();
+    for forget in [
+        "DELETE FROM tx_inputs",
+        "DELETE FROM monitor_state WHERE key LIKE 'tx_inputs%'",
+    ] {
+        sqlx::query(forget).execute(store.writer()).await.unwrap();
+    }
     let mock = Arc::new(unspent());
     WalletStorageProvider::set_services(&store, mock.clone() as Arc<dyn WalletServices>);
     store.synchronize_transaction_statuses().await.unwrap();

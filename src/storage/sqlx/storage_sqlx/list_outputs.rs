@@ -136,44 +136,20 @@ impl StorageSqlx {
         // wallet's own `sending` action (`is_outgoing = 1`) is listed with
         // every output it carries, a payment merged into it among them. The
         // change withheld now (`contested_change`) is not listed either.
-        let withheld = if may_withhold {
-            self.withheld_change_of(user_id).await?
-        } else {
-            Default::default()
-        };
-        let listed = format!("{COUNTED} {}", leaving_out(&withheld.ids));
-
-        // Build the main query
-        let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
-            // No tag filtering
-            let mut sql = format!(
-                r#"
-                SELECT o.output_id, o.transaction_id, o.txid, o.vout, o.satoshis, o.spendable,
-                       o.locking_script, o.custom_instructions
-                FROM outputs o
-                JOIN transactions t ON o.transaction_id = t.transaction_id
-                WHERE o.user_id = ? AND o.spendable = 1 AND {}
-                "#,
-                listed
-            );
-
-            if basket_id.is_some() {
-                sql.push_str(" AND o.basket_id = ?");
+        let withheld = async {
+            match may_withhold {
+                true => self.withheld_change_of(user_id).await,
+                false => Ok(Default::default()),
             }
-
-            sql.push_str(&format!(
-                " ORDER BY o.output_id {order_by} LIMIT ? OFFSET ?"
-            ));
-
-            let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
-            let rows = bind_all(query, basket_id)
-                .bind(i64::from(limit))
-                .bind(i64::from(actual_offset))
-                .fetch_all(&self.reader)
-                .await?;
-
-            // The total: all, less those withheld, so no coin is held
-            // against the list of them.
+        };
+        // The total of a listing with no tag: all, and those withheld taken
+        // off, so no coin is held against the list of them. It passes over
+        // every coin, and is counted while they are looked up; the page is
+        // read after it, on the connection it left warm.
+        let count = async {
+            if !tag_ids.is_empty() {
+                return Ok(0);
+            }
             let mut count_sql = format!(
                 r#"
                 SELECT COUNT(*) as total FROM outputs o
@@ -181,21 +157,45 @@ impl StorageSqlx {
                 WHERE o.user_id = ? AND o.spendable = 1 AND {COUNTED}
                 "#
             );
-
             if basket_id.is_some() {
                 count_sql.push_str(" AND o.basket_id = ?");
             }
-
             let count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql)).bind(user_id);
-            let count_row = bind_all(count_query, basket_id)
+            let row = bind_all(count_query, basket_id)
                 .fetch_one(&self.reader)
                 .await?;
-            let total: i64 = count_row.get("total");
-            let total = (total - i64::from(withheld.counted(basket_id))).max(0);
+            Result::Ok(row.get::<i64, _>("total"))
+        };
+        let (withheld, all) = tokio::try_join!(withheld, count)?;
 
+        let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
+            let page = |leaving_out: &str| {
+                let basket = basket_id.map_or("", |_| "AND o.basket_id = ?");
+                let sql = format!(
+                    "SELECT o.output_id, o.transaction_id, o.txid, o.vout, o.satoshis, \
+                            o.spendable, o.locking_script, o.custom_instructions \
+                     FROM outputs o JOIN transactions t ON o.transaction_id = t.transaction_id \
+                     WHERE o.user_id = ? AND o.spendable = 1 AND {COUNTED} {leaving_out} {basket} \
+                     ORDER BY o.output_id {order_by} LIMIT ? OFFSET ?"
+                );
+                let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
+                bind_all(query, basket_id)
+                    .bind(i64::from(limit))
+                    .bind(i64::from(actual_offset))
+                    .fetch_all(&self.reader)
+            };
+            let mut rows = page("").await?;
+            // Those withheld are looked for only where one comes ahead of the
+            // last coin of the page.
+            let last = rows.last().map(|row| row.get("output_id"));
+            if last.is_some_and(|last| withheld.any_up_to(last, order_by)) {
+                rows = page(&leaving_out(&withheld.ids)).await?;
+            }
+            let total = (all - i64::from(withheld.counted(basket_id))).max(0);
             (rows, total as u32)
         } else {
             // Tag filtering with CTE
+            let listed = format!("{COUNTED} {}", leaving_out(&withheld.ids));
             let tag_id_list = vec!["?"; tag_ids.len()].join(",");
 
             let required_count = if tag_query_mode == QueryMode::All {

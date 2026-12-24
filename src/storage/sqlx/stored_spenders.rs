@@ -280,6 +280,21 @@ pub(crate) async fn close_if_spent_here(
     close_spent_on(conn, &spends, outputs, ending).await
 }
 
+/// [`close_if_spent_here`] for outputs this write inserted: no record can
+/// name one yet.
+pub(crate) async fn close_inserted_if_spent(
+    conn: &mut SqliteConnection,
+    inserted: &[i64],
+) -> Result<()> {
+    if inserted.is_empty() {
+        return Ok(());
+    }
+    let mut spends = Spends::on_write(conn).await?;
+    spends.recorded = false;
+    close_spent_on(conn, &spends, inserted, None).await?;
+    Ok(())
+}
+
 /// [`close_if_spent_here`], `spends` read by the caller.
 pub(crate) async fn close_spent_on(
     conn: &mut SqliteConnection,

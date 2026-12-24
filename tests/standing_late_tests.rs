@@ -5,8 +5,6 @@
 
 #[path = "common/received_spend.rs"]
 mod common;
-#[path = "common/internalize_payment.rs"]
-mod payments;
 #[path = "common/standing.rs"]
 mod standing;
 
@@ -20,7 +18,7 @@ use standing::*;
 /// need not hold: its row, as an input from outside leaves it. Its bytes
 /// are on the row where `on_row`, else nowhere yet.
 async fn spends_from_outside(store: &StorageSqlx, source: &str, on_row: bool) -> Transaction {
-    let tx = payments::competitor_of(source, 0);
+    let tx = common::competitor_of(source, 0);
     sqlx::query(
         "INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, \
            version, lock_time, is_outgoing, raw_tx, created_at, updated_at) \
@@ -72,7 +70,7 @@ async fn a_payment_received_after_its_spender_is_not_offered() {
 #[tokio::test]
 async fn an_output_inserted_after_its_spender_is_not_listed() {
     let (store, w, _) = funded(1).await;
-    let (tx, m) = payments::spend_beef(5, common::anyone_lock());
+    let (tx, m) = common::spend_beef(5, common::anyone_lock());
     let t = spends_from_outside(&store, &m, true).await;
     let args = InternalizeActionArgs {
         tx,
@@ -236,7 +234,7 @@ async fn a_payment_whose_bytes_a_bundle_carries_is_read_from_it() {
     for caught_up in [false, true] {
         let (store, w, fund, [x, y], raw) = beside_an_unreadable().await;
         let mut bundle = Beef::new();
-        bundle.merge_raw_tx(raw.clone(), None);
+        bundle.merge_raw_tx(raw.clone(), None).unwrap();
         sqlx::query("UPDATE transactions SET input_beef = ? WHERE txid = ?")
             .bind(bundle.to_binary().unwrap())
             .bind(&x)
@@ -306,6 +304,50 @@ async fn change_an_earlier_version_left_closed_comes_back_once() {
         store.synchronize_transaction_statuses().await.unwrap();
         MonitorStorage::un_fail(&store).await.unwrap();
         assert!(listed(&w).await.is_empty(), "proven: {proven}");
+    }
+}
+
+// ---- 4. a page of a listing
+
+/// Page by page, from either end, a listing shows what the whole of it does:
+/// a withheld coin takes nobody's place.
+#[tokio::test]
+async fn every_page_leaves_the_withheld_change_out() {
+    let (store, w, _) = funded(2).await;
+    let x = pay(&w, 1000).await;
+    abort(&w, &x).await;
+    let y = pay(&w, 3000).await;
+    seen(&store, &y).await;
+    seen(&store, &x).await;
+    let list = async |limit: i64, offset: i64| {
+        let args = serde_json::json!({ "basket": "default", "limit": limit, "offset": offset });
+        let page = w.list_outputs(serde_json::from_value(args).unwrap(), APP);
+        let page = page.await.unwrap();
+        let coins = page.outputs.iter().map(|o| o.outpoint.to_string());
+        (page.total_outputs as usize, coins.collect::<Vec<_>>())
+    };
+    let (total, whole) = list(1000, 0).await;
+    let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outputs WHERE spendable = 1")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(total, whole.len());
+    assert!(
+        !whole.is_empty() && total < open as usize,
+        "some are withheld"
+    );
+    for from_the_end in [false, true] {
+        let mut shown = Vec::new();
+        for page in 0..open {
+            let offset = if from_the_end { -page - 1 } else { page };
+            let (counted, coins) = list(1, offset).await;
+            assert_eq!(counted, total);
+            shown.extend(coins);
+        }
+        if from_the_end {
+            shown.reverse();
+        }
+        assert_eq!(shown, whole, "from the end: {from_the_end}");
     }
 }
 

@@ -323,7 +323,7 @@ pub(crate) async fn store_validated_proof_on(
                 }
             )
     }) {
-        recovery_records::record_inputs_on(&mut *conn, p.txid, &copy.raw_tx).await?;
+        crate::storage::sqlx::spends::index_on(&mut *conn, p.txid, &copy.raw_tx).await?;
     }
     // The row now holds (or already held) a proof whose root the caller's
     // tracker confirmed. An Unchanged row keeps its stored path: when that
