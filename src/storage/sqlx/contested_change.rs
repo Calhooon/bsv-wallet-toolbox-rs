@@ -26,7 +26,7 @@
 //! ([`withheld_change_on`]), so nothing has to be opened again and no
 //! provider is asked. A store with no such row pays one seek of an index.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use sqlx::{Row, SqliteConnection};
 
@@ -180,41 +180,46 @@ struct Input {
     maker_status: String,
 }
 
-/// The coins of `user_id` at `tx`'s inputs, each found by its maker's txid
-/// (`idx_transactions_txid`, then the outputs' own key).
+/// The coins of `user_id` at the outpoints `?1`, each found by its maker's
+/// txid (`idx_transactions_txid`, then the outputs' own key).
+const INPUTS_SQL: &str = "\
+    SELECT c.key AS at, o.output_id, o.spent_by, COALESCE(by.status <> 'failed', 0) AS held, \
+           maker.transaction_id AS maker, maker.txid AS maker_txid, maker.status AS maker_status \
+    FROM json_each(?1) c \
+    CROSS JOIN transactions maker ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) \
+    CROSS JOIN outputs o ON o.transaction_id = maker.transaction_id AND o.vout = c.value ->> 1 \
+    LEFT JOIN transactions by ON by.transaction_id = o.spent_by \
+    WHERE +maker.user_id = ?2 AND +o.user_id = ?2 ORDER BY c.key";
+
+/// The coins of `user_id` at the inputs of each of `txs`, in their order.
 async fn inputs_on(
     conn: &mut SqliteConnection,
     user_id: i64,
-    tx: &bsv_rs::transaction::Transaction,
-) -> Result<Vec<Input>> {
-    let mut inputs = Vec::new();
-    for (source, vout) in super::internalize_action::extract_input_outpoints(tx) {
-        inputs.extend(
-            sqlx::query(
-                "SELECT o.output_id, o.spent_by, COALESCE(by.status <> 'failed', 0) AS held, \
-                        maker.transaction_id AS maker, maker.txid AS maker_txid, \
-                        maker.status AS maker_status \
-                 FROM transactions maker \
-                 JOIN outputs o ON o.transaction_id = maker.transaction_id AND o.vout = ?2 \
-                 LEFT JOIN transactions by ON by.transaction_id = o.spent_by \
-                 WHERE maker.txid IN (?1, upper(?1)) AND maker.user_id = ?3 AND o.user_id = ?3",
-            )
-            .bind(&source)
-            .bind(i64::from(vout))
-            .bind(user_id)
-            .fetch_all(&mut *conn)
-            .await?
-            .iter()
-            .map(|row| Input {
-                output_id: row.get("output_id"),
-                outpoint: (source.clone(), vout),
-                spent_by: row.get("spent_by"),
-                held: row.get("held"),
-                maker: row.get("maker"),
-                maker_txid: row.get("maker_txid"),
-                maker_status: row.get("maker_status"),
-            }),
-        );
+    txs: &[bsv_rs::transaction::Transaction],
+) -> Result<Vec<Vec<Input>>> {
+    let mut of = Vec::new();
+    let mut outpoints: Vec<Outpoint> = Vec::new();
+    for (at, tx) in txs.iter().enumerate() {
+        outpoints.extend(super::internalize_action::extract_input_outpoints(tx));
+        of.resize(outpoints.len(), at);
+    }
+    let mut inputs: Vec<Vec<Input>> = txs.iter().map(|_| Vec::new()).collect();
+    let rows = sqlx::query(INPUTS_SQL)
+        .bind(serde_json::to_string(&outpoints)?)
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    for row in rows {
+        let at = row.get::<i64, _>("at") as usize;
+        inputs[of[at]].push(Input {
+            output_id: row.get("output_id"),
+            outpoint: outpoints[at].clone(),
+            spent_by: row.get("spent_by"),
+            held: row.get("held"),
+            maker: row.get("maker"),
+            maker_txid: row.get("maker_txid"),
+            maker_status: row.get("maker_status"),
+        });
     }
     Ok(inputs)
 }
@@ -233,38 +238,6 @@ pub(crate) async fn record_standing_on(
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    let standing = standing_on(conn, txid).await?;
-    if standing.iter().all(|(.., inputs)| inputs.is_empty()) {
-        return Ok(());
-    }
-    let spends = Spends::on_write(conn).await?;
-    record_rows_on(conn, &spends, txid, standing, now).await?;
-    Ok(())
-}
-
-/// [`record_standing_on`] for a row a sync brought, `spends` read once for
-/// the chunk: each coin it spends that is free is closed as spent by it.
-/// Answers whether it is `completed` on a proof this store has yet to check
-/// and would show a parent.
-pub(crate) async fn record_brought_on(
-    conn: &mut SqliteConnection,
-    spends: &Spends,
-    txid: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<bool> {
-    let standing = standing_on(conn, txid).await?;
-    let coins: Vec<i64> = standing
-        .iter()
-        .flat_map(|(.., inputs)| inputs.iter().map(|i| i.output_id))
-        .collect();
-    super::stored_spenders::close_spent_on(conn, spends, &coins, None).await?;
-    record_rows_on(conn, spends, txid, standing, now).await
-}
-
-/// A row that stands: its id, its user, its word and the coins it spends.
-type Standing = (i64, i64, String, Vec<Input>);
-
-async fn standing_on(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<Standing>> {
     let rows: Vec<(i64, i64, String)> = sqlx::query_as(
         "SELECT transaction_id, user_id, status FROM transactions \
          WHERE txid = ? AND status <> 'failed'",
@@ -272,36 +245,98 @@ async fn standing_on(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<Stan
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
-    let mut standing = Vec::new();
     if rows.is_empty() {
-        return Ok(standing);
+        return Ok(());
     }
     let Some(tx) = super::abort_recovery::held_transaction_on(conn, txid).await? else {
-        return Ok(standing);
+        return Ok(());
     };
+    let tx = [tx];
+    let mut spends = None;
     for (id, user_id, status) in rows {
-        standing.push((id, user_id, status, inputs_on(conn, user_id, &tx).await?));
+        let inputs = inputs_on(conn, user_id, &tx).await?.remove(0);
+        if inputs.is_empty() {
+            continue;
+        }
+        if spends.is_none() {
+            spends = Some(Spends::on_write(conn).await?);
+        }
+        let standing = Standing {
+            id,
+            txid: txid.to_string(),
+            status,
+            inputs,
+        };
+        if let Some(spends) = &spends {
+            record_rows_on(conn, spends, user_id, vec![standing], now).await?;
+        }
     }
-    Ok(standing)
+    Ok(())
+}
+
+/// [`record_standing_on`] for the rows a sync brought or whose coins it
+/// brought, `(id, txid, status)` each that stands, `spends` read once for the
+/// chunk: each coin they spend that is free is closed as spent by one that
+/// spends it. Answers the txids of those `completed` on a proof this store
+/// has yet to check and that would show a parent.
+pub(crate) async fn record_brought_on(
+    conn: &mut SqliteConnection,
+    spends: &Spends,
+    user_id: i64,
+    rows: Vec<(i64, String, String)>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<String>> {
+    let (mut held, mut txs) = (Vec::new(), Vec::new());
+    for row in rows {
+        if let Some(tx) = super::abort_recovery::held_transaction_on(conn, &row.1).await? {
+            held.push(row);
+            txs.push(tx);
+        }
+    }
+    let inputs = inputs_on(conn, user_id, &txs).await?;
+    let coins: Vec<i64> = inputs.iter().flatten().map(|i| i.output_id).collect();
+    super::stored_spenders::close_spent_on(conn, spends, &coins, None).await?;
+    let standing = held
+        .into_iter()
+        .zip(inputs)
+        .map(|((id, txid, status), inputs)| Standing {
+            id,
+            txid,
+            status,
+            inputs,
+        });
+    record_rows_on(conn, spends, user_id, standing.collect(), now).await
+}
+
+/// A row that stands, and the coins it spends.
+struct Standing {
+    id: i64,
+    txid: String,
+    status: String,
+    inputs: Vec<Input>,
 }
 
 async fn record_rows_on(
     conn: &mut SqliteConnection,
     spends: &Spends,
-    txid: &str,
+    user_id: i64,
     standing: Vec<Standing>,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<bool> {
-    let mut to_check = false;
-    for (id, user_id, status, inputs) in standing {
-        record_inputs_of(conn, spends, user_id, id, &inputs, now).await?;
-        if status != "completed" || inputs.iter().all(|i| i.maker_status == "completed") {
+) -> Result<Vec<String>> {
+    let spending: Vec<(i64, &Input)> = standing
+        .iter()
+        .flat_map(|row| row.inputs.iter().map(|input| (row.id, input)))
+        .collect();
+    record_inputs_of(conn, spends, user_id, &spending, now).await?;
+    let mut to_check = Vec::new();
+    for row in standing {
+        if row.status != "completed" || row.inputs.iter().all(|i| i.maker_status == "completed") {
             continue;
         }
-        if has_checked_proof(conn, txid).await? {
-            show_parents_on(conn, spends, user_id, inputs, now).await?;
+        if has_checked_proof(conn, &row.txid).await? {
+            show_parents_on(conn, spends, user_id, row.inputs, now).await?;
         } else {
-            to_check = true;
+            to_check.push(row.txid);
         }
     }
     Ok(to_check)
@@ -317,28 +352,28 @@ async fn has_checked_proof(conn: &mut SqliteConnection, txid: &str) -> Result<bo
     )
 }
 
-/// The records of `id` for `inputs`, the coins its bytes spend, and those of
-/// each other transaction that stands and spends one of them: by its bytes,
-/// or, with none yet, as the coin's row names it.
+/// The records of each of `spending`, a transaction that stands and a coin
+/// its bytes spend, and those of each other that stands and spends that coin:
+/// by its bytes, or, with none yet, as the coin's row names it.
 async fn record_inputs_of(
     conn: &mut SqliteConnection,
     spends: &Spends,
     user_id: i64,
-    id: i64,
-    inputs: &[Input],
+    spending: &[(i64, &Input)],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    let coins: Vec<Outpoint> = inputs.iter().map(|i| i.outpoint.clone()).collect();
-    let others = spends.who_spends(conn, user_id, &coins, Some(id)).await?;
-    for (input, others) in inputs.iter().zip(others) {
-        let holder = input.spent_by.filter(|by| input.held && *by != id);
-        let others: BTreeSet<i64> = others
+    let coins: Vec<Outpoint> = spending.iter().map(|(_, i)| i.outpoint.clone()).collect();
+    let spenders = spends.who_spends(conn, user_id, &coins, None).await?;
+    for ((id, input), spenders) in spending.iter().zip(spenders) {
+        let holder = input.spent_by.filter(|_| input.held);
+        let others: BTreeSet<i64> = spenders
             .iter()
-            .map(|other| other.transaction_id)
+            .map(|spender| spender.transaction_id)
             .chain(holder)
+            .filter(|other| other != id)
             .collect();
         if !others.is_empty() || input.maker_status == "failed" {
-            record_on(conn, id, input.output_id, now).await?;
+            record_on(conn, *id, input.output_id, now).await?;
         }
         for other in others {
             record_on(conn, other, input.output_id, now).await?;
@@ -384,8 +419,9 @@ async fn show_parents_on(
         };
         ask_for_proof_on(conn, &txid, now).await?;
         super::abort_recovery::remark_inputs_spent_on(conn, &txid, &[], now).await?;
-        let parents = inputs_on(conn, user_id, &tx).await?;
-        record_inputs_of(conn, spends, user_id, input.maker, &parents, now).await?;
+        let parents = inputs_on(conn, user_id, &[tx]).await?.remove(0);
+        let spending: Vec<(i64, &Input)> = parents.iter().map(|i| (input.maker, i)).collect();
+        record_inputs_of(conn, spends, user_id, &spending, now).await?;
         tracing::warn!(
             txid = %txid,
             was = %input.maker_status,
@@ -482,7 +518,7 @@ pub(crate) async fn record_ended_with(
 
 /// The coin `output_id` names another spender than `holder`, or none, after a
 /// row a sync brought: recorded for `holder`, which spends it still. For one
-/// with no bytes yet nothing else says so ([`unsigned_holder_on`]).
+/// with no bytes yet nothing else says so ([`unsigned_holders_on`]).
 pub(crate) async fn record_displaced_on(
     conn: &mut SqliteConnection,
     holder: i64,
@@ -501,30 +537,34 @@ pub(crate) async fn record_displaced_on(
     Ok(())
 }
 
-/// The transaction with no bytes yet (an action not signed), but `except`,
-/// that stands and holds the coin `output_id` as the records have it, where the
-/// coin's row names no other that stands: what it spends is in no index.
-pub(crate) async fn unsigned_holder_on(
+/// By coin of `outputs`, the transaction with no bytes yet (an action not
+/// signed), but `except`, that stands and holds it as the records have it,
+/// where the coin's row names no other that stands: what such a one spends is
+/// in no index.
+pub(crate) async fn unsigned_holders_on(
     conn: &mut SqliteConnection,
-    output_id: i64,
+    outputs: &[i64],
     except: Option<i64>,
-) -> Result<Option<i64>> {
-    Ok(sqlx::query_scalar(
-        "SELECT t.transaction_id FROM monitor_events e \
+) -> Result<HashMap<i64, i64>> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT o.output_id, MIN(t.transaction_id) FROM monitor_events e \
          CROSS JOIN transactions t ON t.transaction_id = \
            CASE WHEN json_valid(e.details) THEN json_extract(e.details, '$.transactionId') END \
+         CROSS JOIN outputs o ON o.output_id = \
+           CASE WHEN json_valid(e.details) THEN json_extract(e.details, '$.outputId') END \
+         LEFT JOIN transactions h ON h.transaction_id = o.spent_by \
          WHERE e.event = 'inputHeldByAnother' \
-           AND CASE WHEN json_valid(e.details) THEN json_extract(e.details, '$.outputId') END = ?1 \
            AND t.transaction_id IS NOT ?2 AND t.status <> 'failed' \
            AND COALESCE(length(t.raw_tx), 0) = 0 AND t.proven_tx_id IS NULL \
-           AND NOT EXISTS (SELECT 1 FROM outputs o JOIN transactions h ON h.transaction_id = o.spent_by \
-                           WHERE o.output_id = ?1 AND h.transaction_id IS NOT ?2 AND h.status <> 'failed') \
-         ORDER BY t.transaction_id LIMIT 1",
+           AND (h.transaction_id IS NULL OR h.transaction_id IS ?2 OR h.status = 'failed') \
+           AND o.output_id IN (SELECT value FROM json_each(?1)) \
+         GROUP BY o.output_id",
     )
-    .bind(output_id)
+    .bind(serde_json::to_string(outputs)?)
     .bind(except)
-    .fetch_optional(&mut *conn)
-    .await?)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// One record, once.

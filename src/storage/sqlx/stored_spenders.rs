@@ -63,11 +63,11 @@
 //!
 //! A caller that would free a coin frees none while a counted row is held.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sqlx::{Row, SqliteConnection};
 
-use super::contested_change::{shown_mined_on, unsigned_holder_on};
+use super::contested_change::{shown_mined_on, unsigned_holders_on};
 use super::spends::{Outpoint, Spends};
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
@@ -306,13 +306,15 @@ pub(crate) async fn close_spent_on(
             .map(|(id, _, txid, vout)| (*id, (txid.clone(), *vout)))
             .unzip();
         let spenders = spends.who_spends(conn, user, &coins, ending).await?;
+        let mut holders = match spends.recorded {
+            true => unsigned_holders_on(conn, &ids, ending).await?,
+            false => HashMap::new(),
+        };
         for (output, spenders) in ids.into_iter().zip(spenders) {
-            let first = match spenders.first() {
-                Some(first) => Some(first.transaction_id),
-                None if spends.recorded => unsigned_holder_on(conn, output, ending).await?,
-                None => None,
-            };
-            let Some(first) = first else {
+            if let Some(first) = spenders.first() {
+                holders.insert(output, first.transaction_id);
+            }
+            let Some(first) = holders.get(&output) else {
                 continue;
             };
             sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")

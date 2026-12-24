@@ -941,19 +941,17 @@ async fn record_moved(
     .fetch_all(&mut *conn)
     .await?;
     let now = Utc::now();
-    let mut to_check = Vec::new();
+    let mut standing = Vec::new();
     for (id, txid, status) in rows {
         if status == "failed" {
             if moved.contains(&id) {
                 super::contested_change::record_ended_with(conn, &spends, &line, id, now).await?;
             }
         } else if let Some(txid) = txid.filter(|t| !t.is_empty()) {
-            if super::contested_change::record_brought_on(conn, &spends, &txid, now).await? {
-                to_check.push(txid);
-            }
+            standing.push((id, txid, status));
         }
     }
-    Ok(to_check)
+    super::contested_change::record_brought_on(conn, &spends, user_id, standing, now).await
 }
 
 // =============================================================================
