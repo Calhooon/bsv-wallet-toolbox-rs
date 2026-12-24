@@ -193,6 +193,13 @@ pub async fn insert_output(
     .last_insert_rowid()
 }
 
+/// The txid of the transaction `raw`.
+pub fn id_of(raw: &[u8]) -> String {
+    bsv_rs::transaction::Transaction::from_binary(raw)
+        .unwrap()
+        .id()
+}
+
 /// A proven transaction `competitor` (row of `user`, `completed`) with its
 /// stored checked proof.
 pub async fn prove(store: &StorageSqlx, user: i64, competitor: &[u8]) -> i64 {
@@ -260,7 +267,8 @@ pub async fn abort_now(f: &Fixture, cause: Cause) {
     let x = f.x.user_id.unwrap();
     let spender = match cause {
         Cause::AbortSpentByOther => {
-            Some(insert_tx(&f.store, x, &"0d".repeat(32), "sending", &[1], true).await)
+            let id = id_of(&f.competitor);
+            Some(insert_tx(&f.store, x, &id, "sending", &f.competitor, true).await)
         }
         Cause::AbortSpentByProven => Some(prove(&f.store, x, &f.competitor).await),
         _ => None,

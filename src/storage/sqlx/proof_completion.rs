@@ -25,6 +25,10 @@
 //! - its own outputs that nothing spent spendable again (counted);
 //! - the cause on the request's history (`provenOverFailed`, the rows).
 //!
+//! Every completion, a `failed` row or none, then tells `contested_change`
+//! (`record_standing_on`): the change of whatever shares a coin with it is
+//! withheld, and what it is built on is shown to be in the chain.
+//!
 //! The inputs and the losers are read from the store's own copy of the
 //! transaction that hashes to the txid (`abort_recovery::
 //! held_transaction_on`); with no such copy the completion marks no input
@@ -43,6 +47,8 @@ use crate::Result;
 pub(crate) struct CheckedProof {
     txid: String,
     proven_tx_id: i64,
+    /// The bytes the row holds.
+    raw_tx: Vec<u8>,
 }
 
 impl CheckedProof {
@@ -55,22 +61,30 @@ impl CheckedProof {
         txid: &str,
         proven_tx_id: i64,
     ) -> Result<Option<Self>> {
-        let path: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT merkle_path FROM proven_txs WHERE proven_tx_id = ? AND txid = ?",
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT merkle_path, COALESCE(raw_tx, x'') FROM proven_txs WHERE proven_tx_id = ? AND txid = ?",
         )
         .bind(proven_tx_id)
         .bind(txid)
         .fetch_optional(&mut *conn)
         .await?;
-        let Some(path) = path.and_then(|p| bsv_rs::transaction::MerklePath::from_binary(&p).ok())
-        else {
+        let Some((path, raw_tx)) = row else {
             return Ok(None);
         };
-        let checked =
-            super::proof_root_checks::stored_proof_checked_on(&mut *conn, txid, &path).await?;
+        let Ok(path) = bsv_rs::transaction::MerklePath::from_binary(&path) else {
+            return Ok(None);
+        };
+        let checked = super::proof_root_checks::stored_proof_checked_on(
+            &mut *conn,
+            txid,
+            &path,
+            Some(&raw_tx),
+        )
+        .await?;
         Ok(checked.then(|| Self {
             txid: txid.to_string(),
             proven_tx_id,
+            raw_tx,
         }))
     }
 }
@@ -85,13 +99,30 @@ pub(crate) async fn complete_on_proof(
 ) -> Result<Vec<i64>> {
     let txid = proof.txid.as_str();
     let proven_tx_id = proof.proven_tx_id;
-    let failed: Vec<i64> = sqlx::query_scalar(
-        "SELECT transaction_id FROM transactions WHERE txid = ? AND status = 'failed' \
-         ORDER BY transaction_id",
-    )
+    // In the read of the rows, whether anything else touches the coins it
+    // spends: an ordinary payment's completion has nothing to tell.
+    let coins = match super::abort_recovery::transaction_of(txid, &proof.raw_tx) {
+        Some(tx) => super::spends::coins_of(&tx)?,
+        None => None,
+    };
+    let touched = match coins {
+        Some(_) => super::spends::TOUCHED,
+        None => "1",
+    };
+    let rows: Vec<(i64, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT transaction_id, status = 'failed', {touched} AS touched FROM transactions \
+         WHERE txid = +?3 ORDER BY transaction_id"
+    )))
+    .bind(coins)
+    .bind(txid.to_ascii_lowercase())
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
+    let touched = rows.iter().any(|(_, _, touched)| *touched);
+    let failed: Vec<i64> = rows
+        .into_iter()
+        .filter_map(|(id, ended, _)| ended.then_some(id))
+        .collect();
     sqlx::query(
         "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
     )
@@ -101,6 +132,9 @@ pub(crate) async fn complete_on_proof(
     .execute(&mut *conn)
     .await?;
     if failed.is_empty() {
+        if touched {
+            super::contested_change::record_standing_on(conn, txid, now).await?;
+        }
         return Ok(failed);
     }
     // The inputs and the losers are read from the store's own copy of the
@@ -117,6 +151,7 @@ pub(crate) async fn complete_on_proof(
     for transaction_id in &failed {
         super::abort_recovery::open_own_outputs(conn, *transaction_id, None, now).await?;
     }
+    super::contested_change::record_standing_on(conn, txid, now).await?;
     super::abort_recovery::note_request_on(
         conn,
         txid,

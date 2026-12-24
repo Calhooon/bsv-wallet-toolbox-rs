@@ -54,11 +54,13 @@ mod unfail;
 mod unfail_empty_tests;
 #[cfg(test)]
 mod unfail_tests;
+mod unreadable;
 #[cfg(test)]
 mod user_tests;
 mod users;
 #[cfg(test)]
 mod validation_tests;
+mod withheld;
 mod writer;
 pub(crate) use door_notes::InstanceNote;
 pub(crate) use offers::OFFERED_AGAIN_NOTE;
@@ -278,6 +280,10 @@ pub struct StorageSqlx {
     /// The host's pace for offering a payment again, and when the next
     /// re-ask is due.
     offer_clock: Arc<reasks::OfferClock>,
+    /// The change withheld, as last read, until a write can change it.
+    withheld: Arc<tokio::sync::Mutex<Option<withheld::Kept>>>,
+    /// The rows the writer wrote last.
+    changes: Arc<std::sync::Mutex<withheld::Changes>>,
     /// Tests only: the next process step answers busy at its first write,
     /// inside its write transaction.
     #[cfg(test)]
@@ -328,6 +334,8 @@ impl Clone for StorageSqlx {
             in_flight_picks: Arc::clone(&self.in_flight_picks),
             proof_asks: Arc::clone(&self.proof_asks),
             offer_clock: Arc::clone(&self.offer_clock),
+            withheld: Arc::clone(&self.withheld),
+            changes: Arc::clone(&self.changes),
             #[cfg(test)]
             busy_next_process_action: Arc::clone(&self.busy_next_process_action),
             #[cfg(test)]
@@ -410,6 +418,8 @@ impl StorageSqlx {
         let writer = SqlitePoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_millis(STORE_BUSY_CEILING_MS));
+        let changes = Arc::<std::sync::Mutex<withheld::Changes>>::default();
+        let told = Arc::clone(&changes);
         #[cfg(test)]
         let writer_acquires = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
@@ -418,17 +428,26 @@ impl StorageSqlx {
             writer
                 .after_connect(move |conn, _| {
                     fresh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Box::pin(async move { super::writer_floor::heed_on(conn).await.map(drop) })
+                    let changes = Arc::clone(&told);
+                    Box::pin(async move {
+                        withheld::tell_changes(conn, changes).await?;
+                        super::writer_floor::heed_on(conn).await.map(drop)
+                    })
                 })
                 .before_acquire(move |_, _| {
                     idle.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Box::pin(async { Ok(true) })
                 })
         };
-        // Each writer connection reads the store's floor as it opens.
+        // Each writer connection reads the store's floor as it opens, and
+        // tells of the rows it writes (`withheld`).
         #[cfg(not(test))]
-        let writer = writer.after_connect(|conn, _| {
-            Box::pin(async move { super::writer_floor::heed_on(conn).await.map(drop) })
+        let writer = writer.after_connect(move |conn, _| {
+            let changes = Arc::clone(&told);
+            Box::pin(async move {
+                withheld::tell_changes(conn, changes).await?;
+                super::writer_floor::heed_on(conn).await.map(drop)
+            })
         });
         let writer = writer.connect_with(options.clone()).await?;
         let mut reader = SqlitePoolOptions::new().max_connections(reader_size);
@@ -468,6 +487,8 @@ impl StorageSqlx {
             in_flight_picks: Default::default(),
             proof_asks: Default::default(),
             offer_clock: Default::default(),
+            withheld: Default::default(),
+            changes,
             #[cfg(test)]
             busy_next_process_action: Default::default(),
             #[cfg(test)]

@@ -614,9 +614,22 @@ async fn a_withheld_record_outlives_the_purges_and_a_pass_with_no_unspent_word()
 /// (T internalized). T failed and recovered by the unfail task, a provider
 /// answering O unspent: A is counted as a row that could hide a spender of
 /// O, so O is withheld (one record) and a later action that needs two
-/// coins does not take it.
+/// coins does not take it. A is as an earlier version made it: that version
+/// kept no record of the outside outpoint A names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_own_row_made_before_the_outputs_row_withholds_it_at_the_unfail_reopen() {
+    late_row(false).await;
+}
+
+/// The same history with A made by this version, which records the outpoint A
+/// names: O arrives as A's, and the recovery of T leaves it A's, so no record
+/// is needed to withhold it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_output_stays_its_actions_at_the_unfail_reopen() {
+    late_row(true).await;
+}
+
+async fn late_row(recorded: bool) {
     let root = PrivateKey::random();
     let store = store(A, &root.public_key().to_hex()).await;
     let wallet = wallet_on(&root, &store).await;
@@ -662,6 +675,13 @@ async fn an_own_row_made_before_the_outputs_row_withholds_it_at_the_unfail_reope
     .await
     .unwrap();
     assert_eq!(named, 1, "A took a coin of the store");
+    if !recorded {
+        let gone = ::sqlx::query("DELETE FROM action_relations WHERE kind = 'names:0'")
+            .execute(store.writer())
+            .await
+            .unwrap();
+        assert_eq!(gone.rows_affected(), 1);
+    }
     wallet
         .internalize_action(
             bsv_rs::wallet::InternalizeActionArgs {
@@ -704,9 +724,10 @@ async fn an_own_row_made_before_the_outputs_row_withholds_it_at_the_unfail_reope
     WalletStorageProvider::set_services(&*store, Arc::new(services));
     store.un_fail().await.expect("the unfail task");
 
-    let (status, spendable): (String, i64) = ::sqlx::query_as(
-        "SELECT t.status, o.spendable FROM outputs o \
+    let (status, spendable, spender): (String, i64, Option<String>) = ::sqlx::query_as(
+        "SELECT t.status, o.spendable, s.status FROM outputs o \
          JOIN transactions t ON t.transaction_id = o.transaction_id \
+         LEFT JOIN transactions s ON s.transaction_id = o.spent_by \
          WHERE o.txid = ? AND o.vout = 0",
     )
     .bind(&t_txid)
@@ -721,7 +742,13 @@ async fn an_own_row_made_before_the_outputs_row_withholds_it_at_the_unfail_reope
     );
     assert_ne!(status, "failed", "T recovered");
     assert_eq!(spendable, 0, "O withheld while A could spend it");
-    assert_eq!(records.len(), 1, "{records:?}");
+    if recorded {
+        assert_eq!(spender.as_deref(), Some("unsigned"), "O is A's");
+        assert!(records.is_empty(), "{records:?}");
+    } else {
+        assert_eq!(spender, None);
+        assert_eq!(records.len(), 1, "{records:?}");
+    }
     match &later {
         Ok(spends) => assert!(!spends.contains(&format!("{t_txid}.0")), "{spends:?}"),
         Err(e) => assert!(e.contains("Insufficient funds"), "{e}"),

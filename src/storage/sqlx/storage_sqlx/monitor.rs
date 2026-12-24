@@ -79,6 +79,9 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
+        if let Err(e) = self.return_change_left_closed().await {
+            tracing::warn!(error = %e, "the change an earlier version left closed was not looked at; the next pass does");
+        }
         // A competitor a broadcaster's word named is asked for first: its
         // checked proof is the one evidence for the double-spend word
         // (bsv-stack-lean #66). Then this wallet's own requests.
