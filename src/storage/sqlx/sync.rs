@@ -2189,11 +2189,18 @@ async fn upsert_output(
         // edf6e03, :340-357) assigns these columns and no others: it leaves
         // transaction_id (the match key), satoshis, derivation_prefix,
         // derivation_suffix and sequence_number as stored (#276, #298).
+        //
+        // One column differs from the reference: a row that carries no script
+        // leaves the one held for the same txid and vout, which the sender may
+        // have lost since it sent it (#997). A row that came before its action
+        // was signed names no txid still: this merge does not write one.
         if output.updated_at > local_updated {
             sqlx::query(
                 r#"
                 UPDATE outputs
-                SET basket_id = ?, locking_script = ?,
+                SET basket_id = ?,
+                    locking_script = COALESCE(?,
+                        CASE WHEN COALESCE(txid, '') IN ('', ?) THEN locking_script END),
                     script_length = ?, script_offset = ?, type = ?, spendable = ?, change = ?,
                     sender_identity_key = ?, custom_instructions = ?, provided_by = ?, purpose = ?,
                     output_description = ?, spent_by = ?, spending_description = ?,
@@ -2203,6 +2210,7 @@ async fn upsert_output(
             )
             .bind(local_basket_id)
             .bind(&output.locking_script)
+            .bind(&output.txid)
             .bind(output.script_length)
             .bind(output.script_offset)
             .bind(&output.output_type)

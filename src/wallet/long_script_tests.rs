@@ -720,6 +720,81 @@ async fn a_sync_through_the_client_carries_it_as_stored() {
     assert_copied_whole(&wallet, second, &lost, &held).await;
 }
 
+/// One whole sync of `identity`'s rows, `from` to `to`.
+async fn copy(from: &impl WalletStorageSync, to: &impl WalletStorageSync, identity: &str) {
+    let chunk = from.get_sync_chunk(chunk_args(identity)).await.unwrap();
+    to.process_sync_chunk(chunk_args(identity), chunk)
+        .await
+        .unwrap();
+}
+
+/// `from` and `to` read and write the stores of `wallet` and `second`. The
+/// second takes a long script, the first loses the transaction's bytes, and
+/// the output's newer row then comes with no script: the second keeps its own.
+async fn assert_a_held_script_is_kept(
+    wallet: &TestWallet,
+    txid: &str,
+    second: &StorageSqlx,
+    from: &impl WalletStorageSync,
+    to: &impl WalletStorageSync,
+) {
+    let (first, identity) = (wallet.storage(), wallet.identity_key());
+    copy(from, to, identity).await;
+    let held = row(second, txid, 0).await;
+    assert_eq!((held.0, held.1), (Some(12_000), Some(12_000)));
+
+    forget_bytes(first, txid).await;
+    let later = Utc::now() + chrono::Duration::seconds(1);
+    for change in [
+        "UPDATE outputs SET custom_instructions = 'changed', updated_at = ? WHERE txid = ?",
+        "UPDATE transactions SET updated_at = ? WHERE txid = ?",
+    ] {
+        sqlx::query(change)
+            .bind(later)
+            .bind(txid)
+            .execute(first.writer())
+            .await
+            .unwrap();
+    }
+    copy(from, to, identity).await;
+
+    let merged: Option<String> =
+        sqlx::query_scalar("SELECT custom_instructions FROM outputs WHERE txid = ? AND vout = 0")
+            .bind(txid)
+            .fetch_one(second.pool())
+            .await
+            .unwrap();
+    assert_eq!(merged.as_deref(), Some("changed"), "the newer row merged");
+    assert_eq!(row(second, txid, 0).await, held, "the held script");
+
+    // The row alone answers it, with no bytes in the second store either.
+    forget_bytes(second, txid).await;
+    let (user, _) = second.find_or_insert_user(identity).await.unwrap();
+    let auth = AuthId::with_user_id(identity, user.user_id);
+    assert!(listed(second, &auth, txid).await == [Some(long_lock(12_000))]);
+}
+
+/// A backup keeps a script its source no longer holds.
+#[tokio::test]
+async fn a_row_synced_without_its_script_leaves_the_held_script() {
+    let (_dir, wallet, txid) = made(vec![long_lock(12_000)]).await;
+    let second = empty_second(wallet.identity_key()).await;
+    assert_a_held_script_is_kept(&wallet, &txid, &second, wallet.storage(), &second).await;
+}
+
+/// The same with each store behind a server.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_row_synced_through_the_client_without_its_script_leaves_the_held_script() {
+    use super::remote_refusal_tests::served;
+    let (_dir, wallet, txid) = made(vec![long_lock(12_000)]).await;
+    let root = wallet.proto_wallet.key_deriver().root_key().clone();
+    let second = empty_second(wallet.identity_key()).await;
+    let (_first, from) = served(wallet.storage().clone(), root.clone()).await;
+    let (_second, to) = served(second.clone(), root).await;
+    assert_a_held_script_is_kept(&wallet, &txid, &second, &from, &to).await;
+}
+
 /// Bytes that are not the transaction's are not read from.
 #[tokio::test]
 async fn a_script_is_read_only_from_bytes_that_hash_to_the_txid() {
