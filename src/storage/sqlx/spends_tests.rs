@@ -40,6 +40,11 @@ async fn every_question_seeks_its_rows_by_key() {
     for sql in [AT_COINS_SQL, NAMED_SQL, SPENDERS_OF_SQL, &line_sql()] {
         assert_sought(&s, sql).await;
     }
+    // Whatever statistics a host has made, the coins of a transaction are
+    // found by it, and not by a pass over all that are spent.
+    for sql in [AT_COINS_SQL, &line_sql()] {
+        assert!(!sql.contains(" o.spent_by IS NOT NULL"), "{sql}");
+    }
 }
 
 /// A transaction that spends `coins`, told apart from others by `n`.
@@ -239,8 +244,14 @@ async fn a_catch_up_with_nothing_to_read_writes_nothing() {
 /// A write that asks a question reads a few rows into the index on its way,
 /// and leaves many to the catch-up; it answers the same.
 #[tokio::test]
-async fn a_write_reads_a_few_rows_in_and_leaves_many() {
-    for (rows, read) in [(FEW, true), (FEW + 1, false)] {
+async fn a_write_reads_a_few_rows_in_and_leaves_a_handful_and_many() {
+    let handful = HANDFUL as i64;
+    for (rows, read) in [
+        (handful, false),
+        (handful + 1, true),
+        (FEW, true),
+        (FEW + 1, false),
+    ] {
         let s = storage().await;
         let (user, _) = seed_user(&s).await;
         let coin = COIN.repeat(32);

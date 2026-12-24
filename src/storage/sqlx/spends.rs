@@ -15,7 +15,8 @@
 //!
 //! THE CATCH-UP moves them: the Monitor's proof pass, in batches with the
 //! writer let go between two ([`StorageSqlx::catch_up_inputs`]), and a write
-//! that asks a question and finds no more than [`FEW`] rows past them.
+//! that asks a question and finds more than a [`HANDFUL`] of rows past them
+//! and no more than [`FEW`].
 //!
 //! What it cannot see: bytes a version from before 010 writes, on a store
 //! this one has read, into a row that was there already.
@@ -40,6 +41,11 @@ const HOLDERS: [(&str, &str); 3] = [
 /// wallet gathers between two passes of the Monitor.
 const FEW: i64 = 2_000;
 
+/// The most rows a write that asks a question parses and leaves where they
+/// are: to read in the one or two of a payment just made costs it two more
+/// writes, and parsing them costs less than one.
+const HANDFUL: usize = 16;
+
 /// The rows of each table one write of the catch-up reads.
 const BATCH: i64 = 500;
 
@@ -51,7 +57,8 @@ fn mark(table: &str) -> String {
     format!("tx_inputs_read_to:{table}")
 }
 
-/// Up to `?1` rows of each table past its mark, in their order.
+/// Up to `?1` rows of each table past its mark, in their order (the `+`: see
+/// [`line_sql`]).
 fn past_the_marks_sql() -> String {
     HOLDERS
         .iter()
@@ -60,7 +67,7 @@ fn past_the_marks_sql() -> String {
             format!(
                 "SELECT * FROM (SELECT {at} AS holder, {id} AS id, txid, raw_tx FROM {table} \
                  WHERE {id} > COALESCE((SELECT value FROM monitor_state WHERE key = '{}'), 0) \
-                 ORDER BY {id} LIMIT ?1)",
+                 ORDER BY {id} LIMIT +?1)",
                 mark(table)
             )
         })
@@ -295,14 +302,16 @@ const AT_COINS_SQL: &str = "\
         AND (t.status <> 'failed' \
              OR EXISTS (SELECT 1 FROM tx_inputs i WHERE i.source_txid = lower(t.txid)) \
              OR EXISTS (SELECT 1 FROM outputs o \
-                        WHERE o.transaction_id = t.transaction_id AND o.spent_by IS NOT NULL) \
+                        WHERE o.transaction_id = t.transaction_id AND +o.spent_by IS NOT NULL) \
              OR lower(t.txid) IN (SELECT value FROM json_each(?4))) \
       ORDER BY named.at, t.transaction_id";
 
 /// The transactions `?1`, every row of the txid `?3` where one is given, and
 /// all that is built on them, by the index and by the coins' own rows:
 /// `(maker, vout, transaction)`, the first two NULL for one asked of. No
-/// further than a `completed` one, but from one asked of where `?2`.
+/// further than a `completed` one, but from one asked of where `?2`. The `+`
+/// at a parameter keeps the planner from looking at its value: one it looks
+/// at has the statement prepared again at every call.
 fn line_sql() -> String {
     let proven = super::held_receipts::checked_proof_condition("t.txid");
     let opened = "JOIN transactions m ON m.transaction_id = line.id \
@@ -310,7 +319,7 @@ fn line_sql() -> String {
     format!(
         "WITH RECURSIVE line(maker, vout, id) AS ( \
            SELECT NULL, NULL, value FROM json_each(?1) \
-           UNION SELECT NULL, NULL, transaction_id FROM transactions WHERE txid = ?3 \
+           UNION SELECT NULL, NULL, transaction_id FROM transactions WHERE txid = +?3 \
            UNION SELECT m.transaction_id, i.source_vout, by.transaction_id FROM line \
              CROSS {opened} \
              CROSS JOIN tx_inputs i ON i.source_txid = lower(m.txid) AND i.vin IS NOT NULL \
@@ -319,7 +328,7 @@ fn line_sql() -> String {
            UNION SELECT m.transaction_id, o.vout, o.spent_by FROM line \
              CROSS {opened} \
              CROSS JOIN outputs o ON o.transaction_id = m.transaction_id \
-             WHERE o.spent_by IS NOT NULL) \
+             WHERE +o.spent_by IS NOT NULL) \
          SELECT line.maker, line.vout, t.transaction_id AS id, t.txid, t.status, \
                 t.status = 'completed' AND {proven} AS proven \
          FROM line CROSS JOIN transactions t ON t.transaction_id = line.id"
@@ -334,7 +343,9 @@ const NAMED_SQL: &str = "\
       WHERE +t.user_id = m.user_id";
 
 /// The transactions the index, `?2` or a coin's row names at the outputs of
-/// the transaction `?1`.
+/// the transaction `?1`. `outputs` has no index of its txid, so the last read
+/// passes over every spent coin: asked only of a root the store holds no row
+/// of.
 const SPENDERS_OF_SQL: &str = "\
     WITH named(txid) AS ( \
       SELECT txid FROM tx_inputs WHERE source_txid = ?1 AND vin IS NOT NULL \
@@ -344,8 +355,8 @@ const SPENDERS_OF_SQL: &str = "\
     UNION SELECT spent_by FROM outputs WHERE txid IN (?1, upper(?1)) AND spent_by IS NOT NULL";
 
 impl Spends {
-    /// For a question asked in a write: the few rows past the marks are read
-    /// into the index first.
+    /// For a question asked in a write: a handful of rows past the marks is
+    /// parsed, and a few more are read into the index first.
     pub async fn on_write(conn: &mut SqliteConnection) -> Result<Self> {
         let sql = format!(
             "{} UNION ALL SELECT {RECORDS}, 0, NULL, NULL WHERE {}",
@@ -368,11 +379,30 @@ impl Spends {
         {
             return Self::on_read(conn).await;
         }
-        read_in(conn, &rows).await?;
-        Ok(Self {
+        let mut spends = Self {
             recorded,
             ..Self::default()
-        })
+        };
+        if rows.len() > HANDFUL {
+            read_in(conn, &rows).await?;
+        } else {
+            rows.iter().for_each(|row| spends.pass(row));
+        }
+        Ok(spends)
+    }
+
+    /// Takes in what the bytes of `row`, one past the marks, spend.
+    fn pass(&mut self, row: &Held) {
+        let Some((txid, raw)) = row.bytes() else {
+            return;
+        };
+        let Some(tx) = super::abort_recovery::transaction_of(txid, raw) else {
+            return;
+        };
+        for (source, vout) in super::competitor_proof::inputs_of(&tx) {
+            let at = self.past.entry(source).or_default();
+            at.insert((vout, txid.to_ascii_lowercase()));
+        }
     }
 
     /// For a question asked on a reader: every row past the marks is parsed.
@@ -386,16 +416,7 @@ impl Spends {
             ..Self::default()
         };
         while let Some(row) = rows.try_next().await? {
-            let Some((txid, raw)) = row.bytes() else {
-                continue;
-            };
-            let Some(tx) = super::abort_recovery::transaction_of(txid, raw) else {
-                continue;
-            };
-            for (source, vout) in super::competitor_proof::inputs_of(&tx) {
-                let at = spends.past.entry(source).or_default();
-                at.insert((vout, txid.to_ascii_lowercase()));
-            }
+            spends.pass(&row);
         }
         Ok(spends)
     }

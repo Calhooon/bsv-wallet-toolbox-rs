@@ -131,7 +131,8 @@
     of 10,000 transactions and one of 100,000.
   - What a store held before migration 010 is read into the records by the
     `Monitor`'s proof pass, 500 rows of a table a write, and by a call that
-    needs an answer where no more than 2,000 rows of a table are left.
+    needs an answer where more than 16 rows and no more than 2,000 of a table
+    are left.
     Nothing is read at open. Three `monitor_state` rows
     (`tx_inputs_read_to:` and the table) say how far it is. A store whose
     host runs no `Monitor` answers the same, slower.
