@@ -83,8 +83,10 @@ async fn the_age_out_pass_leaves_a_payment_that_waits_to_be_sent() {
 }
 
 /// How a signed transaction differs from what its action holds.
-const WAYS: [&str; 5] = [
+const WAYS: [&str; 7] = [
     "its own",
+    "its coin twice",
+    "its coin that another action took",
     "a free coin beside",
     "another action's coin beside",
     "a stranger's coin beside",
@@ -107,7 +109,7 @@ async fn a_signed_transaction_spends_its_actions_inputs() {
                 .collect();
             let coin = raw(None, 0xa2, 50_000);
             let row = f.tx(f.a, &coin, "completed", "a-coin", false).await;
-            let (spent, spender) = if way == WAYS[2] {
+            let (spent, spender) = if way == "another action's coin beside" {
                 let other = raw(Some(&coin.0), 0x72, 40_000);
                 let other = f.tx(f.a, &other, "unsigned", "a-other", true).await;
                 (true, Some(other))
@@ -117,11 +119,24 @@ async fn a_signed_transaction_spends_its_actions_inputs() {
             f.out(f.a, row, &coin.0, 50_000, !spent, spender).await;
             match way {
                 "its own" => {}
+                "its coin twice" => inputs.push(inputs[0].clone()),
+                // A signed payment that stands spends it meanwhile.
+                "its coin that another action took" => {
+                    let theirs = raw(Some(&inputs[0].0), 0x73, 40_000);
+                    f.tx(f.a, &theirs, "unproven", "a-other", true).await;
+                    ::sqlx::query("INSERT INTO tx_inputs (source_txid, source_vout, txid, vin) VALUES (?, ?, ?, 0)")
+                        .bind(&inputs[0].0)
+                        .bind(inputs[0].1)
+                        .bind(&theirs.0)
+                        .execute(f.store.writer())
+                        .await
+                        .unwrap();
+                }
                 "a stranger's coin beside" => inputs.push(("5e".repeat(32), 0)),
                 "a held coin left out" => inputs = vec![(coin.0.clone(), 0)],
                 _ => inputs.push((coin.0.clone(), 0)),
             }
-            let t = if way == "its own" {
+            let t = if way.starts_with("its own") || way.ends_with("action took") {
                 own
             } else {
                 let read = bsv_rs::transaction::Transaction::from_binary(&own.1).unwrap();
@@ -144,8 +159,9 @@ async fn a_signed_transaction_spends_its_actions_inputs() {
             let right = match (way, &refused) {
                 ("its own", answer) => answer.is_ok(),
                 (_, Ok(())) => false,
-                // Its own rule, which names the action that has the coin.
-                ("another action's coin beside", Err(text)) => {
+                // The transaction is right: its action stays, and the refusal
+                // names the one that has the coin.
+                ("its coin that another action took", Err(text)) => {
                     text.contains("is spent by another action of this wallet (reference a-other)")
                 }
                 _ => matches!(&answer, Err(Error::TransactionRefused(text)) if text.starts_with(

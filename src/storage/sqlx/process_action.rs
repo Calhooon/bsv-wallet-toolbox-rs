@@ -477,7 +477,6 @@ pub async fn process_action_internal(
     let mut inputs = ActionInputs::default();
     if args.is_new_tx {
         inputs = ActionInputs::recorded_on(&mut tx, user_id, &args).await?;
-        take_named_coins_on(&mut tx, user_id, &args).await?;
     }
     let results = process_action_writes(storage, &mut tx, user_id, &args, inputs, &[]).await?;
     super::storage_sqlx::commit(tx).await?;
@@ -494,6 +493,9 @@ pub(super) struct ActionInputs {
     /// The transactions its input BEEF carries, whose outputs it may spend
     /// beside them: a coin the caller named and the store held no row of.
     carried: HashSet<String>,
+    /// The action was made in an earlier write: another may have taken a coin
+    /// of it since.
+    made_before: bool,
 }
 
 impl ActionInputs {
@@ -505,12 +507,11 @@ impl ActionInputs {
             .map(|input| (input.source_txid.to_lowercase(), input.source_vout));
         ActionInputs {
             held: held.collect(),
-            carried: HashSet::new(),
+            ..ActionInputs::default()
         }
     }
 
-    /// Of an action made before, as the store recorded it: read ahead of
-    /// [`take_named_coins_on`], which makes more coins the action's.
+    /// Of an action made before, as the store recorded it.
     async fn recorded_on(
         conn: &mut SqliteConnection,
         user_id: i64,
@@ -539,18 +540,28 @@ impl ActionInputs {
         Ok(ActionInputs {
             held: held.into_iter().collect(),
             carried,
+            made_before: true,
         })
     }
 
-    /// Refuses `raw_tx` where it leaves out a coin the action holds, or
-    /// spends one that is not the action's.
-    fn check(mut self, raw_tx: &[u8]) -> Result<()> {
+    /// ONE RULE FOR A WRONG SIGNED TRANSACTION, asked before any other of its
+    /// coins: `TransactionRefused`, which ends the action, where `tx` leaves
+    /// out a coin the action holds, spends one twice, or spends one that is
+    /// not the action's.
+    fn check(mut self, tx: &Transaction) -> Result<()> {
         let mut others = Vec::new();
-        for input in Transaction::from_binary(raw_tx)?.inputs() {
+        let mut spent = HashSet::new();
+        for input in tx.inputs() {
             let spend = (
                 input.get_source_txid()?.to_string(),
                 input.source_output_index,
             );
+            if !spent.insert(spend.clone()) {
+                let (txid, vout) = spend;
+                return Err(Error::TransactionRefused(format!(
+                    "The rawTx parameter must be the transaction of its action: it spends {txid}.{vout} twice"
+                )));
+            }
             if !self.held.remove(&spend) {
                 others.push(spend);
             }
@@ -571,27 +582,6 @@ fn not_its_actions(txid: &str, vout: u32) -> Error {
     Error::TransactionRefused(format!(
         "The rawTx parameter must be the transaction of its action: it spends {txid}.{vout}, which the action does not"
     ))
-}
-
-/// THE COINS A SIGNED ACTION SPENDS ARE ITS OWN, in the write that stores its
-/// bytes: one another action of the wallet took since `createAction`, and
-/// that stands, is a refusal by the coin's name, with nothing written; one
-/// that arrived meanwhile and is free is spent by it. An action this call
-/// does not find is left to processAction's own refusal.
-async fn take_named_coins_on(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-    args: &StorageProcessActionArgs,
-) -> Result<()> {
-    let (Some(reference), Some(raw_tx)) = (args.reference.as_deref(), args.raw_tx.as_deref())
-    else {
-        return Ok(());
-    };
-    let action = find_transaction_by_reference(&mut *conn, user_id, reference).await?;
-    let (Some(action), Ok(tx)) = (action, Transaction::from_binary(raw_tx)) else {
-        return Ok(());
-    };
-    super::contested_change::take_inputs_on(conn, user_id, action.transaction_id, tx).await
 }
 
 /// `signAction`'s signed transaction under the node's word (#450), before
@@ -1133,7 +1123,16 @@ pub(super) async fn process_action_writes(
             }
         }
 
-        inputs.check(raw_tx)?;
+        // Its inputs are its action's; then each is taken for it, and one that
+        // another action has meanwhile is a refusal by the coin's name
+        // (#968): the transaction is right, so the action stays.
+        let signed = Transaction::from_binary(raw_tx)?;
+        let made_before = inputs.made_before;
+        inputs.check(&signed)?;
+        if made_before {
+            let id = found_tx.transaction_id;
+            super::contested_change::take_inputs_on(&mut *tx, user_id, id, signed).await?;
+        }
 
         let (tx_status, req_status) = determine_statuses(args);
         update_transaction_with_signed_data(
