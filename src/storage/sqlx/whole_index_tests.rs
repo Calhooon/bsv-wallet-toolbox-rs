@@ -14,12 +14,20 @@ pub(crate) async fn index_again(s: &StorageSqlx) {
 }
 
 async fn forget(s: &StorageSqlx) {
-    for statement in [
-        "DELETE FROM monitor_state WHERE key LIKE 'tx_inputs%'",
-        "DELETE FROM tx_inputs WHERE source_txid = ''",
-    ] {
-        sqlx::query(statement).execute(s.writer()).await.unwrap();
-    }
+    exec(s, "DELETE FROM monitor_state WHERE key LIKE 'tx_inputs%'").await;
+    exec(s, "DELETE FROM tx_inputs WHERE source_txid = ''").await;
+}
+
+async fn exec(s: &StorageSqlx, statement: &'static str) {
+    sqlx::query(statement).execute(s.writer()).await.unwrap();
+}
+
+/// How many rows the writer has changed.
+async fn changes(s: &StorageSqlx) -> i64 {
+    sqlx::query_scalar("SELECT total_changes()")
+        .fetch_one(s.writer())
+        .await
+        .unwrap()
 }
 
 /// Every row of the index and every note.
@@ -68,6 +76,12 @@ async fn an_opening_that_is_stopped_is_gone_on_with() {
     let s = storage().await;
     let rows = 2 * BATCH + 7;
     let ids = old_rows(&s, rows as u32).await;
+    // From before this opening, by SQLite's clock or the crate's.
+    exec(
+        &s,
+        "UPDATE transactions SET updated_at = '2026-01-02 03:04:05'",
+    )
+    .await;
     forget(&s).await;
     let (table, id) = HOLDERS[0];
     for batches in 1..=2 {
@@ -87,15 +101,34 @@ async fn an_opening_that_is_stopped_is_gone_on_with() {
     assert_eq!(indexed(&s).await, rows - 5);
     assert_eq!(mark_of(&s, WHOLE).await, Some(1));
 
-    let changes = || async {
-        sqlx::query_scalar::<_, i64>("SELECT total_changes()")
-            .fetch_one(s.writer())
-            .await
-            .unwrap()
-    };
-    let before = changes().await;
+    let before = changes(&s).await;
     s.make_available().await.unwrap();
-    assert_eq!(changes().await, before);
+    assert_eq!(changes(&s).await, before);
+}
+
+/// What this version wrote since is found indexed, and an opening writes
+/// nothing for it but the marks, once more than `RE_READ` rows were read.
+#[tokio::test]
+async fn an_opening_after_this_versions_own_writes_only_moves_the_marks() {
+    let s = storage().await;
+    s.make_available().await.unwrap();
+    let ids = old_rows(&s, RE_READ as u32 + 1).await;
+    index_again(&s).await;
+    let table = HOLDERS[0].0;
+    for (moved, back) in [(false, RE_READ as i64), (true, RE_READ as i64 + 1)] {
+        let to = ids[RE_READ] - back;
+        let mut w = s.writer_conn().await.unwrap();
+        set_on(&mut w, &mark(table), to).await.unwrap();
+        // Past every stamp: the rows past the mark alone are read.
+        let later = Utc::now() + chrono::Duration::days(2);
+        began_on(&mut w, later).await.unwrap();
+        drop(w);
+        let before = changes(&s).await;
+        s.make_available().await.unwrap();
+        assert_eq!(changes(&s).await > before, moved);
+        let now = if moved { ids[RE_READ] } else { to };
+        assert_eq!(mark_of(&s, &mark(table)).await, Some(now));
+    }
 }
 
 /// A write that fails half way through an opening is the opening's error,
@@ -114,7 +147,7 @@ async fn an_opening_whose_write_fails_is_refused_and_leaves_no_mark() {
         let opened = s.make_available().await;
         let refused = statement.starts_with("CREATE");
         assert_eq!(opened.is_err(), refused, "{opened:?}");
-        assert_eq!(mark_of(&s, WHOLE).await.is_some(), !refused);
+        assert_eq!(mark_of(&s, WHOLE).await, Some(i64::from(!refused)));
         assert_eq!(indexed(&s).await, if refused { 0 } else { 20 });
     }
 }
@@ -176,74 +209,140 @@ async fn every_table_that_holds_bytes_is_read() {
     assert_eq!(noted, vec![txs[3].0.clone()]);
 }
 
-/// EVERY WRITE OF AN EARLIER VERSION IS READ AT THE NEXT OPENING, whatever its
-/// clock says: a new row, bytes put in an unsigned one, bytes a sync adds to a
-/// row and leaves its stamp, others changed, those of a proof's row and of a
-/// request; and rows of a store made again without the triggers.
+/// The rows stamped since are found by the index of the stamps, not by a walk.
+#[tokio::test]
+async fn the_stamps_are_sought() {
+    let s = storage().await;
+    let sql = format!("EXPLAIN QUERY PLAN {STAMPED}");
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_all(s.pool())
+        .await
+        .unwrap();
+    let sought = "SEARCH transactions USING COVERING INDEX idx_transactions_updated_at";
+    let steps: Vec<&String> = plan.iter().map(|step| &step.3).collect();
+    assert_eq!(steps.iter().filter(|s| s.starts_with(sought)).count(), 2);
+    assert!(!steps.iter().any(|s| s.starts_with("SCAN")), "{steps:?}");
+}
+
+/// WHAT AN EARLIER VERSION WRITES IS READ AT THE NEXT OPENING: a new row in
+/// each table that holds bytes, whatever its stamp; and bytes put in a row of
+/// `transactions` that was there, by the stamp in either spelling, or by the
+/// new proof they came with where the stamp is left (0.13.10's sync).
 #[tokio::test]
 async fn what_an_earlier_version_writes_after_is_read_at_the_next_opening() {
     let s = storage().await;
     let (user, _) = seed_user(&s).await;
     let coin = "ab".repeat(32);
-    let txs: Vec<(String, Vec<u8>)> = (0..7)
+    let txs: Vec<(String, Vec<u8>)> = (0..8)
         .map(|n| spending(&[(&coin, n)], u64::from(n)))
         .collect();
     let bytes = |n: usize| Some(&txs[n].1[..]);
-    // Made before: 1 to 3 have no bytes.
-    let rows = [0, 1, 2, 3].map(|n: usize| row(&txs[n], "nosend", bytes(n).filter(|_| n == 0)));
+    // Made before: 1 to 4 have no bytes.
+    let rows = [0, 1, 2, 3, 4].map(|n: usize| row(&txs[n], "nosend", bytes(n).filter(|_| n == 0)));
     let ids = write_as_before(&s, user, &rows).await;
     let at = |n: usize| (coin.clone(), n as i64, txs[n].0.clone());
-    s.make_available().await.unwrap();
-    assert_eq!(index_of(&s).await, [at(0)]);
-
     let old = "2001-01-01T00:00:00+00:00";
-    for (sql, n) in [
-        (
-            "UPDATE transactions SET raw_tx = ?1, updated_at = ?3 WHERE txid = ?2",
-            1,
-        ),
-        (
-            "UPDATE transactions SET raw_tx = COALESCE(raw_tx, ?1) WHERE txid = ?2 AND ?3 <> ''",
-            2,
-        ),
-        (
-            "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, \
-               raw_tx, updated_at) VALUES (?2, 100, 0, '', '', x'00', ?1, ?3)",
-            3,
-        ),
-        (
-            "INSERT INTO proven_tx_reqs (status, raw_tx, txid, updated_at) \
-             VALUES ('unmined', ?1, upper(?2), ?3)",
-            4,
-        ),
-    ] {
-        let write = sqlx::query(sql).bind(bytes(n)).bind(&txs[n].0).bind(old);
-        write.execute(s.writer()).await.unwrap();
-    }
-    write_as_before(&s, user, &[row(&txs[5], "failed", bytes(5))]).await;
-    s.make_available().await.unwrap();
-    assert_eq!(index_of(&s).await, (0..6).map(at).collect::<Vec<_>>());
-
-    // A row made another transaction's.
-    sqlx::query("UPDATE transactions SET txid = ?, raw_tx = ? WHERE transaction_id = ?")
-        .bind(&txs[6].0)
-        .bind(&txs[6].1)
-        .bind(ids[0])
+    sqlx::query("UPDATE transactions SET updated_at = ?")
+        .bind(old)
         .execute(s.writer())
         .await
         .unwrap();
     s.make_available().await.unwrap();
+    assert_eq!(index_of(&s).await, [at(0)]);
+
+    let now = Utc::now();
+    let proof = "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, \
+                   raw_tx, updated_at) VALUES (?2, 100, 0, '', '', x'00', ?1, ?3)";
+    let in_place = "UPDATE transactions SET raw_tx = ?1, updated_at = ?3 WHERE txid = ?2";
+    let left = "UPDATE transactions SET raw_tx = COALESCE(raw_tx, ?1) WHERE txid = ?2 AND ?3 <> ''";
+    let request = "INSERT INTO proven_tx_reqs (status, raw_tx, txid, updated_at) \
+                   VALUES ('unmined', ?1, upper(?2), ?3)";
+    for (sql, n, stamp) in [
+        (in_place, 1, now.to_rfc3339()),
+        (in_place, 2, now.format("%Y-%m-%d %H:%M:%S").to_string()),
+        (proof, 3, old.to_string()),
+        (left, 3, old.to_string()),
+        (proof, 4, old.to_string()),
+        (request, 5, old.to_string()),
+    ] {
+        let write = sqlx::query(sql).bind(bytes(n)).bind(&txs[n].0).bind(stamp);
+        write.execute(s.writer()).await.unwrap();
+    }
+    write_as_before(&s, user, &[row(&txs[6], "failed", bytes(6))]).await;
+    s.make_available().await.unwrap();
     assert_eq!(index_of(&s).await, (0..7).map(at).collect::<Vec<_>>());
 
-    // Without the triggers nothing is told: every row is read again.
-    for statement in [
-        "DROP TRIGGER tx_inputs_new_transactions",
-        "DELETE FROM tx_inputs",
-    ] {
-        sqlx::query(statement).execute(s.writer()).await.unwrap();
-    }
+    // A row made another transaction's.
+    sqlx::query(
+        "UPDATE transactions SET txid = ?, raw_tx = ?, updated_at = ? WHERE transaction_id = ?",
+    )
+    .bind(&txs[7].0)
+    .bind(&txs[7].1)
+    .bind(Utc::now())
+    .bind(ids[0])
+    .execute(s.writer())
+    .await
+    .unwrap();
     s.make_available().await.unwrap();
-    assert_eq!(index_of(&s).await, (1..7).map(at).collect::<Vec<_>>());
+    assert_eq!(index_of(&s).await, (0..8).map(at).collect::<Vec<_>>());
+}
+
+/// THE KNOWN LIMIT: bytes put in a row that was there, under a stamp from
+/// before the marks, with no new row in any table, are seen by no opening.
+/// `index_inputs_again` reads them, and closes the coin they spend.
+#[tokio::test]
+async fn bytes_put_in_place_under_an_old_stamp_wait_for_the_index_read_again() {
+    let s = storage().await;
+    let (user, _) = seed_user(&s).await;
+    let made = spending(&[(&"cd".repeat(32), 0)], 1);
+    let x = spending(&[(&made.0, 0)], 2);
+    let rows = [
+        row(&made, "completed", Some(&made.1)),
+        row(&x, "unproven", None),
+    ];
+    let ids = write_as_before(&s, user, &rows).await;
+    coin_of(&s, user, ids[0], &made.0, 0).await;
+    s.make_available().await.unwrap();
+    sqlx::query("UPDATE transactions SET raw_tx = ?, updated_at = ? WHERE transaction_id = ?")
+        .bind(&x.1)
+        .bind("2001-01-01T00:00:00+00:00")
+        .bind(ids[1])
+        .execute(s.writer())
+        .await
+        .unwrap();
+    let spent = (made.0.clone(), 0, x.0.clone());
+
+    s.make_available().await.unwrap();
+    assert!(!index_of(&s).await.contains(&spent), "the limit");
+    assert_eq!(coins(&s).await, [(true, None)]);
+
+    s.index_inputs_again().await.unwrap();
+    assert!(index_of(&s).await.contains(&spent));
+    assert_eq!(coins(&s).await, [(false, Some(ids[1]))]);
+}
+
+/// A coin of `made`'s output `vout`, open.
+async fn coin_of(s: &StorageSqlx, user: i64, made: i64, txid: &str, vout: i64) {
+    sqlx::query(
+        "INSERT INTO outputs (user_id, transaction_id, spendable, change, vout, satoshis, \
+           provided_by, purpose, type, txid) \
+         VALUES (?, ?, 1, 1, ?, 1000, 'storage', 'change', 'P2PKH', ?)",
+    )
+    .bind(user)
+    .bind(made)
+    .bind(vout)
+    .bind(txid)
+    .execute(s.writer())
+    .await
+    .unwrap();
+}
+
+/// Whether each coin is open, and what holds it.
+async fn coins(s: &StorageSqlx) -> Vec<(bool, Option<i64>)> {
+    sqlx::query_as("SELECT spendable, spent_by FROM outputs ORDER BY vout")
+        .fetch_all(s.pool())
+        .await
+        .unwrap()
 }
 
 /// Bytes purged before the next opening are no bytes that cannot be read.
@@ -317,18 +416,7 @@ async fn an_open_coin_a_standing_payment_spends_is_closed_by_the_opening() {
         let ids = write_as_before(&s, user, &[row(&made, "completed", Some(&made.1))]).await;
         s.make_available().await.unwrap();
         for vout in 0..2 {
-            sqlx::query(
-                "INSERT INTO outputs (user_id, transaction_id, spendable, change, vout, \
-                   satoshis, provided_by, purpose, type, txid) \
-                 VALUES (?, ?, 1, 1, ?, 1000, 'storage', 'change', 'P2PKH', ?)",
-            )
-            .bind(user)
-            .bind(ids[0])
-            .bind(vout)
-            .bind(&made.0)
-            .execute(s.writer())
-            .await
-            .unwrap();
+            coin_of(&s, user, ids[0], &made.0, vout).await;
         }
         let x = spending(&[(&made.0, 0)], 2);
         let ended = spending(&[(&made.0, 1)], 3);
@@ -341,11 +429,10 @@ async fn an_open_coin_a_standing_payment_spends_is_closed_by_the_opening() {
             forget(&s).await;
         }
         s.make_available().await.unwrap();
-        let coins: Vec<(bool, Option<i64>)> =
-            sqlx::query_as("SELECT spendable, spent_by FROM outputs ORDER BY vout")
-                .fetch_all(s.pool())
-                .await
-                .unwrap();
-        assert_eq!(coins, [(false, Some(by[0])), (true, None)], "first {first}");
+        assert_eq!(
+            coins(&s).await,
+            [(false, Some(by[0])), (true, None)],
+            "first {first}"
+        );
     }
 }

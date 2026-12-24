@@ -18,8 +18,8 @@
 //!    release would have opened it. The unfail task asks the services for the
 //!    bytes (`storage_sqlx/unreadable.rs`); nothing ends the payment for them.
 //!
-//! BYTES NOBODY READ YET ([`WRITTEN`]) are noted in the same place, by the
-//! store itself, for the versions that write no index (`whole_index`).
+//! BYTES AN OPENING HAS YET TO LOOK AT ([`WRITTEN`]), those of a version that
+//! writes no index, are noted in the same place while it runs (`whole_index`).
 //!
 //! A row with no bytes at all is none of these: an action not signed, or one
 //! whose bytes a purge left to its proof.
@@ -41,10 +41,9 @@ use crate::error::Result;
 /// were looked through, then 1; or [`WRITTEN`].
 const NO_SOURCE: &str = "";
 
-/// `tx_inputs.source_vout` of the note that bytes of the txid were written and
-/// not looked at, which only an opening reads ([`read_written_on`]): it is
-/// made by the store's triggers in the write that stores them, taken back in
-/// the same write by one that indexes them ([`was_read_on`]).
+/// `tx_inputs.source_vout` of the note that bytes of the txid are held and not
+/// looked at: an opening makes it and reads it ([`read_written_on`]), and one
+/// that was stopped leaves it to the next.
 pub(crate) const WRITTEN: i64 = 2;
 
 /// Whether the store holds a note: one seek of the index's key.
@@ -63,7 +62,6 @@ const NAMED: usize = 8;
 
 /// Notes that the bytes held of `txid` (lower case) could not be read, once.
 pub(crate) async fn note_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
-    was_read_on(conn, txid).await?;
     sqlx::query(
         "INSERT INTO tx_inputs (source_txid, source_vout, txid) SELECT ?1, 0, ?2 \
          WHERE NOT EXISTS (SELECT 1 FROM tx_inputs \
@@ -77,7 +75,7 @@ pub(crate) async fn note_on(conn: &mut SqliteConnection, txid: &str) -> Result<(
 }
 
 /// Notes that the bytes held of `txid` (lower case) are to be looked at
-/// ([`read_written_on`]), as the triggers do.
+/// ([`read_written_on`]).
 pub(crate) async fn note_written_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
     sqlx::query(
         "INSERT OR IGNORE INTO tx_inputs (source_txid, source_vout, txid) VALUES (?, ?, ?)",
@@ -90,8 +88,8 @@ pub(crate) async fn note_written_on(conn: &mut SqliteConnection, txid: &str) -> 
     Ok(())
 }
 
-/// The bytes written of `txid` (lower case) were looked at.
-pub(crate) async fn was_read_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+/// The bytes held of `txid` (lower case) were looked at.
+async fn was_read_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
     sqlx::query("DELETE FROM tx_inputs WHERE source_txid = ? AND source_vout = ? AND txid = ?")
         .bind(NO_SOURCE)
         .bind(WRITTEN)
@@ -130,9 +128,9 @@ pub(crate) async fn read_written_on(conn: &mut SqliteConnection, most: i64) -> R
         .bind(txid)
         .fetch_one(&mut *conn)
         .await?;
-        match any {
-            true => note_on(conn, txid).await?,
-            false => was_read_on(conn, txid).await?,
+        was_read_on(conn, txid).await?;
+        if any {
+            note_on(conn, txid).await?;
         }
     }
     Ok(written.len())

@@ -118,10 +118,7 @@ pub(crate) async fn record_inputs_on(
     }
     let txid = txid.to_ascii_lowercase();
     match input_rows(&txid, raw_tx) {
-        Some(rows) => {
-            write_inputs_on(conn, &rows).await?;
-            super::unread_bytes::was_read_on(conn, &txid).await
-        }
+        Some(rows) => write_inputs_on(conn, &rows).await,
         None => super::unread_bytes::note_on(conn, &txid).await,
     }
 }

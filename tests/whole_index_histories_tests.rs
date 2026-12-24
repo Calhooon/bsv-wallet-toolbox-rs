@@ -10,11 +10,9 @@ mod common;
 #[path = "common/standing.rs"]
 mod standing;
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use bsv_rs::primitives::{to_base64, PrivateKey};
-use bsv_rs::transaction::Transaction;
 use bsv_rs::wallet::*;
 use bsv_wallet_toolbox_rs::storage::PurgeParams;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, WalletStorageWriter};
@@ -33,58 +31,6 @@ impl Rng {
         self.0 ^= self.0 << 17;
         (self.0 >> 11) as usize % n
     }
-}
-
-/// The inputs the stored bytes name that the index does not, and how many
-/// stored copies were read.
-async fn not_indexed(store: &StorageSqlx) -> (Vec<String>, usize) {
-    let held: Vec<(String, Vec<u8>)> = sqlx::query_as(
-        "SELECT lower(txid), raw_tx FROM transactions WHERE length(raw_tx) > 0 \
-         UNION SELECT lower(txid), raw_tx FROM proven_txs WHERE length(raw_tx) > 0 \
-         UNION SELECT lower(txid), raw_tx FROM proven_tx_reqs WHERE length(raw_tx) > 0",
-    )
-    .fetch_all(store.pool())
-    .await
-    .unwrap();
-    let indexed: BTreeSet<(String, i64, String, i64)> = sqlx::query_as(
-        "SELECT source_txid, source_vout, txid, vin FROM tx_inputs WHERE vin IS NOT NULL",
-    )
-    .fetch_all(store.pool())
-    .await
-    .unwrap()
-    .into_iter()
-    .collect();
-    let noted: Vec<String> =
-        sqlx::query_scalar("SELECT txid FROM tx_inputs WHERE source_txid = '' AND source_vout < 2")
-            .fetch_all(store.pool())
-            .await
-            .unwrap();
-    let left: Vec<String> =
-        sqlx::query_scalar("SELECT 'written and not indexed: ' || txid FROM tx_inputs WHERE source_vout = 2 AND source_txid = ''")
-            .fetch_all(store.pool())
-            .await
-            .unwrap();
-    let (mut missing, mut asked) = (left, 0);
-    for (txid, raw) in held {
-        asked += 1;
-        // Bytes a provider answered that are not the transaction's are noted.
-        let own = Transaction::from_binary(&raw).ok();
-        let Some(tx) = own.filter(|tx| tx.id() == txid) else {
-            if !noted.contains(&txid) {
-                missing.push(format!("no note of {txid}"));
-            }
-            continue;
-        };
-        for (vin, input) in tx.inputs().iter().enumerate() {
-            let source = input.get_source_txid().unwrap().to_string();
-            let vout = i64::from(input.source_output_index);
-            let row = (source, vout, txid.clone(), vin as i64);
-            if !indexed.contains(&row) {
-                missing.push(format!("{row:?}"));
-            }
-        }
-    }
-    (missing, asked)
 }
 
 struct Device {

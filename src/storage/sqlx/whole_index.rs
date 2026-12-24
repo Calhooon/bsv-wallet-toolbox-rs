@@ -1,33 +1,39 @@
 //! THE INDEX OF INPUTS IS WHOLE AT EVERY OPENING.
 //!
-//! `tx_inputs` (migration 010) says what each transaction spends, written in
-//! the write that stores its bytes. A version from before 010 writes none, and
-//! may have the store before this one does and again after it. So
-//! `make_available` and `migrate` end with every byte the store holds read into
-//! the index, before any call is served ([`StorageSqlx::make_index_whole`]),
-//! and each question of `spends` is answered from the index alone.
+//! `tx_inputs` (migration 010) says what each transaction spends. This version
+//! indexes every row it writes, in the write that stores the bytes. A version
+//! from before 010 indexes none, and may have the store before this one does
+//! and again after it. So `make_available` and `migrate` read what such a
+//! version may have left, before any call is served
+//! ([`StorageSqlx::make_index_whole`]), and each question of `spends` is
+//! answered from the index alone.
 //!
-//! WHO WROTE SINCE IS TOLD BY THE STORE. Triggers on the three tables that
-//! hold bytes ([`triggers`]) note the txid of a row whose bytes or txid are
-//! new or changed, in the write that does it and whichever version makes it:
-//! SQLite runs them, not this crate. A door of this version indexes the bytes
-//! and takes the note back in the same write (`recovery_records`), so what an
-//! opening finds noted is another's, and it is read then: one seek where there
-//! is none. No clock is asked. `updated_at` would not do: an older version's
-//! sync stores the stamp another host sent, and in one place adds bytes to a
-//! row and leaves its stamp alone.
+//! THE FIRST OPENING reads every row of the three tables that hold bytes, IN
+//! BATCHES, each a write of its own with the writer let go between two, so
+//! another process waits for one batch at the most. A MARK for each table
+//! (`monitor_state`) says the last row read and moves in the batch's write: an
+//! opening that is stopped is gone on with by the next. A last mark says that
+//! this reading is over.
 //!
-//! WHAT WAS THERE BEFORE THE TRIGGERS is read once, from the first row, after
-//! they are made; a store found without them (never opened by this version, or
-//! made again by an older one) starts there. IN BATCHES, each a write of its
-//! own with the writer let go between two, so another process waits for one
-//! batch at the most. A MARK for each table (`monitor_state`) says the last row
-//! read and moves in the batch's write: an opening that is stopped is gone on
-//! with by the next. A last mark says that this reading is over.
+//! A LATER ONE reads what every version leaves behind ([`Since`]): the rows
+//! past each table's mark, and the rows of `transactions` stamped
+//! (`updated_at`) since the opening that set the marks. One seek each, where
+//! there are none. What this version wrote is among them and is found indexed:
+//! nothing is written for it, but the marks once [`RE_READ`] rows were read.
+//! Only `transactions` is asked for its stamps: the two other tables have no
+//! index on them, and a version puts bytes in a row of theirs for the txid the
+//! row was made with, so a new row is what tells of new bytes there.
+//!
+//! WHAT NEITHER SHOWS: bytes an older version's sync puts in a row of
+//! `transactions` this store already had, under the stamp the other store gave
+//! them, where that is from before the marks. The same bytes come as a new
+//! request or a new proof, and are read there, unless the other store holds
+//! neither any more. [`StorageSqlx::index_inputs_again`] reads all.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use sqlx::SqliteConnection;
 
@@ -44,8 +50,14 @@ const HOLDERS: [(&str, &str); 3] = [
     ("proven_tx_reqs", "proven_tx_req_id"),
 ];
 
-/// The `monitor_state` key that says the rows from before the triggers are read.
+/// The `monitor_state` key whose value is 1 once the first reading is over, and
+/// whose `updated_at` is when the opening that set the marks began: what is
+/// stamped later was not read by it.
 const WHOLE: &str = "tx_inputs_whole";
+
+/// The rows a later opening finds indexed before it moves the marks past them:
+/// fewer are read again by the next, and the opening writes nothing.
+const RE_READ: usize = 1_000;
 
 /// The rows of one table one write reads, and the inputs it stops at. A coin's
 /// txid is random, so a write touches pages all over the index and the next
@@ -58,6 +70,16 @@ const BATCH_INPUTS: usize = 100_000;
 /// `PRAGMA cache_size` takes it).
 const CACHE: i64 = -65_536;
 
+/// The rows of `transactions` up to `?1` stamped since a time, on the index of
+/// the stamps (`?2` to `?4`: `rows_since_on`).
+const STAMPED: &str = "\
+    SELECT transaction_id FROM transactions WHERE +transaction_id <= ?1 AND updated_at >= ?2 \
+    UNION ALL SELECT transaction_id FROM transactions \
+    WHERE +transaction_id <= ?1 AND updated_at >= ?3 AND updated_at < ?4";
+
+/// The rows a later opening reads at a time.
+const READ_ROWS: usize = 1_000;
+
 /// The noted transactions one write reads.
 const NOTED: i64 = 1_000;
 
@@ -67,52 +89,6 @@ const TELL_EVERY: Duration = Duration::from_secs(5);
 /// The `monitor_state` key of a table's mark.
 fn mark(table: &str) -> String {
     format!("tx_inputs_read_to:{table}")
-}
-
-/// The triggers that note the txid of bytes written (`unread_bytes::WRITTEN`),
-/// each with its name: for each table that holds them, on a new row and on one
-/// whose bytes or txid change. Bytes a row of `transactions` holds too are that
-/// row's to note.
-fn triggers() -> Vec<(String, String)> {
-    let mut made = Vec::new();
-    for (table, _) in HOLDERS {
-        let held = match table {
-            "transactions" => "",
-            _ => {
-                "AND NOT EXISTS (SELECT 1 FROM transactions t \
-                   WHERE t.txid = NEW.txid AND t.raw_tx = NEW.raw_tx) "
-            }
-        };
-        for (on, event, changed) in [
-            ("new", "INSERT", ""),
-            (
-                "changed",
-                "UPDATE OF raw_tx, txid",
-                "AND (NEW.raw_tx IS NOT OLD.raw_tx OR NEW.txid IS NOT OLD.txid) ",
-            ),
-        ] {
-            let name = format!("tx_inputs_{on}_{table}");
-            let sql = format!(
-                "CREATE TRIGGER {name} AFTER {event} ON {table} \
-                 WHEN length(NEW.raw_tx) > 0 AND length(NEW.txid) > 0 {changed}{held}\
-                 BEGIN INSERT INTO tx_inputs (source_txid, source_vout, txid) \
-                   SELECT '', {WRITTEN}, lower(NEW.txid) WHERE NOT EXISTS \
-                     (SELECT 1 FROM tx_inputs WHERE source_txid = '' \
-                        AND source_vout = {WRITTEN} AND txid = lower(NEW.txid)); END"
-            );
-            made.push((name, sql));
-        }
-    }
-    made
-}
-
-/// Whether the store has every one of [`triggers`] as this version makes it.
-async fn has_triggers(conn: &mut SqliteConnection) -> Result<bool> {
-    let held: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
-            .fetch_all(&mut *conn)
-            .await?;
-    Ok(triggers().iter().all(|trigger| held.contains(trigger)))
 }
 
 /// The next `?1` rows of the table past its mark, in their order: a row's
@@ -144,41 +120,155 @@ async fn set_on(conn: &mut SqliteConnection, key: &str, value: i64) -> Result<()
     Ok(())
 }
 
+/// What a later opening read: the marks it can set, how many rows, and the
+/// txids of the bytes the index holds no answer for.
+struct Since {
+    began: DateTime<Utc>,
+    marks: Vec<(String, i64)>,
+    rows: usize,
+    missing: BTreeSet<String>,
+}
+
+/// When the opening that set the marks began, as SQLite spells it
+/// (`2026-01-02 03:04:05`).
+async fn began_at(conn: &mut SqliteConnection) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT updated_at || '' FROM monitor_state WHERE key = ?")
+            .bind(WHOLE)
+            .fetch_optional(conn)
+            .await?,
+    )
+}
+
+async fn began_on(conn: &mut SqliteConnection, began: DateTime<Utc>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO monitor_state (key, value, updated_at) VALUES (?, 0, ?) \
+         ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at",
+    )
+    .bind(WHOLE)
+    .bind(began.format("%Y-%m-%d %H:%M:%S").to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 impl StorageSqlx {
     /// Reads into the index the bytes of every row the store holds that are
     /// not in it (see the module). Its error is the opening's.
     pub(crate) async fn make_index_whole(&self) -> Result<()> {
-        let (told, whole, noted) = {
-            let mut reader = self.pool().acquire().await?;
-            let (whole, noted): (bool, bool) = sqlx::query_as(
-                "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ?), \
-                   EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout = ?)",
-            )
-            .bind(WHOLE)
-            .bind(WRITTEN)
-            .fetch_one(&mut *reader)
-            .await?;
-            (has_triggers(&mut reader).await?, whole, noted)
-        };
-        if told && whole && !noted {
-            return Ok(());
-        }
-        if !told {
-            self.make_triggers().await?;
-        }
-        if !(told && whole) {
+        let (whole, noted): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ? AND value = 1), \
+               EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout = ?)",
+        )
+        .bind(WHOLE)
+        .bind(WRITTEN)
+        .fetch_one(self.pool())
+        .await?;
+        if !whole {
             let was = self.set_cache(CACHE).await?;
             let read = self.read_all_in().await;
             self.set_cache(was).await?;
             read?;
         }
-        if self.is_read_only().await? {
+        let since = self.read_since().await?;
+        if whole && !noted && since.missing.is_empty() {
+            if since.rows > RE_READ {
+                if let Err(e) = self.move_marks(&since).await {
+                    tracing::debug!(error = %e, "the rows read are indexed, and are read again by the next opening");
+                }
+            }
+            return Ok(());
+        }
+        if whole && self.is_read_only().await? {
             // It opens no coin: it is read as it is, as one above this
             // version's floor.
             tracing::warn!("the store is read-only and an earlier version wrote to it: what that spends is not indexed");
             return Ok(());
         }
-        self.read_noted_in().await
+        self.move_marks(&since).await?;
+        self.read_noted_in().await?;
+        self.close_the_spent().await
+    }
+
+    /// Reads the index in again from every row the store holds, as the first
+    /// opening by this version does, and closes each open coin that a payment
+    /// which stands spends.
+    ///
+    /// For a store that an older version (0.13) wrote to after this one had
+    /// opened it: every opening finds the rows such a version adds, but not
+    /// bytes its sync put in a row that was there and stamped with a time from
+    /// before. Safe at any time and more than once; it takes as long as the
+    /// first opening did, and one that is stopped is gone on with by the next
+    /// opening.
+    pub async fn index_inputs_again(&self) -> Result<()> {
+        let mut write = self.write_tx().await?;
+        let marks = HOLDERS.map(|(table, _)| mark(table));
+        for key in marks.iter().map(String::as_str).chain([WHOLE]) {
+            sqlx::query("DELETE FROM monitor_state WHERE key = ?")
+                .bind(key)
+                .execute(&mut *write)
+                .await?;
+        }
+        super::storage_sqlx::commit(write).await?;
+        self.make_index_whole().await
+    }
+
+    /// Reads the rows an older version may have written since the marks were
+    /// set, on a reader.
+    async fn read_since(&self) -> Result<Since> {
+        let mut conn = self.pool().acquire().await?;
+        let mut since = Since {
+            began: Utc::now(),
+            marks: Vec::new(),
+            rows: 0,
+            missing: BTreeSet::new(),
+        };
+        let mut read = HashSet::new();
+        for (table, id) in HOLDERS {
+            let (rows, last) = rows_since_on(&mut conn, table, id).await?;
+            since.rows += rows.len();
+            since.marks.extend(last.map(|last| (mark(table), last)));
+            for rows in rows.chunks(READ_ROWS) {
+                let missing = not_indexed_on(&mut conn, table, id, rows, &mut read).await?;
+                since.missing.extend(missing);
+            }
+        }
+        Ok(since)
+    }
+
+    /// Notes what is missing and moves the marks, in one write: an opening
+    /// that is stopped after it finds the notes.
+    async fn move_marks(&self, since: &Since) -> Result<()> {
+        let mut write = self.write_tx().await?;
+        for txid in &since.missing {
+            super::unread_bytes::note_written_on(&mut write, txid).await?;
+        }
+        for (key, value) in &since.marks {
+            set_on(&mut write, key, *value).await?;
+        }
+        began_on(&mut write, since.began).await?;
+        super::storage_sqlx::commit(write).await
+    }
+
+    /// Closes each coin an earlier version left open that a payment which
+    /// stands spends, and says that the first reading is over.
+    async fn close_the_spent(&self) -> Result<()> {
+        let mut write = self.write_tx().await?;
+        let named: Vec<i64> = sqlx::query_scalar(
+            "SELECT o.output_id FROM outputs o \
+               CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
+             WHERE o.spendable = 1 AND EXISTS (SELECT 1 FROM tx_inputs i \
+               WHERE i.source_txid = lower(COALESCE(NULLIF(o.txid, ''), m.txid)) \
+                 AND i.source_vout = o.vout AND i.vin IS NOT NULL)",
+        )
+        .fetch_all(&mut *write)
+        .await?;
+        super::stored_spenders::close_if_spent_here(&mut write, &named, None).await?;
+        sqlx::query("UPDATE monitor_state SET value = 1 WHERE key = ?")
+            .bind(WHOLE)
+            .execute(&mut *write)
+            .await?;
+        super::storage_sqlx::commit(write).await
     }
 
     /// Whether the store was opened read-only: a write that writes nothing
@@ -193,26 +283,6 @@ impl StorageSqlx {
             }
             asked => Ok(asked.map(|_| false)?),
         }
-    }
-
-    /// Makes the triggers; what the store holds is read from its first row.
-    async fn make_triggers(&self) -> Result<()> {
-        let mut write = self.write_tx().await?;
-        for (name, sql) in triggers() {
-            for statement in [format!("DROP TRIGGER IF EXISTS {name}"), sql] {
-                sqlx::query(sqlx::AssertSqlSafe(statement))
-                    .execute(&mut *write)
-                    .await?;
-            }
-        }
-        let marks = HOLDERS.map(|(table, _)| mark(table));
-        for key in marks.iter().map(String::as_str).chain([WHOLE]) {
-            sqlx::query("DELETE FROM monitor_state WHERE key = ?")
-                .bind(key)
-                .execute(&mut *write)
-                .await?;
-        }
-        super::storage_sqlx::commit(write).await
     }
 
     /// Reads what is noted as written and not read.
@@ -256,6 +326,13 @@ impl StorageSqlx {
         let began = Instant::now();
         let mut told = Instant::now();
         let mut read: u64 = 0;
+        // One that was stopped began earlier: its time is kept.
+        if began_at(&mut *self.pool().acquire().await?)
+            .await?
+            .is_none()
+        {
+            began_on(&mut *self.writer_conn().await?, Utc::now()).await?;
+        }
         for (table, id) in HOLDERS {
             let last: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT COALESCE(MAX({id}), 0) FROM {table}"
@@ -276,22 +353,6 @@ impl StorageSqlx {
                 }
             }
         }
-        // Rows another process wrote meanwhile are noted by the triggers.
-        let mut write = self.write_tx().await?;
-        // An earlier version may have left a coin open that a payment which
-        // stands spends.
-        let named: Vec<i64> = sqlx::query_scalar(
-            "SELECT o.output_id FROM outputs o \
-               CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
-             WHERE o.spendable = 1 AND EXISTS (SELECT 1 FROM tx_inputs i \
-               WHERE i.source_txid = lower(COALESCE(NULLIF(o.txid, ''), m.txid)) \
-                 AND i.source_vout = o.vout AND i.vin IS NOT NULL)",
-        )
-        .fetch_all(&mut *write)
-        .await?;
-        super::stored_spenders::close_if_spent_here(&mut write, &named, None).await?;
-        set_on(&mut write, WHOLE, 1).await?;
-        super::storage_sqlx::commit(write).await?;
         if read > 0 {
             tracing::info!(
                 rows_read = read,
@@ -309,6 +370,99 @@ impl StorageSqlx {
         super::storage_sqlx::commit(write).await?;
         Ok(read)
     }
+}
+
+/// The numbers of the rows of `table` past its mark, and of `transactions`
+/// those stamped since it was set too; and the last past it, where there is one.
+async fn rows_since_on(
+    conn: &mut SqliteConnection,
+    table: &str,
+    id: &str,
+) -> Result<(Vec<i64>, Option<i64>)> {
+    let to: Option<i64> = sqlx::query_scalar("SELECT value FROM monitor_state WHERE key = ?")
+        .bind(mark(table))
+        .fetch_optional(&mut *conn)
+        .await?;
+    let to = to.unwrap_or(0);
+    let mut rows: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {id} FROM {table} WHERE {id} > ? ORDER BY {id}"
+    )))
+    .bind(to)
+    .fetch_all(&mut *conn)
+    .await?;
+    let last = rows.last().copied();
+    if table == "transactions" {
+        let since = began_at(conn).await?;
+        let since = since.unwrap_or_else(|| "1970-01-01 00:00:00".to_string());
+        // A stamp is text, bound by this crate (`2026-01-02T03:04:05.6+00:00`)
+        // or SQLite's own (`2026-01-02 03:04:05`), which sorts ahead of every
+        // bound one of its day.
+        let stamped: Vec<i64> = sqlx::query_scalar(STAMPED)
+            .bind(to)
+            .bind(since.replace(' ', "T"))
+            .bind(&since)
+            .bind(format!("{}T", &since[..10]))
+            .fetch_all(&mut *conn)
+            .await?;
+        rows.extend(stamped);
+    }
+    Ok((rows, last))
+}
+
+/// Of the `rows` of `table`, the txids of those whose bytes the index neither
+/// holds every input of nor notes as not to be read. `read` is of the txids
+/// whose own bytes were read, from whichever table: their other copies are not.
+async fn not_indexed_on(
+    conn: &mut SqliteConnection,
+    table: &str,
+    id: &str,
+    rows: &[i64],
+    read: &mut HashSet<String>,
+) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT lower(txid), raw_tx FROM json_each(?) asked \
+           CROSS JOIN {table} h ON h.{id} = asked.value \
+         WHERE length(txid) > 0 AND length(raw_tx) > 0"
+    );
+    let mut held = sqlx::query_as::<_, (String, Vec<u8>)>(sqlx::AssertSqlSafe(sql))
+        .bind(serde_json::to_string(rows)?)
+        .fetch(&mut *conn);
+    let (mut inputs, mut unread): (Vec<InputRow>, Vec<String>) = Default::default();
+    while let Some((txid, raw)) = held.try_next().await? {
+        if read.contains(&txid) {
+            continue;
+        }
+        match input_rows(&txid, &raw) {
+            Some(rows) => {
+                inputs.extend(rows);
+                read.insert(txid);
+            }
+            None => unread.push(txid),
+        }
+    }
+    drop(held);
+    // In the index's own order, so that the read passes over it once.
+    inputs.sort_unstable();
+    let mut missing: Vec<String> = sqlx::query_scalar(
+        "WITH asked (source, vout, txid) AS MATERIALIZED \
+           (SELECT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?)) \
+         SELECT DISTINCT txid FROM asked \
+         WHERE NOT EXISTS (SELECT 1 FROM tx_inputs i WHERE i.source_txid = asked.source \
+           AND i.source_vout = asked.vout AND i.txid = asked.txid AND i.vin IS NOT NULL)",
+    )
+    .bind(serde_json::to_string(&inputs)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let not_noted: Vec<String> = sqlx::query_scalar(
+        "SELECT asked.value FROM json_each(?) asked \
+         WHERE NOT EXISTS (SELECT 1 FROM tx_inputs i WHERE i.source_txid = '' \
+           AND i.source_vout IN (0, 1) AND i.txid = asked.value)",
+    )
+    .bind(serde_json::to_string(&unread)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    missing.extend(not_noted);
+    Ok(missing)
 }
 
 /// Reads the next batch of `table` into the index and moves its mark: how

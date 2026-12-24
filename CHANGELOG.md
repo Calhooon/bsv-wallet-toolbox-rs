@@ -151,14 +151,20 @@
     3.5 to 4 minutes, its file growing from 4.5 to 6.1 GB. It logs how far it is every 5
     seconds, writes in batches, and goes on from the last one if it is
     stopped. A host with a start deadline should allow for it.
-  - An older version may write to the store after this one, and this one open
-    it again: every opening indexes what was written without the index, before
-    it serves a call. The store tells it, by triggers on `transactions`,
-    `proven_txs` and `proven_tx_reqs` that run whichever version writes; a
-    start with nothing new pays one seek. Two versions at work on one store at
-    the same time stay unsupported: what the older one writes is indexed at
-    this one's next opening. A coin found open that a payment which stands
-    spends is closed by the opening.
+  - A host does not run an older version (0.13) on a store this one has
+    opened; if it has, `StorageSqlx::index_inputs_again()`, called once by this
+    version after `make_available()`, reads the whole index in again and mends
+    it. Every opening looks for what an older version left by itself, before it
+    serves a call: the rows it added, and those of `transactions` it stamped
+    since, are indexed, and a coin it left open that a payment which stands
+    spends is closed. One thing leaves no trace to look for: bytes that the
+    older version's sync put in a row the store already had, stamped by the
+    other store with a time from before this version's last look, where that
+    store sent neither a request nor a proof of the transaction with them. No
+    trigger, table, index or column is added for this. A start with nothing
+    new pays under 2 ms, at 100,000 transactions as at 10,000. What this
+    version wrote since its marks is read again, 2 s for 100,000 transactions,
+    and the marks move once that is over 1,000 rows.
   - A coin that arrives after the payment that spends it, by
     `internalizeAction` or a sync, is stored closed, held by that payment.
     It was listed, and `createAction` took it.
