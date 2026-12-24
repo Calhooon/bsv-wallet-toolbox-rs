@@ -1,5 +1,6 @@
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
 use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE};
+use crate::storage::sqlx::kept_script::KeptScripts;
 
 /// The received rule (R1 (d)) the public allocator binds: off. Its signature
 /// names no rule, so a received coin of a parent not `completed` is held, as
@@ -80,9 +81,13 @@ impl StorageSqlx {
                     .fetch_optional(&self.reader)
                     .await?;
 
-            let Some((output_id, _satoshis, _vout, _txid, _locking_script)) = row else {
+            let Some((output_id, _satoshis, _vout, _txid, locking_script)) = row else {
                 return Ok(None);
             };
+            // Ahead of the claim: a coin whose script is not held is not taken.
+            let locking_script = self
+                .whole_script(&mut KeptScripts::default(), output_id, locking_script)
+                .await?;
 
             // Claim the output (allocated to this transaction) only if it is
             // still free: the read above holds no lock.
@@ -103,7 +108,7 @@ impl StorageSqlx {
             let full_row = sqlx::query(
                 r#"
                 SELECT output_id, user_id, transaction_id, basket_id, txid, vout,
-                       satoshis, locking_script, script_length, script_offset,
+                       satoshis, script_length, script_offset,
                        type, provided_by, purpose, output_description, spent_by, sequence_number,
                        spending_description, spendable, change, derivation_prefix, derivation_suffix,
                        sender_identity_key, custom_instructions, created_at, updated_at
@@ -123,7 +128,7 @@ impl StorageSqlx {
                 txid: full_row.get("txid"),
                 vout: full_row.get("vout"),
                 satoshis: full_row.get("satoshis"),
-                locking_script: full_row.try_get("locking_script").ok().flatten(),
+                locking_script,
                 script_length: full_row.try_get("script_length").unwrap_or(0),
                 script_offset: full_row.try_get("script_offset").unwrap_or(0),
                 output_type: full_row.get("type"),
