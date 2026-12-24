@@ -33,6 +33,7 @@ use super::beef_verification::check_received_beef;
 #[cfg(test)]
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer::{self, DoorAnswer};
+use super::recovery_records;
 use super::storage_sqlx::{
     store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
 };
@@ -118,6 +119,7 @@ pub async fn internalize_action_internal(
         .map(|i| (display_hex(&i.prev), i.vout))
         .collect();
     let raw_tx = body.raw;
+    let carried_whole: Vec<_> = incoming.whole.iter().map(display_hex).collect();
     // The spend verifier already checked this root. Only obtain the optional
     // block-hash metadata for storage; never ask the root question again.
     // The subject's path is its proof only by the subject's own bytes
@@ -692,6 +694,13 @@ pub async fn internalize_action_internal(
         // A request another user's act wrote for this txid keeps its word;
         // it is no verdict for this user's presentation (reading 11).
         own_request = create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, req_status).await?;
+    }
+
+    recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
+    // The door's post, the BEEF as it came, follows the commit, where there
+    // are services to post with.
+    if door_posts && storage.get_services().is_ok() {
+        recovery_records::record_posted_on(&mut tx, &carried_whole).await?;
     }
 
     // Commit the SQL transaction. All DB operations above are now atomically persisted.

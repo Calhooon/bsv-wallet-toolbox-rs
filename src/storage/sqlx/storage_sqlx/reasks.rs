@@ -449,8 +449,8 @@ impl StorageSqlx {
                 continue;
             };
             payment.state.tried_at = Some(now);
-            let beef = match self.beef_to_announce(txid).await {
-                Ok(beef) => beef,
+            let (beef, _) = match self.beef_to_announce(txid).await {
+                Ok(built) => built,
                 Err(e) => {
                     // Nothing to post, and so no answer to count. It waits
                     // again, so its ancestors are not looked for at every

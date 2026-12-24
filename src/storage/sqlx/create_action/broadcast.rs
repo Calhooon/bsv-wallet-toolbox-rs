@@ -1,5 +1,6 @@
+use super::super::recovery_records::record_inputs_on;
 use super::super::storage_sqlx::{
-    bump_leaf_index, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
+    bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
 };
 use super::beef_graph::prune_beef_to_roots;
 use super::beef_storage::BeefTxData;
@@ -351,6 +352,32 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
     Ok(beef)
 }
 
+/// The bytes of `txid` a provider gave, stored as a request that waits for its
+/// proof, with what they spend: one write, both or neither.
+async fn store_fetched_bytes(
+    storage: &StorageSqlx,
+    txid: &str,
+    raw_tx: &[u8],
+) -> crate::Result<()> {
+    let now = Utc::now();
+    let mut write = storage.write_tx().await?;
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO proven_tx_reqs
+            (txid, status, raw_tx, history, notify, created_at, updated_at)
+        VALUES (?, 'unmined', ?, '{}', '{}', ?, ?)
+        "#,
+    )
+    .bind(txid)
+    .bind(raw_tx)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *write)
+    .await?;
+    record_inputs_on(&mut write, txid, raw_tx).await?;
+    commit(write).await
+}
+
 /// Attempts to fetch a missing transaction from the network via wallet services.
 ///
 /// This is the network fallback for BEEF construction. When a transaction is not
@@ -399,23 +426,10 @@ pub(super) async fn try_network_fallback(
                     "Fetched raw tx from network"
                 );
 
-                // Store locally for future use (best effort: a busy writer
-                // or a failed insert is ignored)
-                let now = Utc::now();
-                if let Ok(mut writer) = storage.writer_conn().await {
-                    let _ = sqlx::query(
-                        r#"
-                        INSERT OR IGNORE INTO proven_tx_reqs
-                            (txid, status, raw_tx, history, notify, created_at, updated_at)
-                        VALUES (?, 'unmined', ?, '{}', '{}', ?, ?)
-                        "#,
-                    )
-                    .bind(txid)
-                    .bind(raw_tx)
-                    .bind(now)
-                    .bind(now)
-                    .execute(&mut *writer)
-                    .await;
+                // Store locally for future use: the walk goes on over the
+                // bytes where a busy writer or a failed write stores nothing.
+                if let Err(e) = store_fetched_bytes(storage, txid, raw_tx).await {
+                    tracing::debug!(txid = %txid, error = %e, "the fetched raw tx was not stored");
                 }
 
                 // Also try to get the merkle proof from the network, and record

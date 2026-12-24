@@ -3,6 +3,7 @@ use super::{
     commit, MerklePath, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor, ProvenTxReqStatus,
     Result, StorageSqlx, TxSynchronizedStatus,
 };
+use crate::storage::sqlx::recovery_records;
 
 /// The level-0 leaf offset of `txid` inside `bump` (the `proven_txs.idx`
 /// column); 0 when the leaf cannot be found (a proof whose root computed
@@ -135,6 +136,11 @@ pub(crate) async fn hashing_copy_on(
 /// transaction): the gate read on this same connection (one point read of
 /// the one-row `monitor_state` table), replace-on-differ, the no-raw guard,
 /// the empty-hash backfill, and the `mined` broadcast memory.
+///
+/// A checked proof is itself the record that its transaction was posted. Where
+/// this write leaves the row with a root its check is not of (another root for
+/// the same block, or a root given that is not the one checked), the "yes" is
+/// written first, whatever the caller does next.
 pub(crate) async fn store_validated_proof_on(
     conn: &mut sqlx::SqliteConnection,
     p: &ValidatedProofRow<'_>,
@@ -209,6 +215,9 @@ pub(crate) async fn store_validated_proof_on(
             ) && MerklePath::from_binary(&stored_path)
                 .is_ok_and(|path| crate::txid_text::root_text(&path, p.txid).is_some()) =>
         {
+            if !stored_root.eq_ignore_ascii_case(p.checked_root) {
+                recovery_records::record_posted_of_proof_on(&mut *conn, p.txid).await?;
+            }
             if stored_hash.is_empty() && !p.block_hash.is_empty() {
                 sqlx::query(
                     "UPDATE proven_txs SET block_hash = ?, updated_at = ? WHERE proven_tx_id = ?",
@@ -246,6 +255,9 @@ pub(crate) async fn store_validated_proof_on(
                 marker = "proof_replaced",
                 "store_validated_proof: a validated proof for a different block replaces the stored anchor (reorg re-anchor)"
             );
+            if !p.merkle_root.eq_ignore_ascii_case(p.checked_root) {
+                recovery_records::record_posted_of_proof_on(&mut *conn, p.txid).await?;
+            }
             sqlx::query(
                 "UPDATE proven_txs SET height = ?, idx = ?, block_hash = ?, merkle_root = ?, merkle_path = ?, updated_at = ? WHERE proven_tx_id = ?",
             )
@@ -303,6 +315,19 @@ pub(crate) async fn store_validated_proof_on(
             }
         }
     };
+    // Bytes this write gave the row: what they spend goes with them.
+    if let Some(copy) = copy.as_ref().filter(|copy| {
+        copy.heals_proof_row
+            || matches!(
+                outcome,
+                StoreProofOutcome::Stored {
+                    replaced: false,
+                    ..
+                }
+            )
+    }) {
+        recovery_records::record_inputs_on(&mut *conn, p.txid, &copy.raw_tx).await?;
+    }
     // The row now holds (or already held) a proof whose root the caller's
     // tracker confirmed. An Unchanged row keeps its stored path: when that
     // path computes a different root the record does not match it and the

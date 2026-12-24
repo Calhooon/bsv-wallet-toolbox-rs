@@ -358,11 +358,14 @@ impl StorageSqlx {
             let mut pending_txids: Vec<(String, usize)> =
                 unique_txids.iter().map(|t| (t.clone(), 0)).collect();
 
+            // A store above this build is read, and the walk records nothing.
+            let above =
+                crate::storage::sqlx::writer_floor::is_above_this_build(&self.reader).await?;
             let mut conn = self.reader.acquire().await?;
 
             beef_bfs_walk(
                 &mut conn,
-                Some(self.writer()),
+                (!above).then(|| self.writer()),
                 &mut beef_struct,
                 &mut pending_txids,
                 &mut processed_txids,

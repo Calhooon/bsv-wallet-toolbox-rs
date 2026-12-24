@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
+use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::sequence_number_from_row;
 use super::StorageSqlx;
 
@@ -1691,7 +1692,7 @@ async fn upsert_proven_tx(
     // Check if exists by txid
     let existing = sqlx::query(
         r#"
-        SELECT proven_tx_id, updated_at FROM proven_txs
+        SELECT proven_tx_id, height, merkle_root, updated_at FROM proven_txs
         WHERE txid = ?
         "#,
     )
@@ -1705,6 +1706,12 @@ async fn upsert_proven_tx(
 
         // Update if chunk is newer
         if ptx.updated_at > local_updated {
+            let root: String = row.get("merkle_root");
+            if row.get::<i64, _>("height") != ptx.height
+                || !root.eq_ignore_ascii_case(&ptx.merkle_root)
+            {
+                record_posted_of_proof_on(conn, &ptx.txid).await?;
+            }
             sqlx::query(
                 r#"
                 UPDATE proven_txs
@@ -1722,6 +1729,7 @@ async fn upsert_proven_tx(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
+            record_inputs_on(conn, &ptx.txid, &ptx.raw_tx).await?;
         }
 
         Ok(UpsertResult {
@@ -1747,6 +1755,7 @@ async fn upsert_proven_tx(
         .bind(ptx.updated_at)
         .execute(&mut *conn)
         .await?;
+        record_inputs_on(conn, &ptx.txid, &ptx.raw_tx).await?;
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
@@ -1821,6 +1830,7 @@ async fn upsert_proven_tx_req(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
+            record_inputs_on(conn, &req.txid, req.raw_tx.as_deref().unwrap_or_default()).await?;
         }
 
         Ok(UpsertResult {
@@ -1855,6 +1865,7 @@ async fn upsert_proven_tx_req(
         .bind(req.updated_at)
         .execute(&mut *conn)
         .await?;
+        record_inputs_on(conn, &req.txid, req.raw_tx.as_deref().unwrap_or_default()).await?;
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
@@ -2030,6 +2041,9 @@ async fn upsert_transaction(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
+            if let (Some(txid), Some(raw_tx)) = (&tx.txid, &tx.raw_tx) {
+                record_inputs_on(conn, txid, raw_tx).await?;
+            }
         }
 
         Ok(UpsertResult {
@@ -2060,6 +2074,9 @@ async fn upsert_transaction(
         .bind(tx.updated_at)
         .execute(&mut *conn)
         .await?;
+        if let (Some(txid), Some(raw_tx)) = (&tx.txid, &tx.raw_tx) {
+            record_inputs_on(conn, txid, raw_tx).await?;
+        }
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),

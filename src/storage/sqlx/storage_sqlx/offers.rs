@@ -29,6 +29,7 @@ use crate::services::cadence::{
 };
 use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::process_action::{reconcile_tx_status_via_services, AliveCheck};
+use crate::storage::sqlx::recovery_records::carried_whole;
 
 /// The key of a request's history that holds its [`Offers`].
 const OFFERS_KEY: &str = "offers";
@@ -398,8 +399,8 @@ impl StorageSqlx {
     }
 
     /// `txid`'s stored bytes with the unproven ancestors the store holds, as
-    /// they are posted.
-    pub(super) async fn beef_to_announce(&self, txid: &str) -> Result<Vec<u8>> {
+    /// they are posted, and the transactions those bytes carry whole.
+    pub(super) async fn beef_to_announce(&self, txid: &str) -> Result<(Vec<u8>, Vec<String>)> {
         let raw: Option<(Vec<u8>,)> = sqlx::query_as(
             "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL \
              UNION ALL SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1",
@@ -421,7 +422,7 @@ impl StorageSqlx {
         };
         beef.merge_raw_tx(raw_tx, None)?;
         crate::proof_leaf::unlink_unprovable(&mut beef);
-        Ok(beef.to_binary()?)
+        Ok((beef.to_binary()?, carried_whole(&beef)))
     }
 }
 
