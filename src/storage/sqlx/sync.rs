@@ -14,7 +14,7 @@ use crate::storage::traits::*;
 
 use super::kept_script::{KeptScript, KeptScripts};
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
-use super::storage_sqlx::sequence_number_from_row;
+use super::storage_sqlx::output_from_row;
 use super::StorageSqlx;
 
 #[cfg(test)]
@@ -1243,35 +1243,14 @@ async fn fetch_outputs_for_sync(
     let mut outputs = rows
         .iter()
         .map(|row| {
-            Ok(TableOutput {
-                output_id: row.get("output_id"),
-                user_id: row.get("user_id"),
-                transaction_id: row.get("transaction_id"),
-                basket_id: row.get("basket_id"),
-                txid: row.get("txid"),
-                vout: row.get("vout"),
-                satoshis: row.get("satoshis"),
-                locking_script: row.get("locking_script"),
-                script_length: row.get("script_length"),
-                script_offset: row.get("script_offset"),
-                output_type: row.get("type"),
-                provided_by: row.get("provided_by"),
-                purpose: row.get("purpose"),
-                output_description: row.get("output_description"),
-                spent_by: row.get("spent_by"),
-                sequence_number: sequence_number_from_row(row)?,
-                spending_description: row.get("spending_description"),
-                spendable: row.get("spendable"),
-                change: row.get("change"),
-                derivation_prefix: row.get("derivation_prefix"),
-                derivation_suffix: row.get("derivation_suffix"),
-                sender_identity_key: row.get("sender_identity_key"),
-                custom_instructions: row.get("custom_instructions"),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
+            output_from_row(row).map_err(|unreadable| {
+                let id = row.try_get::<i64, _>("output_id").unwrap_or_default();
+                Error::StorageError(format!(
+                    "the row of output {id} cannot be read: {unreadable}"
+                ))
             })
         })
-        .collect::<std::result::Result<Vec<_>, sqlx::Error>>()?;
+        .collect::<Result<Vec<_>>>()?;
 
     // The other store gets each script whole, as this one answers it. A row
     // whose script is not held goes as it is stored: one damaged output never
@@ -2190,10 +2169,10 @@ async fn upsert_output(
         // transaction_id (the match key), satoshis, derivation_prefix,
         // derivation_suffix and sequence_number as stored (#276, #298).
         //
-        // One column differs from the reference: a row that carries no script
-        // leaves the one held for the same txid and vout, which the sender may
-        // have lost since it sent it (#997). A row that came before its action
-        // was signed names no txid still: this merge does not write one.
+        // A row that carries no script leaves the one held for the same txid
+        // and vout, which the sender may have lost since it sent it (#997). A
+        // row that came before its action was signed names no txid still:
+        // this merge does not write one.
         if output.updated_at > local_updated {
             sqlx::query(
                 r#"
