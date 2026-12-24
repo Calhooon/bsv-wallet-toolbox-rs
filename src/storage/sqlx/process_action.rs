@@ -1199,6 +1199,7 @@ pub(super) async fn process_action_writes(
 
     let tx = conn;
     let txids_to_broadcast: Vec<String>;
+    let mut own_beef = None;
 
     if args.is_new_tx {
         let reference = args.reference.as_ref().unwrap();
@@ -1339,6 +1340,7 @@ pub(super) async fn process_action_writes(
             found_tx.transaction_id,
         )
         .await?;
+        own_beef = found_tx.input_beef;
 
         if args.is_no_send && !args.is_send_with {
             txids_to_broadcast = Vec::new();
@@ -1360,20 +1362,22 @@ pub(super) async fn process_action_writes(
         });
     }
 
-    queue_sends(storage, tx, user_id, args, &txids_to_broadcast, trimmed).await
+    let own = (own_beef.as_deref(), trimmed);
+    queue_sends(storage, tx, user_id, args, &txids_to_broadcast, own).await
 }
 
 /// The send of each txid of a processed action's set, in call order: its
 /// request and transaction rows moved toward the post and its
 /// `sendWithResults` entry. Called by [`process_action_writes`] on its
-/// connection, in its write.
+/// connection, in its write. `own_beef` is the input BEEF of the action it
+/// signs, with the ancestors `trimmed` from its post.
 async fn queue_sends(
     storage: &StorageSqlx,
     tx: &mut SqliteConnection,
     user_id: i64,
     args: &StorageProcessActionArgs,
     txids_to_broadcast: &[String],
-    trimmed: &[String],
+    (own_beef, trimmed): (Option<&[u8]>, &[String]),
 ) -> Result<StorageProcessActionResults> {
     let mut send_with_results: Vec<SendWithResult> = Vec::new();
     // What the bundle the caller posts once this write commits carries.
@@ -1416,6 +1420,17 @@ async fn queue_sends(
                 current_status.as_str(),
                 "unmined" | "callback" | "unconfirmed" | "unproven" | "completed"
             );
+            // The wallet posts the action it signs whatever its request
+            // reads; a named transaction, only one this write moves.
+            let is_own = own == Some(txid.as_str());
+            if !args.is_delayed && (is_own || !already_sent) {
+                let own = if is_own {
+                    (own_beef, trimmed)
+                } else {
+                    (None, &[][..])
+                };
+                posted.extend(posted_bundle_on(&mut *tx, txid, own).await?);
+            }
             let word = if already_sent {
                 TransactionStatus::Unproven
             } else {
@@ -1424,14 +1439,6 @@ async fn queue_sends(
                 // after it, and the send-waiting task retries one that never
                 // does.
                 queue_request(&mut *tx, txid, user_id, batch.as_deref()).await?;
-                if !args.is_delayed {
-                    let trimmed = if own == Some(txid.as_str()) {
-                        trimmed
-                    } else {
-                        &[]
-                    };
-                    posted.extend(stored_bundle_on(&mut *tx, txid, trimmed).await?);
-                }
                 TransactionStatus::Sending
             };
             update_transaction_status_by_txid(&mut *tx, txid, user_id, word.as_str()).await?;
@@ -1460,31 +1467,38 @@ async fn queue_sends(
 /// (`wallet::send_set`): itself and its request's input BEEF, which the
 /// assembly pruned to its ancestors; past an ancestor of `trimmed` the post
 /// carries nothing. None where the request holds no BEEF: the wallet does
-/// not post it.
-async fn stored_bundle_on(
+/// not post it. The action this write signs is posted with its own BEEF
+/// (`own`), read too where its request, made for another action of the
+/// txid, holds another.
+async fn posted_bundle_on(
     conn: &mut SqliteConnection,
     txid: &str,
-    trimmed: &[String],
+    (own, trimmed): (Option<&[u8]>, &[String]),
 ) -> Result<Vec<String>> {
     let stored: Option<(Vec<u8>, Option<Vec<u8>>)> =
         sqlx::query_as("SELECT raw_tx, input_beef FROM proven_tx_reqs WHERE txid = ?")
             .bind(txid)
             .fetch_optional(conn)
             .await?;
-    let Some((raw_tx, Some(input_beef))) = stored else {
+    let Some((raw_tx, stored)) = stored else {
         return Ok(Vec::new());
     };
-    let Ok(mut beef) = Beef::from_binary(&input_beef) else {
-        return Ok(Vec::new());
-    };
-    if beef.merge_raw_tx(raw_tx, None).is_err() {
-        return Ok(Vec::new());
+    let other = own.filter(|own| stored.as_deref() != Some(*own));
+    let mut carried = Vec::new();
+    for input_beef in stored.as_deref().into_iter().chain(other) {
+        let Ok(mut beef) = Beef::from_binary(input_beef) else {
+            continue;
+        };
+        if beef.merge_raw_tx(raw_tx.clone(), None).is_err() {
+            continue;
+        }
+        if !trimmed.is_empty() {
+            crate::txid_text::BeefText::make_txids_only(&mut beef, trimmed);
+            crate::wallet::keep_ancestor_closure(&mut beef, &[txid.to_string()]);
+        }
+        carried.extend(recovery_records::carried_whole(&beef));
     }
-    if !trimmed.is_empty() {
-        crate::txid_text::BeefText::make_txids_only(&mut beef, trimmed);
-        crate::wallet::keep_ancestor_closure(&mut beef, &[txid.to_string()]);
-    }
-    Ok(recovery_records::carried_whole(&beef))
+    Ok(carried)
 }
 
 /// The answer for a txid named to be sent whose caller's row does not read
@@ -1723,7 +1737,8 @@ pub(super) async fn refuse_unheld(storage: &StorageSqlx, user_id: i64, txid: &st
 /// send-waiting record theirs. So a later receipt of the txid by another
 /// user reads the take whichever services a host built (DECISIONS 29.1, the held word). With
 /// no words and no status source holding it (a host's bare success) nothing
-/// is recorded, and the request is one the monitor sends.
+/// is recorded, and the request is `unmined`, or one the monitor sends where
+/// another user's row needs it.
 pub(crate) async fn update_transaction_status_after_post_words(
     storage: &StorageSqlx,
     user_id: i64,
@@ -3033,14 +3048,14 @@ mod tests {
         let status: String = tx_row.get("status");
         assert_eq!(status, "unproven");
 
-        // --- Verify: proven_tx_req is one to send: no take is named ---
+        // --- Verify: proven_tx_req status is 'unmined' ---
         let req_row = sqlx::query("SELECT status FROM proven_tx_reqs WHERE txid = ?")
             .bind(&txid)
             .fetch_one(storage.pool())
             .await
             .unwrap();
         let req_status: String = req_row.get("status");
-        assert_eq!(req_status, "unsent");
+        assert_eq!(req_status, "unmined");
     }
 
     // =========================================================================
