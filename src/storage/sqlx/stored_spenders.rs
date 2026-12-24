@@ -67,7 +67,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sqlx::{Row, SqliteConnection};
 
-use super::contested_change::{shown_mined_on, unsigned_holders_on};
+use super::contested_change::{record_on, shown_mined_on, unsigned_holders_on};
 use super::spends::{who_spends, Line, Outpoint};
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
@@ -307,6 +307,7 @@ async fn close_spent_on(
     .bind(serde_json::to_string(outputs)?)
     .fetch_all(&mut *conn)
     .await?;
+    let now = chrono::Utc::now();
     let users: BTreeSet<i64> = open.iter().map(|(_, user, ..)| *user).collect();
     for user in users {
         let (ids, coins): (Vec<i64>, Vec<Outpoint>) = open
@@ -322,6 +323,12 @@ async fn close_spent_on(
         for (output, spenders) in ids.into_iter().zip(spenders) {
             if let Some(first) = spenders.first() {
                 holders.insert(output, first.transaction_id);
+            }
+            // Two that stand on one coin: the change of one is offered.
+            if spenders.len() > 1 {
+                for spender in &spenders {
+                    record_on(conn, spender.transaction_id, output, now).await?;
+                }
             }
             let Some(first) = holders.get(&output) else {
                 continue;

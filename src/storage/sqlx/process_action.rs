@@ -472,9 +472,33 @@ pub async fn process_action_internal(
     // Begin SQL transaction - all DB mutations go through `tx`.
     // On drop without commit, sqlx automatically rolls back.
     let mut tx = storage.write_tx().await?;
+    if args.is_new_tx {
+        take_named_coins_on(&mut tx, user_id, &args).await?;
+    }
     let results = process_action_writes(storage, &mut tx, user_id, &args, &[]).await?;
     super::storage_sqlx::commit(tx).await?;
     Ok(results)
+}
+
+/// THE COINS A SIGNED ACTION SPENDS ARE ITS OWN, in the write that stores its
+/// bytes: one another action of the wallet took since `createAction`, and
+/// that stands, is a refusal by the coin's name, with nothing written; one
+/// that arrived meanwhile and is free is spent by it. An action this call
+/// does not find is left to processAction's own refusal.
+async fn take_named_coins_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    args: &StorageProcessActionArgs,
+) -> Result<()> {
+    let (Some(reference), Some(raw_tx)) = (args.reference.as_deref(), args.raw_tx.as_deref())
+    else {
+        return Ok(());
+    };
+    let action = find_transaction_by_reference(&mut *conn, user_id, reference).await?;
+    let (Some(action), Ok(tx)) = (action, Transaction::from_binary(raw_tx)) else {
+        return Ok(());
+    };
+    super::contested_change::take_inputs_on(conn, user_id, action.transaction_id, tx).await
 }
 
 /// `signAction`'s signed transaction under the node's word (#450), before

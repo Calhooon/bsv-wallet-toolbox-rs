@@ -32,7 +32,7 @@ use sqlx::{Row, SqliteConnection};
 
 use super::competitor_proof::inputs_of;
 use super::spends::{self, Line, Outpoint};
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// The `monitor_events` name of the record. Its details:
 /// `{"transactionId":<a transaction that stands>,"outputId":<a coin it
@@ -284,7 +284,7 @@ pub(crate) async fn withheld_from_on(
     let outpoints: Vec<Outpoint> = coins.values().map(|c| c.outpoint.clone()).collect();
     let by_bytes = spends::named_at(conn, user_id, &outpoints).await?;
     for (coin, by_bytes) in coins.values_mut().zip(by_bytes) {
-        coin.by.extend(by_bytes);
+        coin.by.extend(by_bytes.into_iter().map(|(id, _)| id));
         line_of.extend(&coin.by);
     }
     let line = spends::line_from(conn, &line_of).await?;
@@ -399,6 +399,44 @@ async fn inputs_on(
         });
     }
     Ok(inputs)
+}
+
+/// The coins of the wallet that `tx`, the bytes the action `id` is about to
+/// be stored with, spends: one that another transaction which stands holds by
+/// its row, or spends by its bytes, refuses `tx`; one still free is the
+/// action's from here on.
+pub(crate) async fn take_inputs_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    id: i64,
+    tx: bsv_rs::transaction::Transaction,
+) -> Result<()> {
+    let inputs = inputs_on(conn, user_id, &[tx]).await?.remove(0);
+    let coins: Vec<Outpoint> = inputs.iter().map(|i| i.outpoint.clone()).collect();
+    let spenders = spends::who_spends(conn, user_id, &coins, Some(id)).await?;
+    for (input, spenders) in inputs.iter().zip(spenders) {
+        let holder = input.spent_by.filter(|by| input.held && *by != id);
+        let signed = spenders.iter().find(|spender| spender.signed);
+        if let Some(by) = signed.map(|spender| spender.transaction_id).or(holder) {
+            let reference: String =
+                sqlx::query_scalar("SELECT reference FROM transactions WHERE transaction_id = ?")
+                    .bind(by)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            let (txid, vout) = &input.outpoint;
+            return Err(Error::ValidationError(format!(
+                "the input {txid}.{vout} is spent by another action of this wallet (reference {reference})"
+            )));
+        }
+        if input.spendable {
+            sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
+                .bind(id)
+                .bind(input.output_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// THE ONE FUNCTION OF A TRANSACTION THAT COMES TO STAND, called at the end
@@ -734,8 +772,9 @@ pub(crate) async fn unsigned_holders_on(
     Ok(rows.into_iter().collect())
 }
 
-/// One record, once.
-async fn record_on(
+/// One record, once: `transaction_id` stands and spends `output_id`, which
+/// another holds or whose maker is ended.
+pub(crate) async fn record_on(
     conn: &mut SqliteConnection,
     transaction_id: i64,
     output_id: i64,

@@ -3,8 +3,11 @@
 //!
 //! `outputs.spent_by` is a coin row's own word of who holds it: one pointer,
 //! where the bytes of several transactions of the wallet can name one coin.
-//! It is asked here only beside the bytes, for a holder with none yet (an
-//! action not signed).
+//! It is asked here only beside the bytes.
+//!
+//! AN ACTION NOT SIGNED YET has no bytes: a coin of the store it names has it
+//! on its row, and one the store held no row of when the action was made is a
+//! row of `action_relations` ([`record_named_on`]) until it is signed.
 //!
 //! BOTH ARE ANSWERED FROM THE INDEX of inputs alone, `tx_inputs` (migration
 //! 010): what each transaction spends, written with its bytes by every door
@@ -131,14 +134,20 @@ pub(crate) struct Spender {
     pub transaction_id: i64,
     /// In the chain: `completed`, or shown by one built on it.
     pub mined: bool,
+    /// Its bytes name the coin; otherwise it is an action not signed yet.
+    pub signed: bool,
 }
 
+/// `action_relations.kind` of a coin an action names from outside the store,
+/// followed by the output's number; the other txid is the coin's.
+const NAMES: &str = "names:";
+
 /// The transactions of the user `?1` the index names at the coins `?2`
-/// (`[txid, vout]` each), by the coin's place: but for one that is `failed`
-/// and that nothing was built on, by the index or a coin's row, which spends
-/// nothing.
+/// (`[txid, vout]` each), by the coin's place, then the actions not signed
+/// that name one: but for one that is `failed` and that nothing was built on,
+/// by the index or a coin's row, which spends nothing.
 const AT_COINS_SQL: &str = "\
-    SELECT c.key, t.transaction_id FROM json_each(?2) c \
+    SELECT c.key, t.transaction_id, 1 AS signed FROM json_each(?2) c \
       CROSS JOIN tx_inputs i ON i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
       CROSS JOIN transactions t ON t.txid IN (i.txid, upper(i.txid)) \
       WHERE i.vin IS NOT NULL AND +t.user_id = ?1 \
@@ -146,7 +155,33 @@ const AT_COINS_SQL: &str = "\
              OR EXISTS (SELECT 1 FROM tx_inputs i WHERE i.source_txid = lower(t.txid)) \
              OR EXISTS (SELECT 1 FROM outputs o \
                         WHERE o.transaction_id = t.transaction_id AND +o.spent_by IS NOT NULL)) \
-      ORDER BY c.key, t.transaction_id";
+    UNION ALL SELECT c.key, t.transaction_id, 0 FROM json_each(?2) c \
+      CROSS JOIN action_relations r \
+        ON r.other_txid = c.value ->> 0 AND r.kind = 'names:' || (c.value ->> 1) AND r.holds = 1 \
+      CROSS JOIN transactions t ON t.transaction_id = r.transaction_id \
+      WHERE t.user_id = ?1 AND t.status <> 'failed' AND COALESCE(length(t.raw_tx), 0) = 0 \
+    ORDER BY 1, 3 DESC, 2";
+
+/// Records that the action `transaction_id` names the output `vout` of
+/// `txid`, a coin the store holds no row of: if it arrives while the action
+/// stands, it arrives spent.
+pub(crate) async fn record_named_on(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+    txid: &str,
+    vout: u32,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO action_relations (transaction_id, other_txid, kind, holds) \
+         VALUES (?, lower(?), ?, 1)",
+    )
+    .bind(transaction_id)
+    .bind(txid)
+    .bind(format!("{NAMES}{vout}"))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
 
 /// The transactions `?1`, every row of the txid `?3` where one is given, and
 /// all that is built on them, by the index and by the coins' own rows:
@@ -218,23 +253,24 @@ pub(crate) fn coins_of(tx: &bsv_rs::transaction::Transaction) -> Result<Option<S
 
 /// Every transaction of `user_id` whose bytes name each of `coins`, by the
 /// coin's place in `coins`: those that stand, and of the ended ones those
-/// something was built on, which the chain may show.
+/// something was built on, which the chain may show. After them the actions
+/// not signed that name it. Each with whether it is signed.
 pub(crate) async fn named_at(
     conn: &mut SqliteConnection,
     user_id: i64,
     coins: &[Outpoint],
-) -> Result<Vec<Vec<i64>>> {
+) -> Result<Vec<Vec<(i64, bool)>>> {
     let mut found = vec![Vec::new(); coins.len()];
     if coins.is_empty() {
         return Ok(found);
     }
-    let rows: Vec<(i64, i64)> = sqlx::query_as(AT_COINS_SQL)
+    let rows: Vec<(i64, i64, bool)> = sqlx::query_as(AT_COINS_SQL)
         .bind(user_id)
         .bind(serde_json::to_string(coins)?)
         .fetch_all(&mut *conn)
         .await?;
-    for (at, id) in rows {
-        found[at as usize].push(id);
+    for (at, id, signed) in rows {
+        found[at as usize].push((id, signed));
     }
     Ok(found)
 }
@@ -250,7 +286,8 @@ pub(crate) async fn spenders_of(conn: &mut SqliteConnection, txid: &str) -> Resu
 }
 
 /// WHO SPENDS EACH OF THESE COINS: every transaction of `user_id`, but
-/// `except`, that stands and whose bytes name it, a mined one first. One the
+/// `except`, that stands and whose bytes name it, a mined one first, and last
+/// each action not signed that names it from outside the store. One the
 /// wallet ended stands where the chain shows it.
 pub(crate) async fn who_spends(
     conn: &mut SqliteConnection,
@@ -260,23 +297,24 @@ pub(crate) async fn who_spends(
 ) -> Result<Vec<Vec<Spender>>> {
     let mut named = named_at(conn, user_id, coins).await?;
     for at in &mut named {
-        at.retain(|id| Some(*id) != except);
+        at.retain(|(id, _)| Some(*id) != except);
     }
-    let ids: BTreeSet<i64> = named.iter().flatten().copied().collect();
+    let ids: BTreeSet<i64> = named.iter().flatten().map(|(id, _)| *id).collect();
     if ids.is_empty() {
         return Ok(vec![Vec::new(); coins.len()]);
     }
     let line = line_from(conn, &ids).await?;
     let mined = line.mined();
     let spenders = named.into_iter().map(|at| {
-        let standing = at.into_iter().filter(|id| line.stands(*id, &mined));
+        let standing = at.into_iter().filter(|(id, _)| line.stands(*id, &mined));
         let mut at: Vec<Spender> = standing
-            .map(|transaction_id| Spender {
+            .map(|(transaction_id, signed)| Spender {
                 transaction_id,
                 mined: mined.contains(&transaction_id),
+                signed,
             })
             .collect();
-        at.sort_by_key(|s| (!s.mined, s.transaction_id));
+        at.sort_by_key(|s| !s.mined);
         at
     });
     Ok(spenders.collect())

@@ -3,7 +3,8 @@
 //! feeding of the two this version writes: what a transaction spends
 //! (`tx_inputs`), in the write that stores its bytes, and that its bytes were
 //! given to a broadcaster (`action_records.posted`), in the last write ahead
-//! of the post. `tx_inputs` is read by `spends.rs`; no rule reads the others,
+//! of the post. `spends.rs` reads `tx_inputs`, and writes and reads the coins an
+//! action not signed names in `action_relations`; no rule reads the others,
 //! whose reads are `recovery_reads.rs`.
 //!
 //! ONLY WHAT STAYS TRUE WHATEVER ELSE WRITES THE STORE is written. That bytes
