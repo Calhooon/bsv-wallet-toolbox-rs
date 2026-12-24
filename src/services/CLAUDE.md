@@ -52,8 +52,8 @@ there answers from the table, at any host (nothing leaves the process, so
 fault, `error sending request for url (<url>)`. The ladders' failover,
 pacing and call history run unchanged over it (`collection.rs` has no
 hook). The texts a host sees through it are the socket transport's for the
-same answer, and each difference is named per fixture in
-`docs/census/ci-speed-loop-4.md`. Clients built at call time (fiat rates,
+same answer, and each difference is named in the table at the head of
+`providers/loopback_table.rs`. Clients built at call time (fiat rates,
 Arcade SSE, the BRC-104 peer) stay on the socket and #182.
 
 The `*_network_isolation_tests.rs` files beside lookup, certificate issuance,

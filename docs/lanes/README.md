@@ -1,6 +1,6 @@
 # Lanes
 
-A lane is one issue, worked in its own worktree on a branch from `origin/beta`; the captain lands it by a pull request into `beta`. The other pages here are the briefs of October 2026, kept as they were asked. The rules every brief assumes:
+A lane is one issue, worked in its own worktree on a branch from `origin/beta`; the captain lands it by a pull request into `beta`. The rules every brief assumes:
 
 1. **Where you work.** The worktree cca gives you, on branch `lane/<name>` from `origin/beta` (never `main`). `CARGO_TARGET_DIR` as cca set it under `~/bsv/targets/`, never inside the checkout and never a literal `/tmp`; scratch under `$TMPDIR`. Never the repository's own checkout, never a secrets file, never `~/vault/`. Never `cargo install` into `~/.cargo/bin`: a tool goes under `~/bsv/targets/<tool>-tools` with `cargo install --root`, first on your `PATH`.
 2. **The proof.** Every claim in the report comes with its command and the last lines of its output. A test you did not run is not a test. A fix's test fails without the fix: show it.
