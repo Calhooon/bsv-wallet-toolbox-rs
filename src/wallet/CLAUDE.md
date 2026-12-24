@@ -1105,7 +1105,9 @@ stream verifier judges the structure, the proofs and each unproven input
 under the network's `ChainParams` with the doors' 2^31 work budget per
 input and the reference's 16 MiB of stack memory. A failure drops the
 output; an answer past 512 outputs, 1 MiB of one BEEF or 16 MiB in all
-answers none. Then the reference's decode
+answers none, and so does one with a spend that stopped at the memory or the
+work budget, which was not judged (#972; `evidenceError`,
+`TransactionEvidence.ts:35-40`): the refusal names the budget. Then the reference's decode
 (#495; `identityUtils.ts:493-557`) of the token read from that
 transaction's output (`decode_identity_output`): the PushDrop's two
 fields, the record of 1 byte to 256 KiB and the field signature of 8 to 80,

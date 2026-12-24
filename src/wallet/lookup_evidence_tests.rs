@@ -317,38 +317,72 @@ async fn spending(parent: &bsv_rs::transaction::Transaction, inputs: u32) -> Out
     at(beef.to_binary().unwrap(), 0)
 }
 
-/// How many of `output` the door keeps with the doors' policy's
-/// per-transaction figure lowered to `limit` through the test seam.
-async fn kept_under(output: OutputListItem, limit: u64) -> usize {
+/// The door's answer on `output` with the doors' policy's per-transaction
+/// figure lowered to `limit` through the test seam.
+async fn answer_under(output: OutputListItem, limit: u64) -> crate::Result<usize> {
     let budget = DOOR_WORK_BUDGET.with_per_transaction(Some(limit));
     WORK_OVERRIDE.with(|cell| cell.set(Some(budget)));
-    let answer = kept(vec![output], &tracker()).await.len();
+    let answer = overlay_certificates(vec![output], &tracker(), &ChainParams::mainnet()).await;
     WORK_OVERRIDE.with(|cell| cell.set(None));
-    answer
+    answer.map(|kept| kept.len())
 }
 
 /// The evidence judges an unproven transaction under both figures of the
 /// doors' one policy (`DOOR_WORK_BUDGET`, bsv-rs's `WorkBudget`), as the
 /// doors do: two inputs that each fit the transaction figure but together
-/// pass it are not judged and the output is dropped, while twice the figure
-/// keeps it. No test could spend 2^31, so the figure is lowered through
-/// `WORK_OVERRIDE` (test builds only). Red where the evidence passed the
-/// per-input figure alone (`with_work_budget`, before this fix).
+/// pass it are not judged, and the answer is refused naming the budget, while
+/// twice the figure keeps the output. No test could spend 2^31, so the figure
+/// is lowered through `WORK_OVERRIDE` (test builds only).
 #[tokio::test]
-async fn an_output_past_the_transaction_work_budget_is_dropped() {
+async fn an_answer_past_the_transaction_work_budget_is_refused() {
     let mut parent = transaction(LockingScript::from_hex("87").unwrap());
     let lone = parent.outputs()[0].clone();
     parent.outputs_mut().push(lone);
     let fits = {
         let mut limit = 0;
-        while kept_under(spending(&parent, 1).await, limit).await == 0 {
+        while answer_under(spending(&parent, 1).await, limit)
+            .await
+            .is_err()
+        {
             limit += 1;
             assert!(limit < 1024, "one input's spend never fit");
         }
         limit
     };
-    assert_eq!(kept_under(spending(&parent, 2).await, fits).await, 0);
-    assert_eq!(kept_under(spending(&parent, 2).await, 2 * fits).await, 1);
+    let refused = answer_under(spending(&parent, 2).await, fits).await;
+    let text = refused.unwrap_err().to_string();
+    let named = format!("exceeded transaction work budget {fits} units");
+    assert!(
+        text.contains(EVIDENCE_LIMIT) && text.contains(&named),
+        "{text}"
+    );
+    let kept = answer_under(spending(&parent, 2).await, 2 * fits).await;
+    assert_eq!(kept.unwrap(), 1);
+}
+
+/// #972: a spend that needs more than the evidence's 16 MiB of script memory
+/// was not judged, so its output is not dropped as one that failed: the
+/// answer is refused, naming the budget, the good output beside it too.
+#[tokio::test]
+async fn an_answer_past_the_script_memory_budget_is_refused() {
+    // 101 elements of 200,000 bytes.
+    let copies = format!("{}{}", "76".repeat(100), "75".repeat(100));
+    let parent = transaction(LockingScript::from_hex(&copies).unwrap());
+    let mut push = vec![0x4e];
+    push.extend(200_000u32.to_le_bytes());
+    push.extend([1; 200_000]);
+    let mut input = TransactionInput::new(crate::tid(&parent.id()), 0);
+    input.set_unlocking_script(bsv_rs::script::UnlockingScript::from_binary(&push).unwrap());
+    let mut child = transaction(alices_token(&alice(2).await));
+    *child.inputs_mut() = vec![input];
+    let mut beef = Beef::from_binary(&proven(&parent, HEIGHT)).unwrap();
+    beef.merge_raw_tx(child.to_binary(), None).unwrap();
+    let outputs = vec![published(&alice(3).await), at(beef.to_binary().unwrap(), 0)];
+    let answer = overlay_certificates(outputs, &tracker(), &ChainParams::mainnet()).await;
+    assert_eq!(
+        answer.map(|kept| kept.len()).unwrap_err().to_string(),
+        format!("Service error: {EVIDENCE_LIMIT}: Stack memory usage has exceeded 16777216 bytes")
+    );
 }
 
 /// The subject the reader picks from `output`'s BEEF: its Atomic txid, else

@@ -14,9 +14,10 @@ use std::collections::{HashMap, HashSet};
 
 use bsv_rs::block::ChainParams;
 use bsv_rs::overlay::OutputListItem;
-use bsv_rs::script::LockingScript;
+use bsv_rs::script::{LockingScript, NotJudgedCause};
 use bsv_rs::transaction::beef_stream::{
-    display_hex, referenced_outpoints, ChainTip, Element, Hash32, Headers, StreamVerifier, Verdict,
+    display_hex, referenced_outpoints, ChainTip, Element, Hash32, Headers, SpendRefusal,
+    StreamVerifier, Verdict,
 };
 use bsv_rs::transaction::{Beef, BeefStream, ChainTracker, MerklePath};
 
@@ -57,11 +58,16 @@ fn limit() -> crate::Error {
 enum Refused {
     /// Past a limit: the whole answer is refused.
     Limit,
+    /// A script run stopped at its memory or work budget, which this names:
+    /// no verdict on the output, so the whole answer is refused, as the
+    /// reference reads a `ScriptResourceLimitError` as `'limit'`
+    /// (`evidenceError`, `TransactionEvidence.ts:35-40`).
+    Declined(String),
     /// The output is dropped, for this reason.
     Dropped(&'static str),
 }
 
-use Refused::{Dropped, Limit};
+use Refused::{Declined, Dropped, Limit};
 
 /// The output the evidence verified (`VerifiedTransactionOutput`): its
 /// outpoint, its locking script's bytes read from the transaction the BEEF
@@ -106,6 +112,11 @@ pub(crate) async fn overlay_certificates(
                 }
             }
             Err(Limit) => return Err(limit()),
+            Err(Declined(budget)) => {
+                return Err(crate::Error::ServiceError(format!(
+                    "{EVIDENCE_LIMIT}: {budget}"
+                )))
+            }
             Err(Dropped(why)) => tracing::debug!("Overlay output dropped: {why}"),
         }
     }
@@ -166,6 +177,7 @@ fn intake(outputs: &[OutputListItem]) -> Result<()> {
 /// against the held roots, and each input of an unproven transaction judged
 /// under the doors' work budget per input and per transaction, at least one
 /// root proven (`anchors.size === 0`, `TransactionEvidenceCoordinator.ts:354`).
+/// A run stopped at a budget is `Declined`, never an output that failed.
 async fn verify(
     output: &OutputListItem,
     tracker: &dyn ChainTracker,
@@ -192,6 +204,16 @@ async fn verify(
             observed_height,
         }),
         Ok(Verdict::Valid { .. }) => Err(Dropped("no root proven")),
+        Ok(Verdict::SpendRefused {
+            why: SpendRefusal::Resource(limit),
+            ..
+        }) => Err(Declined(limit.to_string())),
+        Ok(Verdict::NotJudged {
+            cause:
+                cause @ (NotJudgedCause::WorkBudgetExceeded { .. }
+                | NotJudgedCause::TransactionWorkBudgetExceeded { .. }),
+            ..
+        }) => Err(Declined(cause.to_string())),
         _ => Err(Dropped("its BEEF refused")),
     }
 }
