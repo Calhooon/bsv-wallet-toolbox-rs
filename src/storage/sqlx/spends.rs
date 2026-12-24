@@ -14,7 +14,8 @@
 //! marks say, and quick once they have reached the end.
 //!
 //! THE CATCH-UP moves them: beside the Monitor's proof pass, in batches with the
-//! writer let go between two ([`StorageSqlx::catch_up_inputs`]), and a write
+//! writer let go between two and a bounded time a pass
+//! ([`StorageSqlx::catch_up_inputs`]), and a write
 //! that asks a question and finds more than a [`HANDFUL`] of rows past them
 //! and no more than [`FEW`].
 //!
@@ -144,10 +145,16 @@ async fn read_in(conn: &mut SqliteConnection, rows: &[Held]) -> Result<()> {
     Ok(())
 }
 
+/// How long one pass of the Monitor goes on beginning batches of the
+/// catch-up: its other tasks wait that long and one batch, and the next pass
+/// goes on from the marks.
+const SHARE: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl StorageSqlx {
-    /// THE CATCH-UP: every row past the marks is read into the index, a batch
-    /// a write, so a door waits for one batch and no longer. One stopped half
-    /// way goes on from its marks. Nothing past them, nothing is written.
+    /// THE CATCH-UP, one pass's share ([`SHARE`]): the rows past the marks
+    /// are read into the index, a batch a write, so a door waits for one
+    /// batch and no longer. The next pass, or one after a stop half way, goes
+    /// on from the marks. Nothing past them, nothing is written.
     pub(crate) async fn catch_up_inputs(&self) -> Result<()> {
         let sql = past_the_marks_sql();
         let any: Option<Held> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
@@ -155,7 +162,8 @@ impl StorageSqlx {
             .fetch_optional(self.pool())
             .await?;
         let mut more = any.is_some();
-        while more {
+        let began = std::time::Instant::now();
+        while more && began.elapsed() < SHARE {
             let mut write = self.write_tx().await?;
             let rows: Vec<Held> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(BATCH)
