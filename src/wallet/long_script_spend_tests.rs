@@ -6,12 +6,11 @@
 
 use super::busy_door_tests::{fund_tagged, own_lock, wallet};
 use super::long_script_tests::{
-    action, at, funded, listed_actions, listing, long_lock, made, place, TestWallet, ORIGINATOR,
+    action, at, listed_actions, listing, long_lock, made, place, TestWallet, ORIGINATOR,
 };
 use super::named_input_tests::{spend_map, subject};
 use super::*;
 use crate::services::mock::MockWalletServices;
-use crate::StorageSqlx;
 use bsv_rs::primitives::bsv::sighash::{parse_transaction, TxSighashCache};
 use bsv_rs::script::template::{SignOutputs, SigningContext};
 use bsv_rs::script::{
@@ -188,11 +187,12 @@ async fn the_wallet_signs_its_own_coin_by_the_script_in_the_bytes() {
 
 #[cfg(feature = "remote")]
 mod through_the_client {
-    use super::super::long_script_tests::{auth, chunk_args, forget_bytes};
+    use super::super::long_script_tests::{auth, chunk_args, forget_bytes, funded};
     use super::super::remote_refusal_tests::served;
     use super::*;
     use crate::storage::client::StorageClient;
     use crate::storage::{FindOutputsArgs, WalletStorageReader, WalletStorageSync};
+    use crate::StorageSqlx;
 
     /// The same user's wallet over a client of a server that holds its store.
     async fn remote(wallet: &TestWallet) -> Wallet<StorageClient<ProtoWallet>, MockWalletServices> {
