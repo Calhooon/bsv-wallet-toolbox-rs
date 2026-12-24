@@ -110,8 +110,8 @@ impl StorageSqlx {
 
         if user_id.is_some() {
             sql.push_str(
-                " AND EXISTS (SELECT 1 FROM transactions t \
-                 WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?)",
+                " AND EXISTS (SELECT 1 FROM transactions t WHERE t.user_id = ? \
+                 AND t.txid IN (proven_tx_reqs.txid, upper(proven_tx_reqs.txid)))",
             );
         }
 

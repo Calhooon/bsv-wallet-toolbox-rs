@@ -87,7 +87,8 @@ async fn other_copies(
     Ok(query.fetch_all(&mut *conn).await?)
 }
 
-/// The copy in the request of `txid`, where `whose` may read it.
+/// The copy in the request of `txid`, where `whose` may read it. A user
+/// holds a txid in whichever case the user's row has it.
 async fn request_copy(
     conn: &mut SqliteConnection,
     whose: Whose,
@@ -102,7 +103,8 @@ async fn request_copy(
         SELECT raw_tx, input_beef
         FROM proven_tx_reqs
         WHERE txid = ?1
-          AND (?2 IS NULL OR EXISTS (SELECT 1 FROM transactions WHERE txid = ?1 AND user_id = ?2))
+          AND (?2 IS NULL OR EXISTS
+               (SELECT 1 FROM transactions WHERE txid IN (?1, upper(?1)) AND user_id = ?2))
         "#,
     )
     .bind(txid)

@@ -1,5 +1,6 @@
+use super::super::recovery_records::record_inputs_on;
 use super::super::storage_sqlx::{
-    bump_leaf_index, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
+    bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
 };
 use super::beef_graph::prune_beef_to_roots;
 use super::beef_storage::BeefTxData;
@@ -398,8 +399,8 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
 }
 
 /// Keep a transaction a provider served: its request `unmined`, the
-/// network's hold of it on record in the same write. A request the store has
-/// is left.
+/// network's hold of it and what it spends on record in the same write, all or
+/// none. A request the store has is left.
 async fn keep_fetched_tx(storage: &StorageSqlx, txid: &str, raw_tx: &[u8]) -> Result<()> {
     let now = Utc::now();
     let mut tx = storage.write_tx().await?;
@@ -423,7 +424,8 @@ async fn keep_fetched_tx(storage: &StorageSqlx, txid: &str, raw_tx: &[u8]) -> Re
         )
         .await?;
     }
-    super::super::storage_sqlx::commit(tx).await
+    record_inputs_on(&mut tx, txid, raw_tx).await?;
+    commit(tx).await
 }
 
 /// Attempts to fetch a missing transaction from the network via wallet services.
@@ -474,10 +476,10 @@ pub(super) async fn try_network_fallback(
                     "Fetched raw tx from network"
                 );
 
-                // Store locally for future use (best effort: a busy writer
-                // or a failed insert is ignored)
-                if let Err(error) = keep_fetched_tx(storage, txid, raw_tx).await {
-                    tracing::debug!(txid = %txid, %error, "the fetched transaction is not kept");
+                // Store locally for future use: the walk goes on over the
+                // bytes where a busy writer or a failed write stores nothing.
+                if let Err(e) = keep_fetched_tx(storage, txid, raw_tx).await {
+                    tracing::debug!(txid = %txid, error = %e, "the fetched raw tx was not stored");
                 }
 
                 // Also try to get the merkle proof from the network, and record

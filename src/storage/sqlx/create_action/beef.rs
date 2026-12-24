@@ -463,7 +463,7 @@ async fn store_holds(
     let mut held = HashSet::new();
     for txid in txids {
         let holds: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid = ?1 AND user_id = ?2) \
+            "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid IN (?1, upper(?1)) AND user_id = ?2) \
              OR EXISTS(SELECT 1 FROM proven_txs WHERE txid = ?1)",
         )
         .bind(txid)

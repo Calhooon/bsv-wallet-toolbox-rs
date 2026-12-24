@@ -3,6 +3,9 @@ use super::{
     WalletStorageReader,
 };
 use crate::storage::entities::ProvenTxReqStatus as Word;
+use crate::storage::sqlx::recovery_records::{
+    carried_whole, record_posted_of_proof_on, record_posted_on,
+};
 use crate::storage::sqlx::request_words;
 use crate::storage::sqlx::unmined_cause::{unmined_cause_on, UnminedCause};
 
@@ -268,12 +271,14 @@ async fn remove_request_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Res
 
 /// Forget the mined memory of `txid` (the one sanctioned downgrade), then
 /// delete its proof row, whose links are cleared, and its root-check record.
-/// Returns how many memory rows were forgotten.
+/// What the proof said of a post is recorded first. Returns how many memory
+/// rows were forgotten.
 async fn remove_proof_row_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     proven_tx_id: i64,
 ) -> Result<u64> {
+    record_posted_of_proof_on(&mut *conn, txid).await?;
     let forgotten = super::broadcast_seen::forget_mined_on(&mut *conn, txid).await?;
     sqlx::query("DELETE FROM proven_txs WHERE proven_tx_id = ?")
         .bind(proven_tx_id)
@@ -614,9 +619,11 @@ impl StorageSqlx {
             rebuild_beef_for_post(&mut conn, self.writer(), txid, &input_txids, self).await?;
         drop(conn);
         beef.merge_raw_tx(copy.raw_tx, None)?;
-        let results = services
-            .post_beef(&beef.to_binary()?, &[txid.to_string()])
-            .await?;
+        let beef_bytes = beef.to_binary()?;
+        let mut tx = self.write_tx().await?;
+        record_posted_on(&mut tx, &carried_whole(&beef)).await?;
+        commit(tx).await?;
+        let results = services.post_beef(&beef_bytes, &[txid.to_string()]).await?;
         let outcome = classify_broadcast_results(&results);
         let word = match &outcome {
             BroadcastOutcome::Success => "accepted",

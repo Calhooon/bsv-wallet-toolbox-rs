@@ -126,9 +126,23 @@ pub const STORE_BUSY_CEILING_MS: u64 = 5000;
 pub(crate) async fn begin_immediate(
     pool: &SqlitePool,
 ) -> Result<sqlx::Transaction<'static, Sqlite>> {
-    pool.begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(write_tx_error)
+    match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => Ok(tx),
+        // Only a store above this build has its writer set `query_only`.
+        Err(e) if is_read_only(&e) && super::writer_floor::heed(pool).await? => {
+            Err(super::writer_floor::refusal())
+        }
+        Err(e) => Err(write_tx_error(e)),
+    }
+}
+
+/// Whether SQLite refused `err`'s statement as a write to what only reads
+/// (`SQLITE_READONLY`, the primary code).
+fn is_read_only(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code & 0xff == 8)
 }
 
 /// Commits a write transaction (`write_tx`): a busy answer is `StoreBusy`,
@@ -164,12 +178,16 @@ fn write_tx_error(err: sqlx::Error) -> Error {
 pub(crate) async fn acquire_writer(
     writer: &SqlitePool,
 ) -> Result<sqlx::pool::PoolConnection<Sqlite>> {
-    writer.acquire().await.map_err(writer_acquire_error)
+    let mut conn = writer.acquire().await.map_err(writer_acquire_error)?;
+    if super::writer_floor::refuses(&mut conn).await? {
+        return Err(super::writer_floor::refusal());
+    }
+    Ok(conn)
 }
 
 /// A writer acquire's error: `PoolTimedOut` is `StoreBusy` (`WriterNotAcquired`), any
 /// other error converts as every SQLx error does.
-fn writer_acquire_error(err: sqlx::Error) -> Error {
+pub(crate) fn writer_acquire_error(err: sqlx::Error) -> Error {
     match err {
         sqlx::Error::PoolTimedOut => Error::StoreBusy {
             reason: StoreBusyReason::WriterNotAcquired,
@@ -392,15 +410,20 @@ impl StorageSqlx {
         let writer = {
             let (fresh, idle) = (Arc::clone(&writer_acquires), Arc::clone(&writer_acquires));
             writer
-                .after_connect(move |_, _| {
+                .after_connect(move |conn, _| {
                     fresh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Box::pin(async { Ok(()) })
+                    Box::pin(async move { super::writer_floor::heed_on(conn).await.map(drop) })
                 })
                 .before_acquire(move |_, _| {
                     idle.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Box::pin(async { Ok(true) })
                 })
         };
+        // Each writer connection reads the store's floor as it opens.
+        #[cfg(not(test))]
+        let writer = writer.after_connect(|conn, _| {
+            Box::pin(async move { super::writer_floor::heed_on(conn).await.map(drop) })
+        });
         let writer = writer.connect_with(options.clone()).await?;
         let mut reader = SqlitePoolOptions::new().max_connections(reader_size);
         if let Some(timeout) = reader_acquire_timeout {

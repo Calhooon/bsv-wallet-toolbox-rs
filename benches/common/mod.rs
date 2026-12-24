@@ -397,6 +397,14 @@ impl Store {
             .execute(&mut *writer)
             .await
             .expect("remove actions");
+        sqlx::query("DELETE FROM action_records")
+            .execute(&mut *writer)
+            .await
+            .expect("remove action records");
+        sqlx::query("DELETE FROM tx_inputs")
+            .execute(&mut *writer)
+            .await
+            .expect("remove recorded inputs");
         writer.commit().await.expect("commit reset");
         self.wallet.services().reset_history();
     }

@@ -49,7 +49,7 @@ pub async fn seed_coins(
             .expect("derive funding key");
         let funding_lock = p2pkh_lock(&sk.public_key().to_compressed());
         let satoshis = satoshis + i64::from(i);
-        let height = 100_000 + u32::try_from(user_id).unwrap() * 10 + i;
+        let height = 700_000 + u32::try_from(user_id).unwrap() * 10 + i;
         let parent = Transaction::with_params(
             1,
             vec![TransactionInput {

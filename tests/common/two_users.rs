@@ -217,11 +217,14 @@ impl Fixture {
         .last_insert_rowid()
     }
 
-    /// Every row of every table, by table and rowid.
+    /// Every row of every table, by table and rowid. A table with none
+    /// (migration 010's `tx_inputs` and `action_relations`) says what a
+    /// transaction's own bytes say, no user's word, and is left out.
     pub async fn rows(&self) -> Rows {
         let mut all = Rows::new();
         let tables: Vec<String> = ::sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' \
+             AND NOT wr AND name NOT LIKE 'sqlite_%'",
         )
         .fetch_all(self.store.writer())
         .await

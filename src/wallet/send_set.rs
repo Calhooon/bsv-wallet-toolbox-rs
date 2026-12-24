@@ -79,7 +79,7 @@ async fn moved_in_this_call<S: WalletStorageProvider>(
 /// Keeps the transactions of `beef` that `roots` need: the roots and their
 /// ancestors held in it (BRC-62: a BEEF carries its subjects' dependency
 /// graph). BUMPs are left intact.
-pub(super) fn keep_ancestor_closure(beef: &mut Beef, roots: &[String]) {
+pub(crate) fn keep_ancestor_closure(beef: &mut Beef, roots: &[String]) {
     let by_id: HashMap<String, usize> = beef
         .txs()
         .iter()

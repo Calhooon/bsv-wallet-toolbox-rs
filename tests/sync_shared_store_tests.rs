@@ -42,7 +42,7 @@ async fn dump(s: &StorageSqlx) -> String {
             .await
             .unwrap();
         for column in columns {
-            let sql = format!("SELECT quote(\"{column}\") FROM \"{table}\" ORDER BY rowid");
+            let sql = format!("SELECT quote(\"{column}\") FROM \"{table}\" NOT INDEXED");
             let cells: Vec<String> = ::sqlx::query_scalar(::sqlx::AssertSqlSafe(sql))
                 .fetch_all(s.pool())
                 .await

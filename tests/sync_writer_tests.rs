@@ -275,7 +275,7 @@ async fn every_row(s: &StorageSqlx) -> Vec<String> {
         .await
         .unwrap();
         let sql = format!(
-            "SELECT '{table}: ' || {} FROM \"{table}\" ORDER BY rowid",
+            "SELECT '{table}: ' || {} FROM \"{table}\" ORDER BY 1",
             columns.join(" || ',' || ")
         );
         let held: Vec<String> = ::sqlx::query_scalar(::sqlx::AssertSqlSafe(sql))
