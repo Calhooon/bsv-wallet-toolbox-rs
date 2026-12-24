@@ -143,14 +143,30 @@
     (`tx_inputs`), and from the bytes themselves of every row those records
     are not known to cover yet. `abortAction` takes the same time in a wallet
     of 10,000 transactions and one of 100,000.
-  - What a store held before migration 010 is read into the records by the
-    `Monitor`'s proof pass, 500 rows of a table a write, and by a call that
-    needs an answer where more than 16 rows and no more than 2,000 of a table
-    are left.
-    Nothing is read at open. Three `monitor_state` rows
-    (`tx_inputs_read_to:` and the table) say how far it is. A store whose
-    host runs no `Monitor` answers the same, slower. The proofs and the
-    offers of that pass are not kept waiting for it.
+  - A coin that arrives after the payment that spends it, by
+    `internalizeAction` or a sync, is stored closed, held by that payment.
+    It was listed, and `createAction` took it.
+  - A payment that stands and whose stored bytes cannot be read is read from
+    another copy the store holds (another row, its request, a bundle that
+    carried it) where one hashes to its txid. Where none does, a coin that an
+    abort or a release would open stays closed until the `Monitor`'s re-check
+    of locked inputs has asked a provider: the ended payment's request carries
+    a note, `heldBesideUnreadable`, that names the unreadable one. Nothing
+    else is held for it.
+  - After the upgrade, what a store held before migration 010 is read into
+    the records by the `Monitor`'s proof pass: 500 rows of a table a write,
+    and none begun after 5 seconds of a pass; the next pass (a minute later
+    by default) goes on from there. 100,000 transactions of ten inputs each
+    took two passes, under 6 seconds of work in all. Answers are right
+    meanwhile, and slower: an `abortAction` on that store took 0.6 seconds
+    before the first pass. Nothing is read at open. A write that asks who
+    spends a coin (an abort, a release, a sync) reads in what it finds
+    unread, where that is 17 to 2,000 rows of a table; a listing writes
+    nothing. Three `monitor_state` rows (`tx_inputs_read_to:` and the table)
+    say how far it is, and every door that stores a transaction moves them
+    over its own rows. A store whose host runs no `Monitor` answers the same,
+    slower. The proofs and the offers of that pass are not kept waiting for
+    it.
   - A limit: a transaction that a version older than 0.14.0 writes on a
     migrated store is not in the records until this version next catches up,
     and bytes such a version writes into a row that already existed are not
@@ -158,12 +174,18 @@
   - Two transactions that stand and spend one coin cannot both be mined. The
     change of the mined one is offered, else of the one the coin's row names,
     else of the oldest; the others', and that of what is built on them, is
-    withheld. What is withheld is read again after any write to the store,
-    and otherwise kept, on one connection more while there is any.
+    withheld. What is withheld is kept between two listings, and read again
+    after a write that can change it or any write of another connection. It
+    takes no connection of its own.
   - A payment kept with `noSend` and aborted, which the network takes after
     all, has its change back also where the status review ran in between: the
     review closed it, the abort's mark did not name it, and it stayed closed
-    for good. An abort made by an earlier version keeps the mark it wrote.
+    for good. The mark of an abort made by an earlier version names no
+    output, which is read as "not known which": its change comes back by the
+    payment's own output rows. Where an earlier version had already taken
+    such a payment back and left its change closed, the `Monitor`'s first
+    proof pass after the upgrade records that change, once a store, and its
+    unfail task opens it when a provider answers that it is unspent.
   - The change of a transaction built on one that is `failed` is withheld
     while that one is, to any depth, though another built on it is mined.
     What is built on a `completed` transaction is offered. A transaction
