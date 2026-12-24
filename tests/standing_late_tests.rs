@@ -257,6 +257,58 @@ async fn a_payment_whose_bytes_a_bundle_carries_is_read_from_it() {
     }
 }
 
+// ---- 3. an abort an earlier version made
+
+/// The abort's mark as an earlier version left it: naming no output.
+const NAMES_NONE: &str = "UPDATE proven_tx_reqs SET \
+     history = json_set(history, '$.abort.closed', json('[]')) WHERE txid = ?";
+
+#[tokio::test]
+async fn an_earlier_versions_abort_gives_the_change_back() {
+    for reviewed in [false, true] {
+        let (store, w, _) = funded(1).await;
+        let x = pay(&w, 1000).await;
+        abort(&w, &x).await;
+        sql(&store, NAMES_NONE, &x).await;
+        if reviewed {
+            MonitorStorage::review_status(&store).await.unwrap();
+        }
+        seen(&store, &x).await;
+        assert_eq!(listed(&w).await, only(&[&x]), "reviewed: {reviewed}");
+        mined(&store, &x).await;
+        assert_eq!(listed(&w).await, only(&[&x]), "reviewed: {reviewed}");
+    }
+}
+
+/// The payment taken by the earlier version too: its mark is used, its row
+/// stands, its change is closed. A pass of the Monitor gives it back, once.
+#[tokio::test]
+async fn change_an_earlier_version_left_closed_comes_back_once() {
+    for proven in [false, true] {
+        let (store, w, _) = funded(1).await;
+        let x = pay(&w, 1000).await;
+        abort(&w, &x).await;
+        MonitorStorage::review_status(&store).await.unwrap();
+        seen(&store, &x).await;
+        if proven {
+            mined(&store, &x).await;
+        }
+        sql(&store, NAMES_NONE, &x).await;
+        let close = "UPDATE outputs SET spendable = 0 WHERE txid = ?";
+        sql(&store, close, &x).await;
+        assert!(listed(&w).await.is_empty());
+
+        store.synchronize_transaction_statuses().await.unwrap();
+        MonitorStorage::un_fail(&store).await.unwrap();
+        assert_eq!(listed(&w).await, only(&[&x]), "proven: {proven}");
+        // Once: what closes it after that is not undone.
+        sql(&store, close, &x).await;
+        store.synchronize_transaction_statuses().await.unwrap();
+        MonitorStorage::un_fail(&store).await.unwrap();
+        assert!(listed(&w).await.is_empty(), "proven: {proven}");
+    }
+}
+
 // ---- 6. the bytes a proof's row alone holds
 
 /// The proof of X is taken away while the index has not reached its row, and

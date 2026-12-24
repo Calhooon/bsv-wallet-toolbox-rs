@@ -82,7 +82,11 @@ impl MonitorStorage for StorageSqlx {
         // Beside the pass, and not ahead of it: the proofs and the offers
         // wait for one batch at the most, and an answer asked before the
         // index is whole is read from the bytes.
-        let (caught_up, results) = tokio::join!(self.catch_up_inputs(), async {
+        let catch_up = async {
+            self.return_change_left_closed().await?;
+            self.catch_up_inputs().await
+        };
+        let (caught_up, results) = tokio::join!(catch_up, async {
             // A competitor a broadcaster's word named is asked for first: its
             // checked proof is the one evidence for the double-spend word
             // (bsv-stack-lean #66). Then this wallet's own requests.
