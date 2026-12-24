@@ -162,8 +162,10 @@
     other store with a time from before this version's last look, where that
     store sent neither a request nor a proof of the transaction with them. No
     trigger, table, index or column is added for this. A start with nothing
-    new pays under 2 ms, at 100,000 transactions as at 10,000. What this
-    version wrote since its marks is read again, 2 s for 100,000 transactions,
+    new pays under 2 ms, at 100,000 transactions as at 10,000, and looks at
+    each open coin: 11 ms with 10,000 of them, 0.2 s with 100,000, and 0.3 s
+    and 3 s where the disk has not been read since the machine started. What
+    this version wrote since its marks is read again, 2 s for 100,000 transactions,
     and the marks move once that is over 1,000 rows.
   - A coin that arrives after the payment that spends it, by
     `internalizeAction` or a sync, is stored closed, held by that payment.

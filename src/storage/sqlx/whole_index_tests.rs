@@ -427,7 +427,8 @@ async fn a_damaged_row_in_upper_case_is_read_from_the_copy_that_hashes() {
 }
 
 /// An earlier version's store, or its later writes, may hold a coin open that
-/// a payment which stands spends: it is closed before a call is served.
+/// a payment which stands spends: it is closed before a call is served. One an
+/// ended payment alone names stays open, and no opening writes for it.
 #[tokio::test]
 async fn an_open_coin_a_standing_payment_spends_is_closed_by_the_opening() {
     for first in [true, false] {
@@ -455,5 +456,8 @@ async fn an_open_coin_a_standing_payment_spends_is_closed_by_the_opening() {
             [(false, Some(by[0])), (true, None)],
             "first {first}"
         );
+        let before = changes(&s).await;
+        s.make_available().await.unwrap();
+        assert_eq!(changes(&s).await, before);
     }
 }

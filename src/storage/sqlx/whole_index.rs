@@ -24,13 +24,17 @@
 //! index on them, and a version puts bytes in a row of theirs for the txid the
 //! row was made with, so a new row is what tells of new bytes there.
 //!
+//! EVERY ONE LOOKS AT THE OPEN COINS, whatever it read
+//! ([`StorageSqlx::close_the_spent`]): an older version opens a coin and leaves
+//! no bytes that tell of it.
+//!
 //! WHAT NEITHER SHOWS: bytes an older version's sync puts in a row of
 //! `transactions` this store already had, under the stamp the other store gave
 //! them, where that is from before the marks. The same bytes come as a new
 //! request or a new proof, and are read there, unless the other store holds
 //! neither any more. [`StorageSqlx::index_inputs_again`] reads all.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -38,6 +42,7 @@ use futures::TryStreamExt;
 use sqlx::SqliteConnection;
 
 use super::recovery_records::{input_rows, write_inputs_on, InputRow};
+use super::spends::{who_spends, Outpoint};
 use super::storage_sqlx::StorageSqlx;
 use super::unread_bytes::{read_written_on, WRITTEN};
 use crate::error::Result;
@@ -76,6 +81,17 @@ const STAMPED: &str = "\
     SELECT transaction_id FROM transactions WHERE +transaction_id <= ?1 AND updated_at >= ?2 \
     UNION ALL SELECT transaction_id FROM transactions \
     WHERE +transaction_id <= ?1 AND updated_at >= ?3 AND updated_at < ?4";
+
+/// The open coins an input in the index names: the output, its user, and the
+/// coin. One seek of the index's key for each open coin.
+const OPEN_AND_NAMED: &str = "\
+    SELECT o.output_id, o.user_id, \
+           lower(COALESCE(NULLIF(o.txid, ''), \
+             (SELECT m.txid FROM transactions m WHERE m.transaction_id = o.transaction_id))) AS source, \
+           o.vout \
+    FROM outputs o \
+    WHERE o.spendable = 1 AND EXISTS (SELECT 1 FROM tx_inputs i \
+      WHERE i.source_txid = source AND i.source_vout = o.vout AND i.vin IS NOT NULL)";
 
 /// The rows a later opening reads at a time.
 const READ_ROWS: usize = 1_000;
@@ -177,17 +193,16 @@ impl StorageSqlx {
                     tracing::debug!(error = %e, "the rows read are indexed, and are read again by the next opening");
                 }
             }
-            return Ok(());
-        }
-        if whole && self.is_read_only().await? {
+        } else if whole && self.is_read_only().await? {
             // It opens no coin: it is read as it is, as one above this
             // version's floor.
             tracing::warn!("the store is read-only and an earlier version wrote to it: what that spends is not indexed");
             return Ok(());
+        } else {
+            self.move_marks(&since).await?;
+            self.read_noted_in().await?;
         }
-        self.move_marks(&since).await?;
-        self.read_noted_in().await?;
-        self.close_the_spent().await
+        self.close_the_spent(whole).await
     }
 
     /// Reads the index in again from every row the store holds, as the first
@@ -251,19 +266,21 @@ impl StorageSqlx {
     }
 
     /// Closes each coin an earlier version left open that a payment which
-    /// stands spends, and says that the first reading is over.
-    async fn close_the_spent(&self) -> Result<()> {
+    /// stands spends, and says that the first reading is over. Looked for at
+    /// every opening, on a reader, whatever was read into the index: such a
+    /// version opens a coin and stores no bytes with it. Where the first
+    /// reading was over (`whole`) and there is none, nothing is written.
+    async fn close_the_spent(&self, whole: bool) -> Result<()> {
+        let spent = open_and_spent_on(&mut *self.pool().acquire().await?).await?;
+        if whole && spent.is_empty() {
+            return Ok(());
+        }
+        if whole && self.is_read_only().await? {
+            tracing::warn!(outputs = ?spent, "the store is read-only and holds open coins that payments which stand spend");
+            return Ok(());
+        }
         let mut write = self.write_tx().await?;
-        let named: Vec<i64> = sqlx::query_scalar(
-            "SELECT o.output_id FROM outputs o \
-               CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
-             WHERE o.spendable = 1 AND EXISTS (SELECT 1 FROM tx_inputs i \
-               WHERE i.source_txid = lower(COALESCE(NULLIF(o.txid, ''), m.txid)) \
-                 AND i.source_vout = o.vout AND i.vin IS NOT NULL)",
-        )
-        .fetch_all(&mut *write)
-        .await?;
-        super::stored_spenders::close_if_spent_here(&mut write, &named, None).await?;
+        super::stored_spenders::close_if_spent_here(&mut write, &spent, None).await?;
         sqlx::query("UPDATE monitor_state SET value = 1 WHERE key = ?")
             .bind(WHOLE)
             .execute(&mut *write)
@@ -370,6 +387,26 @@ impl StorageSqlx {
         super::storage_sqlx::commit(write).await?;
         Ok(read)
     }
+}
+
+/// The open coins a transaction that stands spends, as the index has it.
+async fn open_and_spent_on(conn: &mut SqliteConnection) -> Result<Vec<i64>> {
+    let named: Vec<(i64, i64, String, u32)> =
+        sqlx::query_as(OPEN_AND_NAMED).fetch_all(&mut *conn).await?;
+    let mut by_user: BTreeMap<i64, (Vec<i64>, Vec<Outpoint>)> = BTreeMap::new();
+    for (output, user, txid, vout) in named {
+        let (outputs, coins) = by_user.entry(user).or_default();
+        outputs.push(output);
+        coins.push((txid, vout));
+    }
+    let mut spent = Vec::new();
+    for (user, (outputs, coins)) in by_user {
+        // One an ended payment alone names is open by right.
+        let spenders = who_spends(conn, user, &coins, None).await?;
+        let of = outputs.into_iter().zip(spenders);
+        spent.extend(of.filter(|(_, by)| !by.is_empty()).map(|(id, _)| id));
+    }
+    Ok(spent)
 }
 
 /// The numbers of the rows of `table` past its mark, and of `transactions`

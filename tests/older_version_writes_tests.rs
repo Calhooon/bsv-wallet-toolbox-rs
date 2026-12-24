@@ -23,6 +23,18 @@ async fn left_as(dump: &'static str) -> StorageSqlx {
     store
 }
 
+async fn wallet(store: &StorageSqlx) -> W {
+    let root = PrivateKey::from_hex(&"11".repeat(32)).unwrap();
+    let w: W = Wallet::new(Some(root), store.clone(), unspent())
+        .await
+        .unwrap();
+    store.set_chain_tracker(Arc::new(Headers)).await;
+    MonitorStorage::set_max_acceptable_proof_height(store, u32::MAX)
+        .await
+        .unwrap();
+    w
+}
+
 async fn missing(store: &StorageSqlx) -> usize {
     not_indexed(store).await.0.len()
 }
@@ -36,14 +48,7 @@ async fn a_coin_two_payments_of_an_older_version_spend_stays_closed() {
     store.make_available().await.unwrap();
     assert_eq!(missing(&store).await, 0);
 
-    let root = PrivateKey::from_hex(&"11".repeat(32)).unwrap();
-    let w: W = Wallet::new(Some(root), store.clone(), unspent())
-        .await
-        .unwrap();
-    store.set_chain_tracker(Arc::new(Headers)).await;
-    MonitorStorage::set_max_acceptable_proof_height(&store, u32::MAX)
-        .await
-        .unwrap();
+    let w = wallet(&store).await;
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT txid, reference FROM transactions ORDER BY transaction_id")
             .fetch_all(store.pool())
@@ -87,4 +92,29 @@ async fn bytes_an_older_sync_puts_in_place_are_told_by_their_request() {
         store.index_inputs_again().await.unwrap();
         assert_eq!(missing(&store).await, 0);
     }
+}
+
+/// 0.13.10 aborted Y, this line's payment of a coin that X, which stands,
+/// spends too. It opened the coin and stored no bytes, so the index lacks
+/// nothing: the opening looks at the coins all the same.
+#[tokio::test]
+async fn a_coin_an_older_version_opened_is_closed_with_nothing_to_index() {
+    let store = left_as(include_str!("fixtures/data/older_version/aborted.sql")).await;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT txid, status FROM transactions ORDER BY transaction_id")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    let [(source, _), (x, stands), (_, ended)] = &rows[..] else {
+        panic!("{rows:?}")
+    };
+    assert_eq!((&stands[..], &ended[..]), ("unproven", "failed"));
+    assert_eq!(missing(&store).await, 0);
+    assert_eq!(coin(&store, source).await, (true, None));
+
+    store.make_available().await.unwrap();
+    assert_eq!(coin(&store, source).await, (false, Some(x.clone())));
+    let w = wallet(&store).await;
+    assert!(!listed(&w).await.contains(source));
+    assert!(!offered(&store, &w, source).await);
 }
