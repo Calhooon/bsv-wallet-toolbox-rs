@@ -93,9 +93,8 @@ jobs:
         run: python3 tools/docs-only --event "$EVENT" ${BASE:+--base "$BASE"}
 
       # The tests the PR's changed paths reach (#618; tools/affected-tests
-      # holds the map and tools/affected-tests-test its cases): on a pull
-      # request the run steps below run those; on a merge-queue group, a push
-      # and a tag's call, every test. The builds run on every event either way:
+      # holds the map): on a pull request the run steps below run those; on a
+      # merge-queue group, a push and a tag's call, every test. The builds run on every event either way:
       # a compile error anywhere stays red on the PR, and the queue's run is the
       # whole suite once.
       - name: The affected tests
