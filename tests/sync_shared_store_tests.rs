@@ -1,6 +1,8 @@
 //! A store that holds more than one user takes no sync chunk: the chunk is
 //! refused whole, `Error::SharedStore`, and nothing is written. A store of
-//! one user syncs. What a shared store sends stays its reader's own.
+//! one user syncs. What a shared store sends stays its reader's own. A
+//! manager that syncs never makes itself a store's second user, and a shared
+//! store is left by a sync out of it.
 #![cfg(all(feature = "sqlite", feature = "remote"))]
 
 #[path = "common/two_users.rs"]
@@ -19,7 +21,8 @@ use bsv_wallet_toolbox_rs::storage::client::StorageClient;
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{Error, StorageSqlx, WalletStorageManager};
 use sync_support::{
-    active_storage_of, args_for, basket, chunk_for, count, store, transaction, ALICE, BOB, DST, SRC,
+    active_storage_of, args_for, basket, chunk_for, count, seed_all, store, transaction, ALICE,
+    BOB, DST, SRC,
 };
 use two_users::{key, raw, Fixture, STORE_KEY};
 
@@ -111,7 +114,7 @@ async fn a_shared_store_refuses_a_chunk_whole() {
                     }
                 };
                 let moved = dump(&s).await != before;
-                if !matches!(answer, Err(Error::SharedStore)) || moved {
+                if !matches!(answer, Err(Error::SharedStore { .. })) || moved {
                     wrong.push(format!(
                         "{users:?} {who} rows {rows} {road}: {answer:?}, moved {moved}"
                     ));
@@ -161,7 +164,7 @@ async fn a_second_user_between_two_chunks_ends_the_sync() {
     let next = s
         .process_sync_chunk(args_for(ALICE), chunk_for(ALICE))
         .await;
-    assert!(matches!(next, Err(Error::SharedStore)), "{next:?}");
+    assert!(matches!(next, Err(Error::SharedStore { .. })), "{next:?}");
     assert_eq!(dump(&s).await, before);
 }
 
@@ -185,7 +188,10 @@ async fn a_second_user_never_lands_inside_a_chunk() {
             .unwrap();
         second.commit().await.unwrap();
         let answer = chunking.await.unwrap();
-        assert!(matches!(answer, Err(Error::SharedStore)), "{answer:?}");
+        assert!(
+            matches!(answer, Err(Error::SharedStore { .. })),
+            "{answer:?}"
+        );
         let held = "SELECT COUNT(*) FROM transactions";
         assert_eq!(count(&s, held).await, 0);
     }
@@ -230,15 +236,24 @@ async fn a_manager_answers_the_refusal_of_a_backup() {
     let held = "SELECT COUNT(*) FROM output_baskets WHERE name = 'to-back-up'";
 
     let answer = manager.update_backups().await;
-    assert!(matches!(answer, Err(Error::SharedStore)), "{answer:?}");
+    assert!(
+        matches!(answer, Err(Error::SharedStore { .. })),
+        "{answer:?}"
+    );
     assert_eq!(count(&own, held).await, 1, "the backup after it");
 
     let pushed = manager.sync_to_writer(ALICE, shared.clone()).await;
-    assert!(matches!(pushed, Err(Error::SharedStore)), "{pushed:?}");
+    assert!(
+        matches!(pushed, Err(Error::SharedStore { .. })),
+        "{pushed:?}"
+    );
 
     for target in [THIRD, DST] {
         let switched = manager.set_active(target).await;
-        assert!(matches!(switched, Err(Error::SharedStore)), "{switched:?}");
+        assert!(
+            matches!(switched, Err(Error::SharedStore { .. })),
+            "{switched:?}"
+        );
         assert_eq!(manager.get_active_store().await.unwrap(), SRC);
         assert!(manager.is_active_enabled().await, "{target}");
         for s in [&active, &shared, &own] {
@@ -259,7 +274,10 @@ async fn a_manager_answers_the_refusal_of_a_backup() {
     manager.make_available().await.unwrap();
     let before = dump(&over).await;
     let pulled = manager.sync_from_reader(ALICE, active.clone()).await;
-    assert!(matches!(pulled, Err(Error::SharedStore)), "{pulled:?}");
+    assert!(
+        matches!(pulled, Err(Error::SharedStore { .. })),
+        "{pulled:?}"
+    );
     assert_eq!(dump(&over).await, before);
     let backup = store("4".repeat(64).as_str()).await;
     manager.sync_to_writer(ALICE, backup.clone()).await.unwrap();
@@ -286,4 +304,205 @@ async fn a_sync_read_names_the_callers_transactions_alone() {
         assert!(rows.iter().all(|t| t.user_id == user), "{who}");
         assert_eq!(rows.len(), 2, "{who}");
     }
+}
+
+/// Whether `answer` is the refusal, naming the store of `key`.
+fn refuses<T>(answer: &Result<T, Error>, key: &str) -> bool {
+    matches!(answer, Err(e @ Error::SharedStore { .. }) if e.to_string().contains(key))
+}
+
+/// A manager that syncs, pointed at a store another wallet alone uses, is
+/// refused by that store's name wherever it would add its user there: at its
+/// open, at an add, at a switch, at a sync to it, over the store and over a
+/// client of its server. No row of any table of the store moves, and the
+/// other wallet still backs up to it.
+#[tokio::test]
+async fn a_manager_that_syncs_never_becomes_a_stores_second_user() {
+    let mut wrong = Vec::new();
+    for road in ["store", "client"] {
+        for door in ["open", "open as active", "add", "switch", "sync to it"] {
+            let (mine, theirs) = (store(SRC).await, of_users(&[BOB]).await);
+            let (target, _server): (Arc<dyn MonitorStorage>, _) = if road == "store" {
+                (theirs.clone(), None)
+            } else {
+                let (client, server) = client(&theirs).await;
+                (Arc::new(client), Some(server))
+            };
+            let before = dump(&theirs).await;
+            let over = |active: Arc<dyn MonitorStorage>, backups| {
+                WalletStorageManager::new(ALICE.into(), Some(active), backups)
+            };
+            let answer = match door {
+                "open" => {
+                    let manager = over(mine.clone(), Some(vec![target]));
+                    manager.make_available().await.map(drop)
+                }
+                "open as active" => {
+                    let manager = over(target, Some(vec![mine.clone()]));
+                    manager.make_available().await.map(drop)
+                }
+                "sync to it" => {
+                    let manager = over(mine.clone(), None);
+                    manager.sync_to_writer(ALICE, target).await.map(drop)
+                }
+                _ => {
+                    let manager = over(mine.clone(), None);
+                    manager.make_available().await.unwrap();
+                    let added = manager.add_wallet_storage_provider(target).await;
+                    let answer = if door == "add" {
+                        added
+                    } else {
+                        manager.set_active(DST).await.map(drop)
+                    };
+                    // The manager stays on its own store and serves.
+                    assert_eq!(manager.get_active_store().await.unwrap(), SRC);
+                    let auth = manager.get_auth(false).await.unwrap();
+                    let args = FindOutputBasketsArgs::default();
+                    let held = manager.find_output_baskets(&auth, args).await;
+                    assert_eq!(held.unwrap().len(), 1, "{road} {door}");
+                    if !manager.is_active_enabled().await {
+                        wrong.push(format!("{road} {door}: its own store not enabled"));
+                    }
+                    answer
+                }
+            };
+            let moved = dump(&theirs).await != before;
+            if !refuses(&answer, DST) || moved {
+                wrong.push(format!("{road} {door}: {answer:?}, moved {moved}"));
+            }
+
+            let bobs = store(THIRD).await;
+            let manager = WalletStorageManager::new(BOB.into(), Some(bobs), None);
+            let backed_up = manager.sync_to_writer(BOB, theirs.clone()).await;
+            if backed_up.is_err() {
+                wrong.push(format!("{road} {door}: then the other's {backed_up:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A manager that syncs still makes its user in a store no one uses, on both
+/// roads, and one of a single store in any store.
+#[tokio::test]
+async fn a_manager_still_makes_its_user() {
+    for road in ["store", "client"] {
+        let (mine, fresh) = (store(SRC).await, store(DST).await);
+        let (target, _server): (Arc<dyn MonitorStorage>, _) = if road == "store" {
+            (fresh.clone(), None)
+        } else {
+            let (client, server) = client(&fresh).await;
+            (Arc::new(client), Some(server))
+        };
+        let manager = WalletStorageManager::new(ALICE.into(), Some(mine), Some(vec![target]));
+        manager.make_available().await.unwrap();
+        assert!(fresh.find_user(ALICE).await.unwrap().is_some(), "{road}");
+        let states = count(&fresh, "SELECT COUNT(*) FROM sync_states").await;
+        assert_eq!(states, 0, "{road}");
+    }
+    let shared = of_users(&[BOB]).await;
+    let manager = WalletStorageManager::new(ALICE.into(), Some(shared.clone()), None);
+    manager.make_available().await.unwrap();
+    assert!(shared.find_user(ALICE).await.unwrap().is_some());
+}
+
+/// Two wallets that sync, at an empty store at once: one makes its user, the
+/// other is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_syncing_wallets_at_once_one_has_the_store() {
+    for _ in 0..40 {
+        let s = store(DST).await;
+        let ask = |who: &'static str| {
+            let s = s.clone();
+            tokio::spawn(async move { s.find_or_insert_sole_user(who).await })
+        };
+        let (alice, bob) = (ask(ALICE), ask(BOB));
+        let (alice, bob) = (alice.await.unwrap(), bob.await.unwrap());
+        assert!(alice.is_ok() != bob.is_ok(), "{alice:?} {bob:?}");
+        assert!(refuses(&alice.and(bob), DST));
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM users").await, 1);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM output_baskets").await, 1);
+    }
+}
+
+/// The rows of `who` that `s` sends, each without the numbers its store gave
+/// it, in an order of their own.
+async fn sent(s: &StorageSqlx, who: &str) -> Vec<(String, Vec<String>)> {
+    fn strip(value: &mut serde_json::Value) {
+        if let Some(row) = value.as_object_mut() {
+            // Each store makes a user's default basket itself, at its time.
+            let made = row.get("name").is_some_and(|name| name == "default");
+            row.retain(|name, _| {
+                !(name.ends_with("Id") || ["notify", "spentBy"].contains(&name.as_str()))
+                    && !(made && name.ends_with("At"))
+            });
+        }
+    }
+    let chunk = s.get_sync_chunk(args_for(who)).await.unwrap();
+    let chunk = serde_json::to_value(chunk).unwrap();
+    let mut all = Vec::new();
+    for (entity, rows) in chunk.as_object().unwrap() {
+        let Some(rows) = rows.as_array() else {
+            continue;
+        };
+        let mut rows = rows.clone();
+        rows.iter_mut().for_each(strip);
+        let mut rows: Vec<String> = rows.iter().map(ToString::to_string).collect();
+        rows.sort();
+        all.push((entity.clone(), rows));
+    }
+    all
+}
+
+/// The way out of a store that already holds several users, end to end: the
+/// manager over it reads and sends as before, the refusal of a chunk into it
+/// says to sync out of it, the wallet's rows arrive whole in a store of its
+/// own, and that one is then the active and takes chunks.
+#[tokio::test]
+async fn a_shared_store_is_left_by_a_sync_out_of_it() {
+    let shared = of_users(&[BOB, ALICE]).await;
+    for (who, tag) in [(BOB, 'b'), (ALICE, 'a')] {
+        let user = shared.find_user(who).await.unwrap().unwrap().user_id;
+        seed_all(&shared, user, tag, true, true).await;
+    }
+    let bobs = sent(&shared, BOB).await;
+    let whole = sent(&shared, ALICE).await;
+    assert_eq!(whole.len(), 12, "a row of every entity");
+    assert!(whole.iter().all(|(_, rows)| !rows.is_empty()), "{whole:?}");
+
+    let manager = WalletStorageManager::new(ALICE.into(), Some(shared.clone()), None);
+    let own = store(THIRD).await;
+    manager.sync_to_writer(ALICE, own.clone()).await.unwrap();
+    assert_eq!(sent(&own, ALICE).await, whole);
+    let users = "SELECT COUNT(*) FROM users";
+    assert_eq!(count(&own, users).await, 1);
+
+    // Beside its own store the shared one still opens, reads and sends (the
+    // own store's row names the shared one while that is the active).
+    let user = own.find_user(ALICE).await.unwrap().unwrap().user_id;
+    own.update_user_active_storage(user, DST).await.unwrap();
+    manager
+        .add_wallet_storage_provider(own.clone())
+        .await
+        .unwrap();
+    let auth = manager.get_auth(true).await.unwrap();
+    let args = FindOutputBasketsArgs::default();
+    let baskets = manager.find_output_baskets(&auth, args).await.unwrap();
+    assert_eq!(baskets.len(), 2);
+    let read = manager.get_sync_chunk(args_for(ALICE)).await.unwrap();
+    assert_eq!(read.transactions.unwrap().len(), 1);
+    manager.update_backups().await.unwrap();
+
+    // The wallet moves to its own store; nothing is written back.
+    manager.set_active(THIRD).await.unwrap();
+    assert_eq!(manager.get_active_store().await.unwrap(), THIRD);
+    let refused = manager.update_backups().await;
+    assert!(refuses(&refused, DST), "{refused:?}");
+    let text = refused.unwrap_err().to_string();
+    let way_out = "sync out of it into a store of the wallet's own";
+    assert!(text.contains(way_out), "{text}");
+    assert_eq!(sent(&shared, BOB).await, bobs);
+
+    let taken = own.process_sync_chunk(args_for(ALICE), chunk(ALICE)).await;
+    assert_eq!(taken.unwrap().inserts, 2);
 }

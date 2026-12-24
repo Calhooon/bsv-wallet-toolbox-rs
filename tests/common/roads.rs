@@ -57,21 +57,19 @@ pub async fn road(f: &Fixture, name: &str) -> Road {
 }
 
 /// A storage server of one connection: every call's caller is `auth`,
-/// whatever the parameters name.
+/// whatever the parameters name. Calls run on the test's runtime: a store's
+/// connection handed back on one that ends with the call is closed, and an
+/// in-memory store with it.
 pub fn serve(store: StorageSqlx, auth: AuthId) -> mockito::ServerGuard {
+    let runtime = tokio::runtime::Handle::current();
     let mut server = mockito::Server::new();
     server
         .mock("POST", "/")
         .with_body_from_request(move |request| {
             let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
             let (store, auth, id) = (store.clone(), auth.clone(), body["id"].clone());
-            let answer = std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                runtime.block_on(answer(store, auth, body))
-            });
+            let runtime = runtime.clone();
+            let answer = std::thread::spawn(move || runtime.block_on(answer(store, auth, body)));
             let mut body = serde_json::json!({"jsonrpc": "2.0", "id": id});
             match answer.join().unwrap() {
                 Ok(result) => body["result"] = result,
@@ -111,6 +109,13 @@ pub async fn answer(
         "findProvenTxReqs" => {
             serde_json::to_value(store.find_proven_tx_reqs(auth, param(&body, 0)).await?)
         }
+        "makeAvailable" => serde_json::to_value(store.make_available().await?),
+        "findOrInsertUser" => {
+            let identity_key: String = param(&body, 0);
+            let (user, is_new) = store.find_or_insert_user(&identity_key).await?;
+            Ok(serde_json::json!({"user": user, "isNew": is_new}))
+        }
+        "getSyncChunk" => serde_json::to_value(store.get_sync_chunk(param(&body, 0)).await?),
         "processSyncChunk" => {
             let (args, chunk) = (param(&body, 0), param(&body, 1));
             serde_json::to_value(store.process_sync_chunk(args, chunk).await?)

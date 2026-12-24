@@ -145,9 +145,12 @@ impl StorageSqlx {
         }
     }
 
+    /// The user's row, made if absent; with `sole`, made only in a store no
+    /// other user is in, else `Error::SharedStore` and nothing written.
     pub(super) async fn find_or_insert_user_impl(
         &self,
         identity_key: &str,
+        sole: bool,
     ) -> Result<(TableUser, bool)> {
         // A user the store holds is answered from a reader.
         if let Some(user) = self.find_user(identity_key).await? {
@@ -187,6 +190,18 @@ impl StorageSqlx {
         .fetch_one(&mut *tx)
         .await?;
         let user = user_of(&row);
+        if inserted && sole {
+            // Asked on the insert's own write: no user comes between.
+            let others: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE user_id <> ?)")
+                    .bind(user.user_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if others {
+                tx.rollback().await?;
+                return Err(Error::shared_store(&self.get_settings()));
+            }
+        }
         if inserted {
             super::baskets::insert_default_basket_on(&mut tx, user.user_id, now).await?;
         }

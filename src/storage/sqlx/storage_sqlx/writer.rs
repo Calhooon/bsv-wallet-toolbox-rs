@@ -26,7 +26,7 @@ impl WalletStorageWriter for StorageSqlx {
     }
 
     async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
-        self.find_or_insert_user_impl(identity_key).await
+        self.find_or_insert_user_impl(identity_key, false).await
     }
 
     async fn abort_action(

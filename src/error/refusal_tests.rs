@@ -205,9 +205,9 @@ fn failed_ancestor() {
 #[test]
 fn shared_store() {
     assert_refusal(
-        Error::SharedStore,
+        Error::SharedStore { store: "\"backup\" (22)".to_string() },
         WalletRefusalClass::InvalidOperation,
-        "Shared store: a store that holds more than one user takes no sync chunk",
+        "Shared store: \"backup\" (22) holds another user, so it takes no sync: sync out of it into a store of the wallet's own",
     );
 }
 

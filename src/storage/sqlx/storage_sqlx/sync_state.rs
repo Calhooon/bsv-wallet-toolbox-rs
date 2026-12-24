@@ -1,6 +1,6 @@
 use super::{
     async_trait, AuthId, ProcessSyncChunkResult, RequestSyncChunkArgs, Result, Row, StorageSqlx,
-    SyncChunk, TableSyncState, Utc, WalletStorageSync,
+    SyncChunk, TableSyncState, TableUser, Utc, WalletStorageSync,
 };
 
 /// The user's sync state for the store `storage_identity_key`, if any.
@@ -116,6 +116,10 @@ impl StorageSqlx {
 
 #[async_trait]
 impl WalletStorageSync for StorageSqlx {
+    async fn find_or_insert_sole_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
+        self.find_or_insert_user_impl(identity_key, true).await
+    }
+
     async fn find_or_insert_sync_state(
         &self,
         auth: &AuthId,

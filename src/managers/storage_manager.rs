@@ -347,8 +347,9 @@ async fn drain_chunks(
     }
     // A chunk never creates its user on the writer: the manager makes the
     // writer's user before any chunk, as the reference's
-    // loadSyncRequest does with findOrInsertUser.
-    writer.find_or_insert_user(identity_key).await?;
+    // loadSyncRequest does with findOrInsertUser, but never beside another
+    // wallet's: that store would take no chunk of either's again.
+    writer.find_or_insert_sole_user(identity_key).await?;
 
     let mut offsets: Vec<SyncOffset> = ENTITY_NAMES
         .iter()
@@ -532,6 +533,24 @@ impl WalletStorageManager {
             .collect()
     }
 
+    /// The wallet's user in one of the manager's stores, made there if absent.
+    /// A manager of more than one store syncs, and a store of several users
+    /// takes no chunk: such a manager never makes its user in a store another
+    /// wallet uses (`Error::SharedStore`, nothing written there). A manager
+    /// of one store may: a store serves several users.
+    async fn user_in(
+        &self,
+        storage: &Arc<dyn MonitorStorage>,
+        identity_key: &str,
+    ) -> Result<(TableUser, bool)> {
+        let syncs = self.stores.read().await.len() > 1;
+        if syncs {
+            storage.find_or_insert_sole_user(identity_key).await
+        } else {
+            storage.find_or_insert_user(identity_key).await
+        }
+    }
+
     /// Reads each open store's row of the wallet's user again into the
     /// manager's cached rows: a sync may have moved a backup's row since the
     /// manager read it.
@@ -540,7 +559,7 @@ impl WalletStorageManager {
         let storages = self.open_storages().await;
         let mut users = Vec::with_capacity(storages.len());
         for (i, storage) in &storages {
-            users.push((*i, storage.find_or_insert_user(&identity_key).await?.0));
+            users.push((*i, self.user_in(storage, &identity_key).await?.0));
         }
         let mut stores = self.stores.write().await;
         for (i, user) in users {
@@ -631,7 +650,9 @@ impl WalletStorageManager {
     ///
     /// # Returns
     ///
-    /// The settings from the active storage.
+    /// The settings from the active storage. A manager of more than one store
+    /// that finds one of them held by another wallet alone answers
+    /// `Error::SharedStore`, naming it, and writes nothing there.
     pub async fn make_available(&self) -> Result<TableSettings> {
         if let Some(settings) = self.opened_settings().await {
             return Ok(settings);
@@ -684,7 +705,7 @@ impl WalletStorageManager {
                     break;
                 }
             };
-            match storage.find_or_insert_user(&identity_key).await {
+            match self.user_in(&storage, &identity_key).await {
                 Ok((user, _)) => answered.push((storage, settings, user)),
                 Err(e) => {
                     outcome = Err(e);
@@ -1083,6 +1104,8 @@ impl WalletStorageManager {
     /// When every row names the store added, `set_active` to it moves there.
     /// A call dropped or failed part way leaves the store out, or listed and
     /// not open: the next `make_available`, or `set_active` to it, opens it.
+    /// One that another wallet alone uses is refused so, `Error::SharedStore`
+    /// with nothing written there, unless it is the manager's only store.
     ///
     /// Stores are told apart by the object: an add of one already listed
     /// lists nothing, finishes what an earlier add left (opens it, gives it
@@ -1295,7 +1318,8 @@ impl WalletStorageManager {
 
     /// Updates all backup storages from the active storage. A backup that
     /// holds other users takes no chunk: the backups after it are updated all
-    /// the same, then the call answers `Error::SharedStore`. Any other error
+    /// the same, then the call answers `Error::SharedStore`, naming the
+    /// earliest such backup. Any other error
     /// ends the call where it happens.
     pub async fn update_backups(&self) -> Result<String> {
         // Under the sync lock: a switch this call waited behind has moved the
@@ -1316,7 +1340,7 @@ impl WalletStorageManager {
         for backup in backups {
             let synced = self.sync_to_writer_from_active(&auth.identity_key, backup.clone(), true);
             match synced.await {
-                Err(Error::SharedStore) => refused = Err(Error::SharedStore),
+                Err(e @ Error::SharedStore { .. }) => refused = refused.and(Err(e)),
                 Err(e) => return Err(e),
                 Ok(Some(sync_result)) => log.push_str(&sync_result.log),
                 Ok(None) => log.push_str(&format!(
@@ -1563,7 +1587,7 @@ impl WalletStorageManager {
         let storages = self.open_storages().await;
         let mut users = Vec::with_capacity(storages.len());
         for (i, storage) in &storages {
-            users.push((*i, storage.find_or_insert_user(&identity_key).await.ok()));
+            users.push((*i, self.user_in(storage, &identity_key).await.ok()));
         }
         let every_read = users.iter().all(|(_, user)| user.is_some());
         let mut stores = self.stores.write().await;
@@ -2057,6 +2081,14 @@ impl WalletStorageWriter for WalletStorageManager {
 
 #[async_trait]
 impl WalletStorageSync for WalletStorageManager {
+    async fn find_or_insert_sole_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
+        self.check_identity(identity_key).await?;
+        self.run_as_writer(
+            |active| async move { active.find_or_insert_sole_user(identity_key).await },
+        )
+        .await
+    }
+
     async fn find_or_insert_sync_state(
         &self,
         auth: &AuthId,

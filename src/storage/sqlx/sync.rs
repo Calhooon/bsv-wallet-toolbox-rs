@@ -417,7 +417,7 @@ pub async fn process_sync_chunk_internal(
 ) -> Result<ProcessSyncChunkResult> {
     let checked = check_chunk(&args, chunk)?;
     let mut write = storage.write_tx().await?;
-    let user_id = only_user_on(&mut write, &args.identity_key).await?;
+    let user_id = only_user_on(&mut write, storage, &args.identity_key).await?;
     let (state, _) = super::storage_sqlx::find_or_insert_sync_state_on(
         &mut write,
         user_id,
@@ -445,7 +445,11 @@ pub async fn process_sync_chunk_internal(
 /// Read on the chunk's own write, ahead of its first row, so no user comes
 /// between the count and the rows; two rows at most, however many users the
 /// store holds.
-async fn only_user_on(conn: &mut SqliteConnection, identity_key: &str) -> Result<i64> {
+async fn only_user_on(
+    conn: &mut SqliteConnection,
+    storage: &StorageSqlx,
+    identity_key: &str,
+) -> Result<i64> {
     let users: Vec<(i64, String)> =
         sqlx::query_as("SELECT user_id, identity_key FROM users LIMIT 2")
             .fetch_all(&mut *conn)
@@ -453,7 +457,7 @@ async fn only_user_on(conn: &mut SqliteConnection, identity_key: &str) -> Result
     match users.as_slice() {
         [] => Err(Error::UserNotFound(identity_key.to_string())),
         [(user_id, held)] if held == identity_key => Ok(*user_id),
-        _ => Err(Error::SharedStore),
+        _ => Err(Error::shared_store(&storage.get_settings())),
     }
 }
 

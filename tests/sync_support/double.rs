@@ -103,6 +103,24 @@ pub struct Double {
 }
 
 impl Double {
+    /// The hooks of a read of the user's row.
+    async fn user_read(&self) -> Result<()> {
+        self.user_reads.fetch_add(1, Ordering::SeqCst);
+        if self.hold_user_read.swap(false, Ordering::SeqCst) {
+            self.user_read_entered.notify_one();
+            self.user_read_release.notified().await;
+        }
+        if self.hang_user_reads.load(Ordering::SeqCst) {
+            self.hanging.notify_one();
+            std::future::pending::<()>().await;
+        }
+        if self.refuse_user_reads.load(Ordering::SeqCst) {
+            let name = self.inner.storage_name();
+            return Err(Error::StorageError(format!("{name} refused the user read")));
+        }
+        Ok(())
+    }
+
     pub fn new(inner: StorageSqlx) -> Self {
         Self {
             inner,
@@ -235,19 +253,7 @@ impl WalletStorageWriter for Double {
         self.inner.destroy().await
     }
     async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
-        self.user_reads.fetch_add(1, Ordering::SeqCst);
-        if self.hold_user_read.swap(false, Ordering::SeqCst) {
-            self.user_read_entered.notify_one();
-            self.user_read_release.notified().await;
-        }
-        if self.hang_user_reads.load(Ordering::SeqCst) {
-            self.hanging.notify_one();
-            std::future::pending::<()>().await;
-        }
-        if self.refuse_user_reads.load(Ordering::SeqCst) {
-            let name = self.inner.storage_name();
-            return Err(Error::StorageError(format!("{name} refused the user read")));
-        }
+        self.user_read().await?;
         self.inner.find_or_insert_user(identity_key).await
     }
     async fn abort_action(
@@ -353,6 +359,10 @@ impl WalletStorageWriter for Double {
 
 #[async_trait]
 impl WalletStorageSync for Double {
+    async fn find_or_insert_sole_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
+        self.user_read().await?;
+        self.inner.find_or_insert_sole_user(identity_key).await
+    }
     async fn find_or_insert_sync_state(
         &self,
         auth: &AuthId,

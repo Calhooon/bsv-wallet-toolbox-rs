@@ -884,6 +884,41 @@ pub trait WalletStorageWriter: WalletStorageReader {
 /// Extends `WalletStorageWriter` with sync capabilities.
 #[async_trait]
 pub trait WalletStorageSync: WalletStorageWriter {
+    /// `find_or_insert_user` for a store that is synced with: the user's row,
+    /// made only in a store that holds no other user, else
+    /// `Error::SharedStore` with nothing written.
+    ///
+    /// The default asks a store that has no such call of its own (a server
+    /// behind a client) by the answers it gives already: a user it holds has
+    /// a sync chunk, and a chunk of no rows for a user it lacks is refused
+    /// `SharedStore` where another is held. A store that takes chunks beside
+    /// other users (the reference's server) never answers that, and makes the
+    /// user as before.
+    async fn find_or_insert_sole_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
+        let key = self.get_settings().storage_identity_key;
+        let args = RequestSyncChunkArgs {
+            from_storage_identity_key: key.clone(),
+            to_storage_identity_key: key.clone(),
+            identity_key: identity_key.to_string(),
+            since: None,
+            max_rough_size: 1,
+            max_items: 1,
+            offsets: Vec::new(),
+        };
+        if self.get_sync_chunk(args.clone()).await.is_err() {
+            let chunk = SyncChunk {
+                from_storage_identity_key: key.clone(),
+                to_storage_identity_key: key,
+                user_identity_key: identity_key.to_string(),
+                ..Default::default()
+            };
+            if let Err(e @ Error::SharedStore { .. }) = self.process_sync_chunk(args, chunk).await {
+                return Err(e);
+            }
+        }
+        self.find_or_insert_user(identity_key).await
+    }
+
     /// Find or create a sync state record.
     async fn find_or_insert_sync_state(
         &self,
