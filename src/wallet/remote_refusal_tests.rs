@@ -15,7 +15,8 @@ use super::own_word_tests::past_the_memory_budget;
 use crate::services::mock::MockWalletServices;
 use crate::storage::client::StorageClient;
 use crate::storage::{
-    AuthId, MonitorStorage, StorageProcessActionArgs, WalletStorageSync, WalletStorageWriter,
+    AuthId, MonitorStorage, StorageProcessActionArgs, WalletStorageReader, WalletStorageSync,
+    WalletStorageWriter,
 };
 use crate::{StorageSqlx, Wallet};
 use bsv_rs::primitives::PrivateKey;
@@ -129,6 +130,16 @@ impl Server {
                 store.abort_action(&auth(), read(&params[1])).await,
                 Form::Reference,
             ),
+            "listOutputs" => answered(store.list_outputs(&auth(), read(&params[1])).await, form),
+            "listActions" => answered(store.list_actions(&auth(), read(&params[1])).await, form),
+            "findOutputsAuth" => {
+                // The wire's `partial` holds the filter's fields.
+                let mut args = params[1].clone();
+                let partial = args["partial"].take();
+                let fields = args.as_object_mut().unwrap();
+                fields.extend(partial.as_object().cloned().unwrap_or_default());
+                answered(store.find_outputs(&auth(), read(&args)).await, form)
+            }
             "getSyncChunk" => answered(store.get_sync_chunk(read(&params[0])).await, form),
             "processSyncChunk" => {
                 let mut chunk = params[1].clone();
