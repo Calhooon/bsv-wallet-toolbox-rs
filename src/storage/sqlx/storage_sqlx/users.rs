@@ -7,6 +7,19 @@ use super::{
 /// are let go and read again as they are asked for.
 const KNOWN_USERS_LIMIT: usize = 10_000;
 
+/// The one statement that makes a user, `?1` its identity key: no row where
+/// another user has synced with this store, which takes no chunk once it
+/// holds two. What says so is the sync state a chunk leaves in its own write
+/// (`sync::process_sync_chunk_internal`): its map, never `{}` again, or, of a
+/// version that stored no map, the name `sync` that chunk door gave it. A
+/// state asked for with no chunk (`find_or_insert_sync_state`) has neither,
+/// and a store that was only read from has none.
+const INSERT_USER: &str =
+    "INSERT INTO users (identity_key, active_storage, created_at, updated_at) \
+     SELECT ?1, ?2, ?3, ?3 WHERE NOT EXISTS \
+       (SELECT 1 FROM sync_states s JOIN users u ON u.user_id = s.user_id \
+        WHERE u.identity_key <> ?1 AND (s.sync_map <> '{}' OR s.storage_name = 'sync'))";
+
 /// The `users` row as the entity.
 fn user_of(row: &sqlx::sqlite::SqliteRow) -> TableUser {
     TableUser {
@@ -55,22 +68,20 @@ impl StorageSqlx {
         Ok(row.as_ref().map(user_of))
     }
 
-    /// Insert a new user.
+    /// Insert a new user; `Error::SharedStore` in a store another has synced
+    /// with.
     pub async fn insert_user(&self, identity_key: &str, active_storage: &str) -> Result<TableUser> {
         let now = Utc::now();
 
-        let result = sqlx::query(
-            r#"
-            INSERT INTO users (identity_key, active_storage, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
-            "#,
-        )
-        .bind(identity_key)
-        .bind(active_storage)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *self.writer_conn().await?)
-        .await?;
+        let result = sqlx::query(INSERT_USER)
+            .bind(identity_key)
+            .bind(active_storage)
+            .bind(now)
+            .execute(&mut *self.writer_conn().await?)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::shared_store(&self.get_settings()));
+        }
 
         let user_id = result.last_insert_rowid();
 
@@ -145,12 +156,11 @@ impl StorageSqlx {
         }
     }
 
-    /// The user's row, made if absent; with `sole`, made only in a store no
-    /// other user is in, else `Error::SharedStore` and nothing written.
+    /// The user's row, made if absent; `Error::SharedStore`, nothing written,
+    /// where that would be a second user of a store another has synced with.
     pub(super) async fn find_or_insert_user_impl(
         &self,
         identity_key: &str,
-        sole: bool,
     ) -> Result<(TableUser, bool)> {
         // A user the store holds is answered from a reader.
         if let Some(user) = self.find_user(identity_key).await? {
@@ -164,20 +174,15 @@ impl StorageSqlx {
         let active_storage = self.get_settings().storage_identity_key;
         let now = Utc::now();
         let mut tx = self.write_tx().await?;
-        let inserted = sqlx::query(
-            r#"
-            INSERT INTO users (identity_key, active_storage, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(identity_key) DO NOTHING
-            "#,
-        )
-        .bind(identity_key)
-        .bind(&active_storage)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
+        let on_conflict = " ON CONFLICT(identity_key) DO NOTHING";
+        let insert = sqlx::AssertSqlSafe(format!("{INSERT_USER}{on_conflict}"));
+        let inserted = sqlx::query(insert)
+            .bind(identity_key)
+            .bind(&active_storage)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
             == 1;
         let row = sqlx::query(
             r#"
@@ -187,21 +192,12 @@ impl StorageSqlx {
             "#,
         )
         .bind(identity_key)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        let user = user_of(&row);
-        if inserted && sole {
-            // Asked on the insert's own write: no user comes between.
-            let others: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE user_id <> ?)")
-                    .bind(user.user_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if others {
-                tx.rollback().await?;
-                return Err(Error::shared_store(&self.get_settings()));
-            }
-        }
+        // Neither held nor made: another user has synced with this store.
+        let Some(user) = row.as_ref().map(user_of) else {
+            return Err(Error::shared_store(&self.get_settings()));
+        };
         if inserted {
             super::baskets::insert_default_basket_on(&mut tx, user.user_id, now).await?;
         }

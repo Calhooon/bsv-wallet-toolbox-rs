@@ -236,11 +236,12 @@ pub enum Error {
     #[error("Sync conflict: {0}")]
     SyncConflict(String),
 
-    /// A sync into a store that holds another user than the one synced: a
-    /// chunk refused whole, or a `WalletStorageManager` that would have made
-    /// its user there. Nothing is written. Such a store is an active store
-    /// only; a wallet leaves it by a sync out of it. A `StorageClient`
-    /// answers it for a server that refused with this text. The Display
+    /// A store that holds another user than the one it is asked to serve: a
+    /// chunk refused whole by a store of more than one user, or a new user by
+    /// a store another has synced with. Nothing is written. A store of
+    /// several users is an active store only; a wallet leaves it by a sync
+    /// out of it, and then uses the copy alone. A `StorageClient` answers it
+    /// for a server whose refusal holds this text. The Display
     /// begins exactly `Shared store: `; at the boundary it is
     /// `WalletRefusalClass::InvalidOperation`.
     #[error("{SHARED_STORE}{store}{SHARED_STORE_WAY_OUT}")]
@@ -284,11 +285,12 @@ pub enum Error {
 
 /// The words of [`Error::SharedStore`] about the store it names.
 const SHARED_STORE: &str = "Shared store: ";
-const SHARED_STORE_WAY_OUT: &str = " holds another user, so it takes no sync: \
-     sync out of it into a store of the wallet's own";
+const SHARED_STORE_WAY_OUT: &str = " holds another user, so this wallet cannot sync into it: \
+     use a store of the wallet's own. A wallet already in it leaves by a sync out of it, \
+     then opens the copy alone, not beside it";
 
 impl Error {
-    /// The refusal of a sync into the store of these settings.
+    /// The refusal of the store of these settings.
     #[cfg(feature = "sqlite")]
     pub(crate) fn shared_store(settings: &crate::storage::entities::TableSettings) -> Self {
         let (name, key) = (&settings.storage_name, &settings.storage_identity_key);

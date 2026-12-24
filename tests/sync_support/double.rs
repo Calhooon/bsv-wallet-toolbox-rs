@@ -359,10 +359,6 @@ impl WalletStorageWriter for Double {
 
 #[async_trait]
 impl WalletStorageSync for Double {
-    async fn find_or_insert_sole_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
-        self.user_read().await?;
-        self.inner.find_or_insert_sole_user(identity_key).await
-    }
     async fn find_or_insert_sync_state(
         &self,
         auth: &AuthId,

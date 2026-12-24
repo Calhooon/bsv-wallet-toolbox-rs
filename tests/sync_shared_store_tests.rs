@@ -1,7 +1,7 @@
 //! A store that holds more than one user takes no sync chunk: the chunk is
 //! refused whole, `Error::SharedStore`, and nothing is written. A store of
-//! one user syncs. What a shared store sends stays its reader's own. A
-//! manager that syncs never makes itself a store's second user, and a shared
+//! one user syncs. What a shared store sends stays its reader's own. A store
+//! a wallet has synced with takes no second user, whoever asks, and a shared
 //! store is left by a sync out of it.
 #![cfg(all(feature = "sqlite", feature = "remote"))]
 
@@ -152,20 +152,21 @@ async fn a_store_of_one_user_takes_its_chunk() {
     }
 }
 
-/// A second user who comes between two chunks of one sync ends it: the chunk
-/// after is refused, what the first one stored stands.
+/// No second user comes between two chunks of one sync: the store refuses the
+/// join, and the sync goes on.
 #[tokio::test]
-async fn a_second_user_between_two_chunks_ends_the_sync() {
+async fn no_second_user_comes_between_two_chunks() {
     let s = of_users(&[ALICE]).await;
     let first = s.process_sync_chunk(args_for(ALICE), chunk(ALICE)).await;
     assert_eq!(first.unwrap().inserts, 2);
-    s.find_or_insert_user(BOB).await.unwrap();
     let before = dump(&s).await;
+    let join = s.find_or_insert_user(BOB).await;
+    assert!(refuses(&join, DST), "{join:?}");
+    assert_eq!(dump(&s).await, before);
     let next = s
         .process_sync_chunk(args_for(ALICE), chunk_for(ALICE))
         .await;
-    assert!(matches!(next, Err(Error::SharedStore { .. })), "{next:?}");
-    assert_eq!(dump(&s).await, before);
+    assert!(next.unwrap().done);
 }
 
 /// The users are counted inside the chunk's own write: a second user whose
@@ -311,28 +312,53 @@ fn refuses<T>(answer: &Result<T, Error>, key: &str) -> bool {
     matches!(answer, Err(e @ Error::SharedStore { .. }) if e.to_string().contains(key))
 }
 
-/// A manager that syncs, pointed at a store another wallet alone uses, is
-/// refused by that store's name wherever it would add its user there: at its
-/// open, at an add, at a switch, at a sync to it, over the store and over a
-/// client of its server. No row of any table of the store moves, and the
-/// other wallet still backs up to it.
+/// The store another wallet, Bob's, has backed up to, and that wallet.
+async fn synced_by_bob() -> (Arc<StorageSqlx>, WalletStorageManager) {
+    let (theirs, bobs) = (store(DST).await, store(THIRD).await);
+    let manager = WalletStorageManager::new(BOB.into(), Some(bobs), None);
+    manager.sync_to_writer(BOB, theirs.clone()).await.unwrap();
+    (theirs, manager)
+}
+
+/// The store itself, or a client of its server.
+async fn over(
+    road: &str,
+    s: &Arc<StorageSqlx>,
+) -> (Arc<dyn MonitorStorage>, Option<mockito::ServerGuard>) {
+    if road == "store" {
+        return (s.clone(), None);
+    }
+    let (client, server) = client(s).await;
+    (Arc::new(client), Some(server))
+}
+
+/// A store another wallet has synced with refuses a new user in its own
+/// write, whichever call asks: the call that makes a user, and a manager's
+/// open, add, switch and sync to it, over the store and over a client of its
+/// server. No row of any table of the store moves, and the other wallet still
+/// backs up to it.
 #[tokio::test]
-async fn a_manager_that_syncs_never_becomes_a_stores_second_user() {
+async fn a_store_a_wallet_syncs_with_takes_no_second_user() {
     let mut wrong = Vec::new();
     for road in ["store", "client"] {
-        for door in ["open", "open as active", "add", "switch", "sync to it"] {
-            let (mine, theirs) = (store(SRC).await, of_users(&[BOB]).await);
-            let (target, _server): (Arc<dyn MonitorStorage>, _) = if road == "store" {
-                (theirs.clone(), None)
-            } else {
-                let (client, server) = client(&theirs).await;
-                (Arc::new(client), Some(server))
-            };
+        for door in [
+            "the call",
+            "open alone",
+            "open",
+            "open as active",
+            "add",
+            "switch",
+            "sync to it",
+        ] {
+            let (mine, (theirs, bob)) = (store(SRC).await, synced_by_bob().await);
+            let (target, _server) = over(road, &theirs).await;
             let before = dump(&theirs).await;
             let over = |active: Arc<dyn MonitorStorage>, backups| {
                 WalletStorageManager::new(ALICE.into(), Some(active), backups)
             };
             let answer = match door {
+                "the call" => target.find_or_insert_user(ALICE).await.map(drop),
+                "open alone" => over(target, None).make_available().await.map(drop),
                 "open" => {
                     let manager = over(mine.clone(), Some(vec![target]));
                     manager.make_available().await.map(drop)
@@ -370,10 +396,7 @@ async fn a_manager_that_syncs_never_becomes_a_stores_second_user() {
             if !refuses(&answer, DST) || moved {
                 wrong.push(format!("{road} {door}: {answer:?}, moved {moved}"));
             }
-
-            let bobs = store(THIRD).await;
-            let manager = WalletStorageManager::new(BOB.into(), Some(bobs), None);
-            let backed_up = manager.sync_to_writer(BOB, theirs.clone()).await;
+            let backed_up = bob.sync_to_writer(BOB, theirs.clone()).await;
             if backed_up.is_err() {
                 wrong.push(format!("{road} {door}: then the other's {backed_up:?}"));
             }
@@ -382,46 +405,115 @@ async fn a_manager_that_syncs_never_becomes_a_stores_second_user() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A manager that syncs still makes its user in a store no one uses, on both
-/// roads, and one of a single store in any store.
+/// What says that a user has synced with the store: the sync state a chunk
+/// leaves, this version's with its map, an earlier version's under the name
+/// `sync` with none. A state a caller asks for with no chunk after it does
+/// not close the store to others.
+#[tokio::test]
+async fn a_chunk_taken_closes_the_store_to_a_new_user() {
+    for (left, closed) in [
+        ("nothing", false),
+        ("a state asked for", false),
+        ("a chunk", true),
+        ("a chunk after a state asked for", true),
+        ("an earlier version's chunk", true),
+    ] {
+        let s = of_users(&[BOB]).await;
+        let bob = s.find_user(BOB).await.unwrap().unwrap().user_id;
+        let auth = AuthId::with_user_id(BOB, bob);
+        if left.ends_with("asked for") {
+            let state = s.find_or_insert_sync_state(&auth, SRC, "a store's name");
+            assert!(state.await.unwrap().1);
+        }
+        if left.starts_with("a chunk") {
+            let taken = s.process_sync_chunk(args_for(BOB), chunk_for(BOB)).await;
+            taken.unwrap();
+        }
+        if left.starts_with("an earlier") {
+            let state = "INSERT INTO sync_states (user_id, storage_identity_key, storage_name, status, init, ref_num, sync_map, created_at, updated_at) \
+                 VALUES (?, ?, 'sync', 'unknown', 0, 'r', '{}', datetime('now'), datetime('now'))";
+            let state = ::sqlx::query(state).bind(bob).bind(SRC);
+            state.execute(s.writer()).await.unwrap();
+        }
+        let before = dump(&s).await;
+        let join = s.find_or_insert_user(ALICE).await;
+        let insert = s.insert_user(THIRD_USER, DST).await;
+        assert_eq!(refuses(&join, DST), closed, "{left}: {join:?}");
+        assert_eq!(refuses(&insert, DST), closed, "{left}: {insert:?}");
+        assert_eq!(join.is_err(), closed, "{left}: {join:?}");
+        assert_eq!(dump(&s).await == before, closed, "{left}");
+        // A user the store holds is answered as before.
+        assert!(!s.find_or_insert_user(BOB).await.unwrap().1, "{left}");
+    }
+}
+
+/// A manager makes its user in a store no wallet has synced with, on both
+/// roads: an empty one, and one another wallet uses. The store of two users
+/// then takes no chunk.
 #[tokio::test]
 async fn a_manager_still_makes_its_user() {
     for road in ["store", "client"] {
-        let (mine, fresh) = (store(SRC).await, store(DST).await);
-        let (target, _server): (Arc<dyn MonitorStorage>, _) = if road == "store" {
-            (fresh.clone(), None)
-        } else {
-            let (client, server) = client(&fresh).await;
-            (Arc::new(client), Some(server))
-        };
-        let manager = WalletStorageManager::new(ALICE.into(), Some(mine), Some(vec![target]));
-        manager.make_available().await.unwrap();
-        assert!(fresh.find_user(ALICE).await.unwrap().is_some(), "{road}");
-        let states = count(&fresh, "SELECT COUNT(*) FROM sync_states").await;
-        assert_eq!(states, 0, "{road}");
+        for held in [&[][..], &[BOB]] {
+            let (mine, theirs) = (store(SRC).await, of_users(held).await);
+            let (target, _server) = over(road, &theirs).await;
+            let manager = WalletStorageManager::new(ALICE.into(), Some(mine), Some(vec![target]));
+            manager.make_available().await.unwrap();
+            let made = theirs.find_user(ALICE).await.unwrap().is_some();
+            assert!(made, "{road} {held:?}");
+            let backed_up = manager.sync_to_writer(ALICE, theirs.clone()).await;
+            let shared = !held.is_empty();
+            assert_eq!(refuses(&backed_up, DST), shared, "{road} {backed_up:?}");
+            assert_eq!(backed_up.is_err(), shared, "{road} {backed_up:?}");
+        }
     }
-    let shared = of_users(&[BOB]).await;
-    let manager = WalletStorageManager::new(ALICE.into(), Some(shared.clone()), None);
-    manager.make_available().await.unwrap();
-    assert!(shared.find_user(ALICE).await.unwrap().is_some());
 }
 
-/// Two wallets that sync, at an empty store at once: one makes its user, the
-/// other is refused.
+/// Two wallets that join one empty store at once are both made: neither has
+/// synced with it. The sync of each is then refused by name, and each keeps
+/// every row of its own store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn of_two_syncing_wallets_at_once_one_has_the_store() {
+async fn two_wallets_at_once_in_an_empty_store_are_each_refused_a_sync() {
+    for road in ["store", "client"] {
+        for _ in 0..5 {
+            let s = store(DST).await;
+            let mut joins = Vec::new();
+            for who in [ALICE, BOB] {
+                let (target, server) = over(road, &s).await;
+                let join = tokio::spawn({
+                    let target = target.clone();
+                    async move { target.find_or_insert_user(who).await }
+                });
+                joins.push((who, target, server, join));
+            }
+            for (who, target, _server, join) in joins {
+                assert!(join.await.unwrap().unwrap().1, "{road} {who}");
+                let mine = store(THIRD).await;
+                let user = mine.find_or_insert_user(who).await.unwrap().0.user_id;
+                seed_all(&mine, user, 'a', true, true).await;
+                let manager = WalletStorageManager::new(who.into(), Some(mine.clone()), None);
+                manager.make_available().await.unwrap();
+                let (own, shared) = (dump(&mine).await, dump(&s).await);
+                let answer = manager.sync_to_writer(who, target).await;
+                assert!(refuses(&answer, DST), "{road} {who}: {answer:?}");
+                assert_eq!(dump(&mine).await, own, "{road} {who}");
+                assert_eq!(dump(&s).await, shared, "{road} {who}");
+            }
+        }
+    }
+}
+
+/// A join and the other wallet's chunk at once: one of the two is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_beside_a_chunk_leaves_one_of_them() {
     for _ in 0..40 {
-        let s = store(DST).await;
-        let ask = |who: &'static str| {
-            let s = s.clone();
-            tokio::spawn(async move { s.find_or_insert_sole_user(who).await })
-        };
-        let (alice, bob) = (ask(ALICE), ask(BOB));
-        let (alice, bob) = (alice.await.unwrap(), bob.await.unwrap());
-        assert!(alice.is_ok() != bob.is_ok(), "{alice:?} {bob:?}");
-        assert!(refuses(&alice.and(bob), DST));
-        assert_eq!(count(&s, "SELECT COUNT(*) FROM users").await, 1);
-        assert_eq!(count(&s, "SELECT COUNT(*) FROM output_baskets").await, 1);
+        let s = of_users(&[BOB]).await;
+        let (at, to) = (s.clone(), s.clone());
+        let chunk =
+            tokio::spawn(async move { at.process_sync_chunk(args_for(BOB), chunk(BOB)).await });
+        let join = tokio::spawn(async move { to.find_or_insert_user(ALICE).await });
+        let (chunk, join) = (chunk.await.unwrap(), join.await.unwrap());
+        assert!(chunk.is_ok() != join.is_ok(), "{chunk:?} {join:?}");
+        assert!(refuses(&chunk.map(drop).and(join.map(drop)), DST));
     }
 }
 
@@ -499,7 +591,7 @@ async fn a_shared_store_is_left_by_a_sync_out_of_it() {
     let refused = manager.update_backups().await;
     assert!(refuses(&refused, DST), "{refused:?}");
     let text = refused.unwrap_err().to_string();
-    let way_out = "sync out of it into a store of the wallet's own";
+    let way_out = "leaves by a sync out of it, then opens the copy alone, not beside it";
     assert!(text.contains(way_out), "{text}");
     assert_eq!(sent(&shared, BOB).await, bobs);
 
