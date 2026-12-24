@@ -91,8 +91,8 @@ async fn what_a_transaction_spends() {
     record_inputs_on(&mut c, &txid.to_uppercase(), &raw)
         .await
         .unwrap();
-    // The bytes, in each place the store holds a transaction's: the "no" is
-    // read from its inputs, the "yes" needs none.
+    // The bytes, in each place the store holds a transaction's, answer both
+    // ways; without them a recorded coin is a yes and no other is known.
     let upper = txid.to_uppercase();
     let bytes = hex::encode(&raw);
     let id = action(&mut c, "held").await;
@@ -128,16 +128,26 @@ async fn what_a_transaction_spends() {
         assert_eq!(spends(&mut c, &txid, &parent, 7).await.unwrap(), Yes);
         assert_eq!(spends(&mut c, &txid, &parent, 1).await.unwrap(), Unknown);
     }
-    // Bytes held and nothing recorded of them, as an earlier version leaves.
-    run(&mut c, "DELETE FROM tx_inputs").await;
+    // Bytes held and none of their inputs recorded, as an earlier version
+    // leaves, or only a part of them: the bytes answer all the same.
     run(
         &mut c,
         &format!("UPDATE transactions SET raw_tx = x'{bytes}'"),
     )
     .await;
-    for vout in [0, 1] {
-        assert_eq!(spends(&mut c, &txid, &parent, vout).await.unwrap(), Unknown);
+    for recorded in ["vin = 0", "vin IS NULL"] {
+        run(
+            &mut c,
+            &format!("DELETE FROM tx_inputs WHERE NOT ({recorded})"),
+        )
+        .await;
+        for (vout, answer) in [(0, Yes), (7, Yes), (1, No)] {
+            assert_eq!(spends(&mut c, &txid, &parent, vout).await.unwrap(), answer);
+        }
     }
+    // Bytes held under the txid that are not its own answer nothing.
+    run(&mut c, "UPDATE transactions SET raw_tx = x'00'").await;
+    assert_eq!(spends(&mut c, &txid, &parent, 0).await.unwrap(), Unknown);
     record_inputs_on(&mut c, &txid, &raw).await.unwrap();
     let vins: Vec<i64> =
         sqlx::query_scalar("SELECT vin FROM tx_inputs WHERE txid = ? ORDER BY source_vout")
@@ -146,19 +156,40 @@ async fn what_a_transaction_spends() {
             .await
             .unwrap();
     assert_eq!(vins, [0, 1]);
-    // Any one of them missing, none of the rest is a "no", and nor is it.
-    for missing in vins {
-        run(
-            &mut c,
-            &format!("DELETE FROM tx_inputs WHERE vin = {missing}"),
-        )
-        .await;
-        let gone = [0, 7][missing as usize];
-        for vout in [gone, 1] {
-            assert_eq!(spends(&mut c, &txid, &parent, vout).await.unwrap(), Unknown);
+}
+
+/// A write that stores a transaction and its inputs commits while its coin is
+/// asked of on another connection: "not known" before it, "yes" after, and at
+/// no moment a "no".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_beside_the_read_never_makes_a_no() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet.db");
+    let storage = StorageSqlx::open(path.to_str().unwrap()).await.unwrap();
+    storage.migrate("reads", KEY).await.unwrap();
+    for i in 0..200u8 {
+        let parent = format!("{i:02x}").repeat(32);
+        let (raw, txid) = spending(&parent);
+        let (writer, named) = (storage.clone(), txid.clone());
+        let write = tokio::spawn(async move {
+            let mut write = writer.write_tx().await.unwrap();
+            sqlx::query("INSERT INTO proven_tx_reqs (txid, raw_tx) VALUES (?, ?)")
+                .bind(&named)
+                .bind(&raw)
+                .execute(&mut *write)
+                .await
+                .unwrap();
+            record_inputs_on(&mut write, &named, &raw).await.unwrap();
+            write.commit().await.unwrap();
+        });
+        let mut c = storage.pool().acquire().await.unwrap();
+        loop {
+            match spends(&mut c, &txid, &parent, 7).await.unwrap() {
+                Yes => break,
+                answer => assert_eq!(answer, Unknown, "transaction {i}"),
+            }
         }
-        record_inputs_on(&mut c, &txid, &raw).await.unwrap();
-        assert_eq!(spends(&mut c, &txid, &parent, 1).await.unwrap(), No);
+        write.await.unwrap();
     }
 }
 
@@ -482,7 +513,8 @@ async fn a_proof_stored_over_a_checked_one_leaves_its_yes() {
 /// and an earlier release then opened and drove through its own wallet: it
 /// kept one action, aborted one and posted two, the second of them with ours
 /// beside it, and aborted our other. Every record of an action of its own
-/// reads unknown, and so does what was done with the bytes of ours.
+/// reads unknown but what it spends, which its bytes say, and so does what was
+/// done with the bytes of ours.
 /// The files hold no row of `action_records`, as this version writes none for
 /// a `noSend` action, and were rebuilt at the 512-byte page for their size.
 #[tokio::test]
@@ -523,10 +555,12 @@ async fn what_an_earlier_release_wrote_reads_unknown() {
                 assert_eq!(read, Unknown, "{release} {fact:?}");
             }
             let tx = bsv_rs::transaction::Transaction::from_binary(raw).unwrap();
-            for (source, vout) in super::competitor_proof::inputs_of(&tx) {
-                for vout in [vout, vout + 1] {
+            let inputs = super::competitor_proof::inputs_of(&tx);
+            assert!(!inputs.is_empty(), "{release}");
+            for (source, vout) in inputs {
+                for (vout, answer) in [(vout, Yes), (u32::MAX, No)] {
                     let read = spends(&mut c, txid, &source, vout).await.unwrap();
-                    assert_eq!(read, Unknown, "{release}");
+                    assert_eq!(read, answer, "{release}");
                 }
                 assert_eq!(
                     related(&mut c, *id, &source, "replaces").await.unwrap(),
