@@ -172,6 +172,7 @@ pub(crate) async fn shown_mined_txid_on(conn: &mut SqliteConnection, txid: &str)
 struct Input {
     output_id: i64,
     outpoint: Outpoint,
+    spendable: bool,
     spent_by: Option<i64>,
     /// The spender the row names, not ended.
     held: bool,
@@ -183,7 +184,7 @@ struct Input {
 /// The coins of `user_id` at the outpoints `?1`, each found by its maker's
 /// txid (`idx_transactions_txid`, then the outputs' own key).
 const INPUTS_SQL: &str = "\
-    SELECT c.key AS at, o.output_id, o.spent_by, COALESCE(by.status <> 'failed', 0) AS held, \
+    SELECT c.key AS at, o.output_id, o.spendable, o.spent_by, COALESCE(by.status <> 'failed', 0) AS held, \
            maker.transaction_id AS maker, maker.txid AS maker_txid, maker.status AS maker_status \
     FROM json_each(?1) c \
     CROSS JOIN transactions maker ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) \
@@ -214,6 +215,7 @@ async fn inputs_on(
         inputs[of[at]].push(Input {
             output_id: row.get("output_id"),
             outpoint: outpoints[at].clone(),
+            spendable: row.get("spendable"),
             spent_by: row.get("spent_by"),
             held: row.get("held"),
             maker: row.get("maker"),
@@ -418,8 +420,14 @@ async fn show_parents_on(
             continue;
         };
         ask_for_proof_on(conn, &txid, now).await?;
-        super::abort_recovery::remark_inputs_spent_on(conn, &txid, &[], now).await?;
-        let parents = inputs_on(conn, user_id, &[tx]).await?.remove(0);
+        let tx = [tx];
+        let mut parents = inputs_on(conn, user_id, &tx).await?.remove(0);
+        // One not ended holds its coins as a rule, and to mark them passes
+        // over every coin of the store: asked for only where one is not held.
+        if parents.iter().any(|i| i.spendable || i.spent_by.is_none()) {
+            super::abort_recovery::remark_inputs_spent_on(conn, &txid, &[], now).await?;
+            parents = inputs_on(conn, user_id, &tx).await?.remove(0);
+        }
         let spending: Vec<(i64, &Input)> = parents.iter().map(|i| (input.maker, i)).collect();
         record_inputs_of(conn, spends, user_id, &spending, now).await?;
         tracing::warn!(

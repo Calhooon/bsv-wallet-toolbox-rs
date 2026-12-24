@@ -114,12 +114,21 @@ async fn provable_root_on(
 /// Is the stored proof `merkle_path` for `txid` a checked one? A path whose
 /// root cannot be computed is never checked, and neither is the proof row
 /// of a 64-byte transaction, whatever record stands ([`provable_root_on`]).
+/// `row_raw`: the bytes of the proof row, where the caller read them with
+/// it; those that hash to the txid are not read again.
 pub(crate) async fn stored_proof_checked_on(
     conn: &mut SqliteConnection,
     txid: &str,
     merkle_path: &MerklePath,
+    row_raw: Option<&[u8]>,
 ) -> Result<bool> {
-    let Some(root) = provable_root_on(&mut *conn, txid, merkle_path, None).await? else {
+    let root = match row_raw.filter(|raw| crate::proof_leaf::hashes_to(raw, txid)) {
+        Some(raw) => crate::proof_leaf::path_can_prove(raw)
+            .then(|| crate::txid_text::root_text(merkle_path, txid))
+            .flatten(),
+        None => provable_root_on(&mut *conn, txid, merkle_path, None).await?,
+    };
+    let Some(root) = root else {
         return Ok(false);
     };
     root_checked_on(conn, txid, merkle_path.block_height, &root).await
@@ -189,7 +198,7 @@ pub(crate) async fn check_unchecked_stored_proof_on(
     merkle_path: &MerklePath,
     held_raw: Option<&[u8]>,
 ) -> Result<ReadCheck> {
-    if stored_proof_checked_on(&mut *conn, txid, merkle_path).await? {
+    if stored_proof_checked_on(&mut *conn, txid, merkle_path, None).await? {
         return Ok(ReadCheck::AlreadyChecked);
     }
     let Some(root) = provable_root_on(&mut *conn, txid, merkle_path, held_raw).await? else {

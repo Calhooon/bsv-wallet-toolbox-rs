@@ -13,7 +13,7 @@
 //! index, and from the bytes of every row past the marks: right whatever the
 //! marks say, and quick once they have reached the end.
 //!
-//! THE CATCH-UP moves them: the Monitor's proof pass, in batches with the
+//! THE CATCH-UP moves them: beside the Monitor's proof pass, in batches with the
 //! writer let go between two ([`StorageSqlx::catch_up_inputs`]), and a write
 //! that asks a question and finds more than a [`HANDFUL`] of rows past them
 //! and no more than [`FEW`].
@@ -353,6 +353,61 @@ const SPENDERS_OF_SQL: &str = "\
     SELECT t.transaction_id FROM named \
       CROSS JOIN transactions t ON t.txid IN (named.txid, upper(named.txid)) \
     UNION SELECT spent_by FROM outputs WHERE txid IN (?1, upper(?1)) AND spent_by IS NOT NULL";
+
+/// Whether anything is to be looked into at the coins `?1` ([`coins_of`])
+/// that the transaction `?2` (lower case) spends: another transaction the
+/// index names at one, bytes past the marks that hold the txid of one, a
+/// maker not `completed`, or a row that names another spender. An expression
+/// of SQL. A yes may be more than there is; a no is the whole truth of these
+/// coins, whatever the marks say. The `+`: see [`line_sql`].
+pub(crate) fn touched() -> String {
+    // The last row of another first: with none past the mark no row is looked at, also
+    // where a host's old statistics call the table small and it is passed
+    // over whole.
+    let past = HOLDERS.iter().map(|(table, id)| {
+        let mark = format!(
+            "COALESCE((SELECT value FROM monitor_state WHERE key = '{}'), 0)",
+            mark(table)
+        );
+        format!(
+            " OR ((SELECT MAX({id}) FROM {table} WHERE lower(txid) <> +?2) > {mark} \
+               AND EXISTS (SELECT 1 FROM {table} p CROSS JOIN json_each(?1) c \
+                 WHERE p.{id} > {mark} \
+                   AND lower(p.txid) <> +?2 AND instr(p.raw_tx, unhex(c.value ->> 2)) > 0))"
+        )
+    });
+    format!(
+        "(EXISTS (SELECT 1 FROM json_each(?1) c \
+           CROSS JOIN transactions maker \
+             ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) \
+           CROSS JOIN outputs o \
+             ON o.transaction_id = maker.transaction_id AND o.vout = c.value ->> 1 \
+           LEFT JOIN transactions by ON by.transaction_id = o.spent_by \
+           WHERE +maker.status <> 'completed' \
+              OR (o.spent_by IS NOT NULL AND lower(by.txid) IS NOT +?2)) \
+         OR EXISTS (SELECT 1 FROM json_each(?1) c \
+           CROSS JOIN tx_inputs i \
+             ON i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
+           CROSS JOIN transactions t ON t.txid IN (i.txid, upper(i.txid)) \
+           WHERE i.vin IS NOT NULL AND i.txid <> +?2){})",
+        past.collect::<String>()
+    )
+}
+
+/// The coins `tx` spends, for [`touched`]: `[txid, vout, the txid as bytes
+/// have it]` each. `None` where one names no source.
+pub(crate) fn coins_of(tx: &bsv_rs::transaction::Transaction) -> Result<Option<String>> {
+    let mut coins = Vec::new();
+    for coin in super::competitor_proof::inputs_of(tx) {
+        let Some(bytes) = super::competitor_proof::outpoint_bytes(&coin) else {
+            return Ok(None);
+        };
+        coins.push((coin.0, coin.1, hex::encode(&bytes[..32])));
+    }
+    Ok((coins.len() == tx.inputs().len())
+        .then(|| serde_json::to_string(&coins))
+        .transpose()?)
+}
 
 impl Spends {
     /// For a question asked in a write: a handful of rows past the marks is

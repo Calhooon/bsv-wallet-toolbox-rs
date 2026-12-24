@@ -37,7 +37,13 @@ pub(crate) async fn assert_sought(s: &StorageSqlx, sql: &str) {
 #[tokio::test]
 async fn every_question_seeks_its_rows_by_key() {
     let s = storage().await;
-    for sql in [AT_COINS_SQL, NAMED_SQL, SPENDERS_OF_SQL, &line_sql()] {
+    for sql in [
+        AT_COINS_SQL,
+        NAMED_SQL,
+        SPENDERS_OF_SQL,
+        &line_sql(),
+        &format!("SELECT {}", touched()),
+    ] {
         assert_sought(&s, sql).await;
     }
     // Whatever statistics a host has made, the coins of a transaction are
@@ -275,5 +281,82 @@ async fn a_write_reads_a_few_rows_in_and_leaves_a_handful_and_many() {
         assert_eq!(found[0][0].transaction_id, ids[last as usize]);
         super::super::storage_sqlx::commit(w).await.unwrap();
         assert_eq!(indexed(&s).await > 0, read);
+    }
+}
+
+/// The one read a completion makes says "nothing" of an ordinary payment's
+/// coin alone, whether the index is whole or not: never beside a coin that
+/// another transaction, a maker with no proof or an action not signed
+/// touches.
+#[tokio::test]
+async fn a_coin_anything_else_touches_is_never_called_untouched() {
+    for whole in [false, true] {
+        for (case, expected) in [
+            ("ordinary", false),
+            ("another spender", true),
+            ("another spender, ended", true),
+            ("maker unproven", true),
+            ("maker ended", true),
+            ("row held by an unsigned one", true),
+        ] {
+            let s = storage().await;
+            let (user, _) = seed_user(&s).await;
+            let (maker, maker_raw) = spending(&[(&COIN.repeat(32), 0)], 1);
+            let (payment, raw) = spending(&[(&maker, 0)], 2);
+            let (rival, rival_raw) = spending(&[(&"cd".repeat(32), 3), (&maker, 0)], 3);
+            let maker_word = match case {
+                "maker unproven" => "unproven",
+                "maker ended" => "failed",
+                _ => "completed",
+            };
+            let row = |txid, status, raw| Before { txid, status, raw };
+            let rival_word = if case.ends_with("ended") {
+                "failed"
+            } else {
+                "unproven"
+            };
+            let mut rows = vec![
+                row(maker.as_str(), maker_word, Some(maker_raw.as_slice())),
+                row(&payment, "unproven", Some(&raw)),
+            ];
+            match case {
+                "another spender" | "another spender, ended" => {
+                    rows.push(row(&rival, rival_word, Some(&rival_raw)));
+                }
+                "row held by an unsigned one" => rows.push(row("unsigned", "unsigned", None)),
+                _ => {}
+            }
+            let ids = write_as_before(&s, user, &rows).await;
+            let holder = match case {
+                "row held by an unsigned one" => ids[2],
+                _ => ids[1],
+            };
+            sqlx::query(
+                "INSERT INTO outputs (user_id, transaction_id, spendable, change, vout, satoshis, \
+                   provided_by, purpose, type, txid, spent_by, created_at, updated_at) \
+                 VALUES (?, ?, 0, 1, 0, 100, 'storage', 'change', 'P2PKH', ?, ?, '2026-01-01', \
+                   '2026-01-01')",
+            )
+            .bind(user)
+            .bind(ids[0])
+            .bind(&maker)
+            .bind(holder)
+            .execute(s.writer())
+            .await
+            .unwrap();
+            if whole {
+                s.catch_up_inputs().await.unwrap();
+            }
+            let tx = Transaction::from_binary(&raw).unwrap();
+            let mut conn = s.pool().acquire().await.unwrap();
+            let answer: bool =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {}", touched())))
+                    .bind(coins_of(&tx).unwrap())
+                    .bind(&payment)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+            assert_eq!(answer, expected, "{case}, index whole: {whole}");
+        }
     }
 }
