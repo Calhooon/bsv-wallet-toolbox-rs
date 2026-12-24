@@ -9,11 +9,10 @@ use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_C
 const ALLOW_RECEIVED: bool = false;
 
 impl StorageSqlx {
-    /// The condition that leaves out the change of `user_id` withheld now
-    /// (`contested_change`), over `outputs o`; empty where none is.
-    pub(super) async fn withheld_change_clause(&self, user_id: i64) -> Result<String> {
+    /// The change of `user_id` withheld now (`contested_change`).
+    pub(super) async fn withheld_change_of(&self, user_id: i64) -> Result<Vec<i64>> {
         let mut conn = self.pool().acquire().await?;
-        Ok(leaving_out(&withheld_change_on(&mut conn, user_id).await?))
+        withheld_change_on(&mut conn, user_id).await
     }
 
     /// Find a spendable change output suitable for use as input.
@@ -54,7 +53,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
-        let not_withheld = self.withheld_change_clause(user_id).await?;
+        let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?);
         let base_query = format!(
             r#"
             SELECT o.output_id, o.satoshis, o.vout, o.txid, o.locking_script
@@ -175,7 +174,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
-        let not_withheld = self.withheld_change_clause(user_id).await?;
+        let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?);
         let count: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*)
