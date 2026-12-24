@@ -385,13 +385,13 @@ async fn an_answer_past_the_script_memory_budget_is_refused() {
     );
 }
 
-/// Where the 16 MiB differs from the reference's (#972): `bsv-rs` counts 32
-/// bytes for each stack element and each opcode beside the elements' bytes,
-/// the reference the elements' bytes alone. So this valid spend, one element
-/// of 100 bytes copied 100,000 times (10 MB of elements), is accepted there
-/// and refuses the answer here; at 80,000 copies the answer is kept.
+/// What the 16 MiB counts (#972): `bsv-rs` counts 32 bytes for each stack
+/// element and each opcode beside the elements' bytes; the reference's figure
+/// of the same name is counted differently. This valid spend, one element of
+/// 100 bytes copied 100,000 times (10 MB of elements), refuses the answer; at
+/// 80,000 copies the answer is kept.
 #[tokio::test]
-async fn many_small_elements_pass_the_budget_before_the_references_count_does() {
+async fn many_small_elements_reach_the_budget_by_their_count_too() {
     for (copies, kept) in [(80_000usize, true), (100_000, false)] {
         let lock = format!("{}{}", "76".repeat(copies), "6d".repeat(copies / 2));
         let parent = transaction(LockingScript::from_hex(&lock).unwrap());
