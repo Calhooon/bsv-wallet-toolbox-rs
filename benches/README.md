@@ -97,3 +97,39 @@ python3 benches/a8_census_profile.py DIR/create-10-r1.json.gz DIR/create-10-r1.o
 whose leaf is a blocking kernel wait, and counts self time per native symbol.
 The fixture's proofs sit at height 900,000, past mainnet Genesis, so the door
 judges every spend.
+
+## What a large bundle holds in memory
+
+`bundle_memory.rs` (#908) is a measurement, not a gate. It builds a valid
+AtomicBEEF of about the size asked, hands it to a door over a new store in a
+file, and prints a table. The shapes: `large` (one transaction with a large
+data output, its parent proven), `deep` (a chain of small unproven
+transactions that ends in the payment) and `wide` (a payment of many inputs,
+each of its own proven transaction, one a block). Nothing leaves the process
+but the storage client's calls to a loopback server; the post meets
+`MockWalletServices`, so what a real broadcaster's body holds is not measured.
+
+```sh
+export CARGO_TARGET_DIR="$HOME/bsv/targets/bundle-memory"
+export CARGO_PROFILE_BENCH_DEBUG=line-tables-only   # file and line for BUNDLE_WHERE
+BUNDLE_MB=1,10,30 cargo bench --bench bundle_memory --features sqlite,remote
+```
+
+| Variable | Default | What it chooses |
+| --- | --- | --- |
+| `BUNDLE_MB` | `10` | The sizes, in millions of bytes |
+| `BUNDLE_SHAPES` | `large,deep,wide` | The shapes |
+| `BUNDLE_CALLS` | `payment,insertion,create,parse,sync` | The calls: `internalizeAction` with either protocol, `createAction` with the bundle as `inputBEEF` (deferred, not signed), `Beef::from_binary` alone, and a sync's chunk that carries the bundle, at the store and at the storage client |
+| `BUNDLE_RUNS` | `9` | Runs of each; the middle one is printed, column by column |
+| `BUNDLE_WHERE` | unset | Set, each door's call is run once more and the code that held the bytes at the peak is listed |
+
+`Peak heap` is the most bytes live at once in Rust's allocator, from all
+threads, above what was live just before the call: the caller's own copy of
+the bundle is live before it and is not in the figure. `Kept after` is what the
+call left live above the same mark, so a call that drops its caller's bytes
+reads below zero. SQLite asks C's allocator and is counted beside it, by its
+own counter; the two peaks need not fall together. `File growth` is the
+store's file with its log folded in, free pages included. The peaks repeat from
+run to run; the times are the host's. The storage client reads 16 MiB of one
+answer, and a bundle's bytes travel as JSON numbers: a chunk with a bundle past
+about 4 MB is refused there, and the table says so under its row.
