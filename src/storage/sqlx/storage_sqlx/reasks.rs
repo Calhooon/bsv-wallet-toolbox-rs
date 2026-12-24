@@ -87,19 +87,6 @@ struct Reasks {
     in_block: bool,
 }
 
-impl Reasks {
-    fn read(history: &str) -> Self {
-        // Most requests have none: no parse for them.
-        if !history.contains(REASKS_KEY) {
-            return Self::default();
-        }
-        history_object(history)
-            .remove(REASKS_KEY)
-            .and_then(|kept| serde_json::from_value(kept).ok())
-            .unwrap_or_default()
-    }
-}
-
 /// The last take of a payment that waits for its proof. `broadcast_seen`
 /// cannot say it: its row for a broadcaster outlives a later take by
 /// another, and a status read writes the same `seen` there as a push.
@@ -113,15 +100,6 @@ struct LastTake {
 }
 
 impl LastTake {
-    fn read(history: &str) -> Option<Self> {
-        if !history.contains(LAST_TAKE_KEY) {
-            return None;
-        }
-        history_object(history)
-            .remove(LAST_TAKE_KEY)
-            .and_then(|kept| serde_json::from_value(kept).ok())
-    }
-
     /// `kept` after the words of one take: broadcasters that accepted the
     /// payment, or one's push that it is seen. A push with no take on record
     /// is the take. `None` where nothing changes: a status source's word, a
@@ -153,6 +131,44 @@ impl LastTake {
     }
 }
 
+/// What a request's history holds of both, read in one parse.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Kept {
+    reasks: Reasks,
+    last_take: Option<LastTake>,
+    /// The rest is parsed as [`history_object`] parses it, so both ways of
+    /// [`Self::read`] take the same text for a JSON object.
+    #[serde(flatten)]
+    _rest: HashMap<String, serde_json::Value>,
+}
+
+impl Kept {
+    fn read(history: &str) -> Self {
+        // Most requests have neither: no parse for them.
+        if !history.contains(REASKS_KEY) && !history.contains(LAST_TAKE_KEY) {
+            return Self::default();
+        }
+        // Straight into their types; where one of the two is not in its
+        // form, each is read by itself and the other stands.
+        serde_json::from_str(history).unwrap_or_else(|_| {
+            let mut object = history_object(history);
+            Self {
+                reasks: read_key(&mut object, REASKS_KEY).unwrap_or_default(),
+                last_take: read_key(&mut object, LAST_TAKE_KEY),
+                ..Self::default()
+            }
+        })
+    }
+}
+
+fn read_key<T: serde::de::DeserializeOwned>(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<T> {
+    serde_json::from_value(object.remove(key)?).ok()
+}
+
 /// Write down what the words of one take, `(provider, word)` each, say of
 /// the last take of `txid`, on the write that records them. The new blocks
 /// are counted again from a broadcaster's acceptance. Only a request that
@@ -172,10 +188,11 @@ pub(in crate::storage::sqlx) async fn record_last_take_on(
     let Some(history) = history else {
         return Ok(());
     };
-    let Some(take) = LastTake::after(LastTake::read(&history).as_ref(), words) else {
+    let kept = Kept::read(&history);
+    let Some(take) = LastTake::after(kept.last_take.as_ref(), words) else {
         return Ok(());
     };
-    if take.pushed_by.is_none() && Reasks::read(&history).from.is_some() {
+    if take.pushed_by.is_none() && kept.reasks.from.is_some() {
         patch_reasks_on(conn, txid, &serde_json::json!({ "from": null })).await?;
     }
     // Replaced whole: `by` is a list.
@@ -184,6 +201,8 @@ pub(in crate::storage::sqlx) async fn record_last_take_on(
 
 /// One payment on the schedule, in one pass.
 struct Scheduled {
+    /// The state its history held when the pass read it.
+    before: Reasks,
     state: Reasks,
     /// What its wait runs from.
     last: DateTime<Utc>,
@@ -257,17 +276,18 @@ impl StorageSqlx {
         let mut asked = Vec::with_capacity(reqs.len());
         let mut scheduled = HashMap::with_capacity(taken.len());
         for req in reqs {
-            let Some((hint, seen_by)) = taken.remove(&req.txid) else {
+            let Some((hint, seen_by)) = taken.remove(&req.proven_tx_req_id) else {
                 asked.push(req);
                 continue;
             };
             // Read beside this store's own record of the word: a history
             // synced from another store tells of pushes to that one's host.
-            let pushes = !seen_by.is_empty()
-                && LastTake::read(&req.history)
-                    .and_then(|take| take.pushed_by)
-                    .is_some_and(|by| seen_by.split('\n').any(|p| p == by));
-            let mut state = Reasks::read(&req.history);
+            let kept = Kept::read(&req.history);
+            let pushes = seen_by
+                .zip(kept.last_take.and_then(|take| take.pushed_by))
+                .is_some_and(|(seen_by, by)| seen_by.split('\n').any(|p| p == by));
+            let before = kept.reasks;
+            let mut state = before;
             let from = *state.from.get_or_insert(first_block);
             let last = state.last_at.max(hint).unwrap_or(req.created_at);
             let act = next_act(
@@ -292,6 +312,7 @@ impl StorageSqlx {
             scheduled.insert(
                 req.txid,
                 Scheduled {
+                    before,
                     state,
                     last,
                     wait,
@@ -302,25 +323,30 @@ impl StorageSqlx {
         Ok((asked, ReaskPass { scheduled }))
     }
 
-    /// The payments a broadcaster took that wait for their proof: when one
-    /// last said it holds the payment, and those whose word here is that it
-    /// is seen, a line each. One no broadcaster has taken is the
-    /// send-waiting pass's.
-    async fn taken_and_unproven(&self) -> Result<HashMap<String, (Option<DateTime<Utc>>, String)>> {
-        let rows: Vec<(String, Option<DateTime<Utc>>, String)> = sqlx::query_as(
-            "SELECT r.txid, \
-               (SELECT MAX(s.seen_at) FROM broadcast_seen s WHERE s.txid = r.txid \
-                  AND s.status IN ('accepted', 'seen') AND s.provider <> 'network'), \
-               (SELECT COALESCE(GROUP_CONCAT(s.provider, char(10)), '') FROM broadcast_seen s \
-                  WHERE s.txid = r.txid AND s.status = 'seen' \
-                  AND s.provider NOT IN ('chain', 'network')) \
+    /// The payments a broadcaster took that wait for their proof, by the id
+    /// of their request: when one last said it holds the payment, and those
+    /// whose word here is that it is seen, a line each. One no broadcaster
+    /// has taken is the send-waiting pass's. Grouped in the order of the
+    /// status index, so SQLite sorts nothing.
+    async fn taken_and_unproven(
+        &self,
+    ) -> Result<HashMap<i64, (Option<DateTime<Utc>>, Option<String>)>> {
+        let rows: Vec<(i64, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
+            "SELECT r.proven_tx_req_id, MAX(s.seen_at), \
+               GROUP_CONCAT(s.provider, char(10)) FILTER (WHERE s.status = 'seen' AND s.provider <> 'chain') \
              FROM proven_tx_reqs r \
+             LEFT JOIN broadcast_seen s ON s.txid = r.txid \
+               AND s.status IN ('accepted', 'seen') AND s.provider <> 'network' \
              WHERE r.status IN ('unmined', 'unknown', 'callback', 'unconfirmed') \
-               AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.status = 'unproven')",
+               AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.status = 'unproven') \
+             GROUP BY r.status, r.proven_tx_req_id",
         )
         .fetch_all(self.pool())
         .await?;
-        Ok(rows.into_iter().map(|(t, at, by)| (t, (at, by))).collect())
+        Ok(rows
+            .into_iter()
+            .map(|(id, at, by)| (id, (at, by)))
+            .collect())
     }
 
     /// What `answer` said of the payments asked after, written down, and the
@@ -346,7 +372,6 @@ impl StorageSqlx {
                 continue;
             };
             let detail = details.get(req.txid.as_str()).copied();
-            let before = Reasks::read(&req.history);
             match AliveCheck::from_detail(answer, detail) {
                 AliveCheck::CouldNotLook => {}
                 AliveCheck::Alive => {
@@ -361,8 +386,8 @@ impl StorageSqlx {
                     }
                 }
             }
-            if payment.state != before {
-                heard.push((req.txid.as_str(), before, payment.state));
+            if payment.state != payment.before {
+                heard.push((req.txid.as_str(), payment.before, payment.state));
             }
         }
         self.write_reasks(&heard).await?;
@@ -530,7 +555,7 @@ impl StorageSqlx {
         .bind(txid)
         .fetch_optional(self.pool())
         .await?;
-        if history.is_none_or(|history| Reasks::read(&history).in_block) {
+        if history.is_none_or(|history| Kept::read(&history).reasks.in_block) {
             return Ok(());
         }
         let mut conn = self.writer_conn().await?;
