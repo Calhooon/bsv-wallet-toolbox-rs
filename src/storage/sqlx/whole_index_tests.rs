@@ -515,6 +515,52 @@ async fn a_table_whose_mark_is_past_its_last_row_is_read_from_the_start() {
     }
 }
 
+/// 0.13.10 made the store anew and received a payment, so `proven_txs` was
+/// empty when this version looked; then it proved one and purged it, whose
+/// bytes are in a proof row numbered from 1 again and nowhere else. The mark
+/// of an empty table is none: the row is read, and the coin it spends closed.
+#[tokio::test]
+async fn an_empty_table_keeps_no_mark() {
+    let s = storage().await;
+    let (user, _) = seed_user(&s).await;
+    let first = spending(&[(&"cd".repeat(32), 0)], 1);
+    let made = spending(&[(&"cd".repeat(32), 1)], 2);
+    let x = spending(&[(&made.0, 0)], 3);
+    let proven = |tx: (String, Vec<u8>)| {
+        sqlx::query(
+            "INSERT INTO proven_txs \
+               (proven_tx_id, txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
+             VALUES (1, ?, 100, 0, '', '', x'00', ?)",
+        )
+        .bind(tx.0)
+        .bind(tx.1)
+    };
+    proven(first).execute(s.writer()).await.unwrap();
+    s.make_available().await.unwrap();
+    let key = mark("proven_txs");
+    assert_eq!(mark_of(&s, &key).await, Some(1));
+
+    // Made anew a day ago, after the marks were set.
+    exec(&s, "DELETE FROM proven_txs").await;
+    let ids = write_as_before(&s, user, &[row(&made, "unproven", Some(&made.1))]).await;
+    coin_of(&s, user, ids[0], &made.0, 0).await;
+    made_a_day_ago(&s).await;
+    let mut w = s.writer_conn().await.unwrap();
+    began_on(&mut w, Utc::now() - chrono::Duration::days(2))
+        .await
+        .unwrap();
+    drop(w);
+    s.make_available().await.unwrap();
+    assert_eq!(mark_of(&s, &key).await, None);
+    assert_eq!(coins(&s).await, [(true, None)]);
+
+    let ids = write_as_before(&s, user, &[row(&x, "completed", None)]).await;
+    proven(x.clone()).execute(s.writer()).await.unwrap();
+    s.make_available().await.unwrap();
+    assert!(index_of(&s).await.contains(&(made.0.clone(), 0, x.0)));
+    assert_eq!(coins(&s).await, [(false, Some(ids[0]))]);
+}
+
 /// An earlier version's store, or its later writes, may hold a coin open that
 /// a payment which stands spends: it is closed before a call is served. One an
 /// ended payment alone names stays open, and no opening writes for it.

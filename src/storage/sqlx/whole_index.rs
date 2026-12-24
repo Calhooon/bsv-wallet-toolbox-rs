@@ -263,7 +263,15 @@ impl StorageSqlx {
             super::unread_bytes::note_written_on(&mut write, txid).await?;
         }
         for (key, value) in &since.marks {
-            set_on(&mut write, key, *value).await?;
+            if *value > 0 {
+                set_on(&mut write, key, *value).await?;
+            } else {
+                // The table is empty: its mark is none.
+                sqlx::query("DELETE FROM monitor_state WHERE key = ?")
+                    .bind(key)
+                    .execute(&mut *write)
+                    .await?;
+            }
         }
         began_on(&mut write, since.began).await?;
         super::storage_sqlx::commit(write).await
@@ -414,7 +422,9 @@ async fn open_and_spent_on(conn: &mut SqliteConnection) -> Result<Vec<i64>> {
 }
 
 /// The numbers of the rows of `table` past its mark, and of `transactions`
-/// those stamped since it was set too; and the last past it, where there is one.
+/// those stamped since it was set too; and the mark to set, where it moves: the
+/// last row past it, or 0 for an empty table, whose next rows are numbered from
+/// 1 and would lie before an old mark.
 ///
 /// A mark says nothing of a table made anew since, whose rows are numbered from
 /// 1 again (0.13's `destroy()`, which leaves the marks, then a sync): the store
@@ -442,7 +452,8 @@ async fn rows_since_on(
     .bind(to)
     .fetch_all(&mut *conn)
     .await?;
-    let last = rows.last().copied();
+    // With no row past 0 the table is empty.
+    let last = rows.last().copied().or((to == 0).then_some(0));
     if table == "transactions" {
         let since = began_at(conn).await?;
         let since = since.unwrap_or_else(|| "1970-01-01 00:00:00".to_string());
