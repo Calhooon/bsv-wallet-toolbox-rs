@@ -5,7 +5,7 @@
 //! refuses it by name. A named coin is allocated as a picked coin is, so the
 //! signer sees one path: storage-provided change, the wallet's derivation.
 
-use super::allocation::{AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
+use super::allocation::{coin_script, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
 use crate::error::{Error, Result, StoreBusyReason};
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -155,7 +155,7 @@ impl NamedCoin {
             satoshis: satoshis.cast_unsigned(),
             txid,
             vout,
-            locking_script: locking_script.unwrap_or_default(),
+            locking_script: coin_script(conn, self.output_id, locking_script).await?,
             derivation_prefix: row.get("derivation_prefix"),
             derivation_suffix: row.get("derivation_suffix"),
             sender_identity_key: row.get("sender_identity_key"),

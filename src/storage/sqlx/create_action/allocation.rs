@@ -5,6 +5,7 @@ use super::outputs::validate_and_extend_outputs;
 use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -423,14 +424,16 @@ pub(super) async fn allocate_change_input_by(
         let satoshis: i64 = row.get("satoshis");
         let txid: String = row.get("txid");
         let vout: i32 = row.get("vout");
-        let locking_script: Option<Vec<u8>> = row.get("locking_script");
+        let mut locking_script: Option<Vec<u8>> = row.get("locking_script");
         let derivation_prefix: Option<String> = row.get("derivation_prefix");
         let derivation_suffix: Option<String> = row.get("derivation_suffix");
         let sender_identity_key: Option<String> = row.get("sender_identity_key");
 
         if let ChangePick::DryRun { .. } = pick {
-            // Reserved above; a dry run marks nothing.
+            // Reserved above; a dry run marks nothing, and nothing is signed
+            // against its scripts: none is read back.
         } else {
+            locking_script = Some(coin_script(conn, output_id, locking_script).await?);
             // Mark as allocated (spent_by this transaction)
             let now = Utc::now();
             sqlx::query(
@@ -456,6 +459,22 @@ pub(super) async fn allocate_change_input_by(
     } else {
         Ok(None)
     }
+}
+
+/// The script a picked coin is signed against, read back where its row holds
+/// none; an error naming the coin where the store does not hold it.
+pub(super) async fn coin_script(
+    conn: &mut SqliteConnection,
+    output_id: i64,
+    held: Option<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    if let Some(script) = held {
+        return Ok(script);
+    }
+    KeptScripts::default()
+        .whole_on(conn, output_id)
+        .await?
+        .ok_or_else(|| not_held(&output_id.to_string()))
 }
 
 /// `?, ?, ?` for `n` binds.

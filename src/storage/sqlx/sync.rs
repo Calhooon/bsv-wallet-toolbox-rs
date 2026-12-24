@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
+use super::kept_script::KeptScripts;
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::sequence_number_from_row;
 use super::StorageSqlx;
@@ -1239,7 +1240,7 @@ async fn fetch_outputs_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let outputs = rows
+    let mut outputs = rows
         .iter()
         .map(|row| {
             Ok(TableOutput {
@@ -1271,6 +1272,15 @@ async fn fetch_outputs_for_sync(
             })
         })
         .collect::<std::result::Result<Vec<_>, sqlx::Error>>()?;
+
+    // The other store gets each script whole, as this one answers it.
+    let mut scripts = KeptScripts::default();
+    for output in &mut outputs {
+        let held = output.locking_script.take();
+        output.locking_script = storage
+            .whole_script(&mut scripts, output.output_id, held)
+            .await?;
+    }
 
     Ok(outputs)
 }

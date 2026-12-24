@@ -240,6 +240,11 @@
 
 ### Fixed
 
+- An output's locking script is answered whole, whatever its length (#997). `createAction` and `signAction` keep a script longer than 10,000 bytes (`max_output_script`) out of the output's row, with its place in the transaction's bytes. `createAction` read it back when the caller spent such an output; every other reader answered the row as it is. Every reader now reads it back from the transaction's bytes the store holds, as the reference does. What a host sees
+  - `listOutputs` with locking scripts, `listActions` with output or input source scripts, `find_outputs` and `find_output_by_outpoint` answer the script where they answered none. A sync chunk carries it, so a backup's row holds it whole.
+  - Where the store holds neither the script nor the transaction's bytes, the call answers `Storage error: the locking script of output <txid>.<vout> is not held: ...`, a sync chunk among them; `createAction` over such an input keeps its text, which names the output. The bytes are read only from a copy that hashes to the txid.
+  - An output of an action not signed yet may still carry no script: there is no transaction yet.
+  - No schema change, and nothing for a host to do. A row that holds its script costs no further read.
 - `WalletSigner::sign_transaction`, `sign_input` and `apply_templates`, and `set_input_sequence`, take exactly one whole transaction, with or without inputs or templates to act on. Any other bytes are `Error::ValidationError`, `not one whole transaction: <reason>`.
 - `WalletSigner::sign_input` answers `Error::ValidationError` for an input index the transaction does not have, as `set_input_sequence` does, and so does placing an unlocking script. The signer reads a transaction with `bsv-rs`'s `Reader`, each count and length against the bytes that are there.
 - `WalletStorageManager` answers `storage_identity_key()` and `storage_name()` for its active store; before the first open for the store ahead in its order, and with no store the empty text.
