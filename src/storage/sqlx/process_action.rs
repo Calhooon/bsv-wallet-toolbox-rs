@@ -344,7 +344,8 @@ async fn update_change_output_with_locking_script(
 /// share one request, so one that stands is united with: the ids it notifies
 /// gain this row's, it holds the signed bytes, which are the txid's own (a
 /// sync may have left it none), and its word, input BEEF and clock stay while
-/// another row of the txid needs them ([`request_need_on`]), or once a broadcaster took it.
+/// another row of the txid needs them ([`request_need_on`]), or once a
+/// broadcaster took it; an input BEEF that does not read gives way to this one.
 /// A word that asks nothing (`nosend`, or an ended one) gives way to a send,
 /// and to a `noSend` only beside rows that are kept from sending too: beside
 /// one that needs it asked it is sent. In a store of one user nobody shares
@@ -393,10 +394,16 @@ async fn create_or_update_proven_tx_req(
         _ => status,
     };
     if stands {
+        let standing: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT input_beef FROM proven_tx_reqs WHERE proven_tx_req_id = ?")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?;
+        let standing = standing.filter(|beef| Beef::from_binary(beef).is_ok());
         sqlx::query(
-            "UPDATE proven_tx_reqs SET notify = ?, raw_tx = ?, input_beef = COALESCE(input_beef, ?) WHERE proven_tx_req_id = ?",
+            "UPDATE proven_tx_reqs SET notify = ?, raw_tx = ?, input_beef = ? WHERE proven_tx_req_id = ?",
         )
-        .bind(&notify).bind(raw_tx).bind(input_beef).bind(id)
+        .bind(&notify).bind(raw_tx).bind(standing.as_deref().or(input_beef)).bind(id)
         .execute(&mut *conn).await?;
     } else {
         sqlx::query(

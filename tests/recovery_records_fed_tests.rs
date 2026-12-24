@@ -956,6 +956,13 @@ impl Scene {
         signed.expect("the signing").txid.unwrap().to_string()
     }
 
+    /// A second user of the store, who holds nothing.
+    async fn another_user(&self) -> i64 {
+        let identity = format!("02{}", "bb".repeat(32));
+        let user = self.store.find_or_insert_user(&identity).await;
+        user.unwrap().0.user_id
+    }
+
     async fn run(&self, sql: String, txid: &str) {
         let done = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(txid);
         done.execute(self.store.writer()).await.unwrap();
@@ -1020,32 +1027,49 @@ async fn a_signing_whose_request_stood_with_no_bytes() {
 /// The request of the action stood before its signing with an input BEEF that
 /// is empty or does not read: `returnTXIDOnly`, which posts by the request's
 /// copy, posts the action all the same, and the request holds the action's.
+/// So it is whoever else is in the store: nobody, a user who holds nothing,
+/// or one who holds the txid.
 #[tokio::test]
 async fn a_signing_whose_request_stood_with_no_ancestry() {
     let txid = fixed_txid().await;
     let mut cases = Vec::new();
-    for word in ["unmined", "callback", "unsent", "nosend", "invalid"] {
-        for beef in ["", "010203"] {
-            let txid = txid.clone();
-            let case = async move {
-                let s = scene().await;
-                let sql = format!(
-                    "INSERT INTO proven_tx_reqs (txid, status, raw_tx, input_beef) \
-                     VALUES (?, '{word}', x'', x'{beef}')"
-                );
-                s.run(sql, &txid).await;
-                let ask = Ask {
-                    txid_only: true,
-                    ..Ask::default()
+    for beside in ["nobody", "idle", "nosend", "sending", "unproven"] {
+        for word in ["unmined", "callback", "unsent", "nosend", "invalid"] {
+            for beef in ["", "010203"] {
+                let txid = txid.clone();
+                let case = async move {
+                    let s = scene().await;
+                    if beside != "nobody" {
+                        let other = s.another_user().await;
+                        if beside != "idle" {
+                            let sql = format!(
+                                "INSERT INTO transactions (user_id, txid, status, reference, \
+                                 is_outgoing, satoshis, version, lock_time, description) \
+                                 VALUES ({other}, ?, '{beside}', 'theirs', 0, 1000, 1, 0, \
+                                 'received')"
+                            );
+                            s.run(sql, &txid).await;
+                        }
+                    }
+                    let sql = format!(
+                        "INSERT INTO proven_tx_reqs (txid, status, raw_tx, input_beef) \
+                         VALUES (?, '{word}', x'', x'{beef}')"
+                    );
+                    s.run(sql, &txid).await;
+                    let ask = Ask {
+                        txid_only: true,
+                        ..Ask::default()
+                    };
+                    assert_eq!(s.create_fixed(&ask).await, txid);
+                    assert_eq!(s.posts.lock().unwrap().len(), 1, "the posts");
+                    assert!(recorded(&s.store).await.contains(&txid));
+                    let sql = "SELECT input_beef FROM proven_tx_reqs WHERE txid = ?";
+                    let held = sqlx::query_scalar(sql).bind(&txid);
+                    let held: Vec<u8> = held.fetch_one(s.store.pool()).await.unwrap();
+                    assert!(Beef::from_binary(&held).is_ok(), "the request's ancestry");
                 };
-                assert_eq!(s.create_fixed(&ask).await, txid);
-                assert!(s.settled(1).await.contains(&txid));
-                let sql = "SELECT input_beef FROM proven_tx_reqs WHERE txid = ?";
-                let held = sqlx::query_scalar(sql).bind(&txid);
-                let held: Vec<u8> = held.fetch_one(s.store.pool()).await.unwrap();
-                assert!(Beef::from_binary(&held).is_ok(), "the request's ancestry");
-            };
-            cases.push((format!("{word}, x'{beef}'"), case));
+                cases.push((format!("beside {beside}: {word}, x'{beef}'"), case));
+            }
         }
     }
     assert_eq!(failing(cases).await, [""; 0]);
@@ -1076,9 +1100,7 @@ async fn a_payment_queued_with_an_earlier_action_of_the_txid() {
                             .unwrap();
                     }
                     "needed by another user" => {
-                        let identity = format!("02{}", "bb".repeat(32));
-                        let other = s.store.find_or_insert_user(&identity);
-                        let other = other.await.unwrap().0.user_id;
+                        let other = s.another_user().await;
                         let sql = format!(
                             "INSERT INTO transactions (user_id, txid, raw_tx, status, reference, \
                              is_outgoing, satoshis, version, lock_time, description) \
