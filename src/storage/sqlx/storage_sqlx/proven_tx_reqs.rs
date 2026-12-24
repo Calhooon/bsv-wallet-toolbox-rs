@@ -77,16 +77,18 @@ impl StorageSqlx {
         args: &FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
         let mut sql = String::from(
-            r#"
-            SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history,
-                   notified, raw_tx, input_beef, batch, notify, created_at, updated_at,
-                   (SELECT json_group_array(t.transaction_id) FROM transactions t
-                    WHERE t.txid IN (proven_tx_reqs.txid, upper(proven_tx_reqs.txid))
-                      AND t.user_id = ?) AS held
-            FROM proven_tx_reqs
-            WHERE 1=1
-            "#,
+            "SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history, \
+             notified, raw_tx, input_beef, batch, notify, created_at, updated_at",
         );
+        // A lookup a request: made only for the user whose ids it cuts to.
+        if user_id.is_some() {
+            sql.push_str(
+                ", (SELECT json_group_array(t.transaction_id) FROM transactions t \
+                 WHERE t.txid IN (proven_tx_reqs.txid, upper(proven_tx_reqs.txid)) \
+                 AND t.user_id = ?) AS held",
+            );
+        }
+        sql.push_str(" FROM proven_tx_reqs WHERE 1=1");
 
         if let Some(ref statuses) = args.status {
             if !statuses.is_empty() {
@@ -127,7 +129,10 @@ impl StorageSqlx {
         // Pagination
         let page = push_page(&mut sql, args.base.paged.as_ref());
 
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        if let Some(user_id) = user_id {
+            query = query.bind(user_id);
+        }
 
         if let Some(ref statuses) = args.status {
             for word in statuses.iter().flat_map(|s| spellings(*s)) {
