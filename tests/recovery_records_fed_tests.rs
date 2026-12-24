@@ -39,7 +39,7 @@ use bsv_wallet_toolbox_rs::storage::{
     WalletStorageReader, WalletStorageSync,
 };
 use bsv_wallet_toolbox_rs::{
-    GetStatusForTxidsResult, Result, StorageSqlx, Wallet, WalletStorageWriter,
+    GetStatusForTxidsResult, Result, StorageSqlx, TxStatusDetail, Wallet, WalletStorageWriter,
 };
 use sqlx::{ConnectOptions, Connection};
 
@@ -105,12 +105,23 @@ impl WalletServices for Posts {
             .get_utxo_status(output, format, outpoint, use_next)
             .await
     }
+    /// Every source answers that it knows none of them.
     async fn get_status_for_txids(
         &self,
         txids: &[String],
-        use_next: bool,
+        _use_next: bool,
     ) -> Result<GetStatusForTxidsResult> {
-        self.inner.get_status_for_txids(txids, use_next).await
+        let absent = |txid: &String| TxStatusDetail {
+            txid: txid.clone(),
+            status: "unknown".to_string(),
+            ..Default::default()
+        };
+        Ok(GetStatusForTxidsResult {
+            name: "mock".to_string(),
+            status: "success".to_string(),
+            error: None,
+            results: txids.iter().map(absent).collect(),
+        })
     }
     async fn get_bsv_exchange_rate(&self) -> Result<f64> {
         self.inner.get_bsv_exchange_rate().await
@@ -537,6 +548,41 @@ async fn the_later_posts() {
     reask_lost_proof(&s.store, s.wallet.services(), &announced).await;
     let recorded = s.settled(3).await;
     assert_eq!((recorded.len(), recorded.contains(&announced)), (7, true));
+}
+
+/// The offers (#943), each of a payment over a parent of the wallet's with no
+/// proof, neither of them on record: one every node forgot, offered by the
+/// proof pass, and one no broadcaster took, offered by the send-waiting pass.
+#[tokio::test]
+async fn an_offer_and_the_ancestors_it_carries() {
+    for forgotten in [true, false] {
+        let s = scene().await;
+        let parent = s.posted_before(None).await;
+        let payment = if forgotten {
+            s.posted_before(Some(&parent)).await
+        } else {
+            s.create_over(&parent, &queued()).await
+        };
+        s.settled(0).await;
+        // Its hour has passed, and not its parent's.
+        sqlx::query("UPDATE proven_tx_reqs SET created_at = ?1, updated_at = ?1 WHERE txid = ?2")
+            .bind(chrono::Utc::now() - chrono::Duration::hours(2))
+            .bind(&payment)
+            .execute(s.store.writer())
+            .await
+            .unwrap();
+        if forgotten {
+            s.store.synchronize_transaction_statuses().await.unwrap();
+        } else {
+            s.store
+                .send_waiting_transactions(Duration::from_secs(60))
+                .await
+                .unwrap();
+        }
+        let recorded = s.settled(1).await;
+        assert_eq!(recorded.len(), 3, "forgotten: {forgotten}");
+        assert!(recorded.contains(&parent) && recorded.contains(&payment));
+    }
 }
 
 /// The receive door posts what it was given: the payment, and an action the

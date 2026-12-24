@@ -449,7 +449,7 @@ impl StorageSqlx {
                 continue;
             };
             payment.state.tried_at = Some(now);
-            let (beef, _) = match self.beef_to_announce(txid).await {
+            let (beef, carried) = match self.beef_to_announce(txid).await {
                 Ok(built) => built,
                 Err(e) => {
                     // Nothing to post, and so no answer to count. It waits
@@ -461,6 +461,9 @@ impl StorageSqlx {
                     continue;
                 }
             };
+            // A store that cannot take the record ends the pass: nothing was
+            // tried, and the payment stays due.
+            self.record_posted(&carried).await?;
             let words = services.post_beef(&beef, &[txid.to_string()]).await;
             let words = words.unwrap_or_else(|e| {
                 tracing::warn!(txid = %txid, error = %e, "the offer of a forgotten payment reached no broadcaster");

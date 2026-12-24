@@ -1,7 +1,7 @@
 use super::history_off_schedule;
 use super::{commit, Error, Result, StorageSqlx, WalletStorageReader};
 use crate::storage::entities::ProvenTxReqStatus as Word;
-use crate::storage::sqlx::recovery_records::{record_posted_of_proof_on, record_posted_on};
+use crate::storage::sqlx::recovery_records::record_posted_of_proof_on;
 use crate::storage::sqlx::request_words;
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
@@ -350,9 +350,7 @@ impl StorageSqlx {
             )));
         }
         let (beef, carried) = self.beef_to_announce(txid).await?;
-        let mut tx = self.write_tx().await?;
-        record_posted_on(&mut tx, &carried).await?;
-        commit(tx).await?;
+        self.record_posted(&carried).await?;
         let results = services.post_beef(&beef, &[txid.to_string()]).await?;
         let outcome = classify_broadcast_results(&results);
         let word = match &outcome {
