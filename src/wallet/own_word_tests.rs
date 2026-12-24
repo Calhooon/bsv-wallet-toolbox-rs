@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 /// `script` with its leading signature's sighash byte stripped of
 /// `SIGHASH_FORKID` (0x40); the DER bytes are unchanged.
-fn without_fork_id(mut script: Vec<u8>) -> Vec<u8> {
+pub(super) fn without_fork_id(mut script: Vec<u8>) -> Vec<u8> {
     let sighash = usize::from(script[0]);
     assert_ne!(script[sighash] & 0x40, 0, "the wallet signs with FORKID");
     script[sighash] &= !0x40;
@@ -546,7 +546,7 @@ async fn sign_action_judges_its_own_input_at_the_latest_era_without_a_tip() {
 /// chunk headers pass the doors' memory budget (100,000,000 bytes) while the
 /// node's own count, 52,800,000, stays under its policy, so the input was
 /// not judged.
-fn past_the_memory_budget(script: &[u8]) -> Vec<u8> {
+pub(super) fn past_the_memory_budget(script: &[u8]) -> Vec<u8> {
     let mut long = vec![0x51; 1_600_000];
     long.extend_from_slice(script);
     long

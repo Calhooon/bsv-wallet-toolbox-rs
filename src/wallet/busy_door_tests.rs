@@ -462,15 +462,62 @@ async fn sign_action_busy_in_process_action_keeps_the_action_and_its_coins() {
     );
 }
 
-/// Any other processAction error still aborts, as it did: the action is
-/// failed and its coin released. (The action has no inputBEEF:
-/// processAction refuses it, a validation error, not busy.)
+/// A processAction error that is no refusal of the transaction (the action
+/// has no inputBEEF: it may be processed already) ends nothing (#980).
 #[tokio::test]
-async fn sign_action_on_another_process_action_error_still_aborts() {
+async fn sign_action_on_another_process_action_error_keeps_the_action() {
+    let (_dir, wallet) = wallet().await;
+    unsigned_action(&wallet, "sign-kept").await;
+    let coin = lock_a_coin_to(&wallet, "sign-kept").await;
+    pending(&wallet, "sign-kept", "24").await;
+    let args = SignActionArgs {
+        spends: HashMap::new(),
+        reference: "sign-kept".to_string(),
+        options: None,
+    };
+    let err = wallet.sign_action(args, Some(ORIGINATOR)).await;
+    assert!(
+        matches!(
+            &err,
+            Err(bsv_rs::Error::WalletRefusal {
+                class: bsv_rs::WalletRefusalClass::InvalidParameter,
+                message,
+            }) if message.contains("has no inputBEEF") && !message.contains("released")
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        action_and_coin(&wallet, "sign-kept", coin).await,
+        ("unsigned".to_string(), true),
+    );
+    assert!(wallet
+        .pending_transactions
+        .read()
+        .await
+        .contains_key("sign-kept"));
+}
+
+/// processAction refusing the signed transaction itself (its output is not
+/// the stored action's) aborts: the action is failed and its coin released.
+#[tokio::test]
+async fn sign_action_on_a_transaction_refused_still_aborts() {
     let (_dir, wallet) = wallet().await;
     unsigned_action(&wallet, "sign-other").await;
     let coin = lock_a_coin_to(&wallet, "sign-other").await;
     pending(&wallet, "sign-other", "24").await;
+    sqlx::query("UPDATE transactions SET input_beef = x'00' WHERE reference = 'sign-other'")
+        .execute(wallet.storage().writer())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO outputs (user_id, transaction_id, vout, satoshis, locking_script, spendable, \
+         change, type, provided_by, purpose) \
+         SELECT user_id, transaction_id, 0, 1000, x'52', 0, 0, 'custom', 'you', '' \
+         FROM transactions WHERE reference = 'sign-other'",
+    )
+    .execute(wallet.storage().writer())
+    .await
+    .unwrap();
 
     let err = wallet
         .sign_action(
@@ -589,6 +636,22 @@ async fn a_process_failure_whose_abort_errs_does_not_say_the_coins_were_released
     let (_dir, wallet) = wallet().await;
     unsigned_action(&wallet, "sign-aborted").await;
     pending(&wallet, "sign-aborted", "26").await;
+    // A transaction of exactly 64 bytes: refused by its own bytes, before the
+    // action is looked up.
+    let mut tx = Transaction::new();
+    let mut input = TransactionInput::new(crate::tid(&"26".repeat(32)), 0);
+    input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
+    tx.inputs_mut().push(input);
+    tx.outputs_mut().push(TransactionOutput {
+        satoshis: Some(1_000),
+        locking_script: LockingScript::from_hex("515151").unwrap(),
+        change: false,
+    });
+    let raw_tx = tx.to_binary();
+    assert_eq!(raw_tx.len(), 64);
+    let mut cache = wallet.pending_transactions.write().await;
+    cache.get_mut("sign-aborted").unwrap().transaction.raw_tx = raw_tx;
+    drop(cache);
     let args = AbortActionArgs {
         reference: "sign-aborted".to_string(),
     };
