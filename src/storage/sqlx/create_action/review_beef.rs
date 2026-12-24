@@ -1,5 +1,6 @@
 //! Stored evidence for createAction's double-spend review (#389).
 
+use super::super::several;
 use super::beef_graph::merge_beef_linked;
 use super::beef_storage::parse_input_txids;
 use super::StorageSqlx;
@@ -128,24 +129,24 @@ async fn stored_fragment(
 ) -> Result<Option<Beef>> {
     // The sources of getProvenOrRawTx (StorageKnex.ts:189-210), as the port's
     // get_proven_or_raw_tx reads them: proven_txs, else a request in the six
-    // served statuses that this user has a row of. transactions.raw_tx is
-    // not read (#351).
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT raw_tx, input_beef, merkle_path FROM (
+    // served statuses. transactions.raw_tx is not read (#351).
+    let row = if several::holds_several_users_on(&mut *conn).await? {
+        several::fragment_row(conn, user_id, txid).await?
+    } else {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT raw_tx, input_beef, merkle_path FROM (
            SELECT raw_tx, NULL AS input_beef, merkle_path, 0 AS priority
              FROM proven_txs WHERE txid = ?
            UNION ALL
            SELECT raw_tx, input_beef, NULL, 1 FROM proven_tx_reqs WHERE txid = ?
              AND status IN ({RAW_TX_REQ_STATUSES})
-             AND EXISTS (SELECT 1 FROM transactions t
-                         WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?)
          ) WHERE raw_tx IS NOT NULL ORDER BY priority LIMIT 1"
-    )))
-    .bind(txid)
-    .bind(txid)
-    .bind(user_id)
-    .fetch_optional(&mut *conn)
-    .await?;
+        )))
+        .bind(txid)
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?
+    };
     let Some(row) = row else {
         return Ok(None);
     };

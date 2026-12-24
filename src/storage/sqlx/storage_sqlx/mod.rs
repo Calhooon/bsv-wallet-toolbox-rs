@@ -5,7 +5,7 @@
 
 use super::{
     abort_action, broadcast_seen, create_action, internalize_action, monitor_state, process_action,
-    proof_root_checks, sync, BroadcastOutcome,
+    proof_root_checks, several, sync, BroadcastOutcome,
 };
 mod baskets;
 mod beef_compaction;
@@ -43,7 +43,7 @@ mod retirement;
 mod rng_tests;
 mod send_waiting;
 mod settings;
-mod stale_proofs;
+pub(super) mod stale_proofs;
 mod sync_state;
 mod tags;
 #[cfg(test)]
@@ -62,6 +62,7 @@ mod validation_tests;
 mod writer;
 pub(crate) use door_notes::InstanceNote;
 pub(crate) use offers::OFFERED_AGAIN_NOTE;
+pub(super) use offers::OFFERS_KEY;
 pub(crate) use outputs::{output_from_row, sequence_number_from_row};
 pub use proven_tx_reqs::{UnprovenAdoption, ADOPT_UNPROVEN_TX_LIMIT};
 pub(crate) use proven_txs::{

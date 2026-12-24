@@ -142,9 +142,7 @@ pub(in crate::storage::sqlx) enum EndedOn {
 /// where no other row needs it, `nosend` where the others are kept from
 /// sending, and as it is where one asks. One a broadcaster took (its record,
 /// or beside another row its word) keeps its word whatever the other rows
-/// are; with none, only evidence ends it. In a store of one user the first
-/// give-up of a posted transaction ends it, whatever else reads. Whether it
-/// ended.
+/// are; with none, only evidence ends it. Whether it ended.
 pub(in crate::storage::sqlx) async fn end_request_beside_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -153,16 +151,10 @@ pub(in crate::storage::sqlx) async fn end_request_beside_on(
     on: EndedOn,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
-    let several = super::holds_several_users_on(&mut *conn).await?;
-    let need = if several || on == EndedOn::BeforeThePost {
-        request_need_on(&mut *conn, txid, Beside::Row(transaction_id)).await?
-    } else {
-        // Its rows are one user's: it ends with the first of them.
-        RequestNeed::Nothing
-    };
+    let need = request_need_on(&mut *conn, txid, Beside::Row(transaction_id)).await?;
     let sql = match need {
         RequestNeed::Asked => return Ok(false),
-        RequestNeed::Nothing if on == EndedOn::Evidence || !several => ENDED,
+        RequestNeed::Nothing if on == EndedOn::Evidence => ENDED,
         _ if was_taken(&mut *conn, txid).await? => return Ok(false),
         RequestNeed::Nothing => ENDED,
         RequestNeed::Kept => {
@@ -243,8 +235,8 @@ pub(in crate::storage::sqlx) async fn rest_request_on(
                 .bind(txid)
                 .fetch_optional(&mut *conn)
                 .await?;
-        if let (Some("unmined"), Some(note)) = (word.as_deref(), cause.note(now)) {
-            note_request_on(conn, txid, note).await?;
+        if word.as_deref() == Some("unmined") {
+            note_request_on(conn, txid, cause.note(now)).await?;
         }
     } else if live_rows_on(&mut *conn, txid).await? > 0 {
         let input_beef: Option<Vec<u8>> = sqlx::query_scalar(
@@ -265,6 +257,9 @@ pub(in crate::storage::sqlx) async fn waits_for_another_on(
     txid: &str,
     user_id: i64,
 ) -> Result<bool> {
+    if !super::holds_several_users_on(&mut *conn).await? {
+        return Ok(false);
+    }
     let waits: i64 = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM proven_tx_reqs \
          WHERE txid = ? AND status IN ('unsent', 'sending'))",

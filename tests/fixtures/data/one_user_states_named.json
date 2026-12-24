@@ -8,8 +8,7 @@
 "its own, Nothing: a bare success":[[42],[43],[44],[45],[46],[47],[48],[49],[50],[51],[52],[53],[54],[55]],
 "its own, Nothing: a refusal":[[56],[57],[58],[59],[60],[61],[62],[63],[64],[65],[66],[67],[68],[69]],
 "its own, Nothing: a take":[[70],[71],[72],[73],[74],[75],[76],[77],[78],[79],[80],[81],[82],[83]],
-"its own, Nothing: given up":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[84],[84],[84],null,null,null,null,null,[84],[84],[84],null,null,null,[84],[84],[84],null,null,null,null,null,[84],[84],[84],null,null,null,[84],[84],[84],null,null,null,null,null,[84],[84],[84],null,null,null,[84],[84],[84],null,null,null,null,null,[84],[84],[84],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[84],[84],[84],null,null,null,null,null,[84],[84],[84]],
-"its own, Nothing: reviewed":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[85],[86],[87],null,null,null,null,null,[85],[85],[85],null,null,null,[85],[86],[87],null,null,null,null,null,[85],[85],[85]],
+"its own, Nothing: given up":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[84],[84],[84],null,null,null,null,null,null,null,[84],null,null,null,[84],[84],[84],null,null,null,null,null,null,null,[84],null,null,null,[84],[84],[84],null,null,null,null,null,null,null,[84],null,null,null,[84],[84],[84],null,null,null,null,null,null,null,[84],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[84],[84],[84],null,null,null,null,null,null,null,[84]],
 "its own, Taken: a bare success":[[42],[43],[44],[45],[46],[47],[48],[49],[50],[51],[52],[53],[54],[55]],
 "its own, Taken: a refusal":[[56],[57],[58],[59],[60],[61],[62],[63],[64],[65],[66],[67],[68],[69]],
 "its own, Taken: a take":[[70],[71],[72],[73],[74],[75],[76],[77],[78],[79],[80],[81],[82],[83]]
@@ -98,10 +97,7 @@
 [20,21,2,3,4,32,5],
 [20,21,2,3,4,33,5],
 [20,21,2,3,4,34,5],
-[35,36,2,3,4,37,38,39,5],
-[40,41,2,3,4,37,38,39,5],
-[40,41,2,3,4,24,5],
-[40,41,2,3,4,25,5]
+[35,36,2,3,4,37,38,39,5]
 ],"lines":[
 "Word(Bare)",
 "answer: Err(NotFound { entity: \"Transaction\", id: \"payment\" })",
@@ -142,7 +138,5 @@
 "answer: [Ok(AbortActionResult { aborted: true })]",
 "request action: invalid, raw_tx action, input_beef beef[coin2^ parent], batch the earlier, notify {\"transactionIds\":[1]}, attempts 3, notified false, history {abort: {closed: [], transactionId: 7, when: \"<time>\"}, kept: \"from before\"}",
 "outputs 5: spendable 1, spent_by NULL",
-"transactions 7: status 'failed'",
-"Review",
-"answer: Ok(ReviewStatusResult { log: \"No status mismatches found\\n\" }) Ok(())"
+"transactions 7: status 'failed'"
 ]}

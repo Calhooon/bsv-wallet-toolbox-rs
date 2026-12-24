@@ -1,3 +1,4 @@
+use super::super::several;
 use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
@@ -169,11 +170,9 @@ async fn apply_stored_input_script(
     Ok((output_from_row(row)?, script))
 }
 
-/// The locking script of an output whose row holds none (longer than
-/// `maxOutputScript`), read at its place in its transaction's bytes: the
-/// request's copy, the caller's own transaction's, then the proof row's, the
-/// first that hashes to `txid` (in a store of one user, the first that is long
-/// enough). Another user's transaction is never read.
+/// Reads locking script from rawTx in proven_tx_reqs table.
+/// This is needed when the output's locking_script was cleared (set to NULL)
+/// because it exceeded maxOutputScript length.
 async fn get_locking_script_from_raw_tx(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -181,28 +180,54 @@ async fn get_locking_script_from_raw_tx(
     offset: usize,
     length: usize,
 ) -> Result<Vec<u8>> {
-    let copies: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM ( \
-           SELECT raw_tx, 0 AS o FROM proven_tx_reqs WHERE txid = ?1 \
-           UNION ALL SELECT raw_tx, 1 FROM transactions WHERE txid = ?1 AND user_id = ?2 \
-           UNION ALL SELECT raw_tx, 2 FROM proven_txs WHERE txid = ?1) \
-         WHERE raw_tx IS NOT NULL ORDER BY o",
-    )
-    .bind(txid)
-    .bind(user_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let several = super::super::several::holds_several_users_on(&mut *conn).await?;
-    copies
-        .iter()
-        .filter(|raw| !several || crate::proof_leaf::hashes_to(raw, txid))
-        .find_map(|raw| raw.get(offset..offset.checked_add(length)?))
-        .map(<[u8]>::to_vec)
-        .ok_or_else(|| {
-            Error::TransactionError(format!(
-                "Could not read locking script from rawTx for txid {txid}"
-            ))
-        })
+    if several::holds_several_users_on(&mut *conn).await? {
+        return several::get_locking_script_from_raw_tx(conn, user_id, txid, offset, length).await;
+    }
+    // First try proven_tx_reqs (for pending transactions)
+    let row = sqlx::query("SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?")
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+    if let Some(row) = row {
+        let raw_tx: Vec<u8> = row.get("raw_tx");
+        if offset + length <= raw_tx.len() {
+            return Ok(raw_tx[offset..offset + length].to_vec());
+        }
+    }
+
+    // Then try transactions table
+    let row = sqlx::query("SELECT raw_tx FROM transactions WHERE txid = ?")
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+    if let Some(row) = row {
+        let raw_tx: Option<Vec<u8>> = row.get("raw_tx");
+        if let Some(raw_tx) = raw_tx {
+            if offset + length <= raw_tx.len() {
+                return Ok(raw_tx[offset..offset + length].to_vec());
+            }
+        }
+    }
+
+    // Finally try proven_txs table
+    let row = sqlx::query("SELECT raw_tx FROM proven_txs WHERE txid = ?")
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+    if let Some(row) = row {
+        let raw_tx: Vec<u8> = row.get("raw_tx");
+        if offset + length <= raw_tx.len() {
+            return Ok(raw_tx[offset..offset + length].to_vec());
+        }
+    }
+
+    Err(Error::TransactionError(format!(
+        "Could not read locking script from rawTx for txid {}",
+        txid
+    )))
 }
 
 // createAction.ts:503-509: `new WERR_REVIEW_ACTIONS([{ txid: '', status:

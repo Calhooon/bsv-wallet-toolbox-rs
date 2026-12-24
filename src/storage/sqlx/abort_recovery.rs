@@ -36,10 +36,7 @@
 //! A refusal of the wallet's own run leaves no record on an outgoing row:
 //! the signing check refuses before anything is written. So a request
 //! `unmined` beside a `failed` row whose inputs are released never stands
-//! after a take: a coin offered while the network holds a spend of it. The
-//! one take that moves a single user's rows (`TakeRows::HeldOf`, that user's
-//! call after a post) keeps this for that user's; another user's `failed`
-//! row is recovered by the next take the monitor hears, or by the proof.
+//! after a take: a coin offered while the network holds a spend of it.
 //!
 //! THE ABORT'S MARK: the abort writes, in its own write, the request's
 //! history key `abort` naming the transaction row it failed and the
@@ -523,7 +520,7 @@ impl<'a> RecoveryCause<'a> {
 /// THE RECOVERY OF A ROW RELEASED ON NO EVIDENCE, on the caller's write
 /// (see the module): every `failed` outgoing row of `txid` in
 /// [`FailedState::Released`] is recovered, with the coins of `owner` alone
-/// where one is named. One caller: the take's write.
+/// where one is named (in a store of several users). One caller: the take's write.
 /// Returns the rows recovered.
 pub(crate) async fn recover_released_on(
     conn: &mut SqliteConnection,
@@ -633,8 +630,8 @@ pub(crate) async fn held_transaction_on(
 /// from it. A row's outpoint is named by its own txid, else by its
 /// transaction's, in any case. The outpoints are read from the store's own
 /// copy of the transaction that hashes to `txid` ([`held_transaction_on`]);
-/// without one nothing is marked. With an `owner`, that user's coins alone.
-/// Returns whether such a copy was held.
+/// without one nothing is marked. With an `owner` (in a store of several
+/// users), that user's rows alone. Returns whether such a copy was held.
 pub(crate) async fn remark_inputs_spent_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -664,17 +661,18 @@ async fn remark_outpoint(
 ) -> Result<()> {
     let rows = sqlx::query(
         "SELECT o.output_id, o.user_id, o.spendable, o.spent_by FROM outputs o \
-         WHERE o.vout = ? AND (? IS NULL OR o.user_id = ?) \
+         WHERE o.vout = ? \
            AND lower(COALESCE(NULLIF(o.txid, ''), (SELECT s.txid FROM transactions s \
                  WHERE s.transaction_id = o.transaction_id))) = lower(?)",
     )
     .bind(i64::from(vout))
-    .bind(owner)
-    .bind(owner)
     .bind(source_txid)
     .fetch_all(&mut *conn)
     .await?;
     for row in rows {
+        if owner.is_some_and(|owner| owner != row.get::<i64, _>("user_id")) {
+            continue;
+        }
         let spendable: bool = row.get("spendable");
         let spent_by: Option<i64> = row.get("spent_by");
         // The owner's own row for the spending txid (none for a user
@@ -687,8 +685,8 @@ async fn remark_outpoint(
         .fetch_optional(&mut *conn)
         .await?;
         // A row another transaction spends is never taken from it; a row
-        // already marked consumed with no spender recorded (a store of an
-        // earlier version holds such rows) is stamped with the owner's own row; a
+        // already marked consumed with no spender recorded (a door marks a
+        // foreign owner's coin so) is stamped with the owner's own row; a
         // row left `failed` with evidence on record keeps its inputs.
         let taken = spent_by.is_some_and(|existing| own != Some(existing));
         let skipped = own.is_some_and(|r| skip.contains(&r));

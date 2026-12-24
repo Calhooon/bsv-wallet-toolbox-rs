@@ -34,9 +34,7 @@ use super::beef_verification::check_received_beef;
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer::{self, DoorAnswer};
 use super::recovery_records;
-use super::several::{
-    holds_another_user_on, record_mined_claim, serve_request_on, take_what_the_network_holds,
-};
+use super::several;
 use super::storage_sqlx::{
     store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
 };
@@ -58,6 +56,21 @@ struct OutputData {
     existing_output_id: Option<i64>,
     existing_basket_id: Option<i64>,
     existing_is_change: bool,
+}
+
+/// A recorded spendability transition applied by [`mark_user_inputs_spent`].
+///
+/// TS parity: wallet-toolbox storage/methods/internalizeAction.ts:33-37
+/// (`SpentInputTransition`). Each entry captures exactly what was changed on
+/// one outputs row so that [`restore_inputs_to_spendable`] can revert ONLY
+/// those changes if the internalize is rolled back after a failed broadcast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpentInputTransition {
+    /// The `outputs.output_id` whose spendability was cleared.
+    output_id: i64,
+    /// `true` when `spent_by` was also set (same-user row); `false` when only
+    /// `spendable` was cleared (other-user row — `spent_by` untouched).
+    set_spent_by: bool,
 }
 
 // =============================================================================
@@ -144,9 +157,7 @@ pub async fn internalize_action_internal(
     // Begin a SQL transaction to ensure atomicity of all subsequent DB operations.
     // If any step fails or the function returns early, sqlx will auto-rollback on drop.
     let mut tx = storage.write_tx().await?;
-    // In a store of one user nobody shares the request: it keeps the word it
-    // reads, whatever this receipt is.
-    let shared = holds_another_user_on(&mut tx, user_id).await?;
+    let several = several::holds_several_users_on(&mut tx).await?;
 
     // Step 3: Check for existing transaction
     let existing_tx = find_existing_transaction(&mut tx, user_id, &txid).await?;
@@ -310,8 +321,8 @@ pub async fn internalize_action_internal(
     // new row of this user written held (no checked proof, no recorded
     // take), whatever request the store already holds for the txid.
     let mut door_posts = false;
-    // Whether the status sources are asked for a take of the caller's own
-    // `nosend` transaction this receipt merged into.
+    // In a store of several users: whether the status sources are asked for
+    // a take of the caller's own `nosend` transaction this receipt merged into.
     let mut asks_the_network = false;
 
     let transaction_id = if is_merge {
@@ -346,19 +357,14 @@ pub async fn internalize_action_internal(
         // With a VALIDATED BUMP: record the proven_txs row, promote tx ->
         // 'completed' WITH `proven_tx_id` linked, and retire req 'nosend' ->
         // 'completed' (also carrying `proven_tx_id`). TS parity:
-        // internalizeAction.ts:547-556, `findOrInsertProvenTxFromBump` then
+        // internalizeAction.ts:547-556 — `findOrInsertProvenTxFromBump` then
         // `updateTransaction({ provenTxId, status: 'completed' })` and
         // `req.provenTxId = proven.provenTxId; req.status = 'completed'`.
         // Retiring the req to 'completed' takes it out of the CheckForProofs
         // eligible set, so the proof MUST be linked here or it never will be.
-        // With a take on record, or a BUMP the tracker confirmed whose row
-        // the LAG gate deferred (recorded as the chain's): tx -> 'unproven',
-        // and the req 'unmined' (created if absent) so CheckForProofs owns it.
-        // With neither, the caller's word is no take: nothing moves here,
-        // and the status sources are asked once after the commit (below).
-        // The reference promotes on the caller's word alone, and so does a
-        // store of one user, where no other user's transaction waits on the
-        // request.
+        // Without a validated BUMP (no BUMP at all, or one the ChainTracker
+        // would not confirm): promote tx -> 'unproven' and advance the req to
+        // 'unmined' (creating it if absent) so CheckForProofs owns it.
         //
         // Other statuses are intentionally left alone ('sending' is owned by
         // SendWaiting; 'unproven'/'completed' by CheckForProofs) — this
@@ -387,43 +393,39 @@ pub async fn internalize_action_internal(
                 .bind(&txid)
                 .execute(&mut *tx)
                 .await?;
-            } else if !shared {
-                sqlx::query(
-                    "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
-                )
-                .bind(now)
-                .bind(tx_id)
-                .execute(&mut *tx)
-                .await?;
-                if !create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, "unmined").await? {
-                    sqlx::query(
-                        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status = 'nosend'",
-                    )
-                    .bind(now)
-                    .bind(&txid)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            } else if has_proof || super::held_receipts::was_taken(&mut tx, &txid).await? {
-                if has_proof {
-                    record_mined_claim(&mut tx, &txid).await?;
-                }
-                sqlx::query(
-                    "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
-                )
-                .bind(now)
-                .bind(tx_id)
-                .execute(&mut *tx)
-                .await?;
-                if !create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, "unmined").await? {
-                    serve_request_on(&mut tx, &txid, Some(&args.tx), now).await?;
-                }
+            } else if several {
+                let bytes = (&raw_tx[..], &args.tx[..]);
+                asks_the_network =
+                    !several::merge_nosend_on(&mut tx, tx_id, &txid, bytes, has_proof, now).await?;
             } else {
-                asks_the_network = true;
+                sqlx::query(
+                    "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
+                )
+                .bind(now)
+                .bind(tx_id)
+                .execute(&mut *tx)
+                .await?;
+
+                let advanced = sqlx::query(
+                    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status = 'nosend'",
+                )
+                .bind(now)
+                .bind(&txid)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+
+                if advanced == 0 {
+                    // No 'nosend' req to advance. If a req exists in another
+                    // status its current owner keeps it (create is a no-op);
+                    // if none exists, create one as 'unmined' so
+                    // CheckForProofs tracks this now-broadcast txid.
+                    create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, "unmined").await?;
+                }
             }
-        } else if shared && etx.status == TransactionStatus::Sending && !etx.is_outgoing {
+        } else if several && etx.status == TransactionStatus::Sending && !etx.is_outgoing {
             // A held receipt, repeated: the request serves it.
-            serve_request_on(&mut tx, &txid, Some(&args.tx), now).await?;
+            several::serve_request_on(&mut tx, &txid, Some(&args.tx), now).await?;
         }
 
         tx_id
@@ -664,12 +666,6 @@ pub async fn internalize_action_internal(
         }
     }
 
-    // Step 9a: a coin this call wrote that a transaction of the caller's
-    // already spends is that transaction's (an action may name an output
-    // from outside the store, received later). The reference stores it
-    // spendable.
-    super::several::close_spent_coins(&mut tx, (user_id, transaction_id), &txid).await?;
-
     // Step 9b: Mark the wallet coins consumed by this transaction's INPUTS as
     // spent, inside the ambient SQL transaction.
     // TS parity: wallet-toolbox storage/methods/internalizeAction.ts:589-595
@@ -681,7 +677,13 @@ pub async fn internalize_action_internal(
     // consumed coin spendable=1 / spent_by NULL, so coin selection
     // (create_action.rs allocate_change_input) kept re-picking a
     // provably-spent coin — the live incident Calgooon/btc-relay-rs#16.
-    mark_user_inputs_spent(&mut tx, user_id, transaction_id, &input_outpoints).await?;
+    if several {
+        let own = (user_id, transaction_id);
+        several::close_spent_coins(&mut tx, own, &txid).await?;
+        several::mark_callers_inputs_spent(&mut tx, own, &input_outpoints).await?;
+    } else {
+        mark_user_inputs_spent(&mut tx, user_id, transaction_id, &input_outpoints).await?;
+    }
 
     // Step 10: Create a proven_tx_req unless the tx is already PROVEN.
     // Store the complete BEEF in proven_tx_reqs so it can be used when building
@@ -707,15 +709,12 @@ pub async fn internalize_action_internal(
     let mut own_request = false;
     if !proof_stored && !is_merge {
         let req_status = if has_proof { "unmined" } else { "unsent" };
+        // A request another user's act wrote for this txid keeps its word;
+        // it is no verdict for this user's presentation (reading 11).
         own_request = create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, req_status).await?;
-        if shared && has_proof {
-            record_mined_claim(&mut tx, &txid).await?;
-        }
-        if shared && !own_request {
-            // Another user's act wrote the word it has: it serves this
-            // user's transaction too, and one made to send for it counts
-            // from here.
-            own_request = serve_request_on(&mut tx, &txid, Some(&args.tx), Utc::now()).await?;
+        if several {
+            own_request =
+                several::serve_receipt_on(&mut tx, &txid, &args.tx, has_proof, own_request).await?;
         }
     }
 
@@ -770,11 +769,8 @@ pub async fn internalize_action_internal(
     } else {
         if asks_the_network {
             let check = competitor.unwrap_or_default();
-            if let Err(e) =
-                take_what_the_network_holds(storage, &check, (&raw_tx, &args.tx), user_id).await
-            {
-                crate::storage::broadcast::post_broadcast_status_write_failed(&txid, &e);
-            }
+            let bytes = (&raw_tx[..], &args.tx[..]);
+            several::take_what_the_network_holds(storage, &check, bytes, user_id).await;
         }
         (None, None)
     };
@@ -1234,15 +1230,16 @@ async fn insert_proven_tx_from_bump(
 /// broadcast by `broadcast_new_internalized_req` (TS parity: newInternalize's
 /// shareReqsWithWorld). If the broadcast is transiently unavailable, the
 /// `'unsent'` status keeps `send_waiting_transactions` as the retry backstop.
-/// The nosend merge path creates it `'unmined'` beside a take on record, so
-/// CheckForProofs owns it.
+/// The nosend merge path creates it `'unmined'` (already broadcast externally)
+/// so CheckForProofs owns it.
 ///
 /// Stores both the raw transaction and the complete incoming BEEF.
 /// The input_beef is crucial for spending — it contains ancestor transactions
 /// that are needed to construct valid BEEFs for outputs of this transaction.
 ///
 /// Returns `true` if a new req was created, `false` if one already existed
-/// (TS parity with `pr.isNew`), which is left to `serve_request_on`.
+/// (in which case its current status/owner is left untouched — TS parity
+/// with `pr.isNew`).
 pub(super) async fn create_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -1302,78 +1299,132 @@ pub(crate) fn extract_input_outpoints(tx: &Transaction) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// Marks the caller's coins consumed by an internalized transaction's
-/// inputs as spent by it. Runs inside the ambient SQL transaction.
+/// Marks the wallet-tracked coins consumed by an internalized transaction's
+/// inputs as spent. Runs inside the ambient SQL transaction.
 ///
-/// `markUserInputsSpent` of the reference (wallet-toolbox
-/// storage/methods/internalizeAction.ts:73-97) looks the outpoints up without
-/// a user (:39-56) and closes every user's row at them. Here a call moves its
-/// caller's rows alone: another user's coin at the outpoint is closed for
-/// that user on evidence, never on this user's word.
+/// TS parity: wallet-toolbox storage/methods/internalizeAction.ts:73-97
+/// (`markUserInputsSpent`); the outpoint lookup at :39-56 is deliberately NOT
+/// filtered by user — an externally-built payment can consume coins tracked by
+/// any user of this storage, and every stale row at the outpoint must stop
+/// matching coin selection (create_action.rs `allocate_change_input`).
 ///
-/// A row is marked only while it is `spendable` and its `spent_by` is NULL or
-/// already this transaction (the merge path marks again). One claimed by a
-/// competing transaction is left as it is.
+/// Per matching row the mark applies ONLY IF the row is currently `spendable`
+/// AND its `spent_by` is NULL or already this transaction (merge-path
+/// idempotency). A row claimed by a competing transaction is left untouched
+/// and is NOT recorded as a transition.
+///
+/// - Same-user row: `spendable = 0` AND `spent_by = transaction_id`.
+/// - Other-user row: `spendable = 0` only — `spent_by` FK-references the
+///   OWNING user's transactions table rows, so it stays untouched.
 ///
 /// `spending_description` is never written (TS parity: `markUserInputsSpent`
-/// writes none, unlike createAction's spend path, create_action.rs
+/// writes none — unlike createAction's spend path, create_action.rs
 /// `update_output_spent`).
 ///
-/// Answers the `output_id` of each row it marked, for
-/// [`restore_inputs_to_spendable`].
+/// An empty `input_outpoints` returns an empty transition list with no DB
+/// work. Returns the applied transitions for [`restore_inputs_to_spendable`].
 async fn mark_user_inputs_spent(
     conn: &mut SqliteConnection,
     user_id: i64,
     transaction_id: i64,
     input_outpoints: &[(String, u32)],
-) -> Result<Vec<i64>> {
-    let mut marked = Vec::new();
+) -> Result<Vec<SpentInputTransition>> {
+    let mut transitions: Vec<SpentInputTransition> = Vec::new();
+    if input_outpoints.is_empty() {
+        return Ok(transitions);
+    }
+
     let now = Utc::now();
     for (source_txid, vout) in input_outpoints {
-        let rows: Vec<i64> = sqlx::query_scalar(
-            "UPDATE outputs SET spendable = 0, spent_by = ?1, updated_at = ?2 \
-             WHERE user_id = ?3 AND txid = ?4 AND vout = ?5 AND spendable = 1 \
-               AND (spent_by IS NULL OR spent_by = ?1) \
-             RETURNING output_id",
+        let rows = sqlx::query(
+            "SELECT output_id, user_id, spendable, spent_by FROM outputs WHERE txid = ? AND vout = ?",
         )
-        .bind(transaction_id)
-        .bind(now)
-        .bind(user_id)
         .bind(source_txid)
         .bind(*vout as i32)
         .fetch_all(&mut *conn)
         .await?;
-        marked.extend(rows);
+
+        for row in rows {
+            let output_id: i64 = row.get("output_id");
+            let row_user_id: i64 = row.get("user_id");
+            let spendable: bool = row.get("spendable");
+            let spent_by: Option<i64> = row.get("spent_by");
+
+            // Only currently-spendable rows not claimed by a COMPETING
+            // transaction transition (spent_by == this transaction_id is the
+            // idempotent merge re-mark).
+            if !spendable || !(spent_by.is_none() || spent_by == Some(transaction_id)) {
+                continue;
+            }
+
+            if row_user_id == user_id {
+                sqlx::query(
+                    "UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ? WHERE output_id = ?",
+                )
+                .bind(transaction_id)
+                .bind(now)
+                .bind(output_id)
+                .execute(&mut *conn)
+                .await?;
+                transitions.push(SpentInputTransition {
+                    output_id,
+                    set_spent_by: true,
+                });
+            } else {
+                sqlx::query("UPDATE outputs SET spendable = 0, updated_at = ? WHERE output_id = ?")
+                    .bind(now)
+                    .bind(output_id)
+                    .execute(&mut *conn)
+                    .await?;
+                transitions.push(SpentInputTransition {
+                    output_id,
+                    set_spent_by: false,
+                });
+            }
+        }
     }
-    Ok(marked)
+
+    Ok(transitions)
 }
 
-/// Reopens the coins [`mark_user_inputs_spent`] marked.
+/// Reverts the spendability transitions recorded by [`mark_user_inputs_spent`].
 ///
 /// TS parity: wallet-toolbox storage/methods/internalizeAction.ts:120-128
 /// (`restoreInputsToSpendable`), invoked ONLY on broadcast non-success
-/// (:626-636). Reopens ONLY the marked rows — rows skipped at mark
+/// (:626-636). Reverts ONLY the recorded transitions — rows skipped at mark
 /// time (e.g. already spent by a competing transaction) are not in the list,
 /// so a competing `spent_by` is never clobbered. An empty list is a no-op;
 /// applying the same list twice is harmless (the restore is idempotent).
 ///
 /// Since 0.7.4 no broadcaster's word reaches this: a refusal of the
 /// internalize's post is a hint and the coins stay spent by the transaction
-/// (bsv-stack-lean #66). Kept with its tests as the mark's inverse.
+/// (bsv-stack-lean #66). Kept with its tests as the transitions' inverse.
 #[cfg_attr(not(test), allow(dead_code))]
 async fn restore_inputs_to_spendable(
     pool: &sqlx::Pool<sqlx::Sqlite>,
-    marked: &[i64],
+    transitions: &[SpentInputTransition],
 ) -> Result<()> {
+    if transitions.is_empty() {
+        return Ok(());
+    }
+
     let now = Utc::now();
-    for output_id in marked {
-        sqlx::query(
-            "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? WHERE output_id = ?",
-        )
-        .bind(now)
-        .bind(output_id)
-        .execute(pool)
-        .await?;
+    for t in transitions {
+        if t.set_spent_by {
+            sqlx::query(
+                "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? WHERE output_id = ?",
+            )
+            .bind(now)
+            .bind(t.output_id)
+            .execute(pool)
+            .await?;
+        } else {
+            sqlx::query("UPDATE outputs SET spendable = 1, updated_at = ? WHERE output_id = ?")
+                .bind(now)
+                .bind(t.output_id)
+                .execute(pool)
+                .await?;
+        }
     }
 
     Ok(())
@@ -1585,9 +1636,9 @@ fn door_note(instance: &str, word: &str) -> InstanceNote {
 
 /// A take of the door's post, through the one write that applies a take
 /// (`competitor_proof::apply_take_on`): the request to `unmined` from every
-/// word but `completed`, `user`'s row of the txid to `unproven`, each take
-/// recorded; nothing raised while a competitor's checked proof stands.
-/// Another user's row of the txid follows by the monitor.
+/// word but `completed`, every row of the txid that is neither `failed` nor
+/// `completed` to `unproven`, each take recorded; nothing raised while a
+/// competitor's checked proof stands.
 async fn record_door_take(
     storage: &StorageSqlx,
     check: &super::competitor_proof::CompetitorCheck,
@@ -1613,10 +1664,6 @@ async fn record_door_take(
     );
     Ok(applied)
 }
-
-// =============================================================================
-// Failed Broadcast Cleanup
-// =============================================================================
 
 // =============================================================================
 // Tests
@@ -3422,8 +3469,9 @@ mod tests {
     }
 
     /// ts case 1: an owned spendable coin at a consumed outpoint is marked
-    /// spendable = 0 + spent_by = the internalizing transaction, and its id is
-    /// answered. spending_description is never written (TS parity: markUserInputsSpent writes none).
+    /// spendable = 0 + spent_by = the internalizing transaction, and the
+    /// transition records set_spent_by = true. spending_description is never
+    /// written (TS parity: markUserInputsSpent writes none).
     #[tokio::test]
     async fn test_mark_inputs_spent_owned_coin() {
         let storage = create_test_storage().await;
@@ -3441,7 +3489,13 @@ mod tests {
                 .unwrap();
         drop(conn);
 
-        assert_eq!(transitions, vec![output_id]);
+        assert_eq!(
+            transitions,
+            vec![SpentInputTransition {
+                output_id,
+                set_spent_by: true
+            }]
+        );
         let (spendable, spent_by, desc) = output_state(&storage, output_id).await;
         assert!(!spendable);
         assert_eq!(spent_by, Some(spender_tx_id));
@@ -3460,7 +3514,7 @@ mod tests {
         let spender_tx_id =
             insert_existing_tx(&storage, user_id, &"22".repeat(32), "unproven").await;
 
-        let mut conn = storage.writer().acquire().await.unwrap();
+        let mut conn = storage.pool().acquire().await.unwrap();
         let transitions =
             mark_user_inputs_spent(&mut conn, user_id, spender_tx_id, &[("33".repeat(32), 7)])
                 .await
@@ -3502,7 +3556,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut conn = storage.writer().acquire().await.unwrap();
+        let mut conn = storage.pool().acquire().await.unwrap();
         let transitions = mark_user_inputs_spent(
             &mut conn,
             user_id,
@@ -3522,10 +3576,12 @@ mod tests {
         assert_eq!(spent_by, Some(competing_tx_id), "no overwrite");
     }
 
-    /// The lookup is the caller's (the reference's :39-56 has no user):
-    /// another user's row at the outpoint keeps its state.
+    /// ts case 4: the outpoint lookup is cross-user (TS :39-56). Both users'
+    /// rows at the outpoint flip spendable = 0, but ONLY the internalizing
+    /// user's row gets spent_by — the other user's spent_by FK-references
+    /// THEIR transactions and stays untouched.
     #[tokio::test]
-    async fn test_mark_inputs_spent_marks_the_callers_row_alone() {
+    async fn test_mark_inputs_spent_cross_user_rows() {
         let storage = create_test_storage().await;
         let user_a = create_test_user(&storage).await;
         let user_b = create_second_user(&storage).await;
@@ -3542,19 +3598,90 @@ mod tests {
                 .unwrap();
         drop(conn);
 
+        assert_eq!(transitions.len(), 2);
+        assert!(
+            transitions
+                .iter()
+                .any(|t| t.output_id == out_a && t.set_spent_by),
+            "owner row records set_spent_by = true"
+        );
+        assert!(
+            transitions
+                .iter()
+                .any(|t| t.output_id == out_b && !t.set_spent_by),
+            "other-user row records set_spent_by = false"
+        );
+
+        let (spendable, spent_by, _) = output_state(&storage, out_a).await;
+        assert!(!spendable);
+        assert_eq!(spent_by, Some(spender_tx_id));
+        let (spendable, spent_by, _) = output_state(&storage, out_b).await;
+        assert!(!spendable);
+        assert_eq!(spent_by, None, "cross-user spent_by must stay untouched");
+    }
+
+    /// ts case 5: restore reverses both transition shapes — set_spent_by
+    /// rows get spendable = 1 + spent_by = NULL; spendable-only rows get
+    /// spendable = 1 with spent_by untouched.
+    #[tokio::test]
+    async fn test_restore_reverses_transitions() {
+        let storage = create_test_storage().await;
+        let user_a = create_test_user(&storage).await;
+        let user_b = create_second_user(&storage).await;
+        let coin_txid = "11".repeat(32);
+        let (_ta, out_a) = seed_change_coin(&storage, user_a, &coin_txid, 0, 5000).await;
+        let (_tb, out_b) = seed_change_coin(&storage, user_b, &coin_txid, 0, 5000).await;
+        let spender_tx_id =
+            insert_existing_tx(&storage, user_a, &"22".repeat(32), "unproven").await;
+
+        let mut conn = storage.writer().acquire().await.unwrap();
+        let transitions =
+            mark_user_inputs_spent(&mut conn, user_a, spender_tx_id, &[(coin_txid.clone(), 0)])
+                .await
+                .unwrap();
+        drop(conn);
+        assert_eq!(transitions.len(), 2);
+
+        restore_inputs_to_spendable(storage.writer(), &transitions)
+            .await
+            .unwrap();
+
+        let (spendable, spent_by, _) = output_state(&storage, out_a).await;
+        assert!(spendable);
+        assert_eq!(spent_by, None);
+        let (spendable, spent_by, _) = output_state(&storage, out_b).await;
+        assert!(spendable);
+        assert_eq!(spent_by, None);
+    }
+
+    /// In a store of several users the lookup is the caller's (the reference's :39-56 has no user):
+    /// another user's row at the outpoint keeps its state.
+    #[tokio::test]
+    async fn test_mark_inputs_spent_marks_the_callers_row_alone() {
+        let storage = create_test_storage().await;
+        let user_a = create_test_user(&storage).await;
+        let user_b = create_second_user(&storage).await;
+        let coin_txid = "11".repeat(32);
+        let (_ta, out_a) = seed_change_coin(&storage, user_a, &coin_txid, 0, 5000).await;
+        let (_tb, out_b) = seed_change_coin(&storage, user_b, &coin_txid, 0, 5000).await;
+        let spender_tx_id =
+            insert_existing_tx(&storage, user_a, &"22".repeat(32), "unproven").await;
+
+        let mut conn = storage.writer().acquire().await.unwrap();
+        let transitions = several::mark_callers_inputs_spent(
+            &mut conn,
+            (user_a, spender_tx_id),
+            &[(coin_txid.clone(), 0)],
+        )
+        .await
+        .unwrap();
+        drop(conn);
+
         assert_eq!(transitions, vec![out_a]);
         let (spendable, spent_by, _) = output_state(&storage, out_a).await;
         assert!(!spendable);
         assert_eq!(spent_by, Some(spender_tx_id));
         let (spendable, spent_by, _) = output_state(&storage, out_b).await;
-        assert!(spendable);
-        assert_eq!(spent_by, None);
-
-        // ts case 5: restore reverses the mark.
-        restore_inputs_to_spendable(storage.writer(), &transitions)
-            .await
-            .unwrap();
-        let (spendable, spent_by, _) = output_state(&storage, out_a).await;
         assert!(spendable);
         assert_eq!(spent_by, None);
     }

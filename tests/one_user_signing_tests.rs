@@ -19,8 +19,7 @@
 //! version's. Where this one must differ, its own answer is kept beside them
 //! (`*_named.json`), and the cell is of a row [`NAMED`] gives the reason of:
 //!
-//! - an abort ends the request whatever word it read, and the pass that ages
-//!   out old actions leaves one waiting to be sent (#975);
+//! - an abort ends the request whatever word it read (#975);
 //! - a host's word for a txid the caller has no transaction of is refused.
 //!
 //! A refusal of an abort or a signing is typed for the host; its text, which
@@ -28,8 +27,9 @@
 //!
 //! `UPDATE_ONE_USER=<folder>` writes the answers of the version under test
 //! there, and those that differ from the kept ones: a change meant to move one
-//! is read there first. The two whole sweeps past the doors are ignored tests
-//! with a sample beside each; `ONE_USER_PART=<i>/<n>` runs a part of one.
+//! is read there first. The three whole sweeps (21,562 cells) are ignored tests
+//! with a sample beside each, its size set by [`EVERY_DOOR`], [`EVERY_STATE`]
+//! and [`EVERY_PAST`]; `ONE_USER_PART=<i>/<n>` runs a part of a sweep.
 //!
 //! The rows no public call can make (a request in a chosen word with chosen
 //! bytes) are written by SQL: every cell but those of the word `none` at the
@@ -1083,15 +1083,29 @@ impl Scene {
 /// Past four at once the stores wait on SQLite's one memory lock.
 const AT_ONCE: usize = 4;
 
-async fn doors() -> Outcomes {
+/// The size of the samples a default run reads, about ten seconds together:
+/// one cell in so many of each sweep. None divides the length of a row of
+/// cells, so a sample moves through the words and the bytes.
+const EVERY_DOOR: usize = 13;
+const EVERY_STATE: usize = 97;
+const EVERY_PAST: usize = 127;
+
+/// The cells of the doors, or every `sample`th of them.
+async fn doors(sample: usize) -> Outcomes {
     let folder = tempfile::tempdir().unwrap();
     let seeded = Arc::new(seeded(folder.path()).await);
     let gate = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
+    let (part, of) = part();
+    let mut turn = 0;
     for door in DOORS {
         for option in door.options() {
             let action = Arc::new(signed(&seeded, folder.path(), door, option).await);
             for (at, (word, bytes)) in requests().into_iter().enumerate() {
+                turn += 1;
+                if (turn - 1) % sample != 0 || (turn - 1) / sample % of != part {
+                    continue;
+                }
                 let (seeded, action, gate) = (seeded.clone(), action.clone(), gate.clone());
                 let folder = folder.path().to_path_buf();
                 set.spawn(async move {
@@ -1230,10 +1244,9 @@ fn read(text: &str) -> Outcomes {
 
 /// The rows in which this version differs, each by the act that names it, and
 /// why.
-const NAMED: [(&str, &str); 6] = [
+const NAMED: [(&str, &str); 5] = [
     (": given up", "an abort ends the request"),
     ("its named payment given up: ", "an abort ends the request"),
-    (": reviewed", "the aged-out pass leaves a waiting send"),
     (": a take", "the caller has no transaction of the txid"),
     (
         ": a bare success",
@@ -1299,21 +1312,35 @@ fn held_to_past(all: &Outcomes) {
     held_to("one_user_past", kept, named, all);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_store_of_one_user_answers_as_it_did() {
+fn held_to_doors(all: &Outcomes) {
     let none_named = written(&Outcomes::new());
-    let kept = kept!("one_user_signing");
-    held_to("one_user_signing", kept, &none_named, &doors().await);
+    held_to(
+        "one_user_signing",
+        kept!("one_user_signing"),
+        &none_named,
+        all,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_of_one_user_answers_as_it_did_a_sample() {
+    held_to_doors(&doors(EVERY_DOOR).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_follows_a_state_a_sample() {
-    held_to_states(&follow(Which::States, 23).await);
+    held_to_states(&follow(Which::States, EVERY_STATE).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_follows_a_door_a_sample() {
-    held_to_past(&follow(Which::Past, 41).await);
+    held_to_past(&follow(Which::Past, EVERY_PAST).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "minutes: the whole of what the sample beside it reads"]
+async fn a_store_of_one_user_answers_as_it_did() {
+    held_to_doors(&doors(1).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

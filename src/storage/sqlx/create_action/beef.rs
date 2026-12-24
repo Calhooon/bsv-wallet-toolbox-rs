@@ -1,3 +1,4 @@
+use super::super::several;
 use super::beef_graph::{
     describe_invalid_beef, merge_beef_linked, needed_by_roots, prune_beef_to_roots,
 };
@@ -14,8 +15,8 @@ use std::collections::HashSet;
 
 /// `trustSelf: 'known'`: a txid-only entry of the caller's `inputBEEF` that
 /// names a transaction this wallet's storage holds is the wallet's own
-/// evidence (`user`'s own row, or a proven one), so storage answers for it
-/// before `verify_valid` (ts-stack@edf6e03 wallet-toolbox `src/storage/methods/createAction.ts:876`, `906-911`,
+/// evidence, so storage answers for it before `verify_valid` (ts-stack@edf6e03
+/// wallet-toolbox `src/storage/methods/createAction.ts:876`, `906-911`,
 /// `923-963`; the bytes and the proof from storage, `996-1002`). bsv-rs 0.4.2
 /// reads a txid-only entry as valid only when the BEEF proves it; that is the
 /// rule for a stranger's BEEF at a door, not for the wallet's known inputs.
@@ -424,11 +425,10 @@ pub(super) struct CallerWord<'a> {
 ///
 /// - `createAction` judges the unproven raw transactions the caller's
 ///   `inputBEEF` brings that the assembly does not prove and the store does
-///   not hold for the caller (`held`: a transaction of the caller's own, or
-///   a proven one, was judged at its own door; another user's row says
-///   nothing of these bytes to this caller), the same set whatever the
-///   caller asks back (every option assembles the inputs, `returnTXIDOnly`
-///   too, #454, #463);
+///   not hold (`held`: a transaction with a row in `transactions`,
+///   `proven_tx_reqs` or `proven_txs` was judged at its own door), the
+///   same set whatever the caller asks back (every option assembles the
+///   inputs, `returnTXIDOnly` too, #454, #463);
 /// - `processAction` judges none: every transaction a post carries is the
 ///   store's, the posted roots (the wallet's own) and their stored ancestry
 ///   alike (the caller's bytes judged here at create, the wallet's earlier
@@ -452,22 +452,24 @@ fn judged_set(caller: &Beef, assembled: &Beef, held: &HashSet<String>) -> HashSe
         .collect()
 }
 
-/// The txids of `txids` already judged for the word's user: one of its own
-/// rows in `transactions`, or a proven transaction, read on the pre-check's
-/// reader.
+/// The txids of `txids` the store holds: a row in `transactions`,
+/// `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader.
 async fn store_holds(
     conn: &mut SqliteConnection,
     user_id: i64,
     txids: &[String],
 ) -> Result<HashSet<String>> {
+    if several::holds_several_users_on(&mut *conn).await? {
+        return several::judged_for(conn, user_id, txids).await;
+    }
     let mut held = HashSet::new();
     for txid in txids {
         let holds: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid IN (?1, upper(?1)) AND user_id = ?2) \
+            "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid = ?1) \
+             OR EXISTS(SELECT 1 FROM proven_tx_reqs WHERE txid = ?1) \
              OR EXISTS(SELECT 1 FROM proven_txs WHERE txid = ?1)",
         )
         .bind(txid)
-        .bind(user_id)
         .fetch_one(&mut *conn)
         .await?;
         if holds {

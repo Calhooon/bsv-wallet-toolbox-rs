@@ -46,8 +46,7 @@
 //! the wallet's own post (`process_action`). The rule: the request to
 //! `unmined` from every word but `completed`; every row of the txid that is
 //! neither `failed` nor `completed` to `unproven` (the unfail task alone
-//! lifts `failed`, its recovery; the wallet's own post moves its caller's
-//! rows alone); each take recorded; never while a
+//! lifts `failed`, its recovery); each take recorded; never while a
 //! competitor's checked proof stands, or is on record as a verdict against
 //! a `failed` row of the txid (`abort_recovery::FailedState::Evidence`). A
 //! take heard while one stands raises nothing: no word moves, no row is
@@ -60,8 +59,7 @@
 use super::storage_sqlx::{history_when_taken, record_last_take_on};
 use sqlx::SqliteConnection;
 
-use super::several::{request_need_on, serve_request_on, Beside, RequestNeed};
-use super::StorageSqlx;
+use super::{several, StorageSqlx};
 use crate::storage::traits::WalletStorageReader;
 use crate::Result;
 
@@ -458,20 +456,10 @@ pub(crate) enum TakeRows {
     /// the txid is live after the lift.
     HeldAndOpen,
     /// [`Self::Held`]'s rows of one user, for that user's own call (its
-    /// receipt, or its word after a post): another user's row of the txid,
-    /// and its coins, follow by the monitor. With no taker named, a request
-    /// another user's row needs is one to send.
+    /// receipt, or its word after a post). In a store of several users
+    /// another user's row of the txid, and its coins, follow by the monitor;
+    /// in a store of one it is [`Self::Held`].
     HeldOf(i64),
-}
-
-impl TakeRows {
-    /// The one user whose rows the take moves, where it names one.
-    fn owner(self) -> Option<i64> {
-        match self {
-            Self::HeldOf(user_id) => Some(user_id),
-            Self::Held | Self::LiftFailed | Self::HeldAndOpen => None,
-        }
-    }
 }
 
 /// What [`apply_take_on`] did.
@@ -511,19 +499,13 @@ pub(crate) async fn apply_take_on(
     if let Some(refused) = standing_refusal_on(conn, check, takers, now).await? {
         return Ok(refused);
     }
+    let (rows, owner) = several::rows_of_take_on(conn, rows).await?;
     // THE RULE BY STATE (`abort_recovery`): each `failed` outgoing row of
     // the txid is read in this write. Released on no evidence, a row is
     // recovered here; its inputs still locked, it stays ended with its free
     // inputs marked spent by it again.
-    // Evidence against any row of the txid is evidence against the txid; the
-    // rest reads the rows the take is to move.
-    let owner = rows.owner();
-    let mut failed =
-        super::abort_recovery::failed_outgoing_rows(conn, txid, &check.outpoints).await?;
-    failed.retain(|r| {
-        r.state == super::abort_recovery::FailedState::Evidence
-            || owner.is_none_or(|owner| owner == r.user_id)
-    });
+    let failed = super::abort_recovery::failed_outgoing_rows(conn, txid, &check.outpoints).await?;
+    let failed = several::failed_rows_of(failed, owner);
     if let Some(refused) = row_refusal_on(conn, txid, &failed, takers, now).await? {
         return Ok(refused);
     }
@@ -550,7 +532,11 @@ pub(crate) async fn apply_take_on(
     {
         super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], owner, now).await?;
     }
-    lift_rows_on(conn, txid, rows, now).await?;
+    if let Some(user_id) = owner {
+        several::lift_rows_of_on(conn, txid, user_id, now).await?;
+    } else {
+        lift_rows_on(conn, txid, rows, now).await?;
+    }
     raise_or_hold_on(conn, txid, takers, rows, now).await?;
     for (provider, word) in takers {
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
@@ -685,19 +671,16 @@ async fn lift_rows_on(
     let rows_sql = match rows {
         TakeRows::Held | TakeRows::HeldAndOpen | TakeRows::HeldOf(_) => {
             "UPDATE transactions SET status = 'unproven', updated_at = ? \
-             WHERE txid = ? AND (? IS NULL OR user_id = ?) \
-               AND status NOT IN ('failed', 'completed')"
+             WHERE txid = ? AND status NOT IN ('failed', 'completed')"
         }
         TakeRows::LiftFailed => {
             "UPDATE transactions SET status = 'unproven', updated_at = ? \
-             WHERE txid = ? AND (? IS NULL OR user_id = ?) AND status <> 'completed'"
+             WHERE txid = ? AND status <> 'completed'"
         }
     };
     sqlx::query(rows_sql)
         .bind(now)
         .bind(txid)
-        .bind(rows.owner())
-        .bind(rows.owner())
         .execute(&mut *conn)
         .await?;
     if rows == TakeRows::LiftFailed {
@@ -711,9 +694,7 @@ async fn lift_rows_on(
 /// unrecovered (its inputs locked): then it keeps its word, raised only for
 /// a live row of another user, and the take is a hint on its history. The
 /// send-waiting pass's take ([`TakeRows::HeldAndOpen`]) reopens no ended
-/// request beside rows that are all ended or proven. A word that names no
-/// taker (a host's bare success) is no take beside another user's row that
-/// needs the request: it is left to its send, or made one to send.
+/// request beside rows that are all ended or proven.
 async fn raise_or_hold_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -730,14 +711,8 @@ async fn raise_or_hold_on(
     .fetch_one(&mut *conn)
     .await?;
     if stands == 0 || live > 0 {
-        if let (true, Some(owner)) = (takers.is_empty(), rows.owner()) {
-            // One user's word: `unmined` on it would end the send another
-            // user's row waits for.
-            let others = Beside::User(owner);
-            if request_need_on(conn, txid, others).await? != RequestNeed::Nothing {
-                serve_request_on(conn, txid, None, now).await?;
-                return Ok(());
-            }
+        if several::serves_another_on(conn, txid, takers, rows, now).await? {
+            return Ok(());
         }
         // One taken from a word that asks for no proof starts the schedule
         // of a taken payment; one already on it keeps its counts.

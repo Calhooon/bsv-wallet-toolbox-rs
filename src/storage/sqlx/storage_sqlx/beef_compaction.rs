@@ -1,17 +1,14 @@
 use super::{parse_input_txids, prune_beef_to_roots, Result, StorageSqlx};
 
-/// A request's id and txid, its input BEEF and its raw bytes.
-type StoredRequest = (i64, String, Vec<u8>, Option<Vec<u8>>);
-
 impl StorageSqlx {
     pub(super) async fn compact_input_beefs_impl(&self) -> Result<u32> {
         use bsv_rs::transaction::{Beef, MerklePath};
 
         // Find completed proven_tx_reqs with non-null input_beef.
         // Process in batches of 50 to avoid holding the connection too long.
-        let rows: Vec<StoredRequest> = sqlx::query_as(
+        let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
             r#"
-            SELECT proven_tx_req_id, txid, input_beef, raw_tx
+            SELECT proven_tx_req_id, input_beef, raw_tx
             FROM proven_tx_reqs
             WHERE status = 'completed'
               AND input_beef IS NOT NULL
@@ -29,7 +26,7 @@ impl StorageSqlx {
 
         let mut compacted = 0u32;
 
-        for (req_id, subject, beef_bytes, raw_tx) in &rows {
+        for (req_id, beef_bytes, raw_tx) in &rows {
             let mut beef = match Beef::from_binary(beef_bytes) {
                 Ok(b) => b,
                 Err(_) => continue,
@@ -124,19 +121,9 @@ impl StorageSqlx {
             // (`Beef::trim_known_proven` is root-blind: it walks from whichever
             // transactions nothing else spends, which can drop an unproven input
             // that a proven sibling happens to descend from.)
-            // Beside other users inputs are read from a copy that hashes to
-            // the request's txid; with none held the BEEF keeps every entry.
-            let copy = {
-                let mut conn = self.pool().acquire().await?;
-                if crate::storage::sqlx::several::holds_several_users_on(&mut conn).await? {
-                    let copy = super::hashing_copy_on(&mut conn, subject, raw_tx.as_deref());
-                    copy.await?.map(|copy| copy.raw_tx)
-                } else {
-                    raw_tx.clone()
-                }
-            };
-            if let Some(copy) = copy {
-                if let Ok(roots) = parse_input_txids(&copy) {
+            let raw_tx = super::super::several::bytes_to_compact(self, *req_id, raw_tx).await?;
+            if let Some(raw) = &raw_tx {
+                if let Ok(roots) = parse_input_txids(raw) {
                     if let Err(e) = prune_beef_to_roots(&mut beef, &roots) {
                         tracing::warn!(
                             req_id,

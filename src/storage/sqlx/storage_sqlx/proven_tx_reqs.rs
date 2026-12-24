@@ -1,13 +1,9 @@
-use super::super::abort_recovery::note_request_on;
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
-use super::super::several::{notify_of, row_read_on, UnminedCause};
+use super::super::several;
 use super::history_off_schedule;
 use super::list_outputs::{bind_all, push_page};
-use super::{
-    append_req_history_note, commit, FindProvenTxReqsArgs, MerklePath, Result, Row, StorageSqlx,
-    TableProvenTxReq,
-};
+use super::{commit, FindProvenTxReqsArgs, MerklePath, Result, Row, StorageSqlx, TableProvenTxReq};
 
 /// Upper bound on the proof-less `transactions` rows ONE
 /// [`StorageSqlx::adopt_unproven_transactions`] pass turns into
@@ -29,62 +25,35 @@ pub struct UnprovenAdoption {
     pub reqs_created: u64,
 }
 
-/// What an adoption rests on: the `word` its transaction reads, or nothing
-/// said in a store of one user.
-async fn adoption_cause_on(
-    conn: &mut sqlx::SqliteConnection,
-    word: String,
-) -> Result<UnminedCause> {
-    Ok(
-        if super::super::several::holds_several_users_on(conn).await? {
-            UnminedCause::RowRead(word)
-        } else {
-            UnminedCause::NobodyElse
-        },
-    )
-}
-
 impl StorageSqlx {
     // =========================================================================
     // ProvenTxReq Repository
     // =========================================================================
 
-    /// Every user's proof requests: the store's own passes read it.
+    /// Find proven tx requests.
     pub async fn find_proven_tx_reqs_internal(
         &self,
         args: &FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.read_proven_tx_reqs(None, args).await
+        self.read_proven_tx_reqs(args, "").await
     }
 
-    /// The proof requests of the transactions `user_id` holds, whatever
-    /// their status, each `notify` naming that user's transactions alone.
-    pub(super) async fn find_proven_tx_reqs_of(
+    /// The proof requests `args` asks for, `narrowed` by a further condition
+    /// (a store of several users answers a caller its own,
+    /// `several::proven_tx_reqs_of`).
+    pub(in crate::storage::sqlx) async fn read_proven_tx_reqs(
         &self,
-        user_id: i64,
         args: &FindProvenTxReqsArgs,
-    ) -> Result<Vec<TableProvenTxReq>> {
-        self.read_proven_tx_reqs(Some(user_id), args).await
-    }
-
-    async fn read_proven_tx_reqs(
-        &self,
-        user_id: Option<i64>,
-        args: &FindProvenTxReqsArgs,
+        narrowed: &str,
     ) -> Result<Vec<TableProvenTxReq>> {
         let mut sql = String::from(
-            "SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history, \
-             notified, raw_tx, input_beef, batch, notify, created_at, updated_at",
+            r#"
+            SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history,
+                   notified, raw_tx, input_beef, batch, notify, created_at, updated_at
+            FROM proven_tx_reqs
+            WHERE 1=1
+            "#,
         );
-        // A lookup a request: made only for the user whose ids it cuts to.
-        if user_id.is_some() {
-            sql.push_str(
-                ", (SELECT json_group_array(t.transaction_id) FROM transactions t \
-                 WHERE t.txid IN (proven_tx_reqs.txid, upper(proven_tx_reqs.txid)) \
-                 AND t.user_id = ?) AS held",
-            );
-        }
-        sql.push_str(" FROM proven_tx_reqs WHERE 1=1");
 
         if let Some(ref statuses) = args.status {
             if !statuses.is_empty() {
@@ -107,13 +76,7 @@ impl StorageSqlx {
         if args.base.since.is_some() {
             sql.push_str(" AND updated_at > ?");
         }
-
-        if user_id.is_some() {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM transactions t WHERE t.user_id = ? \
-                 AND t.txid IN (proven_tx_reqs.txid, upper(proven_tx_reqs.txid)))",
-            );
-        }
+        sql.push_str(narrowed);
 
         // Order
         if args.base.order_descending.unwrap_or(false) {
@@ -126,9 +89,6 @@ impl StorageSqlx {
         let page = push_page(&mut sql, args.base.paged.as_ref());
 
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-        if let Some(user_id) = user_id {
-            query = query.bind(user_id);
-        }
 
         if let Some(ref statuses) = args.status {
             for word in statuses.iter().flat_map(|s| spellings(*s)) {
@@ -145,10 +105,6 @@ impl StorageSqlx {
         if let Some(ref since) = args.base.since {
             query = query.bind(since);
         }
-
-        if let Some(user_id) = user_id {
-            query = query.bind(user_id);
-        }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
         let mut reqs = Vec::new();
@@ -156,7 +112,6 @@ impl StorageSqlx {
             let word: String = row.get("status");
 
             let notified_val: i32 = row.get("notified");
-            let notify: String = row.try_get("notify").unwrap_or_default();
 
             reqs.push(TableProvenTxReq {
                 proven_tx_req_id: row.get("proven_tx_req_id"),
@@ -165,10 +120,7 @@ impl StorageSqlx {
                 attempts: row.get("attempts"),
                 history: row.get("history"),
                 notified: notified_val != 0,
-                notify: match user_id {
-                    Some(_) => notify_of(&notify, &row.try_get::<String, _>("held")?)?,
-                    None => notify,
-                },
+                notify: row.try_get::<String, _>("notify").unwrap_or_default(),
                 raw_tx: row.try_get("raw_tx").ok().flatten(),
                 input_beef: row.try_get("input_beef").ok().flatten(),
                 proven_tx_id: row.get("proven_tx_id"),
@@ -223,8 +175,7 @@ impl StorageSqlx {
     /// 2. **Adopt.** For up to [`ADOPT_UNPROVEN_TX_LIMIT`] remaining
     ///    proof-less rows (status `'completed'`/`'unproven'`, a txid, NO
     ///    req), create the req as `'unmined'` with the row's bytes, else the
-    ///    held proof row's (with neither, none is created), the row's word
-    ///    noted as what it rests on (`unmined_cause`) — "broadcast
+    ///    held proof row's (with neither, none is created) — "broadcast
     ///    externally, awaiting a proof", the same status the nosend-merge
     ///    path uses for an externally-broadcast tx. From here the ordinary
     ///    triage → fetch → [`StorageSqlx::ingest_merkle_proof`] flow owns
@@ -354,21 +305,16 @@ impl StorageSqlx {
             .execute(&mut *wtx)
             .await?
             .rows_affected();
-            if asks > 0 {
-                if let Some(word) = row_read_on(&mut wtx, &txid).await? {
-                    if let Some(note) = adoption_cause_on(&mut wtx, word).await?.note(now) {
-                        note_request_on(&mut wtx, &txid, note).await?;
-                    }
-                }
+            if asks > 0 && several::holds_several_users_on(&mut wtx).await? {
+                several::note_row_read_on(&mut wtx, &txid, now).await?;
             }
             commit(wtx).await?;
         }
 
         // 2. Adopt the req-less remainder, bounded per pass.
-        type Candidate = (i64, String, String, Vec<u8>, Option<Vec<u8>>);
-        let candidates: Vec<Candidate> = sqlx::query_as(
+        let candidates: Vec<(String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
             r#"
-            SELECT t.transaction_id, t.status, t.txid, COALESCE(t.raw_tx, p.raw_tx), t.input_beef
+            SELECT t.txid, COALESCE(t.raw_tx, p.raw_tx), t.input_beef
             FROM transactions t
             LEFT JOIN proven_txs p ON p.txid = t.txid
             WHERE t.proven_tx_id IS NULL
@@ -384,17 +330,14 @@ impl StorageSqlx {
         .fetch_all(self.pool())
         .await?;
 
-        for (transaction_id, word, txid, raw_tx, input_beef) in candidates {
-            // The word the request rests on is on its history, and the row
-            // still reads it in this write.
-            let cause = {
-                let mut conn = self.pool().acquire().await?;
-                adoption_cause_on(&mut conn, word.clone()).await?
-            };
-            let history = cause.note(now).map_or_else(
-                || "{}".to_string(),
-                |note| append_req_history_note("{}", note),
-            );
+        for (txid, raw_tx, input_beef) in candidates {
+            let mut wtx = self.write_tx().await?;
+            let several = several::holds_several_users_on(&mut wtx).await?;
+            if several && several::row_read_on(&mut wtx, &txid).await?.is_none() {
+                // The row has moved on since the SELECT: nothing says a
+                // broadcaster took it.
+                continue;
+            }
             // `txid` is UNIQUE on proven_tx_reqs, so OR IGNORE makes the
             // adoption atomic against any concurrent creator (a req that
             // appeared since the SELECT keeps its own owner/status).
@@ -402,21 +345,21 @@ impl StorageSqlx {
                 r#"
                 INSERT OR IGNORE INTO proven_tx_reqs
                     (txid, status, attempts, history, notify, notified, raw_tx, input_beef, created_at, updated_at)
-                SELECT ?, 'unmined', 0, ?, '{}', 0, ?, ?, ?, ?
-                WHERE EXISTS (SELECT 1 FROM transactions WHERE transaction_id = ? AND status = ?)
+                VALUES (?, 'unmined', 0, '{}', '{}', 0, ?, ?, ?, ?)
                 "#,
             )
             .bind(&txid)
-            .bind(history)
             .bind(&raw_tx)
             .bind(&input_beef)
             .bind(now)
             .bind(now)
-            .bind(transaction_id)
-            .bind(&word)
-            .execute(&mut *self.writer_conn().await?)
+            .execute(&mut *wtx)
             .await?
             .rows_affected();
+            if several && created > 0 {
+                several::note_row_read_on(&mut wtx, &txid, now).await?;
+            }
+            commit(wtx).await?;
             if created > 0 {
                 out.reqs_created += 1;
                 tracing::debug!(

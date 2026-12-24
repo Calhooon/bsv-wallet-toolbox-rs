@@ -46,6 +46,7 @@ use outputs::{
 use tracker::{confirm_caller_beef_roots, CachedTracker, TrackerAnswers};
 use validation::validate_create_action_args;
 
+pub(super) use super::several::rebuild_beef_for_post;
 #[cfg(feature = "bench-support")]
 pub(crate) use allocation::benchmark_allocate_change_input;
 pub(super) use allocation::*;
@@ -53,9 +54,9 @@ pub(crate) use allocation::{InFlightPicks, PickReservation};
 pub(super) use beef_graph::*;
 pub(super) use beef_storage::*;
 pub(super) use beef_walk::*;
+pub(super) use broadcast::rebuild_beef_for;
 #[cfg(test)]
 pub(super) use broadcast::rebuild_beef_for_broadcast;
-pub(super) use broadcast::{rebuild_beef_for, rebuild_beef_for_post};
 pub(super) use outputs::find_or_insert_output_basket;
 pub(super) use own_word::{judge_own_tx, own_word_tip, OwnTip};
 pub(crate) use proof_asks::ProofAsks;

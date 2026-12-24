@@ -109,9 +109,10 @@ async fn current_store(path: &str) {
     close(storage).await;
 }
 
-/// The store's pools were closed a moment ago and their connections may still
-/// be letting go of the file: `c` waits for them, where [`raw`]'s own zero
-/// timeout answers "database is locked" at once.
+/// THE TEST'S OWN RACE, which the version before this one has too, and no
+/// fault of the store: its pools were closed a moment ago and their
+/// connections may still be letting go of the file. `c` waits for them, where
+/// [`raw`]'s own zero timeout answers "database is locked" at once.
 async fn wait_for_closing_connections(c: &mut SqliteConnection) {
     sqlx::query("PRAGMA busy_timeout = 5000")
         .execute(c)

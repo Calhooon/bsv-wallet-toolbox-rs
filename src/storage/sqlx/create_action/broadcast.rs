@@ -1,16 +1,13 @@
 use super::super::recovery_records::record_inputs_on;
-use super::super::several::holds_several_users_on;
 use super::super::storage_sqlx::{
     bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
 };
 use super::beef_graph::prune_beef_to_roots;
-use super::beef_storage::BeefTxData;
-use super::beef_storage::Whose;
+use super::beef_storage::{BeefTxData, Whose};
 use super::beef_walk::beef_walk_for;
 use super::proof_asks::Turn;
 use super::StorageSqlx;
 use crate::error::Result;
-use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::services::traits::{BlockHeader, WalletServices};
 use crate::storage::traits::WalletStorageReader;
 use bsv_rs::transaction::{Beef, ChainTracker, MerklePath};
@@ -312,7 +309,7 @@ async fn complete_fetched_proof(
 ///
 /// # Arguments
 /// * `conn` - SQLite connection
-/// * `whose` - Whose payment is posted: the words that stop it are that user's
+/// * `whose` - Whose payment is posted
 /// * `input_txids` - Input txids extracted from the raw transaction being broadcast
 /// * `storage` - Optional storage backend for network fallback
 ///
@@ -358,36 +355,6 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for(
     Ok(beef)
 }
 
-/// The ancestry of `txid`, whose inputs are `input_txids`, for a post of it:
-/// built for one user after another who pays with it (a row of it that is
-/// neither given up nor kept from sending) until one's words allow it. A
-/// parent one payer gave up stops that payer's payment alone. With no payer
-/// it is the store's own work.
-pub(in crate::storage::sqlx) async fn rebuild_beef_for_post(
-    conn: &mut SqliteConnection,
-    writer: &SqlitePool,
-    txid: &str,
-    input_txids: &[String],
-    storage: &StorageSqlx,
-) -> Result<Beef> {
-    let payers: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM transactions WHERE txid = ? \
-           AND status NOT IN ('failed', 'nosend', 'nonfinal', 'unsigned') ORDER BY user_id",
-    )
-    .bind(txid)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut payers = payers.into_iter().map(Whose::Payment);
-    let mut whose = payers.next().unwrap_or(Whose::Store);
-    loop {
-        let built = rebuild_beef_for(&mut *conn, whose, writer, input_txids, Some(storage)).await;
-        whose = match (built, payers.next()) {
-            (Err(crate::Error::FailedAncestor { .. }), Some(next)) => next,
-            (built, _) => return built,
-        };
-    }
-}
-
 /// [`rebuild_beef_for`] the store's own work.
 #[cfg(test)]
 pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
@@ -399,35 +366,31 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
     rebuild_beef_for(conn, Whose::Store, writer, input_txids, storage).await
 }
 
-/// Keep a transaction a provider served: its request `unmined`, the
-/// network's hold of it and what it spends on record in the same write, all or
-/// none. A request the store has is left.
-async fn keep_fetched_tx(storage: &StorageSqlx, txid: &str, raw_tx: &[u8]) -> Result<()> {
+/// The bytes of `txid` a provider gave, stored as a request that waits for its
+/// proof, with what they spend: one write, both or neither.
+async fn store_fetched_bytes(
+    storage: &StorageSqlx,
+    txid: &str,
+    raw_tx: &[u8],
+) -> crate::Result<()> {
     let now = Utc::now();
-    let mut tx = storage.write_tx().await?;
+    let mut write = storage.write_tx().await?;
     let made = sqlx::query(
-        "INSERT OR IGNORE INTO proven_tx_reqs \
-           (txid, status, raw_tx, history, notify, created_at, updated_at) \
-         VALUES (?, 'unmined', ?, '{}', '{}', ?, ?)",
+        r#"
+        INSERT OR IGNORE INTO proven_tx_reqs
+            (txid, status, raw_tx, history, notify, created_at, updated_at)
+        VALUES (?, 'unmined', ?, '{}', '{}', ?, ?)
+        "#,
     )
     .bind(txid)
     .bind(raw_tx)
     .bind(now)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *write)
     .await?;
-    // In a store of one user nobody shares the request: its word needs no take.
-    if made.rows_affected() > 0 && holds_several_users_on(&mut tx).await? {
-        super::super::held_receipts::record_take_on(
-            &mut tx,
-            txid,
-            BROADCAST_PROVIDER_CHAIN,
-            BROADCAST_STATUS_SEEN,
-        )
-        .await?;
-    }
-    record_inputs_on(&mut tx, txid, raw_tx).await?;
-    commit(tx).await
+    super::super::several::record_held_on(&mut write, txid, made.rows_affected()).await?;
+    record_inputs_on(&mut write, txid, raw_tx).await?;
+    commit(write).await
 }
 
 /// Attempts to fetch a missing transaction from the network via wallet services.
@@ -480,7 +443,7 @@ pub(super) async fn try_network_fallback(
 
                 // Store locally for future use: the walk goes on over the
                 // bytes where a busy writer or a failed write stores nothing.
-                if let Err(e) = keep_fetched_tx(storage, txid, raw_tx).await {
+                if let Err(e) = store_fetched_bytes(storage, txid, raw_tx).await {
                     tracing::debug!(txid = %txid, error = %e, "the fetched raw tx was not stored");
                 }
 

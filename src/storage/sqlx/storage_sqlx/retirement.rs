@@ -220,7 +220,7 @@ impl StorageSqlx {
         let (descendants_restored, descendants_kept) = self
             .retire_poisoned_descendants_of(
                 None,
-                crate::storage::sqlx::several::EndedOn::Evidence,
+                super::super::several::EndedOn::Evidence,
                 txid,
                 transaction_id,
                 walked,
@@ -294,7 +294,7 @@ impl StorageSqlx {
 
         let inputs = retire_inputs(&mut db_tx, transaction_id).await?;
         // Their own outputs never fund anything again.
-        fail_rows_on(&mut db_tx, &ended, rows.now).await?;
+        fail_rows_on(&mut db_tx, &ended, "AND spent_by IS NULL", rows.now).await?;
         super::commit(db_tx).await?;
         Ok(Some((ended, inputs)))
     }
@@ -454,22 +454,24 @@ async fn retired_rows_on(
     }
 }
 
-/// `ids` `failed`, each one's own unspent outputs unspendable, on the
-/// caller's write.
+/// `ids` `failed`, each one's own outputs unspendable (`outputs_clause`
+/// narrows which: `AND spent_by IS NULL` for the retire), on the caller's
+/// write.
 pub(super) async fn fail_rows_on(
     conn: &mut sqlx::SqliteConnection,
     ids: &[i64],
+    outputs_clause: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    let outputs = format!(
+        "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? {outputs_clause}"
+    );
     for id in ids {
-        sqlx::query(
-            "UPDATE outputs SET spendable = 0, updated_at = ? \
-             WHERE transaction_id = ? AND spent_by IS NULL",
-        )
-        .bind(now)
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(outputs.as_str()))
+            .bind(now)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
         sqlx::query(
             "UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ?",
         )

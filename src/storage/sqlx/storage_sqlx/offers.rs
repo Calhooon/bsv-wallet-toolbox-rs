@@ -20,8 +20,8 @@ use chrono::{DateTime, Utc};
 use super::retirement::fail_rows_on;
 use super::send_waiting::{append_req_history_note, history_object};
 use super::{
-    commit, hashing_copy_on, parse_input_txids, rebuild_beef_for_post, Error, Result, StorageSqlx,
-    TableProvenTxReq, WalletServices,
+    commit, parse_input_txids, rebuild_beef_for_post, Error, Result, StorageSqlx, TableProvenTxReq,
+    WalletServices,
 };
 use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::services::cadence::{
@@ -30,10 +30,10 @@ use crate::services::cadence::{
 use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::process_action::{reconcile_tx_status_via_services, AliveCheck};
 use crate::storage::sqlx::recovery_records::{carried_whole, record_posted_on};
-use crate::storage::sqlx::several::{holds_several_users_on, UnminedCause};
+use crate::storage::sqlx::several;
 
 /// The key of a request's history that holds its [`Offers`].
-const OFFERS_KEY: &str = "offers";
+pub(in crate::storage::sqlx) const OFFERS_KEY: &str = "offers";
 
 /// The `what` of the note a refused offer leaves, one a request: the newest
 /// replaces the one before.
@@ -314,8 +314,7 @@ impl StorageSqlx {
     /// when, at this moment, every status source answers that it does not
     /// know it and the store has no record that it was taken: its rows are
     /// `failed` and no longer listed, and its request is `invalid` with the
-    /// reason on its history (`unmined` where another user's own word keeps
-    /// that user's row `unproven`). Where a source holds it, it is taken. Else (a
+    /// reason on its history. Where a source holds it, it is taken. Else (a
     /// source could not look, a node holds it as an orphan, a take is on
     /// record) nothing ends: it is asked again after its wait
     /// ([`Offers::end_is_due`]) and not offered meanwhile. Answers the
@@ -377,19 +376,9 @@ impl StorageSqlx {
         .bind(txid)
         .fetch_all(&mut *tx)
         .await?;
-        // Another user's row that reads `unproven` on that user's own word
-        // (a success that named no taker) keeps the request, as that word
-        // alone would have left it: asked for its proof.
-        let kept: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM transactions k JOIN transactions e \
-             ON e.txid = k.txid AND e.user_id <> k.user_id \
-             WHERE k.txid = ? AND k.status = 'unproven' AND e.status = 'sending')",
-        )
-        .bind(txid)
-        .fetch_one(&mut *tx)
-        .await?;
-        fail_rows_on(&mut tx, &ids, now).await?;
-        let mut history = append_req_history_note(
+        let kept = several::kept_by_another_on(&mut tx, txid).await?;
+        fail_rows_on(&mut tx, &ids, "AND spent_by IS NULL", now).await?;
+        let history = append_req_history_note(
             &history,
             serde_json::json!({
                 "when": now.to_rfc3339(),
@@ -398,22 +387,17 @@ impl StorageSqlx {
                 "offers": offers,
             }),
         );
-        if kept {
-            let cause = UnminedCause::RowRead("unproven".to_string());
-            history = without_offers(&history);
-            if let Some(note) = cause.note(now) {
-                history = append_req_history_note(&history, note);
-            }
-        }
         sqlx::query(
-            "UPDATE proven_tx_reqs SET status = ?, history = ?, updated_at = ? WHERE txid = ?",
+            "UPDATE proven_tx_reqs SET status = 'invalid', history = ?, updated_at = ? WHERE txid = ?",
         )
-        .bind(if kept { "unmined" } else { "invalid" })
         .bind(history)
         .bind(now)
         .bind(txid)
         .execute(&mut *tx)
         .await?;
+        if kept {
+            several::keep_asking_on(&mut tx, txid, now).await?;
+        }
         commit(tx).await?;
         tracing::warn!(txid = %txid, offers, marker = "received_hold_ended", "a received payment no broadcaster took: its hold is over and it is no longer listed");
         Ok("failed")
@@ -422,32 +406,26 @@ impl StorageSqlx {
     /// `txid`'s stored bytes with the unproven ancestors the store holds, as
     /// they are posted, and the transactions those bytes carry whole.
     pub(super) async fn beef_to_announce(&self, txid: &str) -> Result<(Vec<u8>, Vec<String>)> {
-        // Beside other users only a copy that hashes to the txid is it; one
-        // user's store posts what its request holds, else its row.
-        let mut conn = self.pool().acquire().await?;
-        let raw = if holds_several_users_on(&mut conn).await? {
-            let copy = hashing_copy_on(&mut conn, txid, None).await?;
-            copy.map(|copy| copy.raw_tx)
-        } else {
-            sqlx::query_scalar(
-                "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?1 AND raw_tx IS NOT NULL \
-                 UNION ALL SELECT raw_tx FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL \
-                 LIMIT 1",
-            )
-            .bind(txid)
-            .fetch_optional(&mut *conn)
-            .await?
-        };
-        let Some(raw_tx) = raw else {
+        let raw: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL \
+             UNION ALL SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1",
+        )
+        .bind(txid)
+        .bind(txid)
+        .fetch_optional(self.pool())
+        .await?;
+        let raw = several::bytes_to_announce(self, txid, raw).await?;
+        let Some((raw_tx,)) = raw else {
             return Err(Error::NotFound {
                 entity: "transaction bytes".to_string(),
                 id: txid.to_string(),
             });
         };
         let input_txids = parse_input_txids(&raw_tx)?;
-        let mut beef =
-            rebuild_beef_for_post(&mut conn, self.writer(), txid, &input_txids, self).await?;
-        drop(conn);
+        let mut beef = {
+            let mut conn = self.pool().acquire().await?;
+            rebuild_beef_for_post(&mut conn, self.writer(), txid, &input_txids, self).await?
+        };
         beef.merge_raw_tx(raw_tx, None)?;
         crate::proof_leaf::unlink_unprovable(&mut beef);
         Ok((beef.to_binary()?, carried_whole(&beef)))
@@ -460,13 +438,6 @@ impl StorageSqlx {
         record_posted_on(&mut tx, carried).await?;
         commit(tx).await
     }
-}
-
-/// `history` of a request that leaves the schedule of offers.
-fn without_offers(history: &str) -> String {
-    let mut object = history_object(history);
-    object.remove(OFFERS_KEY);
-    serde_json::Value::Object(object).to_string()
 }
 
 /// `history` without the note of the last refused offer.

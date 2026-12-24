@@ -93,25 +93,25 @@ impl StorageSqlx {
         let user_id = self.user_id_of(auth).await?;
         let mut log = String::new();
 
-        // 1. Count the aged proven_tx_reqs that may need attention, of the
-        // txids this user has a transaction of.
-        let aged: i64 = sqlx::query_scalar(
+        // 1. Find aged proven_tx_reqs that may need attention
+        let aged_reqs: Vec<(i64, String, String)> = sqlx::query_as(
             r#"
-            SELECT COUNT(*)
-            FROM proven_tx_reqs r
-            WHERE r.updated_at < ?
-              AND r.status IN ('unmined', 'sending', 'unknown', 'unconfirmed', 'callback')
-              AND EXISTS (SELECT 1 FROM transactions t
-                          WHERE t.txid = r.txid AND t.user_id = ?)
+            SELECT proven_tx_req_id, txid, status
+            FROM proven_tx_reqs
+            WHERE updated_at < ?
+              AND status IN ('unmined', 'sending', 'unknown', 'unconfirmed', 'callback')
             "#,
         )
         .bind(aged_limit)
-        .bind(user_id)
-        .fetch_one(self.pool())
+        .fetch_all(self.pool())
         .await?;
 
-        if aged > 0 {
-            let _ = writeln!(log, "Found {aged} aged proven_tx_reqs needing attention.");
+        let aged_reqs = super::super::several::requests_of(self, user_id, aged_reqs).await?;
+        if !aged_reqs.is_empty() {
+            log.push_str(&format!(
+                "Found {} aged proven_tx_reqs needing attention.\n",
+                aged_reqs.len()
+            ));
         }
 
         // 2. Find transactions where status doesn't match proven_tx_req status.
@@ -282,32 +282,45 @@ impl StorageSqlx {
             }
         }
 
-        // 2. Delete proven_tx_reqs for old failed transactions: the ones this
-        // user's rows alone name. One another user's row names, or none, is
-        // the monitor's purge's to delete. A `failed` row of another user's
-        // counts here, where `request_need_on` leaves it out: that one says
-        // whose word a request keeps, this deletes the record, and a failed
-        // row's request is what the unfail task and a later take read.
+        // 2. Delete proven_tx_reqs for old failed transactions
+        let mut writer = self.writer_conn().await?;
+        let several = super::super::several::holds_several_users_on(&mut writer).await?;
         if params.purge_failed {
-            let result = sqlx::query(
-                r#"
+            let result = if several {
+                super::super::several::purge_failed_requests_of(&mut writer, user_id, cutoff)
+                    .await?
+            } else {
+                sqlx::query(
+                    r#"
                 DELETE FROM proven_tx_reqs
                 WHERE status IN ('failed', 'invalid', 'doubleSpend')
                   AND updated_at < ?
-                  AND EXISTS (SELECT 1 FROM transactions t
-                              WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?)
-                  AND NOT EXISTS (SELECT 1 FROM transactions t
-                                  WHERE t.txid = proven_tx_reqs.txid AND t.user_id <> ?)
                 "#,
-            )
-            .bind(cutoff)
-            .bind(user_id)
-            .bind(user_id)
-            .execute(&mut *self.writer_conn().await?)
-            .await?;
+                )
+                .bind(cutoff)
+                .execute(&mut *writer)
+                .await?
+            };
             let rows = result.rows_affected() as u32;
             if rows > 0 {
                 log.push_str(&format!("Deleted {} failed proven_tx_reqs.\n", rows));
+                count += rows;
+            }
+        }
+
+        // 3. Clean up old monitor events, but for the outputs the unfail
+        // task has still to try again. In a store of several users they are
+        // the store's, purged by the monitor alone (`purge_data_impl`).
+        if !several {
+            let result =
+                sqlx::query("DELETE FROM monitor_events WHERE created_at < ? AND event != ?")
+                    .bind(cutoff)
+                    .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
+                    .execute(&mut *writer)
+                    .await?;
+            let rows = result.rows_affected() as u32;
+            if rows > 0 {
+                log.push_str(&format!("Deleted {} old monitor events.\n", rows));
                 count += rows;
             }
         }
@@ -472,9 +485,9 @@ impl StorageSqlx {
                 // canary judges the root). A completed descendant makes the
                 // retirement refuse, so the root is skipped, uncounted, and
                 // the pass stays quiet (review 4 G3).
-                let descendants = self
-                    .descendants_of_ended((txid, *transaction_id), &[])
-                    .await?;
+                let descendants =
+                    super::super::several::descendants_of_ended(self, (txid, *transaction_id), &[])
+                        .await?;
                 if descendants.iter().any(|d| d.status == "completed") {
                     tracing::debug!(
                         txid = %txid,
@@ -502,7 +515,7 @@ impl StorageSqlx {
                 }
                 self.retire_poisoned_descendants(
                     services.as_deref(),
-                    crate::storage::sqlx::several::EndedOn::TheUsersWord,
+                    super::super::several::EndedOn::TheUsersWord,
                     txid,
                     *transaction_id,
                     now,
@@ -600,17 +613,7 @@ impl StorageSqlx {
                 ));
             }
         }
-
-        // The monitor's events are the store's, no user's: purged here alone,
-        // but for the outputs the unfail task has still to try again.
-        if params.purge_completed || params.purge_failed {
-            let age = std::time::Duration::from_secs(u64::from(params.max_age_days) * 86_400);
-            let deleted = self.cleanup_monitor_events(age).await? as u32;
-            count += deleted;
-            if deleted > 0 {
-                log.push_str(&format!("Deleted {deleted} old monitor events\n"));
-            }
-        }
+        super::super::several::purge_monitor_events(self, &params, &mut count, &mut log).await?;
 
         Ok(PurgeResults { count, log })
     }

@@ -754,6 +754,11 @@ async fn a_refused_transaction_ends_the_action_and_its_request() {
             let (says, change) = NOT_THE_ACTIONS[at % 2];
             let case = format!("{door:?}, {word}, {says}");
             let remote = Remote::new().await;
+            if at % 2 == 1 {
+                // The inputs of a signing are checked in a store of several users.
+                let store = &remote.server.store;
+                store.find_or_insert_user(&"02".repeat(33)).await.unwrap();
+            }
             remote.meets(Meets::Store(FORMS[at % 4]));
             *remote.server.ahead.lock().unwrap() = Some((word, change));
             let error = remote.through(door, false).await.to_string();

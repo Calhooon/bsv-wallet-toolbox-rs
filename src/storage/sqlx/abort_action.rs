@@ -40,8 +40,7 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
-use super::held_receipts::checked_proof_condition;
-use super::several::{end_request_beside_on, has_checked_proof_on, holds_another_user_on, EndedOn};
+use super::several::{self, EndedOn};
 use super::StorageSqlx;
 
 // =============================================================================
@@ -117,6 +116,24 @@ pub async fn abort_action_internal(
     user_id: i64,
     args: AbortActionArgs,
 ) -> Result<AbortActionResult> {
+    abort_on(storage, user_id, args, AbortedBy::ItsUser).await
+}
+
+/// Who gives an action up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AbortedBy {
+    /// Its user, by a call.
+    ItsUser,
+    /// The monitor's pass that ages out old actions.
+    TheMonitor,
+}
+
+pub(crate) async fn abort_on(
+    storage: &StorageSqlx,
+    user_id: i64,
+    args: AbortActionArgs,
+    by: AbortedBy,
+) -> Result<AbortActionResult> {
     let reference = &args.reference;
 
     // Read and decide under the same lock as the abort, so a concurrent
@@ -133,11 +150,13 @@ pub async fn abort_action_internal(
     let kind = validate_transaction_for_abort(&tx, reference)?;
     if let Some(txid) = tx.txid.as_deref() {
         // The shared guard's text and class (`InvalidOperation`), its
-        // stored acceptance typed for the host (bsv-rs #439). Its own row
-        // is told from the txid's others where another user may hold one.
-        let shared = holds_another_user_on(&mut db_tx, user_id).await?;
-        let own = shared.then_some(tx.transaction_id);
-        if let Some(word) = accepting_word_for(&mut db_tx, txid, own).await? {
+        // stored acceptance typed for the host (bsv-rs #439).
+        let word = if several::holds_several_users_on(&mut db_tx).await? {
+            several::accepting_word_for(&mut db_tx, txid, Some(tx.transaction_id)).await?
+        } else {
+            accepting_word_for(&mut db_tx, txid).await?
+        };
+        if let Some(word) = word {
             return Err(accepted("abort action", txid, &word).abort_accepted(
                 reference,
                 bsv_rs::WalletRefusalClass::InvalidOperation,
@@ -149,7 +168,7 @@ pub async fn abort_action_internal(
     }
 
     match kind {
-        AbortKind::Pending => abort_pending(db_tx, &tx).await,
+        AbortKind::Pending => abort_pending(db_tx, &tx, by).await,
         AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx).await,
     }
 }
@@ -158,6 +177,7 @@ pub async fn abort_action_internal(
 async fn abort_pending(
     mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     tx: &TransactionRecord,
+    by: AbortedBy,
 ) -> Result<AbortActionResult> {
     // Step 3: Check that transaction outputs haven't been spent
     check_outputs_not_spent(&mut db_tx, tx.transaction_id).await?;
@@ -180,21 +200,42 @@ async fn abort_pending(
         .await?;
     }
 
-    // Its request ends with it, in this write, as a broadcast abort's does:
-    // whatever word it read (`unsent` beside an `unprocessed` row is a
-    // delayed broadcast a sync brought from a reference wallet), no pass of
-    // the monitor sends the transaction once this call has answered. Another
-    // row of the txid that needs it sent, or kept, is served.
+    // A `noSend` transaction's request ends with its row, in this write, as
+    // a broadcast abort's does: `invalid`, so no reader of the request alone
+    // takes it for a transaction still to send. Left as it is while another
+    // row of the txid that is not failed stands beside it.
+    //
+    // NAMED: an abort ends the request (#975). On its user's call a request
+    // of any other word that is not over ends so too (`unsent` beside an
+    // `unprocessed` row is a delayed broadcast a sync brought from a
+    // reference wallet): nothing sends what the call has given up.
     if let Some(txid) = tx.txid.as_deref().filter(|t| !t.is_empty()) {
-        end_request_beside_on(
-            &mut db_tx,
-            txid,
-            tx.transaction_id,
-            "invalid",
-            EndedOn::BeforeThePost,
-            Utc::now(),
-        )
-        .await?;
+        if several::holds_several_users_on(&mut db_tx).await? {
+            several::end_request_beside_on(
+                &mut db_tx,
+                txid,
+                tx.transaction_id,
+                "invalid",
+                EndedOn::BeforeThePost,
+                Utc::now(),
+            )
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
+                 WHERE txid = ? AND (status = 'nosend' OR (? AND status NOT IN \
+                 ('completed', 'invalid', 'doubleSpend', 'failed'))) AND NOT EXISTS \
+                 (SELECT 1 FROM transactions WHERE txid = ? AND transaction_id != ? \
+                  AND status != 'failed')",
+            )
+            .bind(Utc::now())
+            .bind(txid)
+            .bind(by == AbortedBy::ItsUser)
+            .bind(txid)
+            .bind(tx.transaction_id)
+            .execute(&mut *db_tx)
+            .await?;
+        }
     }
 
     // Commit the transaction to make all changes durable.
@@ -216,11 +257,10 @@ async fn abort_broadcast(
         ))
     })?;
 
-    // Everything this user built on it goes with it, unless something is
-    // proven, which means the transaction is on chain after all.
-    let descendants = storage
-        .descendants_of_ended((txid, tx.transaction_id), &[])
-        .await?;
+    // Everything built on it goes with it, unless something is proven,
+    // which means the transaction is on chain after all.
+    let descendants =
+        several::descendants_of_ended(storage, (txid, tx.transaction_id), &[]).await?;
     if let Some(proven) = descendants.iter().find(|d| d.status == "completed") {
         return Err(Error::InvalidTransactionStatus(format!(
             "cannot abort action: transaction {} has a proven descendant {}, so it is on chain",
@@ -251,17 +291,22 @@ async fn abort_broadcast(
     update_transaction_status_to_failed(&mut db_tx, tx.transaction_id).await?;
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
-    // asking for it. Beside another row of the txid it keeps the word that
-    // row needs.
-    let ended = end_request_beside_on(
-        &mut db_tx,
-        txid,
-        tx.transaction_id,
-        "invalid",
-        EndedOn::TheUsersWord,
-        now,
-    )
-    .await?;
+    // asking for it.
+    let ended = if several::holds_several_users_on(&mut db_tx).await? {
+        let on = EndedOn::TheUsersWord;
+        several::end_request_beside_on(&mut db_tx, txid, tx.transaction_id, "invalid", on, now)
+            .await?
+    } else {
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
+             WHERE txid = ? AND status NOT IN ('completed')",
+        )
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *db_tx)
+        .await?;
+        true
+    };
     super::abort_recovery::write_abort_mark(&mut db_tx, txid, tx.transaction_id, &closed, now)
         .await?;
 
@@ -324,7 +369,12 @@ pub(crate) async fn refuse_if_accepted(
     txid: &str,
     operation: &str,
 ) -> Result<()> {
-    if let Some(word) = accepting_word_for(conn, txid, None).await? {
+    let word = if several::holds_several_users_on(&mut *conn).await? {
+        several::accepting_word_for(conn, txid, None).await?
+    } else {
+        accepting_word_for(conn, txid).await?
+    };
+    if let Some(word) = word {
         return Err(accepted(operation, txid, &word));
     }
     Ok(())
@@ -341,47 +391,33 @@ fn accepted(operation: &str, txid: &str, word: &str) -> Error {
 /// Reads only stored words, including acceptance kept after a later refusal
 /// replaced a provider's memory row. `sending` / `unsent` precede the post.
 /// Each reader below asks one table, in the order written; the earliest
-/// reader holding a word names the refusal. `own` is the one row an abort
-/// ends: of the transaction rows it reads that one alone, so what another
-/// user's row reads is no word against it. A retire, which ends every
-/// user's rows, names none and reads them all.
-async fn accepting_word_for(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    own: Option<i64>,
-) -> Result<Option<String>> {
-    if let Some(word) = transaction_accepting_word(conn, txid, own).await? {
+/// reader holding a word names the refusal.
+async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
+    if let Some(word) = transaction_accepting_word(conn, txid).await? {
         return Ok(Some(word));
     }
-    if let Some(word) = request_accepting_word(conn, txid, own).await? {
+    if let Some(word) = request_accepting_word(conn, txid).await? {
         return Ok(Some(word));
     }
     if let Some(word) = memory_accepting_word(conn, txid).await? {
         return Ok(Some(word));
     }
-    if let Some(word) = proof_accepting_word(conn, txid, own).await? {
+    if let Some(word) = proof_accepting_word(conn, txid).await? {
         return Ok(Some(word));
     }
     tracker_accepting_word(conn, txid).await
 }
 
-/// The transaction's own status past the post, or a stored proof link: of
-/// the row `own`, whose link counts once this store checked the proof, or of
-/// any row of the txid.
+/// The transaction's own status past the post, or a stored proof link.
 async fn transaction_accepting_word(
     conn: &mut SqliteConnection,
     txid: &str,
-    own: Option<i64>,
 ) -> Result<Option<String>> {
-    let checked = checked_proof_condition("?1");
-    let status: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT status FROM transactions WHERE txid = ?1 \
-         AND (?2 IS NULL OR transaction_id = ?2) \
-         AND (status IN ('unproven', 'completed') \
-              OR (proven_tx_id IS NOT NULL AND (?2 IS NULL OR {checked}))) LIMIT 1"
-    )))
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM transactions WHERE txid = ? \
+         AND (status IN ('unproven', 'completed') OR proven_tx_id IS NOT NULL) LIMIT 1",
+    )
     .bind(txid)
-    .bind(own)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(status.map(|status| format!("transaction status '{status}' or a stored proof link")))
@@ -391,14 +427,7 @@ async fn transaction_accepting_word(
 /// `unfail` is the unfail task finding a merkle path for a failed request:
 /// the strongest word (the keeper, #165). A path stored as a proof is read
 /// by `proof_accepting_word` whatever the request's label says.
-///
-/// For the abort of the row `own` a proof link counts once this store checked
-/// the proof.
-async fn request_accepting_word(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    own: Option<i64>,
-) -> Result<Option<String>> {
+async fn request_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
     let req: Option<(String, String, Option<i64>)> =
         sqlx::query_as("SELECT status, history, proven_tx_id FROM proven_tx_reqs WHERE txid = ?")
             .bind(txid)
@@ -407,18 +436,12 @@ async fn request_accepting_word(
     let Some((status, history, proof)) = req else {
         return Ok(None);
     };
-    let linked =
-        proof.is_some() && (own.is_none() || has_checked_proof_on(&mut *conn, txid).await?);
     if matches!(
         status.as_str(),
         "unmined" | "callback" | "unconfirmed" | "completed" | "unfail"
-    ) || linked
+    ) || proof.is_some()
     {
-        let cause = super::several::cause_noted(&history).filter(|_| status == "unmined");
-        let cause = cause.map(|cause| format!(", {cause}")).unwrap_or_default();
-        return Ok(Some(format!(
-            "proof request past the post ('{status}'{cause})"
-        )));
+        return Ok(Some(format!("proof request past the post ('{status}')")));
     }
     if serde_json::from_str::<serde_json::Value>(&history)
         .is_ok_and(|history| history_has_acceptance(&history, txid))
@@ -432,7 +455,10 @@ async fn request_accepting_word(
 /// or that records it handed to a broadcaster in a post the broadcaster
 /// took: the bytes left the wallet, so the abort is refused as it is for
 /// an acceptance. The row is read here as "may have left", never as a take.
-async fn memory_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
+pub(super) async fn memory_accepting_word(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<Option<String>> {
     let memory: Option<(String, String)> = sqlx::query_as(
         "SELECT provider, status FROM broadcast_seen \
          WHERE txid = ? AND status IN ('accepted', 'handed', 'seen', 'mined') LIMIT 1",
@@ -443,17 +469,8 @@ async fn memory_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resul
     Ok(memory.map(|(provider, status)| format!("{provider} recorded '{status}'")))
 }
 
-/// A stored merkle proof for the transaction: for the abort of the row `own`
-/// one this store checked, for a retire any.
-async fn proof_accepting_word(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    own: Option<i64>,
-) -> Result<Option<String>> {
-    if own.is_some() {
-        let checked = has_checked_proof_on(&mut *conn, txid).await?;
-        return Ok(checked.then(|| "a stored merkle proof".to_string()));
-    }
+/// A stored merkle proof for the transaction.
+async fn proof_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
     let proof: Option<i64> =
         sqlx::query_scalar("SELECT proven_tx_id FROM proven_txs WHERE txid = ?")
             .bind(txid)
@@ -464,7 +481,10 @@ async fn proof_accepting_word(
 
 /// A tracker word past `built`, when the host keeps the tracker's table in
 /// this store (the CLI does; a standalone toolbox store need not).
-async fn tracker_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
+pub(super) async fn tracker_accepting_word(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<Option<String>> {
     let tracker_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tracker_states')",
     )
@@ -484,7 +504,7 @@ async fn tracker_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
 }
 
 /// Read structured post results, never words quoted in a refusal's text.
-fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> bool {
+pub(super) fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> bool {
     match value {
         serde_json::Value::Array(values) => values.iter().any(|v| history_has_acceptance(v, txid)),
         serde_json::Value::Object(fields) => {

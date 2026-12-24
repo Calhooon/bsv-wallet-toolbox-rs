@@ -13,6 +13,7 @@ use crate::storage::entities::*;
 use crate::storage::traits::*;
 
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
+use super::several;
 use super::storage_sqlx::sequence_number_from_row;
 use super::StorageSqlx;
 
@@ -404,7 +405,7 @@ pub async fn get_sync_chunk_internal(
 /// Process a received sync chunk: the checks ([`check_chunk`]), then every row
 /// in one write ([`apply_chunk`]) with the sync state, so a chunk is stored
 /// whole or not at all and no other write lands between two of its rows. A
-/// store that holds another user takes none ([`only_user_on`]).
+/// store that holds another user takes none ([`several::refuse_a_chunk_on`]).
 ///
 /// Whatever asks a service or a tracker belongs to the checks, ahead of the
 /// writer. The ids the chunk's rows were mapped to are stored in the same
@@ -417,17 +418,22 @@ pub async fn process_sync_chunk_internal(
     sync_map: &mut crate::storage::SyncMap,
 ) -> Result<ProcessSyncChunkResult> {
     let checked = check_chunk(&args, chunk)?;
+    // A chunk never creates its user, as in the reference: who syncs to a
+    // store calls `find_or_insert_user` there first.
+    let user = storage.find_user(&args.identity_key).await?;
+
     let mut write = storage.write_tx().await?;
-    let user_id = only_user_on(&mut write, storage, &args.identity_key).await?;
+    several::refuse_a_chunk_on(&mut write, storage, &args.identity_key).await?;
+    let user = user.ok_or_else(|| Error::UserNotFound(args.identity_key.clone()))?;
     let (state, _) = super::storage_sqlx::find_or_insert_sync_state_on(
         &mut write,
-        user_id,
+        user.user_id,
         &args.from_storage_identity_key,
         "sync",
     )
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
-    let result = apply_chunk(&mut write, user_id, &checked, &mut ids).await?;
+    let result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
     let stored = super::sync_map::stored_after(ids.clone(), &args, &checked.chunk, result.done)?;
     sqlx::query("UPDATE sync_states SET sync_map = ?, updated_at = ? WHERE sync_state_id = ?")
         .bind(stored)
@@ -438,28 +444,6 @@ pub async fn process_sync_chunk_internal(
     super::storage_sqlx::commit(write).await?;
     *sync_map = ids;
     Ok(result)
-}
-
-/// The store's one user, `identity_key`. A store that holds another user takes
-/// no chunk, `Error::SharedStore`. Nor does a chunk make its user, as in the
-/// reference: who syncs to a store calls `find_or_insert_user` there first.
-/// Read on the chunk's own write, ahead of its first row, so no user comes
-/// between the count and the rows; two rows at most, however many users the
-/// store holds.
-async fn only_user_on(
-    conn: &mut SqliteConnection,
-    storage: &StorageSqlx,
-    identity_key: &str,
-) -> Result<i64> {
-    let users: Vec<(i64, String)> =
-        sqlx::query_as("SELECT user_id, identity_key FROM users LIMIT 2")
-            .fetch_all(&mut *conn)
-            .await?;
-    match users.as_slice() {
-        [] => Err(Error::UserNotFound(identity_key.to_string())),
-        [(user_id, held)] if held == identity_key => Ok(*user_id),
-        _ => Err(Error::shared_store(&storage.get_settings())),
-    }
 }
 
 /// A chunk that passed its checks.
@@ -1004,8 +988,7 @@ async fn fetch_proven_txs_for_sync(
     Ok(proven_txs)
 }
 
-/// The requests of the user's transactions, and no other's; each `notify`
-/// names that user's transactions alone, as at the door (`notify_of`).
+/// The requests of the user's transactions, and no other's.
 async fn fetch_proven_tx_reqs_for_sync(
     storage: &StorageSqlx,
     user_id: i64,
@@ -1016,9 +999,7 @@ async fn fetch_proven_tx_reqs_for_sync(
     let mut sql = String::from(
         r#"
         SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history, notified,
-               notify, batch, raw_tx, input_beef, created_at, updated_at,
-               (SELECT json_group_array(t.transaction_id) FROM transactions t
-                WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?) AS held
+               notify, batch, raw_tx, input_beef, created_at, updated_at
         FROM proven_tx_reqs
         WHERE txid IN (SELECT txid FROM transactions WHERE user_id = ?)
         "#,
@@ -1030,9 +1011,7 @@ async fn fetch_proven_tx_reqs_for_sync(
 
     sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(user_id)
-        .bind(user_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
         query = query.bind(s);
     }
@@ -1040,31 +1019,32 @@ async fn fetch_proven_tx_reqs_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    rows.iter()
+    let reqs = rows
+        .iter()
         .map(|row| {
             let status_str: String = row.get("status");
             let status = super::request_words::read(&status_str);
             let notified_val: i32 = row.get("notified");
 
-            let notify: String = row.try_get("notify").unwrap_or_default();
-
-            Ok(TableProvenTxReq {
+            TableProvenTxReq {
                 proven_tx_req_id: row.get("proven_tx_req_id"),
                 txid: row.get("txid"),
                 status,
                 attempts: row.get("attempts"),
                 history: row.get("history"),
                 notified: notified_val != 0,
-                notify: super::several::notify_of(&notify, row.get("held"))?,
+                notify: row.try_get::<String, _>("notify").unwrap_or_default(),
                 raw_tx: row.try_get("raw_tx").ok().flatten(),
                 input_beef: row.try_get("input_beef").ok().flatten(),
                 proven_tx_id: row.get("proven_tx_id"),
                 batch: row.try_get("batch").ok(),
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
-            })
+            }
         })
-        .collect()
+        .collect();
+
+    several::with_own_ids(storage, user_id, reqs).await
 }
 
 async fn fetch_tx_labels_for_sync(

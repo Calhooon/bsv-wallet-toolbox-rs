@@ -77,7 +77,6 @@ async fn assert_restored_ancestor_order(trimmed: bool) {
         transaction_id: None,
         request_id: None,
         status: "sending",
-        kept: false,
         raw_tx: Some(child_raw),
         input_beef: Some(input_beef.to_binary().unwrap()),
     };
@@ -161,7 +160,6 @@ async fn the_post_names_no_path_on_a_64_byte_ancestor() {
             transaction_id: None,
             request_id: None,
             status: "sending",
-            kept: false,
             raw_tx: Some(child),
             input_beef: Some(input_beef.to_binary().unwrap()),
         };

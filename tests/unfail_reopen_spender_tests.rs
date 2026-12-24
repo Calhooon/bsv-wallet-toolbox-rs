@@ -23,10 +23,11 @@ use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWal
 use bsv_wallet_toolbox_rs::services::{GetBeefResult, UtxoVerdict};
 use bsv_wallet_toolbox_rs::storage::PurgeParams;
 use bsv_wallet_toolbox_rs::{
-    BlockHeader, FiatCurrency, GetMerklePathResult, GetRawTxResult, GetStatusForTxidsResult,
-    GetUtxoStatusOutputFormat, GetUtxoStatusResult, LockedInputVerdict, Monitor, MonitorStorage,
-    NLockTimeInput, PostBeefResult, Result as ToolboxResult, StorageSqlx, TxStatusDetail, Wallet,
-    WalletServices, WalletStorageManager, WalletStorageProvider, WalletStorageWriter,
+    AuthId, BlockHeader, FiatCurrency, GetMerklePathResult, GetRawTxResult,
+    GetStatusForTxidsResult, GetUtxoStatusOutputFormat, GetUtxoStatusResult, LockedInputVerdict,
+    Monitor, MonitorStorage, NLockTimeInput, PostBeefResult, Result as ToolboxResult, StorageSqlx,
+    TxStatusDetail, Wallet, WalletServices, WalletStorageManager, WalletStorageProvider,
+    WalletStorageWriter,
 };
 
 use common::{other_lock, paying_derived, payment, wallet_on_manager};
@@ -545,10 +546,11 @@ async fn a_withheld_record_outlives_the_purges_and_a_pass_with_no_unspent_word()
     let s = store(A, &root.public_key().to_hex()).await;
     let wallet = wallet_on(&root, &s).await;
     let (one_txid, change) = change_held_not_spendable(&wallet, &root, &s).await;
-    let user_id: i64 = ::sqlx::query_scalar("SELECT user_id FROM users LIMIT 1")
-        .fetch_one(s.pool())
-        .await
-        .unwrap();
+    let (user_id, identity): (i64, String) =
+        ::sqlx::query_as("SELECT user_id, identity_key FROM users LIMIT 1")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
     let unread: i64 = ::sqlx::query_scalar(
         "INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, \
          version, lock_time, is_outgoing) \
@@ -571,8 +573,9 @@ async fn a_withheld_record_outlives_the_purges_and_a_pass_with_no_unspent_word()
     ] {
         ::sqlx::query(sql).execute(s.writer()).await.unwrap();
     }
-    MonitorStorage::purge_data(
+    WalletStorageWriter::purge_data(
         &*s,
+        &AuthId::with_user_id(identity, user_id),
         PurgeParams {
             max_age_days: 0,
             purge_completed: false,

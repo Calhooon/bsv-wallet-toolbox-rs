@@ -360,30 +360,29 @@ impl StorageSqlx {
         }
 
         let now = Utc::now();
+        let mut writer = self.writer_conn().await?;
+        super::super::several::refuse_anothers_certificate_on(
+            &mut writer,
+            user_id,
+            field.certificate_id,
+        )
+        .await?;
 
-        // The certificate named is this user's, read in the write itself.
         let result = sqlx::query(
             r#"
             INSERT INTO certificate_fields (certificate_id, user_id, field_name, field_value, master_key, created_at, updated_at)
-            SELECT certificate_id, user_id, ?, ?, ?, ?, ? FROM certificates
-            WHERE certificate_id = ? AND user_id = ?
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
         )
+        .bind(field.certificate_id)
+        .bind(user_id)
         .bind(&field.field_name)
         .bind(&field.field_value)
         .bind(&field.master_key)
         .bind(now)
         .bind(now)
-        .bind(field.certificate_id)
-        .bind(user_id)
-        .execute(&mut *self.writer_conn().await?)
+        .execute(&mut *writer)
         .await?;
-        if result.rows_affected() == 0 {
-            return Err(Error::AccessDenied(format!(
-                "Certificate {} is not this user's",
-                field.certificate_id
-            )));
-        }
 
         Ok(result.last_insert_rowid())
     }

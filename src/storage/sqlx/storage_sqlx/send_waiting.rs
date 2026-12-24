@@ -1,3 +1,4 @@
+use super::super::several;
 use super::{
     commit, parse_input_txids, rebuild_beef_for_post, validate_beef_for_broadcast, Beef, Duration,
     Error, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, SendWithResult,
@@ -192,9 +193,9 @@ impl StorageSqlx {
     /// history, the next offer by its schedule, and a competitor the word
     /// names queued for a proof ask. The transaction's word, its inputs and
     /// its outputs do not move (bsv-stack-lean #66). A request already past
-    /// the post (`unmined`, `completed`, a host's retire) is not touched. One
-    /// a row of another user than `user_id` waits on keeps its word, its
-    /// attempts and its clock: the word of this user's post is a note there.
+    /// the post (`unmined`, `completed`, a host's retire) is not touched.
+    /// In a store of several users a request another user's row waits on keeps
+    /// its word, its attempts and its clock (`several::note_word_beside_on`).
     pub(in crate::storage::sqlx) async fn record_immediate_broadcast_hint(
         &self,
         user_id: i64,
@@ -218,15 +219,17 @@ impl StorageSqlx {
         if !matches!(status.as_str(), "unsent" | "sending" | "unprocessed") {
             return Ok(());
         }
-        let shared = super::super::several::waits_for_another_on(&mut tx, txid, user_id).await?;
-        let attempts = attempts.saturating_add(i64::from(!shared));
+        if several::waits_for_another_on(&mut tx, txid, user_id).await? {
+            several::note_word_beside_on(&mut tx, txid, outcome, words).await?;
+            commit(tx).await?;
+            self.queue_competitors(txid, competitors).await?;
+            return Ok(());
+        }
+        let attempts = attempts.saturating_add(1);
         let now = chrono::Utc::now();
         // No broadcaster answered: no word about the payment, and the
         // send-waiting pass tries it at its next run.
-        let (history, next) = if shared {
-            // Its clock is the other user's payment's.
-            (history, None)
-        } else if outcome == "serviceError" {
+        let (history, next) = if outcome == "serviceError" {
             (
                 history,
                 Some(crate::services::cadence::SEND_WAITING_REASK_FIRST_MINUTES.unsigned_abs()),
@@ -247,21 +250,13 @@ impl StorageSqlx {
                 "nextReaskMinutes": next,
             }),
         );
-        if shared {
-            sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
-                .bind(history)
-                .bind(proven_tx_req_id)
-                .execute(&mut *tx)
-                .await?;
-        } else {
-            sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
-                .bind(attempts)
-                .bind(history)
-                .bind(now)
-                .bind(proven_tx_req_id)
-                .execute(&mut *tx)
-                .await?;
-        }
+        sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
+            .bind(attempts)
+            .bind(history)
+            .bind(now)
+            .bind(proven_tx_req_id)
+            .execute(&mut *tx)
+            .await?;
         commit(tx).await?;
         self.queue_competitors(txid, competitors).await?;
         Ok(())
@@ -308,10 +303,6 @@ impl StorageSqlx {
             acts.len()
         );
 
-        let several = {
-            let mut conn = self.pool().acquire().await?;
-            super::super::several::holds_several_users_on(&mut conn).await?
-        };
         let mut send_with_results = Vec::new();
         // Has a broadcaster answered in this pass?
         let mut heard = false;
@@ -330,45 +321,56 @@ impl StorageSqlx {
                     continue;
                 }
             };
-            // The request's bytes, else another copy the store holds that
-            // hashes to the txid: beside other users where the request's do
-            // not, in a store of one user where they are no transaction.
-            // With no such copy the request's are sent where they are a
-            // transaction at all; where they are not it can never be sent,
-            // and the request ends here.
-            let own = match &req.raw_tx {
-                Some(raw) if !raw.is_empty() => Some(raw.clone()),
-                _ if several => None,
+            // Get raw_tx for this proven_tx_req
+            let several = {
+                let mut conn = self.pool().acquire().await?;
+                several::holds_several_users_on(&mut conn).await?
+            };
+            let raw_tx = match &req.raw_tx {
+                asked if several => match several::bytes_to_send(self, &req.txid, asked).await? {
+                    Some(tx) => tx,
+                    None => {
+                        tracing::warn!("No raw_tx found for txid {}", req.txid);
+                        continue;
+                    }
+                },
+                Some(tx) if !tx.is_empty() => tx.clone(),
                 _ => {
-                    sqlx::query_scalar(
+                    // Try to get from transaction table
+                    let row: Option<(Vec<u8>,)> = sqlx::query_as(
                         "SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL",
                     )
                     .bind(&req.txid)
                     .fetch_optional(self.pool())
-                    .await?
+                    .await?;
+                    match row {
+                        Some((tx,)) => tx,
+                        None => {
+                            tracing::warn!("No raw_tx found for txid {}", req.txid);
+                            continue;
+                        }
+                    }
                 }
             };
-            let asked = own.as_deref();
-            let held = match asked {
-                Some(raw) if crate::proof_leaf::hashes_to(raw, &req.txid) => None,
-                Some(raw) if !several && Transaction::from_binary(raw).is_ok() => None,
-                _ => {
+
+            // Bytes that are not a transaction can never be sent: another
+            // copy the store holds that hashes to the txid is sent in their
+            // place, and with none the request ends here.
+            let raw_tx = if Transaction::from_binary(&raw_tx).is_ok() {
+                raw_tx
+            } else {
+                let held = {
                     let mut conn = self.pool().acquire().await?;
-                    super::hashing_copy_on(&mut conn, &req.txid, None).await?
-                }
-            };
-            let raw_tx = match (held, asked) {
-                (Some(copy), _) => copy.raw_tx,
-                (None, Some(raw)) if Transaction::from_binary(raw).is_ok() => raw.to_vec(),
-                (None, Some(_)) => {
-                    let (result, line) = self.end_unreadable(&*services, req, now).await?;
-                    send_with_results.push(result);
-                    told.push(line);
-                    continue;
-                }
-                (None, None) => {
-                    tracing::warn!("No raw_tx found for txid {}", req.txid);
-                    continue;
+                    super::super::abort_recovery::held_transaction_on(&mut conn, &req.txid).await?
+                };
+                match held {
+                    Some(tx) => tx.to_binary(),
+                    None => {
+                        let (result, line) = self.end_unreadable(&*services, req, now).await?;
+                        send_with_results.push(result);
+                        told.push(line);
+                        continue;
+                    }
                 }
             };
 
@@ -426,7 +428,7 @@ impl StorageSqlx {
                     }
                     Err(e) => {
                         tracing::warn!(
-                            "send_waiting: the BEEF rebuild failed for {}: {e}",
+                            "send_waiting: rebuild_beef_for_broadcast failed for {}: {e}",
                             req.txid
                         );
                         // Fall back to stored input_beef + compact if rebuild fails
