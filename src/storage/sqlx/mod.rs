@@ -53,6 +53,7 @@ mod checked_word_ask_tests;
 #[cfg(test)]
 mod checked_word_route_tests;
 mod competitor_proof;
+mod contested_change;
 mod create_action;
 mod handed_pass;
 #[cfg(test)]
@@ -108,12 +109,15 @@ mod review_checked_tests;
 mod sequence_number_tests;
 #[cfg(test)]
 mod sibling_bump_tests;
+mod spends;
 mod storage_sqlx;
 mod stored_spenders;
 mod sync;
 mod sync_map;
+mod unread_bytes;
 #[cfg(test)]
 mod void_lineage_tests;
+mod whole_index;
 mod word_scope;
 mod writer_floor;
 #[cfg(test)]

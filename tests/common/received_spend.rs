@@ -12,7 +12,9 @@ use bsv_rs::script::{LockingScript, UnlockingScript};
 use bsv_rs::wallet::{InternalizeOutput, WalletPayment};
 use bsv_wallet_toolbox_rs::{Wallet, WalletServices, WalletStorageManager};
 
-pub use base::{beef_paying, derived_key, other_lock, p2pkh_bytes, wallet};
+pub use base::{
+    beef_paying, competitor_of, derived_key, other_lock, p2pkh_bytes, spend_beef, wallet,
+};
 
 /// A wallet payment of output `vout` under `prefix` and `suffix` from
 /// `sender`.

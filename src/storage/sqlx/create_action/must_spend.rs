@@ -7,6 +7,7 @@
 
 use super::allocation::{coin_script, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::contested_change::withheld_change_on;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -108,8 +109,8 @@ impl NamedCoin {
     /// Reads the coin, refusing by name one that is not this user's, not
     /// wallet-managed change of the default basket, spent or reserved, a
     /// received coin whose transaction is not `completed` when the action
-    /// does not name the rule, or one whose transaction is neither
-    /// `completed` nor `unproven` (the pick's own set).
+    /// does not name the rule, one whose transaction is neither
+    /// `completed` nor `unproven`, or withheld change (the pick's own set).
     async fn read(
         &self,
         conn: &mut SqliteConnection,
@@ -152,6 +153,16 @@ impl NamedCoin {
                 index,
                 outpoint,
                 format!("is not spendable: its transaction is {status}"),
+            ));
+        }
+        if withheld_change_on(conn, self.user_id)
+            .await?
+            .contains(&self.output_id)
+        {
+            return Err(refusal(
+                index,
+                outpoint,
+                "is not spendable: another action of the wallet spends an input its transaction spends, or its transaction is built on one that ended",
             ));
         }
         let satoshis: i64 = row.get("satoshis");

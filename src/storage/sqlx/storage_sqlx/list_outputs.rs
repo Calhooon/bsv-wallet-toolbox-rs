@@ -2,10 +2,15 @@ use super::{
     beef_bfs_walk, prune_beef_to_roots, AuthId, Beef, HashSet, ListOutputsArgs, ListOutputsResult,
     Paged, Result, Row, StorageSqlx,
 };
+use crate::storage::sqlx::contested_change::{leaving_out, ANY_RECORD};
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
+
+/// The outputs `o` a listing counts, by the word of their transaction `t`.
+pub(super) const COUNTED: &str = "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
+     AND NOT (t.status = 'sending' AND t.is_outgoing = 0)";
 
 impl StorageSqlx {
     pub(super) async fn list_outputs_impl(
@@ -49,21 +54,24 @@ impl StorageSqlx {
         let include_locking_scripts = args.include == Some(OutputInclude::LockingScripts);
         let include_transactions = args.include == Some(OutputInclude::EntireTransactions);
 
-        // Find the basket ID
+        // Find the basket ID, and in the same read whether any change may be
+        // withheld (`contested_change`): a wallet with none pays no query.
+        let mut may_withhold = true;
         let basket_id: Option<i64> = if !args.basket.is_empty() {
-            let basket_row = sqlx::query(
-                r#"
-                SELECT basket_id FROM output_baskets
-                WHERE user_id = ? AND name = ? AND is_deleted = 0
-                "#,
-            )
+            let basket_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT basket_id, {ANY_RECORD} AS may_withhold FROM output_baskets \
+                 WHERE user_id = ? AND name = ? AND is_deleted = 0"
+            )))
             .bind(user_id)
             .bind(&args.basket)
             .fetch_optional(&self.reader)
             .await?;
 
             match basket_row {
-                Some(row) => Some(row.get("basket_id")),
+                Some(row) => {
+                    may_withhold = row.get("may_withhold");
+                    Some(row.get("basket_id"))
+                }
                 None => {
                     // Basket doesn't exist, return empty result
                     return Ok(ListOutputsResult {
@@ -127,62 +135,68 @@ impl StorageSqlx {
         // 2026-11-17, DECISIONS 29.1): every output it gives the wallet, a
         // payment or a basket insertion, is not listed and not counted. The
         // wallet's own `sending` action (`is_outgoing = 1`) is listed with
-        // every output it carries, a payment merged into it among them.
-        let listed_not_held = "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
-             AND NOT (t.status = 'sending' AND t.is_outgoing = 0)";
-
-        // Build the main query
-        let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
-            // No tag filtering
-            let mut sql = format!(
-                r#"
-                SELECT o.output_id, o.transaction_id, o.txid, o.vout, o.satoshis, o.spendable,
-                       o.locking_script, o.custom_instructions
-                FROM outputs o
-                JOIN transactions t ON o.transaction_id = t.transaction_id
-                WHERE o.user_id = ? AND o.spendable = 1 AND {}
-                "#,
-                listed_not_held
-            );
-
-            if basket_id.is_some() {
-                sql.push_str(" AND o.basket_id = ?");
+        // every output it carries, a payment merged into it among them. The
+        // change withheld now (`contested_change`) is not listed either.
+        let withheld = async {
+            match may_withhold {
+                true => self.withheld_change_of(user_id).await,
+                false => Ok(Default::default()),
             }
-
-            sql.push_str(&format!(
-                " ORDER BY o.output_id {order_by} LIMIT ? OFFSET ?"
-            ));
-
-            let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
-            let rows = bind_all(query, basket_id)
-                .bind(i64::from(limit))
-                .bind(i64::from(actual_offset))
-                .fetch_all(&self.reader)
-                .await?;
-
-            // Get total count
+        };
+        // The total of a listing with no tag: all, and those withheld taken
+        // off, so no coin is held against the list of them. It passes over
+        // every coin, and is counted while they are looked up; the page is
+        // read after it, on the connection it left warm.
+        let count = async {
+            if !tag_ids.is_empty() {
+                return Ok(0);
+            }
             let mut count_sql = format!(
                 r#"
                 SELECT COUNT(*) as total FROM outputs o
                 JOIN transactions t ON o.transaction_id = t.transaction_id
-                WHERE o.user_id = ? AND o.spendable = 1 AND {}
-                "#,
-                listed_not_held
+                WHERE o.user_id = ? AND o.spendable = 1 AND {COUNTED}
+                "#
             );
-
             if basket_id.is_some() {
                 count_sql.push_str(" AND o.basket_id = ?");
             }
-
             let count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql)).bind(user_id);
-            let count_row = bind_all(count_query, basket_id)
+            let row = bind_all(count_query, basket_id)
                 .fetch_one(&self.reader)
                 .await?;
-            let total: i64 = count_row.get("total");
+            Result::Ok(row.get::<i64, _>("total"))
+        };
+        let (withheld, all) = tokio::try_join!(withheld, count)?;
 
+        let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
+            let page = |leaving_out: &str| {
+                let basket = basket_id.map_or("", |_| "AND o.basket_id = ?");
+                let sql = format!(
+                    "SELECT o.output_id, o.transaction_id, o.txid, o.vout, o.satoshis, \
+                            o.spendable, o.locking_script, o.custom_instructions \
+                     FROM outputs o JOIN transactions t ON o.transaction_id = t.transaction_id \
+                     WHERE o.user_id = ? AND o.spendable = 1 AND {COUNTED} {leaving_out} {basket} \
+                     ORDER BY o.output_id {order_by} LIMIT ? OFFSET ?"
+                );
+                let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
+                bind_all(query, basket_id)
+                    .bind(i64::from(limit))
+                    .bind(i64::from(actual_offset))
+                    .fetch_all(&self.reader)
+            };
+            let mut rows = page("").await?;
+            // Those withheld are looked for only where one comes ahead of the
+            // last coin of the page.
+            let last = rows.last().map(|row| row.get("output_id"));
+            if last.is_some_and(|last| withheld.any_up_to(last, order_by)) {
+                rows = page(&leaving_out(&withheld.ids)).await?;
+            }
+            let total = (all - i64::from(withheld.counted(basket_id))).max(0);
             (rows, total as u32)
         } else {
             // Tag filtering with CTE
+            let listed = format!("{COUNTED} {}", leaving_out(&withheld.ids));
             let tag_id_list = vec!["?"; tag_ids.len()].join(",");
 
             let required_count = if tag_query_mode == QueryMode::All {
@@ -213,7 +227,7 @@ impl StorageSqlx {
                 SELECT * FROM outputs_with_tags WHERE tag_count >= ?
                 ORDER BY output_id {} LIMIT ? OFFSET ?
                 "#,
-                tag_id_list, listed_not_held, basket_filter, order_by
+                tag_id_list, listed, basket_filter, order_by
             );
 
             let query = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), tag_ids.clone());
@@ -239,7 +253,7 @@ impl StorageSqlx {
                 )
                 SELECT COUNT(*) as total FROM outputs_with_tags WHERE tag_count >= ?
                 "#,
-                tag_id_list, listed_not_held, basket_filter
+                tag_id_list, listed, basket_filter
             );
 
             let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), tag_ids);

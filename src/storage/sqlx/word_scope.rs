@@ -119,7 +119,7 @@ pub(crate) async fn word_evidence_on(
         match ask.answer(txid, competitor) {
             Some(WordRoot::Confirmed { height, root }) => {
                 // The root the ask confirmed, recorded in the word's write.
-                super::proof_root_checks::record_root_checked_on(conn, competitor, *height, root)
+                super::proof_root_checks::confirm_held_root_on(conn, competitor, *height, root)
                     .await?;
                 return Ok(Some(WordEvidence::Checked));
             }

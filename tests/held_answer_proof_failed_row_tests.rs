@@ -76,9 +76,10 @@ async fn proved(cause: Cause) -> Proved {
         // queue writes to.
         sqlx::query(
             "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, \
-             raw_tx, created_at, updated_at) VALUES (?, 'sending', 0, '{}', 0, '{}', X'01', ?, ?)",
+             raw_tx, created_at, updated_at) VALUES (?, 'sending', 0, '{}', 0, '{}', ?, ?, ?)",
         )
-        .bind("0d".repeat(32))
+        .bind(id_of(&fixture.competitor))
+        .bind(&fixture.competitor)
         .bind(chrono::Utc::now())
         .bind(chrono::Utc::now())
         .execute(store.writer())
@@ -115,7 +116,7 @@ async fn proved(cause: Cause) -> Proved {
     let reading = read(&fixture, cause == Cause::Received).await;
     let other: Option<String> =
         sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
-            .bind("0d".repeat(32))
+            .bind(id_of(&fixture.competitor))
             .fetch_optional(store.pool())
             .await
             .unwrap();

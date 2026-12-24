@@ -310,12 +310,14 @@ impl StorageSqlx {
 
 impl StorageSqlx {
     /// One pass of the unfail task: the transactions failed on a false word
-    /// are recovered, then the closed coins are asked about. An error in one
-    /// leaves the other its turn.
+    /// are recovered, the payments whose bytes cannot be read are asked for,
+    /// then the closed coins are asked about. An error in one leaves the
+    /// others their turn.
     pub(super) async fn un_fail_impl(&self) -> Result<()> {
         let now = chrono::Utc::now();
         let recovered = self.recover_false_failures(now).await;
-        recovered.and(self.return_closed_coins(now).await)
+        let read = self.see_to_unreadable(now).await;
+        recovered.and(read).and(self.return_closed_coins(now).await)
     }
 
     /// A pass's asks about closed coins, all of them: at most

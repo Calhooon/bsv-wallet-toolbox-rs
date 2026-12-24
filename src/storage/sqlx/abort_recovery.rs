@@ -48,7 +48,8 @@
 //! on that action's request as its competitor (`competitorsQueued`), so the
 //! competitor proof ask settles the two by a proof: one ask of the
 //! recovered transaction's bytes and path per pass while that action's
-//! request is live. The recovered transaction reads `unproven` meanwhile.
+//! request is live. The recovered transaction reads `unproven` meanwhile,
+//! and its change is neither offered nor listed (`contested_change`).
 //!
 //! THE ONE RECOVERY OF INPUTS ([`remark_inputs_spent_on`]) has four
 //! callers: the take after a release, the take beside a locked row, the
@@ -58,13 +59,15 @@
 
 use sqlx::{Row, SqliteConnection};
 
+use super::storage_sqlx::StorageSqlx;
 use crate::Result;
 
 /// The request's history key of the abort's mark.
 const ABORT_KEY: &str = "abort";
 
 /// The history with the abort's mark: `transaction_id` failed by the
-/// host's abort, `closed` the outputs of it the abort made unspendable.
+/// host's abort, `closed` the outputs of it the abort made unspendable, or
+/// left for the status review to.
 pub(crate) fn mark_abort(
     history: &str,
     transaction_id: i64,
@@ -276,7 +279,67 @@ pub(crate) async fn open_own_outputs(
     .bind(serde_json::Value::from(closed.clone()).to_string())
     .execute(&mut *conn)
     .await?;
-    Ok(closed)
+    // Nothing by its row; a transaction that stands may spend it by its bytes.
+    let spent = shut_again_on(conn, &closed).await?;
+    Ok(closed
+        .into_iter()
+        .filter(|id| !spent.contains(id))
+        .collect())
+}
+
+/// Those of `opened`, outputs of a payment that came back, that a transaction
+/// that stands spends or may spend: closed again.
+async fn shut_again_on(
+    conn: &mut SqliteConnection,
+    opened: &[i64],
+) -> Result<std::collections::HashSet<i64>> {
+    if opened.is_empty() {
+        return Ok(Default::default());
+    }
+    super::stored_spenders::close_or_hold_on(conn, opened, None, &Default::default()).await
+}
+
+/// The done-marker of [`StorageSqlx::return_change_left_closed`].
+const LEFT_CLOSED_DONE: &str = "change_left_closed_returned";
+
+impl StorageSqlx {
+    /// ONCE A STORE: the outputs an earlier version left closed when it
+    /// recovered a payment by an abort's mark that named none. Each one in a
+    /// basket that nothing spent, of a payment that stands, is recorded for
+    /// the unfail task, which opens it when a provider answers it unspent: a
+    /// recovery of that task's own reads the same here, and closed them for
+    /// it to ask.
+    pub(crate) async fn return_change_left_closed(&self) -> Result<()> {
+        const DONE: &str = "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ?)";
+        let done = sqlx::query_scalar(DONE).bind(LEFT_CLOSED_DONE);
+        if done.fetch_one(self.pool()).await? {
+            return Ok(());
+        }
+        let now = chrono::Utc::now();
+        let mut write = self.write_tx().await?;
+        let payments: Vec<String> = sqlx::query_scalar(
+            "SELECT r.txid FROM proven_tx_reqs r \
+             WHERE instr(r.history, '\"recovered\"') > 0 \
+               AND CASE WHEN json_valid(r.history) \
+                   THEN json_extract(r.history, '$.abort.recovered') IS NOT NULL \
+                    AND COALESCE(json_array_length(r.history, '$.abort.closed'), 0) = 0 END \
+               AND EXISTS (SELECT 1 FROM transactions t CROSS JOIN outputs o \
+                     ON o.transaction_id = t.transaction_id \
+                   WHERE t.txid = r.txid AND t.status <> 'failed' AND +o.spendable = 0 \
+                     AND +o.spent_by IS NULL AND +o.basket_id IS NOT NULL)",
+        )
+        .fetch_all(&mut *write)
+        .await?;
+        for txid in &payments {
+            super::stored_spenders::record_withheld_of(&mut write, txid, now).await?;
+        }
+        sqlx::query("INSERT OR IGNORE INTO monitor_state (key, value) VALUES (?, ?)")
+            .bind(LEFT_CLOSED_DONE)
+            .bind(payments.len() as i64)
+            .execute(&mut *write)
+            .await?;
+        super::storage_sqlx::commit(write).await
+    }
 }
 
 /// The notes on a request's history that record bytes handed to an
@@ -413,7 +476,8 @@ async fn post_record_on(
 /// of which the store cannot tell, stays as it is (it returns by that
 /// descendant's own take, its proof, or a competitor's proof against it).
 /// An output with a `spent-proven` check recorded at its own outpoint is
-/// never released. The descendant stays ended either way; only the
+/// never released, nor one another transaction that stands spends by its
+/// bytes (`stored_spenders::close_if_spent_here`). The descendant stays ended either way; only the
 /// recovered row's own outputs are read. With `opens` false (the unfail
 /// task) the spender is cleared and the output stays closed. Returns the ids.
 async fn release_given_up_spends_on(
@@ -457,6 +521,8 @@ async fn release_given_up_spends_on(
         .await?;
         released.push(output_id);
     }
+    let spent = shut_again_on(conn, &released).await?;
+    released.retain(|id| !spent.contains(id));
     Ok(released)
 }
 
@@ -548,7 +614,10 @@ pub(crate) async fn recover_released_on(
         .await?;
         let opens = !matches!(cause, RecoveryCause::Unfail(_));
         let closed = if opens {
-            open_own_outputs(conn, transaction_id, marked, now).await?
+            // A mark that names none is an earlier version's, whose review
+            // closed them after it: not known which, so the row says.
+            let named = marked.filter(|closed| !closed.is_empty());
+            open_own_outputs(conn, transaction_id, named, now).await?
         } else {
             Vec::new()
         };
