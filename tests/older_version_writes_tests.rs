@@ -118,3 +118,13 @@ async fn a_coin_an_older_version_opened_is_closed_with_nothing_to_index() {
     assert!(!listed(&w).await.contains(source));
     assert!(!offered(&store, &w, source).await);
 }
+
+/// 0.13.10's `destroy()` leaves this line's marks, and the rows a sync then
+/// brings are numbered from 1: the marks say nothing of them.
+#[tokio::test]
+async fn a_store_an_older_version_made_anew_is_read_from_the_start() {
+    let store = left_as(include_str!("fixtures/data/older_version/remade.sql")).await;
+    assert_eq!(missing(&store).await, 11);
+    store.make_available().await.unwrap();
+    assert_eq!(missing(&store).await, 0);
+}

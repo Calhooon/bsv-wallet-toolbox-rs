@@ -115,6 +115,23 @@ async fn copy_of_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Tr
     Ok(copies.iter().find_map(|raw| transaction_of(txid, raw)))
 }
 
+/// The transactions noted as unreadable that a row holds whole now.
+pub(crate) async fn noted_and_held_on(conn: &mut SqliteConnection) -> Result<Vec<String>> {
+    let noted: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT txid FROM tx_inputs WHERE source_txid = ? AND source_vout < 2",
+    )
+    .bind(NO_SOURCE)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut held = Vec::new();
+    for txid in noted {
+        if copy_of_on(conn, &txid).await?.is_some() {
+            held.push(txid);
+        }
+    }
+    Ok(held)
+}
+
 /// Reads at most `most` of the transactions whose bytes were written and not
 /// looked at, whatever their word, each from any copy that hashes to its txid;
 /// how many there were. What none does is noted, and what no row holds the

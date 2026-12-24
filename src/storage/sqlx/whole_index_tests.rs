@@ -302,6 +302,8 @@ async fn bytes_put_in_place_under_an_old_stamp_wait_for_the_index_read_again() {
     ];
     let ids = write_as_before(&s, user, &rows).await;
     coin_of(&s, user, ids[0], &made.0, 0).await;
+    // The store was not made in the second its marks are set.
+    exec(&s, "UPDATE settings SET created_at = '2001-01-01 00:00:00'").await;
     s.make_available().await.unwrap();
     sqlx::query("UPDATE transactions SET raw_tx = ?, updated_at = ? WHERE transaction_id = ?")
         .bind(&x.1)
@@ -424,6 +426,69 @@ async fn a_damaged_row_in_upper_case_is_read_from_the_copy_that_hashes() {
     .unwrap();
     s.make_available().await.unwrap();
     assert_eq!(index_of(&s).await, [(coin, 0, tx.0.clone())]);
+}
+
+/// Bytes noted as unreadable, and whole ones put in their place with no new
+/// row (0.13.10's sync, where it replaces a proof): the next opening reads
+/// them and closes the coin they spend.
+#[tokio::test]
+async fn whole_bytes_put_where_damaged_ones_were_are_read_at_the_next_opening() {
+    let s = storage().await;
+    let (user, _) = seed_user(&s).await;
+    let made = spending(&[(&"cd".repeat(32), 0)], 1);
+    let x = spending(&[(&made.0, 0)], 2);
+    let rows = [
+        row(&made, "completed", Some(&made.1)),
+        row(&x, "completed", None),
+    ];
+    let ids = write_as_before(&s, user, &rows).await;
+    coin_of(&s, user, ids[0], &made.0, 0).await;
+    sqlx::query(
+        "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
+         VALUES (?, 100, 0, '', '', x'00', x'010203')",
+    )
+    .bind(&x.0)
+    .execute(s.writer())
+    .await
+    .unwrap();
+    s.make_available().await.unwrap();
+    assert_eq!(coins(&s).await, [(true, None)]);
+    let before = changes(&s).await;
+    s.make_available().await.unwrap();
+    assert_eq!(changes(&s).await, before, "nothing to read yet");
+
+    sqlx::query("UPDATE proven_txs SET raw_tx = ?")
+        .bind(&x.1)
+        .execute(s.writer())
+        .await
+        .unwrap();
+    s.make_available().await.unwrap();
+    assert!(index_of(&s).await.contains(&(made.0.clone(), 0, x.0)));
+    assert_eq!(coins(&s).await, [(false, Some(ids[1]))]);
+}
+
+/// A mark past the last row of its table is another table's, made anew since:
+/// this one is read from the start.
+#[tokio::test]
+async fn a_table_whose_mark_is_past_its_last_row_is_read_from_the_start() {
+    let s = storage().await;
+    let ids = old_rows(&s, 3).await;
+    exec(
+        &s,
+        "UPDATE transactions SET updated_at = '2001-01-01 00:00:00'",
+    )
+    .await;
+    for (to, read) in [(ids[2], 0), (ids[2] + 1, 3)] {
+        let mut w = s.writer_conn().await.unwrap();
+        set_on(&mut w, WHOLE, 1).await.unwrap();
+        // Set after the store was made.
+        let later = Utc::now() + chrono::Duration::days(2);
+        began_on(&mut w, later).await.unwrap();
+        set_on(&mut w, &mark(HOLDERS[0].0), to).await.unwrap();
+        drop(w);
+        s.make_available().await.unwrap();
+        assert_eq!(indexed(&s).await, read, "mark {to}");
+    }
 }
 
 /// An earlier version's store, or its later writes, may hold a coin open that

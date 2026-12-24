@@ -22,7 +22,8 @@
 //! nothing is written for it, but the marks once [`RE_READ`] rows were read.
 //! Only `transactions` is asked for its stamps: the two other tables have no
 //! index on them, and a version puts bytes in a row of theirs for the txid the
-//! row was made with, so a new row is what tells of new bytes there.
+//! row was made with, so a new row is what tells of new bytes there. Whole bytes
+//! put where unreadable ones were noted are read too, whichever row has them.
 //!
 //! EVERY ONE LOOKS AT THE OPEN COINS, whatever it read
 //! ([`StorageSqlx::close_the_spent`]): an older version opens a coin and leaves
@@ -248,6 +249,9 @@ impl StorageSqlx {
                 since.missing.extend(missing);
             }
         }
+        // Whole bytes put where damaged ones were (a sync's proof).
+        let mended = super::unread_bytes::noted_and_held_on(&mut conn).await?;
+        since.missing.extend(mended);
         Ok(since)
     }
 
@@ -411,15 +415,26 @@ async fn open_and_spent_on(conn: &mut SqliteConnection) -> Result<Vec<i64>> {
 
 /// The numbers of the rows of `table` past its mark, and of `transactions`
 /// those stamped since it was set too; and the last past it, where there is one.
+///
+/// A mark says nothing of a table made anew since, whose rows are numbered from
+/// 1 again (0.13's `destroy()`, which leaves the marks, then a sync): the store
+/// was made after the marks were set, or the mark is past the last row. That
+/// table is read from the start.
 async fn rows_since_on(
     conn: &mut SqliteConnection,
     table: &str,
     id: &str,
 ) -> Result<(Vec<i64>, Option<i64>)> {
-    let to: Option<i64> = sqlx::query_scalar("SELECT value FROM monitor_state WHERE key = ?")
-        .bind(mark(table))
-        .fetch_optional(&mut *conn)
-        .await?;
+    let to: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT value FROM monitor_state WHERE key = ?1 \
+           AND value <= (SELECT MAX({id}) FROM {table}) \
+           AND NOT EXISTS (SELECT 1 FROM settings s CROSS JOIN monitor_state w \
+             WHERE w.key = ?2 AND unixepoch(s.created_at) >= unixepoch(w.updated_at))"
+    )))
+    .bind(mark(table))
+    .bind(WHOLE)
+    .fetch_optional(&mut *conn)
+    .await?;
     let to = to.unwrap_or(0);
     let mut rows: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT {id} FROM {table} WHERE {id} > ? ORDER BY {id}"
