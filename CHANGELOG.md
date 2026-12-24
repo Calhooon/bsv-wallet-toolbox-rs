@@ -247,6 +247,15 @@
 
 ### Fixed
 
+- An output's locking script is answered whole, whatever its length (#997). `createAction` and `signAction` keep a script longer than 10,000 bytes (`max_output_script`) out of the output's row. `createAction` read it back when the caller spent such an output; every other reader answered the row as it is. Every reader now reads it back from the transaction's bytes the store holds. What a host sees
+  - `listOutputs` with locking scripts, `listActions` with output or input source scripts, `find_outputs` and `find_output_by_outpoint` answer the script where they answered none. A sync chunk carries it, so a backup's row holds it whole.
+  - The monitor's reviews of a coin (the locked inputs' re-check, the withheld outputs, the walk of a dead chain) ask the services about it with its whole script, where they asked with an empty one.
+  - The script is the output's by the bytes themselves: a stored copy that hashes to the txid is parsed, and the answer is the locking script of its output `vout`. The row's `script_offset` and `script_length` stay as stored and decide nothing, in `createAction` too, so a wrong place in a row never answers other bytes. A call reads a transaction's bytes once, however many of its outputs it answers and in whatever order.
+  - Where the store holds neither the script nor such a copy, the transaction has no output `vout`, or the row's own `txid` is not that of the transaction it links to, the call answers `Storage error: the locking script of output <txid>.<vout> is not held: ...`. `listOutputs` asked for locking scripts is one such call. A sync chunk is not: it carries that output's row as stored, without the script, and every other row whole. `createAction` over such an input keeps its text, which names the output. A review asks nobody about the coin and tries it again later.
+  - An output of an action not signed yet may still carry no script: there is no transaction yet.
+  - A newer output row that a sync brings without its script leaves the script the receiving store holds for that txid and vout.
+  - A synced output row with a value out of its range (a `script_length` past 32 bits, for example) ends the chunk with `Storage error: the row of output <id> cannot be read: ...`, where it panicked.
+  - No schema change, and nothing for a host to do. A row that holds its script costs no further read.
 - `WalletSigner::sign_transaction`, `sign_input` and `apply_templates`, and `set_input_sequence`, take exactly one whole transaction, with or without inputs or templates to act on. Any other bytes are `Error::ValidationError`, `not one whole transaction: <reason>`.
 - `WalletSigner::sign_input` answers `Error::ValidationError` for an input index the transaction does not have, as `set_input_sequence` does, and so does placing an unlocking script. The signer reads a transaction with `bsv-rs`'s `Reader`, each count and length against the bytes that are there.
 - `WalletStorageManager` answers `storage_identity_key()` and `storage_name()` for its active store; before the first open for the store ahead in its order, and with no store the empty text.
