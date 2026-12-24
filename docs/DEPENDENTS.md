@@ -194,7 +194,7 @@ resolved at the move, #905), in both workspaces. A caret on 0.9 does not take
 crate; `tools/dependents-check.sh` was not run at the move.
 
 It then moves from `"0.10"` to `"0.11"` (0.11.0 resolved at the move, #972) and
-to a floor of `"0.11.1"` the day that patch was published, in
+to a floor of `"0.11.1"` and then of `"0.11.2"`, each the day that patch was published, in
 both workspaces, and a dependent moves its own requirement with it;
 `tools/dependents-check.sh` was not run at the move.
 
