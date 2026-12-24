@@ -188,13 +188,16 @@ async fn abort_pending(
     // Step 5: Update transaction status to 'failed'
     update_transaction_status_to_failed(&mut db_tx, spends, line, tx.transaction_id).await?;
 
-    // The abort's mark, which a later take reads (`abort_recovery`).
+    // The abort's mark, which a later take reads (`abort_recovery`). It
+    // names the outputs left open here: the review-status pass closes them,
+    // and one that no mark names would be opened by no take.
     if let Some(txid) = tx.txid.as_deref() {
+        let open = open_outputs_of(&mut db_tx, tx.transaction_id).await?;
         super::abort_recovery::write_abort_mark(
             &mut db_tx,
             txid,
             tx.transaction_id,
-            &[],
+            &open,
             Utc::now(),
         )
         .await?;
@@ -223,6 +226,19 @@ async fn abort_pending(
     super::storage_sqlx::commit(db_tx).await?;
 
     Ok(AbortActionResult { aborted: true })
+}
+
+/// The outputs of `transaction_id` that are open.
+async fn open_outputs_of(
+    conn: &mut sqlx::SqliteConnection,
+    transaction_id: i64,
+) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT output_id FROM outputs WHERE transaction_id = ? AND spendable = 1 ORDER BY output_id",
+    )
+    .bind(transaction_id)
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 /// The abort of a broadcast transaction (see the module docs).
@@ -265,12 +281,7 @@ async fn abort_broadcast(
     // Its own outputs never fund anything again; the ones it closes are
     // named on the abort's mark, which a later take reads
     // (`abort_recovery`).
-    let closed: Vec<i64> = sqlx::query_scalar(
-        "SELECT output_id FROM outputs WHERE transaction_id = ? AND spendable = 1 ORDER BY output_id",
-    )
-    .bind(tx.transaction_id)
-    .fetch_all(&mut *db_tx)
-    .await?;
+    let closed = open_outputs_of(&mut db_tx, tx.transaction_id).await?;
     sqlx::query("UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ?")
         .bind(now)
         .bind(tx.transaction_id)

@@ -65,7 +65,8 @@ use crate::Result;
 const ABORT_KEY: &str = "abort";
 
 /// The history with the abort's mark: `transaction_id` failed by the
-/// host's abort, `closed` the outputs of it the abort made unspendable.
+/// host's abort, `closed` the outputs of it the abort made unspendable, or
+/// left for the status review to.
 pub(crate) fn mark_abort(
     history: &str,
     transaction_id: i64,

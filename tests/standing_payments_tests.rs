@@ -687,3 +687,27 @@ async fn a_strangers_spend_of_a_shown_parents_coin_opens_nothing() {
         assert_eq!(listed(&w).await, only(&[&c]));
     }
 }
+
+// ---- a take after an abort gives the change back
+
+/// A payment kept (`noSend`) and given up, which the network took after all:
+/// its change is the wallet's again, also where the Monitor's review closed
+/// the outputs in between, and stays so once it is mined.
+#[tokio::test]
+async fn the_change_of_a_kept_payment_comes_back_with_it_after_a_review() {
+    for reviewed in [false, true] {
+        let (store, w, _) = funded(1).await;
+        let x = pay(&w, 1000).await;
+        assert_eq!(listed(&w).await, only(&[&x]));
+        abort(&w, &x).await;
+        assert!(!listed(&w).await.contains(&x));
+        if reviewed {
+            MonitorStorage::review_status(&store).await.unwrap();
+        }
+        seen(&store, &x).await;
+        assert_eq!(word(&store, &x).await, "unproven");
+        assert_eq!(listed(&w).await, only(&[&x]), "reviewed: {reviewed}");
+        mined(&store, &x).await;
+        assert_eq!(listed(&w).await, only(&[&x]), "reviewed: {reviewed}");
+    }
+}
