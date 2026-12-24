@@ -906,7 +906,11 @@ async fn follow_sent_requests(
     Ok(())
 }
 
-async fn stored_post_beef(storage: &StorageSqlx, posts: &[StoredPost]) -> Result<Vec<u8>> {
+async fn stored_post_beef(
+    storage: &StorageSqlx,
+    user_id: i64,
+    posts: &[StoredPost],
+) -> Result<Vec<u8>> {
     let mut beef = Beef::new();
     let mut roots = Vec::new();
     for post in posts.iter().filter(|post| post.status == "sending") {
@@ -938,8 +942,9 @@ async fn stored_post_beef(storage: &StorageSqlx, posts: &[StoredPost]) -> Result
         );
         let missing = crate::txid_text::texts(&missing);
         let mut conn = storage.pool().acquire().await?;
-        let ancestors = super::create_action::rebuild_beef_for_broadcast(
+        let ancestors = super::create_action::rebuild_beef_for(
             &mut conn,
+            super::create_action::Whose::Payment(user_id),
             storage.writer(),
             &missing,
             Some(storage),
@@ -1006,7 +1011,7 @@ async fn post_stored_actions(
         ));
     }
     let services = storage.get_services()?;
-    let beef = stored_post_beef(storage, &posts).await?;
+    let beef = stored_post_beef(storage, user_id, &posts).await?;
     let posts = prepare_stored_posts(storage, user_id, &handles).await?;
     if posts.iter().any(|post| post.status == "failed") {
         return Ok(stored_post_result(&posts));

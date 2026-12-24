@@ -1,6 +1,6 @@
 use super::{
-    commit, parse_input_txids, rebuild_beef_for_broadcast, validate_beef_for_broadcast, Beef,
-    Duration, Error, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, SendWithResult,
+    commit, parse_input_txids, rebuild_beef_for_post, validate_beef_for_broadcast, Beef, Duration,
+    Error, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, SendWithResult,
     StorageProcessActionResults, StorageSqlx, TableProvenTxReq, WalletStorageReader,
 };
 use bsv_rs::transaction::Transaction;
@@ -283,45 +283,30 @@ impl StorageSqlx {
         let mut told: Vec<String> = Vec::new();
 
         for req in &reqs {
-            // Get raw_tx for this proven_tx_req
-            let raw_tx = match &req.raw_tx {
-                Some(tx) if !tx.is_empty() => tx.clone(),
+            // Only bytes that hash to the txid are it: the request's, else
+            // another copy the store holds. With none, what the request
+            // holds is sent where it is a transaction at all; where it is
+            // not it can never be sent, and the request ends here.
+            let asked = req.raw_tx.as_deref().filter(|raw| !raw.is_empty());
+            let held = match asked {
+                Some(raw) if crate::proof_leaf::hashes_to(raw, &req.txid) => None,
                 _ => {
-                    // Try to get from transaction table
-                    let row: Option<(Vec<u8>,)> = sqlx::query_as(
-                        "SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL",
-                    )
-                    .bind(&req.txid)
-                    .fetch_optional(self.pool())
-                    .await?;
-                    match row {
-                        Some((tx,)) => tx,
-                        None => {
-                            tracing::warn!("No raw_tx found for txid {}", req.txid);
-                            continue;
-                        }
-                    }
+                    let mut conn = self.pool().acquire().await?;
+                    super::hashing_copy_on(&mut conn, &req.txid, None).await?
                 }
             };
-
-            // Bytes that are not a transaction can never be sent: another
-            // copy the store holds that hashes to the txid is sent in their
-            // place, and with none the request ends here.
-            let raw_tx = if Transaction::from_binary(&raw_tx).is_ok() {
-                raw_tx
-            } else {
-                let held = {
-                    let mut conn = self.pool().acquire().await?;
-                    super::super::abort_recovery::held_transaction_on(&mut conn, &req.txid).await?
-                };
-                match held {
-                    Some(tx) => tx.to_binary(),
-                    None => {
-                        let (result, line) = self.end_unreadable(&*services, req, now).await?;
-                        send_with_results.push(result);
-                        told.push(line);
-                        continue;
-                    }
+            let raw_tx = match (held, asked) {
+                (Some(copy), _) => copy.raw_tx,
+                (None, Some(raw)) if Transaction::from_binary(raw).is_ok() => raw.to_vec(),
+                (None, Some(_)) => {
+                    let (result, line) = self.end_unreadable(&*services, req, now).await?;
+                    send_with_results.push(result);
+                    told.push(line);
+                    continue;
+                }
+                (None, None) => {
+                    tracing::warn!("No raw_tx found for txid {}", req.txid);
+                    continue;
                 }
             };
 
@@ -356,11 +341,12 @@ impl StorageSqlx {
 
                 // Rebuild BEEF from DB state
                 let mut conn = self.pool().acquire().await?;
-                let mut beef = match rebuild_beef_for_broadcast(
+                let mut beef = match rebuild_beef_for_post(
                     &mut conn,
                     self.writer(),
+                    &req.txid,
                     &input_txids,
-                    Some(self),
+                    self,
                 )
                 .await
                 {
@@ -378,7 +364,7 @@ impl StorageSqlx {
                     }
                     Err(e) => {
                         tracing::warn!(
-                            "send_waiting: rebuild_beef_for_broadcast failed for {}: {e}",
+                            "send_waiting: the BEEF rebuild failed for {}: {e}",
                             req.txid
                         );
                         // Fall back to stored input_beef + compact if rebuild fails

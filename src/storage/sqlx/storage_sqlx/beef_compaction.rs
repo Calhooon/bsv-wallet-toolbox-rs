@@ -6,9 +6,9 @@ impl StorageSqlx {
 
         // Find completed proven_tx_reqs with non-null input_beef.
         // Process in batches of 50 to avoid holding the connection too long.
-        let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        let rows: Vec<(i64, String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
             r#"
-            SELECT proven_tx_req_id, input_beef, raw_tx
+            SELECT proven_tx_req_id, txid, input_beef, raw_tx
             FROM proven_tx_reqs
             WHERE status = 'completed'
               AND input_beef IS NOT NULL
@@ -26,7 +26,7 @@ impl StorageSqlx {
 
         let mut compacted = 0u32;
 
-        for (req_id, beef_bytes, raw_tx) in &rows {
+        for (req_id, subject, beef_bytes, raw_tx) in &rows {
             let mut beef = match Beef::from_binary(beef_bytes) {
                 Ok(b) => b,
                 Err(_) => continue,
@@ -121,8 +121,14 @@ impl StorageSqlx {
             // (`Beef::trim_known_proven` is root-blind: it walks from whichever
             // transactions nothing else spends, which can drop an unproven input
             // that a proven sibling happens to descend from.)
-            if let Some(raw) = raw_tx {
-                if let Ok(roots) = parse_input_txids(raw) {
+            // Inputs are read from a copy that hashes to the request's txid;
+            // with none held the BEEF keeps every entry.
+            let copy = {
+                let mut conn = self.pool().acquire().await?;
+                super::hashing_copy_on(&mut conn, subject, raw_tx.as_deref()).await?
+            };
+            if let Some(copy) = copy {
+                if let Ok(roots) = parse_input_txids(&copy.raw_tx) {
                     if let Err(e) = prune_beef_to_roots(&mut beef, &roots) {
                         tracing::warn!(
                             req_id,

@@ -1,7 +1,7 @@
 use super::beef_graph::{
     describe_invalid_beef, merge_beef_linked, needed_by_roots, prune_beef_to_roots,
 };
-use super::beef_storage::get_tx_with_proof;
+use super::beef_storage::{get_tx_with_proof, Whose};
 use super::beef_verification::{read_once, ReadOnce};
 use super::beef_walk::beef_walk_for;
 use super::inputs::ExtendedInput;
@@ -45,7 +45,10 @@ async fn resolve_known_txid_only_entries(
     // live across one.
     let (kept, from_storage) = split_txid_only_entries(&user_beef, roots)?;
     for txid in &from_storage {
-        if get_tx_with_proof(&mut *conn, user, txid).await?.is_none() {
+        if get_tx_with_proof(&mut *conn, Whose::answer(user), txid)
+            .await?
+            .is_none()
+        {
             return Err(Error::ValidationError(format!(
                 "inputBEEF: the txid-only entry {} is not known to this wallet: \
                  trustSelf 'known' vouches only for a transaction the wallet's \
@@ -235,7 +238,7 @@ pub(super) async fn assemble_input_beef(
     // storage: the walk asks no provider and finds no tracker of its own.
     beef_walk_for(
         &mut *conn,
-        user,
+        Whose::answer(user),
         writer,
         &mut beef,
         &mut pending_txids,
@@ -616,7 +619,7 @@ pub(super) async fn change_coin_gap(
     let mut processed = HashSet::new();
     match beef_walk_for(
         &mut *conn,
-        user,
+        Whose::answer(user),
         writer,
         &mut beef,
         &mut pending,

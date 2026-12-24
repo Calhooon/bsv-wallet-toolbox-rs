@@ -81,7 +81,7 @@ async fn assert_restored_ancestor_order(trimmed: bool) {
         raw_tx: Some(child_raw),
         input_beef: Some(input_beef.to_binary().unwrap()),
     };
-    let emitted = stored_post_beef(&post_storage, &[post]).await.unwrap();
+    let emitted = stored_post_beef(&post_storage, 1, &[post]).await.unwrap();
     let mut received = Beef::from_binary(&emitted).unwrap();
 
     // Judge the emitted order directly, without sorting in the receiver.
@@ -165,7 +165,7 @@ async fn the_post_names_no_path_on_a_64_byte_ancestor() {
             raw_tx: Some(child),
             input_beef: Some(input_beef.to_binary().unwrap()),
         };
-        let bytes = stored_post_beef(&s, &[post]).await.unwrap();
+        let bytes = stored_post_beef(&s, 1, &[post]).await.unwrap();
         let posted = Beef::from_binary(&bytes).unwrap();
         let entry = posted.find_txid(crate::tid(&parent_txid)).unwrap();
         let named = entry.bump_index_as_written();

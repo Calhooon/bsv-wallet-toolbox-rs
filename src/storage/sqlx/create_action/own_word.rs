@@ -10,7 +10,7 @@
 //! `verifyUnlockScripts.ts:316-321` skips it. The word is the one verifier's
 //! (`beef_verification::verify_own`), at the tip read before any writer.
 
-use super::beef_storage::get_tx_with_proof;
+use super::beef_storage::{get_tx_with_proof, Whose};
 use super::beef_verification::{header_fault, mining_tip, verify_own, SourceTx};
 use crate::error::{Error, Result};
 use crate::services::services::NO_HEADER_SERVICE;
@@ -106,7 +106,7 @@ pub(in crate::storage::sqlx) async fn judge_own_tx(
         (sources, stored)
     };
     for txid in stored {
-        match get_tx_with_proof(&mut *conn, Some(user_id), &txid).await {
+        match get_tx_with_proof(&mut *conn, Whose::Answer(user_id), &txid).await {
             Ok(Some(found)) => {
                 let proven_height = match found.merkle_path {
                     Some(path) => Some(u64::from(MerklePath::from_binary(&path)?.block_height)),

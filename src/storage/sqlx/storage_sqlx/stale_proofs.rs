@@ -1,5 +1,5 @@
 use super::{
-    commit, parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx,
+    commit, parse_input_txids, rebuild_beef_for_post, Error, Result, StorageSqlx,
     WalletStorageReader,
 };
 use crate::storage::entities::ProvenTxReqStatus as Word;
@@ -599,26 +599,19 @@ impl StorageSqlx {
                 "transaction {txid} has no row a broadcaster may have taken: not announced"
             )));
         }
-        let raw: Option<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL \
-             UNION ALL SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1",
-        )
-        .bind(txid)
-        .bind(txid)
-        .fetch_optional(self.pool())
-        .await?;
-        let Some((raw_tx,)) = raw else {
+        // Only a copy that hashes to the txid is it.
+        let mut conn = self.pool().acquire().await?;
+        let Some(copy) = super::hashing_copy_on(&mut conn, txid, None).await? else {
             return Err(Error::NotFound {
                 entity: "transaction bytes".to_string(),
                 id: txid.to_string(),
             });
         };
-        let input_txids = parse_input_txids(&raw_tx)?;
-        let mut beef = {
-            let mut conn = self.pool().acquire().await?;
-            rebuild_beef_for_broadcast(&mut conn, self.writer(), &input_txids, Some(self)).await?
-        };
-        beef.merge_raw_tx(raw_tx, None)?;
+        let input_txids = parse_input_txids(&copy.raw_tx)?;
+        let mut beef =
+            rebuild_beef_for_post(&mut conn, self.writer(), txid, &input_txids, self).await?;
+        drop(conn);
+        beef.merge_raw_tx(copy.raw_tx, None)?;
         let results = services
             .post_beef(&beef.to_binary()?, &[txid.to_string()])
             .await?;

@@ -1,6 +1,6 @@
 use super::{
     beef_walk_for, prune_beef_to_roots, AuthId, Beef, HashSet, ListOutputsArgs, ListOutputsResult,
-    Paged, Result, Row, StorageSqlx,
+    Paged, Result, Row, StorageSqlx, Whose,
 };
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
@@ -362,7 +362,7 @@ impl StorageSqlx {
 
             beef_walk_for(
                 &mut conn,
-                Some(user_id),
+                Whose::Answer(user_id),
                 Some(self.writer()),
                 &mut beef_struct,
                 &mut pending_txids,

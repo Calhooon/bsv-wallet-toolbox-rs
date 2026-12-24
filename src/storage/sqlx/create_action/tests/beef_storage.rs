@@ -15,7 +15,9 @@ async fn test_get_tx_with_proof_from_proven_txs() {
     seed_proven_tx(&storage, txid, &raw_tx, &merkle_path).await;
 
     let mut conn = storage.pool().acquire().await.unwrap();
-    let result = get_tx_with_proof(&mut conn, None, txid).await.unwrap();
+    let result = get_tx_with_proof(&mut conn, Whose::Store, txid)
+        .await
+        .unwrap();
 
     assert!(result.is_some());
     let tx_data = result.unwrap();
@@ -51,7 +53,9 @@ async fn test_get_tx_with_proof_from_transactions() {
         .unwrap();
 
     let mut conn = storage.pool().acquire().await.unwrap();
-    let result = get_tx_with_proof(&mut conn, None, txid).await.unwrap();
+    let result = get_tx_with_proof(&mut conn, Whose::Store, txid)
+        .await
+        .unwrap();
 
     assert!(result.is_some());
     let tx_data = result.unwrap();
@@ -66,7 +70,7 @@ async fn test_get_tx_with_proof_not_found() {
     storage.make_available().await.unwrap();
 
     let mut conn = storage.pool().acquire().await.unwrap();
-    let result = get_tx_with_proof(&mut conn, None, "nonexistent_txid")
+    let result = get_tx_with_proof(&mut conn, Whose::Store, "nonexistent_txid")
         .await
         .unwrap();
 

@@ -3,7 +3,8 @@ use super::super::storage_sqlx::{
 };
 use super::beef_graph::prune_beef_to_roots;
 use super::beef_storage::BeefTxData;
-use super::beef_walk::beef_bfs_walk;
+use super::beef_storage::Whose;
+use super::beef_walk::beef_walk_for;
 use super::proof_asks::Turn;
 use super::StorageSqlx;
 use crate::error::Result;
@@ -309,13 +310,15 @@ async fn complete_fetched_proof(
 ///
 /// # Arguments
 /// * `conn` - SQLite connection
+/// * `whose` - Whose payment is posted: the words that stop it are that user's
 /// * `input_txids` - Input txids extracted from the raw transaction being broadcast
 /// * `storage` - Optional storage backend for network fallback
 ///
 /// # Returns
 /// A fully-built `Beef` containing all ancestors with their merkle proofs.
-pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
+pub(in crate::storage::sqlx) async fn rebuild_beef_for(
     conn: &mut SqliteConnection,
+    whose: Whose,
     writer: &SqlitePool,
     input_txids: &[String],
     storage: Option<&StorageSqlx>,
@@ -336,8 +339,9 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
 
     let root_txids: Vec<String> = pending_txids.iter().map(|(t, _)| t.clone()).collect();
 
-    beef_bfs_walk(
+    beef_walk_for(
         conn,
+        whose,
         Some(writer),
         &mut beef,
         &mut pending_txids,
@@ -350,6 +354,47 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
     prune_beef_to_roots(&mut beef, &root_txids)?;
 
     Ok(beef)
+}
+
+/// The ancestry of `txid`, whose inputs are `input_txids`, for a post of it:
+/// built for one user after another who pays with it (a row of it that is
+/// neither given up nor kept from sending) until one's words allow it. A
+/// parent one payer gave up stops that payer's payment alone. With no payer
+/// it is the store's own work.
+pub(in crate::storage::sqlx) async fn rebuild_beef_for_post(
+    conn: &mut SqliteConnection,
+    writer: &SqlitePool,
+    txid: &str,
+    input_txids: &[String],
+    storage: &StorageSqlx,
+) -> Result<Beef> {
+    let payers: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM transactions WHERE txid = ? \
+           AND status NOT IN ('failed', 'nosend', 'nonfinal', 'unsigned') ORDER BY user_id",
+    )
+    .bind(txid)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut payers = payers.into_iter().map(Whose::Payment);
+    let mut whose = payers.next().unwrap_or(Whose::Store);
+    loop {
+        let built = rebuild_beef_for(&mut *conn, whose, writer, input_txids, Some(storage)).await;
+        whose = match (built, payers.next()) {
+            (Err(crate::Error::FailedAncestor { .. }), Some(next)) => next,
+            (built, _) => return built,
+        };
+    }
+}
+
+/// [`rebuild_beef_for`] the store's own work.
+#[cfg(test)]
+pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
+    conn: &mut SqliteConnection,
+    writer: &SqlitePool,
+    input_txids: &[String],
+    storage: Option<&StorageSqlx>,
+) -> Result<Beef> {
+    rebuild_beef_for(conn, Whose::Store, writer, input_txids, storage).await
 }
 
 /// Keep a transaction a provider served: its request `unmined`, the
