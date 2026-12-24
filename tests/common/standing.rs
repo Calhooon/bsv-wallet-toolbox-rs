@@ -1,0 +1,299 @@
+//! A wallet over one in-memory store, its payments and what the network says
+//! of them: what the tests of the coins of standing payments share.
+#![allow(dead_code)]
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bsv_rs::primitives::{to_base64, PrivateKey};
+use bsv_rs::script::ProtocolEra;
+use bsv_rs::transaction::{ChainTracker, ChainTrackerError, MerklePath};
+use bsv_rs::wallet::*;
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::storage::{RequestSyncChunkArgs, SyncOffset};
+use bsv_wallet_toolbox_rs::{
+    MonitorStorage, ProofIngestOutcome, StorageSqlx, Wallet, WalletStorageProvider,
+    WalletStorageSync, WalletStorageWriter,
+};
+
+use super::common::*;
+
+pub const APP: Option<&str> = Some("test.local");
+pub const PREFIX: &str = "dW5mYWlsLXByZWZpeA==";
+pub const SUFFIXES: [&str; 2] = ["dW5mYWlsLXN1ZmZpeA==", "c2Vjb25kLXN1ZmZpeA=="];
+pub const HEIGHT: u32 = ProtocolEra::MAINNET_GENESIS_HEIGHT + 150;
+
+pub type W = Wallet<StorageSqlx, MockWalletServices>;
+
+/// Headers that hold every root.
+pub struct Headers;
+
+#[async_trait]
+impl ChainTracker for Headers {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, ChainTrackerError> {
+        Ok(true)
+    }
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        Ok(HEIGHT + 100)
+    }
+}
+
+/// Services by which every coin reads unspent.
+pub fn unspent() -> MockWalletServices {
+    MockWalletServices::builder()
+        .is_utxo_response(MockResponse::Success(true))
+        .build()
+}
+
+pub async fn open(root: &PrivateKey, key: &str) -> (StorageSqlx, W) {
+    let store = StorageSqlx::in_memory().await.unwrap();
+    store.migrate("standing", &key.repeat(64)).await.unwrap();
+    store.make_available().await.unwrap();
+    let w: W = Wallet::new(Some(root.clone()), store.clone(), unspent())
+        .await
+        .unwrap();
+    store.set_chain_tracker(Arc::new(Headers)).await;
+    MonitorStorage::set_max_acceptable_proof_height(&store, u32::MAX)
+        .await
+        .unwrap();
+    (store, w)
+}
+
+/// One received coin of 9500 satoshis.
+pub async fn fund(root: &PrivateKey, w: &W, suffix: &str) -> String {
+    let sender = PrivateKey::random().public_key();
+    let (tx, txid) = paying_derived(root, &sender, PREFIX, suffix);
+    let args = InternalizeActionArgs {
+        tx,
+        outputs: vec![payment(0, PREFIX, suffix, &sender.to_hex())],
+        description: "a payment in".into(),
+        labels: None,
+        seek_permission: None,
+    };
+    w.internalize_action(args, APP).await.unwrap();
+    txid
+}
+
+/// A wallet of `coins` received coins; the store, the wallet, their txids.
+pub async fn funded(coins: usize) -> (StorageSqlx, W, Vec<String>) {
+    let root = PrivateKey::random();
+    let (store, w) = open(&root, "1").await;
+    let mut funds = Vec::new();
+    for suffix in SUFFIXES.iter().take(coins) {
+        funds.push(fund(&root, &w, suffix).await);
+    }
+    (store, w, funds)
+}
+
+pub fn payment_of(satoshis: u64, no_send: bool, sign: bool) -> CreateActionArgs {
+    CreateActionArgs {
+        description: "a payment out".into(),
+        input_beef: None,
+        inputs: None,
+        outputs: Some(vec![CreateActionOutput {
+            locking_script: other_lock().to_binary(),
+            satoshis,
+            output_description: "a payment".into(),
+            basket: None,
+            custom_instructions: None,
+            tags: None,
+        }]),
+        lock_time: None,
+        version: None,
+        labels: Some(vec!["underReceivedRule".into()]),
+        options: Some(CreateActionOptions {
+            sign_and_process: Some(sign),
+            no_send: Some(no_send),
+            accept_delayed_broadcast: Some(true),
+            ..Default::default()
+        }),
+    }
+}
+
+/// A signed payment never sent; its txid.
+pub async fn pay(w: &W, satoshis: u64) -> String {
+    let paid = w.create_action(payment_of(satoshis, true, true), APP).await;
+    paid.unwrap().txid.unwrap().to_string()
+}
+
+/// A payment made and not signed; its reference.
+pub async fn unsigned(w: &W, satoshis: u64) -> Vec<u8> {
+    let made = w
+        .create_action(payment_of(satoshis, false, false), APP)
+        .await;
+    made.unwrap().signable_transaction.unwrap().reference
+}
+
+pub async fn try_abort(w: &W, reference: &str) -> Result<(), String> {
+    let reference = reference.to_string();
+    let answer = w.abort_action(AbortActionArgs { reference }, APP).await;
+    answer.map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub async fn abort(w: &W, reference: &str) {
+    try_abort(w, reference).await.unwrap();
+}
+
+/// A status frame: the network has seen it.
+pub async fn seen(store: &StorageSqlx, txid: &str) {
+    MonitorStorage::mark_transaction_seen_on_network(store, txid)
+        .await
+        .unwrap();
+}
+
+/// A proof this store checks.
+pub async fn mined(store: &StorageSqlx, txid: &str) {
+    let path = path_of(txid);
+    let stored = store
+        .ingest_merkle_proof(txid, &path, HEIGHT, &"cc".repeat(32), None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(stored, ProofIngestOutcome::Ingested(_)),
+        "{stored:?}"
+    );
+}
+
+pub fn path_of(txid: &str) -> Vec<u8> {
+    let txid = bsv_rs::Txid::from_hex(txid).unwrap();
+    MerklePath::from_coinbase_txid(txid, HEIGHT)
+        .to_binary()
+        .unwrap()
+}
+
+pub async fn sql(store: &StorageSqlx, statement: &'static str, bind: &str) {
+    sqlx::query(statement)
+        .bind(bind)
+        .execute(store.writer())
+        .await
+        .unwrap();
+}
+
+pub async fn word(store: &StorageSqlx, txid: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+pub async fn request(store: &StorageSqlx, txid: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
+        .bind(txid)
+        .fetch_optional(store.pool())
+        .await
+        .unwrap()
+}
+
+/// Output 0 of `source`: spendable, and its spender's txid.
+pub async fn coin(store: &StorageSqlx, source: &str) -> (bool, Option<String>) {
+    sqlx::query_as(
+        "SELECT o.spendable, t.txid FROM outputs o \
+         LEFT JOIN transactions t ON t.transaction_id = o.spent_by \
+         WHERE o.txid = ? ORDER BY o.vout LIMIT 1",
+    )
+    .bind(source)
+    .fetch_one(store.pool())
+    .await
+    .unwrap()
+}
+
+/// The transactions whose change `listOutputs` lists.
+pub async fn listed(w: &W) -> BTreeSet<String> {
+    let mut args: ListOutputsArgs = serde_json::from_str(r#"{"basket":"default"}"#).unwrap();
+    args.limit = Some(1000);
+    let listed = w.list_outputs(args, APP).await.unwrap();
+    assert_eq!(listed.total_outputs as usize, listed.outputs.len());
+    let txids = listed.outputs.iter().map(|o| o.outpoint.txid.to_string());
+    txids.collect()
+}
+
+pub fn only(txids: &[&String]) -> BTreeSet<String> {
+    txids.iter().map(|t| (*t).clone()).collect()
+}
+
+/// The source transactions a payment of `satoshis` would take from.
+pub async fn sources(
+    store: &StorageSqlx,
+    w: &W,
+    satoshis: u64,
+) -> Result<BTreeSet<String>, String> {
+    let made = w
+        .create_action(payment_of(satoshis, false, false), APP)
+        .await
+        .map_err(|e| e.to_string())?;
+    let taken: Vec<String> = sqlx::query_scalar(
+        "SELECT txid FROM outputs WHERE spent_by = (SELECT MAX(transaction_id) FROM transactions)",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    abort(w, &to_base64(&made.signable_transaction.unwrap().reference)).await;
+    Ok(taken.into_iter().collect())
+}
+
+/// The first `satoshis` of a coin of `source` that a payment would take.
+pub async fn offered(store: &StorageSqlx, w: &W, source: &str) -> bool {
+    for satoshis in [100, 3000, 6000, 8000, 12000, 15000] {
+        if let Ok(taken) = sources(store, w, satoshis).await {
+            if taken.contains(source) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The whole of `from` offered to `to`, as a first sync is.
+pub async fn sync(from: &StorageSqlx, to: &StorageSqlx, identity: &str) {
+    let names = "provenTx outputBasket outputTag txLabel transaction output txLabelMap \
+                 outputTagMap certificate certificateField commission provenTxReq";
+    let args = RequestSyncChunkArgs {
+        from_storage_identity_key: from.storage_identity_key().to_string(),
+        to_storage_identity_key: to.storage_identity_key().to_string(),
+        identity_key: identity.into(),
+        since: None,
+        max_rough_size: 10_000_000,
+        max_items: 1000,
+        offsets: names
+            .split_whitespace()
+            .map(|n| SyncOffset {
+                name: n.into(),
+                offset: 0,
+            })
+            .collect(),
+    };
+    let chunk = from.get_sync_chunk(args.clone()).await.unwrap();
+    to.process_sync_chunk(args, chunk).await.unwrap();
+}
+
+/// `minutes` pass: every stamp of the store is that much older.
+pub async fn pass(store: &StorageSqlx, minutes: i64) {
+    for table in ["transactions", "outputs", "proven_txs", "proven_tx_reqs"] {
+        let older = |c: &str| {
+            format!("{c} = strftime('%Y-%m-%dT%H:%M:%f', {c}, '-{minutes} minutes')||'+00:00'")
+        };
+        let statement = format!(
+            "UPDATE {table} SET {}, {}",
+            older("created_at"),
+            older("updated_at")
+        );
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(store.writer())
+            .await
+            .unwrap();
+    }
+}
+
+/// P's row and request as they read before any broadcaster answered, so that
+/// `abortAction` is honoured.
+pub async fn not_yet_answered(store: &StorageSqlx, txid: &str) {
+    for statement in [
+        "UPDATE transactions SET status = 'sending' WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET status = 'sending', history = '{}' WHERE txid = ?",
+        "DELETE FROM broadcast_seen WHERE txid = ?",
+    ] {
+        sql(store, statement, txid).await;
+    }
+}
