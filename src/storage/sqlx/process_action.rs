@@ -557,7 +557,7 @@ async fn take_recorded_inputs(
         }
     }
     if let Some((txid, vout)) = held.into_iter().next() {
-        return Err(Error::ValidationError(format!(
+        return Err(Error::TransactionRefused(format!(
             "The rawTx parameter must be the transaction of its action: it does not spend {txid}.{vout}, which the action holds"
         )));
     }
@@ -624,7 +624,7 @@ async fn take_free_coin(
 }
 
 fn not_its_actions(txid: &str, vout: u32) -> Error {
-    Error::ValidationError(format!(
+    Error::TransactionRefused(format!(
         "The rawTx parameter must be the transaction of its action: it spends {txid}.{vout}, which the action does not"
     ))
 }
@@ -1906,6 +1906,7 @@ mod tests {
             script_offsets_of(&[1]).unwrap_err(),
             script_at(&raw_tx, &past).unwrap_err(),
             Error::TransactionRefused(SIXTY_FOUR_BYTE_ACTION.into()),
+            not_its_actions(&"ab".repeat(32), 1),
         ] {
             let read = crate::error::from_wire::refusal("processAction", &refused.to_string());
             let (Error::TransactionRefused(was), Some(Error::TransactionRefused(is))) =

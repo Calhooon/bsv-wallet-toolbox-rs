@@ -495,6 +495,27 @@ async fn words_like_a_shared_store_are_not_typed() {
     }
 }
 
+/// A store's name is its host's own text: one that holds the words of a
+/// refusal of a spend or of a transaction leaves the refusal the store's.
+#[tokio::test]
+async fn a_shared_store_named_like_another_refusal_is_the_stores() {
+    let spend = format!(
+        "spend refused at offset 5, input 0 of {}: no",
+        "ab".repeat(32)
+    );
+    for name in [spend.as_str(), "txid mismatch: provided "] {
+        let store = format!("\"x: {name}\" (22)");
+        let text = Error::SharedStore {
+            store: store.clone(),
+        }
+        .to_string();
+        match refused_with(json!({"code": -32000, "message": text})).await {
+            Error::SharedStore { store: named } => assert_eq!(named, store),
+            other => panic!("expected the typed refusal, got {other:?}"),
+        }
+    }
+}
+
 /// `processSyncChunk` against a server answering `status` and `body`.
 async fn chunk_answered(status: usize, body: String) -> Error {
     use crate::storage::traits::{RequestSyncChunkArgs, SyncChunk, WalletStorageSync};

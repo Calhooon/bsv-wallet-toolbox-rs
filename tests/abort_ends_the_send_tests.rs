@@ -4,6 +4,8 @@
 
 #[path = "common/posted.rs"]
 mod posted;
+#[path = "common/roads.rs"]
+mod roads;
 #[path = "common/two_users.rs"]
 mod two_users;
 
@@ -83,6 +85,16 @@ const REQUESTS: [&str; 14] = [
 /// broadcast is (`sending`, `unsent`).
 #[tokio::test]
 async fn an_aborted_payment_is_never_posted() {
+    never_posted_once_aborted("store").await;
+}
+
+/// The same histories, the abort called over the storage client.
+#[tokio::test]
+async fn a_payment_aborted_over_the_client_is_never_posted() {
+    never_posted_once_aborted("client").await;
+}
+
+async fn never_posted_once_aborted(road: &str) {
     let mut wrong = Vec::new();
     let mut aborted = Vec::new();
     for row in ["unprocessed", "sending", "nosend", "nonfinal", "unsigned"] {
@@ -94,7 +106,8 @@ async fn an_aborted_payment_is_never_posted() {
             let args = AbortActionArgs {
                 reference: "a-payment".into(),
             };
-            let answer = f.store.abort_action(&f.auth_a(), args).await;
+            let road = roads::road(&f, road).await;
+            let answer = road.storage.abort_action(&road.auth, args).await;
             if answer.is_err() {
                 continue;
             }

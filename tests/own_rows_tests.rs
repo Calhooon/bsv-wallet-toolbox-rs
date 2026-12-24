@@ -296,7 +296,7 @@ async fn signed_with_the_held_coins(readable: bool) {
         let wrong = signed(&inputs, &outputs, 0x41);
         let refused = f.process(&made.reference, &wrong, false, true).await;
         assert!(
-            matches!(refused, Err(Error::ValidationError(_))),
+            matches!(refused, Err(Error::TransactionRefused(_))),
             "{refused:?}"
         );
         assert_eq!(f.rows().await, before);
