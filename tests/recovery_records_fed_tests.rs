@@ -21,10 +21,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::{LockingScript, UnlockingScript};
-use bsv_rs::transaction::{Beef, ChainTracker, Transaction, TransactionInput, TransactionOutput};
+use bsv_rs::transaction::{
+    Beef, ChainTracker, MerklePath, Transaction, TransactionInput, TransactionOutput,
+};
 use bsv_rs::wallet::{
-    AbortActionArgs, CreateActionArgs, CreateActionOptions, CreateActionOutput, ListActionsArgs,
-    ListOutputsArgs, OutputInclude, SignActionArgs, SignActionOptions, WalletInterface,
+    AbortActionArgs, CreateActionArgs, CreateActionInput, CreateActionOptions, CreateActionOutput,
+    ListActionsArgs, ListOutputsArgs, Outpoint, OutputInclude, SignActionArgs, SignActionOptions,
+    WalletInterface,
 };
 use bsv_wallet_toolbox_rs::monitor::reask_lost_proof;
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
@@ -900,4 +903,191 @@ async fn a_sync_that_changes_a_checked_proof_leaves_the_yes() {
     let moved = moved.txid.clone();
     backup.process_sync_chunk(args, chunk).await.unwrap();
     assert_eq!(recorded(&backup).await, BTreeSet::from([moved]));
+}
+
+/// A payment whose bytes the caller fixes, over a coin anyone may spend: its
+/// one signature covers the whole transaction, so the wallet adds nothing and
+/// each action asked for with it is of one txid.
+fn fixed(ask: &Ask) -> CreateActionArgs {
+    let mut coinbase = TransactionInput::new(
+        bsv_rs::Txid::from_hex(&"00".repeat(32)).unwrap(),
+        0xffff_ffff,
+    );
+    coinbase.unlocking_script = Some(UnlockingScript::from_hex("515151").unwrap());
+    let coin = TransactionOutput {
+        satoshis: Some(1500),
+        locking_script: LockingScript::from_hex("7551").unwrap(),
+        change: false,
+    };
+    let parent = Transaction::with_params(1, vec![coinbase], vec![coin], 0);
+    let txid = bsv_rs::Txid::from_hex(&parent.id()).unwrap();
+    let mut beef = Beef::new();
+    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(txid, 700_500));
+    beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
+    let signature = format!("0220{}0220{}", "11".repeat(32), "22".repeat(32));
+    CreateActionArgs {
+        input_beef: Some(beef.to_binary().unwrap()),
+        inputs: Some(vec![CreateActionInput {
+            outpoint: Outpoint::from_string(&format!("{}.0", parent.id())).unwrap(),
+            input_description: "a coin of anyone".to_string(),
+            unlocking_script: Some(hex::decode(format!("473044{signature}41")).unwrap()),
+            unlocking_script_length: None,
+            sequence_number: None,
+        }]),
+        ..pay(ask)
+    }
+}
+
+impl Scene {
+    /// [`fixed`] at `createAction`, or at `signAction` where `ask` defers it.
+    async fn create_fixed(&self, ask: &Ask) -> String {
+        let made = self.wallet.create_action(fixed(ask), Some(ORIGIN)).await;
+        let made = made.expect("the action");
+        if !ask.deferred {
+            return made.txid.unwrap().to_string();
+        }
+        let reference = made.signable_transaction.unwrap().reference;
+        let args = SignActionArgs {
+            spends: std::collections::HashMap::default(),
+            reference: bsv_rs::primitives::to_base64(&reference),
+            options: None,
+        };
+        let signed = self.wallet.sign_action(args, Some(ORIGIN)).await;
+        signed.expect("the signing").txid.unwrap().to_string()
+    }
+
+    async fn run(&self, sql: String, txid: &str) {
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(txid);
+        done.execute(self.store.writer()).await.unwrap();
+    }
+}
+
+/// The txid of [`fixed`].
+async fn fixed_txid() -> String {
+    scene().await.create_fixed(&queued()).await
+}
+
+/// Each case by itself: the names of those that failed.
+async fn failing<F: std::future::Future<Output = ()> + Send + 'static>(
+    cases: Vec<(String, F)>,
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        if tokio::spawn(case).await.is_err() {
+            failed.push(name);
+        }
+    }
+    failed
+}
+
+/// The request of the action stood before its signing, and holds no bytes or
+/// bytes that do not read, as a sync may leave one: the post is recorded, and
+/// the request holds the signed bytes.
+#[tokio::test]
+async fn a_signing_whose_request_stood_with_no_bytes() {
+    let txid = fixed_txid().await;
+    let mut cases = Vec::new();
+    for word in ["unmined", "callback", "unsent", "nosend", "invalid"] {
+        for bytes in ["", "010203"] {
+            for deferred in [false, true] {
+                let txid = txid.clone();
+                let case = async move {
+                    let s = scene().await;
+                    let sql = format!(
+                        "INSERT INTO proven_tx_reqs (txid, status, raw_tx) \
+                         VALUES (?, '{word}', x'{bytes}')"
+                    );
+                    s.run(sql, &txid).await;
+                    let ask = Ask {
+                        deferred,
+                        ..Ask::default()
+                    };
+                    assert_eq!(s.create_fixed(&ask).await, txid);
+                    assert!(s.settled(1).await.contains(&txid));
+                    let sql = "SELECT r.raw_tx = t.raw_tx FROM proven_tx_reqs r \
+                               JOIN transactions t ON t.txid = r.txid WHERE r.txid = ?";
+                    let held = sqlx::query_scalar(sql).bind(&txid);
+                    let held: bool = held.fetch_one(s.store.pool()).await.unwrap();
+                    assert!(held, "the request's bytes");
+                };
+                cases.push((format!("{word}, x'{bytes}', deferred {deferred}"), case));
+            }
+        }
+    }
+    assert_eq!(failing(cases).await, [""; 0]);
+}
+
+/// A payment queued with an action goes with the monitor's send: a second
+/// action of the same txid, posted at once, that names it again does not carry
+/// it, whatever became of the first action's request. One that second action is
+/// the first to name goes with it.
+#[tokio::test]
+async fn a_payment_queued_with_an_earlier_action_of_the_txid() {
+    let mut cases = Vec::new();
+    for request in ["as it was", "seen", "needed by another user"] {
+        for fresh in [false, true] {
+            let case = async move {
+                let s = scene().await;
+                let named = s.create(&no_send()).await;
+                let mut ask = Ask {
+                    with: vec![named.clone()],
+                    ..queued()
+                };
+                let txid = s.create_fixed(&ask).await;
+                match request {
+                    "seen" => {
+                        s.store
+                            .mark_transaction_seen_on_network(&txid)
+                            .await
+                            .unwrap();
+                    }
+                    "needed by another user" => {
+                        let identity = format!("02{}", "bb".repeat(32));
+                        let other = s.store.find_or_insert_user(&identity);
+                        let other = other.await.unwrap().0.user_id;
+                        let sql = format!(
+                            "INSERT INTO transactions (user_id, txid, raw_tx, status, reference, \
+                             is_outgoing, satoshis, version, lock_time, description) \
+                             SELECT {other}, txid, raw_tx, 'sending', 'theirs', 0, 1000, 1, 0, \
+                             'seeded parent' FROM transactions WHERE txid = ?"
+                        );
+                        s.run(sql, &txid).await;
+                    }
+                    _ => {}
+                }
+                let mut carried = vec![txid.clone()];
+                if fresh {
+                    let second = s.create(&no_send()).await;
+                    ask.with.push(second.clone());
+                    carried.push(second);
+                }
+                ask.delayed = false;
+                assert_eq!(s.create_fixed(&ask).await, txid);
+                let post = s.posts.lock().unwrap().last().cloned().unwrap();
+                assert!(!post.contains(&named), "the earlier one is carried");
+                assert!(
+                    carried.iter().all(|t| post.contains(t)),
+                    "one is not carried"
+                );
+                s.settled(1).await;
+            };
+            cases.push((format!("{request}, a fresh one {fresh}"), case));
+        }
+    }
+    assert_eq!(failing(cases).await, [""; 0]);
+}
+
+/// `knownTxids` names the txid of the action itself: the post carries it and
+/// its ancestors whole, and each of the wallet's is recorded.
+#[tokio::test]
+#[ignore = "states a history that is not handled yet: the post is made with no record of the action"]
+async fn an_action_its_caller_names_as_known() {
+    let txid = fixed_txid().await;
+    let s = scene().await;
+    let ask = Ask {
+        known: vec![txid.clone()],
+        ..Ask::default()
+    };
+    assert_eq!(s.create_fixed(&ask).await, txid);
+    assert!(s.settled(1).await.contains(&txid));
 }

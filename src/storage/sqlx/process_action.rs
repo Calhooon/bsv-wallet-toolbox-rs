@@ -340,8 +340,9 @@ async fn update_change_output_with_locking_script(
 
 /// The proof request of a transaction this write signs. The users of a txid
 /// share one request, so one that stands is united with: the ids it notifies
-/// gain this row's, and its word, bytes and clock stay while another row of
-/// the txid needs them ([`request_need_on`]), or once a broadcaster took it.
+/// gain this row's, it holds the signed bytes, which are the txid's own (a
+/// sync may have left it none), and its word, input BEEF and clock stay while
+/// another row of the txid needs them ([`request_need_on`]), or once a broadcaster took it.
 /// A word that asks nothing (`nosend`, or an ended one) gives way to a send,
 /// and to a `noSend` only beside rows that are kept from sending too: beside
 /// one that needs it asked it is sent.
@@ -384,9 +385,9 @@ async fn create_or_update_proven_tx_req(
     };
     if stands {
         sqlx::query(
-            "UPDATE proven_tx_reqs SET notify = ?, input_beef = COALESCE(input_beef, ?) WHERE proven_tx_req_id = ?",
+            "UPDATE proven_tx_reqs SET notify = ?, raw_tx = ?, input_beef = COALESCE(input_beef, ?) WHERE proven_tx_req_id = ?",
         )
-        .bind(&notify).bind(input_beef).bind(id)
+        .bind(&notify).bind(raw_tx).bind(input_beef).bind(id)
         .execute(&mut *conn).await?;
     } else {
         sqlx::query(
@@ -1423,6 +1424,15 @@ async fn queue_sends(
             // The wallet posts the action it signs whatever its request
             // reads; a named transaction, only one this write moves.
             let is_own = own == Some(txid.as_str());
+            if let (true, Some(batch)) = (is_own, &batch) {
+                // The wallet posts beside its action what carries the
+                // action's batch: this call's, never an earlier call's.
+                sqlx::query("UPDATE proven_tx_reqs SET batch = ? WHERE txid = ?")
+                    .bind(batch)
+                    .bind(txid)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             if !args.is_delayed && (is_own || !already_sent) {
                 let own = if is_own {
                     (own_beef, trimmed)
