@@ -202,7 +202,7 @@ pub(crate) async fn action_fact(
         _ => "r.transaction_id = ?1",
     };
     let or_proven = if fact == ActionFact::Posted {
-        let proven = super::recovery_records::proof_of_the_action();
+        let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
         format!(
             " OR EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = ?1 AND {proven})"
         )

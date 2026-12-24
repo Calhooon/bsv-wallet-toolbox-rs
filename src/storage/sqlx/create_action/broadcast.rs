@@ -1,4 +1,4 @@
-use super::super::recovery_records::{lower_case_rows_of, record_inputs_on};
+use super::super::recovery_records::{record_inputs_on, stored_spelling_on};
 use super::super::storage_sqlx::{
     bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
 };
@@ -124,13 +124,18 @@ async fn fetch_and_store_merkle_path(
         computed_root,
     } = proof;
 
-    // Rows are stored, and so completed, in lower case (the funnel).
-    let asked_as = txid;
-    let txid = &txid.to_ascii_lowercase();
     let mut wtx = match storage.write_tx().await {
         Ok(wtx) => wtx,
         Err(e) => {
             tracing::debug!(txid = %txid, error = %e, "could not open the write transaction for the proof");
+            return None;
+        }
+    };
+    let asked_as = txid;
+    let txid = &match stored_spelling_on(&mut wtx, txid).await {
+        Ok(txid) => txid,
+        Err(e) => {
+            tracing::debug!(txid = %txid, error = %e, "could not read the rows held of the txid");
             return None;
         }
     };
@@ -365,7 +370,6 @@ async fn store_fetched_bytes(
     let txid = txid.to_ascii_lowercase();
     let now = Utc::now();
     let mut write = storage.write_tx().await?;
-    lower_case_rows_of(&mut write, std::slice::from_ref(&txid)).await?;
     sqlx::query(
         r#"
         INSERT OR IGNORE INTO proven_tx_reqs

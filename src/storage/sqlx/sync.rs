@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
-use super::recovery_records::{lower_case_rows_of, record_inputs_on, record_posted_of_proof_on};
+use super::recovery_records::{record_inputs_on, record_posted_of_proof_on, stored_spelling_on};
 use super::storage_sqlx::sequence_number_from_row;
 use super::StorageSqlx;
 
@@ -415,7 +415,7 @@ pub async fn process_sync_chunk_internal(
     chunk: SyncChunk,
     sync_map: &mut crate::storage::SyncMap,
 ) -> Result<ProcessSyncChunkResult> {
-    let checked = check_chunk(&args, chunk)?;
+    let mut checked = check_chunk(&args, chunk)?;
     // A chunk never creates its user, as in the reference: who syncs to a
     // store calls `find_or_insert_user` there first.
     let user = storage
@@ -424,6 +424,7 @@ pub async fn process_sync_chunk_internal(
         .ok_or_else(|| Error::UserNotFound(args.identity_key.clone()))?;
 
     let mut write = storage.write_tx().await?;
+    respell_txids(&mut write, &mut checked.chunk).await?;
     let (state, _) = super::storage_sqlx::find_or_insert_sync_state_on(
         &mut write,
         user.user_id,
@@ -451,12 +452,10 @@ struct CheckedChunk {
     /// For each row of `chunk.proven_txs`, whether it proves its own bytes;
     /// one that does not is not stored and not counted.
     proves: Vec<bool>,
-    /// The txids its rows name, each once, in lower case as they are.
-    txids: Vec<String>,
 }
 
 /// What can be judged of a chunk without the store.
-fn check_chunk(args: &RequestSyncChunkArgs, mut chunk: SyncChunk) -> Result<CheckedChunk> {
+fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedChunk> {
     // A chunk is bound to its request: its source, its destination, its user.
     if chunk.from_storage_identity_key != args.from_storage_identity_key
         || chunk.to_storage_identity_key != args.to_storage_identity_key
@@ -473,7 +472,6 @@ fn check_chunk(args: &RequestSyncChunkArgs, mut chunk: SyncChunk) -> Result<Chec
             "sync chunk user row names an identity other than the chunk's".to_string(),
         ));
     }
-    let txids = lower_case_txids(&mut chunk);
     let proves = chunk
         .proven_txs
         .iter()
@@ -492,30 +490,33 @@ fn check_chunk(args: &RequestSyncChunkArgs, mut chunk: SyncChunk) -> Result<Chec
             proves
         })
         .collect();
-    Ok(CheckedChunk {
-        chunk,
-        proves,
-        txids,
-    })
+    Ok(CheckedChunk { chunk, proves })
 }
 
-/// Every txid the chunk names, put in lower case where it stands: a store
-/// holds one spelling, whichever a peer wrote.
-fn lower_case_txids(chunk: &mut SyncChunk) -> Vec<String> {
+/// Every txid the chunk names in another case, put in the spelling this store
+/// keeps it by ([`stored_spelling_on`]).
+async fn respell_txids(conn: &mut SqliteConnection, chunk: &mut SyncChunk) -> Result<()> {
     let proofs = chunk.proven_txs.iter_mut().flatten().map(|p| &mut p.txid);
     let requests = (chunk.proven_tx_reqs.iter_mut().flatten()).map(|r| &mut r.txid);
     let actions = (chunk.transactions.iter_mut().flatten()).filter_map(|t| t.txid.as_mut());
     let outputs = chunk.outputs.iter_mut().flatten().map(|o| &mut o.txid);
-    let txids: std::collections::BTreeSet<String> = proofs
-        .chain(requests)
-        .chain(actions)
-        .chain(outputs)
-        .map(|txid| {
-            txid.make_ascii_lowercase();
-            txid.clone()
-        })
-        .collect();
-    txids.into_iter().collect()
+    // Asked once a txid, ahead of the chunk's rows: they all get one spelling.
+    let mut asked: HashMap<String, String> = HashMap::new();
+    for txid in proofs.chain(requests).chain(actions).chain(outputs) {
+        if !txid.bytes().any(|b| b.is_ascii_uppercase()) {
+            continue;
+        }
+        let spelling = match asked.get(txid) {
+            Some(spelling) => spelling.clone(),
+            None => {
+                let spelling = stored_spelling_on(&mut *conn, txid).await?;
+                asked.insert(txid.clone(), spelling.clone());
+                spelling
+            }
+        };
+        *txid = spelling;
+    }
+    Ok(())
 }
 
 /// Records that the source's row `from` of `entity` is this store's row `to`.
@@ -596,9 +597,6 @@ async fn apply_chunk(
             update_max_updated_at(&mut result.max_updated_at, basket.updated_at);
         }
     }
-
-    // The rows held of its transactions are found by their txid in lower case.
-    lower_case_rows_of(&mut *conn, &checked.txids).await?;
 
     // Process proven txs ahead of the rows that name them.
     if let Some(proven_txs) = &chunk.proven_txs {
