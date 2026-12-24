@@ -459,8 +459,8 @@ pub(crate) enum TakeRows {
     HeldAndOpen,
     /// [`Self::Held`]'s rows of one user, for that user's own call (its
     /// receipt, or its word after a post): another user's row of the txid,
-    /// and its coins, follow by the monitor. With no taker named the
-    /// request is one to send.
+    /// and its coins, follow by the monitor. With no taker named, a request
+    /// another user's row needs is one to send.
     HeldOf(i64),
 }
 
@@ -712,8 +712,8 @@ async fn lift_rows_on(
 /// a live row of another user, and the take is a hint on its history. The
 /// send-waiting pass's take ([`TakeRows::HeldAndOpen`]) reopens no ended
 /// request beside rows that are all ended or proven. A word that names no
-/// taker (a host's bare success) is no take: the request is left to its
-/// send, or made one to send.
+/// taker (a host's bare success) is no take beside another user's row that
+/// needs the request: it is left to its send, or made one to send.
 async fn raise_or_hold_on(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -730,10 +730,14 @@ async fn raise_or_hold_on(
     .fetch_one(&mut *conn)
     .await?;
     if stands == 0 || live > 0 {
-        if takers.is_empty() {
-            // `unmined` names its take: with none, the monitor's send does.
-            serve_request_on(conn, txid, None, now).await?;
-            return Ok(());
+        if let (true, Some(owner)) = (takers.is_empty(), rows.owner()) {
+            // One user's word: `unmined` on it would end the send another
+            // user's row waits for.
+            let others = Beside::User(owner);
+            if request_need_on(conn, txid, others).await? != RequestNeed::Nothing {
+                serve_request_on(conn, txid, None, now).await?;
+                return Ok(());
+            }
         }
         // One taken from a word that asks for no proof starts the schedule
         // of a taken payment; one already on it keeps its counts.

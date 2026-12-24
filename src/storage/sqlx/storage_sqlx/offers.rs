@@ -30,6 +30,7 @@ use crate::services::cadence::{
 use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::process_action::{reconcile_tx_status_via_services, AliveCheck};
 use crate::storage::sqlx::recovery_records::{carried_whole, record_posted_on};
+use crate::storage::sqlx::unmined_cause::UnminedCause;
 
 /// The key of a request's history that holds its [`Offers`].
 const OFFERS_KEY: &str = "offers";
@@ -313,7 +314,8 @@ impl StorageSqlx {
     /// when, at this moment, every status source answers that it does not
     /// know it and the store has no record that it was taken: its rows are
     /// `failed` and no longer listed, and its request is `invalid` with the
-    /// reason on its history. Where a source holds it, it is taken. Else (a
+    /// reason on its history (`unmined` where another user's own word keeps
+    /// that user's row `unproven`). Where a source holds it, it is taken. Else (a
     /// source could not look, a node holds it as an orphan, a take is on
     /// record) nothing ends: it is asked again after its wait
     /// ([`Offers::end_is_due`]) and not offered meanwhile. Answers the
@@ -375,8 +377,19 @@ impl StorageSqlx {
         .bind(txid)
         .fetch_all(&mut *tx)
         .await?;
+        // Another user's row that reads `unproven` on that user's own word
+        // (a success that named no taker) keeps the request, as that word
+        // alone would have left it: asked for its proof.
+        let kept: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM transactions k JOIN transactions e \
+             ON e.txid = k.txid AND e.user_id <> k.user_id \
+             WHERE k.txid = ? AND k.status = 'unproven' AND e.status = 'sending')",
+        )
+        .bind(txid)
+        .fetch_one(&mut *tx)
+        .await?;
         fail_rows_on(&mut tx, &ids, now).await?;
-        let history = append_req_history_note(
+        let mut history = append_req_history_note(
             &history,
             serde_json::json!({
                 "when": now.to_rfc3339(),
@@ -385,9 +398,14 @@ impl StorageSqlx {
                 "offers": offers,
             }),
         );
+        if kept {
+            let cause = UnminedCause::RowRead("unproven".to_string());
+            history = append_req_history_note(&without_offers(&history), cause.note(now));
+        }
         sqlx::query(
-            "UPDATE proven_tx_reqs SET status = 'invalid', history = ?, updated_at = ? WHERE txid = ?",
+            "UPDATE proven_tx_reqs SET status = ?, history = ?, updated_at = ? WHERE txid = ?",
         )
+        .bind(if kept { "unmined" } else { "invalid" })
         .bind(history)
         .bind(now)
         .bind(txid)
@@ -425,6 +443,13 @@ impl StorageSqlx {
         record_posted_on(&mut tx, carried).await?;
         commit(tx).await
     }
+}
+
+/// `history` of a request that leaves the schedule of offers.
+fn without_offers(history: &str) -> String {
+    let mut object = history_object(history);
+    object.remove(OFFERS_KEY);
+    serde_json::Value::Object(object).to_string()
 }
 
 /// `history` without the note of the last refused offer.

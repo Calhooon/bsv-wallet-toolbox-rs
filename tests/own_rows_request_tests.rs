@@ -584,9 +584,10 @@ async fn signing_leaves_a_taken_request() {
     }
 }
 
-/// A success that names no instance, all a storage client's wire carries, is
-/// no take: a status source that holds the transaction is asked, and named;
-/// with none the monitor sends the request, and its take is the one named.
+/// A success that names no instance, all a storage client's wire carries: a
+/// status source that holds the transaction is asked, and named; with none
+/// the request of the one user who has the transaction is `unmined` on that
+/// user's word, no take on record, and the monitor asks for its proof.
 #[tokio::test]
 async fn a_success_with_no_name_asks_a_status_source() {
     for held in [false, true] {
@@ -607,16 +608,52 @@ async fn a_success_with_no_name_asks_a_status_source() {
             .await
             .unwrap();
         assert_eq!(f.word(ours).await, "unproven");
-        let word = if held { "unmined" } else { "unsent" };
-        assert_eq!(f.request(&t.0).await.0, word);
+        assert_eq!(f.request(&t.0).await.0, "unmined");
         assert_eq!(f.takes(&t).await.is_empty(), !held);
-        if !held {
-            let services = taking(&t, false);
-            store.set_services(services.clone());
-            f.monitor_pass().await;
-            assert_eq!(services.call_count("post_beef"), 1);
-            assert_eq!(f.request(&t.0).await.0, "unmined");
-            assert_eq!(f.takes(&t).await, accepted());
+        f.proofs_open().await;
+        f.store.set_services(taking(&t, true));
+        f.monitor_pass().await;
+        assert_eq!(f.word(ours).await, "completed");
+    }
+}
+
+/// The caller signs a transaction whose request stands: the record of what
+/// is given to a broadcaster is of the caller's own BEEF, which the wallet
+/// posts, also where the request was made with another or reads as sent.
+#[tokio::test]
+async fn a_signing_records_the_beef_it_posts() {
+    // The same user's earlier action, then another user's sent transaction.
+    for sent in [false, true] {
+        let f = Fixture::with_tracker().await;
+        let first = open(&"78".repeat(32), &[95_000]);
+        let parent = open(&first.0, &[90_000]);
+        for (t, reference) in [(&first, "first"), (&parent, "parent")] {
+            f.tx(f.a, t, "nosend", reference, true).await;
+        }
+        // One input the action names covers it: the store gives no coin.
+        let short = beef(&[(&parent, Some(900_001))], None);
+        let long = beef(&[(&first, Some(900_000)), (&parent, None)], None);
+        let (made, t, _) = action_naming(&f, &parent, short, &[0]).await;
+        if sent {
+            f.store
+                .abort_action(&f.auth_a(), abort(&made.reference))
+                .await
+                .unwrap();
+            let theirs = f.tx(f.b, &t, "unproven", "b-made", false).await;
+            f.req(&t, "unmined", &[theirs], 1).await;
+        } else {
+            f.process(&made.reference, &t, false, true).await.unwrap();
+        }
+        let (made, again, _) = action_naming(&f, &parent, long, &[0]).await;
+        assert_eq!(again.0, t.0);
+        f.process(&made.reference, &t, false, false).await.unwrap();
+        let recorded: Vec<String> =
+            ::sqlx::query_scalar("SELECT DISTINCT txid FROM action_records WHERE posted = 1")
+                .fetch_all(f.store.writer())
+                .await
+                .unwrap();
+        for (name, txid) in [("first", &first.0), ("parent", &parent.0), ("own", &t.0)] {
+            assert!(recorded.contains(txid), "{name}, sent {sent}: {recorded:?}");
         }
     }
 }

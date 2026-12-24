@@ -7,9 +7,12 @@
 mod two_users;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bsv_rs::wallet::AbortActionArgs;
-use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::GetStatusForTxidsResult;
+use bsv_wallet_toolbox_rs::services::TxStatusDetail;
 use bsv_wallet_toolbox_rs::storage::*;
 use two_users::{raw, Fixture, Tx};
 
@@ -88,4 +91,109 @@ async fn a_request_that_stops_or_starts_again_keeps_no_offers() {
         .await
         .unwrap();
     assert_eq!(f.kept(&t).await, ("unsent".to_string(), nothing));
+}
+
+/// Nine posts a broadcaster answered and none took: a received payment ends.
+const ALL_MADE: &str =
+    r#"{"offers":{"posts":9,"lastAt":"2026-12-01T12:00:00Z","triedAt":"2026-12-01T12:00:00Z"}}"#;
+
+impl Fixture {
+    /// A payment received by each of `users`, every offer made; no source
+    /// knows it.
+    async fn held(&self, users: &[i64]) -> (Tx, Vec<i64>) {
+        let t = raw(None, 0x72, 5_000);
+        let mut rows = Vec::new();
+        for user in users {
+            let reference = format!("received-{user}");
+            rows.push(self.tx(*user, &t, "sending", &reference, false).await);
+        }
+        self.req(&t, "unsent", &rows, 1).await;
+        ::sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+            .bind(ALL_MADE)
+            .bind(&t.0)
+            .execute(self.store.writer())
+            .await
+            .unwrap();
+        let absent = MockResponse::Success(GetStatusForTxidsResult {
+            name: "a-source".into(),
+            status: "success".into(),
+            error: None,
+            results: vec![TxStatusDetail {
+                txid: t.0.clone(),
+                status: "unknown".into(),
+                ..Default::default()
+            }],
+        });
+        let services = MockWalletServices::builder().get_status_for_txids_response(absent);
+        self.store.set_services(Arc::new(services.build()));
+        (t, rows)
+    }
+
+    /// A's post succeeded, and names no broadcaster.
+    async fn bare_success(&self, t: &Tx) {
+        let (caller, success) = (self.auth_a(), BroadcastOutcome::Success);
+        let store = &self.store;
+        let heard = store.update_transaction_status_after_broadcast(&caller, &t.0, &success);
+        heard.await.unwrap();
+    }
+
+    async fn send_waiting(&self) {
+        let sent = self.store.send_waiting_transactions(Duration::ZERO).await;
+        sent.unwrap();
+    }
+
+    async fn words(&self, rows: &[i64]) -> Vec<String> {
+        let mut words = Vec::new();
+        for row in rows {
+            words.push(self.word(*row).await);
+        }
+        words
+    }
+}
+
+/// A received payment of one user after a success that names no broadcaster:
+/// it left the schedule of offers, so no pass ends the request beside a
+/// transaction that reads `unproven`.
+#[tokio::test]
+async fn a_bare_success_takes_a_received_payment_off_the_offers() {
+    let f = Fixture::new().await;
+    let (t, rows) = f.held(&[f.a]).await;
+    f.bare_success(&t).await;
+    f.send_waiting().await;
+    assert_eq!(f.words(&rows).await, ["unproven"]);
+    let off = ("unmined".to_string(), serde_json::Value::Null);
+    assert_eq!(f.kept(&t).await, off);
+}
+
+/// A bare success on a received payment whose hold ended, one user's or two
+/// users', does not start its offers again.
+#[tokio::test]
+async fn a_bare_success_offers_no_ended_payment_again() {
+    for both in [false, true] {
+        let f = Fixture::new().await;
+        let users = if both { vec![f.a, f.b] } else { vec![f.a] };
+        let (t, rows) = f.held(&users).await;
+        f.send_waiting().await;
+        assert_eq!(f.kept(&t).await.0, "invalid");
+        f.bare_success(&t).await;
+        f.send_waiting().await;
+        assert!(f.words(&rows).await.iter().all(|word| word == "failed"));
+        let off = ("unmined".to_string(), serde_json::Value::Null);
+        assert_eq!(f.kept(&t).await, off, "both {both}");
+    }
+}
+
+/// A's bare success while B still waits: B's payment keeps its offers and
+/// their end, and A's transaction keeps a request that asks for its proof.
+#[tokio::test]
+async fn an_end_leaves_the_request_of_another_users_unproven_payment() {
+    let f = Fixture::new().await;
+    let (t, rows) = f.held(&[f.a, f.b]).await;
+    f.bare_success(&t).await;
+    assert_eq!(f.words(&rows).await, ["unproven", "sending"]);
+    assert_eq!(f.kept(&t).await.0, "unsent");
+    f.send_waiting().await;
+    assert_eq!(f.words(&rows).await, ["unproven", "failed"]);
+    let off = ("unmined".to_string(), serde_json::Value::Null);
+    assert_eq!(f.kept(&t).await, off);
 }

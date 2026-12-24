@@ -2,9 +2,11 @@
 //!
 //! `unmined` says a broadcaster took the transaction, and the abort and the
 //! retire refuse on it. A write that hears a take records it
-//! (`held_receipts::record_take_on`). Two writes hear none: the adoption of
-//! a transaction that has no request, and the removal of a refuted proof.
-//! Each names what it rests on in the same write, a note on the request's
+//! (`held_receipts::record_take_on`). A host's success after its post that
+//! names no broadcaster writes it with no take and no note, as it always
+//! has. Three writes of the monitor's hear none: the adoption of a
+//! transaction that has no request, the removal of a refuted proof, and the
+//! end of a received payment beside another user's `unproven` row. Each names what it rests on in the same write, a note on the request's
 //! history: `what` [`NOTE`], `why` one of [`UnminedCause`]'s, `read` the
 //! word where it rests on one. With no cause the word is not written.
 
