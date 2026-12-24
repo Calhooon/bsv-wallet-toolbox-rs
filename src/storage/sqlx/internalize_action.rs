@@ -502,6 +502,7 @@ pub async fn internalize_action_internal(
 
     // Step 9: Process each output
     let mut baskets_cache: HashMap<String, i64> = HashMap::new();
+    let mut inserted: Vec<i64> = Vec::new();
 
     for od in &outputs_data {
         match od.protocol.as_str() {
@@ -546,7 +547,7 @@ pub async fn internalize_action_internal(
                 } else {
                     // Create new output
                     let now = Utc::now();
-                    sqlx::query(
+                    let result = sqlx::query(
                         r#"
                         INSERT INTO outputs (
                             user_id, transaction_id, basket_id, txid, vout, satoshis,
@@ -572,6 +573,7 @@ pub async fn internalize_action_internal(
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
+                    inserted.push(result.last_insert_rowid());
                 }
             }
             BASKET_INSERTION_PROTOCOL => {
@@ -641,6 +643,7 @@ pub async fn internalize_action_internal(
                     .await?;
 
                     let output_id = result.last_insert_rowid();
+                    inserted.push(output_id);
 
                     // Add tags
                     if let Some(ref tags) = insertion.tags {
@@ -697,6 +700,8 @@ pub async fn internalize_action_internal(
     }
 
     recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
+    // A payment that stands may have spent one of them before it came here.
+    super::stored_spenders::close_if_spent_here(&mut tx, &inserted, None).await?;
     super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
     // The door's post, the BEEF as it came, follows the commit, where there
     // are services to post with.

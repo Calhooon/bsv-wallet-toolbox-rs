@@ -861,10 +861,6 @@ async fn apply_chunk(
         }
     }
 
-    if !moved.is_empty() || !coins.is_empty() {
-        to_check = record_moved(&mut *conn, user_id, &moved, &coins).await?;
-    }
-
     // Process proven tx reqs last: `notify` names transactions by id.
     if let Some(reqs) = &chunk.proven_tx_reqs {
         for req in reqs {
@@ -891,9 +887,35 @@ async fn apply_chunk(
             }
             update_max_updated_at(&mut result.max_updated_at, req.updated_at);
         }
+        moved.extend(standing_by_requests(&mut *conn, user_id, reqs).await?);
+    }
+
+    // After the requests: one may carry bytes no other row does.
+    if !moved.is_empty() || !coins.is_empty() {
+        to_check = record_moved(&mut *conn, user_id, &moved, &coins).await?;
     }
 
     Ok((result, to_check))
+}
+
+/// The transactions of `user_id` that stand and whose bytes `reqs` alone
+/// bring: the reference sends those of a payment not proven on its request,
+/// which may come a chunk after its row and after the coins it spends.
+async fn standing_by_requests(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    reqs: &[TableProvenTxReq],
+) -> Result<Vec<i64>> {
+    let txids: Vec<&str> = reqs.iter().map(|req| req.txid.as_str()).collect();
+    Ok(sqlx::query_scalar(
+        "SELECT t.transaction_id FROM json_each(?1) brought \
+         CROSS JOIN transactions t ON t.txid = brought.value \
+         WHERE +t.user_id = ?2 AND t.status <> 'failed' AND COALESCE(length(t.raw_tx), 0) = 0",
+    )
+    .bind(serde_json::to_string(&txids)?)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 /// What a chunk's rows do to the coins and to the change offered, read once
