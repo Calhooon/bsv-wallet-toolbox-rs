@@ -2,6 +2,7 @@ use super::{
     lock_read, lock_write, AuthId, Error, Result, Row, StorageSqlx, TableUser, Utc,
     WalletStorageReader,
 };
+use crate::storage::sqlx::one_wallet::refuse_another_on;
 
 /// The most users whose identity key is held in memory; past it the held ones
 /// are let go and read again as they are asked for.
@@ -33,7 +34,7 @@ impl StorageSqlx {
             "#,
         )
         .bind(identity_key)
-        .fetch_optional(&self.reader)
+        .fetch_optional(self.way_out())
         .await?;
 
         Ok(row.as_ref().map(user_of))
@@ -55,9 +56,12 @@ impl StorageSqlx {
         Ok(row.as_ref().map(user_of))
     }
 
-    /// Insert a new user.
+    /// Insert the store's user. Another identity than the one the store holds
+    /// is refused (`Error::SharedStore`), nothing written.
     pub async fn insert_user(&self, identity_key: &str, active_storage: &str) -> Result<TableUser> {
         let now = Utc::now();
+        let mut tx = self.write_tx().await?;
+        refuse_another_on(&mut tx, identity_key).await?;
 
         let result = sqlx::query(
             r#"
@@ -69,8 +73,9 @@ impl StorageSqlx {
         .bind(active_storage)
         .bind(now)
         .bind(now)
-        .execute(&mut *self.writer_conn().await?)
+        .execute(&mut *tx)
         .await?;
+        super::commit(tx).await?;
 
         let user_id = result.last_insert_rowid();
 
@@ -157,10 +162,12 @@ impl StorageSqlx {
         // Otherwise one write: the row is inserted only if absent and then
         // read, so callers at once for one identity are answered the same
         // row and exactly one is told it is new; that one also writes the
-        // user's default basket, in the same transaction.
+        // user's default basket, in the same transaction. A second identity
+        // is refused in it.
         let active_storage = self.get_settings().storage_identity_key;
         let now = Utc::now();
         let mut tx = self.write_tx().await?;
+        refuse_another_on(&mut tx, identity_key).await?;
         let inserted = sqlx::query(
             r#"
             INSERT INTO users (identity_key, active_storage, created_at, updated_at)

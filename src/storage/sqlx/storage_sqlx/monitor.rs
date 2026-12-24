@@ -124,6 +124,7 @@ impl MonitorStorage for StorageSqlx {
         instance_id: &str,
         ttl: Duration,
     ) -> Result<bool> {
+        self.refuse_shared().await?;
         let now = std::time::Instant::now();
         let mut locks = self.task_locks.write().await;
 

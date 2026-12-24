@@ -139,7 +139,7 @@ async fn a_signed_transaction_spends_its_actions_inputs() {
                 ..roads::sign(&made, &t)
             };
             let answer = road.storage.process_action(&road.auth, args).await;
-            let case = format!("{way}");
+            let case = way.to_string();
             let refused = answer.as_ref().map(drop).map_err(Error::to_string);
             let right = match (way, &refused) {
                 ("its own", answer) => answer.is_ok(),

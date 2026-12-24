@@ -2,7 +2,7 @@
 //! ruling of 2026-11-18 on the tracker charter's section 12 item 3 and
 //! reading 11's second case of DECISIONS section 30).
 //!
-//! The matrix: the standing request of another user (`doubleSpend`,
+//! The matrix: the standing request (`doubleSpend`,
 //! `invalid`, `unsent`, `sending`, `unmined`, none), by the competitor's
 //! checked proof (held and checking against our headers, held and its root
 //! gone by a reorg, none held), by the act (this user's presentation at the
@@ -47,8 +47,8 @@ const PREFIX: &str = "Y29tcGV0aXRvcg==";
 const SUFFIX: &str = "c3RhbmRz";
 const ORIGIN: &str = "test.local";
 
-/// A door note of another user's presentation on the standing request.
-const FOREIGN_NOTE: &str = r#"{"notes":[{"what":"doorPost","door":"internalize","user":999999,"instance":"arcade","word":"another user's words"}]}"#;
+/// A door note of an earlier presentation on the standing request.
+const FOREIGN_NOTE: &str = r#"{"notes":[{"what":"doorPost","door":"internalize","user":999999,"instance":"arcade","word":"an earlier call's words"}]}"#;
 
 /// The reference's sentence of the review-actions refusal.
 const SENTENCE: &str = "Undelayed createAction or signAction results require review.";
@@ -122,7 +122,7 @@ const ACTS: [Act; 5] = [
     Act::OwnPost,
 ];
 
-/// The other user's row beside its request word.
+/// The user's row beside its request word.
 fn row_for(word: &str) -> &'static str {
     match word {
         "doubleSpend" | "invalid" => "failed",
@@ -137,7 +137,6 @@ struct Reading {
     posts: usize,
     answer: String,
     request: Option<String>,
-    other: Option<String>,
     mine: Option<String>,
     taken: bool,
     /// The refusal's message, when the call answered one.
@@ -195,6 +194,14 @@ async fn insert_tx(store: &StorageSqlx, user: i64, txid: &str, status: &str, raw
     .last_insert_rowid()
 }
 
+/// The store's one user.
+async fn the_user(store: &StorageSqlx) -> i64 {
+    sqlx::query_scalar("SELECT user_id FROM users")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
 fn uuid_like(txid: &str, status: &str) -> String {
     format!("{}-{status}", &txid[..16])
 }
@@ -210,12 +217,11 @@ async fn hold_competitor(
     competitor_root: &str,
 ) {
     let competitor_txid = competitor.id();
-    let payer = PrivateKey::random().public_key().to_hex();
-    let (payer, _) = store.find_or_insert_user(&payer).await.unwrap();
-    let parent_row = insert_tx(store, payer.user_id, &parts.parent_txid, "completed", &[1]).await;
+    let user = the_user(store).await;
+    let parent_row = insert_tx(store, user, &parts.parent_txid, "completed", &[1]).await;
     let competitor_row = insert_tx(
         store,
-        payer.user_id,
+        user,
         &competitor_txid,
         "completed",
         &competitor.to_binary(),
@@ -226,7 +232,7 @@ async fn hold_competitor(
          provided_by, purpose, type, txid, spent_by) \
          VALUES (?, ?, 0, 1, 0, 1000, 'storage', 'change', 'custom', ?, ?)",
     )
-    .bind(payer.user_id)
+    .bind(user)
     .bind(parent_row)
     .bind(&parts.parent_txid)
     .bind(competitor_row)
@@ -259,13 +265,16 @@ async fn hold_competitor(
     .unwrap();
 }
 
-/// The other user's request `word` and row for the payment, written two
-/// hours ago, its history carrying another user's door note.
-async fn standing_request(store: &StorageSqlx, parts: &common::SpendParts, word: &str) {
+/// The request `word` for the payment, written two hours ago, its history
+/// carrying an earlier door note, and the user's row beside it where `row`
+/// (a presentation at the door finds the request alone: beside a row of the
+/// user's it would be a repeat).
+async fn standing_request(store: &StorageSqlx, parts: &common::SpendParts, word: &str, row: bool) {
     let txid = &parts.txid;
-    let other = PrivateKey::random().public_key().to_hex();
-    let (other, _) = store.find_or_insert_user(&other).await.unwrap();
-    insert_tx(store, other.user_id, txid, row_for(word), &parts.raw).await;
+    let user = the_user(store).await;
+    if row {
+        insert_tx(store, user, txid, row_for(word), &parts.raw).await;
+    }
     let then = chrono::Utc::now() - chrono::Duration::hours(2);
     sqlx::query(
         "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, \
@@ -421,9 +430,9 @@ async fn cell(word: Option<&str>, proof: Proof, act: Act) -> Reading {
         hold_competitor(store, &parts, &competitor, &path, &competitor_root).await;
     }
 
-    // The other user's request word and row, written two hours ago.
+    // The standing request, written two hours ago.
     if let Some(word) = word {
-        standing_request(store, &parts, word).await;
+        standing_request(store, &parts, word, act != Act::Door).await;
     }
 
     let Acted {
@@ -445,19 +454,10 @@ async fn cell(word: Option<&str>, proof: Proof, act: Act) -> Reading {
             .fetch_optional(store.pool())
             .await
             .unwrap();
-    let other: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM transactions WHERE txid = ? AND user_id <> ? LIMIT 1",
-    )
-    .bind(&txid)
-    .bind(me)
-    .fetch_optional(store.pool())
-    .await
-    .unwrap();
     Reading {
         posts: wallet.services().call_count("post_beef"),
         answer,
         request: scalar(&wallet, "SELECT status FROM proven_tx_reqs WHERE txid = ?", &txid).await,
-        other,
         mine,
         taken: scalar(
             &wallet,
@@ -475,9 +475,9 @@ async fn cell(word: Option<&str>, proof: Proof, act: Act) -> Reading {
 /// take recorded) that the store did not hold before it?
 fn raised(word: Option<&str>, got: &Reading) -> bool {
     let request_raised = got.request.as_deref() == Some("unmined") && word != Some("unmined");
-    let other_raised =
-        got.other.as_deref() == Some("unproven") && word.map(row_for) != Some("unproven");
-    request_raised || other_raised || got.mine.as_deref() == Some("unproven") || got.taken
+    let row_raised =
+        got.mine.as_deref() == Some("unproven") && word.map(row_for) != Some("unproven");
+    request_raised || row_raised || got.taken
 }
 
 /// Does the act reach a take for a standing `word` with no competitor held
@@ -501,12 +501,11 @@ async fn matrix(act: Act) {
         for proof in [Proof::None, Proof::Gone, Proof::Checking] {
             let got = cell(word, proof, act).await;
             println!(
-                "MATRIX {act:?} request {:<11} proof {:<8} -> posts {} request {:?} other {:?} mine {:?} taken {} answer {}",
+                "MATRIX {act:?} request {:<11} proof {:<8} -> posts {} request {:?} mine {:?} taken {} answer {}",
                 word.unwrap_or("none"),
                 format!("{proof:?}"),
                 got.posts,
                 got.request,
-                got.other,
                 got.mine,
                 got.taken,
                 got.answer
@@ -591,7 +590,7 @@ async fn the_door_posts_nothing_for_a_refuted_presentation() {
 
 /// ITEM 3: a call that made no post (a competitor's checked proof
 /// refutes it) finds none of its own notes: its message is the sentence
-/// alone, never another user's presentation's words on the request.
+/// alone, never an earlier presentation's words on the request.
 #[tokio::test]
 async fn a_call_that_made_no_post_gives_the_sentence_alone() {
     let got = cell(Some("unsent"), Proof::Checking, Act::Door).await;

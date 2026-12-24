@@ -42,7 +42,9 @@ pub(super) fn post_beef_words(results: &[crate::services::PostBeefResult]) -> se
 
 /// A request's `history` as the JSON object it is. One that is not a JSON
 /// object is kept whole under `previous`.
-pub(super) fn history_object(history: &str) -> serde_json::Map<String, serde_json::Value> {
+pub(in crate::storage::sqlx) fn history_object(
+    history: &str,
+) -> serde_json::Map<String, serde_json::Value> {
     match serde_json::from_str::<serde_json::Value>(history) {
         Ok(serde_json::Value::Object(map)) => map,
         _ if history.trim().is_empty() => serde_json::Map::new(),

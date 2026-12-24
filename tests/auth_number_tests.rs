@@ -83,11 +83,10 @@ const DOORS: [Door; 21] = [
     SetActive,
 ];
 
-/// A store of two users, the second holding an unsigned action, an output, a
+/// A store whose one user holds an unsigned action, an output, a
 /// basket and a certificate.
 struct Fixture {
     store: StorageSqlx,
-    alice: i64,
     bob: i64,
     certificate: i64,
 }
@@ -96,7 +95,11 @@ async fn fixture() -> Fixture {
     let store = StorageSqlx::in_memory().await.unwrap();
     store.migrate("store", STORE_KEY).await.unwrap();
     store.make_available().await.unwrap();
-    let alice = store.find_or_insert_user(&alice()).await.unwrap().0.user_id;
+    // The user's number is not 1.
+    ::sqlx::query("INSERT INTO sqlite_sequence (name, seq) VALUES ('users', 1)")
+        .execute(store.writer())
+        .await
+        .unwrap();
     let bob = store.find_or_insert_user(&bob()).await.unwrap().0.user_id;
     let old = Utc::now() - chrono::Duration::days(2);
     let transaction = ::sqlx::query(
@@ -139,7 +142,6 @@ async fn fixture() -> Fixture {
     .last_insert_rowid();
     Fixture {
         store,
-        alice,
         bob,
         certificate,
     }
@@ -195,7 +197,7 @@ impl Fixture {
         }
     }
 
-    /// `door` called with `auth`, its arguments naming the second user's rows.
+    /// `door` called with `auth`, its arguments naming the user's rows.
     async fn call(&self, door: Door, auth: &AuthId) -> Result<()> {
         let s = &self.store;
         match door {
@@ -399,7 +401,7 @@ async fn doors_not_refusing(pair: impl Fn(&Fixture) -> AuthId) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn one_users_identity_with_anothers_number_is_refused_at_every_door() {
+async fn another_identity_with_the_users_number_is_refused_at_every_door() {
     let open = doors_not_refusing(|f| AuthId::with_user_id(alice(), f.bob)).await;
     assert!(open.is_empty(), "{open:#?}");
 }
@@ -456,20 +458,20 @@ async fn a_number_already_answered_is_refused_to_another_identity() {
             .await;
         assert!(matches!(answer, Err(Error::AuthenticationRequired)));
     }
-    assert_ne!(f.alice, f.bob);
 }
 
 /// A refusal is not remembered: the user inserted after it is answered.
 #[tokio::test]
 async fn a_user_inserted_after_a_refusal_is_answered() {
-    let f = fixture().await;
-    let carol = format!("02{}", "cc".repeat(32));
-    let auth = AuthId::with_user_id(&carol, f.bob + 1);
-    let refused = f.store.find_outputs(&auth, FindOutputsArgs::default());
+    let store = StorageSqlx::in_memory().await.unwrap();
+    store.migrate("store", STORE_KEY).await.unwrap();
+    store.make_available().await.unwrap();
+    let auth = AuthId::with_user_id(bob(), 1);
+    let refused = store.find_outputs(&auth, FindOutputsArgs::default());
     assert!(matches!(refused.await, Err(Error::AuthenticationRequired)));
-    let (user, _) = f.store.find_or_insert_user(&carol).await.unwrap();
-    assert_eq!(user.user_id, f.bob + 1);
-    f.store
+    let (user, _) = store.find_or_insert_user(&bob()).await.unwrap();
+    assert_eq!(user.user_id, 1);
+    store
         .find_outputs(&auth, FindOutputsArgs::default())
         .await
         .unwrap();
@@ -480,7 +482,7 @@ async fn a_user_inserted_after_a_refusal_is_answered() {
 #[tokio::test]
 async fn a_pair_from_before_destroy_is_refused_after_it() {
     let f = fixture().await;
-    let before = AuthId::with_user_id(alice(), f.alice);
+    let before = AuthId::with_user_id(bob(), f.bob);
     f.store
         .find_outputs(&before, FindOutputsArgs::default())
         .await
@@ -488,8 +490,12 @@ async fn a_pair_from_before_destroy_is_refused_after_it() {
     f.store.destroy().await.unwrap();
     f.store.migrate("store", STORE_KEY).await.unwrap();
     f.store.make_available().await.unwrap();
-    let (user, _) = f.store.find_or_insert_user(&bob()).await.unwrap();
-    assert_eq!(user.user_id, f.alice, "the number is given again");
+    ::sqlx::query("INSERT INTO sqlite_sequence (name, seq) VALUES ('users', 1)")
+        .execute(f.store.writer())
+        .await
+        .unwrap();
+    let (user, _) = f.store.find_or_insert_user(&alice()).await.unwrap();
+    assert_eq!(user.user_id, f.bob, "the number is given again");
     let answer = f
         .store
         .find_outputs(&before, FindOutputsArgs::default())

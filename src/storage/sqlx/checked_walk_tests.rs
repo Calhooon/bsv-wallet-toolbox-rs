@@ -1,7 +1,7 @@
 //! A competitor's checked proof ends every row of its txid, once a
 //! request: the descendants of every ended row are walked, and the proof
 //! task asks for the competitor and retires the request once, however many
-//! users hold a row of the txid.
+//! rows of the txid there are.
 //!
 //! The store of `held_receipt_scope_tests`.
 

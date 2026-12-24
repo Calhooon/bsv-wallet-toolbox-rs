@@ -1,7 +1,7 @@
 //! A `WalletStorageManager` acts for its own identity alone, under the
-//! number its active store gives that identity. Two users are numbered
-//! crosswise on the two stores: whatever auth a caller hands a door, no row
-//! of the other user is read or written. In-memory stores, a mock
+//! number its active store gives that identity. The two stores number it
+//! apart: whatever number a caller hands a door, its own rows are read and
+//! written, and a call under another identity is refused. In-memory stores, a mock
 //! broadcaster; nothing touches the network.
 #![cfg(feature = "sqlite")]
 
@@ -28,18 +28,19 @@ use sync_support::{at, count, exec, refusal, seed_all, store, ALICE, BOB, DST, S
 
 const DENIED: &str = "Access denied: Identity key mismatch";
 
-/// Stores A and B and the ids each gives `one` and `two`: 1 and 2 on A, 2
-/// and 1 on B. Every row names A.
-async fn crosswise(one: &str, two: &str) -> [Arc<StorageSqlx>; 2] {
+/// Stores A and B, each holding `identity` alone: its number is 1 on A and 2
+/// on B. Every row names A.
+async fn apart(identity: &str) -> [Arc<StorageSqlx>; 2] {
     let (a, b) = (store(SRC).await, store(DST).await);
-    for (s, order) in [(&a, [one, two]), (&b, [two, one])] {
-        for (i, identity) in order.iter().enumerate() {
-            let (user, _) = s.find_or_insert_user(identity).await.unwrap();
-            assert_eq!(user.user_id, i as i64 + 1);
-            s.update_user_active_storage(user.user_id, SRC)
-                .await
-                .unwrap();
-        }
+    exec(
+        &b,
+        "INSERT INTO sqlite_sequence (name, seq) VALUES ('users', 1)",
+    )
+    .await;
+    for (s, number) in [(&a, 1), (&b, 2)] {
+        let (user, _) = s.find_or_insert_user(identity).await.unwrap();
+        assert_eq!(user.user_id, number);
+        s.update_user_active_storage(number, SRC).await.unwrap();
     }
     [a, b]
 }
@@ -50,46 +51,6 @@ fn manager(identity: &str, stores: &[Arc<StorageSqlx>; 2]) -> WalletStorageManag
         Some(stores[0].clone() as Arc<dyn MonitorStorage>),
         Some(vec![stores[1].clone() as Arc<dyn MonitorStorage>]),
     )
-}
-
-/// An action of `user_id` that can still be aborted.
-async fn unsigned(s: &StorageSqlx, user_id: i64, reference: &str) {
-    exec(
-        s,
-        &format!(
-            "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
-             version, lock_time, description, created_at, updated_at) VALUES ({user_id}, \
-             'unsigned', '{reference}', 1, 5, 1, 0, 'desc', '2026-01-01 00:00:00', \
-             '2026-01-01 00:00:00')"
-        ),
-    )
-    .await;
-}
-
-/// Every row of `user_id` a door can change, as one text.
-async fn rows_of(s: &StorageSqlx, user_id: i64) -> String {
-    let mut out = String::new();
-    for (table, columns) in [
-        ("transactions", "reference || status"),
-        (
-            "outputs",
-            "txid || vout || spendable || ifnull(basket_id, '-') || ifnull(spent_by, '-')",
-        ),
-        ("output_baskets", "name || is_deleted"),
-        ("tx_labels", "label"),
-        ("certificates", "serial_number || type || is_deleted"),
-        ("certificate_fields", "field_name || field_value"),
-    ] {
-        let sql = format!(
-            "SELECT ifnull(group_concat(v, ','), '') FROM (SELECT {columns} AS v FROM {table} WHERE user_id = {user_id} ORDER BY 1)"
-        );
-        let text: String = ::sqlx::query_scalar(::sqlx::AssertSqlSafe(sql))
-            .fetch_one(s.pool())
-            .await
-            .unwrap();
-        out.push_str(&format!("{table}: {text}\n"));
-    }
-    out
 }
 
 fn list_actions() -> ListActionsArgs {
@@ -341,28 +302,20 @@ async fn every_door(
     out
 }
 
-/// After `set_active(B)`, where Alice's old number is Bob's: a call under
+/// After `set_active(B)`, where Alice's number is another: a call under
 /// Alice's identity, with the number of either store, another number or
-/// none, reads and writes Alice's rows alone; a call under Bob's identity is
-/// refused at every door, by the number of either store.
+/// none, reads and writes Alice's rows; a call under another identity is
+/// refused at every door, whatever its number.
 #[tokio::test]
-async fn no_door_reads_or_writes_a_row_of_another_user_after_a_switch() {
-    let stores = crosswise(ALICE, BOB).await;
+async fn every_door_answers_the_managers_identity_alone_after_a_switch() {
+    let stores = apart(ALICE).await;
     let alices = seed_all(&stores[0], 1, 'a', true, true).await;
-    let bobs = seed_all(&stores[1], 1, 'b', true, true).await;
-    // Bob's coin is one the wallet would fund an action with.
-    exec(
-        &stores[1],
-        "UPDATE outputs SET provided_by = 'storage', spent_by = NULL, satoshis = 90000",
-    )
-    .await;
-    unsigned(&stores[1], 1, "bob-unsigned").await;
+    let unheld = "b".repeat(64);
     let mgr = manager(ALICE, &stores);
     mgr.make_available().await.unwrap();
     let services = MockWalletServices::builder().post_beef_success().build();
     mgr.set_services(Arc::new(services)).await;
     mgr.set_active(DST).await.unwrap();
-    let before = rows_of(&stores[1], 1).await;
 
     let mut wrong = Vec::new();
     for (round, (identity, number)) in [
@@ -380,20 +333,16 @@ async fn no_door_reads_or_writes_a_row_of_another_user_after_a_switch() {
         let mut auth = AuthId::new(identity);
         auth.user_id = number;
         let who = if identity == ALICE { "alice" } else { "bob" };
-        for (door, answer) in every_door(&mgr, &auth, &bobs, round).await {
+        for (door, answer) in every_door(&mgr, &auth, &unheld, round).await {
             println!("WITNESS {who} {number:?} {door}: {answer}");
             let holds = if identity == BOB {
                 answer == DENIED
             } else {
                 match door {
-                    "listActions" | "findOutputs" => {
-                        answer.contains(&alices) && !answer.contains(&bobs)
-                    }
-                    "listOutputs" => !answer.contains(&bobs),
-                    "listCertificates" | "findCertificates" => {
-                        answer.contains("aty") && !answer.contains("bty")
-                    }
-                    "findOutputBaskets" => answer.contains("abk") && !answer.contains("bbk"),
+                    "listActions" | "findOutputs" => answer.contains(&alices),
+                    "listOutputs" => answer != DENIED,
+                    "listCertificates" | "findCertificates" => answer.contains("aty"),
+                    "findOutputBaskets" => answer.contains("abk"),
                     "abortAction" => answer.contains("not found"),
                     "processAction" => answer.contains("txid mismatch"),
                     "createAction" => answer.contains("Insufficient funds"),
@@ -409,21 +358,18 @@ async fn no_door_reads_or_writes_a_row_of_another_user_after_a_switch() {
             }
         }
     }
-    let after = rows_of(&stores[1], 1).await;
-    println!("WITNESS bob's rows on B\n{before}then\n{after}");
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert_eq!(before, after);
 }
 
-/// A certificate row, or a field's, that names a user other than its
+/// A certificate row, or a field's, that names a number other than its
 /// caller's own is refused: the manager does not take it as its user's.
 #[tokio::test]
-async fn a_row_that_names_another_user_is_refused() {
-    let stores = crosswise(ALICE, BOB).await;
+async fn a_row_that_names_another_number_is_refused() {
+    let stores = apart(ALICE).await;
     let mgr = manager(ALICE, &stores);
     mgr.make_available().await.unwrap();
     mgr.set_active(DST).await.unwrap();
-    // Alice's number on A; the rows carry Bob's, Alice's own on B.
+    // Alice's number on A; the rows carry hers on B.
     let auth = AuthId::with_user_id(ALICE, 1);
     let one = refusal(&mgr.insert_certificate(&auth, certificate(2, "x")).await);
     let two = refusal(&mgr.insert_certificate_field(&auth, field(2, 1)).await);
@@ -463,20 +409,18 @@ fn refusing(name: &str, txid: &str, words: &str) -> MockWalletServices {
         .build()
 }
 
-/// Two wallets present one transaction on B, where the number Alice's wallet
-/// was built with is Bob's: the refusal each reads quotes the words its own
-/// post drew, whether Alice's manager was opened on B or switched to it.
+/// Alice's wallet presents a transaction on B, where her number is another
+/// than the one the wallet was built with: the refusal she reads quotes the
+/// words her post drew, whether Alice's manager was opened on B or switched to it.
 #[tokio::test]
 async fn a_refusal_quotes_the_words_of_the_callers_own_post_after_a_switch() {
     for switched in [false, true] {
-        let (alice, bob) = (PrivateKey::random(), PrivateKey::random());
-        let (alice_id, bob_id) = (alice.public_key().to_hex(), bob.public_key().to_hex());
-        let stores = crosswise(&alice_id, &bob_id).await;
+        let alice = PrivateKey::random();
+        let alice_id = alice.public_key().to_hex();
+        let stores = apart(&alice_id).await;
         if !switched {
-            for s in &stores {
-                for id in [1, 2] {
-                    s.update_user_active_storage(id, DST).await.unwrap();
-                }
+            for (s, id) in stores.iter().zip([1, 2]) {
+                s.update_user_active_storage(id, DST).await.unwrap();
             }
         }
         let (tx, txid) = common::beef_paying(common::other_lock());
@@ -489,20 +433,11 @@ async fn a_refusal_quotes_the_words_of_the_callers_own_post_after_a_switch() {
             alices.storage().set_active(DST).await.unwrap();
         }
         assert_eq!(alices.storage().get_active_store().await.unwrap(), DST);
-        let on_b = stores[1].as_ref().clone();
-        let bobs = Wallet::new(Some(bob), on_b, refusing("node", &txid, "BOB-WORDS"))
-            .await
-            .unwrap();
-        let args = || common::args(tx.clone(), insertion());
+        let args = common::args(tx, insertion());
         let origin = Some("test.local");
-        let bob_reads = refusal_text(bobs.internalize_action(args(), origin).await);
-        // The store's services are the last wallet's: hand Alice's back.
-        let services = Arc::new(refusing("arcade", &txid, "ALICE-WORDS"));
-        alices.storage().set_services(services).await;
-        let alice_reads = refusal_text(alices.internalize_action(args(), origin).await);
-        println!("WITNESS switched {switched}: alice reads {alice_reads}; bob reads {bob_reads}");
-        assert!(alice_reads.contains("ALICE-WORDS") && !alice_reads.contains("BOB-WORDS"));
-        assert!(bob_reads.contains("BOB-WORDS") && !bob_reads.contains("ALICE-WORDS"));
+        let alice_reads = refusal_text(alices.internalize_action(args, origin).await);
+        println!("WITNESS switched {switched}: alice reads {alice_reads}");
+        assert!(alice_reads.contains("ALICE-WORDS"));
     }
 }
 

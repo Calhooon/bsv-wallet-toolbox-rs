@@ -1173,11 +1173,11 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Test 4: Abort another user's transaction - should fail
+    // Test 4: Abort under a user number the action does not carry - should fail
     // -------------------------------------------------------------------------
 
     #[tokio::test]
-    async fn test_abort_other_users_transaction_fails() {
+    async fn test_abort_under_another_number_fails() {
         let (storage, user_id, _auth) = setup_test_storage().await;
 
         // Create an unsigned outgoing transaction for user 1
@@ -1185,21 +1185,17 @@ mod tests {
         let _tx_id =
             insert_test_transaction(&storage, user_id, reference, "unsigned", true, None).await;
 
-        // Create a second user
-        let identity_key_2 = "b".repeat(66);
-        let (user2, _) = storage.find_or_insert_user(&identity_key_2).await.unwrap();
-
-        // Try to abort the transaction as user 2
+        // Try to abort the transaction under another number
         let result = abort_action_internal(
             &storage,
-            user2.user_id,
+            user_id + 1,
             AbortActionArgs {
                 reference: reference.to_string(),
             },
         )
         .await;
 
-        // Should fail with NotFound (user 2 can't see user 1's transaction)
+        // Should fail with NotFound (the action is not that number's)
         assert!(result.is_err());
         let err = result.unwrap_err();
         match err {
@@ -1913,11 +1909,11 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Test 15: Abort another user's transaction by txid - should fail
+    // Test 15: The same by txid - should fail
     // -------------------------------------------------------------------------
 
     #[tokio::test]
-    async fn test_abort_other_users_transaction_by_txid_fails() {
+    async fn test_abort_by_txid_under_another_number_fails() {
         let (storage, user_id, _auth) = setup_test_storage().await;
 
         // Create an unsigned outgoing transaction for user 1 with a txid
@@ -1927,21 +1923,17 @@ mod tests {
             insert_test_transaction(&storage, user_id, reference, "unsigned", true, Some(&txid))
                 .await;
 
-        // Create a second user
-        let identity_key_2 = "c".repeat(66);
-        let (user2, _) = storage.find_or_insert_user(&identity_key_2).await.unwrap();
-
-        // Try to abort the transaction as user 2 using txid
+        // Try to abort the transaction under another number using txid
         let result = abort_action_internal(
             &storage,
-            user2.user_id,
+            user_id + 1,
             AbortActionArgs {
                 reference: txid.clone(),
             },
         )
         .await;
 
-        // Should fail with NotFound (user 2 can't see user 1's transaction)
+        // Should fail with NotFound (the action is not that number's)
         assert!(result.is_err());
         let err = result.unwrap_err();
         match err {

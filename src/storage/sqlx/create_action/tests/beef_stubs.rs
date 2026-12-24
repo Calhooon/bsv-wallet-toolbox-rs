@@ -102,7 +102,7 @@ async fn l2_23_pin_ii_walk_recovers_the_proven_parent() {
 async fn l2_23_pin_iii_strict_round_trip_of_wallet_assembly() {
     use bsv_rs::transaction::MockChainTracker;
     let (s, bytes, chain) = l2_23_assembly(true).await;
-    let (user, _) = s.find_or_insert_user("03abcd").await.unwrap();
+    let (user, _) = s.find_or_insert_user("02abcd").await.unwrap();
     // This internalize round trip uses a post-Genesis mainnet coin (#422).
     let height = bsv_rs::script::ProtocolEra::MAINNET_GENESIS_HEIGHT + 100;
     let mut t = MockChainTracker::new(height + 1);

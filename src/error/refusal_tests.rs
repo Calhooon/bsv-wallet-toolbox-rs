@@ -209,6 +209,15 @@ fn failed_ancestor() {
 }
 
 #[test]
+fn shared_store() {
+    assert_refusal(
+        Error::SharedStore { store: "\"backup\" (22)".to_string() },
+        WalletRefusalClass::InvalidOperation,
+        "Shared store: \"backup\" (22) holds another wallet, and a store holds one: give each wallet a store of its own, copied with getSyncChunk out of this one and sync_to_writer into a fresh one, and open the copy alone, not beside this one",
+    );
+}
+
+#[test]
 fn entity_not_found() {
     for entity in [
         "transaction",

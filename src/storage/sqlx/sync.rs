@@ -132,6 +132,7 @@ pub async fn get_sync_chunk_internal(
     storage: &StorageSqlx,
     args: RequestSyncChunkArgs,
 ) -> Result<SyncChunk> {
+    let storage = &storage.on_the_way_out();
     // Find the user
     let user = storage
         .find_user(&args.identity_key)
@@ -419,10 +420,11 @@ pub async fn process_sync_chunk_internal(
     let checked = check_chunk(&args, chunk)?;
     // A chunk never creates its user, as in the reference: who syncs to a
     // store calls `find_or_insert_user` there first.
-    let user = storage
-        .find_user(&args.identity_key)
-        .await?
-        .ok_or_else(|| Error::UserNotFound(args.identity_key.clone()))?;
+    let Some(user) = storage.find_user(&args.identity_key).await? else {
+        let mut conn = storage.pool().acquire().await?;
+        super::one_wallet::refuse_another_on(&mut conn, &args.identity_key).await?;
+        return Err(Error::UserNotFound(args.identity_key));
+    };
 
     let mut write = storage.write_tx().await?;
     let (state, _) = super::storage_sqlx::find_or_insert_sync_state_on(
@@ -1141,7 +1143,7 @@ async fn fetch_proven_tx_reqs_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let reqs = rows
+    let mut reqs: Vec<_> = rows
         .iter()
         .map(|row| {
             let status_str: String = row.get("status");
@@ -1165,6 +1167,14 @@ async fn fetch_proven_tx_reqs_for_sync(
             }
         })
         .collect();
+
+    // Out of a store of several users, a request says its user's part alone.
+    if storage.is_shared() {
+        let mut conn = storage.pool().acquire().await?;
+        for req in &mut reqs {
+            super::one_wallet::own_part(&mut conn, user_id, req).await?;
+        }
+    }
 
     Ok(reqs)
 }

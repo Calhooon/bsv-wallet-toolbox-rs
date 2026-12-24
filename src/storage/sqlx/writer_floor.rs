@@ -26,9 +26,13 @@ pub(crate) const UPGRADE_TO_WRITE: &str =
     "this wallet store was upgraded by a newer bsv-wallet-toolbox-rs: \
      upgrade this program to write to it (it can still read it)";
 
-/// The refusal of a write to a store above this build.
-pub(crate) fn refusal() -> Error {
-    Error::InvalidOperation(UPGRADE_TO_WRITE.to_string())
+/// The refusal of a write to the store of `conn`, a connection set to refuse
+/// them.
+pub(crate) async fn refusal_on(
+    conn: &mut SqliteConnection,
+) -> std::result::Result<Error, sqlx::Error> {
+    let shared = super::one_wallet::shared_on(conn).await?;
+    Ok(shared.unwrap_or_else(|| Error::InvalidOperation(UPGRADE_TO_WRITE.to_string())))
 }
 
 /// The store's floor: `None` where it has none.
@@ -49,26 +53,32 @@ pub(crate) async fn floor_on(
 }
 
 /// Read the floor on `conn`, a writer connection, and set it `query_only`
-/// where the store is above this build. Answers whether it is.
+/// where the store is above this build or holds several users
+/// (`one_wallet`). Answers whether it does.
 pub(crate) async fn heed_on(conn: &mut SqliteConnection) -> std::result::Result<bool, sqlx::Error> {
-    let above = floor_on(&mut *conn)
+    let refuses = floor_on(&mut *conn)
         .await?
-        .is_some_and(|floor| floor > WRITER_GENERATION);
-    if above {
+        .is_some_and(|floor| floor > WRITER_GENERATION)
+        || super::one_wallet::shared_on(&mut *conn).await?.is_some();
+    if refuses {
         sqlx::query("PRAGMA query_only = ON")
             .execute(&mut *conn)
             .await?;
     }
-    Ok(above)
+    Ok(refuses)
 }
 
-/// [`heed_on`] on the one connection of `writer`.
-pub(crate) async fn heed(writer: &Pool<Sqlite>) -> Result<bool> {
+/// [`heed_on`] on the one connection of `writer`: the refusal of every write,
+/// `None` where the store takes them.
+pub(crate) async fn heed(writer: &Pool<Sqlite>) -> Result<Option<Error>> {
     let mut conn = writer
         .acquire()
         .await
         .map_err(super::storage_sqlx::writer_acquire_error)?;
-    Ok(heed_on(&mut conn).await?)
+    match heed_on(&mut conn).await? {
+        true => Ok(Some(refusal_on(&mut conn).await?)),
+        false => Ok(None),
+    }
 }
 
 /// Whether `conn`, a writer connection, has been set to refuse writes.

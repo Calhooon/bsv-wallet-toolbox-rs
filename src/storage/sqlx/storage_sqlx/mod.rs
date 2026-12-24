@@ -73,8 +73,8 @@ pub(crate) use proven_txs::{
 pub(super) use reasks::{history_off_schedule, history_when_taken, record_last_take_on};
 pub(crate) use retirement::RetireBasis;
 pub use retirement::RetireOutcome;
-pub(super) use send_waiting::append_req_history_note;
 pub(in crate::storage::sqlx) use send_waiting::REQ_HISTORY_NOTES_KEPT;
+pub(super) use send_waiting::{append_req_history_note, history_object};
 use stale_proofs::demote_linked_proof_on;
 pub(super) use stale_proofs::{demote_stale_proof_on, live_rows_on};
 pub(super) use sync_state::find_or_insert_sync_state_on;
@@ -132,10 +132,11 @@ pub(crate) async fn begin_immediate(
 ) -> Result<sqlx::Transaction<'static, Sqlite>> {
     match pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => Ok(tx),
-        // Only a store above this build has its writer set `query_only`.
-        Err(e) if is_read_only(&e) && super::writer_floor::heed(pool).await? => {
-            Err(super::writer_floor::refusal())
-        }
+        // Only a store that takes no write has its writer set `query_only`.
+        Err(e) if is_read_only(&e) => match super::writer_floor::heed(pool).await? {
+            Some(refusal) => Err(refusal),
+            None => Err(write_tx_error(e)),
+        },
         Err(e) => Err(write_tx_error(e)),
     }
 }
@@ -184,7 +185,7 @@ pub(crate) async fn acquire_writer(
 ) -> Result<sqlx::pool::PoolConnection<Sqlite>> {
     let mut conn = writer.acquire().await.map_err(writer_acquire_error)?;
     if super::writer_floor::refuses(&mut conn).await? {
-        return Err(super::writer_floor::refusal());
+        return Err(super::writer_floor::refusal_on(&mut conn).await?);
     }
     Ok(conn)
 }
@@ -239,7 +240,11 @@ pub struct StorageSqlx {
     pub(super) rng: Arc<RandomSource>,
     /// The reader pool: several connections, each `PRAGMA query_only = ON`,
     /// so a write sent here fails loudly instead of racing the writer.
+    /// In a store of several users it refuses every read (`one_wallet`).
     reader: Pool<Sqlite>,
+    /// The reader of a store of several users, for the way out alone; `None`
+    /// in a store of one wallet.
+    way_out: Option<Pool<Sqlite>>,
     /// The writer pool: exactly one connection. Every write, and every
     /// write transaction (`write_tx`, `BEGIN IMMEDIATE`), runs here, so two
     /// writers in this process queue for the connection and never meet in
@@ -321,6 +326,7 @@ impl Clone for StorageSqlx {
             options: Arc::clone(&self.options),
             rng: Arc::clone(&self.rng),
             reader: self.reader.clone(),
+            way_out: self.way_out.clone(),
             writer: self.writer.clone(),
             settings: Arc::clone(&self.settings),
             storage_identity_key: Arc::clone(&self.storage_identity_key),
@@ -463,8 +469,20 @@ impl StorageSqlx {
                     Ok(())
                 })
             })
-            .connect_with(options)
+            .connect_with(options.clone())
             .await?;
+        // A store of several users is read for the way out alone.
+        let shared = {
+            let mut conn = writer.acquire().await.map_err(writer_acquire_error)?;
+            super::one_wallet::shared_on(&mut conn).await?
+        };
+        let (reader, way_out) = match shared {
+            Some(refusal) => (
+                super::one_wallet::refused_reader(options, &refusal),
+                Some(reader),
+            ),
+            None => (reader, None),
+        };
         let broadcast_memory = Arc::new(super::broadcast_seen::SqlxBroadcastMemory::with_pools(
             reader.clone(),
             writer.clone(),
@@ -474,6 +492,7 @@ impl StorageSqlx {
             rng: Arc::new(RandomSource::new(storage_options.rng_seed)),
             options: Arc::new(storage_options),
             reader,
+            way_out,
             writer,
             settings: Default::default(),
             storage_identity_key: Default::default(),
@@ -571,6 +590,34 @@ impl StorageSqlx {
     /// go to [`writer`](Self::writer) or [`write_tx`](Self::write_tx).
     pub fn pool(&self) -> &SqlitePool {
         &self.reader
+    }
+
+    /// The reader of what a store of several users still answers: every read
+    /// of the way out names it, and no other read does.
+    pub(super) fn way_out(&self) -> &SqlitePool {
+        self.way_out.as_ref().unwrap_or(&self.reader)
+    }
+
+    /// Whether the store was opened holding several users.
+    pub(super) fn is_shared(&self) -> bool {
+        self.way_out.is_some()
+    }
+
+    /// The refusal of a store of several users, for a call that answers from
+    /// memory: one that asks the store meets it there.
+    pub(super) async fn refuse_shared(&self) -> Result<()> {
+        if self.is_shared() {
+            self.reader.acquire().await?;
+        }
+        Ok(())
+    }
+
+    /// A handle whose every read is one of the way out: for `get_sync_chunk`.
+    pub(super) fn on_the_way_out(&self) -> Self {
+        Self {
+            reader: self.way_out().clone(),
+            ..self.clone()
+        }
     }
 
     /// Tests only: the next process step (`process_action`, or the one inside

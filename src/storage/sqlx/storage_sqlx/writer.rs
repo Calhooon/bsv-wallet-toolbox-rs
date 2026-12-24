@@ -184,6 +184,7 @@ impl WalletStorageWriter for StorageSqlx {
     }
 
     async fn begin_transaction(&self) -> Result<TrxToken> {
+        self.refuse_shared().await?;
         let token = TrxToken::new();
         let mut active = self.active_transactions.write().await;
         active.insert(token.id(), ());

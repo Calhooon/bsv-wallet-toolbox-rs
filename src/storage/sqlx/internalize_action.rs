@@ -3390,17 +3390,6 @@ mod tests {
     // test/storage/internalizeActionMarkInputsSpent.test.ts)
     // =========================================================================
 
-    /// Creates a second test user (cross-user outpoint tests).
-    async fn create_second_user(storage: &StorageSqlx) -> i64 {
-        let (user, _) = storage
-            .find_or_insert_user(
-                "03b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2",
-            )
-            .await
-            .unwrap();
-        user.user_id
-    }
-
     /// Seeds a confirmed wallet coin: a 'completed' transactions row plus a
     /// default-basket change output (spendable = 1, spent_by NULL) at
     /// (txid, vout). Returns (transaction_id, output_id).
@@ -3568,61 +3557,14 @@ mod tests {
         assert_eq!(spent_by, Some(competing_tx_id), "no overwrite");
     }
 
-    /// ts case 4: the outpoint lookup is cross-user (TS :39-56). Both users'
-    /// rows at the outpoint flip spendable = 0, but ONLY the internalizing
-    /// user's row gets spent_by — the other user's spent_by FK-references
-    /// THEIR transactions and stays untouched.
-    #[tokio::test]
-    async fn test_mark_inputs_spent_cross_user_rows() {
-        let storage = create_test_storage().await;
-        let user_a = create_test_user(&storage).await;
-        let user_b = create_second_user(&storage).await;
-        let coin_txid = "11".repeat(32);
-        let (_ta, out_a) = seed_change_coin(&storage, user_a, &coin_txid, 0, 5000).await;
-        let (_tb, out_b) = seed_change_coin(&storage, user_b, &coin_txid, 0, 5000).await;
-        let spender_tx_id =
-            insert_existing_tx(&storage, user_a, &"22".repeat(32), "unproven").await;
-
-        let mut conn = storage.writer().acquire().await.unwrap();
-        let transitions =
-            mark_user_inputs_spent(&mut conn, user_a, spender_tx_id, &[(coin_txid.clone(), 0)])
-                .await
-                .unwrap();
-        drop(conn);
-
-        assert_eq!(transitions.len(), 2);
-        assert!(
-            transitions
-                .iter()
-                .any(|t| t.output_id == out_a && t.set_spent_by),
-            "owner row records set_spent_by = true"
-        );
-        assert!(
-            transitions
-                .iter()
-                .any(|t| t.output_id == out_b && !t.set_spent_by),
-            "other-user row records set_spent_by = false"
-        );
-
-        let (spendable, spent_by, _) = output_state(&storage, out_a).await;
-        assert!(!spendable);
-        assert_eq!(spent_by, Some(spender_tx_id));
-        let (spendable, spent_by, _) = output_state(&storage, out_b).await;
-        assert!(!spendable);
-        assert_eq!(spent_by, None, "cross-user spent_by must stay untouched");
-    }
-
-    /// ts case 5: restore reverses both transition shapes — set_spent_by
-    /// rows get spendable = 1 + spent_by = NULL; spendable-only rows get
-    /// spendable = 1 with spent_by untouched.
+    /// ts case 5: restore reverses a transition: spendable = 1 and
+    /// spent_by = NULL.
     #[tokio::test]
     async fn test_restore_reverses_transitions() {
         let storage = create_test_storage().await;
         let user_a = create_test_user(&storage).await;
-        let user_b = create_second_user(&storage).await;
         let coin_txid = "11".repeat(32);
         let (_ta, out_a) = seed_change_coin(&storage, user_a, &coin_txid, 0, 5000).await;
-        let (_tb, out_b) = seed_change_coin(&storage, user_b, &coin_txid, 0, 5000).await;
         let spender_tx_id =
             insert_existing_tx(&storage, user_a, &"22".repeat(32), "unproven").await;
 
@@ -3632,16 +3574,13 @@ mod tests {
                 .await
                 .unwrap();
         drop(conn);
-        assert_eq!(transitions.len(), 2);
+        assert_eq!(transitions.len(), 1);
 
         restore_inputs_to_spendable(storage.writer(), &transitions)
             .await
             .unwrap();
 
         let (spendable, spent_by, _) = output_state(&storage, out_a).await;
-        assert!(spendable);
-        assert_eq!(spent_by, None);
-        let (spendable, spent_by, _) = output_state(&storage, out_b).await;
         assert!(spendable);
         assert_eq!(spent_by, None);
     }

@@ -63,7 +63,7 @@ use super::storage_sqlx::StorageSqlx;
 use crate::Result;
 
 /// The request's history key of the abort's mark.
-const ABORT_KEY: &str = "abort";
+pub(super) const ABORT_KEY: &str = "abort";
 
 /// The history with the abort's mark: `transaction_id` failed by the
 /// host's abort, `closed` the outputs of it the abort made unspendable, or
