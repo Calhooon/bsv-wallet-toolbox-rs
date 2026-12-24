@@ -415,43 +415,53 @@ async fn state_left(s: &StorageSqlx, who: &str, name: &str, map: &str) {
     state.execute(s.writer()).await.unwrap();
 }
 
-/// What says that a user has synced with the store: the sync state a chunk
-/// leaves, this version's with its map, an earlier version's under the name
-/// `sync` with none. A state a caller asks for with no chunk after it does
-/// not close the store to others.
+/// What says that a user has synced with the store: any sync state of that
+/// user there, whatever its name and whether or not a chunk followed. A wallet
+/// that has opened a sync with a store has made it its own.
 #[tokio::test]
-async fn a_chunk_taken_closes_the_store_to_a_new_user() {
-    for (left, closed) in [
-        ("nothing", false),
-        ("a state asked for", false),
-        ("a chunk", true),
-        ("a chunk after a state asked for", true),
-        ("an earlier version's chunk", true),
+async fn any_sync_state_of_its_user_closes_the_store_to_a_new_user() {
+    let mut wrong = Vec::new();
+    // What a chunk leaves beside the states, as this version and one that
+    // stored no map leave it.
+    for (asked_as, chunk_as, closed) in [
+        (None, None, false),
+        (Some("a store's name"), None, true),
+        (Some("sync"), None, true),
+        (None, Some("this version"), true),
+        (Some("a store's name"), Some("this version"), true),
+        (None, Some("sync"), true),
+        (None, Some("a store's name"), true),
     ] {
+        let left = format!("asked as {asked_as:?}, a chunk of {chunk_as:?}");
         let s = of_users(&[BOB]).await;
         let bob = s.find_user(BOB).await.unwrap().unwrap().user_id;
         let auth = AuthId::with_user_id(BOB, bob);
-        if left.ends_with("asked for") {
-            let state = s.find_or_insert_sync_state(&auth, SRC, "a store's name");
+        if let Some(name) = asked_as {
+            let state = s.find_or_insert_sync_state(&auth, SRC, name);
             assert!(state.await.unwrap().1);
         }
-        if left.starts_with("a chunk") {
-            let taken = s.process_sync_chunk(args_for(BOB), chunk_for(BOB)).await;
-            taken.unwrap();
-        }
-        if left.starts_with("an earlier") {
-            state_left(&s, BOB, "sync", "{}").await;
+        match chunk_as {
+            None => {}
+            Some("this version") => {
+                let taken = s.process_sync_chunk(args_for(BOB), chunk_for(BOB)).await;
+                taken.unwrap();
+            }
+            Some(name) => state_left(&s, BOB, name, "{}").await,
         }
         let before = dump(&s).await;
         let join = s.find_or_insert_user(ALICE).await;
         let insert = s.insert_user(THIRD_USER, DST).await;
-        assert_eq!(refuses(&join, DST), closed, "{left}: {join:?}");
-        assert_eq!(refuses(&insert, DST), closed, "{left}: {insert:?}");
-        assert_eq!(join.is_err(), closed, "{left}: {join:?}");
-        assert_eq!(dump(&s).await == before, closed, "{left}");
+        let as_ruled = refuses(&join, DST) == closed
+            && refuses(&insert, DST) == closed
+            && join.is_err() == closed
+            && (dump(&s).await == before) == closed;
+        if !as_ruled {
+            wrong.push(format!("{left}: {join:?} {insert:?}"));
+        }
         // A user the store holds is answered as before.
         assert!(!s.find_or_insert_user(BOB).await.unwrap().1, "{left}");
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A store that already holds several users takes one more, on both roads,
@@ -462,7 +472,7 @@ async fn a_store_of_several_users_takes_one_more() {
     let (carol, dave) = (key("dd"), key("ee"));
     let mut wrong = Vec::new();
     for road in ["store", "client"] {
-        for (name, map) in [("sync", "{}"), ("a store's name", "{\"a\":1}")] {
+        for (name, map) in [("sync", "{}"), ("a store's name", "{}")] {
             for held in [&[BOB][..], &[BOB, &carol], &[BOB, &carol, &dave]] {
                 for synced in [held[0], held[held.len() - 1]] {
                     let s = of_users(held).await;

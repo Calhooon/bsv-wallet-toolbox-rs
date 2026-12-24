@@ -10,17 +10,15 @@ const KNOWN_USERS_LIMIT: usize = 10_000;
 /// The one statement that makes a user, `?1` its identity key: no row where
 /// this store holds one user, another, who has synced with it, since it takes
 /// no chunk once it holds two. A store of several takes none already, so one
-/// more user there ends nobody's syncs. What says that a user has synced is
-/// the sync state a chunk leaves in its own write
-/// (`sync::process_sync_chunk_internal`): its map, never `{}` again, or, of a
-/// version that stored no map, the name `sync` that chunk door gave it. A
-/// state asked for with no chunk (`find_or_insert_sync_state`) has neither,
-/// and a store that was only read from has none.
+/// more user there ends nobody's syncs. A user has synced with this store when
+/// it holds any sync state of that user, whatever its name and whether or not
+/// a chunk followed: a wallet that has opened a sync with a store has made it
+/// its own. A store that was only read from has none.
 const INSERT_USER: &str =
     "INSERT INTO users (identity_key, active_storage, created_at, updated_at) \
      SELECT ?1, ?2, ?3, ?3 WHERE NOT EXISTS \
        (SELECT 1 FROM sync_states s JOIN users u ON u.user_id = s.user_id \
-        WHERE u.identity_key <> ?1 AND (s.sync_map <> '{}' OR s.storage_name = 'sync') \
+        WHERE u.identity_key <> ?1 \
           AND NOT EXISTS (SELECT 1 FROM users o WHERE o.user_id <> u.user_id))";
 
 /// The `users` row as the entity.
