@@ -172,7 +172,8 @@ async fn apply_stored_input_script(
 /// The locking script of an output whose row holds none (longer than
 /// `maxOutputScript`), read at its place in its transaction's bytes: the
 /// request's copy, the caller's own transaction's, then the proof row's, the
-/// first that hashes to `txid`. Another user's transaction is never read.
+/// first that hashes to `txid` (in a store of one user, the first that is long
+/// enough). Another user's transaction is never read.
 async fn get_locking_script_from_raw_tx(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -191,10 +192,11 @@ async fn get_locking_script_from_raw_tx(
     .bind(user_id)
     .fetch_all(&mut *conn)
     .await?;
+    let several = super::super::storage_sqlx::holds_several_users_on(&mut *conn).await?;
     copies
         .iter()
-        .find(|raw| crate::proof_leaf::hashes_to(raw, txid))
-        .and_then(|raw| raw.get(offset..offset.checked_add(length)?))
+        .filter(|raw| !several || crate::proof_leaf::hashes_to(raw, txid))
+        .find_map(|raw| raw.get(offset..offset.checked_add(length)?))
         .map(<[u8]>::to_vec)
         .ok_or_else(|| {
             Error::TransactionError(format!(

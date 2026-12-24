@@ -243,6 +243,34 @@ async fn a_payment_is_posted_by_its_own_bytes() {
     }
 }
 
+/// With no bytes of the payment in the store its waiting request is sent as
+/// it stands, and an announce sends nothing.
+#[tokio::test]
+async fn a_payment_with_none_of_its_bytes_held_is_sent_as_its_request_stands() {
+    for (post, posted) in [(SendWaiting, 1), (LostProof, 0)] {
+        let held = Parent {
+            a: Some(("sending", true)),
+            b: None,
+            request: None,
+        };
+        let p = payment(post, held, false).await;
+        for table in ["proven_tx_reqs", "transactions"] {
+            let sql = format!("UPDATE {table} SET raw_tx = ? WHERE txid = ?");
+            ::sqlx::query(::sqlx::AssertSqlSafe(sql))
+                .bind(&p.other.1)
+                .bind(&p.t.0)
+                .execute(p.f.store.writer())
+                .await
+                .unwrap();
+        }
+        let posts = p.posts(post).await;
+        assert_eq!(posts.len(), posted, "{post:?}");
+        for beef in posts {
+            assert_eq!(carried(&beef, &p.other.0).as_ref(), Some(&p.other.1));
+        }
+    }
+}
+
 /// The compaction of a proven payment's stored BEEF prunes it by inputs read
 /// from bytes that hash to the payment's txid; with none held, by none.
 #[tokio::test]

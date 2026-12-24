@@ -20,8 +20,8 @@ use chrono::{DateTime, Utc};
 use super::retirement::fail_rows_on;
 use super::send_waiting::{append_req_history_note, history_object};
 use super::{
-    commit, hashing_copy_on, parse_input_txids, rebuild_beef_for_post, Error, Result, StorageSqlx,
-    TableProvenTxReq, WalletServices,
+    commit, hashing_copy_on, holds_several_users_on, parse_input_txids, rebuild_beef_for_post,
+    Error, Result, StorageSqlx, TableProvenTxReq, WalletServices,
 };
 use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::services::cadence::{
@@ -422,19 +422,33 @@ impl StorageSqlx {
     /// `txid`'s stored bytes with the unproven ancestors the store holds, as
     /// they are posted, and the transactions those bytes carry whole.
     pub(super) async fn beef_to_announce(&self, txid: &str) -> Result<(Vec<u8>, Vec<String>)> {
-        // Only a copy that hashes to the txid is it.
+        // Beside other users only a copy that hashes to the txid is it; one
+        // user's store posts what its request holds, else its row.
         let mut conn = self.pool().acquire().await?;
-        let Some(copy) = hashing_copy_on(&mut conn, txid, None).await? else {
+        let raw = if holds_several_users_on(&mut conn).await? {
+            let copy = hashing_copy_on(&mut conn, txid, None).await?;
+            copy.map(|copy| copy.raw_tx)
+        } else {
+            sqlx::query_scalar(
+                "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?1 AND raw_tx IS NOT NULL \
+                 UNION ALL SELECT raw_tx FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL \
+                 LIMIT 1",
+            )
+            .bind(txid)
+            .fetch_optional(&mut *conn)
+            .await?
+        };
+        let Some(raw_tx) = raw else {
             return Err(Error::NotFound {
                 entity: "transaction bytes".to_string(),
                 id: txid.to_string(),
             });
         };
-        let input_txids = parse_input_txids(&copy.raw_tx)?;
+        let input_txids = parse_input_txids(&raw_tx)?;
         let mut beef =
             rebuild_beef_for_post(&mut conn, self.writer(), txid, &input_txids, self).await?;
         drop(conn);
-        beef.merge_raw_tx(copy.raw_tx, None)?;
+        beef.merge_raw_tx(raw_tx, None)?;
         crate::proof_leaf::unlink_unprovable(&mut beef);
         Ok((beef.to_binary()?, carried_whole(&beef)))
     }

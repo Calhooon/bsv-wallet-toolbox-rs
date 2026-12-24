@@ -124,14 +124,19 @@ impl StorageSqlx {
             // (`Beef::trim_known_proven` is root-blind: it walks from whichever
             // transactions nothing else spends, which can drop an unproven input
             // that a proven sibling happens to descend from.)
-            // Inputs are read from a copy that hashes to the request's txid;
-            // with none held the BEEF keeps every entry.
+            // Beside other users inputs are read from a copy that hashes to
+            // the request's txid; with none held the BEEF keeps every entry.
             let copy = {
                 let mut conn = self.pool().acquire().await?;
-                super::hashing_copy_on(&mut conn, subject, raw_tx.as_deref()).await?
+                if super::holds_several_users_on(&mut conn).await? {
+                    let copy = super::hashing_copy_on(&mut conn, subject, raw_tx.as_deref());
+                    copy.await?.map(|copy| copy.raw_tx)
+                } else {
+                    raw_tx.clone()
+                }
             };
             if let Some(copy) = copy {
-                if let Ok(roots) = parse_input_txids(&copy.raw_tx) {
+                if let Ok(roots) = parse_input_txids(&copy) {
                     if let Err(e) = prune_beef_to_roots(&mut beef, &roots) {
                         tracing::warn!(
                             req_id,

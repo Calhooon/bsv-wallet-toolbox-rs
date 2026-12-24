@@ -144,7 +144,7 @@ fn beef_entry(txid: &str, input_beef: &[u8]) -> Result<Option<BeefTxData>> {
 /// chaining raw transactions: `input_beef` holds the complete BEEF given to
 /// `internalize_action`, with all the ancestors SPV needs.
 ///
-/// Bytes serve under `txid` only where they hash to it. A row or a request
+/// Beside other users bytes serve under `txid` only where they hash to it. A row or a request
 /// may hold others (a sync writes `raw_tx` as its reader sent it), so each
 /// copy is hashed; the next source answers for one that is not `txid`'s.
 /// With none that is, an answer and the store's own work take the first copy
@@ -166,7 +166,9 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     whose: Whose,
     txid: &str,
 ) -> Result<Option<BeefTxData>> {
-    use crate::proof_leaf::hashes_to;
+    // In a store of one user a row's bytes are taken as they stand.
+    let several = super::super::storage_sqlx::holds_several_users_on(&mut *conn).await?;
+    let serves = |raw: &[u8]| !several || crate::proof_leaf::hashes_to(raw, txid);
     let failed = || Error::FailedAncestor {
         txid: txid.to_string(),
     };
@@ -183,7 +185,7 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
         {
             return Err(failed());
         }
-        if !hashes_to(&raw_tx, txid) {
+        if !serves(&raw_tx) {
             let copy = super::super::storage_sqlx::hashing_copy_on(&mut *conn, txid, None).await?;
             raw_tx = copy.map_or(raw_tx, |copy| copy.raw_tx);
         }
@@ -219,7 +221,7 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
             return entry.map(Some);
         }
         match raw_tx {
-            Some(raw_tx) if hashes_to(&raw_tx, txid) => Ok(Some(BeefTxData {
+            Some(raw_tx) if serves(&raw_tx) => Ok(Some(BeefTxData {
                 raw_tx,
                 merkle_path: None, // Unproven transaction
             })),

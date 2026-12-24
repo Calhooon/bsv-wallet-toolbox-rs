@@ -309,6 +309,10 @@ impl StorageSqlx {
             acts.len()
         );
 
+        let several = {
+            let mut conn = self.pool().acquire().await?;
+            super::holds_several_users_on(&mut conn).await?
+        };
         let mut send_with_results = Vec::new();
         // Has a broadcaster answered in this pass?
         let mut heard = false;
@@ -327,13 +331,28 @@ impl StorageSqlx {
                     continue;
                 }
             };
-            // Only bytes that hash to the txid are it: the request's, else
-            // another copy the store holds. With none, what the request
-            // holds is sent where it is a transaction at all; where it is
-            // not it can never be sent, and the request ends here.
-            let asked = req.raw_tx.as_deref().filter(|raw| !raw.is_empty());
+            // The request's bytes, else another copy the store holds that
+            // hashes to the txid: beside other users where the request's do
+            // not, in a store of one user where they are no transaction.
+            // With no such copy the request's are sent where they are a
+            // transaction at all; where they are not it can never be sent,
+            // and the request ends here.
+            let own = match &req.raw_tx {
+                Some(raw) if !raw.is_empty() => Some(raw.clone()),
+                _ if several => None,
+                _ => {
+                    sqlx::query_scalar(
+                        "SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL",
+                    )
+                    .bind(&req.txid)
+                    .fetch_optional(self.pool())
+                    .await?
+                }
+            };
+            let asked = own.as_deref();
             let held = match asked {
                 Some(raw) if crate::proof_leaf::hashes_to(raw, &req.txid) => None,
+                Some(raw) if !several && Transaction::from_binary(raw).is_ok() => None,
                 _ => {
                     let mut conn = self.pool().acquire().await?;
                     super::hashing_copy_on(&mut conn, &req.txid, None).await?
