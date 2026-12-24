@@ -135,9 +135,7 @@ pub(crate) async fn hashing_copy_on(
 /// THE proof-store funnel, on an open connection (inside the caller's
 /// transaction): the gate read on this same connection (one point read of
 /// the one-row `monitor_state` table), replace-on-differ, the no-raw guard,
-/// the empty-hash backfill, and the `mined` broadcast memory. The row is of
-/// the txid as it is given: a caller that did not read it from a transaction
-/// asks `recovery_records::stored_spelling_on` first.
+/// the empty-hash backfill, and the `mined` broadcast memory.
 ///
 /// A checked proof is itself the record that its transaction was posted. Where
 /// this write leaves the row with a root its check is not of (another root for
@@ -486,10 +484,7 @@ impl StorageSqlx {
         // beef should replace the proof in storage"; Arcade's `reorg_reanchor`
         // MINED is the same message), the no-raw guard and the empty-hash
         // backfill, in one transaction with the record completion below.
-        // The answer names the txid as it was given.
-        let given = txid;
         let mut tx = self.write_tx().await?;
-        let txid = &recovery_records::stored_spelling_on(&mut tx, given).await?;
         let stored = store_validated_proof_on(
             &mut tx,
             &ValidatedProofRow {
@@ -583,7 +578,7 @@ impl StorageSqlx {
         commit(tx).await?;
 
         Ok(ProofIngestOutcome::Ingested(TxSynchronizedStatus {
-            txid: given.to_string(),
+            txid: txid.to_string(),
             status: ProvenTxReqStatus::Completed,
             block_height: Some(block_height),
             block_hash: Some(block_hash.to_string()),

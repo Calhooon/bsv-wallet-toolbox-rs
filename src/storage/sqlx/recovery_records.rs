@@ -120,26 +120,6 @@ pub(crate) async fn record_posted_of_proof_on(
     write_posted_on(conn, &[txid.to_ascii_lowercase()], "").await
 }
 
-/// The spelling a door stores rows of `txid` by: lower case, which is every
-/// txid's but one a caller or a peer wrote otherwise. Where the store already
-/// holds rows of it spelt as given, those are the rows the call is about: they
-/// stand as they are, and the door goes on by their spelling.
-pub(crate) async fn stored_spelling_on(conn: &mut SqliteConnection, txid: &str) -> Result<String> {
-    let lower = txid.to_ascii_lowercase();
-    if lower == txid {
-        return Ok(lower);
-    }
-    let held: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ?1) \
-             OR EXISTS (SELECT 1 FROM proven_tx_reqs WHERE txid = ?1) \
-             OR EXISTS (SELECT 1 FROM proven_txs WHERE txid = ?1)",
-    )
-    .bind(txid)
-    .fetch_one(conn)
-    .await?;
-    Ok(if held { txid.to_string() } else { lower })
-}
-
 /// Write `posted` on the rows of `txids` that have a checked proof, or
 /// (`negated`, a `NOT`) that have none.
 async fn write_posted_on(
