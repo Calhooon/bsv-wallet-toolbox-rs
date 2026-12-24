@@ -63,6 +63,7 @@ mod validation_tests;
 mod withheld;
 mod writer;
 pub(crate) use door_notes::InstanceNote;
+pub(in crate::storage::sqlx) use offers::answered_a_post;
 pub(crate) use offers::OFFERED_AGAIN_NOTE;
 pub(crate) use outputs::{output_from_row, sequence_number_from_row};
 pub use proven_tx_reqs::{UnprovenAdoption, ADOPT_UNPROVEN_TX_LIMIT};
@@ -73,8 +74,8 @@ pub(crate) use proven_txs::{
 pub(super) use reasks::{history_off_schedule, history_when_taken, record_last_take_on};
 pub(crate) use retirement::RetireBasis;
 pub use retirement::RetireOutcome;
+pub(super) use send_waiting::append_req_history_note;
 pub(in crate::storage::sqlx) use send_waiting::REQ_HISTORY_NOTES_KEPT;
-pub(super) use send_waiting::{append_req_history_note, history_object};
 use stale_proofs::demote_linked_proof_on;
 pub(super) use stale_proofs::{demote_stale_proof_on, live_rows_on};
 pub(super) use sync_state::find_or_insert_sync_state_on;
@@ -391,6 +392,29 @@ impl Clone for StorageSqlx {
     }
 }
 
+fn file_of_url(url: &str) -> Result<SqliteConnectOptions> {
+    SqliteConnectOptions::from_str(url).map_err(|e| Error::DatabaseError(e.to_string()))
+}
+
+/// The file at `path`, whatever its name holds. A path was once read as part
+/// of a URL, in which `%` and `?` mean something else than themselves: a store
+/// made so is found under the name that reading gave it, where no file has
+/// the name as it stands.
+fn file_at(path: &str) -> Result<SqliteConnectOptions> {
+    let read = file_of_url(&format!("sqlite:{path}"));
+    if !path.contains(['%', '?']) {
+        return read;
+    }
+    let as_it_stands = SqliteConnectOptions::new().filename(path);
+    if std::path::Path::new(path).exists() {
+        return Ok(as_it_stands);
+    }
+    match read {
+        Ok(read) if path.contains('?') || read.get_filename().exists() => Ok(read),
+        _ => Ok(as_it_stands),
+    }
+}
+
 impl StorageSqlx {
     pub(super) fn script_verifier(&self) -> Option<&dyn crate::SpendVerifier> {
         self.options.script_verifier.as_deref()
@@ -414,7 +438,8 @@ impl StorageSqlx {
     /// Create a SQLite storage provider with a chain and optional test-harness seed.
     /// Cloned handles share the stream; independently opened stores do not.
     pub async fn new_with_options(database_url: &str, options: StorageSqlxOptions) -> Result<Self> {
-        Self::connect_with_options(database_url, READER_POOL_SIZE, None, options).await
+        let file = file_of_url(database_url)?;
+        Self::connect_with_options(file, READER_POOL_SIZE, None, options).await
     }
 
     /// The store over `database_url` with a reader pool of `reader_size`
@@ -428,7 +453,7 @@ impl StorageSqlx {
         reader_acquire_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
         Self::connect_with_options(
-            database_url,
+            file_of_url(database_url)?,
             reader_size,
             reader_acquire_timeout,
             StorageSqlxOptions::default(),
@@ -437,13 +462,12 @@ impl StorageSqlx {
     }
 
     async fn connect_with_options(
-        database_url: &str,
+        file: SqliteConnectOptions,
         reader_size: u32,
         reader_acquire_timeout: Option<std::time::Duration>,
         storage_options: StorageSqlxOptions,
     ) -> Result<Self> {
-        let options = SqliteConnectOptions::from_str(database_url)
-            .map_err(|e| Error::DatabaseError(e.to_string()))?
+        let options = file
             .pragma("foreign_keys", "ON")
             .pragma("journal_mode", "WAL")
             .pragma("busy_timeout", STORE_BUSY_CEILING_MS.to_string())
@@ -608,8 +632,8 @@ impl StorageSqlx {
 
     /// Open a file-based SQLite database with a chain and optional test-harness seed.
     pub async fn open_with_options(path: &str, options: StorageSqlxOptions) -> Result<Self> {
-        let url = format!("sqlite:{}", path);
-        Self::new_with_options(&url, options).await
+        let file = file_at(path)?;
+        Self::connect_with_options(file, READER_POOL_SIZE, None, options).await
     }
 
     /// The reader pool. Every connection is `PRAGMA query_only = ON`: a

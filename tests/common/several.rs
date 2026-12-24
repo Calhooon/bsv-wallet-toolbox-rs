@@ -150,10 +150,10 @@ async fn certify(store: &StorageSqlx, owner: &Owner) {
 /// The users of the file, all of them or one: this version serves a store
 /// that holds one, so each wallet has the file to itself while it acts, and
 /// the file holds them all in the end, as an earlier version's did.
-struct Users(SqliteConnection);
+pub struct Users(pub SqliteConnection);
 
 impl Users {
-    async fn of(path: &str) -> Self {
+    pub async fn of(path: &str) -> Self {
         let mut conn = connect(path).await;
         ::sqlx::raw_sql("PRAGMA foreign_keys = OFF")
             .execute(&mut conn)
@@ -162,16 +162,16 @@ impl Users {
         Self(conn)
     }
 
-    async fn are(&mut self, owners: &[Owner]) {
-        let mut write = self.0.begin().await.unwrap();
-        ::sqlx::raw_sql("DELETE FROM users")
-            .execute(&mut *write)
+    pub async fn are(&mut self, owners: &[Owner]) {
+        let conn = &mut self.0;
+        ::sqlx::raw_sql("BEGIN IMMEDIATE; DELETE FROM users")
+            .execute(&mut *conn)
             .await
             .unwrap();
         for owner in owners {
-            add_user(&mut write, owner.user_id, &owner.identity).await;
+            add_user(conn, owner.user_id, &owner.identity).await;
         }
-        write.commit().await.unwrap();
+        ::sqlx::raw_sql("COMMIT").execute(conn).await.unwrap();
     }
 }
 
@@ -296,7 +296,7 @@ impl Several {
              SELECT user_id, MIN(transaction_id), 10, 'offset', 0, x'51' FROM transactions GROUP BY user_id",
             // Every request says whose rows it is about, as 0.13's did.
             "UPDATE proven_tx_reqs SET notify = json_object('transactionIds', \
-             (SELECT json_group_array(transaction_id) FROM transactions t WHERE t.txid = proven_tx_reqs.txid))",
+             json((SELECT json_group_array(transaction_id) FROM transactions t WHERE t.txid = proven_tx_reqs.txid)))",
         ] {
             ::sqlx::raw_sql(sql).execute(&mut file).await.unwrap();
         }

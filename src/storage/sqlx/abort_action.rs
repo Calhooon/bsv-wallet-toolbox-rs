@@ -195,6 +195,7 @@ pub(crate) async fn abort_on(
                 Some(&word),
             ));
         }
+        refuse_if_not_known(&mut db_tx, txid, "abort action").await?;
     }
 
     match kind {
@@ -399,6 +400,22 @@ pub(crate) async fn refuse_if_accepted(
 ) -> Result<()> {
     if let Some(word) = accepting_word_for(conn, txid).await? {
         return Err(accepted(operation, txid, &word));
+    }
+    refuse_if_not_known(conn, txid, operation).await
+}
+
+/// Refuses `operation` on a payment copied out of a store of several that
+/// waits to be sent: whether a broadcaster took it stayed there, and its coins
+/// are not freed until one has answered a post of this store's.
+async fn refuse_if_not_known(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    operation: &str,
+) -> Result<()> {
+    if super::one_wallet::post_not_known(conn, txid).await? {
+        return Err(Error::InvalidTransactionStatus(format!(
+            "cannot {operation}: transaction {txid} was copied out of a store of several wallets, which does not say whether a broadcaster took it; it can be ended once a broadcaster has answered this store's own post of it"
+        )));
     }
     Ok(())
 }

@@ -101,3 +101,20 @@ async fn a_checked_proof_against_the_payment_leaves_its_other_coin_free() {
         assert_eq!(coin(&store, &funds[0]).await.0, proven);
     }
 }
+
+/// A payment given up in a store of several and copied out of it: whether the
+/// network was seen to have it stayed there, so the coin is asked of first.
+#[tokio::test]
+async fn the_coin_of_a_payment_given_up_before_its_copy_is_asked_of_before_it_opens() {
+    let (store, w, funds) = funded(1).await;
+    let a = pay(&w, 1000).await;
+    abort(&w, &a).await;
+    let b = to_base64(&unsigned(&w, 1000).await);
+    let copied = r#"UPDATE proven_tx_reqs SET history = '{"notes":[{"what":"copiedOutOfSeveral"}]}' WHERE txid = ?"#;
+    sql(&store, copied, &a).await;
+    abort(&w, &b).await;
+    assert_eq!(coin(&store, &funds[0]).await, (false, Some(a)));
+    store.set_services(Arc::new(unspent_is(true)));
+    MonitorStorage::un_fail(&store).await.unwrap();
+    assert_eq!(coin(&store, &funds[0]).await, (true, None));
+}
