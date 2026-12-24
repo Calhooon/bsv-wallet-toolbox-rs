@@ -375,14 +375,13 @@ async fn coins_of_action(
     Ok(coins.filter(|coin| coin.held || named(coin)).collect())
 }
 
-/// The signed transaction spends the inputs its action recorded when it was
-/// made: those of the `template` in the create step's own write; else every
-/// coin the store holds for the action, and beside them outputs of the
-/// transactions its input BEEF carries. One that is a coin of the caller's
+/// NAMED: in a store of one user too. The signed transaction spends the inputs
+/// its action recorded when it was made: those of the `template` in the create
+/// step's own write; else every coin the store holds for the action, and beside
+/// them outputs of the transactions its input BEEF carries. One that is a coin of the caller's
 /// is the action's only while it is free, and becomes it in this write
-/// ([`take_free_coin`]); any other spend is refused, nothing written. The
-/// references check no input here (ts-stack 4d0ea63c8 `processAction.ts`
-/// carries a TODO).
+/// ([`take_free_coin`]); any other spend is refused, nothing written. This
+/// differs from the reference.
 pub(in crate::storage::sqlx) async fn take_recorded_inputs(
     conn: &mut SqliteConnection,
     action: &TransactionRecord,

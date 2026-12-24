@@ -1031,9 +1031,10 @@ pub(super) async fn process_action_writes(
             }
         }
 
-        if several {
-            several::take_recorded_inputs(&mut *tx, &found_tx, raw_tx, template).await?;
-        }
+        // NAMED: a signed transaction's inputs are its action's. Else the store
+        // would record one set of coins as spent and the transaction spend
+        // another.
+        several::take_recorded_inputs(&mut *tx, &found_tx, raw_tx, template).await?;
 
         let (tx_status, req_status) = determine_statuses(args);
         update_transaction_with_signed_data(

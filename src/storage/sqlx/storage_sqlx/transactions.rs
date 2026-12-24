@@ -496,7 +496,6 @@ impl StorageSqlx {
         .bind(cutoff)
         .fetch_all(self.pool())
         .await?;
-        let rows = super::super::several::without_waiting_sends(self, rows).await?;
 
         // Abort each abandoned transaction as abort_action does, for the row's
         // own user: the number is the row's, no caller gave it.
@@ -507,8 +506,9 @@ impl StorageSqlx {
 
             let by = super::abort_action::AbortedBy::TheMonitor;
             match super::abort_action::abort_on(self, *user_id, args, by).await {
-                Ok(_) => {
-                    tracing::debug!("abort_abandoned: aborted transaction {}", tx_id);
+                Ok(done) => {
+                    let done = done.aborted;
+                    tracing::debug!("abort_abandoned: transaction {} aborted: {}", tx_id, done);
                 }
                 Err(e) => {
                     tracing::warn!(

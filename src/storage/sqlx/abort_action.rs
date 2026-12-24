@@ -146,6 +146,22 @@ pub(crate) async fn abort_on(
         id: format!("reference or txid '{}'", reference),
     })?;
 
+    // NAMED: the pass that ages out old actions leaves a transaction whose
+    // request waits to be sent (#975), and its coins. A payment queued to be
+    // sent is not abandoned: ended here, it would go out with its coins free.
+    if by == AbortedBy::TheMonitor {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM proven_tx_reqs \
+             WHERE txid = ? AND status IN ('unsent', 'sending'))",
+        )
+        .bind(tx.txid.as_deref())
+        .fetch_one(&mut *db_tx)
+        .await?;
+        if waits {
+            return Ok(AbortActionResult { aborted: false });
+        }
+    }
+
     // Step 2: Validate the transaction can be aborted
     let kind = validate_transaction_for_abort(&tx, reference)?;
     if let Some(txid) = tx.txid.as_deref() {
@@ -207,8 +223,8 @@ async fn abort_pending(
     //
     // NAMED: an abort ends the request (#975). On its user's call a request
     // of any other word that is not over ends so too (`unsent` beside an
-    // `unprocessed` row is a delayed broadcast a sync brought from a
-    // reference wallet): nothing sends what the call has given up.
+    // `unprocessed` row is a delayed broadcast a sync brought): nothing sends
+    // what the call has given up.
     if let Some(txid) = tx.txid.as_deref().filter(|t| !t.is_empty()) {
         if several::holds_several_users_on(&mut db_tx).await? {
             several::end_request_beside_on(

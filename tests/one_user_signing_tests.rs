@@ -19,11 +19,14 @@
 //! version's. Where this one must differ, its own answer is kept beside them
 //! (`*_named.json`), and the cell is of a row [`NAMED`] gives the reason of:
 //!
-//! - an abort ends the request whatever word it read (#975);
-//! - a host's word for a txid the caller has no transaction of is refused.
+//! - an abort ends the request whatever word it read, and the monitor's pass
+//!   that ages out old actions leaves one that waits to be sent (#975);
+//! - a host's word for a txid the caller has no transaction of is refused;
+//! - a signed transaction's inputs are its action's (`one_user/inputs.rs`).
 //!
-//! A refusal of an abort or a signing is typed for the host; its text, which
-//! is held here, is as it was.
+//! A refusal is typed for the host; its text, which is held here, is as it
+//! was. A second user of a store the first has synced with is no cell here
+//! (`sync_shared_store_tests.rs`).
 //!
 //! `UPDATE_ONE_USER=<folder>` writes the answers of the version under test
 //! there, and those that differ from the kept ones: a change meant to move one
@@ -41,6 +44,8 @@
 mod common;
 #[path = "one_user/histories.rs"]
 mod histories;
+#[path = "one_user/inputs.rs"]
+mod inputs;
 #[path = "common/sendwith_seed.rs"]
 mod seed;
 
@@ -1244,7 +1249,12 @@ fn read(text: &str) -> Outcomes {
 
 /// The rows in which this version differs, each by the act that names it, and
 /// why.
-const NAMED: [(&str, &str); 5] = [
+const NAMED: [(&str, &str); 7] = [
+    (
+        ": reviewed",
+        "a payment that waits to be sent is not aged out",
+    ),
+    ("spends ", "a signed transaction's inputs are its action's"),
     (": given up", "an abort ends the request"),
     ("its named payment given up: ", "an abort ends the request"),
     (": a take", "the caller has no transaction of the txid"),
@@ -1325,6 +1335,13 @@ fn held_to_doors(all: &Outcomes) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_of_one_user_answers_as_it_did_a_sample() {
     held_to_doors(&doors(EVERY_DOOR).await);
+}
+
+/// The whole of it: eighteen cells.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_transaction_and_the_coins_of_its_action() {
+    let (kept, named) = (kept!("one_user_inputs"), kept!("one_user_inputs_named"));
+    held_to("one_user_inputs", kept, named, &inputs::all().await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

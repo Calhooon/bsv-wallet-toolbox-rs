@@ -1,5 +1,5 @@
 //! A STORE OF SEVERAL USERS: what a call or a pass does there, and nowhere
-//! else.
+//! else but at the places marked `NAMED`, which a store of one user runs too.
 //!
 //! Users of one txid share its proof request, so a write asks what the other
 //! users need of it, and a read answers the caller's rows alone.

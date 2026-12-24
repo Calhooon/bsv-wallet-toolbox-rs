@@ -134,7 +134,7 @@ impl Server {
         }
     }
 
-    /// The action as a sync from a reference wallet leaves it: `unprocessed`
+    /// The action as a sync can leave it: `unprocessed`
     /// with its request. Then `change`, its `?` the action.
     async fn request_ahead(&self, args: &StorageProcessActionArgs, word: &str, change: &str) {
         let action: i64 =
@@ -754,11 +754,6 @@ async fn a_refused_transaction_ends_the_action_and_its_request() {
             let (says, change) = NOT_THE_ACTIONS[at % 2];
             let case = format!("{door:?}, {word}, {says}");
             let remote = Remote::new().await;
-            if at % 2 == 1 {
-                // The inputs of a signing are checked in a store of several users.
-                let store = &remote.server.store;
-                store.find_or_insert_user(&"02".repeat(33)).await.unwrap();
-            }
             remote.meets(Meets::Store(FORMS[at % 4]));
             *remote.server.ahead.lock().unwrap() = Some((word, change));
             let error = remote.through(door, false).await.to_string();

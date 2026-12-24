@@ -25,33 +25,6 @@ pub(in crate::storage::sqlx) async fn descendants_of_ended(
     storage.poisoned_descendants_with(txid, row, also).await
 }
 
-/// `rows` of the pass that ages out old actions, each `(transaction_id,
-/// user_id, reference)`, without a signed one whose request the send task
-/// still sends: it is not abandoned, it waits to be posted, and ending it
-/// would give up a payment its user made (the reference leaves its signed
-/// pending rows too, `isSignedPending`, ts-stack@7adb87465
-/// storage/methods/pendingSubmission.ts).
-pub(in crate::storage::sqlx) async fn without_waiting_sends(
-    storage: &StorageSqlx,
-    mut rows: Vec<(i64, i64, String)>,
-) -> Result<Vec<(i64, i64, String)>> {
-    let mut conn = storage.pool().acquire().await?;
-    if rows.is_empty() || !holds_several_users_on(&mut conn).await? {
-        return Ok(rows);
-    }
-    let ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
-    let waiting: Vec<i64> = sqlx::query_scalar(
-        "SELECT t.transaction_id FROM json_each(?) j \
-         CROSS JOIN transactions t ON t.transaction_id = j.value \
-         JOIN proven_tx_reqs r ON r.txid = t.txid AND r.status IN ('unsent', 'sending')",
-    )
-    .bind(serde_json::to_string(&ids)?)
-    .fetch_all(&mut *conn)
-    .await?;
-    rows.retain(|(id, ..)| !waiting.contains(id));
-    Ok(rows)
-}
-
 /// The bytes a request's input BEEF is pruned by: a copy that hashes to the
 /// request's txid; with none held, none, and the BEEF keeps every entry. In a
 /// store of one user, the request's own.
