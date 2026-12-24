@@ -193,7 +193,8 @@ resolved at the move, #905), in both workspaces. A caret on 0.9 does not take
 0.10, so a dependent moves its own `bsv-rs` requirement to `"0.10"` with this
 crate; `tools/dependents-check.sh` was not run at the move.
 
-It then moves from `"0.10"` to `"0.11"` (0.11.0 resolved at the move, #972), in
+It then moves from `"0.10"` to `"0.11"` (0.11.0 resolved at the move, #972) and
+to a floor of `"0.11.1"` the day that patch was published, in
 both workspaces, and a dependent moves its own requirement with it;
 `tools/dependents-check.sh` was not run at the move.
 
