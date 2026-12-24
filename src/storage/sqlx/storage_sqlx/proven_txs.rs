@@ -136,8 +136,8 @@ pub(crate) async fn hashing_copy_on(
 /// transaction): the gate read on this same connection (one point read of
 /// the one-row `monitor_state` table), replace-on-differ, the no-raw guard,
 /// the empty-hash backfill, and the `mined` broadcast memory. The row is of
-/// the txid in lower case, and so are the store's other rows of it after this
-/// (`recovery_records::lower_case_rows_of`): a caller completes them by that.
+/// the txid as it is given: a caller that did not read it from a transaction
+/// asks `recovery_records::stored_spelling_on` first.
 ///
 /// A checked proof is itself the record that its transaction was posted. Where
 /// this write leaves the row with a root its check is not of (another root for
@@ -147,8 +147,6 @@ pub(crate) async fn store_validated_proof_on(
     conn: &mut sqlx::SqliteConnection,
     p: &ValidatedProofRow<'_>,
 ) -> Result<StoreProofOutcome> {
-    let txid = p.txid.to_ascii_lowercase();
-    let p = &ValidatedProofRow { txid: &txid, ..*p };
     let gate = super::monitor_state::read_proof_gate_on(&mut *conn).await?;
     if p.block_height > gate {
         tracing::debug!(
@@ -168,7 +166,6 @@ pub(crate) async fn store_validated_proof_on(
     // so only by a copy whose bytes hash to the txid. With no such copy
     // held the proof is stored on its checked root, as the stable line
     // stores it.
-    recovery_records::lower_case_rows_of(&mut *conn, std::slice::from_ref(&txid)).await?;
     let copy = hashing_copy_on(&mut *conn, p.txid, p.raw_tx).await?;
     if copy
         .as_ref()
@@ -489,11 +486,10 @@ impl StorageSqlx {
         // beef should replace the proof in storage"; Arcade's `reorg_reanchor`
         // MINED is the same message), the no-raw guard and the empty-hash
         // backfill, in one transaction with the record completion below.
-        // The rows it completes are in lower case after it; the answer names
-        // the txid as it was given.
+        // The answer names the txid as it was given.
         let given = txid;
-        let txid = &given.to_ascii_lowercase();
         let mut tx = self.write_tx().await?;
+        let txid = &recovery_records::stored_spelling_on(&mut tx, given).await?;
         let stored = store_validated_proof_on(
             &mut tx,
             &ValidatedProofRow {
@@ -548,13 +544,12 @@ impl StorageSqlx {
         };
         let now = chrono::Utc::now();
 
-        // Update proven_tx_req to completed, and one held beside it in upper
-        // case, which would be asked after for ever.
+        // Update proven_tx_req to completed
         sqlx::query(
             r#"
             UPDATE proven_tx_reqs
-            SET status = 'completed', proven_tx_id = ?1, updated_at = ?2
-            WHERE txid IN (?3, upper(?3))
+            SET status = 'completed', proven_tx_id = ?, updated_at = ?
+            WHERE txid = ?
             "#,
         )
         .bind(proven_tx_id)

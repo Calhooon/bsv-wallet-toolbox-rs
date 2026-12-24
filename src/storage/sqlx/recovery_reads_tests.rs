@@ -378,10 +378,11 @@ async fn a_proof_is_the_yes_and_no_row_is_written_beside_it() {
     assert_eq!(posted.unwrap(), Yes);
 }
 
-/// The proof is found whatever the case its row, its root check and the
-/// action's row spell the txid in, and its "yes" is written when it goes.
+/// A checked proof stored in lower case is the "yes" of an action held in
+/// either case, written when it goes. One held in upper case is not known, and
+/// goes as any other does.
 #[tokio::test]
-async fn a_checked_proof_is_the_yes_in_either_case() {
+async fn a_checked_proof_held_in_upper_case_is_not_known() {
     for (of_the_proof, of_the_action) in [(true, false), (false, true), (true, true)] {
         let spelt = |upper: bool, txid: &str| {
             if upper {
@@ -401,57 +402,18 @@ async fn a_checked_proof_is_the_yes_in_either_case() {
             .await
             .unwrap();
         let case = format!("proof upper {of_the_proof}, action upper {of_the_action}");
+        let answer = if of_the_proof { Unknown } else { Yes };
         let posted = action_fact(&mut c, id, ActionFact::Posted).await;
-        assert_eq!(posted.unwrap(), Yes, "{case}");
-        // No row beside the proof.
-        record_posted_on(&mut c, std::slice::from_ref(&txid))
-            .await
-            .unwrap();
-        let rows = "SELECT COUNT(*) FROM action_records WHERE posted = 1";
-        let written: i64 = sqlx::query_scalar(rows).fetch_one(&mut *c).await.unwrap();
-        assert_eq!(written, 0, "{case}");
-        super::storage_sqlx::demote_stale_proof_on(&mut c, &proof)
-            .await
-            .unwrap();
-        let written: i64 = sqlx::query_scalar(rows).fetch_one(&mut *c).await.unwrap();
-        assert_eq!(written, 1, "{case}");
+        assert_eq!(posted.unwrap(), answer, "{case}");
+        assert!(
+            super::storage_sqlx::demote_stale_proof_on(&mut c, &proof)
+                .await
+                .unwrap(),
+            "{case}"
+        );
         let posted = action_fact(&mut c, id, ActionFact::Posted).await;
-        assert_eq!(posted.unwrap(), Yes, "{case}");
+        assert_eq!(posted.unwrap(), answer, "{case}");
     }
-}
-
-/// A store that holds a proof twice, a checked one in upper case beside one in
-/// lower case never checked, keeps the check with the proof it is of: the
-/// action's rows are put in lower case and still read "yes".
-#[tokio::test]
-async fn a_checked_proof_beside_its_twin_keeps_its_check() {
-    use super::recovery_records::lower_case_rows_of;
-    let storage = store().await;
-    let mut c = storage.writer().acquire().await.unwrap();
-    let (raw, txid) = spending(&"ab".repeat(32));
-    let upper = txid.to_uppercase();
-    let id = action(&mut c, "ours").await;
-    run(
-        &mut c,
-        &format!("UPDATE transactions SET txid = '{upper}' WHERE transaction_id = {id}"),
-    )
-    .await;
-    for (proof, height) in [(&upper, 5), (&txid, 6)] {
-        run(&mut c, &format!("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES ('{proof}', {height}, 0, '', '{txid}', x'', x'{}')", hex::encode(&raw))).await;
-    }
-    record_root_checked_on(&mut c, &upper, 5, &txid)
-        .await
-        .unwrap();
-    lower_case_rows_of(&mut c, std::slice::from_ref(&txid))
-        .await
-        .unwrap();
-    let named: String = sqlx::query_scalar("SELECT txid FROM transactions")
-        .fetch_one(&mut *c)
-        .await
-        .unwrap();
-    assert_eq!(named, txid);
-    let posted = action_fact(&mut c, id, ActionFact::Posted).await;
-    assert_eq!(posted.unwrap(), Yes);
 }
 
 /// A proof stored over a checked one of the same block that leaves the row
