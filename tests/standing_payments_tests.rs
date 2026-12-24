@@ -711,3 +711,27 @@ async fn the_change_of_a_kept_payment_comes_back_with_it_after_a_review() {
         assert_eq!(listed(&w).await, only(&[&x]), "reviewed: {reviewed}");
     }
 }
+
+/// A pass of the Monitor over a store whose index is not whole reads the
+/// whole of it in, and answers its payments in the same pass.
+#[tokio::test]
+async fn one_pass_catches_the_index_up_and_asks_after_the_payments() {
+    let (store, w, _) = funded(1).await;
+    let x = pay(&w, 1000).await;
+    seen(&store, &x).await;
+    sqlx::query("DELETE FROM tx_inputs")
+        .execute(store.writer())
+        .await
+        .unwrap();
+    let mock = Arc::new(unspent());
+    WalletStorageProvider::set_services(&store, mock.clone() as Arc<dyn WalletServices>);
+    store.synchronize_transaction_statuses().await.unwrap();
+    assert!(mock.call_count("get_status_for_txids") > 0);
+    let indexed: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tx_inputs WHERE txid = ?)")
+            .bind(&x)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(indexed);
+}
