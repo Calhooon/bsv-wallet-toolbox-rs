@@ -88,9 +88,10 @@ did not answer the locking script asked for of output <outpoint>: it may read an
 older storage wire and need an upgrade`. These are whole answers: one without
 outputs (no such basket, no such tag, a balance or another sum), and a
 locking script of no bytes.
-A store of this crate keeps no copy of a script longer than its `max_output_script`
-(10,000 bytes by default) and answers that output without one, so a page that
-holds such an output, asked for with its scripts, is this error too.
+A store of this crate answers a locking script whole, whatever its length: one
+longer than its `max_output_script` (10,000 bytes by default) is not kept in the
+output's row and is read back from the transaction's bytes. Where those bytes do
+not give it, the answer is the store's own error, which names the output.
 
 ## Method inventory
 
