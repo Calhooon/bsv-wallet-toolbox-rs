@@ -55,7 +55,7 @@ use crate::services::WalletServices;
 use super::kept_script::KeptScripts;
 use super::locked_inputs::locked_verdict_label;
 use super::several::{self, EndedOn};
-use super::storage_sqlx::StorageSqlx;
+use super::storage_sqlx::{commit, StorageSqlx};
 
 /// Transaction statuses a poisoned descendant may be in to be retired.
 /// `completed` refuses the whole retire; creation-time statuses
@@ -936,10 +936,12 @@ impl StorageSqlx {
         // The req, then the transaction: a retire interrupted between the
         // two leaves an `invalid` req on a live row, which review_status's
         // first check fails and its descendants check then retires from.
-        let mut writer = self.writer_conn().await?;
-        let ended = if tx.depth > 0 && several::holds_several_users_on(&mut writer).await? {
+        // One write transaction: whether the store holds several users, what
+        // the other rows of the txid need, and the request's word.
+        let mut db_tx = self.write_tx().await?;
+        let ended = if tx.depth > 0 && several::holds_several_users_on(&mut db_tx).await? {
             let (txid, id) = (&tx.txid, tx.transaction_id);
-            several::end_request_beside_on(&mut writer, txid, id, req_status, on, now).await?
+            several::end_request_beside_on(&mut db_tx, txid, id, req_status, on, now).await?
         } else {
             sqlx::query(
                 "UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? \
@@ -948,11 +950,11 @@ impl StorageSqlx {
             .bind(req_status)
             .bind(now)
             .bind(&tx.txid)
-            .execute(&mut *writer)
+            .execute(&mut *db_tx)
             .await?;
             true
         };
-        drop(writer);
+        commit(db_tx).await?;
         #[cfg(test)]
         if self.take_cut_next_retirement() {
             return Err(crate::error::Error::StoreBusy {

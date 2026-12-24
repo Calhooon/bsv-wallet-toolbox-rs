@@ -283,12 +283,13 @@ impl StorageSqlx {
         }
 
         // 2. Delete proven_tx_reqs for old failed transactions
-        let mut writer = self.writer_conn().await?;
-        let several = super::super::several::holds_several_users_on(&mut writer).await?;
+        // One write transaction: whether the store holds several users, and
+        // the two deletes that go by it.
+        let mut tx = self.write_tx().await?;
+        let several = super::super::several::holds_several_users_on(&mut tx).await?;
         if params.purge_failed {
             let result = if several {
-                super::super::several::purge_failed_requests_of(&mut writer, user_id, cutoff)
-                    .await?
+                super::super::several::purge_failed_requests_of(&mut tx, user_id, cutoff).await?
             } else {
                 sqlx::query(
                     r#"
@@ -298,7 +299,7 @@ impl StorageSqlx {
                 "#,
                 )
                 .bind(cutoff)
-                .execute(&mut *writer)
+                .execute(&mut *tx)
                 .await?
             };
             let rows = result.rows_affected() as u32;
@@ -316,7 +317,7 @@ impl StorageSqlx {
                 sqlx::query("DELETE FROM monitor_events WHERE created_at < ? AND event != ?")
                     .bind(cutoff)
                     .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
-                    .execute(&mut *writer)
+                    .execute(&mut *tx)
                     .await?;
             let rows = result.rows_affected() as u32;
             if rows > 0 {
@@ -324,6 +325,7 @@ impl StorageSqlx {
                 count += rows;
             }
         }
+        commit(tx).await?;
 
         if log.is_empty() {
             log.push_str("Nothing to purge.\n");

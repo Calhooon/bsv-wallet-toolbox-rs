@@ -75,7 +75,7 @@ This module provides a production-ready storage backend for BSV wallet state usi
 
 ## One User or Several
 
-Whether the store holds one user or several is decided in one place, `several::holds_several_users_on(conn)` (`several/mod.rs`), asked on the connection of the write (or the read) that acts on it, and it names one of two paths:
+Whether the store holds one user or several is decided in one place, `several::holds_several_users_on(conn)` (`several/mod.rs`), asked inside the write transaction that acts on it (a read asks on its own connection; witnesses `several_in_the_write_tests.rs`), and it names one of two paths:
 
 - ONE USER: the function's own body, in the files listed above. It is the code of a store nobody shares, and differs from the version before the split at five places alone, each marked `NAMED` in the source: an abort ends the request, and the pass that ages out old actions leaves one that waits to be sent (`abort_action.rs`, #975); a call for a txid the caller holds no transaction of is refused (`process_action.rs`, `refuse_unheld`); a signed transaction's inputs are its action's (`several/signing.rs`, `take_recorded_inputs`, on every store); a second user is refused by type where the first has synced (`several/users.rs`, `Error::SharedStore`). `tests/one_user_signing_tests.rs` holds it to the kept answers of that version.
 - SEVERAL USERS: the function in `several/` that the dispatch line calls. Nothing of it stands in a one-user body but what is `NAMED`. A new rule for users who share a txid goes there.

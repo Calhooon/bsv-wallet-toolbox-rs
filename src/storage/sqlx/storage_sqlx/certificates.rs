@@ -360,9 +360,10 @@ impl StorageSqlx {
         }
 
         let now = Utc::now();
-        let mut writer = self.writer_conn().await?;
+        // One write transaction: whose certificate it is, and the field.
+        let mut tx = self.write_tx().await?;
         super::super::several::refuse_anothers_certificate_on(
-            &mut writer,
+            &mut tx,
             user_id,
             field.certificate_id,
         )
@@ -381,8 +382,9 @@ impl StorageSqlx {
         .bind(&field.master_key)
         .bind(now)
         .bind(now)
-        .execute(&mut *writer)
+        .execute(&mut *tx)
         .await?;
+        commit(tx).await?;
 
         Ok(result.last_insert_rowid())
     }
