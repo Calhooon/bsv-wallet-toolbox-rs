@@ -1,21 +1,29 @@
-//! THE INDEX OF INPUTS IS WHOLE BEFORE THE STORE IS USED.
+//! THE INDEX OF INPUTS IS WHOLE AT EVERY OPENING.
 //!
 //! `tx_inputs` (migration 010) says what each transaction spends, written in
-//! the write that stores its bytes. A version from before 010 wrote none, so
-//! the store's opening (`make_available`, `migrate`) reads into the index the
-//! bytes of every row it holds, once, before any call is served
-//! ([`StorageSqlx::make_index_whole`]). From then on each question of `spends`
-//! is answered from the index alone.
+//! the write that stores its bytes. A version from before 010 writes none, and
+//! may have the store before this one does and again after it. So
+//! `make_available` and `migrate` end with every byte the store holds read into
+//! the index, before any call is served ([`StorageSqlx::make_index_whole`]),
+//! and each question of `spends` is answered from the index alone.
 //!
-//! IN BATCHES, each a write of its own with the writer let go between two, so
-//! another process waits for one batch at the most. A MARK for each table
-//! (`monitor_state`) says the last row read and moves in the batch's write:
-//! an opening that is stopped is gone on with by the next. A last mark says
-//! the index is whole; an opening that finds it reads nothing else and writes
-//! nothing.
+//! WHO WROTE SINCE IS TOLD BY THE STORE. Triggers on the three tables that
+//! hold bytes ([`triggers`]) note the txid of a row whose bytes or txid are
+//! new or changed, in the write that does it and whichever version makes it:
+//! SQLite runs them, not this crate. A door of this version indexes the bytes
+//! and takes the note back in the same write (`recovery_records`), so what an
+//! opening finds noted is another's, and it is read then: one seek where there
+//! is none. No clock is asked. `updated_at` would not do: an older version's
+//! sync stores the stamp another host sent, and in one place adds bytes to a
+//! row and leaves its stamp alone.
 //!
-//! What it cannot see: rows that a version from before 010, which does not
-//! read the writer floor, writes to the store after that.
+//! WHAT WAS THERE BEFORE THE TRIGGERS is read once, from the first row, after
+//! they are made; a store found without them (never opened by this version, or
+//! made again by an older one) starts there. IN BATCHES, each a write of its
+//! own with the writer let go between two, so another process waits for one
+//! batch at the most. A MARK for each table (`monitor_state`) says the last row
+//! read and moves in the batch's write: an opening that is stopped is gone on
+//! with by the next. A last mark says that this reading is over.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -25,6 +33,7 @@ use sqlx::SqliteConnection;
 
 use super::recovery_records::{input_rows, write_inputs_on, InputRow};
 use super::storage_sqlx::StorageSqlx;
+use super::unread_bytes::{read_written_on, WRITTEN};
 use crate::error::Result;
 
 /// The tables that hold a transaction's bytes, each with its row number.
@@ -35,7 +44,7 @@ const HOLDERS: [(&str, &str); 3] = [
     ("proven_tx_reqs", "proven_tx_req_id"),
 ];
 
-/// The `monitor_state` key that says the index is whole.
+/// The `monitor_state` key that says the rows from before the triggers are read.
 const WHOLE: &str = "tx_inputs_whole";
 
 /// The rows of one table one write reads, and the inputs it stops at. A coin's
@@ -49,12 +58,61 @@ const BATCH_INPUTS: usize = 100_000;
 /// `PRAGMA cache_size` takes it).
 const CACHE: i64 = -65_536;
 
+/// The noted transactions one write reads.
+const NOTED: i64 = 1_000;
+
 /// How often a long reading says how far it is.
 const TELL_EVERY: Duration = Duration::from_secs(5);
 
 /// The `monitor_state` key of a table's mark.
 fn mark(table: &str) -> String {
     format!("tx_inputs_read_to:{table}")
+}
+
+/// The triggers that note the txid of bytes written (`unread_bytes::WRITTEN`),
+/// each with its name: for each table that holds them, on a new row and on one
+/// whose bytes or txid change. Bytes a row of `transactions` holds too are that
+/// row's to note.
+fn triggers() -> Vec<(String, String)> {
+    let mut made = Vec::new();
+    for (table, _) in HOLDERS {
+        let held = match table {
+            "transactions" => "",
+            _ => {
+                "AND NOT EXISTS (SELECT 1 FROM transactions t \
+                   WHERE t.txid = NEW.txid AND t.raw_tx = NEW.raw_tx) "
+            }
+        };
+        for (on, event, changed) in [
+            ("new", "INSERT", ""),
+            (
+                "changed",
+                "UPDATE OF raw_tx, txid",
+                "AND (NEW.raw_tx IS NOT OLD.raw_tx OR NEW.txid IS NOT OLD.txid) ",
+            ),
+        ] {
+            let name = format!("tx_inputs_{on}_{table}");
+            let sql = format!(
+                "CREATE TRIGGER {name} AFTER {event} ON {table} \
+                 WHEN length(NEW.raw_tx) > 0 AND length(NEW.txid) > 0 {changed}{held}\
+                 BEGIN INSERT INTO tx_inputs (source_txid, source_vout, txid) \
+                   SELECT '', {WRITTEN}, lower(NEW.txid) WHERE NOT EXISTS \
+                     (SELECT 1 FROM tx_inputs WHERE source_txid = '' \
+                        AND source_vout = {WRITTEN} AND txid = lower(NEW.txid)); END"
+            );
+            made.push((name, sql));
+        }
+    }
+    made
+}
+
+/// Whether the store has every one of [`triggers`] as this version makes it.
+async fn has_triggers(conn: &mut SqliteConnection) -> Result<bool> {
+    let held: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(triggers().iter().all(|trigger| held.contains(trigger)))
 }
 
 /// The next `?1` rows of the table past its mark, in their order: a row's
@@ -87,21 +145,99 @@ async fn set_on(conn: &mut SqliteConnection, key: &str, value: i64) -> Result<()
 }
 
 impl StorageSqlx {
-    /// Reads the bytes of every row the store holds into the index, unless it
-    /// is whole (see the module). Its error is the opening's.
+    /// Reads into the index the bytes of every row the store holds that are
+    /// not in it (see the module). Its error is the opening's.
     pub(crate) async fn make_index_whole(&self) -> Result<()> {
-        let whole: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ?)")
-                .bind(WHOLE)
-                .fetch_one(self.pool())
-                .await?;
-        if whole {
+        let (told, whole, noted) = {
+            let mut reader = self.pool().acquire().await?;
+            let (whole, noted): (bool, bool) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ?), \
+                   EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout = ?)",
+            )
+            .bind(WHOLE)
+            .bind(WRITTEN)
+            .fetch_one(&mut *reader)
+            .await?;
+            (has_triggers(&mut reader).await?, whole, noted)
+        };
+        if told && whole && !noted {
             return Ok(());
         }
-        let was = self.set_cache(CACHE).await?;
-        let read = self.read_all_in().await;
-        self.set_cache(was).await?;
-        read
+        if !told {
+            self.make_triggers().await?;
+        }
+        if !(told && whole) {
+            let was = self.set_cache(CACHE).await?;
+            let read = self.read_all_in().await;
+            self.set_cache(was).await?;
+            read?;
+        }
+        if self.is_read_only().await? {
+            // It opens no coin: it is read as it is, as one above this
+            // version's floor.
+            tracing::warn!("the store is read-only and an earlier version wrote to it: what that spends is not indexed");
+            return Ok(());
+        }
+        self.read_noted_in().await
+    }
+
+    /// Whether the store was opened read-only: a write that writes nothing
+    /// is refused.
+    async fn is_read_only(&self) -> Result<bool> {
+        const SQLITE_READONLY: &str = "8";
+        let mut conn = self.writer_conn().await?;
+        let asked = sqlx::query("DELETE FROM tx_inputs WHERE 0").execute(&mut *conn);
+        match asked.await {
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some(SQLITE_READONLY) => {
+                Ok(true)
+            }
+            asked => Ok(asked.map(|_| false)?),
+        }
+    }
+
+    /// Makes the triggers; what the store holds is read from its first row.
+    async fn make_triggers(&self) -> Result<()> {
+        let mut write = self.write_tx().await?;
+        for (name, sql) in triggers() {
+            for statement in [format!("DROP TRIGGER IF EXISTS {name}"), sql] {
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .execute(&mut *write)
+                    .await?;
+            }
+        }
+        let marks = HOLDERS.map(|(table, _)| mark(table));
+        for key in marks.iter().map(String::as_str).chain([WHOLE]) {
+            sqlx::query("DELETE FROM monitor_state WHERE key = ?")
+                .bind(key)
+                .execute(&mut *write)
+                .await?;
+        }
+        super::storage_sqlx::commit(write).await
+    }
+
+    /// Reads what is noted as written and not read.
+    async fn read_noted_in(&self) -> Result<()> {
+        let mut read = 0;
+        loop {
+            let mut write = self.write_tx().await?;
+            let now = read_written_on(&mut write, NOTED).await?;
+            if now == 0 {
+                // What could not be read is looked for in the bundles.
+                super::unread_bytes::settle_on(&mut write).await?;
+            }
+            super::storage_sqlx::commit(write).await?;
+            if now == 0 {
+                break;
+            }
+            read += now;
+        }
+        if read > 0 {
+            tracing::info!(
+                transactions = read,
+                "transactions an earlier version wrote, or whose bytes could not be read, were looked at"
+            );
+        }
+        Ok(())
     }
 
     /// Sets the writer's page cache; answers what it was.
@@ -140,15 +276,20 @@ impl StorageSqlx {
                 }
             }
         }
-        // Rows another process wrote meanwhile are its own to index, or, by
-        // a version from before 010, past the marks: read here, in the write
-        // that says the index is whole. Then what could not be read is looked
-        // for in the store's other copies.
+        // Rows another process wrote meanwhile are noted by the triggers.
         let mut write = self.write_tx().await?;
-        for (table, id) in HOLDERS {
-            while index_on(&mut write, table, id).await?.is_some() {}
-        }
-        super::unread_bytes::settle_on(&mut write).await?;
+        // An earlier version may have left a coin open that a payment which
+        // stands spends.
+        let named: Vec<i64> = sqlx::query_scalar(
+            "SELECT o.output_id FROM outputs o \
+               CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
+             WHERE o.spendable = 1 AND EXISTS (SELECT 1 FROM tx_inputs i \
+               WHERE i.source_txid = lower(COALESCE(NULLIF(o.txid, ''), m.txid)) \
+                 AND i.source_vout = o.vout AND i.vin IS NOT NULL)",
+        )
+        .fetch_all(&mut *write)
+        .await?;
+        super::stored_spenders::close_if_spent_here(&mut write, &named, None).await?;
         set_on(&mut write, WHOLE, 1).await?;
         super::storage_sqlx::commit(write).await?;
         if read > 0 {
@@ -208,7 +349,8 @@ async fn index_on(
     let inputs: Vec<InputRow> = inputs.into_iter().collect();
     write_inputs_on(conn, &inputs).await?;
     for txid in &unread {
-        super::unread_bytes::note_on(conn, txid).await?;
+        // Another table may hold them whole.
+        super::unread_bytes::note_written_on(conn, txid).await?;
     }
     set_on(conn, &mark(table), to).await?;
     Ok(Some((read, to)))

@@ -18,6 +18,9 @@
 //!    release would have opened it. The unfail task asks the services for the
 //!    bytes (`storage_sqlx/unreadable.rs`); nothing ends the payment for them.
 //!
+//! BYTES NOBODY READ YET ([`WRITTEN`]) are noted in the same place, by the
+//! store itself, for the versions that write no index (`whole_index`).
+//!
 //! A row with no bytes at all is none of these: an action not signed, or one
 //! whose bytes a purge left to its proof.
 
@@ -35,17 +38,24 @@ use super::stored_spenders::close_released_on;
 use crate::error::Result;
 
 /// `tx_inputs.source_txid` of a note. Its `source_vout`: 0 until the bundles
-/// were looked through, then 1.
+/// were looked through, then 1; or [`WRITTEN`].
 const NO_SOURCE: &str = "";
 
+/// `tx_inputs.source_vout` of the note that bytes of the txid were written and
+/// not looked at, which only an opening reads ([`read_written_on`]): it is
+/// made by the store's triggers in the write that stores them, taken back in
+/// the same write by one that indexes them ([`was_read_on`]).
+pub(crate) const WRITTEN: i64 = 2;
+
 /// Whether the store holds a note: one seek of the index's key.
-pub(crate) const ANY_NOTE: &str = "SELECT EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '')";
+pub(crate) const ANY_NOTE: &str =
+    "SELECT EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '' AND source_vout < 2)";
 
 /// The noted payments of the user `o.user_id` that stand, but the maker of the
 /// output `o`: the rest of a query, over the row `noted`.
 const BESIDE: &str = "FROM tx_inputs noted CROSS JOIN transactions u \
       ON u.txid IN (noted.txid, upper(noted.txid)) \
-    WHERE noted.source_txid = '' AND +u.user_id = o.user_id AND u.status <> 'failed' \
+    WHERE noted.source_txid = '' AND noted.source_vout < 2 AND +u.user_id = o.user_id AND u.status <> 'failed' \
       AND u.transaction_id <> o.transaction_id";
 
 /// The most unreadable payments a request's note names.
@@ -53,6 +63,7 @@ const NAMED: usize = 8;
 
 /// Notes that the bytes held of `txid` (lower case) could not be read, once.
 pub(crate) async fn note_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    was_read_on(conn, txid).await?;
     sqlx::query(
         "INSERT INTO tx_inputs (source_txid, source_vout, txid) SELECT ?1, 0, ?2 \
          WHERE NOT EXISTS (SELECT 1 FROM tx_inputs \
@@ -65,11 +76,74 @@ pub(crate) async fn note_on(conn: &mut SqliteConnection, txid: &str) -> Result<(
     Ok(())
 }
 
+/// Notes that the bytes held of `txid` (lower case) are to be looked at
+/// ([`read_written_on`]), as the triggers do.
+pub(crate) async fn note_written_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO tx_inputs (source_txid, source_vout, txid) VALUES (?, ?, ?)",
+    )
+    .bind(NO_SOURCE)
+    .bind(WRITTEN)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The bytes written of `txid` (lower case) were looked at.
+pub(crate) async fn was_read_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    sqlx::query("DELETE FROM tx_inputs WHERE source_txid = ? AND source_vout = ? AND txid = ?")
+        .bind(NO_SOURCE)
+        .bind(WRITTEN)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Reads at most `most` of the transactions whose bytes were written and not
+/// looked at, whatever their word, each from any copy that hashes to its txid;
+/// how many there were. What none does is noted, and what no row holds the
+/// bytes of any more is none.
+pub(crate) async fn read_written_on(conn: &mut SqliteConnection, most: i64) -> Result<usize> {
+    let written: Vec<String> = sqlx::query_scalar(
+        "SELECT txid FROM tx_inputs WHERE source_txid = ? AND source_vout = ? LIMIT ?",
+    )
+    .bind(NO_SOURCE)
+    .bind(WRITTEN)
+    .bind(most)
+    .fetch_all(&mut *conn)
+    .await?;
+    for txid in &written {
+        if let Some(tx) = held_transaction_on(conn, txid).await? {
+            read_on(conn, txid, tx).await?;
+            continue;
+        }
+        let any: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM transactions \
+                            WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0) \
+                 OR EXISTS (SELECT 1 FROM proven_txs \
+                            WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0) \
+                 OR EXISTS (SELECT 1 FROM proven_tx_reqs \
+                            WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0)",
+        )
+        .bind(txid)
+        .fetch_one(&mut *conn)
+        .await?;
+        match any {
+            true => note_on(conn, txid).await?,
+            false => was_read_on(conn, txid).await?,
+        }
+    }
+    Ok(written.len())
+}
+
 /// Reads each noted payment that stands from another copy, where the store
 /// holds one; answers the txids of those it could not.
 pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>> {
     let noted: Vec<(String, bool)> = sqlx::query_as(
-        "SELECT i.txid, MAX(i.source_vout) FROM tx_inputs i WHERE i.source_txid = ?1 \
+        "SELECT i.txid, MAX(i.source_vout) FROM tx_inputs i \
+           WHERE i.source_txid = ?1 AND i.source_vout < 2 \
            AND EXISTS (SELECT 1 FROM transactions t \
                        WHERE t.txid IN (i.txid, upper(i.txid)) AND t.status <> 'failed') \
          GROUP BY i.txid",
@@ -85,6 +159,7 @@ pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>
         }
         if let Some(tx) = copy {
             read_on(conn, &txid, tx).await?;
+            tracing::info!(txid = %txid, "the bytes of a payment that could not be read are found");
             continue;
         }
         if !looked {
@@ -102,7 +177,7 @@ pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>
     Ok(unread)
 }
 
-/// THE BYTES OF A NOTED PAYMENT ARE FOUND: `tx`, which hashes to `txid`. Every
+/// THE BYTES OF A NOTED TRANSACTION ARE HELD: `tx`, which hashes to `txid`. Every
 /// row that held others holds them, what they spend is indexed and is spent
 /// from here on, and what was held for the payment opens.
 pub(crate) async fn read_on(
@@ -139,7 +214,6 @@ pub(crate) async fn read_on(
     for (user_id, id, txid, status) in rows {
         record_brought_on(conn, user_id, vec![(id, txid, status)], now).await?;
     }
-    tracing::info!(txid = %txid, "the bytes of a payment that could not be read are found");
     end_holds_on(conn).await
 }
 

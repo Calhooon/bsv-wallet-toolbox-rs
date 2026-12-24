@@ -31,7 +31,9 @@
 -- with no bytes yet has no row: its coins are outputs.spent_by, and nothing is
 -- guessed. A NULL vin is a transaction somebody NAMED as the coin's spender
 -- and whose bytes are not held: a coin holds as many of those as were named,
--- and none is a "yes".
+-- and none is a "yes". A row with an empty source_txid is a note that the
+-- bytes of the txid could not be read, or are not read yet (unread_bytes.rs,
+-- whole_index.rs).
 --
 -- spenders: a transaction that is not the wallet's own and spends one of its
 -- coins, or is said to. raw_tx is NULL where its bytes are not held here.

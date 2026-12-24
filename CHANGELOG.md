@@ -150,8 +150,15 @@
     took under half a second, 100,000 took 4 to 5 seconds, and 1,000,000 took
     3.5 to 4 minutes, its file growing from 4.5 to 6.1 GB. It logs how far it is every 5
     seconds, writes in batches, and goes on from the last one if it is
-    stopped. Every later start reads one row to learn it is done. A host
-    with a start deadline should allow for it.
+    stopped. A host with a start deadline should allow for it.
+  - An older version may write to the store after this one, and this one open
+    it again: every opening indexes what was written without the index, before
+    it serves a call. The store tells it, by triggers on `transactions`,
+    `proven_txs` and `proven_tx_reqs` that run whichever version writes; a
+    start with nothing new pays one seek. Two versions at work on one store at
+    the same time stay unsupported: what the older one writes is indexed at
+    this one's next opening. A coin found open that a payment which stands
+    spends is closed by the opening.
   - A coin that arrives after the payment that spends it, by
     `internalizeAction` or a sync, is stored closed, held by that payment.
     It was listed, and `createAction` took it.
@@ -210,9 +217,7 @@
   - A retired chain ends the transactions built on it that were not signed or
     not sent yet too, and gives a coin back only in the write that ends the
     transaction it was held for.
-  - Limits. A transaction that a version older than migration 010 writes to
-    the store after this one opened it is not in the index: run one version
-    on a store. The coins an unsigned action names from outside the wallet do
+  - Limits. The coins an unsigned action names from outside the wallet do
     not travel by a sync; the store that signs it closes them then. A pair of
     payments over one coin made before this version is not known until one
     of the two changes status. What is withheld is change:

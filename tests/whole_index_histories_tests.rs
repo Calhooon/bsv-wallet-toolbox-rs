@@ -55,11 +55,16 @@ async fn not_indexed(store: &StorageSqlx) -> (Vec<String>, usize) {
     .into_iter()
     .collect();
     let noted: Vec<String> =
-        sqlx::query_scalar("SELECT txid FROM tx_inputs WHERE source_txid = ''")
+        sqlx::query_scalar("SELECT txid FROM tx_inputs WHERE source_txid = '' AND source_vout < 2")
             .fetch_all(store.pool())
             .await
             .unwrap();
-    let (mut missing, mut asked) = (Vec::new(), 0);
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT 'written and not indexed: ' || txid FROM tx_inputs WHERE source_vout = 2 AND source_txid = ''")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    let (mut missing, mut asked) = (left, 0);
     for (txid, raw) in held {
         asked += 1;
         // Bytes a provider answered that are not the transaction's are noted.
