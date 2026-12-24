@@ -183,7 +183,7 @@ async fn abort_pending(
     check_outputs_not_spent(&mut db_tx, tx.transaction_id).await?;
 
     // Step 4: Release locked outputs (make them spendable again)
-    release_locked_outputs(&mut db_tx, spends, tx.transaction_id).await?;
+    release_locked_outputs(&mut db_tx, spends, line, tx.transaction_id).await?;
 
     // Step 5: Update transaction status to 'failed'
     update_transaction_status_to_failed(&mut db_tx, spends, line, tx.transaction_id).await?;
@@ -276,7 +276,7 @@ async fn abort_broadcast(
     let now = Utc::now();
 
     // Its inputs come back: the caller vouches the transaction never mines.
-    release_locked_outputs(&mut db_tx, spends, tx.transaction_id).await?;
+    release_locked_outputs(&mut db_tx, spends, line, tx.transaction_id).await?;
 
     // Its own outputs never fund anything again; the ones it closes are
     // named on the abort's mark, which a later take reads
@@ -781,6 +781,7 @@ async fn check_outputs_not_spent(conn: &mut SqliteConnection, transaction_id: i6
 async fn release_locked_outputs(
     conn: &mut SqliteConnection,
     spends: &Spends,
+    line: &Line,
     transaction_id: i64,
 ) -> Result<()> {
     let now = Utc::now();
@@ -800,7 +801,8 @@ async fn release_locked_outputs(
     .bind(transaction_id)
     .fetch_all(&mut *conn)
     .await?;
-    super::stored_spenders::close_spent_on(conn, spends, &released, Some(transaction_id)).await?;
+    super::stored_spenders::close_or_hold_on(conn, spends, &released, Some(transaction_id), line)
+        .await?;
 
     Ok(())
 }

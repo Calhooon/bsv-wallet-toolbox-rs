@@ -60,8 +60,8 @@ pub(crate) async fn run(pool: &Pool<Sqlite>) -> Result<()> {
 /// Inputs one statement of [`record_inputs_on`] writes.
 const INPUTS_A_STATEMENT: usize = 200;
 
-/// Record what `txid` spends, read from `raw_tx`; nothing where the bytes are
-/// not that transaction's. A row somebody's word made (no `vin`) gets its place.
+/// Record what `txid` spends, read from `raw_tx`; that they could not be
+/// read, where the bytes are not that transaction's (`unread_bytes`). A row somebody's word made (no `vin`) gets its place.
 ///
 /// WHOLE OR NOT AT ALL. It is called in the write that stores the bytes, and
 /// its error ends that write: a part of the inputs is never committed, and nor
@@ -71,16 +71,20 @@ pub(crate) async fn record_inputs_on(
     txid: &str,
     raw_tx: &[u8],
 ) -> Result<()> {
-    let Some(tx) = super::abort_recovery::transaction_of(txid, raw_tx) else {
-        return Ok(());
-    };
-    let txid = txid.to_ascii_lowercase();
-    let inputs = super::competitor_proof::inputs_of(&tx);
-    // An input that names no source is none this can record, and the rest
-    // would read as the whole.
-    if inputs.len() != tx.inputs().len() {
+    if raw_tx.is_empty() || txid.is_empty() {
         return Ok(());
     }
+    let read = super::abort_recovery::transaction_of(txid, raw_tx);
+    let txid = txid.to_ascii_lowercase();
+    // An input that names no source is none this can record, and the rest
+    // would read as the whole.
+    let inputs = read.and_then(|tx| {
+        let inputs = super::competitor_proof::inputs_of(&tx);
+        (inputs.len() == tx.inputs().len()).then_some(inputs)
+    });
+    let Some(inputs) = inputs else {
+        return super::unread_bytes::note_on(conn, &txid).await;
+    };
     for (chunk, rows) in inputs.chunks(INPUTS_A_STATEMENT).enumerate() {
         let mut insert = sqlx::QueryBuilder::<Sqlite>::new(
             "INSERT INTO tx_inputs (source_txid, source_vout, txid, vin) ",

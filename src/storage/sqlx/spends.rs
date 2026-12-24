@@ -87,6 +87,10 @@ struct Held {
 /// holds a record of a coin two transactions want (`contested_change`).
 const RECORDS: i64 = HOLDERS.len() as i64;
 
+/// The `holder` of the one row that is there where the index holds a note of
+/// bytes that could not be read (`unread_bytes`).
+const NOTES: i64 = RECORDS + 1;
+
 impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Held {
     fn from_row(row: &sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
         Ok(Self {
@@ -172,6 +176,9 @@ pub(crate) struct Spends {
     past: HashMap<String, BTreeSet<(u32, String)>>,
     /// Whether the store may hold a record of `contested_change`.
     pub recorded: bool,
+    /// The txids of the payments that stand and whose bytes could not be
+    /// read, for a write that opens a coin (`unread_bytes`).
+    pub unread: Vec<String>,
 }
 
 /// A transaction of a [`Line`].
@@ -414,50 +421,55 @@ impl Spends {
     /// parsed, and a few more are read into the index first.
     pub async fn on_write(conn: &mut SqliteConnection) -> Result<Self> {
         let sql = format!(
-            "{} UNION ALL SELECT {RECORDS}, 0, NULL, NULL WHERE {}",
+            "{} UNION ALL SELECT {RECORDS}, 0, NULL, NULL WHERE {} \
+             UNION ALL SELECT {NOTES}, 0, NULL, NULL WHERE {}",
             past_the_marks_sql(),
-            super::contested_change::ANY_RECORD
+            super::contested_change::ANY_RECORD,
+            super::unread_bytes::ANY_NOTE,
         );
         let mut rows: Vec<Held> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(FEW + 1)
             .fetch_all(&mut *conn)
             .await?;
-        let recorded = rows.pop_if(|last| last.holder == RECORDS).is_some();
-        if rows.is_empty() {
-            return Ok(Self {
-                recorded,
-                ..Self::default()
-            });
-        }
-        if (0..HOLDERS.len() as i64)
-            .any(|at| rows.iter().filter(|r| r.holder == at).count() as i64 > FEW)
-        {
-            return Self::on_read(conn).await;
-        }
         let mut spends = Self {
-            recorded,
+            recorded: rows.iter().any(|row| row.holder == RECORDS),
             ..Self::default()
         };
-        if rows.len() > HANDFUL {
+        let mut noted = rows.iter().any(|row| row.holder == NOTES);
+        rows.retain(|row| row.holder < RECORDS);
+        let many =
+            (0..RECORDS).any(|at| rows.iter().filter(|r| r.holder == at).count() as i64 > FEW);
+        if many {
+            spends = Self::on_read(conn).await?;
+            for txid in &spends.unread {
+                super::unread_bytes::note_on(conn, txid).await?;
+            }
+            noted |= !spends.unread.is_empty();
+        } else if rows.len() > HANDFUL || !rows.iter().all(|row| spends.pass(row)) {
+            spends.past.clear();
             read_in(conn, &rows).await?;
-        } else {
-            rows.iter().for_each(|row| spends.pass(row));
+            noted = true;
+        }
+        if noted {
+            spends.unread = super::unread_bytes::settle_on(conn).await?;
         }
         Ok(spends)
     }
 
-    /// Takes in what the bytes of `row`, one past the marks, spend.
-    fn pass(&mut self, row: &Held) {
+    /// Takes in what the bytes of `row`, one past the marks, spend; `false`
+    /// where it holds some and they cannot be read.
+    fn pass(&mut self, row: &Held) -> bool {
         let Some((txid, raw)) = row.bytes() else {
-            return;
+            return true;
         };
         let Some(tx) = super::abort_recovery::transaction_of(txid, raw) else {
-            return;
+            return false;
         };
         for (source, vout) in super::competitor_proof::inputs_of(&tx) {
             let at = self.past.entry(source).or_default();
             at.insert((vout, txid.to_ascii_lowercase()));
         }
+        true
     }
 
     /// For a question asked on a reader: every row past the marks is parsed.
@@ -471,7 +483,11 @@ impl Spends {
             ..Self::default()
         };
         while let Some(row) = rows.try_next().await? {
-            spends.pass(&row);
+            if !spends.pass(&row) {
+                spends
+                    .unread
+                    .extend(row.txid.map(|t| t.to_ascii_lowercase()));
+            }
         }
         Ok(spends)
     }

@@ -100,7 +100,7 @@ async fn write_as_before(s: &StorageSqlx, user: i64, rows: &[Before<'_>]) -> Vec
 }
 
 async fn indexed(s: &StorageSqlx) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM tx_inputs")
+    sqlx::query_scalar("SELECT COUNT(*) FROM tx_inputs WHERE source_txid <> ''")
         .fetch_one(s.pool())
         .await
         .unwrap()

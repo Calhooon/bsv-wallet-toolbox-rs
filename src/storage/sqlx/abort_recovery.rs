@@ -279,11 +279,25 @@ pub(crate) async fn open_own_outputs(
     .execute(&mut *conn)
     .await?;
     // Nothing by its row; a transaction that stands may spend it by its bytes.
-    let spent = super::stored_spenders::close_if_spent_here(conn, &closed, None).await?;
+    let spent = shut_again_on(conn, &closed).await?;
     Ok(closed
         .into_iter()
         .filter(|id| !spent.contains(id))
         .collect())
+}
+
+/// Those of `opened`, outputs of a payment that came back, that a transaction
+/// that stands spends or may spend: closed again.
+async fn shut_again_on(
+    conn: &mut SqliteConnection,
+    opened: &[i64],
+) -> Result<std::collections::HashSet<i64>> {
+    if opened.is_empty() {
+        return Ok(Default::default());
+    }
+    let spends = super::spends::Spends::on_write(conn).await?;
+    super::stored_spenders::close_or_hold_on(conn, &spends, opened, None, &Default::default())
+        .await
 }
 
 /// The notes on a request's history that record bytes handed to an
@@ -465,7 +479,7 @@ async fn release_given_up_spends_on(
         .await?;
         released.push(output_id);
     }
-    let spent = super::stored_spenders::close_if_spent_here(conn, &released, None).await?;
+    let spent = shut_again_on(conn, &released).await?;
     released.retain(|id| !spent.contains(id));
     Ok(released)
 }

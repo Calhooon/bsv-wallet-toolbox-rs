@@ -145,6 +145,118 @@ async fn a_coin_a_sync_brings_beside_its_spender_is_not_offered() {
     }
 }
 
+// ---- 2. a standing payment whose bytes cannot be read
+
+/// X stands and spends the coin, whose row names Y, kept after X was given
+/// up. X's bytes read as nothing, in every place that holds them; the store
+/// is one no index was made of.
+async fn beside_an_unreadable() -> (StorageSqlx, W, String, [String; 2], Vec<u8>) {
+    let (store, w, funds) = funded(1).await;
+    let x = pay(&w, 1000).await;
+    abort(&w, &x).await;
+    let y = pay(&w, 3000).await;
+    seen(&store, &x).await;
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
+        .bind(&x)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    for statement in [
+        "UPDATE transactions SET raw_tx = x'010203' WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET raw_tx = x'010203' WHERE txid = ?",
+        "DELETE FROM tx_inputs WHERE ? <> ''",
+        "DELETE FROM monitor_state WHERE key LIKE 'tx_inputs_read_to:%' AND ? <> ''",
+    ] {
+        sql(&store, statement, &x).await;
+    }
+    (store, w, funds[0].clone(), [x, y], raw)
+}
+
+/// The passes that ask a provider of a closed coin, all due.
+async fn ask(store: &StorageSqlx) {
+    for _ in 0..2 {
+        sqlx::query("UPDATE locked_input_checks SET next_check_at = '2000-01-01T00:00:00+00:00'")
+            .execute(store.writer())
+            .await
+            .unwrap();
+        MonitorStorage::un_fail(store).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_coin_beside_an_unreadable_payment_is_asked_of_before_it_opens() {
+    for caught_up in [false, true] {
+        let (store, w, fund, [x, y], _) = beside_an_unreadable().await;
+        if caught_up {
+            store.synchronize_transaction_statuses().await.unwrap();
+        }
+        abort(&w, &y).await;
+        let held = (false, Some(y.clone()));
+        assert_eq!(coin(&store, &fund).await, held, "caught up: {caught_up}");
+        assert!(!offered(&store, &w, &fund).await);
+        let history: String =
+            sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+                .bind(&y)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(history.contains("heldBesideUnreadable") && history.contains(&x));
+        // The review's: a provider that answers it unspent opens it.
+        ask(&store).await;
+        assert_eq!(coin(&store, &fund).await, (true, None));
+    }
+}
+
+/// It holds no more than what an abort would have opened, and nothing once
+/// the unreadable payment itself has ended.
+#[tokio::test]
+async fn an_unreadable_payment_holds_nothing_else() {
+    let root = PrivateKey::random();
+    let (store, w) = open(&root, "1").await;
+    fund(&root, &w, SUFFIXES[0]).await;
+    let x = pay(&w, 1000).await;
+    for table in ["transactions", "proven_tx_reqs"] {
+        let bad = format!("UPDATE {table} SET raw_tx = x'010203' WHERE txid = ?");
+        sqlx::query(sqlx::AssertSqlSafe(bad))
+            .bind(&x)
+            .execute(store.writer())
+            .await
+            .unwrap();
+    }
+    let other = fund(&root, &w, SUFFIXES[1]).await;
+    assert!(listed(&w).await.contains(&other));
+    abort(&w, &x).await;
+    let z = pay(&w, 12_000).await;
+    abort(&w, &z).await;
+    assert_eq!(coin(&store, &other).await, (true, None));
+}
+
+#[tokio::test]
+async fn a_payment_whose_bytes_a_bundle_carries_is_read_from_it() {
+    for caught_up in [false, true] {
+        let (store, w, fund, [x, y], raw) = beside_an_unreadable().await;
+        let mut bundle = Beef::new();
+        bundle.merge_raw_tx(raw.clone(), None);
+        sqlx::query("UPDATE transactions SET input_beef = ? WHERE txid = ?")
+            .bind(bundle.to_binary().unwrap())
+            .bind(&x)
+            .execute(store.writer())
+            .await
+            .unwrap();
+        if caught_up {
+            store.synchronize_transaction_statuses().await.unwrap();
+        }
+        abort(&w, &y).await;
+        assert_eq!(coin(&store, &fund).await, (false, Some(x.clone())));
+        let read: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
+            .bind(&x)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(read, raw, "the row holds its own bytes again");
+    }
+}
+
 // ---- 6. the bytes a proof's row alone holds
 
 /// The proof of X is taken away while the index has not reached its row, and

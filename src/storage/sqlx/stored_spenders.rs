@@ -68,7 +68,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use sqlx::{Row, SqliteConnection};
 
 use super::contested_change::{shown_mined_on, unsigned_holders_on};
-use super::spends::{Outpoint, Spends};
+use super::spends::{Line, Outpoint, Spends};
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
 
@@ -326,6 +326,28 @@ pub(crate) async fn close_spent_on(
         }
     }
     Ok(closed)
+}
+
+/// [`close_spent_on`] for a release: an output still open beside a payment
+/// whose bytes could not be read is held for the review
+/// (`unread_bytes::hold_beside_on`), but for one of `ending`, what is built on
+/// `ended` and ends with it. Returns the outputs not open.
+pub(crate) async fn close_or_hold_on(
+    conn: &mut SqliteConnection,
+    spends: &Spends,
+    outputs: &[i64],
+    ended: Option<i64>,
+    ending: &Line,
+) -> Result<HashSet<i64>> {
+    let mut shut = close_spent_on(conn, spends, outputs, ended).await?;
+    let ends = |txid: &str| {
+        let mut members = ending.members.values().filter_map(|m| m.txid.as_deref());
+        members.any(|member| member.eq_ignore_ascii_case(txid))
+    };
+    let mut beside = spends.unread.clone();
+    beside.retain(|txid| !ends(txid));
+    shut.extend(super::unread_bytes::hold_beside_on(conn, &beside, outputs, ended).await?);
+    Ok(shut)
 }
 
 /// A closed output a pass would open: its row, its outpoint, and the spender
