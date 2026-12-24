@@ -34,7 +34,7 @@ use crate::services::{
         BlockHeader, BoundSpender, BsvExchangeRate, FiatCurrency, FiatExchangeRates, GetBeefResult,
         GetMerklePathResult, GetRawTxResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
         GetUtxoStatusResult, NLockTimeInput, PostBeefResult, ServicesCallHistory, TxStatusDetail,
-        UnspentPages, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices,
+        UnspentPages, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices, TX_STATUS_ORPHAN,
     },
     ServicesOptions,
 };
@@ -328,17 +328,10 @@ trait UtxoStatusService {
 
 #[async_trait]
 trait StatusForTxidsService {
+    /// `unknown` is a provider's clean answer that it does not know the
+    /// transaction. A txid it could not look at, or whose answer is not one
+    /// about it, is left out.
     async fn get_status_for_txids(&self, txids: &[String]) -> Result<GetStatusForTxidsResult>;
-
-    /// Whether this provider indexes the chain (WhatsOnChain, Bitails) or
-    /// answers for its own inbox (Arcade). Only a chain index's `unknown`
-    /// is an absence vote (two of them make the absence); a broadcaster's
-    /// `known` is its word that it holds the transaction, and stands unless
-    /// a chain index places it or two chain indexes say `unknown` (see
-    /// [`merge_status_results`]).
-    fn is_chain_index(&self) -> bool {
-        true
-    }
 }
 
 #[cfg(feature = "break-glass-script-history")]
@@ -430,14 +423,6 @@ impl UtxoStatusService for BananaBlocks {
 impl StatusForTxidsService for BananaBlocks {
     async fn get_status_for_txids(&self, txids: &[String]) -> Result<GetStatusForTxidsResult> {
         self.get_status_for_txids(txids).await
-    }
-
-    /// BananaBlocks' index lags the mempool (on the 2026-10-22 probe a
-    /// transaction WhatsOnChain held in its mempool was a 404 here), so its
-    /// `unknown` is a gap and its `known` a word, as a broadcaster's; its
-    /// `mined` stands as every provider's does.
-    fn is_chain_index(&self) -> bool {
-        false
     }
 }
 
@@ -534,17 +519,12 @@ impl StatusForTxidsService for Bitails {
 
 #[async_trait]
 impl StatusForTxidsService for Arcade {
+    /// A transaction Arcade holds with no network word is left out: that is
+    /// no word that it is absent, and none that the network holds it.
     async fn get_status_for_txids(&self, txids: &[String]) -> Result<GetStatusForTxidsResult> {
-        self.get_status_for_txids(txids).await
-    }
-
-    /// Arcade answers for the transactions it was handed, from its own
-    /// status store: a broadcaster, not a chain index. On 2026-09-02 (beta)
-    /// it kept answering `ACCEPTED_BY_NETWORK` for three transactions the
-    /// chain had mined two days earlier, and `SEEN_MULTIPLE_NODES` for
-    /// phantoms the chain index never saw.
-    fn is_chain_index(&self) -> bool {
-        false
+        let (mut answer, undecided) = self.status_words(txids).await;
+        answer.results.retain(|d| !undecided.contains(&d.txid));
+        Ok(answer)
     }
 }
 
@@ -564,58 +544,62 @@ impl ScriptHashHistoryService for Bitails {
     }
 }
 
-/// Merge a later provider's answers into `into`.
+/// The status ladder's answer so far, one word a txid: `mined` stands
+/// against every other, `known` against `unknown`. A word replaces a weaker
+/// one only, so the answer does not depend on the order the providers were
+/// asked in.
 ///
-/// `mined` is the only final answer: a slot at `mined` (with the proof it
-/// carried) is never touched, and an incoming `mined` always takes the
-/// slot. Below that, the chain index decides. `decided` holds the txids a
-/// chain index has answered (any status) so far:
-///
-/// * a chain index's `known` takes any non-mined slot, and its `unknown`
-///   takes only a slot no chain index has decided yet and no provider holds
-///   as `known`: one chain index's "absent" never stands against a
-///   provider that holds the transaction, in either order;
-/// * a broadcaster's (or BananaBlocks') `known` fills a slot no chain index
-///   has decided (a gap) and takes a slot at `unknown`, but never overrides
-///   a chain index's `known`; its `unknown` never replaces anything (its
-///   inbox is not the chain);
-/// * a txid the earlier answer left out (a provider that stopped early)
-///   takes the later provider's answer as it is.
-///
-/// So any provider's `known` beats one chain index's `unknown`, and the
-/// merged status does not depend on the order the providers were asked.
-/// The absence that stands is decided after the merge, in
-/// `get_status_for_txids`: [`UTXO_NEGATIVE_PROVIDERS`] chain indexes each
-/// answering `unknown` make a non-mined txid `unknown`, even against a
-/// broadcaster's `known` (the 2026-09-02 phantoms: Arcade
-/// `SEEN_MULTIPLE_NODES` for hours, WhatsOnChain 404); any other `unknown`
-/// is a gap ("could not look").
-fn merge_status_results(
-    into: &mut GetStatusForTxidsResult,
-    from: GetStatusForTxidsResult,
-    from_is_chain_index: bool,
-    decided: &mut HashSet<String>,
-) {
-    for detail in from.results {
-        let already_decided = decided.contains(&detail.txid);
-        if from_is_chain_index {
-            decided.insert(detail.txid.clone());
+/// `unknown` is counted by provider: it is the ladder's answer only where
+/// every provider gave it ([`Self::settle`]).
+#[derive(Default)]
+struct StatusWords {
+    at: HashMap<String, (TxStatusDetail, usize)>,
+}
+
+impl StatusWords {
+    fn rank(status: &str) -> u8 {
+        match status {
+            "mined" => 3,
+            "known" => 2,
+            TX_STATUS_ORPHAN => 1,
+            _ => 0,
         }
-        let Some(slot) = into.results.iter_mut().find(|d| d.txid == detail.txid) else {
-            into.results.push(detail);
-            continue;
-        };
-        if slot.status == "mined" {
-            continue;
+    }
+
+    fn of(&self, txid: &str) -> Option<&str> {
+        self.at.get(txid).map(|(d, _)| d.status.as_str())
+    }
+
+    /// Take one provider's answer in.
+    fn hear(&mut self, answer: Vec<TxStatusDetail>) {
+        let mut counted = HashSet::new();
+        for detail in answer {
+            let not_on_network = matches!(detail.status.as_str(), "unknown" | TX_STATUS_ORPHAN)
+                && counted.insert(detail.txid.clone());
+            let (held, answers) = self
+                .at
+                .entry(detail.txid.clone())
+                .or_insert_with(|| (detail.clone(), 0));
+            *answers += usize::from(not_on_network);
+            if Self::rank(&detail.status) > Self::rank(&held.status) {
+                *held = detail;
+            }
         }
-        let take = match detail.status.as_str() {
-            "mined" => true,
-            "known" => from_is_chain_index || !already_decided || slot.status == "unknown",
-            _ => from_is_chain_index && !already_decided && slot.status != "known",
-        };
-        if take {
-            *slot = detail;
-        }
+    }
+
+    /// The words that stand, in the order asked: a `mined` or a `known`, and
+    /// where all `providers` answered that the network does not hold it, an
+    /// orphan's word before an `unknown`. Any other txid is left out:
+    /// somebody could not look.
+    fn settle(mut self, txids: &[String], providers: usize) -> Vec<TxStatusDetail> {
+        txids
+            .iter()
+            .filter_map(|txid| self.at.remove(txid))
+            .filter(|(d, answers)| {
+                matches!(d.status.as_str(), "mined" | "known") || *answers == providers
+            })
+            .map(|(d, _)| d)
+            .collect()
     }
 }
 
@@ -2706,50 +2690,30 @@ impl WalletServices for Services {
             return Err(Error::NoServicesAvailable);
         }
 
+        let providers = all_services.len();
         let mut last_error = None;
-        let mut answer: Option<GetStatusForTxidsResult> = None;
-        // The txids a chain index has answered so far (see
-        // `merge_status_results`).
-        let mut decided: HashSet<String> = HashSet::new();
-        // Per txid, how many chain indexes answered `unknown`: the absence
-        // stands only on [`UTXO_NEGATIVE_PROVIDERS`] of them.
-        let mut absent_by: HashMap<String, usize> = HashMap::new();
+        let mut answered_first: Option<String> = None;
+        let mut words = StatusWords::default();
 
         for (_service_name, provider_name, service) in all_services {
-            // The first provider is asked about everything. Every provider
-            // after it is asked ONLY about the txids no earlier provider
-            // placed as MINED, and its answers are merged under the rule of
-            // `merge_status_results`.
-            //
-            // `unknown` is a gap, not a verdict: Arcade knows the
+            // The first provider is asked about everything, every later one
+            // about the txids no earlier one placed as MINED. Only `mined`
+            // ends the question. `unknown` does not: Arcade knows the
             // transactions it was handed and answers "unknown" for anything
-            // broadcast before it was wired up; left as-is, that would
-            // retire a transaction the chain has long since mined.
+            // broadcast before it was wired up. Nor does `known`: Arcade
+            // kept answering for transactions the chain had mined two days
+            // earlier (the soak wallet, 2026-09-02..04), and a `known` that
+            // ended the question left them unproven.
             //
-            // `known` from a broadcaster is not a verdict either: it is the
-            // broadcaster's word that it holds the transaction. Arcade kept
-            // answering `ACCEPTED_BY_NETWORK` for three transactions the
-            // chain had mined two days earlier (the soak wallet,
-            // 2026-09-02..04), and `SEEN_MULTIPLE_NODES` for phantoms the
-            // chain index never saw. A `known` that stopped the fan-out here
-            // left the mined ones unproven forever (no chain index was ever
-            // asked, so no proof was ever fetched) and let the phantoms pass
-            // the reconciler's alive check every pass. Only `mined` ends the
-            // question; the chain indexes answer the rest, and two of their
-            // `unknown`s make the absence (see `merge_status_results`).
-            let pending: Vec<String> = match &answer {
-                None => txids.to_vec(),
-                Some(previous) => txids
-                    .iter()
-                    .filter(|txid| {
-                        !previous
-                            .results
-                            .iter()
-                            .any(|d| &d.txid == *txid && d.status == "mined")
-                    })
-                    .cloned()
-                    .collect(),
-            };
+            // The txids nobody has placed yet go first: a provider that
+            // stops early (a rate limit) has then looked at the ones whose
+            // answer turns on it.
+            let mut pending: Vec<String> = txids
+                .iter()
+                .filter(|t| words.of(t) != Some("mined"))
+                .cloned()
+                .collect();
+            pending.sort_by_key(|t| words.of(t) == Some("known"));
             if pending.is_empty() {
                 break;
             }
@@ -2760,56 +2724,23 @@ impl WalletServices for Services {
                     call.mark_success(None);
                     lock_write(&self.get_status_for_txids_services)?
                         .add_call_success(&provider_name, call);
-                    let chain_index = service.is_chain_index();
                     tracing::debug!(
                         provider = %provider_name,
-                        chain_index,
                         asked = pending.len(),
+                        answered = result.results.len(),
                         placed = result
                             .results
                             .iter()
                             .filter(|d| d.status != "unknown")
                             .count(),
+                        error = ?result.error,
                         "get_status_for_txids: provider answered"
                     );
-                    if chain_index {
-                        for d in result.results.iter().filter(|d| d.status == "unknown") {
-                            *absent_by.entry(d.txid.clone()).or_default() += 1;
-                        }
+                    if result.error.is_some() {
+                        last_error = result.error;
                     }
-                    match answer {
-                        None => {
-                            if chain_index {
-                                decided.extend(result.results.iter().map(|d| d.txid.clone()));
-                            }
-                            answer = Some(result);
-                        }
-                        Some(ref mut previous) => {
-                            let before: Vec<(String, String)> = previous
-                                .results
-                                .iter()
-                                .map(|d| (d.txid.clone(), d.status.clone()))
-                                .collect();
-                            merge_status_results(previous, result, chain_index, &mut decided);
-                            for (txid, was) in before {
-                                let now = previous
-                                    .results
-                                    .iter()
-                                    .find(|d| d.txid == txid)
-                                    .map(|d| d.status.as_str())
-                                    .unwrap_or("unknown");
-                                if was != now {
-                                    tracing::debug!(
-                                        txid = %txid,
-                                        provider = %provider_name,
-                                        was = %was,
-                                        now = %now,
-                                        "get_status_for_txids: a later provider changed the answer"
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    answered_first.get_or_insert(result.name);
+                    words.hear(result.results);
                 }
                 Ok(result) => {
                     call.mark_failure(result.error.clone());
@@ -2826,57 +2757,38 @@ impl WalletServices for Services {
             }
         }
 
-        if let Some(mut answer) = answer {
-            // A negative needs two providers' clean answers: a non-mined
-            // txid two chain indexes answered `unknown` for is `unknown`,
-            // even against a broadcaster's `known` (a phantom). Any other
-            // `unknown` (one chain index's alone, a broadcaster's inbox,
-            // BananaBlocks' index, which lags the mempool) is a gap, not
-            // "absent": it is left out, and so is a txid no provider
-            // answered (one stopped early); the answer says it could not
-            // look for those.
-            for d in answer.results.iter_mut() {
-                let absent = absent_by.get(&d.txid).copied().unwrap_or(0);
-                if d.status != "mined" && absent >= UTXO_NEGATIVE_PROVIDERS {
-                    *d = TxStatusDetail::new(d.txid.clone(), "unknown", None);
-                }
-            }
-            answer.results.retain(|d| {
-                d.status != "unknown"
-                    || absent_by.get(&d.txid).copied().unwrap_or(0) >= UTXO_NEGATIVE_PROVIDERS
+        let Some(name) = answered_first else {
+            return Ok(GetStatusForTxidsResult {
+                name: "Services".to_string(),
+                status: "error".to_string(),
+                error: last_error,
+                results: Vec::new(),
             });
-            let gaps: Vec<&str> = txids
-                .iter()
-                .filter(|t| !answer.results.iter().any(|d| d.txid == **t))
-                .map(String::as_str)
-                .collect();
-            answer.error = if gaps.is_empty() {
-                None
-            } else {
-                tracing::debug!(txids = ?gaps, error = ?last_error, "get_status_for_txids: no chain index answered");
-                Some(format!(
-                    "could not look: no chain index answered {}",
-                    gaps.join(", ")
-                ))
-            };
-            if answer.results.is_empty() {
-                answer.status = "error".to_string();
-            }
-            // In the order asked.
-            answer.results.sort_by_key(|d| {
-                txids
-                    .iter()
-                    .position(|t| *t == d.txid)
-                    .unwrap_or(usize::MAX)
-            });
-            return Ok(answer);
-        }
-
+        };
+        let results = words.settle(txids, providers);
+        let placed: HashSet<&str> = results.iter().map(|d| d.txid.as_str()).collect();
+        let gaps: Vec<&str> = txids
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !placed.contains(t))
+            .collect();
+        let error = (!gaps.is_empty()).then(|| {
+            tracing::debug!(txids = ?gaps, error = ?last_error, "get_status_for_txids: not every provider answered");
+            format!(
+                "could not look: not every status source answered for {}",
+                gaps.join(", ")
+            )
+        });
+        let status = if results.is_empty() {
+            "error"
+        } else {
+            "success"
+        };
         Ok(GetStatusForTxidsResult {
-            name: "Services".to_string(),
-            status: "error".to_string(),
-            error: last_error,
-            results: Vec::new(),
+            name,
+            status: status.to_string(),
+            error,
+            results,
         })
     }
 
@@ -3695,15 +3607,6 @@ mod tests {
         TxStatusDetail::new(txid, status, None)
     }
 
-    fn status_result(name: &str, results: Vec<TxStatusDetail>) -> GetStatusForTxidsResult {
-        GetStatusForTxidsResult {
-            name: name.to_string(),
-            status: "success".to_string(),
-            error: None,
-            results,
-        }
-    }
-
     fn statuses(result: &GetStatusForTxidsResult) -> Vec<(&str, &str)> {
         result
             .results
@@ -3712,135 +3615,66 @@ mod tests {
             .collect()
     }
 
+    /// `mined` stands against `known`, `known` against `unknown`, whichever
+    /// was heard first; an `unknown` stands only when every provider gave it.
     #[test]
-    fn test_merge_status_results_fills_the_gaps_and_keeps_mined() {
-        let mut first = status_result(
-            "ArcadeV2",
-            vec![
-                detail("aa", "mined"),
-                detail("bb", "unknown"),
-                detail("cc", "unknown"),
-            ],
-        );
-        let mut decided = HashSet::new();
-        // The later provider disagrees about "aa" (it must not win), places
-        // "bb", and cannot place "cc" either.
-        let second = status_result(
-            "WhatsOnChain",
-            vec![
-                detail("aa", "known"),
-                detail("bb", "mined"),
-                detail("cc", "unknown"),
-            ],
-        );
-
-        merge_status_results(&mut first, second, true, &mut decided);
-
-        assert_eq!(
-            statuses(&first),
-            vec![("aa", "mined"), ("bb", "mined"), ("cc", "unknown")],
-            "mined is final, the gap is filled, the unplaced stays unplaced"
-        );
-        assert_eq!(decided.len(), 3, "a chain index decided all three");
+    fn the_stronger_word_stands_in_either_order() {
+        let mined = TxStatusDetail::new("a", "mined", Some(299));
+        let answers = [
+            vec![detail("a", "known"), detail("b", "unknown")],
+            vec![mined, detail("b", "known"), detail("c", "unknown")],
+            vec![detail("a", "unknown"), detail("c", "unknown")],
+        ];
+        let txids: Vec<String> = ["a", "b", "c"].iter().map(|t| t.to_string()).collect();
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            for (providers, c) in [(3, None), (2, Some("unknown"))] {
+                let mut words = StatusWords::default();
+                for i in order {
+                    words.hear(answers[i].clone());
+                }
+                let stands = words.settle(&txids, providers);
+                let word = |t: &str| stands.iter().find(|d| d.txid == t);
+                assert_eq!(word("a").unwrap().depth, Some(299), "{order:?}");
+                assert_eq!(word("b").unwrap().status, "known", "{order:?}");
+                assert_eq!(word("c").map(|d| d.status.as_str()), c, "{order:?}");
+            }
+        }
     }
 
-    /// The soak wallet, 2026-09-02..04: Arcade answered `ACCEPTED_BY_NETWORK`
-    /// (`known`) for three transactions WhatsOnChain had at 290+
-    /// confirmations. The broadcaster's `known` is not a verdict: the chain
-    /// index's `mined` takes the slot, so the proof pass fetches the proof.
+    /// One provider naming a txid twice is one provider.
     #[test]
-    fn test_a_broadcasters_known_yields_to_the_chain_index_mined() {
-        let mut first = status_result("ArcadeV2", vec![detail("f5", "known")]);
-        let mut decided = HashSet::new();
-        let woc = status_result(
-            "WhatsOnChain",
-            vec![TxStatusDetail::new("f5", "mined", Some(299))],
-        );
-        merge_status_results(&mut first, woc, true, &mut decided);
-        assert_eq!(statuses(&first), vec![("f5", "mined")]);
-        assert_eq!(first.results[0].depth, Some(299));
-    }
-
-    /// Among chain indexes, one that knows the transaction beats one that
-    /// does not, in either order; and a chain index's `known` is never
-    /// downgraded by a later chain index's `unknown`.
-    #[test]
-    fn test_a_chain_index_that_knows_beats_one_that_does_not() {
-        let mut first = status_result("WhatsOnChain", vec![detail("k", "unknown")]);
-        let mut decided: HashSet<String> = ["k".to_string()].into_iter().collect();
-        let bitails = status_result("Bitails", vec![detail("k", "known")]);
-        merge_status_results(&mut first, bitails, true, &mut decided);
-        assert_eq!(statuses(&first), vec![("k", "known")]);
-
-        let mut first = status_result("WhatsOnChain", vec![detail("k", "known")]);
-        let mut decided: HashSet<String> = ["k".to_string()].into_iter().collect();
-        let bitails = status_result("Bitails", vec![detail("k", "unknown")]);
-        merge_status_results(&mut first, bitails, true, &mut decided);
-        assert_eq!(statuses(&first), vec![("k", "known")]);
-    }
-
-    /// A broadcaster asked after a chain index (the round-robin rotation)
-    /// fills gaps and carries proofs, but never overrides the chain index's
-    /// `known`; its `known` against the chain index's `unknown` is a second
-    /// provider contradicting a lone "absent", which never stands alone
-    /// (the owner's rule; review M2 of #43).
-    #[test]
-    fn test_a_broadcaster_never_overrides_a_chain_index() {
-        let mut first = status_result(
-            "WhatsOnChain",
-            vec![
-                detail("a", "unknown"),
-                detail("b", "known"),
-                detail("c", "known"),
-            ],
-        );
-        let mut decided: HashSet<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
-        let arcade = status_result(
-            "ArcadeV2",
-            vec![
-                detail("a", "known"),
-                detail("b", "unknown"),
-                TxStatusDetail::new("c", "mined", Some(1)),
-            ],
-        );
-        merge_status_results(&mut first, arcade, false, &mut decided);
-        assert_eq!(
-            statuses(&first),
-            vec![("a", "known"), ("b", "known"), ("c", "mined")],
-            "a lone absent yields, no downgrade, mined with its proof taken"
-        );
-
-        // With no chain index having decided, the broadcaster's known fills
-        // the gap (an outage never turns a held transaction into an absent one).
-        let mut first = status_result("Bitails", vec![detail("a", "unknown")]);
-        let mut decided = HashSet::new();
-        let arcade = status_result("ArcadeV2", vec![detail("a", "known")]);
-        merge_status_results(&mut first, arcade, false, &mut decided);
-        assert_eq!(statuses(&first), vec![("a", "known")]);
+    fn a_provider_is_counted_once_a_txid() {
+        let mut words = StatusWords::default();
+        words.hear(vec![detail("a", "unknown"), detail("a", "unknown")]);
+        assert!(words.settle(&["a".to_string()], 2).is_empty());
     }
 
     /// A batch status provider for the fan-out cells: canned answers, and a
     /// record of what it was asked.
     struct MockStatusProvider {
-        chain_index: bool,
         answers: std::collections::HashMap<String, TxStatusDetail>,
         fail: bool,
         asked: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
     impl MockStatusProvider {
-        fn new(chain_index: bool, answers: Vec<TxStatusDetail>) -> StdArc<Self> {
+        fn new(answers: Vec<TxStatusDetail>) -> StdArc<Self> {
             StdArc::new(Self {
-                chain_index,
                 answers: answers.into_iter().map(|d| (d.txid.clone(), d)).collect(),
                 fail: false,
                 asked: std::sync::Mutex::new(Vec::new()),
             })
         }
 
-        fn failing(chain_index: bool) -> StdArc<Self> {
+        fn failing() -> StdArc<Self> {
             StdArc::new(Self {
-                chain_index,
                 answers: Default::default(),
                 fail: true,
                 asked: std::sync::Mutex::new(Vec::new()),
@@ -3876,93 +3710,52 @@ mod tests {
                     .collect(),
             })
         }
-
-        fn is_chain_index(&self) -> bool {
-            self.chain_index
-        }
     }
 
-    /// 0.11.1's Arcade rule through 0.12.0's status ladder (#42 point 2 on
-    /// #43's ladder): a holding word (`RECEIVED`, `SENT_TO_NETWORK`,
-    /// `ACCEPTED_BY_NETWORK`) is `unknown` from `status_detail`, and a
-    /// broadcaster's `unknown` is a gap: no verdict alone, never an absence
-    /// vote, never over a chain index's answer. A SEEN word is a `known`
-    /// that two chain indexes' `unknown`s still turn to `unknown`.
+    /// Arcade's words in the ladder, the two explorers answering `unknown`:
+    /// a word that Arcade holds the transaction is no absence, though one
+    /// with no network word (`RECEIVED` and the like) says nothing of the
+    /// network either; a word that it does not is an absence.
     #[tokio::test]
-    async fn arcades_holding_word_is_a_gap_in_the_status_ladder() {
-        use crate::services::providers::arcade::{status_detail, statuses};
+    async fn arcades_word_that_it_holds_the_transaction_is_never_an_absence() {
+        use crate::services::providers::arcade::statuses;
         let txid = "cd".repeat(32);
-        let arcade = |word: &str| {
-            let info: crate::services::providers::ArcadeTxInfo =
-                serde_json::from_value(serde_json::json!({ "txid": txid, "txStatus": word }))
-                    .unwrap();
-            MockStatusProvider::new(false, vec![status_detail(&txid, &info)])
-        };
-        let ask = |providers: Vec<(&str, StdArc<MockStatusProvider>)>| {
-            let services = services_with_status_providers(providers);
-            let txid = txid.clone();
-            async move {
-                let result = services.get_status_for_txids(&[txid], false).await.unwrap();
-                result.results.first().map(|d| d.status.clone())
+        let cells = [
+            (statuses::RECEIVED, None),
+            (statuses::SENT_TO_NETWORK, None),
+            (statuses::ACCEPTED_BY_NETWORK, None),
+            (statuses::PENDING_RETRY, None),
+            (statuses::SEEN_ON_NETWORK, Some("known")),
+            (statuses::SEEN_MULTIPLE_NODES, Some("known")),
+            ("SEEN_IN_ORPHAN_MEMPOOL", Some(TX_STATUS_ORPHAN)),
+            (statuses::REJECTED, Some("unknown")),
+            (statuses::DOUBLE_SPEND_ATTEMPTED, Some("unknown")),
+        ];
+        for (word, expected) in cells {
+            let mut server = mockito::Server::new_async().await;
+            let _document = server
+                .mock("GET", format!("/tx/{txid}").as_str())
+                .with_body(format!(r#"{{"txid":"{txid}","txStatus":"{word}"}}"#))
+                .create_async()
+                .await;
+            let arcade = Arcade::new(server.url(), None, None).unwrap();
+            let mut services = services_with_status_providers(vec![]);
+            let mut collection = ServiceCollection::new("getStatusForTxids");
+            collection.add("ArcadeV2", StdArc::new(arcade) as StatusForTxidsProvider);
+            for explorer in ["WhatsOnChain", "Bitails"] {
+                collection.add(
+                    explorer,
+                    MockStatusProvider::new(vec![]) as StatusForTxidsProvider,
+                );
             }
-        };
-        for word in [
-            statuses::RECEIVED,
-            statuses::SENT_TO_NETWORK,
-            statuses::ACCEPTED_BY_NETWORK,
-        ] {
-            // Alone (both chain indexes fault): could not look, not known.
-            let got = ask(vec![
-                ("ArcadeV2", arcade(word)),
-                ("WhatsOnChain", MockStatusProvider::failing(true)),
-                ("Bitails", MockStatusProvider::failing(true)),
-            ])
-            .await;
-            assert_eq!(got, None, "{word} alone promotes nothing");
-            // One chain index's unknown and the other's fault: the holding
-            // word is never the second absence vote.
-            let got = ask(vec![
-                ("ArcadeV2", arcade(word)),
-                ("WhatsOnChain", MockStatusProvider::new(true, vec![])),
-                ("Bitails", MockStatusProvider::failing(true)),
-            ])
-            .await;
-            assert_eq!(got, None, "{word} is never an absence vote");
-            // A chain index's known stands.
-            let got = ask(vec![
-                ("ArcadeV2", arcade(word)),
-                (
-                    "WhatsOnChain",
-                    MockStatusProvider::new(true, vec![detail(&txid, "known")]),
-                ),
-                ("Bitails", MockStatusProvider::failing(true)),
-            ])
-            .await;
-            assert_eq!(got.as_deref(), Some("known"), "{word}");
-            // Two chain indexes' unknown is the absence.
-            let got = ask(vec![
-                ("ArcadeV2", arcade(word)),
-                ("WhatsOnChain", MockStatusProvider::new(true, vec![])),
-                ("Bitails", MockStatusProvider::new(true, vec![])),
-            ])
-            .await;
-            assert_eq!(got.as_deref(), Some("unknown"), "{word}");
-        }
-        for word in [statuses::SEEN_ON_NETWORK, statuses::SEEN_MULTIPLE_NODES] {
-            let got = ask(vec![
-                ("ArcadeV2", arcade(word)),
-                ("WhatsOnChain", MockStatusProvider::failing(true)),
-                ("Bitails", MockStatusProvider::new(true, vec![])),
-            ])
-            .await;
-            assert_eq!(got.as_deref(), Some("known"), "{word} against one unknown");
-            let got = ask(vec![
-                ("ArcadeV2", arcade(word)),
-                ("WhatsOnChain", MockStatusProvider::new(true, vec![])),
-                ("Bitails", MockStatusProvider::new(true, vec![])),
-            ])
-            .await;
-            assert_eq!(got.as_deref(), Some("unknown"), "{word} against two");
+            services.get_status_for_txids_services = RwLock::new(collection);
+            let result = services
+                .get_status_for_txids(std::slice::from_ref(&txid), false)
+                .await
+                .unwrap();
+            let got = result.results.first().map(|d| d.status.as_str());
+            assert_eq!(got, expected, "{word}");
+            assert_eq!(result.error.is_some(), expected.is_none(), "{word}");
         }
     }
 
@@ -3981,31 +3774,26 @@ mod tests {
     /// The fan-out over the real provider order (Arcade, then the chain
     /// indexes): Arcade's `mined` (with its proof) ends the question for
     /// that txid; its `known` is put to the chain index, which answers
-    /// `mined` for the two-day-old soak transactions and `unknown` for the
-    /// phantom; its `unknown` is a gap the chain index fills.
+    /// `mined` for the two-day-old soak transactions; its `unknown` is a gap
+    /// the chain index fills; what Arcade alone holds stays `known`. The
+    /// txids nobody has placed are asked first.
     #[tokio::test]
     async fn test_fan_out_puts_a_broadcasters_known_to_the_chain_index() {
         let mut arcade_mined = TxStatusDetail::new("m", "mined", Some(1));
         arcade_mined.merkle_path = Some("beef".to_string());
-        let arcade = MockStatusProvider::new(
-            false,
-            vec![
-                arcade_mined,
-                detail("stale", "known"),
-                detail("phantom", "known"),
-                detail("old", "unknown"),
-            ],
-        );
-        let woc = MockStatusProvider::new(
-            true,
-            vec![
-                detail("m", "known"),
-                TxStatusDetail::new("stale", "mined", Some(291)),
-                detail("phantom", "unknown"),
-                TxStatusDetail::new("old", "mined", Some(9601)),
-            ],
-        );
-        let bitails = MockStatusProvider::new(true, vec![detail("phantom", "unknown")]);
+        let arcade = MockStatusProvider::new(vec![
+            arcade_mined,
+            detail("stale", "known"),
+            detail("phantom", "known"),
+            detail("old", "unknown"),
+        ]);
+        let woc = MockStatusProvider::new(vec![
+            detail("m", "known"),
+            TxStatusDetail::new("stale", "mined", Some(291)),
+            detail("phantom", "unknown"),
+            TxStatusDetail::new("old", "mined", Some(9601)),
+        ]);
+        let bitails = MockStatusProvider::new(vec![detail("phantom", "unknown")]);
         let services = services_with_status_providers(vec![
             ("ArcadeV2", arcade.clone()),
             ("WhatsOnChain", woc.clone()),
@@ -4024,7 +3812,7 @@ mod tests {
             vec![
                 ("m", "mined"),
                 ("stale", "mined"),
-                ("phantom", "unknown"),
+                ("phantom", "known"),
                 ("old", "mined")
             ]
         );
@@ -4046,9 +3834,9 @@ mod tests {
         assert_eq!(
             woc.asked(),
             vec![vec![
+                "old".to_string(),
                 "stale".to_string(),
-                "phantom".to_string(),
-                "old".to_string()
+                "phantom".to_string()
             ]],
             "the chain index is asked about everything Arcade did not place as mined"
         );
@@ -4059,55 +3847,15 @@ mod tests {
         );
     }
 
-    /// The 2026-09-02 phantom shape, at the ladder: Arcade
-    /// `SEEN_MULTIPLE_NODES` (`known`) for hours, WhatsOnChain 404
-    /// (`unknown`). After WhatsOnChain alone the broadcaster's `known`
-    /// holds (one chain index's absence never stands alone); only when
-    /// WhatsOnChain and Bitails both say `unknown` is it `unknown`, which
-    /// the reconciler's alive check acts on; the respend gate's own
-    /// broadcaster check refuses while Arcade still answers SEEN.
+    /// One provider's fault leaves no absence: the others' clean `unknown`s
+    /// are "could not look", never an `unknown` (bsv-wallet-cli's respend
+    /// gate takes that as leave to post a competitor).
     #[tokio::test]
-    async fn test_a_broadcasters_known_the_chain_index_never_saw_is_unknown() {
-        let txids = vec!["x".to_string()];
-        let after_woc_alone = services_with_status_providers(vec![
-            (
-                "ArcadeV2",
-                MockStatusProvider::new(false, vec![detail("x", "known")]),
-            ),
-            ("WhatsOnChain", MockStatusProvider::new(true, vec![])),
-        ]);
-        let result = after_woc_alone
-            .get_status_for_txids(&txids, false)
-            .await
-            .unwrap();
-        assert_eq!(statuses(&result), vec![("x", "known")]);
-        assert_eq!(result.error, None);
-
-        let after_both = services_with_status_providers(vec![
-            (
-                "ArcadeV2",
-                MockStatusProvider::new(false, vec![detail("x", "known")]),
-            ),
-            ("WhatsOnChain", MockStatusProvider::new(true, vec![])),
-            ("Bitails", MockStatusProvider::new(true, vec![])),
-        ]);
-        let result = after_both
-            .get_status_for_txids(&txids, false)
-            .await
-            .unwrap();
-        assert_eq!(result.status, "success");
-        assert_eq!(statuses(&result), vec![("x", "unknown")]);
-        assert_eq!(result.error, None);
-    }
-
-    /// One chain index's `unknown` with the other faulted is "could not
-    /// look", never a clean `unknown` (review 2 H1 of #43: bsv-wallet-cli's
-    /// respend gate takes a clean `unknown` as leave to post a competitor).
-    #[tokio::test]
-    async fn test_one_chain_index_unknown_and_a_fault_is_could_not_look() {
+    async fn every_provider_but_one_answering_unknown_is_could_not_look() {
         let services = services_with_status_providers(vec![
-            ("WhatsOnChain", MockStatusProvider::new(true, vec![])),
-            ("Bitails", MockStatusProvider::failing(true)),
+            ("ArcadeV2", MockStatusProvider::failing()),
+            ("WhatsOnChain", MockStatusProvider::new(vec![])),
+            ("Bitails", MockStatusProvider::new(vec![])),
         ]);
         let result = services
             .get_status_for_txids(&["x".to_string()], false)
@@ -4117,59 +3865,16 @@ mod tests {
         assert!(result.results.is_empty(), "{:?}", result.results);
         assert_eq!(
             result.error.as_deref(),
-            Some("could not look: no chain index answered x")
+            Some("could not look: not every status source answered for x")
         );
-    }
-
-    /// Arcade `known`, WhatsOnChain `unknown`, Bitails 500: the broadcaster
-    /// holds the transaction and only one chain index says it is absent.
-    #[tokio::test]
-    async fn test_a_broadcasters_known_against_one_unknown_and_a_fault_is_known() {
-        let services = services_with_status_providers(vec![
-            (
-                "ArcadeV2",
-                MockStatusProvider::new(false, vec![detail("x", "known")]),
-            ),
-            ("WhatsOnChain", MockStatusProvider::new(true, vec![])),
-            ("Bitails", MockStatusProvider::failing(true)),
-        ]);
-        let result = services
-            .get_status_for_txids(&["x".to_string()], false)
-            .await
-            .unwrap();
-        assert_eq!(result.status, "success");
-        assert_eq!(statuses(&result), vec![("x", "known")]);
-        assert_eq!(result.error, None);
-    }
-
-    /// Arcade `known`, WhatsOnChain and Bitails `unknown`: two chain
-    /// indexes' clean absence is a negative from two, and it stands
-    /// against the broadcaster's word.
-    #[tokio::test]
-    async fn test_two_chain_indexes_unknown_override_a_broadcasters_known() {
-        let services = services_with_status_providers(vec![
-            (
-                "ArcadeV2",
-                MockStatusProvider::new(false, vec![detail("x", "known")]),
-            ),
-            ("WhatsOnChain", MockStatusProvider::new(true, vec![])),
-            ("Bitails", MockStatusProvider::new(true, vec![])),
-        ]);
-        let result = services
-            .get_status_for_txids(&["x".to_string()], false)
-            .await
-            .unwrap();
-        assert_eq!(statuses(&result), vec![("x", "unknown")]);
-        assert_eq!(result.error, None);
     }
 
     /// The verdict does not depend on which provider is asked first (review
     /// 2 M1 of #43): over Arcade, WhatsOnChain and Bitails each answering
     /// `known`, `unknown` or a fault, the answer from the default order and
     /// from one on (`use_next`, WhatsOnChain first) is the same, and it is
-    /// the rule: `known` when any provider holds the transaction and fewer
-    /// than two chain indexes say `unknown`; `unknown` on two chain
-    /// indexes' `unknown`; otherwise "could not look".
+    /// the rule: `known` when any provider holds the transaction, `unknown`
+    /// when all three say so, otherwise "could not look".
     #[tokio::test]
     async fn test_the_status_verdict_is_the_same_from_either_start() {
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4178,32 +3883,27 @@ mod tests {
             Unknown,
             Fault,
         }
-        let provider = |chain_index: bool, says: Says| match says {
-            Says::Known => MockStatusProvider::new(chain_index, vec![detail("x", "known")]),
-            Says::Unknown => MockStatusProvider::new(chain_index, vec![]),
-            Says::Fault => MockStatusProvider::failing(chain_index),
+        let provider = |says: Says| match says {
+            Says::Known => MockStatusProvider::new(vec![detail("x", "known")]),
+            Says::Unknown => MockStatusProvider::new(vec![]),
+            Says::Fault => MockStatusProvider::failing(),
         };
         let all = [Says::Known, Says::Unknown, Says::Fault];
         for arcade in all {
             for woc in all {
                 for bitails in all {
-                    let absent = [woc, bitails]
-                        .iter()
-                        .filter(|s| **s == Says::Unknown)
-                        .count();
-                    let held = [arcade, woc, bitails].contains(&Says::Known);
-                    let expected = if absent == 2 {
-                        Some("unknown")
-                    } else if held {
+                    let expected = if [arcade, woc, bitails].contains(&Says::Known) {
                         Some("known")
+                    } else if [arcade, woc, bitails] == [Says::Unknown; 3] {
+                        Some("unknown")
                     } else {
                         None
                     };
                     for use_next in [false, true] {
                         let services = services_with_status_providers(vec![
-                            ("ArcadeV2", provider(false, arcade)),
-                            ("WhatsOnChain", provider(true, woc)),
-                            ("Bitails", provider(true, bitails)),
+                            ("ArcadeV2", provider(arcade)),
+                            ("WhatsOnChain", provider(woc)),
+                            ("Bitails", provider(bitails)),
                         ]);
                         let result = services
                             .get_status_for_txids(&["x".to_string()], use_next)
@@ -4231,9 +3931,9 @@ mod tests {
     /// fault, and BananaBlocks (the real provider, against a fixture in
     /// every row) answering `known`, a 404 or a 500; asked from each of the
     /// four starting rungs, each with and without `use_next`. The reading
-    /// is the rule: `mined` wins (no row here holds one); WhatsOnChain and
-    /// Bitails both `unknown` is `unknown`; else any provider's `known` is
-    /// `known`; else "could not look". Each of the 648 asks builds its own
+    /// is the rule: `mined` wins (no row here holds one); any provider's
+    /// `known` is `known`; all four `unknown` is `unknown`; else "could not
+    /// look". Each of the 648 asks builds its own
     /// `Services` over clients shared on this thread
     /// (`share_clients_on_this_thread`, #634: the builds, not the asks,
     /// took this test's 164 s on the ubuntu runner).
@@ -4251,10 +3951,10 @@ mod tests {
         }
         let _clients = crate::services::providers::http_client::share_clients_on_this_thread();
         let txid = "ab".repeat(32);
-        let provider = |chain_index: bool, says: Says| match says {
-            Says::Known => MockStatusProvider::new(chain_index, vec![detail(&txid, "known")]),
-            Says::Unknown => MockStatusProvider::new(chain_index, vec![]),
-            Says::Fault => MockStatusProvider::failing(chain_index),
+        let provider = |says: Says| match says {
+            Says::Known => MockStatusProvider::new(vec![detail(&txid, "known")]),
+            Says::Unknown => MockStatusProvider::new(vec![]),
+            Says::Fault => MockStatusProvider::failing(),
         };
         let all = [Says::Known, Says::Unknown, Says::Fault];
         let mut bb = mockito::Server::new_async().await;
@@ -4280,10 +3980,11 @@ mod tests {
                 for woc in all {
                     for bitails in all {
                         rows += 1;
-                        let expected = if woc == Says::Unknown && bitails == Says::Unknown {
-                            Some("unknown")
-                        } else if [arcade, woc, bitails, bananablocks].contains(&Says::Known) {
+                        let says = [arcade, woc, bitails, bananablocks];
+                        let expected = if says.contains(&Says::Known) {
                             Some("known")
+                        } else if says == [Says::Unknown; 4] {
+                            Some("unknown")
                         } else {
                             None
                         };
@@ -4293,18 +3994,12 @@ mod tests {
                                     Services::with_options(Chain::Main, arcade_test_options())
                                         .unwrap();
                                 let mut collection = ServiceCollection::new("getStatusForTxids");
-                                collection.add(
-                                    "ArcadeV2",
-                                    provider(false, arcade) as StatusForTxidsProvider,
-                                );
-                                collection.add(
-                                    "WhatsOnChain",
-                                    provider(true, woc) as StatusForTxidsProvider,
-                                );
-                                collection.add(
-                                    "Bitails",
-                                    provider(true, bitails) as StatusForTxidsProvider,
-                                );
+                                collection
+                                    .add("ArcadeV2", provider(arcade) as StatusForTxidsProvider);
+                                collection
+                                    .add("WhatsOnChain", provider(woc) as StatusForTxidsProvider);
+                                collection
+                                    .add("Bitails", provider(bitails) as StatusForTxidsProvider);
                                 collection.add(
                                     "BananaBlocks",
                                     StdArc::new(BananaBlocks::with_base_unshared(&bb.url()))
@@ -4349,17 +4044,14 @@ mod tests {
     /// answers, and the batch is a success.
     #[tokio::test]
     async fn test_fan_out_keeps_a_broadcasters_known_when_no_chain_index_answers() {
-        let arcade = MockStatusProvider::new(
-            false,
-            vec![
-                TxStatusDetail::new("m", "mined", Some(1)),
-                detail("held", "known"),
-            ],
-        );
+        let arcade = MockStatusProvider::new(vec![
+            TxStatusDetail::new("m", "mined", Some(1)),
+            detail("held", "known"),
+        ]);
         let services = services_with_status_providers(vec![
             ("ArcadeV2", arcade),
-            ("WhatsOnChain", MockStatusProvider::failing(true)),
-            ("Bitails", MockStatusProvider::failing(true)),
+            ("WhatsOnChain", MockStatusProvider::failing()),
+            ("Bitails", MockStatusProvider::failing()),
         ]);
         let txids = vec!["m".to_string(), "held".to_string()];
 

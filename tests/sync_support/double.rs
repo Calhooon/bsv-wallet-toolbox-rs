@@ -475,6 +475,21 @@ impl WalletStorageProvider for Double {
 
 #[async_trait]
 impl MonitorStorage for Double {
+    fn set_offer_pace(
+        &self,
+        pace: bsv_wallet_toolbox_rs::services::cadence::OfferPace,
+    ) -> Result<()> {
+        let answer = self.inner.set_offer_pace(pace);
+        self.heard("set_offer_pace", (pace,), answer)
+    }
+    fn reask_is_due(&self) -> bool {
+        let answer = MonitorStorage::reask_is_due(&self.inner);
+        self.heard("reask_is_due", (), Ok(answer)).unwrap()
+    }
+    async fn ask_for_proof_next(&self, txid: &str) -> Result<()> {
+        let answer = MonitorStorage::ask_for_proof_next(&self.inner, txid).await;
+        self.heard("ask_for_proof_next", (txid,), answer)
+    }
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
         let answer = MonitorStorage::synchronize_transaction_statuses(&self.inner).await;
         self.heard("synchronize_transaction_statuses", (), answer)

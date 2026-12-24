@@ -3,12 +3,16 @@
 //! is given to every door that stores bytes, and its record made to fail past
 //! the first statement: the door answers the failure, no input is recorded
 //! and the bytes are not stored either. The walk's own fetch, whose failure is
-//! no door's answer, is tested in `create_action/tests/broadcast.rs`.
+//! no door's answer, is tested in `create_action/tests/broadcast.rs`. And a
+//! post the monitor makes does not go out where the record of it
+//! (`action_records.posted`) was not written.
 
 #![cfg(feature = "sqlite")]
 
 #[path = "common/internalize_payment.rs"]
 mod common;
+#[path = "common/offer_clock.rs"]
+mod offer_clock;
 #[path = "common/sendwith_seed.rs"]
 mod seed;
 
@@ -23,13 +27,18 @@ use bsv_rs::wallet::{
     CreateActionArgs, CreateActionInput, CreateActionOptions, CreateActionOutput, Outpoint,
     SignActionArgs, WalletInterface,
 };
-use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
+use bsv_wallet_toolbox_rs::monitor::reask_lost_proof;
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::BroadcastStatus;
 use bsv_wallet_toolbox_rs::storage::sqlx::entity_names;
 use bsv_wallet_toolbox_rs::storage::{
     MonitorStorage, RequestSyncChunkArgs, SyncChunk, SyncOffset, WalletStorageReader,
     WalletStorageSync,
 };
-use bsv_wallet_toolbox_rs::{StorageSqlx, Wallet, WalletStorageWriter};
+use bsv_wallet_toolbox_rs::{
+    GetStatusForTxidsResult, StorageSqlx, TxStatusDetail, Wallet, WalletServices,
+    WalletStorageProvider, WalletStorageWriter,
+};
 
 const ORIGIN: &str = "test.local";
 /// One more than a statement writes.
@@ -339,6 +348,100 @@ async fn a_proof_and_a_sync_chunk() {
                 &format!("{table}, newer {newer}"),
             );
             assert_eq!(held(&to).await, before, "{table}, newer {newer}");
+        }
+    }
+}
+
+/// What makes the monitor post.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Post {
+    /// The proof pass, of a payment every node forgot.
+    Forgotten,
+    /// The send-waiting pass, of one no broadcaster took.
+    NobodyTook,
+    /// The announce of one that lost its proof.
+    LostProof,
+}
+
+/// The record of a post fails: the monitor gives the bytes to nobody, and the
+/// payment stays due, so the next pass posts it once the record is written.
+#[tokio::test]
+async fn no_post_without_its_record() {
+    for post in [Post::Forgotten, Post::NobodyTook, Post::LostProof] {
+        let s = scene().await;
+        let mut args = wide_action(false);
+        args.input_beef = None;
+        args.inputs = None;
+        args.options = Some(CreateActionOptions {
+            accept_delayed_broadcast: Some(post == Post::NobodyTook),
+            ..Default::default()
+        });
+        let made = s.wallet.create_action(args, Some(ORIGIN)).await.unwrap();
+        let txid = made.txid.unwrap().to_string();
+        let long_ago = chrono::Utc::now() - chrono::Duration::hours(2);
+        offer_clock::last_post_at(&s.store, &txid, long_ago).await;
+        for sql in [
+            "UPDATE proven_tx_reqs SET created_at = ?",
+            // As an earlier version leaves it: no record.
+            "DELETE FROM action_records WHERE ? IS NOT NULL",
+        ] {
+            let done = sqlx::query(sql).bind(long_ago);
+            done.execute(s.store.writer()).await.unwrap();
+        }
+        let absent = TxStatusDetail {
+            txid: txid.clone(),
+            status: "unknown".to_string(),
+            ..Default::default()
+        };
+        let services = Arc::new(
+            MockWalletServices::builder()
+                .post_beef_success()
+                .broadcaster_statuses(vec![("arc".to_string(), BroadcastStatus::Unknown)])
+                .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                    name: "mock".to_string(),
+                    status: "success".to_string(),
+                    error: None,
+                    results: vec![absent],
+                }))
+                .build(),
+        );
+        WalletStorageProvider::set_services(&s.store, services.clone() as Arc<dyn WalletServices>);
+        sqlx::query(
+            "CREATE TRIGGER planted BEFORE INSERT ON action_records \
+             BEGIN SELECT RAISE(ABORT, 'planted'); END",
+        )
+        .execute(s.store.writer())
+        .await
+        .unwrap();
+        for posts in [0, 1] {
+            match post {
+                Post::Forgotten => {
+                    s.store.synchronize_transaction_statuses().await.unwrap();
+                }
+                Post::NobodyTook => {
+                    let age = std::time::Duration::from_secs(1);
+                    let sent = s.store.send_waiting_transactions(age).await;
+                    assert_eq!(sent.is_ok(), posts == 1, "{post:?}");
+                }
+                Post::LostProof => {
+                    reask_lost_proof(&s.store, services.as_ref(), &txid).await;
+                }
+            }
+            let recorded: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM action_records WHERE txid = ?")
+                    .bind(&txid)
+                    .fetch_one(s.store.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (services.call_count("post_beef"), recorded),
+                (posts, posts as i64),
+                "{post:?}"
+            );
+            sqlx::query("DROP TRIGGER IF EXISTS planted")
+                .execute(s.store.writer())
+                .await
+                .unwrap();
         }
     }
 }

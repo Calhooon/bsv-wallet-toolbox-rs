@@ -71,15 +71,16 @@ async fn an_acceptance_beside_a_double_spend_word_is_remembered_as_handed() {
 }
 
 /// A `WhatsOnChain` status entry carrying an error word, confirmations or
-/// not, is no word that the transaction is held or mined.
+/// not, is no word that the transaction is held or mined; its own word for
+/// one it does not hold is `unknown`, any other is no word at all ("").
 #[tokio::test]
-async fn whatsonchain_status_entry_with_an_error_word_is_unknown() {
+async fn whatsonchain_status_entry_with_an_error_word_is_not_held() {
     let t = "ab".repeat(32);
     // (the entry's other fields, the status read)
     let cells = [
         (r#""error":"unknown""#, "unknown"),
         (r#""error":"Not Found""#, "unknown"),
-        (r#""error":"internal error""#, "unknown"),
+        (r#""error":"internal error""#, ""),
         (r#""error":"""#, "known"),
         (r#""error":null"#, "known"),
         (
@@ -88,11 +89,11 @@ async fn whatsonchain_status_entry_with_an_error_word_is_unknown() {
         ),
         (
             r#""error":"unknown","blockhash":"00","blockheight":800000,"blocktime":1,"confirmations":3"#,
-            "unknown",
+            "",
         ),
         (
             r#""error":"internal error","blockhash":"00","blockheight":800000,"blocktime":1,"confirmations":3"#,
-            "unknown",
+            "",
         ),
         (
             r#""error":"","blockhash":"00","blockheight":800000,"blocktime":1,"confirmations":3"#,
@@ -113,21 +114,22 @@ async fn whatsonchain_status_entry_with_an_error_word_is_unknown() {
             .get_status_for_txids(std::slice::from_ref(&t))
             .await
             .unwrap();
-        assert_eq!(got.results[0].status, want, "{fields}");
+        let word = got.results.first().map_or("", |d| d.status.as_str());
+        assert_eq!(word, want, "{fields}");
     }
 }
 
 /// A Bitails document about another txid is no word about the one asked.
 #[tokio::test]
-async fn bitails_document_naming_another_txid_is_unknown() {
+async fn bitails_document_naming_another_txid_is_left_out() {
     let t = "ab".repeat(32);
     let (upper, other) = (t.to_uppercase(), "cd".repeat(32));
     let cells = [
         (&t, "", "known"),
         (&t, r#","blockHeight":800000"#, "mined"),
         (&upper, "", "known"),
-        (&other, "", "unknown"),
-        (&other, r#","blockHeight":800000"#, "unknown"),
+        (&other, "", ""),
+        (&other, r#","blockHeight":800000"#, ""),
     ];
     for (named, block, want) in cells {
         let mut server = super::mock_server().await;
@@ -143,8 +145,8 @@ async fn bitails_document_naming_another_txid_is_unknown() {
             .get_status_for_txids(std::slice::from_ref(&t))
             .await
             .unwrap();
-        assert_eq!(got.results[0].txid, t);
-        assert_eq!(got.results[0].status, want, "{named} {block}");
+        let word = got.results.first().map_or("", |d| d.status.as_str());
+        assert_eq!(word, want, "{named} {block}");
     }
 }
 
@@ -169,10 +171,10 @@ async fn document(server: &mut super::MockServer, path: String, body: String) ->
 }
 
 /// An Arcade status document about another txid is no word about the one
-/// asked: every read of it answers as for a transaction Arcade does not
-/// hold.
+/// asked: the status leaves it out, and every other read of it answers as
+/// for a transaction Arcade does not hold.
 #[tokio::test]
-async fn arcade_document_naming_another_txid_is_unknown() {
+async fn arcade_document_naming_another_txid_is_left_out() {
     let t = "ab".repeat(32);
     for (name, about_t) in named(&t) {
         for (word, held) in [("MINED", "mined"), ("SEEN_ON_NETWORK", "known")] {
@@ -186,9 +188,9 @@ async fn arcade_document_naming_another_txid_is_unknown() {
                 .get_status_for_txids(std::slice::from_ref(&t))
                 .await
                 .unwrap();
-            assert_eq!(got.results[0].txid, t);
-            let want = if about_t { held } else { "unknown" };
-            assert_eq!(got.results[0].status, want, "{name} {word}");
+            let want = if about_t { held } else { "" };
+            let answered = got.results.first().map_or("", |d| d.status.as_str());
+            assert_eq!(answered, want, "{name} {word}");
         }
     }
 }

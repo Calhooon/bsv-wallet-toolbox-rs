@@ -63,6 +63,9 @@ async fn a_refuted_proof_a_row_links_is_removed_and_asked_once() {
 
     headers.carry(n);
     w.set_services(Arc::new(chain_holds(n)));
+    // The proof is asked for at the next new block.
+    let next = w.max_acceptable_proof_height().await.unwrap() + 1;
+    w.set_max_acceptable_proof_height(next).await.unwrap();
     w.synchronize_transaction_statuses().await.unwrap();
     MonitorStorage::review_status(&*w).await.unwrap();
     assert_eq!(

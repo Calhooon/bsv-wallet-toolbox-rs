@@ -134,6 +134,7 @@ pub use services::{
     GetUtxoStatusResult, NLockTimeInput, PostBeefResult, PostTxResultForTxid, ScriptHistoryItem,
     ServiceCallHistory, ServiceCollection, Services, ServicesOptions, TxStatusDetail, UtxoDetail,
     UtxoLead, UtxoLeads, WalletServices, WhatsOnChain, WhatsOnChainConfig, ARCADE_V2_MAINNET,
+    TX_STATUS_ORPHAN,
 };
 
 // Broadcast acceptance memory (reduced sends + sticky provider order)

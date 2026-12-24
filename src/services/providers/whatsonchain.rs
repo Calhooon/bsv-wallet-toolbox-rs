@@ -805,9 +805,11 @@ impl WhatsOnChain {
     /// pushes; "known to the mempool" and "unknown" have no header or proof
     /// answer, so the explorers are asked, each the other's fallback
     /// (`Services::get_status_for_txids` asks a later provider about
-    /// everything not yet `mined`, and `unknown` is a gap, never a
-    /// verdict).
+    /// everything not yet `mined`).
     ///
+    /// `unknown` is the entry's own word for a transaction it does not hold.
+    /// A txid the answer leaves out, or one whose entry carries any other
+    /// error, is left out of the results: no word about it.
     ///
     /// Chunks requests at 20 txids per HTTP call to match the Go reference
     /// implementation (`slices.Chunk(txIDs, 20)`) and stay within WoC API limits.
@@ -838,37 +840,18 @@ impl WhatsOnChain {
 
         let results: Vec<TxStatusDetail> = txids[..answered]
             .iter()
-            .map(|txid| {
-                let d = all_data.iter().find(|d| d.txid == *txid);
-                match d {
-                    None => TxStatusDetail {
-                        txid: txid.clone(),
-                        status: "unknown".to_string(),
-                        depth: None,
-                        ..Default::default()
-                    },
+            .filter_map(|txid| {
+                let entry = all_data.iter().find(|d| d.txid == *txid)?;
+                let (status, depth) = match (entry.error_word(), entry.confirmations) {
+                    (Some(word), None) if says_not_held(word) => ("unknown", None),
                     // An entry with an error word is no word that the
                     // transaction is held or mined, whatever else it
                     // carries, as at the reference.
-                    Some(d) if d.has_error() => TxStatusDetail {
-                        txid: txid.clone(),
-                        status: "unknown".to_string(),
-                        depth: None,
-                        ..Default::default()
-                    },
-                    Some(d) if d.confirmations.is_none() => TxStatusDetail {
-                        txid: txid.clone(),
-                        status: "known".to_string(),
-                        depth: Some(0),
-                        ..Default::default()
-                    },
-                    Some(d) => TxStatusDetail {
-                        txid: txid.clone(),
-                        status: "mined".to_string(),
-                        depth: d.confirmations,
-                        ..Default::default()
-                    },
-                }
+                    (Some(_), _) => return None,
+                    (None, None) => ("known", Some(0)),
+                    (None, confirmations) => ("mined", confirmations),
+                };
+                Some(TxStatusDetail::new(txid.clone(), status, depth))
             })
             .collect();
 
@@ -1163,10 +1146,17 @@ struct WocTxStatus {
 }
 
 impl WocTxStatus {
-    /// Does the entry carry an error word?
-    fn has_error(&self) -> bool {
-        self.error.as_deref().is_some_and(|e| !e.is_empty())
+    /// The entry's error word, if it carries one.
+    fn error_word(&self) -> Option<&str> {
+        self.error.as_deref().filter(|e| !e.is_empty())
     }
+}
+
+/// Is `error` WhatsOnChain's word that it does not hold the transaction, and
+/// not a fault of its own?
+fn says_not_held(error: &str) -> bool {
+    let word = error.trim();
+    word.eq_ignore_ascii_case("unknown") || word.eq_ignore_ascii_case("not found")
 }
 
 #[cfg(feature = "break-glass-script-history")]

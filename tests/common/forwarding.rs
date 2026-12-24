@@ -249,6 +249,18 @@ impl WalletStorageProvider for Forwarding {
 
 #[async_trait]
 impl MonitorStorage for Forwarding {
+    fn set_offer_pace(
+        &self,
+        pace: bsv_wallet_toolbox_rs::services::cadence::OfferPace,
+    ) -> Result<()> {
+        self.inner.set_offer_pace(pace)
+    }
+    fn reask_is_due(&self) -> bool {
+        MonitorStorage::reask_is_due(&self.inner)
+    }
+    async fn ask_for_proof_next(&self, txid: &str) -> Result<()> {
+        self.inner.ask_for_proof_next(txid).await
+    }
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
         self.inner.synchronize_transaction_statuses().await
     }
