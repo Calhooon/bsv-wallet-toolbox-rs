@@ -85,6 +85,7 @@ Synchronization operations (extends `WalletStorageWriter`):
 
 | Method | Description |
 |--------|-------------|
+| `find_or_insert_sole_user()` | Get the user's row, made only in a store no other user is in (`SharedStore` otherwise); the default asks a server by its chunk calls, `StorageSqlx` in one write |
 | `find_or_insert_sync_state()` | Get or create sync state record |
 | `set_active()` | Set active storage for a user |
 | `get_sync_chunk()` | Get data chunk for sync |
