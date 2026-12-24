@@ -13,7 +13,8 @@ use crate::error::Result;
 ///
 /// The store keeps no record of a migration's name or number: whether one
 /// has run is read from what it leaves (the table or index is there, no row
-/// is left to move, 009's marker is present). `007_transactions_updated_at`
+/// is left to move, 009's marker is present, 010's floor row is
+/// there). `007_transactions_updated_at`
 /// has run where its index is there, whichever line made it: a store the
 /// stable line opened keeps its own, and one this line made before the list
 /// held 007 gets it at the next open.
@@ -47,10 +48,14 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         super::held_receipts::MIGRATION_006_HELD_RECEIPTS_NAME,
         super::held_receipts::MIGRATION_006_HELD_RECEIPTS_SQL,
     ),
+    (
+        super::recovery_records::MIGRATION_010_RECOVERY_RECORDS_NAME,
+        super::recovery_records::MIGRATION_010_RECOVERY_RECORDS_SQL,
+    ),
 ];
 
 /// The newest migration's name, as `migrate()` reports it: the highest
-/// number, which is not the last to run.
+/// number.
 pub(crate) fn newest_name() -> &'static str {
     MIGRATIONS
         .iter()
@@ -60,11 +65,14 @@ pub(crate) fn newest_name() -> &'static str {
 }
 
 /// Apply one entry of [`MIGRATIONS`]: 009 as one write behind the read of
-/// its marker (`handed_pass`), every other statement by statement behind
+/// its marker (`handed_pass`), 010 as one write behind the read of what it
+/// leaves (`recovery_records`), every other statement by statement behind
 /// its own guard (`broadcast_seen::apply_migration_sql`).
 pub(crate) async fn apply(pool: &Pool<Sqlite>, name: &str, sql: &str) -> Result<()> {
     if name == super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME {
         super::handed_pass::run_handed_pass(pool).await
+    } else if name == super::recovery_records::MIGRATION_010_RECOVERY_RECORDS_NAME {
+        super::recovery_records::run(pool).await
     } else {
         super::broadcast_seen::apply_migration_sql(pool, name, sql).await
     }

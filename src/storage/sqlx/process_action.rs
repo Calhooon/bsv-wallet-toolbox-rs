@@ -26,6 +26,7 @@ use bsv_rs::primitives::sha256d;
 use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 
+use super::recovery_records;
 use super::StorageSqlx;
 use crate::services::PostBeefResult;
 #[cfg(test)]
@@ -470,7 +471,7 @@ pub async fn process_action_internal(
     // Begin SQL transaction - all DB mutations go through `tx`.
     // On drop without commit, sqlx automatically rolls back.
     let mut tx = storage.write_tx().await?;
-    let results = process_action_writes(storage, &mut tx, user_id, &args).await?;
+    let results = process_action_writes(storage, &mut tx, user_id, &args, &[]).await?;
     super::storage_sqlx::commit(tx).await?;
     Ok(results)
 }
@@ -633,10 +634,13 @@ fn stored_post_result(posts: &[StoredPost]) -> StorageProcessActionResults {
     }
 }
 
+/// `carried_whole`: the transactions the post after this write carries the
+/// bytes of; none where the set is only queued.
 async fn prepare_stored_posts(
     storage: &StorageSqlx,
     user_id: i64,
     handles: &[String],
+    carried_whole: &[String],
 ) -> Result<Vec<StoredPost>> {
     let mut tx = storage.write_tx().await?;
     let posts = resolve_stored_posts(&mut tx, user_id, handles).await?;
@@ -652,11 +656,18 @@ async fn prepare_stored_posts(
         sqlx::query("UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND user_id = ?")
             .bind(Utc::now()).bind(post.transaction_id).bind(user_id).execute(&mut *tx).await?;
     }
+    if posts.iter().any(|post| post.status == "sending") {
+        recovery_records::record_posted_on(&mut tx, carried_whole).await?;
+    }
     super::storage_sqlx::commit(tx).await?;
     Ok(posts)
 }
 
-async fn stored_post_beef(storage: &StorageSqlx, posts: &[StoredPost]) -> Result<Vec<u8>> {
+/// The BEEF that posts the set, and the transactions it carries whole.
+async fn stored_post_beef(
+    storage: &StorageSqlx,
+    posts: &[StoredPost],
+) -> Result<(Vec<u8>, Vec<String>)> {
     let mut beef = Beef::new();
     let mut roots = Vec::new();
     for post in posts.iter().filter(|post| post.status == "sending") {
@@ -706,7 +717,7 @@ async fn stored_post_beef(storage: &StorageSqlx, posts: &[StoredPost]) -> Result
     // Last, after every merge: a merge names a path on an entry no path
     // proves (BRC-237).
     crate::proof_leaf::unlink_unprovable(&mut beef);
-    Ok(beef.to_binary()?)
+    Ok((beef.to_binary()?, recovery_records::carried_whole(&beef)))
 }
 
 async fn verify_stored_post_beef(storage: &StorageSqlx, beef: &mut Beef) -> Result<()> {
@@ -751,12 +762,12 @@ async fn post_stored_actions(
     }
     if args.is_delayed {
         return Ok(stored_post_result(
-            &prepare_stored_posts(storage, user_id, &handles).await?,
+            &prepare_stored_posts(storage, user_id, &handles, &[]).await?,
         ));
     }
     let services = storage.get_services()?;
-    let beef = stored_post_beef(storage, &posts).await?;
-    let posts = prepare_stored_posts(storage, user_id, &handles).await?;
+    let (beef, carried_whole) = stored_post_beef(storage, &posts).await?;
+    let posts = prepare_stored_posts(storage, user_id, &handles, &carried_whole).await?;
     if posts.iter().any(|post| post.status == "failed") {
         return Ok(stored_post_result(&posts));
     }
@@ -909,12 +920,14 @@ pub(crate) const SIXTY_FOUR_BYTE_ACTION: &str =
 /// the caller opened and commits: `process_action_internal`'s own, or
 /// `createAction`'s one transaction when it signs and processes in the same
 /// step (bsv-wallet-cli #44). Nothing here begins, commits or awaits anything
-/// but the database.
+/// but the database. `trimmed`: the ancestors the caller's post names by txid
+/// alone (`knownTxids`), where this write knows of them.
 pub(super) async fn process_action_writes(
     storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     user_id: i64,
     args: &StorageProcessActionArgs,
+    trimmed: &[String],
 ) -> Result<StorageProcessActionResults> {
     validate_process_action_args(args)?;
 
@@ -1009,6 +1022,7 @@ pub(super) async fn process_action_writes(
             raw_tx,
         )
         .await?;
+        recovery_records::record_inputs_on(&mut *tx, txid, raw_tx).await?;
 
         // The reference marks every signed output spendable, including noSend.
         // Its transaction status gates allocation until the action is posted.
@@ -1078,7 +1092,7 @@ pub(super) async fn process_action_writes(
         });
     }
 
-    queue_sends(storage, tx, user_id, args, &txids_to_broadcast).await
+    queue_sends(storage, tx, user_id, args, &txids_to_broadcast, trimmed).await
 }
 
 /// The send of each txid of a processed action's set, in call order: its
@@ -1091,8 +1105,11 @@ async fn queue_sends(
     user_id: i64,
     args: &StorageProcessActionArgs,
     txids_to_broadcast: &[String],
+    trimmed: &[String],
 ) -> Result<StorageProcessActionResults> {
     let mut send_with_results: Vec<SendWithResult> = Vec::new();
+    // What the bundle the caller posts once this write commits carries.
+    let mut posted: Vec<String> = Vec::new();
     let batch = if txids_to_broadcast.len() > 1 {
         Some(storage.rng.base64(16))
     } else {
@@ -1178,6 +1195,12 @@ async fn queue_sends(
                     TransactionStatus::Sending.as_str(),
                 )
                 .await?;
+                let trimmed = if own == Some(txid.as_str()) {
+                    trimmed
+                } else {
+                    &[]
+                };
+                posted.extend(stored_bundle_on(&mut *tx, txid, trimmed).await?);
                 send_with_results.push(SendWithResult {
                     txid: txid.clone(),
                     status: "sending".to_string(),
@@ -1191,11 +1214,44 @@ async fn queue_sends(
         }
     }
 
+    recovery_records::record_posted_on(&mut *tx, &posted).await?;
+
     Ok(StorageProcessActionResults {
         send_with_results: Some(send_with_results),
         not_delayed_results: None,
         log: None,
     })
+}
+
+/// The transactions the wallet's post carries whole for `txid`
+/// (`wallet::send_set`): itself and its request's input BEEF, which the
+/// assembly pruned to its ancestors; past an ancestor of `trimmed` the post
+/// carries nothing. None where the request holds no BEEF: the wallet does
+/// not post it.
+async fn stored_bundle_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    trimmed: &[String],
+) -> Result<Vec<String>> {
+    let stored: Option<(Vec<u8>, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT raw_tx, input_beef FROM proven_tx_reqs WHERE txid = ?")
+            .bind(txid)
+            .fetch_optional(conn)
+            .await?;
+    let Some((raw_tx, Some(input_beef))) = stored else {
+        return Ok(Vec::new());
+    };
+    let Ok(mut beef) = Beef::from_binary(&input_beef) else {
+        return Ok(Vec::new());
+    };
+    if beef.merge_raw_tx(raw_tx, None).is_err() {
+        return Ok(Vec::new());
+    }
+    if !trimmed.is_empty() {
+        crate::txid_text::BeefText::make_txids_only(&mut beef, trimmed);
+        crate::wallet::keep_ancestor_closure(&mut beef, &[txid.to_string()]);
+    }
+    Ok(recovery_records::carried_whole(&beef))
 }
 
 /// The answer for a txid named to be sent whose caller's row does not read

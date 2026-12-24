@@ -88,6 +88,12 @@ mod proof_leaf_walk_tests;
 mod proof_root_checks;
 #[cfg(test)]
 mod proof_root_tests;
+mod recovery_reads;
+#[cfg(test)]
+mod recovery_reads_tests;
+mod recovery_records;
+#[cfg(test)]
+mod recovery_records_tests;
 mod refuted_recovery;
 #[cfg(test)]
 mod reorg_below_the_user_tests;
@@ -107,6 +113,9 @@ mod sync_map;
 #[cfg(test)]
 mod void_lineage_tests;
 mod word_scope;
+mod writer_floor;
+#[cfg(test)]
+mod writer_floor_tests;
 
 #[cfg(feature = "bench-support")]
 pub(crate) use create_action::benchmark_allocate_change_input;

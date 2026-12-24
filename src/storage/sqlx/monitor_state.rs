@@ -203,7 +203,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 version,
-                super::super::handed_pass::MIGRATION_009_BROADCAST_MEMORY_HANDED_NAME
+                super::super::recovery_records::MIGRATION_010_RECOVERY_RECORDS_NAME
             );
             sqlx::query("DROP TABLE monitor_state")
                 .execute(storage.writer())

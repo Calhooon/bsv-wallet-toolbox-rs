@@ -300,7 +300,7 @@ async fn index_007(path: &str) -> Option<String> {
 /// A store with `accepted` rows for `aa..` and `bb..` and no marker opens
 /// with `make_available` alone: the rows read `handed`, the payment it held
 /// is there, 007's index is held as either line makes it, `migrate` then
-/// answers 009 and changes nothing, and a later
+/// answers 010 and changes nothing, and a later
 /// open writes nothing (it opens under another process's held write lock).
 async fn opens_with_no_manual_step(path: &str) {
     let txids = ["aa".repeat(32), "bb".repeat(32)];
@@ -320,7 +320,7 @@ async fn opens_with_no_manual_step(path: &str) {
         .unwrap();
     assert_eq!(satoshis, 4500);
     let version = store.migrate("handed-pass", STORAGE_KEY).await.unwrap();
-    assert_eq!(version, "009_broadcast_memory_handed");
+    assert_eq!(version, "010_recovery_records");
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(store.pool())
         .await

@@ -734,11 +734,19 @@ impl Door<'_> {
                     raw_tx: Some(raw_tx.clone()),
                     ..then.process.clone()
                 };
+                // The wallet posts the copy this answer carries, and with
+                // none (`returnTXIDOnly`) the stored one, untrimmed.
+                let trimmed = if self.return_txid_only() {
+                    Vec::new()
+                } else {
+                    self.known_txids()
+                };
                 let results = super::process_action::process_action_writes(
                     self.storage,
                     &mut tx,
                     user_id,
                     &process,
+                    &trimmed,
                 )
                 .await
                 .map_err(DoorRefusal::Process)?;

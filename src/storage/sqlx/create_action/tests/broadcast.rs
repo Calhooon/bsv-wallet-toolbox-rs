@@ -523,3 +523,72 @@ async fn beef_diag_live_store() {
         walk_ms + prune_ms,
     );
 }
+
+/// The walk's fetched bytes and what they spend are stored in one write or
+/// neither is: with the record failing past its first statement the walk goes
+/// on over the bytes, and the store says "not known" of every coin, not a "no"
+/// of one the transaction spends.
+#[tokio::test]
+async fn a_fetched_transactions_inputs_are_recorded_whole_or_not_at_all() {
+    use super::super::super::recovery_reads::{spends, Recorded};
+    use crate::services::mock::{MockResponse, MockWalletServices};
+    use crate::services::traits::GetRawTxResult;
+    use std::sync::Arc;
+
+    let source = "ab".repeat(32);
+    let mut raw = vec![1, 0, 0, 0, 201];
+    for vout in 0..201u32 {
+        raw.extend([0xab; 32]);
+        raw.extend(vout.to_le_bytes());
+        raw.extend([0, 0xff, 0xff, 0xff, 0xff]);
+    }
+    raw.extend([1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x51, 0, 0, 0, 0]);
+    let mut txid = bsv_rs::primitives::sha256d(&raw);
+    txid.reverse();
+    let txid = hex::encode(txid);
+
+    for refused in [true, false] {
+        let storage = StorageSqlx::in_memory().await.unwrap();
+        storage.migrate("test", "000000").await.unwrap();
+        storage.make_available().await.unwrap();
+        let services = MockWalletServices::builder()
+            .get_raw_tx_response(MockResponse::Success(GetRawTxResult {
+                name: "mock-woc".to_string(),
+                txid: txid.clone(),
+                raw_tx: Some(raw.clone()),
+                error: None,
+                could_not_look: false,
+            }))
+            .build();
+        storage.set_services(Arc::new(services));
+        if refused {
+            sqlx::query(
+                "CREATE TRIGGER planted BEFORE INSERT ON tx_inputs WHEN NEW.vin >= 200 \
+                 BEGIN SELECT RAISE(ABORT, 'planted'); END",
+            )
+            .execute(storage.writer())
+            .await
+            .unwrap();
+        }
+        let fetched = super::super::broadcast::try_network_fallback(Some(&storage), &txid)
+            .await
+            .unwrap();
+        assert_eq!(fetched.unwrap().raw_tx, raw);
+
+        let mut c = storage.writer().acquire().await.unwrap();
+        let (last, other, rows) = if refused {
+            (Recorded::Unknown, Recorded::Unknown, (0, 0))
+        } else {
+            (Recorded::Yes, Recorded::No, (201, 1))
+        };
+        assert_eq!(spends(&mut c, &txid, &source, 200).await.unwrap(), last);
+        assert_eq!(spends(&mut c, &txid, &source, 201).await.unwrap(), other);
+        let held: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM tx_inputs), (SELECT COUNT(*) FROM proven_tx_reqs)",
+        )
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+        assert_eq!(held, rows);
+    }
+}
