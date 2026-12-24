@@ -1,5 +1,5 @@
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
-use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on};
+use crate::storage::sqlx::contested_change::leaving_out;
 use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE};
 
 /// The received rule (R1 (d)) the public allocator binds: off. Its signature
@@ -9,12 +9,6 @@ use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_C
 const ALLOW_RECEIVED: bool = false;
 
 impl StorageSqlx {
-    /// The change of `user_id` withheld now (`contested_change`).
-    pub(super) async fn withheld_change_of(&self, user_id: i64) -> Result<Vec<i64>> {
-        let mut conn = self.pool().acquire().await?;
-        withheld_change_on(&mut conn, user_id).await
-    }
-
     /// Find a spendable change output suitable for use as input.
     ///
     /// Looks for wallet-managed change in the specified basket: spendable,
@@ -53,7 +47,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
-        let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?);
+        let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
         let base_query = format!(
             r#"
             SELECT o.output_id, o.satoshis, o.vout, o.txid, o.locking_script
@@ -174,7 +168,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
-        let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?);
+        let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
         let count: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*)

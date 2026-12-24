@@ -59,6 +59,7 @@ mod user_tests;
 mod users;
 #[cfg(test)]
 mod validation_tests;
+mod withheld;
 mod writer;
 pub(crate) use door_notes::InstanceNote;
 pub(crate) use offers::OFFERED_AGAIN_NOTE;
@@ -278,6 +279,8 @@ pub struct StorageSqlx {
     /// The host's pace for offering a payment again, and when the next
     /// re-ask is due.
     offer_clock: Arc<reasks::OfferClock>,
+    /// The change withheld, as last read, until the store changes.
+    withheld: Arc<tokio::sync::Mutex<Option<withheld::Kept>>>,
     /// Tests only: the next process step answers busy at its first write,
     /// inside its write transaction.
     #[cfg(test)]
@@ -328,6 +331,7 @@ impl Clone for StorageSqlx {
             in_flight_picks: Arc::clone(&self.in_flight_picks),
             proof_asks: Arc::clone(&self.proof_asks),
             offer_clock: Arc::clone(&self.offer_clock),
+            withheld: Arc::clone(&self.withheld),
             #[cfg(test)]
             busy_next_process_action: Arc::clone(&self.busy_next_process_action),
             #[cfg(test)]
@@ -468,6 +472,7 @@ impl StorageSqlx {
             in_flight_picks: Default::default(),
             proof_asks: Default::default(),
             offer_clock: Default::default(),
+            withheld: Default::default(),
             #[cfg(test)]
             busy_next_process_action: Default::default(),
             #[cfg(test)]

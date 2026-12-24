@@ -7,6 +7,10 @@ use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
 
+/// The outputs `o` a listing counts, by the word of their transaction `t`.
+pub(super) const COUNTED: &str = "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
+     AND NOT (t.status = 'sending' AND t.is_outgoing = 0)";
+
 impl StorageSqlx {
     pub(super) async fn list_outputs_impl(
         &self,
@@ -135,11 +139,9 @@ impl StorageSqlx {
         let withheld = if may_withhold {
             self.withheld_change_of(user_id).await?
         } else {
-            Vec::new()
+            Default::default()
         };
-        let counted = "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
-             AND NOT (t.status = 'sending' AND t.is_outgoing = 0)";
-        let listed = format!("{counted} {}", leaving_out(&withheld));
+        let listed = format!("{COUNTED} {}", leaving_out(&withheld.ids));
 
         // Build the main query
         let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
@@ -170,30 +172,26 @@ impl StorageSqlx {
                 .fetch_all(&self.reader)
                 .await?;
 
-            // The total: all, less those withheld, which are sought by their
-            // key, so no coin is held against the list of them.
-            let basket = basket_id.map_or("", |_| " AND o.basket_id = ?2");
-            let count = |from: &str| {
-                format!(
-                    "SELECT COUNT(*) FROM {from} \
-                     JOIN transactions t ON o.transaction_id = t.transaction_id \
-                     WHERE o.user_id = ?1 AND o.spendable = 1 AND {counted}{basket}"
-                )
-            };
-            let mut total = count("outputs o");
-            if !withheld.is_empty() {
-                let ids = serde_json::to_string(&withheld)?;
-                let left_out = count(&format!(
-                    "json_each('{ids}') w CROSS JOIN outputs o ON o.output_id = w.value"
-                ));
-                total = format!("SELECT ({total}) - ({left_out})");
+            // The total: all, less those withheld, so no coin is held
+            // against the list of them.
+            let mut count_sql = format!(
+                r#"
+                SELECT COUNT(*) as total FROM outputs o
+                JOIN transactions t ON o.transaction_id = t.transaction_id
+                WHERE o.user_id = ? AND o.spendable = 1 AND {COUNTED}
+                "#
+            );
+
+            if basket_id.is_some() {
+                count_sql.push_str(" AND o.basket_id = ?");
             }
-            let query = sqlx::query_scalar(sqlx::AssertSqlSafe(total)).bind(user_id);
-            let query = match basket_id {
-                Some(basket_id) => query.bind(basket_id),
-                None => query,
-            };
-            let total: i64 = query.fetch_one(&self.reader).await?;
+
+            let count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql)).bind(user_id);
+            let count_row = bind_all(count_query, basket_id)
+                .fetch_one(&self.reader)
+                .await?;
+            let total: i64 = count_row.get("total");
+            let total = (total - i64::from(withheld.counted(basket_id))).max(0);
 
             (rows, total as u32)
         } else {
