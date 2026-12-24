@@ -424,3 +424,113 @@ fn an_outpoint_is_read_as_the_reference_sends_it_and_no_other_way() {
         );
     }
 }
+
+#[test]
+fn a_create_request_without_a_field_the_reference_always_sends_is_refused_by_its_name() {
+    let mut names = 0;
+    for (within, optional) in [
+        ("", &["description", "inputBEEF"][..]),
+        ("/options", &["trustSelf"]),
+        (
+            "/inputs/0",
+            &["outpoint", "inputDescription", "unlockingScript"],
+        ),
+        (
+            "/outputs/0",
+            &[
+                "lockingScript",
+                "satoshis",
+                "outputDescription",
+                "basket",
+                "customInstructions",
+            ],
+        ),
+    ] {
+        let fields = create_request().pointer(within).unwrap().clone();
+        for field in fields.as_object().unwrap().keys() {
+            if optional.contains(&field.as_str()) {
+                continue;
+            }
+            let name = match within {
+                "" => field.clone(),
+                "/options" => format!("options.{field}"),
+                _ => format!("{}[0].{field}", &within[1..within.len() - 2]),
+            };
+            let refusal = create_refusal(|request| {
+                let holder = request.pointer_mut(within).unwrap();
+                holder.as_object_mut().unwrap().remove(field);
+            });
+            assert!(
+                refusal.starts_with(&format!("The {name} parameter must be a")),
+                "{name}: {refusal}"
+            );
+            names += 1;
+        }
+    }
+    assert_eq!(names, 13 + 8 + 2 + 1);
+}
+
+#[test]
+fn a_flag_that_contradicts_its_option_is_refused() {
+    for (flag, option) in [
+        ("isNoSend", "noSend"),
+        ("isDelayed", "acceptDelayedBroadcast"),
+        ("isSendWith", "sendWith"),
+    ] {
+        let refusal = create_refusal(|request| request[flag] = json!(false));
+        let text = format!("The {flag} parameter must be what options.{option} says");
+        assert_eq!(refusal, text);
+    }
+}
+
+#[test]
+fn the_flags_are_the_references_for_each_kind_of_action() {
+    let output = json!([{"lockingScript": "51", "satoshis": 1, "outputDescription": "output"}]);
+    let input = |script: Value| {
+        let mut input = json!({"outpoint": format!("{}.0", "ab".repeat(32)),
+            "inputDescription": "input", "unlockingScriptLength": 1});
+        if !script.is_null() {
+            input["unlockingScript"] = script;
+        }
+        json!([input])
+    };
+    let named = json!({"sendWith": ["cd".repeat(32)]});
+    // [isNewTx, isSendWith, isRemixChange, isSignAction]
+    for (args, flags) in [
+        (json!({}), [true, false, true, false]),
+        (json!({"options": named}), [false, true, false, false]),
+        (
+            json!({"outputs": output, "options": named}),
+            [true, true, false, false],
+        ),
+        (
+            json!({"outputs": output, "options": {"signAndProcess": false}}),
+            [true, false, false, true],
+        ),
+        (
+            json!({"inputs": input(json!("51"))}),
+            [true, false, false, false],
+        ),
+        (
+            json!({"inputs": input(Value::Null)}),
+            [true, false, false, true],
+        ),
+    ] {
+        let mut whole = args.clone();
+        whole["description"] = json!("wire scene");
+        let args: CreateActionArgs = serde_json::from_value(whole).unwrap();
+        let valid = ValidCreateActionArgs::from(args.clone());
+        let derived = [
+            valid.is_new_tx,
+            valid.is_send_with,
+            valid.is_remix_change,
+            valid.is_sign_action,
+        ];
+        assert_eq!(derived, flags, "{args:?}");
+        // What this client sends, this crate's reader takes.
+        let mut params = [json!({}), serde_json::to_value(valid).unwrap()];
+        super::wire::request_params("createAction", &mut params);
+        let [_, sent] = params;
+        super::read_create_action_args(sent).unwrap();
+    }
+}

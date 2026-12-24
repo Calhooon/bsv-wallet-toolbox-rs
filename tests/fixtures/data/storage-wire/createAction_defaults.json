@@ -1,0 +1,55 @@
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "createAction",
+  "params": [
+    {
+      "identityKey": "021111111111111111111111111111111111111111111111111111111111111111",
+      "isActive": true,
+      "userId": 7
+    },
+    {
+      "description": "storage wire scene",
+      "includeAllSourceTransactions": true,
+      "inputs": [
+        {
+          "inputDescription": "wire input",
+          "outpoint": {
+            "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+            "vout": 1
+          },
+          "sequenceNumber": 4294967295,
+          "unlockingScript": "51",
+          "unlockingScriptLength": 1
+        }
+      ],
+      "isDelayed": true,
+      "isNewTx": true,
+      "isNoSend": false,
+      "isRemixChange": false,
+      "isSendWith": false,
+      "isSignAction": false,
+      "labels": [],
+      "lockTime": 0,
+      "options": {
+        "acceptDelayedBroadcast": true,
+        "knownTxids": [],
+        "noSend": false,
+        "noSendChange": [],
+        "randomizeOutputs": true,
+        "returnTXIDOnly": false,
+        "sendWith": [],
+        "signAndProcess": true
+      },
+      "outputs": [
+        {
+          "lockingScript": "51",
+          "outputDescription": "wire output",
+          "satoshis": 100,
+          "tags": []
+        }
+      ],
+      "version": 1
+    }
+  ]
+}

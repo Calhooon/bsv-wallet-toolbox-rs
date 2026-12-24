@@ -4,7 +4,8 @@ This audits every literal `rpc_call` in `src/storage/client/storage_client.rs`
 against `ts-stack@edf6e03dad39bd7bc4fc6e73e64de3a2b6f805c9`. There are 41 call
 sites and 40 distinct method names. `insertCertificateAuth` has two callers.
 The request witnesses are `tests/fixtures/data/storage-wire/<method>.json`,
-plus `insertCertificateAuth_with_fields.json`, read by `tests/storage_wire.rs`.
+plus `insertCertificateAuth_with_fields.json` and `createAction_defaults.json`
+(a call that leaves every option out), read by `tests/storage_wire.rs`.
 They exercise the real client against loopback mockito without authentication,
 signing, payment, broadcasting, or explorer calls. A null mock response is only
 a terminator for request capture; it makes no claim about result compatibility.
@@ -49,7 +50,7 @@ share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
 Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
-differs and fixed 18; moves with bsv-rs #105 6; owner's word 8;
+differs and fixed 19; moves with bsv-rs #105 6; owner's word 8;
 reference-only 13; toolbox-only 20. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
@@ -65,7 +66,8 @@ This crate has no server; a host writes one over `StorageSqlx`. It reads
 `params[1]` of `createAction` with `storage::client::read_create_action_args`
 (feature `remote`), which takes the reference's shape and refuses the one an
 earlier client of this crate sends, naming the field. Reading the request as
-bsv-rs's own type tells neither from the other. `tests/storage_wire_coin_tests.rs`
+bsv-rs's own type tells neither from the other, and a flag that contradicts its
+option (`isNoSend`, `isDelayed`, `isSendWith`) is refused. `tests/storage_wire_coin_tests.rs`
 is such a server over a real store.
 
 ## Method inventory
@@ -155,7 +157,8 @@ hold, or a validation/encoding decision beyond renaming this storage wire.
 | D2 | `options.sendWith:A[]?` | `H[]` V670 | H[] | moved with bsv-rs #105 at beta.2 |
 | D3 | `options.returnTxidOnly:F?` | `returnTXIDOnly:F` V665 | same | moved with bsv-rs #105 at beta.2 |
 | D4 | `options.noSendChange:{txid:H,vout:N}[]` | same V682-684,702 | validated OutPoint objects | differs and fixed (#318); was `S[] (H.N)`, #105's public BRC form, which is not changed |
-| C missing defaults | optional arrays, options and numbers may be absent; own derived defaults | fully validated V751-806, default delayed true, flags derived from validated inputs | uses validated values | owner's word; validation/default behavior is not a wire rename |
+| C missing defaults | every array, option and number, defaults filled: `inputs,outputs,labels,tags,knownTxids,noSendChange,sendWith` `[]`, `lockTime` 0, `version` 1, `sequenceNumber` 0xffffffff, `unlockingScriptLength` the script's, `signAndProcess,acceptDelayedBroadcast,randomizeOutputs` true, `returnTXIDOnly,noSend` false; flags derived from the filled arguments | same V602-829 | uses validated values | differs and fixed (#318); an absent option was left out, `isDelayed` was false by default, `isNewTx` false for a remix of change, and `isSignAction` was `signAndProcess` |
+| C names | labels, baskets and tags in the caller's spelling | trimmed and lowercased V409-419 | as sent | owner's word; the list, internalize and relinquish calls send the caller's spelling too, so one call alone cannot move, and rows already stored keep theirs |
 | Create extra | absent | `isTestWerrReviewActions:F,randomVals:N[]?,logger:O?` V710,728,565 | optional behavior/test hooks | reference-only |
 | Process | `isNewTx:F,isSendWith:F,isNoSend:F,isDelayed:F,reference:B?,txid:H?,rawTx:A?,sendWith:H[]` | same I352-361 | same | same |
 | Process extra | absent | `logger:O?` I361 | remote logging object | reference-only |
@@ -314,8 +317,7 @@ embedded SDK types remain material interoperability limits. No public type,
 schema, pin, SQL implementation, or local storage fixture is changed.
 
 The captain should file separate findings for the owner groups: validated
-storage args and default semantics (including the listOutputs
-flags); proof-update request/result shape; sync deletion/proof/expiry metadata;
+storage args (the listOutputs flags); proof-update request/result shape; sync deletion/proof/expiry metadata;
 structured sync errors and logs; lifecycle and unsupported remote methods.
 The CLI uses a toolbox wallet against toolbox storage, so these wire renames
 are invisible unless it points at a reference server. Tell the bsv-rs captain

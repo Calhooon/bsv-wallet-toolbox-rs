@@ -72,13 +72,17 @@ required by the storage server. This mirrors TypeScript's `ValidCreateActionArgs
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `is_new_tx` | `bool` | True when creating a new transaction (typically true for createAction) |
-| `is_no_send` | `bool` | True when `options.noSend` is true - creates tx but doesn't broadcast |
-| `is_delayed` | `bool` | True when `options.acceptDelayedBroadcast` is true |
-| `is_send_with` | `bool` | True when `options.sendWith` has items |
-| `is_remix_change` | `bool` | True for change-only remix transactions (no explicit inputs/outputs) |
-| `is_sign_action` | `bool` | True when `options.signAndProcess` is true |
+| `is_new_tx` | `bool` | Inputs or outputs are named, or `is_remix_change` |
+| `is_no_send` | `bool` | `options.noSend` (default false) |
+| `is_delayed` | `bool` | `options.acceptDelayedBroadcast` (default true) |
+| `is_send_with` | `bool` | `options.sendWith` has items |
+| `is_remix_change` | `bool` | No inputs, no outputs and no `sendWith` |
+| `is_sign_action` | `bool` | A new transaction a `signAction` completes: `signAndProcess` false, or an input with no unlocking script |
 | `include_all_source_transactions` | `bool` | True to include all ancestor transactions in BEEF |
+
+The conversion also fills every default the reference's `validateCreateActionArgs`
+fills. A wallet of this crate still reads an absent `acceptDelayedBroadcast` as
+false: its post follows `processAction`'s `isDelayed`, which it sends itself.
 
 **Usage**: The `create_action` method automatically converts `CreateActionArgs` to `ValidCreateActionArgs`:
 

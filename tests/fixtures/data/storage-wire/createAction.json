@@ -33,7 +33,7 @@
       "isNoSend": true,
       "isRemixChange": false,
       "isSendWith": true,
-      "isSignAction": true,
+      "isSignAction": false,
       "labels": [
         "  LaBeL "
       ],

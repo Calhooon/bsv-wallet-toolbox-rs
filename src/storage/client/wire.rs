@@ -260,6 +260,52 @@ fn require_outpoint(value: Option<&Value>, name: &str) -> Result<()> {
     ))
 }
 
+type Is = fn(&Value) -> bool;
+
+/// Refuses `args` by the name of the first field in `fields` that is not
+/// there in the kind the reference's client always sends.
+fn require(args: &Value, within: &str, fields: &[(&str, Is, &str)]) -> Result<()> {
+    for (field, is, kind) in fields {
+        if !args.get(field).is_some_and(is) {
+            let must_be =
+                format!("{kind}; a client before 0.14.0 may leave it out and must be upgraded");
+            return Err(refused(&format!("{within}{field}"), &must_be));
+        }
+    }
+    Ok(())
+}
+
+const ARRAY: (Is, &str) = (Value::is_array, "an array");
+const BOOLEAN: (Is, &str) = (Value::is_boolean, "a boolean");
+const INTEGER: (Is, &str) = (Value::is_i64, "an integer");
+const OBJECT: (Is, &str) = (Value::is_object, "an object");
+
+const fn field(name: &'static str, kind: (Is, &'static str)) -> (&'static str, Is, &'static str) {
+    (name, kind.0, kind.1)
+}
+
+/// Each flag that repeats an option says what the option says: the
+/// reference's server acts on the flag, a store of this crate on the option.
+fn require_flags_of_options(args: &Value, options: &Value) -> Result<()> {
+    let sends_with = options["sendWith"]
+        .as_array()
+        .is_some_and(|s| !s.is_empty());
+    for (flag, option, says) in [
+        ("isNoSend", "noSend", options["noSend"] == true),
+        (
+            "isDelayed",
+            "acceptDelayedBroadcast",
+            options["acceptDelayedBroadcast"] == true,
+        ),
+        ("isSendWith", "sendWith", sends_with),
+    ] {
+        if args[flag] != says {
+            return Err(refused(flag, &format!("what options.{option} says")));
+        }
+    }
+    Ok(())
+}
+
 /// Reads the arguments of a `createAction` request, `params[1]`, as a server
 /// over a store of this crate must: in the shape the reference's client sends.
 ///
@@ -267,12 +313,54 @@ fn require_outpoint(value: Option<&Value>, name: &str) -> Result<()> {
 /// [`Error::ValidationError`] naming the field. Reading the request as a
 /// [`CreateActionArgs`] directly tells neither shape from the other.
 pub fn read_create_action_args(args: Value) -> Result<CreateActionArgs> {
-    let inputs = args.get("inputs").and_then(Value::as_array);
-    for (i, input) in inputs.into_iter().flatten().enumerate() {
+    require(
+        &args,
+        "",
+        &[
+            field("inputs", ARRAY),
+            field("outputs", ARRAY),
+            field("lockTime", INTEGER),
+            field("version", INTEGER),
+            field("labels", ARRAY),
+            field("options", OBJECT),
+            field("isNewTx", BOOLEAN),
+            field("isNoSend", BOOLEAN),
+            field("isDelayed", BOOLEAN),
+            field("isSendWith", BOOLEAN),
+            field("isRemixChange", BOOLEAN),
+            field("isSignAction", BOOLEAN),
+            field("includeAllSourceTransactions", BOOLEAN),
+        ],
+    )?;
+    let options = &args["options"];
+    require(
+        options,
+        "options.",
+        &[
+            field("signAndProcess", BOOLEAN),
+            field("acceptDelayedBroadcast", BOOLEAN),
+            field("knownTxids", ARRAY),
+            field("returnTXIDOnly", BOOLEAN),
+            field("noSend", BOOLEAN),
+            field("noSendChange", ARRAY),
+            field("sendWith", ARRAY),
+            field("randomizeOutputs", BOOLEAN),
+        ],
+    )?;
+    require_flags_of_options(&args, options)?;
+    for (i, input) in args["inputs"].as_array().into_iter().flatten().enumerate() {
         require_outpoint(input.get("outpoint"), &format!("inputs[{i}].outpoint"))?;
+        let within = format!("inputs[{i}].");
+        let numbers = [
+            field("unlockingScriptLength", INTEGER),
+            field("sequenceNumber", INTEGER),
+        ];
+        require(input, &within, &numbers)?;
     }
-    let kept = args.pointer("/options/noSendChange");
-    let kept = kept.and_then(Value::as_array);
+    for (i, output) in args["outputs"].as_array().into_iter().flatten().enumerate() {
+        require(output, &format!("outputs[{i}]."), &[field("tags", ARRAY)])?;
+    }
+    let kept = options["noSendChange"].as_array();
     for (i, outpoint) in kept.into_iter().flatten().enumerate() {
         require_outpoint(Some(outpoint), &format!("options.noSendChange[{i}]"))?;
     }
