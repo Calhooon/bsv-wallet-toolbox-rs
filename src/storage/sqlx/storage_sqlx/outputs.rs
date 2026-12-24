@@ -2,6 +2,7 @@ use super::list_outputs::{bind_all, push_page};
 use super::{
     AuthId, FindOutputsArgs, RelinquishOutputArgs, Result, Row, StorageSqlx, TableOutput, Utc,
 };
+use crate::storage::sqlx::kept_script::KeptScripts;
 
 impl StorageSqlx {
     // =========================================================================
@@ -97,11 +98,16 @@ impl StorageSqlx {
         }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
+        let mut scripts = KeptScripts::default();
         let mut outputs = Vec::new();
         for row in rows {
             let mut output = output_from_row(&row)?;
             if args.no_script.unwrap_or(false) {
                 output.locking_script = None;
+            } else {
+                output.locking_script = self
+                    .whole_script(&mut scripts, output.output_id, output.locking_script)
+                    .await?;
             }
             outputs.push(output);
         }
@@ -116,12 +122,21 @@ impl StorageSqlx {
         txid: &str,
         vout: u32,
     ) -> Result<Option<TableOutput>> {
-        Ok(self
+        let Some(row) = self
             .find_output_row_by_outpoint(user_id, txid, vout)
             .await?
-            .as_ref()
-            .map(output_from_row)
-            .transpose()?)
+        else {
+            return Ok(None);
+        };
+        let mut output = output_from_row(&row)?;
+        output.locking_script = self
+            .whole_script(
+                &mut KeptScripts::default(),
+                output.output_id,
+                output.locking_script,
+            )
+            .await?;
+        Ok(Some(output))
     }
 
     /// Keep nullable columns intact for stored-input validation before mapping.

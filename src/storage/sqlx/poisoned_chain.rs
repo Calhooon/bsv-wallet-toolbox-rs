@@ -54,6 +54,7 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::WalletServices;
 
+use super::kept_script::KeptScripts;
 use super::locked_inputs::locked_verdict_label;
 use super::storage_sqlx::StorageSqlx;
 
@@ -253,6 +254,20 @@ pub async fn utxo_verdict(
     locking_script: &[u8],
 ) -> UtxoVerdict {
     services.is_utxo(txid, vout, locking_script).await
+}
+
+/// [`utxo_verdict`] of a coin of this store: `Unknown` with no services, and
+/// with no script to ask with (`StorageSqlx::script_to_ask_with`).
+pub(super) async fn coin_verdict(
+    services: Option<&dyn WalletServices>,
+    txid: &str,
+    vout: u32,
+    locking_script: Option<&[u8]>,
+) -> UtxoVerdict {
+    match (services, locking_script) {
+        (Some(services), Some(script)) => utxo_verdict(services, txid, vout, script).await,
+        _ => UtxoVerdict::Unknown,
+    }
 }
 
 impl StorageSqlx {
@@ -753,6 +768,7 @@ impl StorageSqlx {
         .await?;
         // (output, its source, vout, satoshis) an explorer lists unspent.
         let mut unspent: Vec<(i64, String, i64, i64)> = Vec::new();
+        let mut scripts = KeptScripts::default();
         for input in &inputs {
             let output_id: i64 = input.get("output_id");
             let parent_id: i64 = input.get("parent_id");
@@ -769,12 +785,11 @@ impl StorageSqlx {
                 );
                 continue;
             }
-            let locking_script: Option<Vec<u8>> = input.get("locking_script");
-            let script = locking_script.as_deref().unwrap_or(&[]);
-            let verdict = match services {
-                Some(services) => utxo_verdict(services, &source_txid, vout as u32, script).await,
-                None => UtxoVerdict::Unknown,
-            };
+            let script = self
+                .script_to_ask_with(&mut scripts, output_id, input.get("locking_script"))
+                .await?;
+            let verdict =
+                coin_verdict(services, &source_txid, vout as u32, script.as_deref()).await;
             match verdict {
                 UtxoVerdict::UnspentHint => {
                     unspent.push((output_id, source_txid, vout, satoshis));

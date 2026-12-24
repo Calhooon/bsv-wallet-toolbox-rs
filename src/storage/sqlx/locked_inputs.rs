@@ -32,7 +32,8 @@ use sqlx::Row;
 use crate::error::Result;
 use crate::services::WalletServices;
 
-use super::poisoned_chain::{utxo_verdict, UtxoVerdict};
+use super::kept_script::KeptScripts;
+use super::poisoned_chain::{coin_verdict, UtxoVerdict};
 use super::storage_sqlx::StorageSqlx;
 use super::stored_spenders::{ClosedOutput, Opening};
 
@@ -341,6 +342,7 @@ impl StorageSqlx {
         let due = self.locked_inputs_due(limit.max(1)).await?;
         report.due = due.len();
 
+        let mut scripts = KeptScripts::default();
         for (index, row) in due.iter().enumerate() {
             let source_txid = row.source_txid.clone().unwrap_or_default();
             let locked_by = row.locked_by.clone().unwrap_or_default();
@@ -389,8 +391,11 @@ impl StorageSqlx {
             if index > 0 {
                 tokio::time::sleep(STRANGER_SPEND_LOOKUP_PACE).await;
             }
-            let script = row.locking_script.as_deref().unwrap_or(&[]);
-            let verdict = utxo_verdict(services, &source_txid, check.vout, script).await;
+            let script = self
+                .script_to_ask_with(&mut scripts, row.output_id, row.locking_script.clone())
+                .await?;
+            let verdict =
+                coin_verdict(Some(services), &source_txid, check.vout, script.as_deref()).await;
             // A provider's unspent word returns the coin only where the store
             // holds no spender of it.
             let output = ClosedOutput {

@@ -6,6 +6,7 @@ use crate::storage::sqlx::contested_change::{leaving_out, ANY_RECORD};
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
+use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 
 /// The outputs `o` a listing counts, by the word of their transaction `t`.
 pub(super) const COUNTED: &str = "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
@@ -268,6 +269,7 @@ impl StorageSqlx {
         // Convert rows to WalletOutput
         let mut outputs: Vec<WalletOutput> = Vec::new();
         let mut txids_for_beef: Vec<String> = Vec::new();
+        let mut scripts = KeptScripts::default();
 
         for row in &output_rows {
             let output_id: i64 = row.get("output_id");
@@ -277,7 +279,10 @@ impl StorageSqlx {
             let satoshis: i64 = row.get("satoshis");
             let spendable: i32 = row.get("spendable");
             let locking_script: Option<Vec<u8>> = if include_locking_scripts {
-                row.get("locking_script")
+                let script = self
+                    .whole_script(&mut scripts, output_id, row.get("locking_script"))
+                    .await?;
+                Some(script.ok_or_else(|| not_held(&output_id.to_string()))?)
             } else {
                 None
             };

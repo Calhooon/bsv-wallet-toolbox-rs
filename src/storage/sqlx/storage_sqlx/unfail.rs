@@ -3,6 +3,7 @@ use super::{
     WalletStorageReader,
 };
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
+use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::stored_spenders::{
     drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_to_try,
     ClosedOutput, Opening, StoredSpenders,
@@ -191,6 +192,7 @@ impl StorageSqlx {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool> {
         let mut asked = false;
+        let mut scripts = KeptScripts::default();
         for (event_id, details) in records {
             let Some(output_id) = parse_withheld(details) else {
                 drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
@@ -232,15 +234,18 @@ impl StorageSqlx {
                 self.keep_withheld(*event_id, &output, &held, now).await?;
                 continue;
             }
+            let script = self
+                .script_to_ask_with(&mut scripts, output_id, row.get("locking_script"))
+                .await?;
+            let Some(script) = script else {
+                renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?;
+                continue;
+            };
             if asked {
                 tokio::time::sleep(STRANGER_SPEND_LOOKUP_PACE).await;
             }
             asked = true;
-            let script: Option<Vec<u8>> = row.get("locking_script");
-            match services
-                .is_utxo(&txid, vout as u32, script.as_deref().unwrap_or(&[]))
-                .await
-            {
+            match services.is_utxo(&txid, vout as u32, &script).await {
                 UtxoVerdict::UnspentHint => {
                     match self.open_if_unspent_here(&output, Some(*event_id)).await? {
                         // The record went in the opening's write.

@@ -11,6 +11,7 @@ use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
 use crate::rng::RandomSource;
 use crate::storage::entities::TableOutputBasket;
+use crate::storage::sqlx::kept_script::KeptScripts;
 use sqlx::sqlite::SqliteConnection;
 
 /// Parameters for change generation.
@@ -56,6 +57,7 @@ pub(super) async fn plan_change(
     available_change_count: usize,
     pick: &mut ChangePick<'_>,
     rng: &RandomSource,
+    scripts: &mut KeptScripts,
 ) -> Result<(GenerateChangeResult, String)> {
     let fee_rate = DEFAULT_FEE_RATE_SAT_PER_KB;
 
@@ -168,6 +170,7 @@ pub(super) async fn plan_change(
                     &derivation_prefix,
                     pick,
                     rng,
+                    scripts,
                 )
                 .await?
             }
@@ -182,6 +185,7 @@ pub(super) async fn plan_change(
             &derivation_prefix,
             pick,
             rng,
+            scripts,
         )
         .await?
     };
@@ -274,6 +278,7 @@ async fn generate_change(
     derivation_prefix: &str,
     pick: &mut ChangePick<'_>,
     rng: &RandomSource,
+    scripts: &mut KeptScripts,
 ) -> Result<GenerateChangeResult> {
     let mut allocated_inputs: Vec<AllocatedChangeInput> = Vec::new();
     let mut change_outputs: Vec<ChangeOutput> = Vec::new();
@@ -388,6 +393,7 @@ async fn generate_change(
                         pick,
                         index,
                         *output_id,
+                        scripts,
                     )
                     .await?,
                 )
@@ -406,6 +412,7 @@ async fn generate_change(
                     transaction_id,
                     target_sats,
                     pick,
+                    scripts,
                 )
                 .await?
             } else {

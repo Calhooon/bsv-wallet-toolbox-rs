@@ -177,8 +177,8 @@ pub async fn insert_output(
 ) -> i64 {
     sqlx::query(
         "INSERT INTO outputs (user_id, transaction_id, spendable, change, vout, satoshis, \
-         provided_by, purpose, type, txid, spent_by) \
-         VALUES (?, ?, ?, 1, ?, ?, 'storage', 'change', 'P2PKH', ?, ?)",
+         provided_by, purpose, type, txid, locking_script, spent_by) \
+         VALUES (?, ?, ?, 1, ?, ?, 'storage', 'change', 'P2PKH', ?, X'51', ?)",
     )
     .bind(user)
     .bind(transaction_id)
