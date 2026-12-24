@@ -14,7 +14,10 @@ use super::named_input_tests::{
 use super::own_word_tests::past_the_memory_budget;
 use crate::services::mock::MockWalletServices;
 use crate::storage::client::StorageClient;
-use crate::storage::{AuthId, MonitorStorage, StorageProcessActionArgs, WalletStorageWriter};
+use crate::storage::{
+    AuthId, MonitorStorage, StorageProcessActionArgs, WalletStorageReader, WalletStorageSync,
+    WalletStorageWriter,
+};
 use crate::{StorageSqlx, Wallet};
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::template::{SignOutputs, SigningContext};
@@ -57,7 +60,7 @@ enum Meets {
     TakenAndSilent,
 }
 
-struct Server {
+pub(super) struct Server {
     store: StorageSqlx,
     meets: Mutex<Meets>,
     calls: Mutex<Vec<String>>,
@@ -127,6 +130,26 @@ impl Server {
                 store.abort_action(&auth(), read(&params[1])).await,
                 Form::Reference,
             ),
+            "listOutputs" => answered(store.list_outputs(&auth(), read(&params[1])).await, form),
+            "listActions" => answered(store.list_actions(&auth(), read(&params[1])).await, form),
+            "findOutputsAuth" => {
+                // The wire's `partial` holds the filter's fields.
+                let mut args = params[1].clone();
+                let partial = args["partial"].take();
+                let fields = args.as_object_mut().unwrap();
+                fields.extend(partial.as_object().cloned().unwrap_or_default());
+                answered(store.find_outputs(&auth(), read(&args)).await, form)
+            }
+            "getSyncChunk" => answered(store.get_sync_chunk(read(&params[0])).await, form),
+            "processSyncChunk" => {
+                let mut chunk = params[1].clone();
+                // The wire's name for it, as a server of this store reads it.
+                for output in chunk["outputs"].as_array_mut().into_iter().flatten() {
+                    output["outputType"] = output["type"].take();
+                }
+                let done = store.process_sync_chunk(read(&params[0]), read(&chunk));
+                answered(done.await, form)
+            }
             other => json!({"error": {"code": -32601, "message": format!("no {other}")}}),
         }
     }
@@ -168,6 +191,29 @@ impl Server {
     }
 }
 
+/// A server that holds `store`, and a client of it.
+pub(super) async fn served(
+    store: StorageSqlx,
+    root: PrivateKey,
+) -> (Arc<Server>, StorageClient<ProtoWallet>) {
+    let server = Arc::new(Server {
+        store,
+        meets: Mutex::new(Meets::Store(Form::Reference)),
+        calls: Mutex::default(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serving = Arc::clone(&server);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(Arc::clone(&serving).serve(stream));
+        }
+    });
+    let client = StorageClient::new_unauthenticated(ProtoWallet::new(Some(root)), url)
+        .with_timeout(Duration::from_secs(5));
+    (server, client)
+}
+
 /// A wallet over the client, and the server's store beside it.
 struct Remote {
     scene: NamedInputScene,
@@ -188,22 +234,8 @@ impl Remote {
         for tag in 1..=3 {
             fund_tagged(&scene.wallet, &own_lock(&scene.wallet), tag).await;
         }
-        let server = Arc::new(Server {
-            store: scene.wallet.storage().clone(),
-            meets: Mutex::new(Meets::Store(Form::Reference)),
-            calls: Mutex::default(),
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let serving = Arc::clone(&server);
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(Arc::clone(&serving).serve(stream));
-            }
-        });
         let root = scene.wallet.proto_wallet.key_deriver().root_key().clone();
-        let client = StorageClient::new_unauthenticated(ProtoWallet::new(Some(root.clone())), url)
-            .with_timeout(Duration::from_secs(5));
+        let (server, client) = served(scene.wallet.storage().clone(), root.clone()).await;
         let wallet = Wallet::new(Some(root), client, MockWalletServices::new())
             .await
             .unwrap();

@@ -58,8 +58,8 @@ async fn insert_output(
 ) -> i64 {
     let now = Utc::now();
     sqlx::query(
-        "INSERT INTO outputs (user_id, transaction_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid, spent_by, created_at, updated_at) \
-         VALUES (?, ?, ?, 1, 0, 9000, 'storage', 'change', 'P2PKH', ?, ?, ?, ?)",
+        "INSERT INTO outputs (user_id, transaction_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid, locking_script, spent_by, created_at, updated_at) \
+         VALUES (?, ?, ?, 1, 0, 9000, 'storage', 'change', 'P2PKH', ?, X'51', ?, ?, ?)",
     )
     .bind(user_id)
     .bind(transaction_id)
