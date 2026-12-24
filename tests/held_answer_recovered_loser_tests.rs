@@ -83,7 +83,6 @@ async fn a_recovered_row_is_queued_as_the_competitor_of_the_action_holding_its_i
     // An instance takes R.
     store
         .update_transaction_status_after_post(
-            &f.x,
             &f.txid,
             &BroadcastOutcome::Success,
             &[common::accepted(&f.txid)],

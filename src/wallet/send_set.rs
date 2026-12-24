@@ -19,13 +19,12 @@ use bsv_rs::transaction::Beef;
 
 use crate::services::{PostBeefResult, WalletServices};
 use crate::storage::broadcast::{classify_broadcast_results, classify_for_txid, BroadcastOutcome};
-use crate::storage::{AuthId, FindProvenTxReqsArgs, SendWithResult, WalletStorageProvider};
+use crate::storage::{FindProvenTxReqsArgs, SendWithResult, WalletStorageProvider};
 
 /// The named transactions the process step moved to `sending` in this call:
 /// an entry `sending` whose request carries the action's own batch.
 async fn moved_in_this_call<S: WalletStorageProvider>(
     storage: &S,
-    auth: &AuthId,
     txid: &str,
     results: Option<&[SendWithResult]>,
 ) -> Vec<(String, Vec<u8>, Vec<u8>)> {
@@ -41,13 +40,10 @@ async fn moved_in_this_call<S: WalletStorageProvider>(
     let mut asked = named.clone();
     asked.push(txid.to_string());
     let reqs = match storage
-        .find_proven_tx_reqs(
-            auth,
-            FindProvenTxReqsArgs {
-                txids: Some(asked),
-                ..Default::default()
-            },
-        )
+        .find_proven_tx_reqs(FindProvenTxReqsArgs {
+            txids: Some(asked),
+            ..Default::default()
+        })
         .await
     {
         Ok(reqs) => reqs,
@@ -175,7 +171,6 @@ fn the_set(
 pub(super) async fn post_action_with_named<S, V>(
     storage: &S,
     services: &V,
-    auth: &AuthId,
     txid: &str,
     beef_bytes: &[u8],
     send_with_results: &mut Option<Vec<SendWithResult>>,
@@ -183,7 +178,7 @@ pub(super) async fn post_action_with_named<S, V>(
     S: WalletStorageProvider,
     V: WalletServices,
 {
-    let named = moved_in_this_call(storage, auth, txid, send_with_results.as_deref()).await;
+    let named = moved_in_this_call(storage, txid, send_with_results.as_deref()).await;
     let (beef, txids) = the_set(txid, beef_bytes, named);
     tracing::debug!(txid = %txid, txids = ?txids, beef_len = beef.len(), "Posting the action and its named transactions");
     let (words, fault): (Vec<PostBeefResult>, Option<String>) =
@@ -195,7 +190,6 @@ pub(super) async fn post_action_with_named<S, V>(
         let outcome = outcome_of(posted, txids.len(), &words, fault.as_deref());
         super::wallet::record_post(
             storage,
-            auth,
             posted,
             &outcome,
             (&words, fault.as_deref()),

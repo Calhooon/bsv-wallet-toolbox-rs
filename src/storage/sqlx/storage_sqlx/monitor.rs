@@ -5,9 +5,9 @@
 use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
 
 use super::{
-    async_trait, Duration, FindProvenTxReqsArgs, HeaderTrackerState, MonitorStorage,
-    ProofIngestOutcome, ProvenTxAnchor, PurgeParams, PurgeResults, Result, ReviewStatusResult,
-    StorageProcessActionResults, StorageSqlx, TableProvenTxReq, TxSynchronizedStatus,
+    async_trait, Duration, HeaderTrackerState, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor,
+    ProvenTxReqStatus, PurgeParams, PurgeResults, Result, ReviewStatusResult,
+    StorageProcessActionResults, StorageSqlx, TxSynchronizedStatus,
 };
 
 #[async_trait]
@@ -53,13 +53,6 @@ impl MonitorStorage for StorageSqlx {
             .await
     }
 
-    async fn find_every_proven_tx_req(
-        &self,
-        args: FindProvenTxReqsArgs,
-    ) -> Result<Vec<TableProvenTxReq>> {
-        self.find_proven_tx_reqs_internal(&args).await
-    }
-
     async fn find_proven_txs_by_block_hash(&self, block_hash: &str) -> Result<Vec<ProvenTxAnchor>> {
         self.find_proven_txs_by_block_hash_impl(block_hash).await
     }
@@ -86,6 +79,9 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
+        if let Err(e) = self.return_change_left_closed().await {
+            tracing::warn!(error = %e, "the change an earlier version left closed was not looked at; the next pass does");
+        }
         // A competitor a broadcaster's word named is asked for first: its
         // checked proof is the one evidence for the double-spend word
         // (bsv-stack-lean #66). Then this wallet's own requests.
@@ -161,6 +157,15 @@ impl MonitorStorage for StorageSqlx {
         Ok(())
     }
 
+    async fn update_proven_tx_req_status(
+        &self,
+        proven_tx_req_id: i64,
+        new_status: ProvenTxReqStatus,
+    ) -> Result<()> {
+        self.update_proven_tx_req_status_impl(proven_tx_req_id, new_status)
+            .await
+    }
+
     async fn mark_transaction_seen_on_network(&self, txid: &str) -> Result<bool> {
         self.mark_transaction_seen_on_network_by(
             txid,
@@ -230,6 +235,11 @@ impl MonitorStorage for StorageSqlx {
             tracing::info!(txid = %txid, provider = %provider, applied = ?applied, "seen on the network: the take raised nothing");
         }
         Ok(updated)
+    }
+
+    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
+        self.mark_transaction_rejected_impl(txid, double_spend)
+            .await
     }
 
     async fn mark_transaction_rejected_by(

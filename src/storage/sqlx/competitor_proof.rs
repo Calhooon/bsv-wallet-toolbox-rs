@@ -59,7 +59,7 @@
 use super::storage_sqlx::{history_when_taken, record_last_take_on};
 use sqlx::SqliteConnection;
 
-use super::{several, StorageSqlx};
+use super::StorageSqlx;
 use crate::storage::traits::WalletStorageReader;
 use crate::Result;
 
@@ -455,11 +455,6 @@ pub(crate) enum TakeRows {
     /// meanwhile (`invalid`, `doubleSpend`) keeps its word unless a row of
     /// the txid is live after the lift.
     HeldAndOpen,
-    /// [`Self::Held`]'s rows of one user, for that user's own call (its
-    /// receipt, or its word after a post). In a store of several users
-    /// another user's row of the txid, and its coins, follow by the monitor;
-    /// in a store of one it is [`Self::Held`].
-    HeldOf(i64),
 }
 
 /// What [`apply_take_on`] did.
@@ -499,13 +494,11 @@ pub(crate) async fn apply_take_on(
     if let Some(refused) = standing_refusal_on(conn, check, takers, now).await? {
         return Ok(refused);
     }
-    let (rows, owner) = several::rows_of_take_on(conn, rows).await?;
     // THE RULE BY STATE (`abort_recovery`): each `failed` outgoing row of
     // the txid is read in this write. Released on no evidence, a row is
     // recovered here; its inputs still locked, it stays ended with its free
     // inputs marked spent by it again.
     let failed = super::abort_recovery::failed_outgoing_rows(conn, txid, &check.outpoints).await?;
-    let failed = several::failed_rows_of(failed, owner);
     if let Some(refused) = row_refusal_on(conn, txid, &failed, takers, now).await? {
         return Ok(refused);
     }
@@ -518,7 +511,6 @@ pub(crate) async fn apply_take_on(
         } else {
             super::abort_recovery::RecoveryCause::Take(takers)
         },
-        owner,
         now,
     )
     .await?;
@@ -530,18 +522,17 @@ pub(crate) async fn apply_take_on(
         .iter()
         .any(|r| r.state == super::abort_recovery::FailedState::Locked)
     {
-        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], owner, now).await?;
+        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
     }
-    if let Some(user_id) = owner {
-        several::lift_rows_of_on(conn, txid, user_id, now).await?;
-    } else {
-        lift_rows_on(conn, txid, rows, now).await?;
-    }
+    lift_rows_on(conn, txid, rows, now).await?;
     raise_or_hold_on(conn, txid, takers, rows, now).await?;
     for (provider, word) in takers {
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
     }
     record_last_take_on(conn, txid, takers).await?;
+    if !failed.is_empty() || rows == TakeRows::LiftFailed {
+        super::contested_change::record_standing_on(conn, txid, now).await?;
+    }
     Ok(TakeApplied::Applied)
 }
 
@@ -586,7 +577,7 @@ async fn standing_refusal_on(
     if let Some(root) = &standing.unrecorded_root {
         // A stored proof the tracker confirmed now: recorded in this write,
         // so the next read is a record's.
-        super::proof_root_checks::record_root_checked_on(conn, &competitor, standing.height, root)
+        super::proof_root_checks::confirm_held_root_on(conn, &competitor, standing.height, root)
             .await?;
     }
     note_take_refused(conn, txid, Some(&competitor), &[], takers, now).await?;
@@ -669,7 +660,7 @@ async fn lift_rows_on(
         rows
     };
     let rows_sql = match rows {
-        TakeRows::Held | TakeRows::HeldAndOpen | TakeRows::HeldOf(_) => {
+        TakeRows::Held | TakeRows::HeldAndOpen => {
             "UPDATE transactions SET status = 'unproven', updated_at = ? \
              WHERE txid = ? AND status NOT IN ('failed', 'completed')"
         }
@@ -685,7 +676,7 @@ async fn lift_rows_on(
         .await?;
     if rows == TakeRows::LiftFailed {
         // The one recovery of a failed transaction's inputs, in this write.
-        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], None, now).await?;
+        super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
     }
     Ok(())
 }
@@ -711,9 +702,6 @@ async fn raise_or_hold_on(
     .fetch_one(&mut *conn)
     .await?;
     if stands == 0 || live > 0 {
-        if several::serves_another_on(conn, txid, takers, rows, now).await? {
-            return Ok(());
-        }
         // One taken from a word that asks for no proof starts the schedule
         // of a taken payment; one already on it keeps its counts.
         sqlx::query(if rows == TakeRows::HeldAndOpen && live == 0 {

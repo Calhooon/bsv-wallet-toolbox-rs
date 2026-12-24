@@ -34,7 +34,6 @@ use super::beef_verification::check_received_beef;
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer::{self, DoorAnswer};
 use super::recovery_records;
-use super::several;
 use super::storage_sqlx::{
     store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
 };
@@ -157,7 +156,6 @@ pub async fn internalize_action_internal(
     // Begin a SQL transaction to ensure atomicity of all subsequent DB operations.
     // If any step fails or the function returns early, sqlx will auto-rollback on drop.
     let mut tx = storage.write_tx().await?;
-    let several = several::holds_several_users_on(&mut tx).await?;
 
     // Step 3: Check for existing transaction
     let existing_tx = find_existing_transaction(&mut tx, user_id, &txid).await?;
@@ -321,9 +319,6 @@ pub async fn internalize_action_internal(
     // new row of this user written held (no checked proof, no recorded
     // take), whatever request the store already holds for the txid.
     let mut door_posts = false;
-    // In a store of several users: whether the status sources are asked for
-    // a take of the caller's own `nosend` transaction this receipt merged into.
-    let mut asks_the_network = false;
 
     let transaction_id = if is_merge {
         let etx = existing_tx
@@ -393,10 +388,6 @@ pub async fn internalize_action_internal(
                 .bind(&txid)
                 .execute(&mut *tx)
                 .await?;
-            } else if several {
-                let bytes = (&raw_tx[..], &args.tx[..]);
-                asks_the_network =
-                    !several::merge_nosend_on(&mut tx, tx_id, &txid, bytes, has_proof, now).await?;
             } else {
                 sqlx::query(
                     "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
@@ -423,9 +414,6 @@ pub async fn internalize_action_internal(
                     create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, "unmined").await?;
                 }
             }
-        } else if several && etx.status == TransactionStatus::Sending && !etx.is_outgoing {
-            // A held receipt, repeated: the request serves it.
-            several::serve_request_on(&mut tx, &txid, Some(&args.tx), now).await?;
         }
 
         tx_id
@@ -514,6 +502,7 @@ pub async fn internalize_action_internal(
 
     // Step 9: Process each output
     let mut baskets_cache: HashMap<String, i64> = HashMap::new();
+    let mut inserted: Vec<i64> = Vec::new();
 
     for od in &outputs_data {
         match od.protocol.as_str() {
@@ -558,7 +547,7 @@ pub async fn internalize_action_internal(
                 } else {
                     // Create new output
                     let now = Utc::now();
-                    sqlx::query(
+                    let result = sqlx::query(
                         r#"
                         INSERT INTO outputs (
                             user_id, transaction_id, basket_id, txid, vout, satoshis,
@@ -584,6 +573,7 @@ pub async fn internalize_action_internal(
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
+                    inserted.push(result.last_insert_rowid());
                 }
             }
             BASKET_INSERTION_PROTOCOL => {
@@ -653,6 +643,7 @@ pub async fn internalize_action_internal(
                     .await?;
 
                     let output_id = result.last_insert_rowid();
+                    inserted.push(output_id);
 
                     // Add tags
                     if let Some(ref tags) = insertion.tags {
@@ -677,13 +668,7 @@ pub async fn internalize_action_internal(
     // consumed coin spendable=1 / spent_by NULL, so coin selection
     // (create_action.rs allocate_change_input) kept re-picking a
     // provably-spent coin — the live incident Calgooon/btc-relay-rs#16.
-    if several {
-        let own = (user_id, transaction_id);
-        several::close_spent_coins(&mut tx, own, &txid).await?;
-        several::mark_callers_inputs_spent(&mut tx, own, &input_outpoints).await?;
-    } else {
-        mark_user_inputs_spent(&mut tx, user_id, transaction_id, &input_outpoints).await?;
-    }
+    mark_user_inputs_spent(&mut tx, user_id, transaction_id, &input_outpoints).await?;
 
     // Step 10: Create a proven_tx_req unless the tx is already PROVEN.
     // Store the complete BEEF in proven_tx_reqs so it can be used when building
@@ -712,13 +697,12 @@ pub async fn internalize_action_internal(
         // A request another user's act wrote for this txid keeps its word;
         // it is no verdict for this user's presentation (reading 11).
         own_request = create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, req_status).await?;
-        if several {
-            own_request =
-                several::serve_receipt_on(&mut tx, &txid, &args.tx, has_proof, own_request).await?;
-        }
     }
 
     recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
+    // A payment that stands may have spent one of them before it came here.
+    super::stored_spenders::close_inserted_if_spent(&mut tx, &inserted).await?;
+    super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
     // The door's post, the BEEF as it came, follows the commit, where there
     // are services to post with.
     if door_posts && storage.get_services().is_ok() {
@@ -767,11 +751,6 @@ pub async fn internalize_action_internal(
         }
         answer.results(&txid)
     } else {
-        if asks_the_network {
-            let check = competitor.unwrap_or_default();
-            let bytes = (&raw_tx[..], &args.tx[..]);
-            several::take_what_the_network_holds(storage, &check, bytes, user_id).await;
-        }
         (None, None)
     };
 
@@ -1240,7 +1219,7 @@ async fn insert_proven_tx_from_bump(
 /// Returns `true` if a new req was created, `false` if one already existed
 /// (in which case its current status/owner is left untouched — TS parity
 /// with `pr.isNew`).
-pub(super) async fn create_proven_tx_req(
+async fn create_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
     raw_tx: &[u8],
@@ -1577,7 +1556,7 @@ async fn broadcast_new_internalized_req(
     } else {
         vec![(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)]
     };
-    match record_door_take(storage, check, &takers, user).await {
+    match record_door_take(storage, check, &takers).await {
         Ok(super::competitor_proof::TakeApplied::Refused { competitor }) => {
             (DoorAnswer::Refuted { competitor }, Ok(()))
         }
@@ -1643,7 +1622,6 @@ async fn record_door_take(
     storage: &StorageSqlx,
     check: &super::competitor_proof::CompetitorCheck,
     takers: &[(&str, &str)],
-    user: i64,
 ) -> Result<super::competitor_proof::TakeApplied> {
     #[cfg(test)]
     storage.busy_status_write()?;
@@ -1652,7 +1630,7 @@ async fn record_door_take(
         &mut tx,
         check,
         takers,
-        super::competitor_proof::TakeRows::HeldOf(user),
+        super::competitor_proof::TakeRows::Held,
         Utc::now(),
     )
     .await?;
@@ -1663,6 +1641,73 @@ async fn record_door_take(
         "internalize: tx broadcast/acknowledged: the take applied unless a competitor's proof stands"
     );
     Ok(applied)
+}
+
+// =============================================================================
+// Failed Broadcast Cleanup
+// =============================================================================
+
+/// Mark an internalized transaction as failed after broadcast failure.
+///
+/// Unlike outgoing transactions (which restore spent inputs on failure),
+/// internalized transactions are *incoming* — their created outputs need to be
+/// marked unspendable so they don't poison future transactions.
+///
+/// This function:
+/// 1. Sets the transaction status to 'failed'
+/// 2. Marks all outputs created by this transaction as unspendable (spendable = 0)
+/// 3. Sets the proven_tx_req status to 'invalid'
+///
+/// NOTE: restoring the INPUT coins this internalize marked spent (Step 9b,
+/// `mark_user_inputs_spent`) is NOT done here — it is transition-scoped and
+/// the transitions are only known to the internalize call itself, so the
+/// broadcast failure path (`broadcast_new_internalized_req`) calls
+/// `restore_inputs_to_spendable` alongside this function. Callers reaching
+/// this via the storage trait (txid only) cannot restore inputs.
+pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> Result<()> {
+    let now = Utc::now();
+    let mut tx = storage.write_tx().await?;
+
+    // 1. Mark transaction as failed
+    let ended: Vec<i64> = sqlx::query_scalar(
+        "UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ? \
+         RETURNING transaction_id",
+    )
+    .bind(now)
+    .bind(txid)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in ended {
+        super::contested_change::record_ended_on(&mut tx, id, now).await?;
+    }
+
+    // 2. Mark created outputs as unspendable
+    // Use a subquery to find the transaction_id, then update outputs for that tx.
+    sqlx::query(
+        r#"
+        UPDATE outputs SET spendable = 0, updated_at = ?
+        WHERE txid = ?
+        "#,
+    )
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *tx)
+    .await?;
+
+    // 3. Mark proven_tx_req as invalid
+    sqlx::query("UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE txid = ?")
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *tx)
+        .await?;
+    super::storage_sqlx::commit(tx).await?;
+
+    tracing::info!(
+        txid = %txid,
+        "Marked internalized transaction as failed: tx=failed, outputs=unspendable, proven_tx_req=invalid"
+    );
+
+    Ok(())
 }
 
 // =============================================================================
@@ -2897,89 +2942,37 @@ mod tests {
         assert_eq!(count_selectable_coins(&storage, user_id).await, 0);
     }
 
-    /// Merge into a pre-existing 'nosend' tx without proof: the tx is
-    /// promoted to 'unproven', the 'nosend' req is advanced to 'unmined' and
-    /// the merged coin becomes selectable (internalizeAction.ts:526-554). In
-    /// a store that holds another user that asks for a take on record; with
-    /// none the tx and the req keep their words.
+    /// Merge into a pre-existing 'nosend' tx without proof: tx is promoted
+    /// to 'unproven' and the 'nosend' req is advanced to 'unmined'
+    /// (TS mergedInternalize wasNoSend parity, internalizeAction.ts:526-554).
+    /// The merged coin becomes selectable.
     #[tokio::test]
     async fn test_merge_nosend_promotes_tx_and_advances_req() {
-        for (alone, taken, tx_word, req_word, coins) in [
-            (true, false, "unproven", "unmined", 1),
-            (true, true, "unproven", "unmined", 1),
-            (false, true, "unproven", "unmined", 1),
-            (false, false, "nosend", "nosend", 0),
-        ] {
-            let storage = create_test_storage().await;
-            let user_id = create_test_user(&storage).await;
-            if !alone {
-                storage.find_or_insert_user("02other").await.unwrap();
-            }
-            let (beef_bytes, txid, _satoshis) = create_test_atomic_beef();
+        let storage = create_test_storage().await;
+        let user_id = create_test_user(&storage).await;
+        let (beef_bytes, txid, _satoshis) = create_test_atomic_beef();
 
-            insert_existing_tx(&storage, user_id, &txid, "nosend").await;
-            insert_req(&storage, &txid, "nosend").await;
-            if taken {
-                record_seen(&storage, &txid).await;
-            }
+        insert_existing_tx(&storage, user_id, &txid, "nosend").await;
+        insert_req(&storage, &txid, "nosend").await;
 
-            let args = wallet_payment_args(beef_bytes, "merge into nosend");
-            let result = internalize_action_internal(&storage, user_id, args)
-                .await
-                .unwrap();
-
-            assert!(result.is_merge);
-            assert_eq!(
-                tx_status(&storage, user_id, &txid).await.as_deref(),
-                Some(tx_word)
-            );
-            assert_eq!(req_status(&storage, &txid).await.as_deref(), Some(req_word));
-            assert_eq!(count_selectable_coins(&storage, user_id).await, coins);
-        }
-    }
-
-    async fn record_seen(storage: &StorageSqlx, txid: &str) {
-        storage
-            .record_broadcast_status(txid, BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)
+        let args = wallet_payment_args(beef_bytes, "merge into nosend");
+        let result = internalize_action_internal(&storage, user_id, args)
             .await
             .unwrap();
+
+        assert!(result.is_merge);
+        assert_eq!(
+            tx_status(&storage, user_id, &txid).await.as_deref(),
+            Some("unproven")
+        );
+        assert_eq!(
+            req_status(&storage, &txid).await.as_deref(),
+            Some("unmined")
+        );
+        assert_eq!(count_selectable_coins(&storage, user_id).await, 1);
     }
 
-    /// The merge into a taken 'nosend' transaction moves the caller's row alone: a
-    /// request another user's live row has under way keeps its word, and one
-    /// reading 'nosend' only goes on to 'unmined'.
-    #[tokio::test]
-    async fn test_merge_nosend_beside_another_users_row() {
-        for (theirs, request, after) in [
-            ("sending", "unsent", "unsent"),
-            ("unproven", "unmined", "unmined"),
-            ("completed", "completed", "completed"),
-            ("nosend", "nosend", "unmined"),
-        ] {
-            let storage = create_test_storage().await;
-            let user_id = create_test_user(&storage).await;
-            let (other, _) = storage.find_or_insert_user("02other").await.unwrap();
-            let (beef_bytes, txid, _satoshis) = create_test_atomic_beef();
-            insert_existing_tx(&storage, user_id, &txid, "nosend").await;
-            insert_existing_tx(&storage, other.user_id, &txid, theirs).await;
-            insert_req(&storage, &txid, request).await;
-            record_seen(&storage, &txid).await;
-
-            let args = wallet_payment_args(beef_bytes, "merge beside another");
-            internalize_action_internal(&storage, user_id, args)
-                .await
-                .unwrap();
-
-            let words = (
-                tx_status(&storage, user_id, &txid).await.unwrap(),
-                tx_status(&storage, other.user_id, &txid).await.unwrap(),
-                req_status(&storage, &txid).await.unwrap(),
-            );
-            assert_eq!(words, ("unproven".into(), theirs.into(), after.into()));
-        }
-    }
-
-    /// Merge into a taken 'nosend' tx that has no proven_tx_req at all: a req is
+    /// Merge into a 'nosend' tx that has no proven_tx_req at all: a req is
     /// created directly as 'unmined' so CheckForProofs tracks the
     /// externally-broadcast txid.
     #[tokio::test]
@@ -2989,7 +2982,6 @@ mod tests {
         let (beef_bytes, txid, _satoshis) = create_test_atomic_beef();
 
         insert_existing_tx(&storage, user_id, &txid, "nosend").await;
-        record_seen(&storage, &txid).await;
 
         let args = wallet_payment_args(beef_bytes, "merge into nosend, no req");
         let result = internalize_action_internal(&storage, user_id, args)
@@ -3649,38 +3641,6 @@ mod tests {
         let (spendable, spent_by, _) = output_state(&storage, out_a).await;
         assert!(spendable);
         assert_eq!(spent_by, None);
-        let (spendable, spent_by, _) = output_state(&storage, out_b).await;
-        assert!(spendable);
-        assert_eq!(spent_by, None);
-    }
-
-    /// In a store of several users the lookup is the caller's:
-    /// another user's row at the outpoint keeps its state.
-    #[tokio::test]
-    async fn test_mark_inputs_spent_marks_the_callers_row_alone() {
-        let storage = create_test_storage().await;
-        let user_a = create_test_user(&storage).await;
-        let user_b = create_second_user(&storage).await;
-        let coin_txid = "11".repeat(32);
-        let (_ta, out_a) = seed_change_coin(&storage, user_a, &coin_txid, 0, 5000).await;
-        let (_tb, out_b) = seed_change_coin(&storage, user_b, &coin_txid, 0, 5000).await;
-        let spender_tx_id =
-            insert_existing_tx(&storage, user_a, &"22".repeat(32), "unproven").await;
-
-        let mut conn = storage.writer().acquire().await.unwrap();
-        let transitions = several::mark_callers_inputs_spent(
-            &mut conn,
-            (user_a, spender_tx_id),
-            &[(coin_txid.clone(), 0)],
-        )
-        .await
-        .unwrap();
-        drop(conn);
-
-        assert_eq!(transitions, vec![out_a]);
-        let (spendable, spent_by, _) = output_state(&storage, out_a).await;
-        assert!(!spendable);
-        assert_eq!(spent_by, Some(spender_tx_id));
         let (spendable, spent_by, _) = output_state(&storage, out_b).await;
         assert!(spendable);
         assert_eq!(spent_by, None);

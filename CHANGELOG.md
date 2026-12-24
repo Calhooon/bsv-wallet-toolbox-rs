@@ -4,45 +4,6 @@
 
 ### Changed
 
-- A store that holds ONE user does what it did, call by call and pass by pass of the monitor, but for five things, which hold in every store (#915):
-  - An abort ends the request, and the monitor's pass that ages out old actions leaves a waiting send alone (#975). After `abortAction` answers `aborted`, nothing sends the transaction, whatever word its request read, unless the user holds another transaction of the same txid that is not `failed`. An old action whose request waits to be sent (`unsent` or `sending`) is not aged out: it keeps its coins and is sent. Before, each gave the coins back and the payment was still posted: one not yet broadcast whose request waited to be sent, as a sync can bring it (`unprocessed` with `unsent`). A host does nothing; to give such a payment up it calls `abortAction`.
-  - A call about a post for a txid the caller holds no transaction of is refused, `Entity not found: Transaction with id <txid>`, and nothing is written: `update_transaction_status_after_broadcast` and `update_transaction_status_after_post`. Before, it recorded the take and moved the request. A host calls them for its own transactions alone.
-  - The refusals are typed. A second user, where the store's one user has synced with it, and a sync chunk of another identity are refused `Error::SharedStore` (before, the chunk answered `UserNotFound`): a host that hears it gives that wallet a store of its own (the sync entry below). A signed transaction that is not its action's is refused `Error::TransactionRefused`, over a remote store too.
-  - A signed transaction's inputs are its action's. `processAction` refuses one that leaves out a coin the action holds, or spends any output but those and the outputs of transactions the action's input BEEF carries: `Validation error: The rawTx parameter must be the transaction of its action: ...`. Nothing is written, and the wallet ends the action and gives its coins back. Before, it was taken, and the store recorded one set of coins as spent while the transaction spent another. Where an output the BEEF carries is a coin of the caller's, it must be free (no spender, on record or in the bytes of another pending transaction of the caller's): the same write closes it, the action its spender, whatever the coin's own transaction reads; a coin that is change takes its value out of the action's recorded amount, any other leaves the amount as it is, as `createAction` counts the inputs it is given. The time of `signAction` does not grow with the store. This differs from the reference. A host that signs for itself passes `processAction` the transaction `createAction` answered, with its inputs.
-  - A store whose one user holds sync state takes no second user. `findOrInsertUser` refuses the newcomer and writes nothing; before, the user was taken in. A host opens a store of its own for each wallet that syncs.
-- In a store that holds SEVERAL users a call reads and changes the caller's rows alone, and the proof request the users of one txid share keeps the word a transaction of any of them needs, in every status but `failed` (#915). The lines of this entry are about such a store; whether a store is one is read in the write that acts on it. One place asks before it writes: the monitor's purge of its own events, which in a store of one user does nothing (that user's purge deletes them); where a second user comes between the question and the pass, the events wait for the next pass.
-  - `abortAction` changes the caller's transaction alone, and the caller's own transactions built on it. The shared request keeps its status while another user's transaction that is sent, or on its way, needs it; where the others are kept from sending (`nosend`, `nonfinal`, `unsigned`) it reads `nosend`, and each can still be sent. An abort is refused on what the caller's own transaction reads and on the request's record (its status, a broadcaster's take, a proof this store checked, its post history), not on what another user's transaction reads. A stored proof this store has not checked refuses no `abortAction`, where in a store of one user any stored proof does. A request a broadcaster took keeps that word, whatever the other transactions of its txid are and whatever its users give up. Once an abort is answered the monitor sends the transaction for no one but another user who needs it sent.
-  - A post of a payment is built by the words of the user who pays: a parent stops it where that user's own transaction of it reads `failed`, and another user's stops nothing. A payment two users make is posted for the one whose words allow it. For the monitor's send and the announce after a lost proof, the bytes of the payment and of each ancestor are the user's, the request's, the proof's or another user's, those that hash to the txid; where the store holds no such bytes of the payment itself, the announce sends nothing and the monitor's send posts what the request holds, as before. The post of a stored action (`sendWith` through the store) sends the bytes and the input BEEF its request holds, and reads only the ancestors missing there from those sources. The compaction of a stored input BEEF reads the transaction's inputs in bytes that hash to the txid alone.
-  - `insertCertificateField` adds a field to a certificate of the caller's; any other is refused, `Access denied: Certificate <id> is not this user's`.
-  - `purgeData` of a user deletes a request only where the user has a transaction of its txid and no other user has. Monitor events are the store's: the monitor's purge task deletes them, no user's call does.
-  - `reviewStatus` of a user counts, in its log, the aged requests of the transactions the user has. The monitor's status review is the store's, as before.
-  - `internalizeAction` closes the caller's coins that the received transaction spends, and names it as their spender. Another user's coin that it spends is not changed. This differs from the reference.
-  - A coin the caller receives after a pending transaction of the caller's own (neither `failed` nor `completed`) already spends it is stored closed, that transaction its spender: `listOutputs` does not list it and no action picks it. A repeated receipt closes one an earlier version stored open. The same holds for an action's own output at `signAction`, where another action of the caller's, signed first, spends it. Where the spender is given up by `abortAction`, the coin is free. This differs from the reference. The lookup reads the bytes of the caller's pending transactions alone, by the index on `status`: with 20 payments in flight it adds about 0.1 ms or less to a receipt of 0.6 ms, with 10,000 completed transactions beside them or 100,000.
-  - A receipt a broadcaster takes at `internalizeAction` moves the caller's transaction to `unproven`, and opens its outputs. Another user's transaction of the same txid follows by the monitor: a status frame, or the pass that finds the proof.
-  - A receipt that is held (`sending`) is sent by the monitor whatever the shared request read before: beside another user's `nosend` transaction, or after an abort left the request `invalid`, the request becomes one to send. The other user's transaction follows by the monitor. A request ended on a checked proof of a competing transaction stays ended.
-  - A call moves the request to `unmined` only with a broadcaster's take on record, in the same write, or on the success a host reports after its post. `internalizeAction` of the caller's own `nosend` transaction, with no proof, asks the status sources once: where one holds it the transaction is `unproven` and the take is recorded; where none does the transaction and its request stay as they were. A store of one user moves both on the caller's word. This differs from the reference. A receipt's proof that the header service confirmed, whose row waits, is recorded as the take.
-  - The writes of `unmined` by the monitor that hear no broadcaster say on the request's history what they rest on, a note `unminedOn`. A transaction with no request is adopted on its own word (`rowRead`, `unproven` or `completed`). A request whose refuted proof is removed asks for another on a proof this store once checked (`provenOnce`), a take on record (`takeOnRecord`), or the word a transaction or the request read (`rowRead`, `requestRead`). An abort refused on that word names the cause.
-  - With none of these, a `sending` transaction whose stored proof is refuted stays `sending`, its request is one the monitor sends, and `abortAction` can end it. Before, it read `unproven` with its request `unmined`: nothing sent it and it could not be given up.
-  - A request whose refuted proof is removed, with none of these and no transaction on its way, never reads `unmined`: beside a transaction kept from sending (`nosend`, `nonfinal`) it reads `nosend`, and that transaction can still be sent by `sendWith`. Before, the request ended `invalid` and the send was refused.
-  - At `processAction`, where another user already holds the txid, the request keeps both users' `notify` ids, takes the signed bytes and moves forward only; while it stands for the other user it keeps its input BEEF where that carries the transaction's ancestry whole, and takes the signer's where it does not; the caller's transaction follows a request that was already posted.
-  - `createAction` and `listOutputs` build a BEEF from the caller's own transactions and from proven ones. Under `trustSelf: "known"` a txid the caller does not hold and no proof covers is refused as unknown.
-  - `createAction` judges the scripts of each unproven transaction in the caller's `inputBEEF` unless the caller's own store rows, or a proof, hold it. The scripts a signed transaction spends are read, at `createAction` and `signAction`, from the same sources.
-  - The two calls about a post change the caller's transaction and its coins alone. After a success that names no instance (a storage client's, whose wire carries the success alone) the caller's transaction reads `unproven` and the request `unmined`, and no status source is asked, unless another user's transaction of the txid needs the request: then the status sources are asked once, one that holds the transaction is recorded as the take, and where none does the monitor sends it, and the take is named by that send. Where nobody takes that send and the other user's received payment ends, the request stays the caller's, `unmined`. While another user's transaction still waits for the request to be sent, a refusal is a note on its history that moves neither its attempts nor its next re-ask. Another user's transaction of the txid follows by the monitor (a send, a status frame, a proof), where it moved with the caller's call.
-- `processSyncChunk` on a store that holds more than one user is refused with the new `Error::SharedStore` (`Shared store: <name> (<key>) holds another user, so this wallet cannot sync into it: use a store of the wallet's own. A wallet already in it leaves by a sync out of it, then opens the copy alone, not beside it`), so a host backs a wallet up to a store that holds that wallet's user alone.
-  - The chunk is refused whole, before anything is written, whoever sent it and whatever it carries; so is one that would bring a store its second user. A store that holds one user takes that user's chunks as before. `getSyncChunk` still answers from a shared store, with the caller's rows alone, each request's `notify` naming the caller's transactions alone.
-  - A `WalletStorageManager` answers its caller with the refusal: `update_backups` updates the other backups first and then answers it; `set_active` answers it and stays on the active store it had, until the host takes the shared backup out of the manager. `StorageClient` answers a server's refusal as the same error, wherever its text stands in the server's message, in `ProcessSyncChunkResult.error`, or in the body of an answer with an HTTP error status.
-  - The store decides who may join it. `findOrInsertUser` for a user the store does not hold is refused with the same error, nothing written, when the store holds exactly one user and that user has synced with it, so that user's syncs go on. A `WalletStorageManager`, a `StorageClient` and `sync_to_writer` pass the refusal on: a wallet that opens such a store, adds it, switches to it or syncs to it hears it. A user the store holds is answered as before, and a store that holds no user, one whose one user has not synced, and one that already holds several users each take a new user as before; a store that holds several takes no chunk.
-  - A store holds a wallet's sync when it holds any sync state of its one user, whatever its name and whether or not a chunk followed: a wallet that has opened a sync with a store has made it its own, by `findOrInsertSyncState` alone too. This does not catch a store that was only read from (the active store a wallet backs up out of). Two wallets that join one empty store at once are both made there, and each is refused at its first sync, both wallets' own stores whole.
-  - A host whose server holds several users takes new users as before, whoever of them has synced with it.
-  - The way out of a store of several users is `sync_to_writer` into a fresh store, which then takes chunks. Open the copy alone: a manager that holds both stores lists the copy as conflicting and refuses `set_active` to it, as before.
-  - From this version a store of this crate that holds several users is an active store only, never a backup target. This differs from the reference.
-- The calls that name a transaction by its txid name their caller too, on every store (#915):
-  - `update_transaction_status_after_broadcast` and `update_transaction_status_after_post` take the caller, an `AuthId`, ahead of the txid, on the trait, every store, the manager and the storage client.
-  - `WalletStorageReader::find_proven_tx_reqs` takes the caller, an `AuthId`, ahead of its arguments, on every store. In a store of several users it answers the proof requests of the transactions that user has, `notify` naming that user's transactions alone. New `MonitorStorage::find_every_proven_tx_req` reads the whole store's, for the monitor. `findProvenTxReqs` on the storage wire is unchanged, `[args]`.
-  - On the storage wire `updateTransactionStatusAfterBroadcast` is `[auth, txid, success]`, where it was `[txid, success]`.
-  - What a host does: a host that calls either of the two passes the `AuthId` whose transaction it is. A storage server reads the user from its authenticated connection and the txid from the second parameter; one that reads the older form refuses the call, the wallet logs it, and the server's monitor settles the transaction. Update the server ahead of its clients.
-  - What a host does: a host that calls `find_proven_tx_reqs` passes the `AuthId` whose requests it reads; one that reads for the whole store calls `MonitorStorage::find_every_proven_tx_req`; a storage server answers `findProvenTxReqs` for its connection's user, passing that user's `AuthId`; a host's own storage type takes the new parameter and, where a monitor runs over it, implements the new method.
-  - What a host does: over a store of several users, a host that called a user's `purgeData` to clear monitor events runs the monitor's `PurgeTask`, or `MonitorStorage::purge_data`.
 - `bsv-rs` is required as `"0.11.1"` from crates.io, a caret range, where this line asked `"0.10"` (#972). 0.11.1 is the floor: its interpreter measures a signature check's script from the bytes it holds, and asks its memory budget cheaply where a run is nowhere near it (0.11.0 cost about a sixth more on script work); no answer of this crate moves between the two. What a host does: its own `bsv-rs` requirement moves to `"0.11"`, and beside this crate it resolves 0.11.1 or later. What a host sees:
   - The doors' memory budget for a script stays 100,000,000 bytes, and the library now counts more in it: beside the two stacks, 32 bytes for each opcode or push of the two scripts, and what a step holds, a signature check's own copies of the script among them (about three times its length). So a spend of a script past about 33 MB with a signature check, or one whose stacks come close to the budget, is refused where it got a verdict. `internalizeAction`, `createAction` and `signAction` answer `spend refused at offset <n>, input <i> of <txid>: Stack memory usage has exceeded 100000000 bytes`, class `InvalidParameter`. The spend was not judged, so nothing is written, posted, failed or released: an action refused at `signAction` stays `unsigned` and can be signed again, over a remote store too (#980, below). 1,000 stack elements of 100,000 bytes are refused with the same text as before, `Stack size limit exceeded: 100032000 bytes, the stack memory policy is 100000000 bytes.`
   - Identity discovery takes nothing from an overlay's answer that holds a spend past its script memory (16 MiB) or work budget, and logs the budget by name. It dropped that one output as if its evidence were invalid and answered the rest. Under the 16 MiB, `bsv-rs` 0.11 counts each stack element's bytes and 32 bytes more for each element and each opcode, both stacks together. The figure of the same name in the reference (`scriptMemoryBytes`, `TransactionEvidence.ts`) is counted differently, so a spend near the figure can be kept by one and refused by the other, and an answer the last version of this line kept can be refused now. Here, one element of 100 bytes copied 80,000 times is kept and copied 100,000 times is refused; a spend of large elements is refused near 16.7 MB.
@@ -74,8 +35,8 @@
   - The cost, the first post included: a payment that never settles is posted to each broadcaster 5 times in its first day, 11 in its first week and 34 in thirty days; a received one nobody takes 9 times in all. The status sources are asked less than before.
   - Where this line differs from the reference: the reference stops looking for a proof after 144 tries on mainnet, 100 elsewhere, and then posts the transaction again; this line offers by the times above, whatever the count of tries.
   - No migration. The counts and times are in the request's `history`, under `offers` before a take, and `reasks` and `lastTake` (who took it last, and whether that broadcaster has pushed since) after one; the broadcasters' silence is the `monitor_state` row `broadcasters_silent`. New in `services::cadence`: `next_act`, `OfferPace`, `Whose`, `Standing`, `NextAct`, `OPENING_BLOCKS`. New on `MonitorStorage`, each with a default: `set_offer_pace` (refuses), `reask_is_due` (false), `ask_for_proof_next` (nothing). `send_waiting_reask_minutes` keeps its name and its numbers and is now the broadcasters' pause.
-- A SQLite store gets migration 010 (#957): five tables of records (`tx_inputs`, `spenders`, `action_relations`, `output_marks`, `action_records`) and one row in `writer_floor`. No row a store holds is touched, and no answer changes. What a host does: nothing, `make_available()` and `migrate()` both bring it.
-  - This version writes two records from now on, each only a thing that stays true whatever else writes the store: what every transaction whose bytes it stores spends, found by coin (`tx_inputs`); and that a transaction of the wallet's was given to a broadcaster (`action_records.posted`), written before the post for each one the posted BEEF carries whole, unless the store holds a checked proof of it: the proof says it. No rule reads them yet. A record is written only beside bytes or a proof the store takes in, or ahead of a post: `listOutputs` with entire transactions records inputs where it fetches a missing ancestor and stores it, as it did before, and nothing otherwise. The inputs of a transaction are recorded whole, in the write that stores its bytes, or neither is stored.
+- A SQLite store gets migration 010 (#957): five tables of records (`tx_inputs`, `spenders`, `action_relations`, `output_marks`, `action_records`) and one row in `writer_floor`. No row a store holds is touched, and no answer changes. What a host does: nothing, `make_available()` and `migrate()` both bring it. The first of them takes longer on a large store, once: the entry of #967 below.
+  - This version writes two records from now on, each only a thing that stays true whatever else writes the store: what every transaction whose bytes it stores spends, found by coin (`tx_inputs`); and that a transaction of the wallet's was given to a broadcaster (`action_records.posted`), written before the post for each one the posted BEEF carries whole, unless the store holds a checked proof of it: the proof says it. The entry of #967 below reads the first. A record is written only beside bytes or a proof the store takes in, or ahead of a post: `listOutputs` with entire transactions records inputs where it fetches a missing ancestor and stores it, as it did before, and nothing otherwise. The inputs of a transaction are recorded whole, in the write that stores its bytes, or neither is stored.
   - A limit: a transaction a store holds under a txid not in lower case may read not known through these records, and never a false no.
   - What the records cost a store, over 10,000 payments of one input each: a posted payment takes 3,155 bytes of file where it took 2,810, a payment kept with `noSend` 2,241 where it took 2,066.
   - What was done with an action's bytes reads yes or not known, never no: an earlier version leaves no record, and a call that gives bytes out does not write that it did.
@@ -127,11 +88,6 @@
     runs at the next open of a store that lacks the index, so that one open
     writes, and answers busy if another process holds the store.
 
-### Removed
-
-- `WalletStorageWriter::mark_internalized_tx_failed` and `MonitorStorage::update_proven_tx_req_status`, on every store, the manager and the storage client, and `markInternalizedTxFailed` on the storage wire: each named a transaction by its txid with no caller. Nothing in the crate called them. A host ends a transaction of its own with `abortAction`; a transaction the network refuses is ended by the monitor.
-- `MonitorStorage::mark_transaction_rejected`, on the trait, `StorageSqlx` and the manager. Nothing in the crate called it but the trait's default of `mark_transaction_rejected_by`, which now changes nothing and answers `false`; `StorageSqlx` records the named broadcaster's refusal on the request, as before, and fails no transaction. A host passes on a broadcaster's refusal with `mark_transaction_rejected_by`, ends a transaction of its own with `abortAction`, and one that never reached the network with `StorageSqlx::retire_undeliverable_txid`.
-
 ### Hosts
 
 - The take per transaction, closed at seven places. What a host sees:
@@ -174,6 +130,107 @@
     crate wrote. A synced request is stored in the spelling every query
     reads (`inProgress`, `notFound`, `doubleSpend`); rows an earlier sync
     left in lower case are found too. No variant was added.
+- A coin that a transaction of the wallet still standing spends is opened by
+  no `abortAction`, no abandoned-action pass and no retired chain, and of the
+  transactions that share a coin the change of one is offered (#967). "Stands"
+  is any status but `failed`. What an application sees: `listOutputs`, the
+  balance and `createAction` leave change out in the cases below, and offer it
+  again by themselves when the case ends.
+  - Who spends a coin, and what is built on a transaction, is read from the
+    transactions' bytes, whatever clock stamped them and whichever store
+    brought them: `outputs.spent_by` names one spender of a coin that can
+    have several. Every write that opens a coin or brings one asks it (an
+    abort, a release, a sync, `internalizeAction`), from an index of what
+    each transaction spends (`tx_inputs`, migration 010), which each write
+    that stores a transaction's bytes keeps.
+  - For operators: the first start after the upgrade takes longer, once, and
+    needs no step of yours. The store reads the bytes of the transactions it
+    already holds into that index before it serves its first call
+    (`make_available`). A store of 10,000 transactions of ten inputs each
+    took under half a second, 100,000 took 4 to 5 seconds, and 1,000,000 took
+    3.5 to 4 minutes, its file growing from 4.5 to 6.1 GB. It logs how far it is every 5
+    seconds, writes in batches, and goes on from the last one if it is
+    stopped. A host with a start deadline should allow for it.
+  - A host does not run an older version (0.13) on a store this one has
+    opened; if it has, `StorageSqlx::index_inputs_again()`, called once by this
+    version after `make_available()`, reads the whole index in again and mends
+    it. Every opening looks for what an older version left by itself, before it
+    serves a call: the rows it added, and those of `transactions` it stamped
+    since, are indexed, and a coin it left open that a payment which stands
+    spends is closed. One thing leaves no trace to look for: bytes that the
+    older version's sync put in a row the store already had, stamped by the
+    other store with a time from before this version's last look, where that
+    store sent neither a request nor a proof of the transaction with them. No
+    trigger, table, index or column is added for this. A start with nothing
+    new pays under 2 ms, at 100,000 transactions as at 10,000, and looks at
+    each open coin: 11 ms with 10,000 of them, 0.2 s with 100,000, and 0.3 s
+    and 3 s where the disk has not been read since the machine started. What
+    this version wrote since its marks is read again, 2 s for 100,000 transactions,
+    and the marks move once that is over 1,000 rows.
+  - A coin that arrives after the payment that spends it, by
+    `internalizeAction` or a sync, is stored closed, held by that payment.
+    It was listed, and `createAction` took it.
+  - An action made with `signAndProcess: false` holds the coins it names from
+    the moment `createAction` answers, those the wallet does not hold yet
+    included: one that arrives before the action is signed is stored closed,
+    held by the action. It was listed, and a second action could take it.
+    `signAction` refuses an input that another action of the wallet has taken
+    meanwhile: `the input <txid>.<vout> is spent by another action of this
+    wallet (reference <reference>)`. The refused action stays as it was, and
+    can be aborted.
+  - A coin of a payment that a word ended (`doubleSpend`, or an abort the
+    network then took back) stays closed at a later abort, until the
+    `Monitor`'s re-check of locked inputs hears from a provider that it is
+    unspent. It opened at once, though the network could hold that payment.
+  - A payment that stands and whose stored bytes cannot be read may spend any
+    coin, so what an abort or a release would open for its user stays closed
+    while that lasts; the ended payment's request carries a note,
+    `heldBesideUnreadable`, that names the unreadable one and says that
+    aborting it ends the hold. The coins open when the bytes are found: in
+    another copy the store holds, else from the services, which the
+    `Monitor`'s unfail task asks by the txid; bytes that hash to it are
+    stored. Or when the payment ends as any other does: by `abortAction`, a
+    competitor's checked proof, or the end of a received payment nobody took.
+    No wait ends it, and no answer that it is not known: a `noSend` payment's
+    caller may hold a good copy and send it later. A store with no such
+    payment asks nobody.
+  - Two transactions that stand and spend one coin cannot both be mined. The
+    change of the mined one is offered, else of the one the coin's row names,
+    else of the oldest; the others', and that of what is built on them, is
+    withheld. What is withheld is kept between two listings, and read again
+    after a write that can change it or any write of another connection. It
+    takes no connection of its own.
+  - A payment kept with `noSend` and aborted, which the network takes after
+    all, has its change back also where the status review ran in between: the
+    review closed it, the abort's mark did not name it, and it stayed closed
+    for good. The mark of an abort made by an earlier version names no
+    output, which is read as "not known which": its change comes back by the
+    payment's own output rows. Where an earlier version had already taken
+    such a payment back and left its change closed, the `Monitor`'s first
+    proof pass after the upgrade records that change, once a store, and its
+    unfail task opens it when a provider answers that it is unspent.
+  - The change of a transaction built on one that is `failed` is withheld
+    while that one is, to any depth, though another built on it is mined.
+    What is built on a `completed` transaction is offered. A transaction
+    keeps its own coins while it stands.
+  - A transaction with one built on it `completed` on a checked proof is in
+    the chain, whatever the wallet did to it: none of its inputs is offered,
+    `abortAction`, a broadcaster's refusal, the status review and the end of
+    a hold do not end it, its child's change is offered, and its own proof is
+    asked for until it is stored (a fetch, never a post; not where the store
+    holds no bytes of it). It says nothing of the others built on it.
+  - A sync that brings a transaction closes the free coins it spends, and
+    asks the chain tracker of a proof it brings where that proof shows such a
+    parent. Where the tracker cannot answer, the next read of the proof asks.
+  - A retired chain ends the transactions built on it that were not signed or
+    not sent yet too, and gives a coin back only in the write that ends the
+    transaction it was held for.
+  - Limits. The coins an unsigned action names from outside the wallet do
+    not travel by a sync; the store that signs it closes them then. A pair of
+    payments over one coin made before this version is not known until one
+    of the two changes status. What is withheld is change:
+    an output in another basket is listed as before. The transaction that
+    lost its coin to a mined one is not ended here (#944).
 - A closed coin comes back by the `Monitor` alone, and only while its
   transaction stands:
   - For hosts: the Monitor now runs the re-check of the inputs a failed
@@ -325,8 +382,8 @@
   store first (`tests/sync_rows_tests.rs`).
 
 - A `Monitor` over a `WalletStorageManager` works as one over its active store
-  (#839): the manager passes `mark_transaction_seen_on_network`, its
-  `_by` form, `mark_transaction_rejected_by`,
+  (#839): the manager passes `mark_transaction_seen_on_network`,
+  `mark_transaction_rejected`, the `_by` form of each,
   `queue_competitor_proof_asks` and `ingest_push_proof` to it, where the
   trait's defaults answered, so a status frame is taken and a proof it
   carries is checked and stored (`tests/manager_monitor_calls_tests.rs`).
@@ -520,7 +577,8 @@
   (`failed`, its outputs voided). Evidence the store holds on record (a
   stored competitor whose bytes spend one of the transaction's input
   outpoints, or a `spent-proven` check at one) ends every row of the
-  txid. The status review's check 1, the retire write and the
+  txid. The status review's check 1, the retire write, the
+  broadcaster's fatal verdict (`mark_transaction_rejected`) and the
   `sendWith` send of a named txid (which now moves the caller's own rows
   of it alone) follow the rule
   (`src/storage/sqlx/held_receipt_scope_tests.rs`,

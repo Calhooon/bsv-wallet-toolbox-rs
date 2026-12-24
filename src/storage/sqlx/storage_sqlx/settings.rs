@@ -115,6 +115,8 @@ impl StorageSqlx {
             crate::storage::sqlx::held_receipts::move_held_receipts(self.writer()).await?;
             // 010's tables and the writer floor.
             crate::storage::sqlx::recovery_records::run(self.writer()).await?;
+            // What every stored transaction spends, before a call is served.
+            self.make_index_whole().await?;
             self.cache_settings(&settings)?;
             Ok(settings)
         } else {
@@ -134,6 +136,7 @@ impl StorageSqlx {
 
         // Run migrations
         self.run_migrations().await?;
+        self.make_index_whole().await?;
 
         // A fresh row takes the configured chain. Existing rows keep their
         // network, with read_settings mapping legacy words before save_settings

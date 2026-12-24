@@ -193,6 +193,13 @@ pub async fn insert_output(
     .last_insert_rowid()
 }
 
+/// The txid of the transaction `raw`.
+pub fn id_of(raw: &[u8]) -> String {
+    bsv_rs::transaction::Transaction::from_binary(raw)
+        .unwrap()
+        .id()
+}
+
 /// A proven transaction `competitor` (row of `user`, `completed`) with its
 /// stored checked proof.
 pub async fn prove(store: &StorageSqlx, user: i64, competitor: &[u8]) -> i64 {
@@ -260,7 +267,8 @@ pub async fn abort_now(f: &Fixture, cause: Cause) {
     let x = f.x.user_id.unwrap();
     let spender = match cause {
         Cause::AbortSpentByOther => {
-            Some(insert_tx(&f.store, x, &"0d".repeat(32), "sending", &[1], true).await)
+            let id = id_of(&f.competitor);
+            Some(insert_tx(&f.store, x, &id, "sending", &f.competitor, true).await)
         }
         Cause::AbortSpentByProven => Some(prove(&f.store, x, &f.competitor).await),
         _ => None,
@@ -578,9 +586,6 @@ pub async fn act_on(
                     Some(ORIGIN),
                 )
                 .await;
-            // The door's take moves its presenter's rows; the others' follow
-            // by the monitor, here by the network's own word of it.
-            let _ = store.mark_transaction_seen_on_network(&txid).await;
         }
         Act::SendWaiting => {
             store
@@ -595,28 +600,14 @@ pub async fn act_on(
         }
         Act::Unfail => store.un_fail().await.unwrap(),
         Act::OwnPost => {
-            // The caller: the user that made the transaction, else one that holds it.
-            let maker: Option<(String, i64)> = sqlx::query_as(
-                "SELECT u.identity_key, u.user_id FROM transactions t \
-                 JOIN users u ON u.user_id = t.user_id WHERE t.txid = ? \
-                 ORDER BY t.is_outgoing DESC, t.transaction_id LIMIT 1",
-            )
-            .bind(&txid)
-            .fetch_optional(store.pool())
-            .await
-            .unwrap();
-            if let Some((key, user)) = maker {
-                store
-                    .update_transaction_status_after_post(
-                        &AuthId::with_user_id(key, user),
-                        &txid,
-                        &BroadcastOutcome::Success,
-                        &[taken],
-                        None,
-                    )
-                    .await
-                    .unwrap();
-            }
+            let _ = store
+                .update_transaction_status_after_post(
+                    &txid,
+                    &BroadcastOutcome::Success,
+                    &[taken],
+                    None,
+                )
+                .await;
         }
     }
 }

@@ -6,13 +6,14 @@
 //! `sending` or `unmined` request, or an `invalid` or `doubleSpend` word,
 //! is no verdict for this user.
 //!
-//! What a take moves (one rule, `process_action`'s success arm's): this
-//! user's row of the txid to `unproven`, the request to `unmined` from every
-//! word but `completed`, the take recorded in the same write; the other
-//! user's row follows by the monitor. What a post nobody took leaves: this
-//! user's row `sending`, each instance's words on the request's history, and
-//! a request the monitor sends (`unsent`), whatever another user's act wrote
-//! on it; `unmined` beside a row that was taken stays.
+//! What a take moves (one rule, `process_action`'s success arm's for the
+//! rows): every transaction row of the txid that is neither `failed` nor
+//! `completed` to `unproven`, the request to `unmined` from every word but
+//! `completed`, the take recorded in the same write. What a post nobody
+//! took leaves: this user's row `sending`, each instance's words on the
+//! request's history; a request `unsent` or `sending` is left `unsent`
+//! (the door's to send), any other word (`nosend`, `unmined`, `invalid`,
+//! `doubleSpend`) keeps its status and attempts.
 //!
 //! Real SQLite storage shared by two users, a mock broadcaster with two
 //! named instances and a mock tracker; nothing is sent.
@@ -208,11 +209,22 @@ async fn cell(request: Option<&str>, other_row: &str, outcome: Outcome) -> Readi
     }
 }
 
+/// What a take moves of a row the other user's act wrote. The other
+/// user's `failed` row is outgoing, no input of it locked and no evidence
+/// on record against it: a release made on no evidence, recovered by the
+/// take (`abort_recovery`).
+fn moved_by_a_take(row: &str) -> String {
+    match row {
+        "completed" => row.to_string(),
+        _ => "unproven".to_string(),
+    }
+}
+
 /// What a post nobody took leaves of the request's word.
 fn left_by_no_take(word: Option<&str>) -> String {
     match word {
-        Some("unmined") => "unmined".to_string(),
-        _ => "unsent".to_string(),
+        None | Some("unsent" | "sending") => "unsent".to_string(),
+        Some(word) => word.to_string(),
     }
 }
 
@@ -236,7 +248,13 @@ async fn matrix(outcome: Outcome) {
             posts: 1,
             answer: answer_for(outcome).to_string(),
             mine: if taken { "unproven" } else { "sending" }.to_string(),
-            other: request.map(|_| other_row.to_string()),
+            other: request.map(|_| {
+                if taken {
+                    moved_by_a_take(other_row)
+                } else {
+                    other_row.to_string()
+                }
+            }),
             request: if taken {
                 "unmined".to_string()
             } else {

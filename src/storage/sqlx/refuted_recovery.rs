@@ -28,8 +28,7 @@
 //!
 //! Beside a live row of the txid (`storage_sqlx::live_rows_on`: one a
 //! broadcaster may have taken) the request stays that row's in every case
-//! above: it goes on asking for the proof, which completes every row. What a
-//! store of several users does ahead of this: `several::demote_stale_proof_on`.
+//! above: it goes on asking for the proof, which completes every row.
 //!
 //! No coin changes here: a refuted proof proves no spend. An input the row
 //! holds stays held (the locked-input re-check gives it back on the chain's

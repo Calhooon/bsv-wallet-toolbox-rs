@@ -121,8 +121,7 @@ impl StorageSqlx {
             // (`Beef::trim_known_proven` is root-blind: it walks from whichever
             // transactions nothing else spends, which can drop an unproven input
             // that a proven sibling happens to descend from.)
-            let raw_tx = super::super::several::bytes_to_compact(self, *req_id, raw_tx).await?;
-            if let Some(raw) = &raw_tx {
+            if let Some(raw) = raw_tx {
                 if let Ok(roots) = parse_input_txids(raw) {
                     if let Err(e) = prune_beef_to_roots(&mut beef, &roots) {
                         tracing::warn!(

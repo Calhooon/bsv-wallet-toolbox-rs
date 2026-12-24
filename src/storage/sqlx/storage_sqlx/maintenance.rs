@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use super::super::contested_change::{ask_for_proof_on, shown_mined_on};
 use super::stale_proofs::may_be_taken;
 use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
@@ -48,13 +49,24 @@ async fn invalid_word_candidates_on(
 }
 
 /// Check 1's write: [`invalid_word_rows_on`]'s rows `failed`, on its
-/// write. Returns their ids.
+/// write, but those a transaction built on them shows in the chain, whose
+/// request asks for their proof again. Returns their ids.
 async fn fail_invalid_word_rows_on(
     conn: &mut sqlx::SqliteConnection,
     ask: &super::super::competitor_proof::WordAsk,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
-    let failed_ids = invalid_word_rows_on(conn, ask, now).await?;
+    let mut failed_ids = invalid_word_rows_on(conn, ask, now).await?;
+    let shown = shown_mined_on(conn, &failed_ids).await?;
+    for id in &shown {
+        let txid: String =
+            sqlx::query_scalar("SELECT txid FROM transactions WHERE transaction_id = ?")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?;
+        ask_for_proof_on(conn, &txid, now).await?;
+    }
+    failed_ids.retain(|id| !shown.contains(id));
     update_by_ids_on(
         conn,
         "UPDATE transactions SET status = 'failed', updated_at = ?",
@@ -62,6 +74,9 @@ async fn fail_invalid_word_rows_on(
         now,
     )
     .await?;
+    for id in &failed_ids {
+        super::super::contested_change::record_ended_on(conn, *id, now).await?;
+    }
     Ok(failed_ids)
 }
 
@@ -106,7 +121,6 @@ impl StorageSqlx {
         .fetch_all(self.pool())
         .await?;
 
-        let aged_reqs = super::super::several::requests_of(self, user_id, aged_reqs).await?;
         if !aged_reqs.is_empty() {
             log.push_str(&format!(
                 "Found {} aged proven_tx_reqs needing attention.\n",
@@ -218,6 +232,10 @@ impl StorageSqlx {
         .execute(&mut *wtx)
         .await?
         .rows_affected();
+        if moved > 0 && new_status == "completed" {
+            super::super::contested_change::record_standing_on(&mut wtx, txid, chrono::Utc::now())
+                .await?;
+        }
         commit(wtx).await?;
         Ok((moved > 0).then(|| {
             if sending {
@@ -283,25 +301,17 @@ impl StorageSqlx {
         }
 
         // 2. Delete proven_tx_reqs for old failed transactions
-        // One write transaction: whether the store holds several users, and
-        // the two deletes that go by it.
-        let mut tx = self.write_tx().await?;
-        let several = super::super::several::holds_several_users_on(&mut tx).await?;
         if params.purge_failed {
-            let result = if several {
-                super::super::several::purge_failed_requests_of(&mut tx, user_id, cutoff).await?
-            } else {
-                sqlx::query(
-                    r#"
+            let result = sqlx::query(
+                r#"
                 DELETE FROM proven_tx_reqs
                 WHERE status IN ('failed', 'invalid', 'doubleSpend')
                   AND updated_at < ?
                 "#,
-                )
-                .bind(cutoff)
-                .execute(&mut *tx)
-                .await?
-            };
+            )
+            .bind(cutoff)
+            .execute(&mut *self.writer_conn().await?)
+            .await?;
             let rows = result.rows_affected() as u32;
             if rows > 0 {
                 log.push_str(&format!("Deleted {} failed proven_tx_reqs.\n", rows));
@@ -310,22 +320,19 @@ impl StorageSqlx {
         }
 
         // 3. Clean up old monitor events, but for the outputs the unfail
-        // task has still to try again. In a store of several users they are
-        // the store's, purged by the monitor alone (`purge_data_impl`).
-        if !several {
-            let result =
-                sqlx::query("DELETE FROM monitor_events WHERE created_at < ? AND event != ?")
-                    .bind(cutoff)
-                    .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
-                    .execute(&mut *tx)
-                    .await?;
-            let rows = result.rows_affected() as u32;
-            if rows > 0 {
-                log.push_str(&format!("Deleted {} old monitor events.\n", rows));
-                count += rows;
-            }
+        // task has still to try again and the inputs two actions spend
+        let result =
+            sqlx::query("DELETE FROM monitor_events WHERE created_at < ? AND event NOT IN (?, ?)")
+                .bind(cutoff)
+                .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
+                .bind(crate::storage::sqlx::contested_change::CONTESTED_INPUT_EVENT)
+                .execute(&mut *self.writer_conn().await?)
+                .await?;
+        let rows = result.rows_affected() as u32;
+        if rows > 0 {
+            log.push_str(&format!("Deleted {} old monitor events.\n", rows));
+            count += rows;
         }
-        commit(tx).await?;
 
         if log.is_empty() {
             log.push_str("Nothing to purge.\n");
@@ -449,21 +456,30 @@ impl StorageSqlx {
         // busy store, the process dying in between) the abort still answers
         // its success, and this pass finishes it. A root is a failed
         // transaction whose req is `invalid` or `doubleSpend`, with no chain
-        // evidence, spent by a transaction still `unproven`, `sending` or
-        // `nosend`; retiring from it is the abort's own retirement (outside
+        // evidence, spent by a transaction neither `failed` nor `completed`
+        // (one not signed yet among them): by the coin's row, or by its bytes,
+        // as the records of what is built on an ended one have it
+        // (`contested_change`). Retiring from it is the abort's own retirement (outside
         // inputs released only on verification). A root with a completed
         // descendant, or a descendant with chain evidence, is left.
         let roots: Vec<(i64, String)> = sqlx::query_as(
             r#"
+            WITH spent(maker, child) AS (
+              SELECT o.transaction_id, o.spent_by FROM outputs o WHERE o.spent_by IS NOT NULL
+              UNION ALL
+              SELECT o.transaction_id, json_extract(e.details, '$.transactionId')
+              FROM monitor_events e
+              CROSS JOIN outputs o ON o.output_id = json_extract(e.details, '$.outputId')
+              WHERE e.event = 'inputHeldByAnother' AND json_valid(e.details))
             SELECT DISTINCT p.transaction_id, p.txid
             FROM transactions p
             JOIN proven_tx_reqs r ON r.txid = p.txid
-            JOIN outputs o ON o.transaction_id = p.transaction_id
-            JOIN transactions c ON c.transaction_id = o.spent_by
+            JOIN spent ON spent.maker = p.transaction_id
+            JOIN transactions c ON c.transaction_id = spent.child
             WHERE p.status = 'failed'
               AND p.txid IS NOT NULL
               AND r.status IN ('invalid', 'doubleSpend')
-              AND c.status IN ('unproven', 'sending', 'nosend')
+              AND c.status NOT IN ('failed', 'completed')
             ORDER BY p.transaction_id
             "#,
         )
@@ -487,9 +503,7 @@ impl StorageSqlx {
                 // canary judges the root). A completed descendant makes the
                 // retirement refuse, so the root is skipped, uncounted, and
                 // the pass stays quiet (review 4 G3).
-                let descendants =
-                    super::super::several::descendants_of_ended(self, (txid, *transaction_id), &[])
-                        .await?;
+                let descendants = self.poisoned_descendants(txid).await?;
                 if descendants.iter().any(|d| d.status == "completed") {
                     tracing::debug!(
                         txid = %txid,
@@ -609,7 +623,6 @@ impl StorageSqlx {
                 ));
             }
         }
-        super::super::several::purge_monitor_events(self, &params, &mut count, &mut log).await?;
 
         Ok(PurgeResults { count, log })
     }

@@ -2,7 +2,7 @@ use super::history_off_schedule;
 use super::{commit, Error, Result, StorageSqlx, WalletStorageReader};
 use crate::storage::entities::ProvenTxReqStatus as Word;
 use crate::storage::sqlx::recovery_records::record_posted_of_proof_on;
-use crate::storage::sqlx::{request_words, several};
+use crate::storage::sqlx::request_words;
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
 /// condition on `transactions` that [`live_rows_on`] counts, the demotion
@@ -13,7 +13,7 @@ macro_rules! may_be_taken {
         "status IN ('unproven', 'sending', 'completed')"
     };
 }
-pub(in crate::storage::sqlx) use may_be_taken;
+pub(super) use may_be_taken;
 
 /// Demote one stored proof on an open connection: REVERT TO THE PRE-PROOF
 /// STATE with the bytes preserved, inside the caller's transaction, in this
@@ -60,9 +60,6 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
 ) -> Result<bool> {
-    if several::holds_several_users_on(&mut *conn).await? {
-        return several::demote_stale_proof_on(conn, txid).await;
-    }
     let now = chrono::Utc::now();
     let existing: Option<(i64, Vec<u8>)> =
         sqlx::query_as("SELECT proven_tx_id, raw_tx FROM proven_txs WHERE txid = ?")
@@ -137,7 +134,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
 
 /// The request of `txid` back to `unmined`, attempts 0, no proof link, its
 /// bytes kept. Returns how many rows it wrote.
-pub(in crate::storage::sqlx) async fn ask_again_on(
+async fn ask_again_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     raw_tx: &[u8],
@@ -156,7 +153,7 @@ pub(in crate::storage::sqlx) async fn ask_again_on(
 }
 
 /// A new `unmined` request for `txid`, with the proof row's bytes.
-pub(in crate::storage::sqlx) async fn make_request_on(
+async fn make_request_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     raw_tx: &[u8],
@@ -176,10 +173,7 @@ pub(in crate::storage::sqlx) async fn make_request_on(
 }
 
 /// Remove the request of `txid` that this write made: nothing asks.
-pub(in crate::storage::sqlx) async fn remove_request_on(
-    conn: &mut sqlx::SqliteConnection,
-    txid: &str,
-) -> Result<()> {
+async fn remove_request_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<()> {
     sqlx::query("DELETE FROM proven_tx_reqs WHERE txid = ?")
         .bind(txid)
         .execute(&mut *conn)
@@ -191,7 +185,7 @@ pub(in crate::storage::sqlx) async fn remove_request_on(
 /// delete its proof row, whose links are cleared, and its root-check record.
 /// What the proof said of a post is recorded first. Returns how many memory
 /// rows were forgotten.
-pub(in crate::storage::sqlx) async fn remove_proof_row_on(
+async fn remove_proof_row_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     proven_tx_id: i64,
@@ -225,7 +219,7 @@ pub(in crate::storage::sqlx) async fn live_rows_on(
 /// Does a request reading `word` take the unfail task's word beside a
 /// refuted proof a `failed` row links? Only one that asks nothing and holds
 /// no verdict.
-pub(in crate::storage::sqlx) const fn gives_way_to_unfail(word: Word) -> bool {
+const fn gives_way_to_unfail(word: Word) -> bool {
     match word {
         // Ended by this store: asks nothing, names no cause.
         Word::Invalid => true,
@@ -262,9 +256,6 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
 ) -> Result<bool> {
-    if several::holds_several_users_on(&mut *conn).await? {
-        return several::demote_linked_proof_on(conn, txid).await;
-    }
     let now = chrono::Utc::now();
     let existing: Option<(i64, Vec<u8>)> =
         sqlx::query_as("SELECT proven_tx_id, raw_tx FROM proven_txs WHERE txid = ?")

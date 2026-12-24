@@ -28,7 +28,11 @@
 //! invalidates its outputs, records `rejected` in broadcast memory, and
 //! retires unproven descendants through `retire_poisoned_descendants`.
 //! Descendants' outside inputs stay locked for the monitor's later check.
-//! A proven descendant refuses the abort too. The monitor still uses
+//! An input that another transaction of the wallet spends by its bytes, one
+//! that stands (any status but `failed`), is not released: it is spent by
+//! that one (`stored_spenders::close_if_spent_here`, the same rule at every
+//! release and every opening of a transaction's own outputs).
+//! A proven descendant refuses the abort too (`contested_change::shown_mined_on`). The monitor still uses
 //! `chain_evidence_for`; that check is not the abort rule.
 
 use crate::error::{Error, Result};
@@ -40,7 +44,7 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
-use super::several::{self, EndedOn};
+use super::spends::{built_on_rows_of, Line};
 use super::StorageSqlx;
 
 // =============================================================================
@@ -164,13 +168,23 @@ pub(crate) async fn abort_on(
 
     // Step 2: Validate the transaction can be aborted
     let kind = validate_transaction_for_abort(&tx, reference)?;
+    // What is built on it, read once for the guard and for the end.
+    let line = built_on_rows_of(&mut db_tx, tx.transaction_id, tx.txid.as_deref()).await?;
     if let Some(txid) = tx.txid.as_deref() {
         // The shared guard's text and class (`InvalidOperation`), its
         // stored acceptance typed for the host (bsv-rs #439).
-        let word = if several::holds_several_users_on(&mut db_tx).await? {
-            several::accepting_word_for(&mut db_tx, txid, Some(tx.transaction_id)).await?
-        } else {
-            accepting_word_for(&mut db_tx, txid).await?
+        let word = match stored_accepting_word(&mut db_tx, txid).await? {
+            None => {
+                let shown = line.shown();
+                let rows = line
+                    .members
+                    .iter()
+                    .filter(|(_, m)| m.txid.as_deref() == Some(txid));
+                let mut rows = rows.map(|(id, _)| *id);
+                rows.any(|id| line.shown_by_another(id, &shown))
+                    .then(|| SHOWN_WORD.to_string())
+            }
+            word => word,
         };
         if let Some(word) = word {
             return Err(accepted("abort action", txid, &word).abort_accepted(
@@ -184,8 +198,8 @@ pub(crate) async fn abort_on(
     }
 
     match kind {
-        AbortKind::Pending => abort_pending(db_tx, &tx, by).await,
-        AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx).await,
+        AbortKind::Pending => abort_pending(db_tx, &tx, &line, by).await,
+        AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx, &line).await,
     }
 }
 
@@ -193,24 +207,28 @@ pub(crate) async fn abort_on(
 async fn abort_pending(
     mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     tx: &TransactionRecord,
+    line: &Line,
     by: AbortedBy,
 ) -> Result<AbortActionResult> {
     // Step 3: Check that transaction outputs haven't been spent
     check_outputs_not_spent(&mut db_tx, tx.transaction_id).await?;
 
     // Step 4: Release locked outputs (make them spendable again)
-    release_locked_outputs(&mut db_tx, tx.transaction_id).await?;
+    release_locked_outputs(&mut db_tx, line, tx.transaction_id).await?;
 
     // Step 5: Update transaction status to 'failed'
-    update_transaction_status_to_failed(&mut db_tx, tx.transaction_id).await?;
+    update_transaction_status_to_failed(&mut db_tx, line, tx.transaction_id).await?;
 
-    // The abort's mark, which a later take reads (`abort_recovery`).
+    // The abort's mark, which a later take reads (`abort_recovery`). It
+    // names the outputs left open here: the review-status pass closes them,
+    // and one that no mark names would be opened by no take.
     if let Some(txid) = tx.txid.as_deref() {
+        let open = open_outputs_of(&mut db_tx, tx.transaction_id).await?;
         super::abort_recovery::write_abort_mark(
             &mut db_tx,
             txid,
             tx.transaction_id,
-            &[],
+            &open,
             Utc::now(),
         )
         .await?;
@@ -226,32 +244,20 @@ async fn abort_pending(
     // `unprocessed` row is a delayed broadcast a sync brought): nothing sends
     // what the call has given up.
     if let Some(txid) = tx.txid.as_deref().filter(|t| !t.is_empty()) {
-        if several::holds_several_users_on(&mut db_tx).await? {
-            several::end_request_beside_on(
-                &mut db_tx,
-                txid,
-                tx.transaction_id,
-                "invalid",
-                EndedOn::BeforeThePost,
-                Utc::now(),
-            )
-            .await?;
-        } else {
-            sqlx::query(
-                "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
-                 WHERE txid = ? AND (status = 'nosend' OR (? AND status NOT IN \
-                 ('completed', 'invalid', 'doubleSpend', 'failed'))) AND NOT EXISTS \
-                 (SELECT 1 FROM transactions WHERE txid = ? AND transaction_id != ? \
-                  AND status != 'failed')",
-            )
-            .bind(Utc::now())
-            .bind(txid)
-            .bind(by == AbortedBy::ItsUser)
-            .bind(txid)
-            .bind(tx.transaction_id)
-            .execute(&mut *db_tx)
-            .await?;
-        }
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
+             WHERE txid = ? AND (status = 'nosend' OR (? AND status NOT IN \
+             ('completed', 'invalid', 'doubleSpend', 'failed'))) AND NOT EXISTS \
+             (SELECT 1 FROM transactions WHERE txid = ? AND transaction_id != ? \
+              AND status != 'failed')",
+        )
+        .bind(Utc::now())
+        .bind(txid)
+        .bind(by == AbortedBy::ItsUser)
+        .bind(txid)
+        .bind(tx.transaction_id)
+        .execute(&mut *db_tx)
+        .await?;
     }
 
     // Commit the transaction to make all changes durable.
@@ -260,11 +266,25 @@ async fn abort_pending(
     Ok(AbortActionResult { aborted: true })
 }
 
+/// The outputs of `transaction_id` that are open.
+async fn open_outputs_of(
+    conn: &mut sqlx::SqliteConnection,
+    transaction_id: i64,
+) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT output_id FROM outputs WHERE transaction_id = ? AND spendable = 1 ORDER BY output_id",
+    )
+    .bind(transaction_id)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
 /// The abort of a broadcast transaction (see the module docs).
 async fn abort_broadcast(
     storage: &StorageSqlx,
     mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     tx: &TransactionRecord,
+    line: &Line,
 ) -> Result<AbortActionResult> {
     let txid = tx.txid.as_deref().ok_or_else(|| {
         Error::InvalidTransactionStatus(format!(
@@ -275,54 +295,48 @@ async fn abort_broadcast(
 
     // Everything built on it goes with it, unless something is proven,
     // which means the transaction is on chain after all.
-    let descendants =
-        several::descendants_of_ended(storage, (txid, tx.transaction_id), &[]).await?;
-    if let Some(proven) = descendants.iter().find(|d| d.status == "completed") {
+    let rows = line.members.iter();
+    let roots: Vec<i64> = rows
+        .filter(|(_, m)| m.txid.as_deref() == Some(txid))
+        .map(|(id, _)| *id)
+        .collect();
+    let descendants = line.walk(&roots);
+    let members = descendants.iter().map(|(id, _)| &line.members[id]);
+    if let Some(proven) = members.into_iter().find(|m| m.status == "completed") {
         return Err(Error::InvalidTransactionStatus(format!(
             "cannot abort action: transaction {} has a proven descendant {}, so it is on chain",
-            txid, proven.txid
+            txid,
+            proven.txid.as_deref().unwrap_or_default()
         )));
     }
 
     let now = Utc::now();
 
     // Its inputs come back: the caller vouches the transaction never mines.
-    release_locked_outputs(&mut db_tx, tx.transaction_id).await?;
+    release_locked_outputs(&mut db_tx, line, tx.transaction_id).await?;
 
     // Its own outputs never fund anything again; the ones it closes are
     // named on the abort's mark, which a later take reads
     // (`abort_recovery`).
-    let closed: Vec<i64> = sqlx::query_scalar(
-        "SELECT output_id FROM outputs WHERE transaction_id = ? AND spendable = 1 ORDER BY output_id",
-    )
-    .bind(tx.transaction_id)
-    .fetch_all(&mut *db_tx)
-    .await?;
+    let closed = open_outputs_of(&mut db_tx, tx.transaction_id).await?;
     sqlx::query("UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ?")
         .bind(now)
         .bind(tx.transaction_id)
         .execute(&mut *db_tx)
         .await?;
 
-    update_transaction_status_to_failed(&mut db_tx, tx.transaction_id).await?;
+    update_transaction_status_to_failed(&mut db_tx, line, tx.transaction_id).await?;
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
     // asking for it.
-    let ended = if several::holds_several_users_on(&mut db_tx).await? {
-        let on = EndedOn::TheUsersWord;
-        several::end_request_beside_on(&mut db_tx, txid, tx.transaction_id, "invalid", on, now)
-            .await?
-    } else {
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
-             WHERE txid = ? AND status NOT IN ('completed')",
-        )
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *db_tx)
-        .await?;
-        true
-    };
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
+         WHERE txid = ? AND status NOT IN ('completed')",
+    )
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *db_tx)
+    .await?;
     super::abort_recovery::write_abort_mark(&mut db_tx, txid, tx.transaction_id, &closed, now)
         .await?;
 
@@ -330,9 +344,7 @@ async fn abort_broadcast(
 
     // No provider ever skips it again, and the reconciler treats it as a
     // rejected root rather than a candidate.
-    if ended {
-        storage.mark_broadcast_rejected_quiet(txid).await;
-    }
+    storage.mark_broadcast_rejected_quiet(txid).await;
 
     // Retire the descendants without a network call. Their outside inputs
     // stay locked and are scheduled for the monitor's later check.
@@ -385,12 +397,7 @@ pub(crate) async fn refuse_if_accepted(
     txid: &str,
     operation: &str,
 ) -> Result<()> {
-    let word = if several::holds_several_users_on(&mut *conn).await? {
-        several::accepting_word_for(conn, txid, None).await?
-    } else {
-        accepting_word_for(conn, txid).await?
-    };
-    if let Some(word) = word {
+    if let Some(word) = accepting_word_for(conn, txid).await? {
         return Err(accepted(operation, txid, &word));
     }
     Ok(())
@@ -404,11 +411,24 @@ fn accepted(operation: &str, txid: &str, word: &str) -> Error {
     ))
 }
 
+/// The guard's word for a transaction a mined child shows in the chain.
+const SHOWN_WORD: &str = "a transaction built on it is proven";
+
+/// [`stored_accepting_word`], or a transaction built on it is proven: the
+/// chain holds it.
+async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
+    if let Some(word) = stored_accepting_word(conn, txid).await? {
+        return Ok(Some(word));
+    }
+    let shown = super::contested_change::shown_mined_txid_on(conn, txid).await?;
+    Ok(shown.then(|| SHOWN_WORD.to_string()))
+}
+
 /// Reads only stored words, including acceptance kept after a later refusal
 /// replaced a provider's memory row. `sending` / `unsent` precede the post.
 /// Each reader below asks one table, in the order written; the earliest
 /// reader holding a word names the refusal.
-async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
+async fn stored_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
     if let Some(word) = transaction_accepting_word(conn, txid).await? {
         return Ok(Some(word));
     }
@@ -471,10 +491,7 @@ async fn request_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
 /// or that records it handed to a broadcaster in a post the broadcaster
 /// took: the bytes left the wallet, so the abort is refused as it is for
 /// an acceptance. The row is read here as "may have left", never as a take.
-pub(super) async fn memory_accepting_word(
-    conn: &mut SqliteConnection,
-    txid: &str,
-) -> Result<Option<String>> {
+async fn memory_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
     let memory: Option<(String, String)> = sqlx::query_as(
         "SELECT provider, status FROM broadcast_seen \
          WHERE txid = ? AND status IN ('accepted', 'handed', 'seen', 'mined') LIMIT 1",
@@ -497,10 +514,7 @@ async fn proof_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result
 
 /// A tracker word past `built`, when the host keeps the tracker's table in
 /// this store (the CLI does; a standalone toolbox store need not).
-pub(super) async fn tracker_accepting_word(
-    conn: &mut SqliteConnection,
-    txid: &str,
-) -> Result<Option<String>> {
+async fn tracker_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
     let tracker_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tracker_states')",
     )
@@ -520,7 +534,7 @@ pub(super) async fn tracker_accepting_word(
 }
 
 /// Read structured post results, never words quoted in a refusal's text.
-pub(super) fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> bool {
+fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> bool {
     match value {
         serde_json::Value::Array(values) => values.iter().any(|v| history_has_acceptance(v, txid)),
         serde_json::Value::Object(fields) => {
@@ -799,24 +813,31 @@ async fn check_outputs_not_spent(conn: &mut SqliteConnection, transaction_id: i6
 /// Release outputs that were locked (marked as spent) by this transaction.
 ///
 /// This sets `spendable = true` and `spent_by = NULL` for outputs that
-/// were being spent by this transaction.
-async fn release_locked_outputs(conn: &mut SqliteConnection, transaction_id: i64) -> Result<()> {
+/// were being spent by this transaction, but for one that another
+/// transaction still standing spends by its bytes, which is spent by that one.
+async fn release_locked_outputs(
+    conn: &mut SqliteConnection,
+    line: &Line,
+    transaction_id: i64,
+) -> Result<()> {
     let now = Utc::now();
 
     // Find outputs that were being spent by this transaction and release them
     // These are change outputs from previous transactions that were reserved
     // for this (now aborted) transaction.
-    sqlx::query(
+    let released: Vec<i64> = sqlx::query_scalar(
         r#"
         UPDATE outputs
         SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ?
         WHERE spent_by = ?
+        RETURNING output_id
         "#,
     )
     .bind(now)
     .bind(transaction_id)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
+    super::stored_spenders::close_or_hold_on(conn, &released, Some(transaction_id), line).await?;
 
     Ok(())
 }
@@ -824,6 +845,7 @@ async fn release_locked_outputs(conn: &mut SqliteConnection, transaction_id: i64
 /// Update transaction status to 'failed'.
 async fn update_transaction_status_to_failed(
     conn: &mut SqliteConnection,
+    line: &Line,
     transaction_id: i64,
 ) -> Result<()> {
     let now = Utc::now();
@@ -839,8 +861,7 @@ async fn update_transaction_status_to_failed(
     .bind(transaction_id)
     .execute(&mut *conn)
     .await?;
-
-    Ok(())
+    super::contested_change::record_ended_with(conn, line, transaction_id, now).await
 }
 
 // =============================================================================
@@ -1696,38 +1717,6 @@ mod tests {
             ]
         );
         assert_eq!(services.total_calls(), 0, "no explorer or header call");
-    }
-
-    /// A broadcaster took the descendant: a proof of it may still come, for
-    /// whoever shares its request.
-    #[tokio::test]
-    async fn test_abort_beside_another_user_leaves_a_taken_descendant_its_request() {
-        let (storage, user_id, auth) = setup_test_storage().await;
-        let another = "b".repeat(66);
-        storage.find_or_insert_user(&another).await.unwrap();
-        let reference = "test-abort-ref-12c";
-        let c = seed_unaccepted_root(&storage, user_id, reference).await;
-        storage
-            .record_broadcast_status(&c.d_txid, PROVIDER_ARCADE_V2, BROADCAST_STATUS_ACCEPTED)
-            .await
-            .unwrap();
-
-        let args = AbortActionArgs {
-            reference: reference.to_string(),
-        };
-        let result = abort_action_internal(&storage, auth.user_id.unwrap(), args).await;
-        assert!(result.unwrap().aborted);
-
-        assert_eq!(req_status(&storage, &c.a_txid).await, "invalid");
-        assert_eq!(get_transaction_status(&storage, c.d).await, "failed");
-        assert_eq!(req_status(&storage, &c.d_txid).await, "unmined");
-        assert_eq!(
-            memory_statuses(&storage, &c.d_txid).await,
-            vec![(
-                PROVIDER_ARCADE_V2.to_string(),
-                BROADCAST_STATUS_ACCEPTED.to_string()
-            )]
-        );
     }
 
     #[tokio::test]

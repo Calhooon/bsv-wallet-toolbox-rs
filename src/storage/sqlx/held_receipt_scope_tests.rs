@@ -6,8 +6,8 @@
 //! action (`is_outgoing = 1`, `sending`, spending X's coin C), the receiver
 //! Y a received row (`is_outgoing = 0`, held `sending`, or `unproven` where
 //! an instance took it) with a 600-satoshi payment output. The table: the
-//! request's writer (X's abort; the status review on an `invalid` request;
-//! the host's retire; a competitor's checked proof through the proof task) by
+//! request's writer (X's abort; a broadcaster's fatal word on X's post; the
+//! host's retire; a competitor's checked proof through the proof task) by
 //! the writer that acts next (the status review; the retire path) by Y's
 //! word before. Each cell reads Y's row, Y's output and Y's balance
 //! (`listOutputs`), and X's row. A word ends X's rows alone; the
@@ -41,8 +41,8 @@ use crate::AuthId;
 pub(super) enum Writer {
     /// X's own abort of its `sending` action (the request `invalid`).
     Abort,
-    /// The status review's check 1 on P's request `invalid`.
-    Review,
+    /// A broadcaster's fatal word on X's post (`mark_transaction_rejected`).
+    Refusal,
     /// The host's retire, no status source holding P (`invalid`).
     Retire,
     /// A competitor's checked proof through the proof task (`doubleSpend`).
@@ -58,7 +58,7 @@ enum Next {
 
 const WRITERS: [Writer; 4] = [
     Writer::Abort,
-    Writer::Review,
+    Writer::Refusal,
     Writer::Retire,
     Writer::Competitor,
 ];
@@ -288,16 +288,6 @@ async fn retire(c: &Cell) -> bool {
         .is_ok()
 }
 
-/// `txid`'s request reads `invalid`, and the status review reads it.
-pub(super) async fn review_invalid(s: &StorageSqlx, txid: &str) {
-    sqlx::query("UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = ?")
-        .bind(txid)
-        .execute(s.writer())
-        .await
-        .unwrap();
-    MonitorStorage::review_status(s).await.unwrap();
-}
-
 /// The word written; `false` where the writer refused it (the abort and
 /// the retire refuse while a row of the txid reads `unproven`, a take).
 pub(super) async fn write_word(c: &Cell, writer: Writer) -> bool {
@@ -314,10 +304,9 @@ pub(super) async fn write_word(c: &Cell, writer: Writer) -> bool {
                 .await
                 .is_ok()
         }
-        Writer::Review => {
-            review_invalid(s, &c.p).await;
-            true
-        }
+        Writer::Refusal => MonitorStorage::mark_transaction_rejected(s, &c.p, false)
+            .await
+            .unwrap(),
         Writer::Retire => retire(c).await,
         Writer::Competitor => {
             let r = txid_of(&r_raw());
@@ -437,7 +426,7 @@ async fn a_word_ends_only_the_senders_rows_and_evidence_ends_every_row() {
 #[tokio::test]
 async fn a_held_receipt_beside_a_word_ends_on_its_proof_or_a_competitors() {
     let mut wrong = Vec::new();
-    for writer in [Writer::Abort, Writer::Review, Writer::Retire] {
+    for writer in [Writer::Abort, Writer::Refusal, Writer::Retire] {
         for word in WORDS {
             // Its proof arrives.
             let c = seed(word).await;
@@ -462,12 +451,6 @@ async fn a_held_receipt_beside_a_word_ends_on_its_proof_or_a_competitors() {
             MonitorStorage::review_status(&c.s).await.unwrap();
             z_spends_c(&c.s, "unproven").await;
             let r = txid_of(&r_raw());
-            if writer == Writer::Abort {
-                // The abort beside Y's live row leaves the request asking:
-                // the competitor's end is the proof task's.
-                apply_rejected_naming(&c.s, &c.p, &r).await;
-                c.s.synchronize_transaction_statuses().await.unwrap();
-            }
             let bump = single_leaf_bump(HEIGHT, &r);
             c.s.ingest_merkle_proof(&r, &bump, HEIGHT, &"0".repeat(64), None)
                 .await

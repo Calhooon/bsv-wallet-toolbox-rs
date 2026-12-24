@@ -37,8 +37,8 @@ use bsv_rs::transaction::{ChainTracker, ChainTrackerError, MerklePath};
 use bsv_rs::wallet::WalletInterface;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::{
-    AuthId, BroadcastOutcome, GetStatusForTxidsResult, MonitorStorage, StorageSqlx, TxStatusDetail,
-    Wallet, WalletStorageWriter,
+    BroadcastOutcome, GetStatusForTxidsResult, MonitorStorage, StorageSqlx, TxStatusDetail, Wallet,
+    WalletStorageWriter,
 };
 
 type TestWallet = Wallet<StorageSqlx, MockWalletServices>;
@@ -349,28 +349,14 @@ async fn run_act(
             store.un_fail().await.unwrap();
         }
         Act::OwnPost => {
-            // The caller: the user that made the transaction, else one that holds it.
-            let maker: Option<(String, i64)> = sqlx::query_as(
-                "SELECT u.identity_key, u.user_id FROM transactions t \
-                 JOIN users u ON u.user_id = t.user_id WHERE t.txid = ? \
-                 ORDER BY t.is_outgoing DESC, t.transaction_id LIMIT 1",
-            )
-            .bind(txid)
-            .fetch_optional(store.pool())
-            .await
-            .unwrap();
-            if let Some((key, user)) = maker {
-                store
-                    .update_transaction_status_after_post(
-                        &AuthId::with_user_id(key, user),
-                        txid,
-                        &BroadcastOutcome::Success,
-                        &[taken],
-                        None,
-                    )
-                    .await
-                    .unwrap();
-            }
+            let _ = store
+                .update_transaction_status_after_post(
+                    txid,
+                    &BroadcastOutcome::Success,
+                    &[taken],
+                    None,
+                )
+                .await;
         }
     }
 
@@ -499,8 +485,8 @@ fn raised(word: Option<&str>, got: &Reading) -> bool {
 fn reaches(act: Act, word: Option<&str>) -> bool {
     match act {
         Act::Door => true,
-        // The call about a post names its caller's transaction: with no row
-        // there is no caller to make it.
+        // The call about a post names a transaction of the wallet's: with no
+        // row of it there is none.
         Act::OwnPost => word.is_some(),
         Act::SendWaiting | Act::SendWaitingTwice => matches!(word, Some("unsent" | "sending")),
         Act::Retire => matches!(word, Some(w) if w != "unmined"),

@@ -44,9 +44,9 @@ Named groups below expand every field in a method cell; fields sharing a row
 share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
-Counts for the two field tables plus the 16 toolbox-only method rows: same 42;
+Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
 differs and fixed 16; moves with bsv-rs #105 6; owner's word 10;
-reference-only 13; toolbox-only 19. The 16 reference-only allowlist names below
+reference-only 13; toolbox-only 20. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
 The reference also negotiates optional binary JSON: C `:888-890`,
@@ -79,11 +79,12 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `createAction` | `[Auth,Create]` | `[Auth,ValidCreateActionArgs]` C478-508 | I190, V714-733 | `CreateResult`; C1-C6, D1-D4, R1 |
 | `processAction` | `[Auth,Process]` | same C521-522 | I352-362 | `ProcessResult`; same |
 | `internalizeAction` | `[Auth,Internalize]` | same names C467-468 | W601-607, I364-377 | `InternalizeResult`; D5 |
+| `markInternalizedTxFailed` | `[txid:H]` | absent | absent | null; toolbox-only; method-not-found ignored |
 | `insertCertificateAuth` | `[Auth,Certificate]`; second caller adds `fields:CertificateField[]`, removes `certificateFieldId` | `[Auth,CertificateX]` C678-680 | I217, T/Certificate | `N`; E1-E3 and reference-only deletion field |
 | `insertCertificateFieldAuth` | `[Auth,CertificateField]` | absent | absent | N; toolbox-only, entity naming still audited |
 | `relinquishCertificate` | `[Auth,{certificateType:B,serialNumber:B,certifier:H}]` | `[Auth,{type:B,serialNumber:B,certifier:H}]` C799-800 | same W936-940 | N; D6 |
 | `relinquishOutput` | `[Auth,{basket:S,output:S}]` | same C812-813 | W648-651 | N; same (output is `H.N`) |
-| `updateTransactionStatusAfterBroadcast` | `[Auth,txid:H,success:F]` | absent | absent | null; toolbox-only; method-not-found ignored; since 0.14.0 the caller goes first (`[txid:H,success:F]` before) |
+| `updateTransactionStatusAfterBroadcast` | `[txid:H,success:F]` | absent | absent | null; toolbox-only; method-not-found ignored |
 | `reviewStatus` | `[Auth,agedLimit:D]` | absent | absent | `{log:S}`; toolbox-only |
 | `purgeData` | `[Auth,{maxAgeDays:N,purgeCompleted:F,purgeFailed:F}]` | absent | absent | `{count:N,log:S}`; toolbox-only; I414-434 uses separate millisecond ages and `purgeSpent` locally |
 | `beginStorageTransaction` | `[]` | absent | absent | Value discarded; toolbox-only |
@@ -92,7 +93,7 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `findOrInsertSyncStateAuth` | `[Auth,storageIdentityKey:H,storageName:S]` | same C657-668 | same | `{syncState:SyncState,isNew:F}`; E12 |
 | `setActive` | `[Auth,newActiveStorageIdentityKey:H]` | same C1056-1057 | same | N; same |
 | `getSyncChunk` | `[SyncArgs]` | same core C849-884, optional transfer fields | same I596-660 | `SyncChunk`; Y1, entity groups |
-| `processSyncChunk` | `[SyncArgs,SyncChunk]` | same C825-840, binary conversion per `syncChunkBinary.ts` | same I687-723, S1061-1065 | `{done:F,maxUpdated_at:D?,updates:N,inserts:N,error:O?}`; Y2-Y3 and entity groups; a store of more than one user refuses it, `Shared store: ...` (ARCHITECTURE D32) |
+| `processSyncChunk` | `[SyncArgs,SyncChunk]` | same C825-840, binary conversion per `syncChunkBinary.ts` | same I687-723, S1061-1065 | `{done:F,maxUpdated_at:D?,updates:N,inserts:N,error:O?}`; Y2-Y3 and entity groups |
 | `synchronizeTransactionStatuses` | `[]` | absent | absent | `{txid:H,status:S,blockHeight:N?,blockHash:H?,merkleRoot:H?,merklePath:A?}[]`; toolbox-only |
 | `sendWaitingTransactions` | `[minTransactionAge:N milliseconds]` | absent | absent | `ProcessResult?`; toolbox-only |
 | `abortAbandoned` | `[timeout:N milliseconds]` | absent | absent | null; toolbox-only |
@@ -102,20 +103,6 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `tryAcquireTaskLock` | `[taskName:S,instanceId:S,ttl:N milliseconds]` | absent | absent | F; toolbox-only |
 | `releaseTaskLock` | `[taskName:S,instanceId:S]` | absent | absent | null; toolbox-only |
 | `updateProvenTxReqWithNewProvenTx` | `[{provenTxReqId:N,provenTx:ProvenTx}]` | flat object C1040-1044, I552-563 | flat object; server supplies Auth S1054-1060 | M2-M3; existing shape cannot supply the reference's arguments |
-
-`findProvenTxReqs` names no user: a server answers it for the user of its
-connection, with the requests of the transactions that user has.
-`StorageClient` sends it for the reader's `find_proven_tx_reqs`, whose
-`AuthId` stays off the wire, and for the monitor's `find_every_proven_tx_req`.
-
-`updateTransactionStatusAfterBroadcast` is this crate's own method, so it takes
-its caller as every `Auth` method does. `StorageClient` sends the `AuthId` its
-caller hands it (a `Wallet`'s, or the manager's for its active store). A server
-takes the identity of the authenticated connection and puts it over the one in
-`params[0]`, then calls the
-storage with that user. `update_transaction_status_after_post` has no wire
-method: a `StorageClient` answers it with this one, the per-instance words left
-out, so a server's store hears a success that names no instance.
 
 The reference-only method names in the storage allowlist are `abortActionBatch`,
 `activateNoSendExpiry`, `adminStats`, `armNoSendExpiry`, `beginActionBatch`,
@@ -304,7 +291,7 @@ null metadata, stale replays, and a spender sent in an earlier chunk.
 
 ## Boundaries and follow-up
 
-The request audit covers the thirty-nine methods, including unsupported extensions.
+The request audit covers the forty methods, including unsupported extensions.
 Fixed scenes contain synthetic metadata and byte sentinels; they pin JSON
 serialization and do not claim the supplied transaction, certificate, or key
 offset would pass the storage provider's semantic validation.

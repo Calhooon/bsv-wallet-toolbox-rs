@@ -1,9 +1,11 @@
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
-use super::super::several;
 use super::history_off_schedule;
 use super::list_outputs::{bind_all, push_page};
-use super::{commit, FindProvenTxReqsArgs, MerklePath, Result, Row, StorageSqlx, TableProvenTxReq};
+use super::{
+    commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, Row, StorageSqlx,
+    TableProvenTxReq,
+};
 
 /// Upper bound on the proof-less `transactions` rows ONE
 /// [`StorageSqlx::adopt_unproven_transactions`] pass turns into
@@ -35,17 +37,6 @@ impl StorageSqlx {
         &self,
         args: &FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.read_proven_tx_reqs(args, "").await
-    }
-
-    /// The proof requests `args` asks for, `narrowed` by a further condition
-    /// (a store of several users answers a caller its own,
-    /// `several::proven_tx_reqs_of`).
-    pub(in crate::storage::sqlx) async fn read_proven_tx_reqs(
-        &self,
-        args: &FindProvenTxReqsArgs,
-        narrowed: &str,
-    ) -> Result<Vec<TableProvenTxReq>> {
         let mut sql = String::from(
             r#"
             SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history,
@@ -76,7 +67,6 @@ impl StorageSqlx {
         if args.base.since.is_some() {
             sql.push_str(" AND updated_at > ?");
         }
-        sql.push_str(narrowed);
 
         // Order
         if args.base.order_descending.unwrap_or(false) {
@@ -237,7 +227,7 @@ impl StorageSqlx {
                 {
                     continue;
                 }
-                out.linked_from_proven_txs += sqlx::query(
+                let linked = sqlx::query(
                     r#"
                     UPDATE transactions
                     SET proven_tx_id = ?, status = 'completed', updated_at = ?
@@ -253,6 +243,11 @@ impl StorageSqlx {
                 .execute(&mut *wtx)
                 .await?
                 .rows_affected();
+                out.linked_from_proven_txs += linked;
+                if linked > 0 {
+                    crate::storage::sqlx::contested_change::record_standing_on(&mut wtx, txid, now)
+                        .await?;
+                }
                 // Retire the proof-eligible req (if any) with the same link so
                 // the next triage does not re-fetch a proof we already hold.
                 sqlx::query(
@@ -293,8 +288,7 @@ impl StorageSqlx {
             if found.is_none() {
                 continue;
             }
-            let mut wtx = self.write_tx().await?;
-            let asks = sqlx::query(sqlx::AssertSqlSafe(format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE proven_tx_reqs SET status = 'unmined', proven_tx_id = NULL, updated_at = ?, \
                  history = {} WHERE {ASKS_AGAIN}",
                 history_off_schedule!()
@@ -302,13 +296,8 @@ impl StorageSqlx {
             .bind(now)
             .bind(&txid)
             .bind(checkable)
-            .execute(&mut *wtx)
-            .await?
-            .rows_affected();
-            if asks > 0 && several::holds_several_users_on(&mut wtx).await? {
-                several::note_row_read_on(&mut wtx, &txid, now).await?;
-            }
-            commit(wtx).await?;
+            .execute(&mut *self.writer_conn().await?)
+            .await?;
         }
 
         // 2. Adopt the req-less remainder, bounded per pass.
@@ -331,13 +320,6 @@ impl StorageSqlx {
         .await?;
 
         for (txid, raw_tx, input_beef) in candidates {
-            let mut wtx = self.write_tx().await?;
-            let several = several::holds_several_users_on(&mut wtx).await?;
-            if several && several::row_read_on(&mut wtx, &txid).await?.is_none() {
-                // The row has moved on since the SELECT: nothing says a
-                // broadcaster took it.
-                continue;
-            }
             // `txid` is UNIQUE on proven_tx_reqs, so OR IGNORE makes the
             // adoption atomic against any concurrent creator (a req that
             // appeared since the SELECT keeps its own owner/status).
@@ -353,13 +335,9 @@ impl StorageSqlx {
             .bind(&input_beef)
             .bind(now)
             .bind(now)
-            .execute(&mut *wtx)
+            .execute(&mut *self.writer_conn().await?)
             .await?
             .rows_affected();
-            if several && created > 0 {
-                several::note_row_read_on(&mut wtx, &txid, now).await?;
-            }
-            commit(wtx).await?;
             if created > 0 {
                 out.reqs_created += 1;
                 tracing::debug!(
@@ -370,5 +348,33 @@ impl StorageSqlx {
         }
 
         Ok(out)
+    }
+}
+
+impl StorageSqlx {
+    pub(super) async fn update_proven_tx_req_status_impl(
+        &self,
+        proven_tx_req_id: i64,
+        new_status: ProvenTxReqStatus,
+    ) -> Result<()> {
+        let now = chrono::Utc::now();
+        let status_str = request_words::stored(new_status);
+
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = ?, attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
+        )
+        .bind(status_str)
+        .bind(now)
+        .bind(proven_tx_req_id)
+        .execute(&mut *self.writer_conn().await?)
+        .await?;
+
+        tracing::debug!(
+            proven_tx_req_id = proven_tx_req_id,
+            new_status = status_str,
+            "Updated proven_tx_req status"
+        );
+
+        Ok(())
     }
 }

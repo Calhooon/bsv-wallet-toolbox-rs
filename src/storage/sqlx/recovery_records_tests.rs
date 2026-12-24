@@ -65,8 +65,9 @@ async fn close(storage: StorageSqlx) {
 }
 
 /// A store 0.13.10 wrote, opened with `make_available` alone: the tables are
-/// there and empty, every row it held is as it was but for the two the
-/// earlier migrations settle, and the next open writes nothing.
+/// there and empty but for what its transactions spend, every row it held is
+/// as it was but for the two the earlier migrations settle, and the next open
+/// writes nothing.
 #[tokio::test]
 async fn a_store_of_0_13_10_gets_the_tables_and_keeps_its_rows() {
     const SETTLED_BEFORE_010: [&str; 2] = ["broadcast_seen", "monitor_state"];
@@ -89,8 +90,12 @@ async fn a_store_of_0_13_10_gets_the_tables_and_keeps_its_rows() {
         assert_eq!(&rows_of(&mut c, table).await, rows, "{table}");
     }
     for table in RECOVERY_TABLES {
-        let floor = i64::from(table == "writer_floor");
-        assert_eq!(count(&mut c, table).await, floor, "{table}");
+        let rows = match table {
+            "writer_floor" => 1,
+            "tx_inputs" => 5,
+            _ => 0,
+        };
+        assert_eq!(count(&mut c, table).await, rows, "{table}");
     }
 
     let version = data_version(&mut c).await;

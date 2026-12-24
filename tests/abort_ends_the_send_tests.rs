@@ -2,21 +2,21 @@
 //! posts the payment, whatever word its request read.
 #![cfg(all(feature = "sqlite", feature = "remote"))]
 
+#[path = "common/one_wallet.rs"]
+mod one_wallet;
 #[path = "common/posted.rs"]
 mod posted;
 #[path = "common/roads.rs"]
 mod roads;
-#[path = "common/two_users.rs"]
-mod two_users;
 
 use std::time::Duration;
 
 use bsv_rs::wallet::AbortActionArgs;
 use bsv_wallet_toolbox_rs::storage::*;
+use one_wallet::*;
 use posted::Records;
-use two_users::*;
 
-/// A's payment of its coin, the row and the request in these words.
+/// The wallet's payment of its coin, the row and the request in these words.
 async fn payment(f: &Fixture, row: &str, request: &str) -> (Tx, i64) {
     let t = raw(Some(&f.coin_a.0), 0x71, 1_000);
     let id = f.tx(f.a, &t, row, "a-payment", true).await;
@@ -29,15 +29,6 @@ async fn payment(f: &Fixture, row: &str, request: &str) -> (Tx, i64) {
         .unwrap();
     f.req(&t, request, &[id], 1).await;
     (t, id)
-}
-
-/// The coin the payment spends: spendable, and its spender.
-async fn coin(f: &Fixture) -> (bool, Option<i64>) {
-    ::sqlx::query_as("SELECT spendable, spent_by FROM outputs WHERE txid = ?")
-        .bind(&f.coin_a.0)
-        .fetch_one(f.store.writer())
-        .await
-        .unwrap()
 }
 
 /// Every pass the monitor makes, over rows days old.
@@ -113,7 +104,7 @@ async fn never_posted_once_aborted(road: &str) {
             let word = f.request(&t.0).await.0;
             passes(&f).await;
             let posts = services.take().len();
-            let now = (f.word(id).await, coin(&f).await);
+            let now = (f.word(id).await, f.coin(&f.coin_a.0).await);
             if posts > 0 || now != ("failed".into(), (true, None)) {
                 wrong.push(format!(
                     "{row}, {request}: the request {word} after the abort; {posts} posts, {now:?}"
@@ -124,36 +115,6 @@ async fn never_posted_once_aborted(road: &str) {
     println!("{} pairs aborted: {aborted:?}", aborted.len());
     assert!(aborted.contains(&("unprocessed", "unsent")));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// An abort beside another user's transaction of the txid leaves the request
-/// what that one needs: sent for it, or kept.
-#[tokio::test]
-async fn an_abort_leaves_another_users_send() {
-    for (theirs, expected, posts) in [
-        ("unprocessed", "unsent", 1),
-        ("nosend", "nosend", 0),
-        ("failed", "invalid", 0),
-    ] {
-        let f = Fixture::new().await;
-        let services = Records::new();
-        f.store.set_services(services.clone());
-        let (t, id) = payment(&f, "unprocessed", "unsent").await;
-        f.tx(f.b, &t, theirs, "b-payment", true).await;
-        let args = AbortActionArgs {
-            reference: "a-payment".into(),
-        };
-        f.store.abort_action(&f.auth_a(), args).await.unwrap();
-        assert_eq!(f.request(&t.0).await.0, expected, "{theirs}");
-        f.store
-            .send_waiting_transactions(Duration::ZERO)
-            .await
-            .unwrap();
-        assert_eq!(services.take().len(), posts, "{theirs}");
-        // The other user's send, taken, spent the coin: the row says so.
-        let word = if posts > 0 { "unproven" } else { "failed" };
-        assert_eq!(f.word(id).await, word, "{theirs}");
-    }
 }
 
 /// A signed payment the monitor is to send is not abandoned: the pass that
@@ -167,7 +128,7 @@ async fn a_payment_waiting_to_be_sent_is_not_abandoned() {
         f.store.set_services(services.clone());
         let (_, id) = payment(&f, "unprocessed", request).await;
         f.store.abort_abandoned(Duration::ZERO).await.unwrap();
-        let after = (f.word(id).await, coin(&f).await);
+        let after = (f.word(id).await, f.coin(&f.coin_a.0).await);
         f.store
             .send_waiting_transactions(Duration::ZERO)
             .await

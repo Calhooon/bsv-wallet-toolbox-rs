@@ -212,7 +212,7 @@ The client calls these remote methods via `rpc_call()`:
 | `findCertificatesAuth` | Reader | Query certificates |
 | `findOutputBaskets` | Reader | Query output baskets |
 | `findOutputsAuth` | Reader | Query transaction outputs |
-| `findProvenTxReqs` | Reader, Monitor | Query proven tx requests; no user on the wire, the server answers for its connection's |
+| `findProvenTxReqs` | Reader | Query proven tx requests |
 | `listActions` | Reader | List user transactions |
 | `listCertificates` | Reader | List user certificates |
 | `listOutputs` | Reader | List user outputs |
@@ -224,7 +224,7 @@ The client calls these remote methods via `rpc_call()`:
 | `insertCertificateFieldAuth` | Writer | Add certificate field |
 | `relinquishCertificate` | Writer | Release certificate |
 | `relinquishOutput` | Writer | Release output |
-| `updateTransactionStatusAfterBroadcast` | Writer | Update the caller's tx status post-broadcast: `[auth, txid, success]`; `update_transaction_status_after_post` sends this too |
+| `updateTransactionStatusAfterBroadcast` | Writer | Update tx status post-broadcast |
 | `reviewStatus` | Writer | Review aged transaction statuses |
 | `purgeData` | Writer | Purge old/completed data |
 | `beginStorageTransaction` | Writer | Begin a storage transaction, returns `TrxToken` |

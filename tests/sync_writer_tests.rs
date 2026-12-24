@@ -18,11 +18,15 @@ use sync_support::*;
 #[tokio::test]
 async fn a_failing_chunk_leaves_none_of_its_rows() {
     let s = store(DST).await;
+    let (bob, _) = s.find_or_insert_user(BOB).await.unwrap();
     s.find_or_insert_user(ALICE).await.unwrap();
     exec(
         &s,
-        "CREATE TRIGGER planted BEFORE INSERT ON transactions WHEN NEW.reference = 'clash' \
-         BEGIN SELECT RAISE(ABORT, 'the planted fault'); END",
+        &format!(
+            "INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,created_at,updated_at) \
+             VALUES ({},'unproven','clash',0,0,'bob''s',datetime('now'),datetime('now'))",
+            bob.user_id
+        ),
     )
     .await;
     let mut chunk = chunk_for(ALICE);
@@ -31,7 +35,10 @@ async fn a_failing_chunk_leaves_none_of_its_rows() {
     let r = s.process_sync_chunk(args_for(ALICE), chunk).await;
     println!("WITNESS B20 refusal: {}", refusal(&r));
     // The chunk fails on its transaction row, after its basket row.
-    assert!(refusal(&r).ends_with("the planted fault"), "{r:?}");
+    assert!(
+        refusal(&r).ends_with("UNIQUE constraint failed: transactions.reference"),
+        "{r:?}"
+    );
     let left = count(
         &s,
         "SELECT COUNT(*) FROM output_baskets WHERE name = 'left-behind'",

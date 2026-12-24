@@ -49,7 +49,7 @@ Read-only operations for querying wallet state:
 | `find_certificates()` | Query certificates with filters |
 | `find_output_baskets()` | Query output baskets |
 | `find_outputs()` | Query UTXOs with filters |
-| `find_proven_tx_reqs()` | Query proof requests; in a store of several users, those of the caller's transactions |
+| `find_proven_tx_reqs()` | Query proof requests |
 | `list_actions()` | List transactions for a user |
 | `list_certificates()` | List certificates for a user |
 | `list_outputs()` | List outputs for a user |
@@ -63,18 +63,18 @@ Write operations (extends `WalletStorageReader`):
 | `make_available()` | Initialize storage, return settings |
 | `migrate()` | Run database migrations |
 | `destroy()` | Delete all storage data |
-| `find_or_insert_user()` | Get or create user by identity key; a new one is refused `SharedStore` where the store holds exactly one user and that user has synced with it |
+| `find_or_insert_user()` | Get or create user by identity key |
 | `abort_action()` | Cancel an in-progress action |
 | `create_action()` | Create a new transaction action |
 | `process_action()` | Process action after signing |
 | `internalize_action()` | Import an external transaction |
 | `insert_certificate()` | Add a certificate |
-| `insert_certificate_field()` | Add a certificate field value; in a store of several users, to a certificate of the caller's alone (`AccessDenied` else) |
+| `insert_certificate_field()` | Add a certificate field value |
 | `relinquish_certificate()` | Verify one match by user, type, certifier and serial, then soft-delete it in one write transaction; zero or multiple matches refuse with `BadRequest` and `Result must exist and be unique.` (#430) |
 | `relinquish_output()` | Release an output |
-| `update_transaction_status_after_broadcast()` | Update the caller's transaction, and the request its txid's users share, after a broadcast attempt; `NotFound` for a txid the caller has no transaction of. `update_transaction_status_after_post()` is the same with the per-instance words |
+| `update_transaction_status_after_broadcast()` | Update tx/proven_tx_req status after broadcast attempt |
 | `review_status()` | Review storage status, clean up aged items |
-| `purge_data()` | Remove old completed/failed records; in a store of several users the caller's alone: a request another user's row names stays, and monitor events are the monitor's own purge's |
+| `purge_data()` | Remove old completed/failed records |
 | `begin_transaction()` | Start a new transaction scope, returns `TrxToken` |
 | `commit_transaction()` | Commit all operations under a `TrxToken` |
 | `rollback_transaction()` | Discard all operations under a `TrxToken` |
@@ -88,7 +88,7 @@ Synchronization operations (extends `WalletStorageWriter`):
 | `find_or_insert_sync_state()` | Get or create sync state record |
 | `set_active()` | Set active storage for a user |
 | `get_sync_chunk()` | Get data chunk for sync |
-| `process_sync_chunk()` | Apply received sync chunk; `SharedStore` where the store holds more than one user |
+| `process_sync_chunk()` | Apply received sync chunk |
 
 ### WalletStorageProvider
 
@@ -110,29 +110,15 @@ Background monitoring operations (extends `WalletStorageProvider`). Used by the 
 |--------|-------------|
 | `synchronize_transaction_statuses()` | Fetch merkle proofs for unmined/pending transactions |
 | `send_waiting_transactions()` | Broadcast transactions in unsent/sending status |
-| `find_every_proven_tx_req()` | Every user's proof requests (default: not supported) |
 | `abort_abandoned()` | Cancel stale unsigned/unprocessed transactions |
 | `un_fail()` | Attempt recovery of incorrectly failed transactions |
 | `review_status()` | Monitor-level status review across all users (no AuthId required); an invalid request fails its transaction, unless it was never broadcast, and voids its created outputs atomically, leaving consumed inputs unchanged; every terminal failed creator's outputs still `spendable = 1` are voided each pass, so a store from 0.13.0 heals on the pass after upgrade (#175) |
-| `purge_data()` | Monitor-level purge across all users (no AuthId required), the store's monitor events included |
+| `purge_data()` | Monitor-level purge across all users (no AuthId required) |
 | `try_acquire_task_lock()` | Acquire distributed lock for multi-instance support (default: always acquires) |
 | `release_task_lock()` | Release a previously acquired task lock (default: no-op) |
+| `update_proven_tx_req_status()` | Update proven_tx_req status (used by reorg task; default: logs warning) |
 
 This trait mirrors Go's `MonitoredStorage` interface and encapsulates the full logic for each operation: querying, calling external services, and updating records. Note that `review_status()` and `purge_data()` here are monitor-level variants that operate without an `AuthId`, unlike the per-user versions on `WalletStorageWriter`. The `try_acquire_task_lock` / `release_task_lock` methods enable multi-instance monitor support where only one daemon executes each task at a time; they default to single-instance mode (always acquire, no-op release).
-
-### Whose transaction a call changes
-
-Every trait method that changes the status of a transaction or of its proof request knows whose it is. There are 19, and `mark_transaction_rejected_by`, which hears a status word and changes none. A new one takes its place in this table; a method that names a transaction by its txid alone and changes it on the caller's word is not added.
-
-| How it knows | Methods |
-|--------------|---------|
-| By its caller, an `AuthId`: that user's rows (8, `WalletStorageWriter`) | `abort_action`, `create_action`, `create_action_at_door`, `process_action`, `internalize_action`, `update_transaction_status_after_broadcast`, `update_transaction_status_after_post`, `review_status(auth)` |
-| By the identity key in its arguments, a user the store already has; a server binds it to the connection (2, `WalletStorageSync`) | `process_sync_chunk`, `process_sync_chunk_mapped` |
-| By evidence about the txid, for every row of it the evidence reaches (8, `MonitorStorage`) | a checked proof: `synchronize_transaction_statuses`, `ingest_push_proof`; the answer to its own post: `send_waiting_transactions`; a provider's answer: `un_fail`; the request's word and checked proofs: `review_status()`; a root gone from the headers: `demote_stale_proof`; a status frame that the network holds it: `mark_transaction_seen_on_network`, `mark_transaction_seen_on_network_by` |
-| By the row: each stale one is aborted for the user it names (1, `MonitorStorage`) | `abort_abandoned` |
-| It changes no status: `StorageSqlx` notes the broadcaster's refusal on the request, `WalletStorageManager` passes it to the active store, the trait's default (`StorageClient`'s too) does nothing (1, `MonitorStorage`) | `mark_transaction_rejected_by` |
-
-Both `purge_data` calls delete rows and clear bytes and change no status.
 
 ## Key Types
 

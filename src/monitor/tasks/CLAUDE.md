@@ -31,12 +31,11 @@ This module defines the monitor task system that runs periodic background operat
          ▼               ▼               ▼               ▼               ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │  MonitorStorage                       │         WalletServices                │
-│  (find_every_proven_tx_req,           │         (get_merkle_path, post_beef,  │
+│  (find_proven_tx_reqs, abort_abandoned│         (get_merkle_path, post_beef,  │
 │   purge_data, review_status,          │          get_height, etc.)            │
-│   abort_abandoned,                    │                                       │
 │   send_waiting_transactions, un_fail, │                                       │
 │   synchronize_transaction_statuses,   │                                       │
-│   demote_stale_proof)                 │                                       │
+│   update_proven_tx_req_status)        │                                       │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -241,7 +240,7 @@ pub struct DeactivatedHeader {
 1. Processes deactivated headers after 10-minute delay (avoids temporary forks)
 2. Queries `Completed` and `Unmined` proven_tx_reqs for potentially affected transactions
 3. Re-verifies merkle proofs via `services.get_merkle_path()`
-4. If proof no longer valid: demotes proven_tx_req status to `Unmined` via `storage.demote_stale_proof()` so `CheckForProofsTask` will re-fetch the proof
+4. If proof no longer valid: demotes proven_tx_req status to `Unmined` via `storage.update_proven_tx_req_status()` so `CheckForProofsTask` will re-fetch the proof
 5. Retries up to 3 times, resetting the delay between attempts
 
 ### Transaction Processing Tasks
@@ -413,7 +412,7 @@ FailAbandonedTask::new(storage: Arc<S>, timeout: Duration) -> Self
 - `timeout: Duration` - How long before a transaction is considered abandoned
 
 **Behavior:**
-1. Delegates to `storage.abort_abandoned(timeout)` which queries transactions with status 'unsigned' or 'unprocessed' older than the timeout and aborts each, but for one whose request waits to be sent (`unsent`, `sending`)
+1. Delegates to `storage.abort_abandoned(timeout)` which queries transactions with status 'unsigned' or 'unprocessed' older than the timeout and calls `abort_action` for each
 2. On error: records error in result
 
 ### Service Monitoring Tasks
@@ -527,7 +526,7 @@ SyncWhenIdleTask::default() -> Self           // Implements Default (same as new
 | `UnfailTask` | via `un_fail()` | `Unmined` (on-chain), `Invalid` (not found) |
 | `PurgeTask` | via `purge_data()` | Deletes/clears data |
 | `ReviewStatusTask` | via `review_status()` | Syncs transaction status |
-| `ReorgTask` | `Completed`, `Unmined` | Demotes to `Unmined` via `demote_stale_proof()` if proof invalidated |
+| `ReorgTask` | `Completed`, `Unmined` | Demotes to `Unmined` via `update_proven_tx_req_status()` if proof invalidated |
 
 ## Generic Type Constraints
 

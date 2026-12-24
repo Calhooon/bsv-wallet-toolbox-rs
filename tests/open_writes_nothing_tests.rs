@@ -109,17 +109,6 @@ async fn current_store(path: &str) {
     close(storage).await;
 }
 
-/// THE TEST'S OWN RACE, which the version before this one has too, and no
-/// fault of the store: its pools were closed a moment ago and their
-/// connections may still be letting go of the file. `c` waits for them, where
-/// [`raw`]'s own zero timeout answers "database is locked" at once.
-async fn wait_for_closing_connections(c: &mut SqliteConnection) {
-    sqlx::query("PRAGMA busy_timeout = 5000")
-        .execute(c)
-        .await
-        .unwrap();
-}
-
 /// A received row `unproven` with no proof linked, its request `unsent`, no
 /// record of a take and no checked proof: what 006 moves. PLANTED: on this
 /// line the internalize door writes such a receipt held (`sending`), and no
@@ -128,7 +117,13 @@ async fn wait_for_closing_connections(c: &mut SqliteConnection) {
 async fn plant_held_receipt(path: &str) -> String {
     let txid = "ab".repeat(32);
     let mut c = raw(path).await;
-    wait_for_closing_connections(&mut c).await;
+    // The store's pools were closed a moment ago and their connections may
+    // still be letting go of the file: this connection waits for them, where
+    // `raw`'s own zero timeout answered "database is locked" at once.
+    sqlx::query("PRAGMA busy_timeout = 5000")
+        .execute(&mut c)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO users (identity_key, active_storage) VALUES (?, ?)")
         .bind("03".to_string() + &"cd".repeat(32))
         .bind(STORAGE_KEY)
@@ -154,7 +149,6 @@ async fn plant_held_receipt(path: &str) -> String {
 
 async fn status_of(path: &str, txid: &str) -> String {
     let mut c = raw(path).await;
-    wait_for_closing_connections(&mut c).await;
     let status: String = sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
         .bind(txid)
         .fetch_one(&mut c)
@@ -448,4 +442,48 @@ async fn each_migration_statement_on_a_current_store_takes_the_lock_or_not() {
     }
     c.close().await.unwrap();
     release(other).await;
+}
+
+/// A store of a newer version is opened for reading alone: what its
+/// transactions spend was never indexed, and the opening leaves it so, with
+/// not a byte of the file changed (#967).
+#[tokio::test]
+async fn a_refused_open_does_not_fill_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    current_store(&path).await;
+    let mut other = raw(&path).await;
+    for statement in [
+        "INSERT INTO users (identity_key, active_storage) VALUES ('03aa', '')",
+        "INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, \
+           version, lock_time, is_outgoing, raw_tx) \
+         VALUES ((SELECT MAX(user_id) FROM users), 'aa', 'unproven', 'r', 'a payment', 0, 1, 0, 1, X'00')",
+        "DELETE FROM monitor_state WHERE key LIKE 'tx_inputs%'",
+        "UPDATE writer_floor SET generation = generation + 1",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+    ] {
+        sqlx::query(statement).execute(&mut other).await.unwrap();
+    }
+    other.close().await.unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let storage = open_and_make_available(&path).await.unwrap();
+    close(storage).await;
+    assert!(std::fs::read(&path).unwrap() == before, "the file moved");
+
+    // Opened by a version that may write it, the same store is read in.
+    let mut other = raw(&path).await;
+    sqlx::query("UPDATE writer_floor SET generation = generation - 1")
+        .execute(&mut other)
+        .await
+        .unwrap();
+    other.close().await.unwrap();
+    close(open_and_make_available(&path).await.unwrap()).await;
+    let mut other = raw(&path).await;
+    let noted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_inputs WHERE txid = 'aa'")
+        .fetch_one(&mut other)
+        .await
+        .unwrap();
+    assert_eq!(noted, 1);
+    other.close().await.unwrap();
 }

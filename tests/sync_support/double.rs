@@ -103,24 +103,6 @@ pub struct Double {
 }
 
 impl Double {
-    /// The hooks of a read of the user's row.
-    async fn user_read(&self) -> Result<()> {
-        self.user_reads.fetch_add(1, Ordering::SeqCst);
-        if self.hold_user_read.swap(false, Ordering::SeqCst) {
-            self.user_read_entered.notify_one();
-            self.user_read_release.notified().await;
-        }
-        if self.hang_user_reads.load(Ordering::SeqCst) {
-            self.hanging.notify_one();
-            std::future::pending::<()>().await;
-        }
-        if self.refuse_user_reads.load(Ordering::SeqCst) {
-            let name = self.inner.storage_name();
-            return Err(Error::StorageError(format!("{name} refused the user read")));
-        }
-        Ok(())
-    }
-
     pub fn new(inner: StorageSqlx) -> Self {
         Self {
             inner,
@@ -201,10 +183,9 @@ impl WalletStorageReader for Double {
     }
     async fn find_proven_tx_reqs(
         &self,
-        auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.inner.find_proven_tx_reqs(auth, args).await
+        self.inner.find_proven_tx_reqs(args).await
     }
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>> {
         self.inner.find_transactions(args).await
@@ -253,7 +234,19 @@ impl WalletStorageWriter for Double {
         self.inner.destroy().await
     }
     async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
-        self.user_read().await?;
+        self.user_reads.fetch_add(1, Ordering::SeqCst);
+        if self.hold_user_read.swap(false, Ordering::SeqCst) {
+            self.user_read_entered.notify_one();
+            self.user_read_release.notified().await;
+        }
+        if self.hang_user_reads.load(Ordering::SeqCst) {
+            self.hanging.notify_one();
+            std::future::pending::<()>().await;
+        }
+        if self.refuse_user_reads.load(Ordering::SeqCst) {
+            let name = self.inner.storage_name();
+            return Err(Error::StorageError(format!("{name} refused the user read")));
+        }
         self.inner.find_or_insert_user(identity_key).await
     }
     async fn abort_action(
@@ -292,6 +285,9 @@ impl WalletStorageWriter for Double {
     ) -> Result<StorageInternalizeActionResult> {
         self.inner.internalize_action(auth, args).await
     }
+    async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
+        self.inner.mark_internalized_tx_failed(txid).await
+    }
     async fn insert_certificate(
         &self,
         auth: &AuthId,
@@ -328,12 +324,11 @@ impl WalletStorageWriter for Double {
     }
     async fn update_transaction_status_after_broadcast(
         &self,
-        auth: &AuthId,
         txid: &str,
         outcome: &BroadcastOutcome,
     ) -> Result<()> {
         self.inner
-            .update_transaction_status_after_broadcast(auth, txid, outcome)
+            .update_transaction_status_after_broadcast(txid, outcome)
             .await
     }
     async fn review_status(
@@ -515,14 +510,6 @@ impl MonitorStorage for Double {
         let answer = MonitorStorage::save_header_tracker_state(&self.inner, state).await;
         self.heard("save_header_tracker_state", (state,), answer)
     }
-    async fn find_every_proven_tx_req(
-        &self,
-        args: FindProvenTxReqsArgs,
-    ) -> Result<Vec<TableProvenTxReq>> {
-        let asked = args.clone();
-        let answer = MonitorStorage::find_every_proven_tx_req(&self.inner, args).await;
-        self.heard("find_every_proven_tx_req", (asked,), answer)
-    }
     async fn find_proven_txs_by_block_hash(&self, block_hash: &str) -> Result<Vec<ProvenTxAnchor>> {
         let answer = MonitorStorage::find_proven_txs_by_block_hash(&self.inner, block_hash).await;
         self.heard("find_proven_txs_by_block_hash", (block_hash,), answer)
@@ -628,6 +615,11 @@ impl MonitorStorage for Double {
             (txid, provider),
             answer,
         )
+    }
+    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
+        let answer =
+            MonitorStorage::mark_transaction_rejected(&self.inner, txid, double_spend).await;
+        self.heard("mark_transaction_rejected", (txid, double_spend), answer)
     }
     async fn mark_transaction_rejected_by(
         &self,

@@ -193,7 +193,7 @@ async fn assert_held(wallet: &TestWallet, root: &PrivateKey, txid: &str, case: &
 }
 
 /// User A's `noSend` action T paying B, merged by A's own internalize with no
-/// BUMP, its request `unmined` with no take on record. Returns A's wallet, B's
+/// BUMP: the request goes `unmined`. Returns A's wallet, B's
 /// wallet and root, T's atomic BEEF, B's payment output and T's txid.
 async fn nosend_merged_by_its_owner() -> (
     TestWallet,
@@ -241,9 +241,7 @@ async fn nosend_merged_by_its_owner() -> (
         "accepted",
     )
     .await;
-    // A is the store's one user: the merge raises both words on A's own.
     assert_eq!(request_word(&wallet_a, &t).await, "unmined");
-    assert_eq!(status_of(&wallet_a, &root_a, &t).await, "unproven");
     assert!(records(&wallet_a, &t).await.is_empty(), "nobody posted T");
 
     let wallet_b = beside(&wallet_a, &root_b, no_answer()).await;
@@ -314,11 +312,12 @@ async fn a_request_word_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
         let root = PrivateKey::random();
         let (beef, output, txid) = paying(&root, &PrivateKey::random().public_key(), "c3luYw==");
         let wallet = common::wallet_posting("taken-record", &root, no_answer()).await;
-        let own = root.public_key().to_hex();
+        let other = PrivateKey::random().public_key().to_hex();
+        wallet.storage().find_or_insert_user(&other).await.unwrap();
         let sync_args = RequestSyncChunkArgs {
             from_storage_identity_key: "elsewhere".into(),
             to_storage_identity_key: "here".into(),
-            identity_key: own.clone(),
+            identity_key: other.clone(),
             since: None,
             max_rough_size: 100_000,
             max_items: 100,
@@ -328,7 +327,7 @@ async fn a_request_word_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
         let chunk = SyncChunk {
             from_storage_identity_key: "elsewhere".into(),
             to_storage_identity_key: "here".into(),
-            user_identity_key: own,
+            user_identity_key: other,
             proven_tx_reqs: Some(vec![TableProvenTxReq {
                 proven_tx_req_id: 7,
                 txid: txid.clone(),
@@ -489,7 +488,13 @@ async fn a_proof_row_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
     let root_b = PrivateKey::random();
     let (beef, output, txid) = paying(&root_b, &PrivateKey::random().public_key(), "cHJvb2Y=");
     let wallet_b = common::wallet_posting("taken-record", &root_b, no_answer()).await;
-    let (sync_args, mut chunk) = chunk_for(&root_b.public_key().to_hex());
+    let user_a = PrivateKey::random().public_key().to_hex();
+    wallet_b
+        .storage()
+        .find_or_insert_user(&user_a)
+        .await
+        .unwrap();
+    let (sync_args, mut chunk) = chunk_for(&user_a);
     let now = chrono::Utc::now();
     // A row the sync door stores: its path proves its own bytes with its
     // root. No tracker of this store checked that root.

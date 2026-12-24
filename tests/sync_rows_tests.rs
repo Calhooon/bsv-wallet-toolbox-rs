@@ -299,19 +299,12 @@ async fn set_active_writes_each_stores_own_user_row() {
     let a = store(SRC).await;
     let b = store(DST).await;
     a.find_or_insert_user(ALICE).await.unwrap();
-    // Alice's id on B is Bob's on A.
-    let (bob, _) = a.find_or_insert_user(BOB).await.unwrap();
+    let (filler, _) = b.find_or_insert_user(BOB).await.unwrap();
     let nine = "9".repeat(64);
-    a.update_user_active_storage(bob.user_id, &nine)
+    b.update_user_active_storage(filler.user_id, &nine)
         .await
         .unwrap();
-    exec(
-        &b,
-        "INSERT INTO sqlite_sequence (name, seq) VALUES ('users', 1)",
-    )
-    .await;
     let (bu, _) = b.find_or_insert_user(ALICE).await.unwrap();
-    assert_eq!(bu.user_id, bob.user_id);
     b.update_user_active_storage(bu.user_id, SRC).await.unwrap();
     let mgr = bsv_wallet_toolbox_rs::managers::WalletStorageManager::new(
         ALICE.to_string(),
@@ -322,11 +315,12 @@ async fn set_active_writes_each_stores_own_user_row() {
     let r = mgr.set_active(DST).await;
     let rows = (
         active_storage_of(&b, ALICE).await,
-        active_storage_of(&a, BOB).await,
+        active_storage_of(&b, BOB).await,
         mgr.get_active_store().await.ok(),
     );
     println!(
-        "WITNESS C3 set_active(B) with one id {} for alice on B and bob on A: {:?}; rows (alice on B, bob on A), active = {rows:?}",
+        "WITNESS C3 set_active(B) with B's ids (bob {}, alice {}): {:?}; B rows (alice, bob), active = {rows:?}",
+        filler.user_id,
         bu.user_id,
         r.as_ref().map(|_| "ok").map_err(|e| e.to_string())
     );

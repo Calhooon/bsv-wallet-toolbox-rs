@@ -1,10 +1,9 @@
-use super::super::recovery_records::record_inputs_on;
 use super::super::storage_sqlx::{
     bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
 };
 use super::beef_graph::prune_beef_to_roots;
-use super::beef_storage::{BeefTxData, Whose};
-use super::beef_walk::beef_walk_for;
+use super::beef_storage::BeefTxData;
+use super::beef_walk::beef_bfs_walk;
 use super::proof_asks::Turn;
 use super::StorageSqlx;
 use crate::error::Result;
@@ -309,15 +308,13 @@ async fn complete_fetched_proof(
 ///
 /// # Arguments
 /// * `conn` - SQLite connection
-/// * `whose` - Whose payment is posted
 /// * `input_txids` - Input txids extracted from the raw transaction being broadcast
 /// * `storage` - Optional storage backend for network fallback
 ///
 /// # Returns
 /// A fully-built `Beef` containing all ancestors with their merkle proofs.
-pub(in crate::storage::sqlx) async fn rebuild_beef_for(
+pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
     conn: &mut SqliteConnection,
-    whose: Whose,
     writer: &SqlitePool,
     input_txids: &[String],
     storage: Option<&StorageSqlx>,
@@ -338,9 +335,8 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for(
 
     let root_txids: Vec<String> = pending_txids.iter().map(|(t, _)| t.clone()).collect();
 
-    beef_walk_for(
+    beef_bfs_walk(
         conn,
-        whose,
         Some(writer),
         &mut beef,
         &mut pending_txids,
@@ -355,17 +351,6 @@ pub(in crate::storage::sqlx) async fn rebuild_beef_for(
     Ok(beef)
 }
 
-/// [`rebuild_beef_for`] the store's own work.
-#[cfg(test)]
-pub(in crate::storage::sqlx) async fn rebuild_beef_for_broadcast(
-    conn: &mut SqliteConnection,
-    writer: &SqlitePool,
-    input_txids: &[String],
-    storage: Option<&StorageSqlx>,
-) -> Result<Beef> {
-    rebuild_beef_for(conn, Whose::Store, writer, input_txids, storage).await
-}
-
 /// The bytes of `txid` a provider gave, stored as a request that waits for its
 /// proof, with what they spend: one write, both or neither.
 async fn store_fetched_bytes(
@@ -375,7 +360,7 @@ async fn store_fetched_bytes(
 ) -> crate::Result<()> {
     let now = Utc::now();
     let mut write = storage.write_tx().await?;
-    let made = sqlx::query(
+    sqlx::query(
         r#"
         INSERT OR IGNORE INTO proven_tx_reqs
             (txid, status, raw_tx, history, notify, created_at, updated_at)
@@ -388,8 +373,7 @@ async fn store_fetched_bytes(
     .bind(now)
     .execute(&mut *write)
     .await?;
-    super::super::several::record_held_on(&mut write, txid, made.rows_affected()).await?;
-    record_inputs_on(&mut write, txid, raw_tx).await?;
+    super::super::recovery_records::record_inputs_on(&mut write, txid, raw_tx).await?;
     commit(write).await
 }
 

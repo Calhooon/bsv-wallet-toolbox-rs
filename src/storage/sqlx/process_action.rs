@@ -20,28 +20,28 @@
 use crate::error::{Error, Result};
 use crate::storage::entities::TransactionStatus;
 use crate::storage::traits::{
-    SendWithResult, StorageProcessActionArgs, StorageProcessActionResults, WalletStorageReader,
+    SendWithResult, StorageCreateTransactionInput, StorageProcessActionArgs,
+    StorageProcessActionResults, WalletStorageReader,
 };
 use bsv_rs::primitives::sha256d;
 use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
+use std::collections::HashSet;
 
 use super::recovery_records;
-use super::several;
 use super::StorageSqlx;
 use crate::services::traits::TX_STATUS_ORPHAN;
 use crate::services::PostBeefResult;
 #[cfg(test)]
 use crate::storage::broadcast::classify_broadcast_results;
 use crate::storage::broadcast::BroadcastOutcome;
-use crate::storage::traits::StorageCreateTransactionInput;
 use bsv_rs::transaction::{Beef, BeefTx, ScriptOffset, ScriptOffsets, Transaction};
 
 // =============================================================================
 // Constants
 // =============================================================================
 
-pub(super) mod proven_tx_req_status {
+mod proven_tx_req_status {
     pub const NOSEND: &str = "nosend";
     pub const UNSENT: &str = "unsent";
     pub const UNPROCESSED: &str = "unprocessed";
@@ -55,13 +55,13 @@ pub(super) mod proven_tx_req_status {
 // =============================================================================
 
 #[derive(Debug)]
-pub(super) struct TransactionRecord {
-    pub(super) transaction_id: i64,
+struct TransactionRecord {
+    transaction_id: i64,
     #[allow(dead_code)]
-    pub(super) user_id: i64,
+    user_id: i64,
     status: String,
     is_outgoing: bool,
-    pub(super) input_beef: Option<Vec<u8>>,
+    input_beef: Option<Vec<u8>>,
     #[allow(dead_code)]
     txid: Option<String>,
 }
@@ -371,7 +371,7 @@ async fn create_or_update_proven_tx_req(
     }
 }
 
-pub(super) async fn find_proven_tx_req_by_txid(
+async fn find_proven_tx_req_by_txid(
     conn: &mut SqliteConnection,
     txid: &str,
 ) -> Result<Option<(i64, String)>> {
@@ -408,7 +408,7 @@ async fn update_proven_tx_req_status(
 /// The caller's own rows of `txid` to `status`: the caller's send moves
 /// the caller's rows, never another user's row of the txid (a word ends
 /// only the rows of the user whose word it is, `word_scope`).
-pub(super) async fn update_transaction_status_by_txid(
+async fn update_transaction_status_by_txid(
     conn: &mut SqliteConnection,
     txid: &str,
     user_id: i64,
@@ -474,9 +474,124 @@ pub async fn process_action_internal(
     // Begin SQL transaction - all DB mutations go through `tx`.
     // On drop without commit, sqlx automatically rolls back.
     let mut tx = storage.write_tx().await?;
-    let results = process_action_writes(storage, &mut tx, user_id, &args, None, &[]).await?;
+    let mut inputs = ActionInputs::default();
+    if args.is_new_tx {
+        inputs = ActionInputs::recorded_on(&mut tx, user_id, &args).await?;
+        take_named_coins_on(&mut tx, user_id, &args).await?;
+    }
+    let results = process_action_writes(storage, &mut tx, user_id, &args, inputs, &[]).await?;
     super::storage_sqlx::commit(tx).await?;
     Ok(results)
+}
+
+/// NAMED: a signed transaction's inputs are its action's. Else the store
+/// would record one set of coins as spent and the transaction spend another.
+/// This differs from the reference.
+#[derive(Default)]
+pub(super) struct ActionInputs {
+    /// The coins the action holds: the signed transaction spends every one.
+    held: HashSet<(String, u32)>,
+    /// The transactions its input BEEF carries, whose outputs it may spend
+    /// beside them: a coin the caller named and the store held no row of.
+    carried: HashSet<String>,
+}
+
+impl ActionInputs {
+    /// Of an action signed in the write that makes it: the inputs it was
+    /// made with, and no other.
+    pub(super) fn made(inputs: &[StorageCreateTransactionInput]) -> Self {
+        let held = inputs
+            .iter()
+            .map(|input| (input.source_txid.to_lowercase(), input.source_vout));
+        ActionInputs {
+            held: held.collect(),
+            carried: HashSet::new(),
+        }
+    }
+
+    /// Of an action made before, as the store recorded it: read ahead of
+    /// [`take_named_coins_on`], which makes more coins the action's.
+    async fn recorded_on(
+        conn: &mut SqliteConnection,
+        user_id: i64,
+        args: &StorageProcessActionArgs,
+    ) -> Result<Self> {
+        let Some(reference) = args.reference.as_deref() else {
+            return Ok(Self::default());
+        };
+        let Some(action) = find_transaction_by_reference(&mut *conn, user_id, reference).await?
+        else {
+            return Ok(Self::default());
+        };
+        let held: Vec<(String, u32)> = sqlx::query_as(
+            "SELECT lower(COALESCE(NULLIF(o.txid, ''), t.txid)), o.vout \
+             FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+             WHERE o.spent_by = ? AND COALESCE(NULLIF(o.txid, ''), t.txid) IS NOT NULL",
+        )
+        .bind(action.transaction_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        let beef = action.input_beef.as_deref().map(Beef::from_binary);
+        let carried = match beef {
+            Some(Ok(beef)) => beef.txs().iter().map(BeefTx::id).collect(),
+            _ => HashSet::new(),
+        };
+        Ok(ActionInputs {
+            held: held.into_iter().collect(),
+            carried,
+        })
+    }
+
+    /// Refuses `raw_tx` where it leaves out a coin the action holds, or
+    /// spends one that is not the action's.
+    fn check(mut self, raw_tx: &[u8]) -> Result<()> {
+        let mut others = Vec::new();
+        for input in Transaction::from_binary(raw_tx)?.inputs() {
+            let spend = (
+                input.get_source_txid()?.to_string(),
+                input.source_output_index,
+            );
+            if !self.held.remove(&spend) {
+                others.push(spend);
+            }
+        }
+        if let Some((txid, vout)) = self.held.into_iter().min() {
+            return Err(Error::TransactionRefused(format!(
+                "The rawTx parameter must be the transaction of its action: it does not spend {txid}.{vout}, which the action holds"
+            )));
+        }
+        match others.iter().find(|(txid, _)| !self.carried.contains(txid)) {
+            Some((txid, vout)) => Err(not_its_actions(txid, *vout)),
+            None => Ok(()),
+        }
+    }
+}
+
+fn not_its_actions(txid: &str, vout: u32) -> Error {
+    Error::TransactionRefused(format!(
+        "The rawTx parameter must be the transaction of its action: it spends {txid}.{vout}, which the action does not"
+    ))
+}
+
+/// THE COINS A SIGNED ACTION SPENDS ARE ITS OWN, in the write that stores its
+/// bytes: one another action of the wallet took since `createAction`, and
+/// that stands, is a refusal by the coin's name, with nothing written; one
+/// that arrived meanwhile and is free is spent by it. An action this call
+/// does not find is left to processAction's own refusal.
+async fn take_named_coins_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    args: &StorageProcessActionArgs,
+) -> Result<()> {
+    let (Some(reference), Some(raw_tx)) = (args.reference.as_deref(), args.raw_tx.as_deref())
+    else {
+        return Ok(());
+    };
+    let action = find_transaction_by_reference(&mut *conn, user_id, reference).await?;
+    let (Some(action), Ok(tx)) = (action, Transaction::from_binary(raw_tx)) else {
+        return Ok(());
+    };
+    super::contested_change::take_inputs_on(conn, user_id, action.transaction_id, tx).await
 }
 
 /// `signAction`'s signed transaction under the node's word (#450), before
@@ -518,7 +633,6 @@ async fn judge_signed_action(
     let mut conn = storage.pool().acquire().await?;
     super::create_action::judge_own_tx(
         &mut conn,
-        user_id,
         input_beef.as_deref(),
         raw_tx,
         tip,
@@ -530,11 +644,11 @@ async fn judge_signed_action(
 
 // The reference's sendWith path. These are owned bytes and row identifiers;
 // neither a reader nor the writer is held across a broadcaster await.
-pub(super) struct StoredPost {
-    pub(super) txid: String,
-    pub(super) transaction_id: Option<i64>,
+struct StoredPost {
+    txid: String,
+    transaction_id: Option<i64>,
     request_id: Option<i64>,
-    pub(super) status: &'static str,
+    status: &'static str,
     raw_tx: Option<Vec<u8>>,
     input_beef: Option<Vec<u8>>,
 }
@@ -652,16 +766,11 @@ async fn prepare_stored_posts(
         return Ok(posts);
     }
     let batch = (posts.len() > 1).then(|| storage.rng.base64(16));
-    let several = several::holds_several_users_on(&mut tx).await?;
     for post in posts.iter().filter(|post| post.status == "sending") {
         let request_id = post
             .request_id
             .ok_or_else(|| Error::Internal("missing post request".into()))?;
-        if several {
-            several::queue_request(&mut tx, &post.txid, user_id, batch.as_deref()).await?;
-        } else {
-            update_proven_tx_req_status(&mut tx, request_id, "unsent", batch.as_deref()).await?;
-        }
+        update_proven_tx_req_status(&mut tx, request_id, "unsent", batch.as_deref()).await?;
         sqlx::query("UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND user_id = ?")
             .bind(Utc::now()).bind(post.transaction_id).bind(user_id).execute(&mut *tx).await?;
     }
@@ -675,7 +784,6 @@ async fn prepare_stored_posts(
 /// The BEEF that posts the set, and the transactions it carries whole.
 async fn stored_post_beef(
     storage: &StorageSqlx,
-    user_id: i64,
     posts: &[StoredPost],
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let mut beef = Beef::new();
@@ -709,9 +817,8 @@ async fn stored_post_beef(
         );
         let missing = crate::txid_text::texts(&missing);
         let mut conn = storage.pool().acquire().await?;
-        let ancestors = super::create_action::rebuild_beef_for(
+        let ancestors = super::create_action::rebuild_beef_for_broadcast(
             &mut conn,
-            super::create_action::Whose::Payment(user_id),
             storage.writer(),
             &missing,
             Some(storage),
@@ -768,7 +875,6 @@ async fn post_stored_actions(
         let mut conn = storage.pool().acquire().await?;
         resolve_stored_posts(&mut conn, user_id, &handles).await?
     };
-    several::follow_sent_requests(storage, user_id, &posts).await?;
     if !posts.iter().any(|post| post.status == "sending") {
         return Ok(stored_post_result(&posts));
     }
@@ -778,7 +884,7 @@ async fn post_stored_actions(
         ));
     }
     let services = storage.get_services()?;
-    let (beef, carried_whole) = stored_post_beef(storage, user_id, &posts).await?;
+    let (beef, carried_whole) = stored_post_beef(storage, &posts).await?;
     let posts = prepare_stored_posts(storage, user_id, &handles, &carried_whole).await?;
     if posts.iter().any(|post| post.status == "failed") {
         return Ok(stored_post_result(&posts));
@@ -793,7 +899,7 @@ async fn post_stored_actions(
         return Ok(result);
     }
     let posted = services.post_beef(&beef, &txids).await;
-    finish_stored_posts(storage, user_id, &txids, posted, &mut result).await;
+    finish_stored_posts(storage, &txids, posted, &mut result).await;
     Ok(result)
 }
 
@@ -803,7 +909,6 @@ fn stored_post_outcome(words: &[PostBeefResult], txid: &str) -> BroadcastOutcome
 
 async fn finish_stored_posts(
     storage: &StorageSqlx,
-    user_id: i64,
     txids: &[String],
     posted: Result<Vec<PostBeefResult>>,
     result: &mut StorageProcessActionResults,
@@ -825,8 +930,7 @@ async fn finish_stored_posts(
             },
         );
         if let Err(error) =
-            update_transaction_status_after_post_words(storage, user_id, txid, &outcome, &words)
-                .await
+            update_transaction_status_after_post_words(storage, txid, &outcome, &words).await
         {
             crate::storage::broadcast::post_broadcast_status_write_failed(txid, &error);
         }
@@ -934,15 +1038,15 @@ pub(crate) const SIXTY_FOUR_BYTE_ACTION: &str =
 /// the caller opened and commits: `process_action_internal`'s own, or
 /// `createAction`'s one transaction when it signs and processes in the same
 /// step (bsv-wallet-cli #44). Nothing here begins, commits or awaits anything
-/// but the database. `template`: the inputs `createAction` recorded, where it
-/// signs. `trimmed`: the ancestors the caller's post names by txid
+/// but the database. `inputs`: those of the action, which a new signed
+/// transaction spends. `trimmed`: the ancestors the caller's post names by txid
 /// alone (`knownTxids`), where this write knows of them.
 pub(super) async fn process_action_writes(
     storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     user_id: i64,
     args: &StorageProcessActionArgs,
-    template: Option<&[StorageCreateTransactionInput]>,
+    inputs: ActionInputs,
     trimmed: &[String],
 ) -> Result<StorageProcessActionResults> {
     validate_process_action_args(args)?;
@@ -957,8 +1061,6 @@ pub(super) async fn process_action_writes(
 
     let tx = conn;
     let txids_to_broadcast: Vec<String>;
-    let several = several::holds_several_users_on(&mut *tx).await?;
-    let mut own_beef = None;
 
     if args.is_new_tx {
         let reference = args.reference.as_ref().unwrap();
@@ -1031,10 +1133,7 @@ pub(super) async fn process_action_writes(
             }
         }
 
-        // NAMED: a signed transaction's inputs are its action's. Else the store
-        // would record one set of coins as spent and the transaction spend
-        // another.
-        several::take_recorded_inputs(&mut *tx, &found_tx, raw_tx, template).await?;
+        inputs.check(raw_tx)?;
 
         let (tx_status, req_status) = determine_statuses(args);
         update_transaction_with_signed_data(
@@ -1045,7 +1144,6 @@ pub(super) async fn process_action_writes(
             raw_tx,
         )
         .await?;
-        recovery_records::record_inputs_on(&mut *tx, txid, raw_tx).await?;
 
         // The reference marks every signed output spendable, including noSend.
         // Its transaction status gates allocation until the action is posted.
@@ -1085,29 +1183,16 @@ pub(super) async fn process_action_writes(
             }
         }
 
-        if several {
-            let own = (user_id, found_tx.transaction_id);
-            several::request_of_signed(
-                &mut *tx,
-                own,
-                (txid, raw_tx),
-                &found_tx,
-                req_status,
-                template,
-            )
-            .await?;
-            own_beef = found_tx.input_beef;
-        } else {
-            create_or_update_proven_tx_req(
-                &mut *tx,
-                txid,
-                raw_tx,
-                found_tx.input_beef.as_deref(),
-                req_status,
-                found_tx.transaction_id,
-            )
-            .await?;
-        }
+        create_or_update_proven_tx_req(
+            &mut *tx,
+            txid,
+            raw_tx,
+            found_tx.input_beef.as_deref(),
+            req_status,
+            found_tx.transaction_id,
+        )
+        .await?;
+        super::recovery_records::record_inputs_on(&mut *tx, txid, raw_tx).await?;
 
         if args.is_no_send && !args.is_send_with {
             txids_to_broadcast = Vec::new();
@@ -1129,10 +1214,6 @@ pub(super) async fn process_action_writes(
         });
     }
 
-    if several {
-        let own = (own_beef.as_deref(), trimmed);
-        return several::queue_sends(storage, tx, user_id, args, &txids_to_broadcast, own).await;
-    }
     queue_sends(storage, tx, user_id, args, &txids_to_broadcast, trimmed).await
 }
 
@@ -1301,7 +1382,7 @@ async fn stored_bundle_on(
 /// `unproven` or `completed` row), else not sent (`failed`): a row the
 /// wallet ended, a row not yet signed, or no row of the caller's, the same
 /// answer whatever the store holds for anyone else.
-pub(super) fn named_txid_not_sent(word: Option<&str>) -> &'static str {
+fn named_txid_not_sent(word: Option<&str>) -> &'static str {
     match word {
         Some("sending") => "sending",
         Some("unproven" | "completed") => "unproven",
@@ -1488,38 +1569,29 @@ fn outcome_by_words(
 ///   host's explicit retire (`StorageSqlx::retire_undeliverable_txid`).
 ///   Until 0.7.4 a refusal or a double-spend word wrote tx `failed` and req
 ///   `invalid` / `doubleSpend` here.
-///
-/// `user_id` is the caller, who must hold a transaction of `txid`
-/// ([`refuse_unheld`]). In a store of several users the caller's rows alone
-/// move, and a success that names no taker is asked about where another
-/// user's row needs the request (`several::asks_for_another`).
 pub async fn update_transaction_status_after_broadcast_internal(
     storage: &StorageSqlx,
-    user_id: i64,
     txid: &str,
     outcome: &BroadcastOutcome,
 ) -> Result<()> {
-    update_transaction_status_after_post_words(storage, user_id, txid, outcome, &[]).await
+    update_transaction_status_after_post_words(storage, txid, outcome, &[]).await
 }
 
-/// NAMED: a call for a txid the caller holds no transaction of is refused.
-/// A call about a post names a transaction of its caller's: with no row of
-/// `txid` of `user_id`'s it is not found, whatever else the store holds.
-pub(super) async fn refuse_unheld(storage: &StorageSqlx, user_id: i64, txid: &str) -> Result<()> {
-    let held: i64 = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ? AND user_id = ?)",
-    )
-    .bind(txid)
-    .bind(user_id)
-    .fetch_one(storage.pool())
-    .await?;
-    if held == 0 {
-        return Err(Error::NotFound {
-            entity: "Transaction".to_string(),
-            id: txid.to_string(),
-        });
+/// NAMED: a call for a txid the store holds no transaction of is refused. A
+/// call about a post names a transaction of the wallet's.
+pub(super) async fn refuse_unheld(storage: &StorageSqlx, txid: &str) -> Result<()> {
+    let held: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ?)")
+            .bind(txid)
+            .fetch_one(storage.pool())
+            .await?;
+    if held {
+        return Ok(());
     }
-    Ok(())
+    Err(Error::NotFound {
+        entity: "Transaction".to_string(),
+        id: txid.to_string(),
+    })
 }
 
 /// [`update_transaction_status_after_broadcast_internal`] with the post's
@@ -1534,12 +1606,11 @@ pub(super) async fn refuse_unheld(storage: &StorageSqlx, user_id: i64, txid: &st
 /// recorded, as before.
 pub(crate) async fn update_transaction_status_after_post_words(
     storage: &StorageSqlx,
-    user_id: i64,
     txid: &str,
     outcome: &BroadcastOutcome,
     words: &[PostBeefResult],
 ) -> Result<()> {
-    refuse_unheld(storage, user_id, txid).await?;
+    refuse_unheld(storage, txid).await?;
     // A take is lifted only on an entry naming `txid` with an accepting
     // word: with the per-instance words in hand, a success none of whose
     // entries names `txid` (a bundle accepted with no word about it) is no
@@ -1555,8 +1626,7 @@ pub(crate) async fn update_transaction_status_after_post_words(
             BroadcastOutcome::DoubleSpend { .. }
                 | BroadcastOutcome::InvalidTx { .. }
                 | BroadcastOutcome::OrphanMempool { .. }
-        )
-        || several::asks_for_another(storage, user_id, txid, outcome, words).await?;
+        );
     let reconciled = ask && reconcile_tx_status(storage, txid).await.is_alive();
     let effective_outcome = if reconciled {
         &BroadcastOutcome::Success
@@ -1594,7 +1664,7 @@ pub(crate) async fn update_transaction_status_after_post_words(
                 &mut tx,
                 &check,
                 takers,
-                super::competitor_proof::TakeRows::HeldOf(user_id),
+                super::competitor_proof::TakeRows::Held,
                 Utc::now(),
             )
             .await?;
@@ -1612,7 +1682,6 @@ pub(crate) async fn update_transaction_status_after_post_words(
 
     storage
         .record_immediate_broadcast_hint(
-            user_id,
             txid,
             word,
             serde_json::Value::from(details.to_vec()),
@@ -1643,19 +1712,6 @@ mod script_word_route_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The call of the user whose transaction `txid` is.
-    async fn after_broadcast(
-        storage: &StorageSqlx,
-        txid: &str,
-        outcome: &BroadcastOutcome,
-    ) -> Result<()> {
-        let user_id = sqlx::query_scalar("SELECT user_id FROM transactions WHERE txid = ?")
-            .bind(txid)
-            .fetch_one(storage.pool())
-            .await?;
-        update_transaction_status_after_broadcast_internal(storage, user_id, txid, outcome).await
-    }
 
     #[test]
     fn test_compute_txid() {
@@ -1698,7 +1754,7 @@ mod tests {
             script_offsets_of(&[1]).unwrap_err(),
             script_at(&raw_tx, &past).unwrap_err(),
             Error::TransactionRefused(SIXTY_FOUR_BYTE_ACTION.into()),
-            several::not_its_actions(&"ab".repeat(32), 1),
+            not_its_actions(&"ab".repeat(32), 1),
         ] {
             let read = crate::error::from_wire::refusal("processAction", &refused.to_string());
             let (Error::TransactionRefused(was), Some(Error::TransactionRefused(is))) =
@@ -2830,7 +2886,9 @@ mod tests {
         let outcome = BroadcastOutcome::InvalidTx {
             details: vec!["test: ARC rejected transaction".to_string()],
         };
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "invalidTx").await;
     }
@@ -2842,9 +2900,13 @@ mod tests {
         let (storage, txid, transaction_id) = setup_processed_transaction().await;
 
         // --- Act: broadcast succeeded ---
-        after_broadcast(&storage, &txid, &BroadcastOutcome::Success)
-            .await
-            .unwrap();
+        update_transaction_status_after_broadcast_internal(
+            &storage,
+            &txid,
+            &BroadcastOutcome::Success,
+        )
+        .await
+        .unwrap();
 
         // --- Verify: transaction's own output remains spendable ---
         let own_output =
@@ -3100,7 +3162,9 @@ mod tests {
         let outcome = BroadcastOutcome::ServiceError {
             details: vec!["taal: timeout".to_string()],
         };
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         // --- Verify: inputs stay LOCKED (not restored) ---
         let input_after = sqlx::query("SELECT spendable FROM outputs WHERE spent_by = ?")
@@ -3175,7 +3239,9 @@ mod tests {
             competing_txs: vec![competitor.clone()],
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "doubleSpend").await;
         assert_eq!(mock.call_count("is_utxo"), 0, "no input is asked about");
@@ -3201,7 +3267,9 @@ mod tests {
             competing_txs: vec!["competing_abc".to_string()],
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "doubleSpend").await;
     }
@@ -3214,7 +3282,9 @@ mod tests {
         let outcome = BroadcastOutcome::ServiceError {
             details: vec!["network timeout".to_string()],
         };
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         // Own outputs (change) should stay spendable — the tx may still succeed
         let own =
@@ -3287,7 +3357,9 @@ mod tests {
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
 
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         // Should be treated as success: tx→'unproven', req→'unmined'
         let tx_row = sqlx::query("SELECT status FROM transactions WHERE transaction_id = ?")
@@ -3349,7 +3421,9 @@ mod tests {
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
 
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         // Should be treated as success
         let tx_row = sqlx::query("SELECT status FROM transactions WHERE transaction_id = ?")
@@ -3401,7 +3475,9 @@ mod tests {
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
 
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "doubleSpend").await;
     }
@@ -3423,7 +3499,9 @@ mod tests {
             details: vec!["ARC rejected".to_string()],
         };
 
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "invalidTx").await;
     }
@@ -3439,7 +3517,9 @@ mod tests {
             details: vec!["taal: DOUBLE_SPEND_ATTEMPTED".to_string()],
         };
 
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         assert_kept_as_hint(&storage, &txid, transaction_id, "doubleSpend").await;
     }
@@ -3469,7 +3549,9 @@ mod tests {
             details: vec!["timeout".to_string()],
         };
 
-        after_broadcast(&storage, &txid, &outcome).await.unwrap();
+        update_transaction_status_after_broadcast_internal(&storage, &txid, &outcome)
+            .await
+            .unwrap();
 
         // ServiceError path: tx stays 'sending', req→'sending'
         let tx_row = sqlx::query("SELECT status FROM transactions WHERE txid = ?")
@@ -3618,7 +3700,7 @@ mod tests {
             competing_txs: vec!["competing_xyz".to_string()],
             details: vec!["double spend detected".to_string()],
         };
-        after_broadcast(&storage, spending_txid, &outcome)
+        update_transaction_status_after_broadcast_internal(&storage, spending_txid, &outcome)
             .await
             .unwrap();
 
@@ -3660,9 +3742,13 @@ mod tests {
 
         // No mock services needed — reconciliation should not be called for Success
 
-        after_broadcast(&storage, &txid, &BroadcastOutcome::Success)
-            .await
-            .unwrap();
+        update_transaction_status_after_broadcast_internal(
+            &storage,
+            &txid,
+            &BroadcastOutcome::Success,
+        )
+        .await
+        .unwrap();
 
         // Success path: tx→'unproven'
         let tx_row = sqlx::query("SELECT status FROM transactions WHERE transaction_id = ?")

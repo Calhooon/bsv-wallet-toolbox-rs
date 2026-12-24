@@ -47,7 +47,6 @@ use outputs::{
 use tracker::{confirm_caller_beef_roots, CachedTracker, TrackerAnswers};
 use validation::validate_create_action_args;
 
-pub(super) use super::several::rebuild_beef_for_post;
 #[cfg(feature = "bench-support")]
 pub(crate) use allocation::benchmark_allocate_change_input;
 pub(super) use allocation::*;
@@ -55,8 +54,6 @@ pub(crate) use allocation::{InFlightPicks, PickReservation};
 pub(super) use beef_graph::*;
 pub(super) use beef_storage::*;
 pub(super) use beef_walk::*;
-pub(super) use broadcast::rebuild_beef_for;
-#[cfg(test)]
 pub(super) use broadcast::rebuild_beef_for_broadcast;
 pub(super) use outputs::find_or_insert_output_basket;
 pub(super) use own_word::{judge_own_tx, own_word_tip, OwnTip};
@@ -198,7 +195,6 @@ pub async fn create_action_at_door_internal(
     let door = Door {
         storage,
         word: CallerWord {
-            user_id,
             tracker: chain_tracker.or(storage_tracker.as_deref()),
             services: services.clone(),
             network: &network,
@@ -456,6 +452,13 @@ impl Door<'_> {
         // existing spend, then reserve it (ts-stack@edf6e03 createAction.ts:399-436).
         for input in &extended_inputs {
             update_output_spent(&mut tx, input, transaction_id).await?;
+            // A coin from outside has no row to mark: where the action is not
+            // signed in this write, whose bytes would say it, the action is
+            // recorded as naming it.
+            if input.output.is_none() && self.then.is_none() {
+                super::spends::record_named_on(&mut tx, transaction_id, &input.txid, input.vout)
+                    .await?;
+            }
         }
 
         // Step 10: Calculate net satoshis (change received - change spent)
@@ -667,7 +670,6 @@ impl Door<'_> {
         };
         let built = assemble_input_beef(
             &mut tx,
-            Some(user_id),
             None,
             trackers,
             &extended_inputs,
@@ -736,7 +738,6 @@ impl Door<'_> {
                 if let Some(tip) = self.own_tip {
                     judge_own_tx(
                         &mut tx,
-                        self.user_id,
                         assembled.as_deref(),
                         &raw_tx,
                         tip,
@@ -765,7 +766,7 @@ impl Door<'_> {
                     &mut tx,
                     user_id,
                     &process,
-                    Some(&created.inputs),
+                    super::process_action::ActionInputs::made(&created.inputs),
                     &trimmed,
                 )
                 .await

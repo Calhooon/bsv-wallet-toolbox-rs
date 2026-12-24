@@ -266,7 +266,7 @@ async fn proof_requests_accept_reference_beef_and_keep_legacy_name() {
     for field in ["inputBEEF", "inputBeef"] {
         let (_server, mock, client) = reply(json!([{field: [0, 128, 255]}])).await;
         let result = client
-            .find_proven_tx_reqs(&AuthId::new("02ab"), FindProvenTxReqsArgs::default())
+            .find_proven_tx_reqs(FindProvenTxReqsArgs::default())
             .await
             .unwrap();
         assert_eq!(

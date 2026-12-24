@@ -7,7 +7,8 @@
 //!   octet-stream concat body, headers, fatal status mapping)
 //! - SSE stream: replay-on-connect, Last-Event-ID resume
 //! - `StorageSqlx::ingest_merkle_proof` (validate → store → complete) and the
-//!   push-status storage transition (`mark_transaction_seen_on_network`)
+//!   push-status storage transitions (`mark_transaction_seen_on_network`,
+//!   `mark_transaction_rejected`)
 
 mod held_bytes;
 
@@ -884,6 +885,37 @@ mod proof_ingestion {
         assert!(!updated);
         assert_eq!(req_status(&storage, &txid).await, "completed");
         assert_eq!(tx_status(&storage, &txid).await, "completed");
+    }
+
+    #[tokio::test]
+    async fn rejected_marks_double_spend() {
+        let storage = setup_storage().await;
+        let txid = "1".repeat(64);
+        seed_tx(&storage, &txid, "unmined", "unproven").await;
+
+        let updated = storage
+            .mark_transaction_rejected(&txid, true)
+            .await
+            .expect("mark ok");
+        assert!(updated);
+        assert_eq!(req_status(&storage, &txid).await, "doubleSpend");
+        assert_eq!(tx_status(&storage, &txid).await, "failed");
+    }
+
+    #[tokio::test]
+    async fn rejected_marks_invalid_without_double_spend() {
+        let storage = setup_storage().await;
+        let txid = "2".repeat(64);
+        seed_tx(&storage, &txid, "sending", "sending").await;
+
+        let updated = storage
+            .mark_transaction_rejected(&txid, false)
+            .await
+            .expect("mark ok");
+        assert!(updated);
+        assert_eq!(req_status(&storage, &txid).await, "invalid");
+        // 'sending' is not lifted to failed (only sending/unproven are); it was 'sending'
+        assert_eq!(tx_status(&storage, &txid).await, "failed");
     }
 }
 

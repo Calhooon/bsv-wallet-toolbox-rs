@@ -1,28 +1,18 @@
-//! The three roads to a two-user store: the store itself, a
-//! `WalletStorageManager` over it, and a `StorageClient` of a server that
-//! answers for its connection's user. And what the tests over them build:
-//! transactions anyone may spend, BEEFs, receipts and actions.
+//! The roads to a store: the store itself, a `WalletStorageManager` over it,
+//! and a `StorageClient` of a server that answers for its connection's user.
 #![allow(dead_code)]
 
 use std::sync::Arc;
 
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::transaction::{Beef, MockChainTracker};
-use bsv_rs::wallet::{
-    BasketInsertion, CreateActionInput, InternalizeActionArgs, InternalizeOutput, Outpoint,
-    ProtoWallet,
-};
+use bsv_rs::wallet::ProtoWallet;
 use bsv_wallet_toolbox_rs::storage::client::StorageClient;
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{Error, StorageSqlx, WalletStorageManager};
 
-use crate::two_users::*;
+use crate::one_wallet::*;
 
-pub const ROADS: [&str; 3] = ["store", "manager", "client"];
-/// The height every proof of these tests is under.
-pub const TIP: u32 = 900_100;
-
-/// The storage one road gives user A, the pair to call it with, and the
+/// The storage one road gives A, the pair to call it with, and the
 /// server behind it.
 pub struct Road {
     pub storage: Arc<dyn WalletStorageProvider>,
@@ -107,7 +97,7 @@ pub async fn answer(
             serde_json::to_value(store.internalize_action(auth, param(&body, 1)).await?)
         }
         "findProvenTxReqs" => {
-            serde_json::to_value(store.find_proven_tx_reqs(auth, param(&body, 0)).await?)
+            serde_json::to_value(store.find_proven_tx_reqs(param(&body, 0)).await?)
         }
         "makeAvailable" => serde_json::to_value(store.make_available().await?),
         "findOrInsertUser" => {
@@ -123,114 +113,6 @@ pub async fn answer(
         other => panic!("{other} is not served here"),
     };
     Ok(result.unwrap())
-}
-
-impl Fixture {
-    pub async fn with_tracker() -> Self {
-        let f = Self::new().await;
-        let tracker = Arc::new(MockChainTracker::always_valid(TIP));
-        f.store.set_chain_tracker(tracker).await;
-        f
-    }
-
-    /// A user's row of the coin `txid:vout`: may it be spent, by what is it.
-    pub async fn coin(&self, user: i64, txid: &str, vout: u32) -> (bool, Option<i64>) {
-        ::sqlx::query_as(
-            "SELECT spendable, spent_by FROM outputs WHERE user_id = ? AND txid = ? AND vout = ?",
-        )
-        .bind(user)
-        .bind(txid)
-        .bind(vout)
-        .fetch_one(self.store.writer())
-        .await
-        .unwrap()
-    }
-
-    /// The amount recorded for a transaction.
-    pub async fn amount(&self, transaction_id: i64) -> i64 {
-        ::sqlx::query_scalar("SELECT satoshis FROM transactions WHERE transaction_id = ?")
-            .bind(transaction_id)
-            .fetch_one(self.store.writer())
-            .await
-            .unwrap()
-    }
-}
-
-/// A transaction anyone may spend (`OP_NOP`), its outputs of `sats`.
-pub fn open(source: &str, sats: &[u64]) -> Tx {
-    let outputs: Vec<_> = sats.iter().map(|sats| (*sats, vec![0x61])).collect();
-    signed(&[(source.to_string(), 0)], &outputs, 0x51)
-}
-
-/// `parents` (each with the height of its proof) and `t`.
-pub fn beef(parents: &[(&Tx, Option<u32>)], t: Option<&Tx>) -> Beef {
-    let mut beef = Beef::new();
-    for (parent, height) in parents {
-        let at = height.map(|height| beef.merge_bump(bump(&parent.0, height)));
-        beef.merge_raw_tx(parent.1.clone(), at).unwrap();
-    }
-    if let Some(t) = t {
-        beef.merge_raw_tx(t.1.clone(), None).unwrap();
-    }
-    beef
-}
-
-/// The receipt of output `vout` of `subject`, carried by `beef`.
-pub fn receipt(mut beef: Beef, subject: &str, vout: u32) -> InternalizeActionArgs {
-    let subject = bsv_rs::Txid::from_hex(subject).unwrap();
-    InternalizeActionArgs {
-        tx: beef.to_binary_atomic(subject).unwrap(),
-        outputs: vec![InternalizeOutput {
-            output_index: vout,
-            protocol: "basket insertion".into(),
-            payment_remittance: None,
-            insertion_remittance: Some(BasketInsertion {
-                basket: "a-basket".into(),
-                custom_instructions: None,
-                tags: None,
-            }),
-        }],
-        description: "a receipt".into(),
-        labels: None,
-        seek_permission: None,
-    }
-}
-
-/// A's action that names output 0 of `coin`, and a transaction of it that
-/// spends the outputs `spends` of `coin` beside the coins A's store gave.
-pub async fn action_naming(
-    f: &Fixture,
-    coin: &Tx,
-    mut named: Beef,
-    spends: &[u32],
-) -> (StorageCreateActionResult, Tx, i64) {
-    let input = CreateActionInput {
-        outpoint: Outpoint::from_string(&format!("{}.0", coin.0)).unwrap(),
-        input_description: "an input".into(),
-        unlocking_script: None,
-        unlocking_script_length: Some(1),
-        sequence_number: None,
-    };
-    let args = create(Some(vec![input]), Some(named.to_binary().unwrap()), None);
-    let made = f.store.create_action(&f.auth_a(), args).await.unwrap();
-    let mut inputs: Vec<_> = spends.iter().map(|vout| (coin.0.clone(), *vout)).collect();
-    let given = made.inputs.iter().filter(|i| i.source_txid != coin.0);
-    inputs.extend(given.map(|i| (i.source_txid.clone(), i.source_vout)));
-    let mut outputs: Vec<_> = made.outputs.iter().collect();
-    outputs.sort_by_key(|o| o.vout);
-    let outputs: Vec<_> = outputs
-        .iter()
-        .map(|o| match o.locking_script.as_str() {
-            "" => (o.satoshis, hex::decode(LOCK).unwrap()),
-            script => (o.satoshis, hex::decode(script).unwrap()),
-        })
-        .collect();
-    let id = ::sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE reference = ?")
-        .bind(&made.reference)
-        .fetch_one(f.store.writer())
-        .await
-        .unwrap();
-    (made, signed(&inputs, &outputs, 0x51), id)
 }
 
 /// The arguments that hand `t` in as the action's, `noSend`.

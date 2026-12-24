@@ -5,6 +5,7 @@ use super::outputs::validate_and_extend_outputs;
 use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, ANY_RECORD};
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
@@ -64,9 +65,13 @@ pub(super) async fn count_change_inputs_under_rule(
     basket_id: i64,
     allow_received: bool,
 ) -> Result<usize> {
-    let sql = format!(
-        r#"
-        SELECT COUNT(*) as count
+    // The records of withheld change are asked in the count itself: a wallet
+    // with none pays no query of its own for them.
+    let mut not_withheld = String::new();
+    loop {
+        let sql = format!(
+            r#"
+        SELECT COUNT(*) as count, {ANY_RECORD} AS may_withhold
         FROM outputs o
         JOIN transactions t ON o.transaction_id = t.transaction_id
         WHERE o.user_id = ?
@@ -76,18 +81,25 @@ pub(super) async fn count_change_inputs_under_rule(
           AND t.status IN ('completed', 'unproven')
           {MANAGED_CHANGE_CLAUSE}
           {RECEIVED_COIN_CLAUSE}
+          {not_withheld}
         "#
-    );
+        );
 
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(user_id)
-        .bind(basket_id)
-        .bind(allow_received)
-        .fetch_one(&mut *conn)
-        .await?;
-
-    let count: i64 = row.get("count");
-    Ok(count as usize)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .bind(basket_id)
+            .bind(allow_received)
+            .fetch_one(&mut *conn)
+            .await?;
+        if not_withheld.is_empty() && row.get::<bool, _>("may_withhold") {
+            not_withheld = leaving_out(&withheld_change_on(conn, user_id).await?);
+            if !not_withheld.is_empty() {
+                continue;
+            }
+        }
+        let count: i64 = row.get("count");
+        return Ok(count as usize);
+    }
 }
 
 /// How `generate_change` takes a change coin (bsv-wallet-cli #44, the door
@@ -337,7 +349,11 @@ pub(super) async fn allocate_change_input_by(
     // between the query and the reservation is passed over and the query
     // asked again (each pass over adds the coin to the unavailable set, so
     // the loop ends within the number of coins).
+    // The change withheld now, read only once a pick answers that there may
+    // be any: the pick is then asked again without it.
+    let mut not_withheld: Option<String> = None;
     let row = loop {
+        let withheld_clause = not_withheld.as_deref().unwrap_or("");
         let (pick_clause, pick_ids): (String, Vec<i64>) = match pick {
             #[cfg(any(test, feature = "bench-support"))]
             ChangePick::Allocate => (String::new(), Vec::new()),
@@ -379,7 +395,8 @@ pub(super) async fn allocate_change_input_by(
         let sql = format!(
             r#"
             SELECT o.output_id, o.satoshis, o.txid, o.vout, o.locking_script,
-                   o.derivation_prefix, o.derivation_suffix, o.sender_identity_key
+                   o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
+                   {ANY_RECORD} AS may_withhold
             FROM outputs o
             JOIN transactions t ON o.transaction_id = t.transaction_id
             WHERE o.user_id = ?
@@ -390,6 +407,7 @@ pub(super) async fn allocate_change_input_by(
               AND t.status IN ('completed', 'unproven')
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
+              {withheld_clause}
               {pick_clause}
             ORDER BY
                 CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
@@ -412,6 +430,15 @@ pub(super) async fn allocate_change_input_by(
             .bind(target_satoshis as i64)
             .fetch_optional(&mut *conn)
             .await?;
+        let may_withhold = row.as_ref().is_some_and(|row| row.get("may_withhold"));
+        if may_withhold && not_withheld.is_none() {
+            let clause = leaving_out(&withheld_change_on(conn, user_id).await?);
+            let some = !clause.is_empty();
+            not_withheld = Some(clause);
+            if some {
+                continue;
+            }
+        }
         match (row, &mut *pick) {
             (Some(row), ChangePick::DryRun { reserved, .. }) => {
                 if reserved.try_take(row.get("output_id")) {
@@ -618,7 +645,6 @@ impl Door<'_> {
             };
             let built = assemble_input_beef(
                 &mut conn,
-                Some(self.user_id),
                 Some(self.storage.writer()),
                 trackers,
                 &extended_inputs,
@@ -645,7 +671,6 @@ impl Door<'_> {
             for coin in &change_result.allocated_change_inputs {
                 if let Some(missing) = change_coin_gap(
                     &mut conn,
-                    Some(self.user_id),
                     Some(self.storage.writer()),
                     caller.or(own),
                     &coin.txid,

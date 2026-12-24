@@ -30,12 +30,12 @@ WITH n(x) AS (VALUES (1), (2), (3), (4), (5))
 INSERT INTO proven_tx_reqs (txid, status, raw_tx, updated_at)
 SELECT 'txid-' || x, 'completed', x'00', '2026-01-01T00:00:0' || x || '+00:00' FROM n;
 WITH n(x) AS (VALUES (1), (2), (3), (4), (5))
-INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description, txid)
-SELECT x, 1, 'completed', 'reference-' || x, 0, 'action-' || x, 'txid-' || x FROM n;
+INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description)
+SELECT x, 1, 'completed', 'reference-' || x, 0, 'action-' || x FROM n;
 WITH n(x) AS (VALUES (1), (2), (3), (4), (5))
 INSERT INTO outputs (output_id, user_id, transaction_id, basket_id, spendable, vout, satoshis,
-  provided_by, purpose, type, updated_at, locking_script)
-SELECT x, 1, x, 101, 1, x, x, 'you', '', 'custom', '2026-01-01T00:00:0' || x || '+00:00', x'51' FROM n;
+  provided_by, purpose, type, updated_at)
+SELECT x, 1, x, 101, 1, x, x, 'you', '', 'custom', '2026-01-01T00:00:0' || x || '+00:00' FROM n;
 INSERT INTO output_tags (output_tag_id, user_id, tag) VALUES (31, 1, 'odd'), (32, 1, 'even');
 INSERT INTO output_tags_map (output_tag_id, output_id) SELECT 32 - output_id % 2, output_id FROM outputs;
 INSERT INTO tx_labels (tx_label_id, user_id, label) VALUES (41, 1, 'odd'), (42, 1, 'even');
@@ -123,14 +123,11 @@ async fn a_find_answers_its_page() {
         assert_eq!(ids, expected, "certificates, {page:?}");
 
         let found = storage
-            .find_proven_tx_reqs(
-                &auth,
-                FindProvenTxReqsArgs {
-                    base: base(page),
-                    status: Some(vec![ProvenTxReqStatus::Completed]),
-                    txids: Some((1..=5).map(|x| format!("txid-{x}")).collect()),
-                },
-            )
+            .find_proven_tx_reqs(FindProvenTxReqsArgs {
+                base: base(page),
+                status: Some(vec![ProvenTxReqStatus::Completed]),
+                txids: Some((1..=5).map(|x| format!("txid-{x}")).collect()),
+            })
             .await
             .unwrap();
         let ids: Vec<i64> = found.iter().map(|row| row.proven_tx_req_id).collect();

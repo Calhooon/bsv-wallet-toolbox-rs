@@ -5,23 +5,21 @@ use super::*;
 use crate::storage::StorageSqlx;
 
 const ALICE: &str = "02a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const OTHER: &str = "03ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
 const A: &str = "partition-store-a";
 const B: &str = "partition-store-b";
 
-/// Two stores whose rows of the user name A; B numbers the user apart (its
-/// numbers start at 2), so the user id moves with the active.
+/// Two stores whose rows of the user name A; B numbers the user apart
+/// (another user takes its id 1), so the user id moves with the active.
 async fn manager() -> (Vec<Arc<StorageSqlx>>, WalletStorageManager, i64, i64) {
     let mut stores = Vec::new();
     let mut ids = Vec::new();
-    for (sik, from_two) in [(A, false), (B, true)] {
+    for (sik, other_first) in [(A, false), (B, true)] {
         let s = StorageSqlx::in_memory().await.unwrap();
         s.migrate(sik, sik).await.unwrap();
         s.make_available().await.unwrap();
-        if from_two {
-            sqlx::query("INSERT INTO sqlite_sequence (name, seq) VALUES ('users', 1)")
-                .execute(s.writer())
-                .await
-                .unwrap();
+        if other_first {
+            s.find_or_insert_user(OTHER).await.unwrap();
         }
         let (u, _) = s.find_or_insert_user(ALICE).await.unwrap();
         s.update_user_active_storage(u.user_id, A).await.unwrap();

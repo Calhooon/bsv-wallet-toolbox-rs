@@ -1,7 +1,6 @@
-use super::super::several;
 use super::{
-    commit, parse_input_txids, rebuild_beef_for_post, validate_beef_for_broadcast, Beef, Duration,
-    Error, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, SendWithResult,
+    commit, parse_input_txids, rebuild_beef_for_broadcast, validate_beef_for_broadcast, Beef,
+    Duration, Error, FindProvenTxReqsArgs, ProvenTxReqStatus, Result, SendWithResult,
     StorageProcessActionResults, StorageSqlx, TableProvenTxReq, WalletStorageReader,
 };
 use bsv_rs::transaction::Transaction;
@@ -194,11 +193,8 @@ impl StorageSqlx {
     /// names queued for a proof ask. The transaction's word, its inputs and
     /// its outputs do not move (bsv-stack-lean #66). A request already past
     /// the post (`unmined`, `completed`, a host's retire) is not touched.
-    /// In a store of several users a request another user's row waits on keeps
-    /// its word, its attempts and its clock (`several::note_word_beside_on`).
     pub(in crate::storage::sqlx) async fn record_immediate_broadcast_hint(
         &self,
-        user_id: i64,
         txid: &str,
         outcome: &str,
         words: serde_json::Value,
@@ -217,12 +213,6 @@ impl StorageSqlx {
             return Ok(());
         };
         if !matches!(status.as_str(), "unsent" | "sending" | "unprocessed") {
-            return Ok(());
-        }
-        if several::waits_for_another_on(&mut tx, txid, user_id).await? {
-            several::note_word_beside_on(&mut tx, txid, outcome, words).await?;
-            commit(tx).await?;
-            self.queue_competitors(txid, competitors).await?;
             return Ok(());
         }
         let attempts = attempts.saturating_add(1);
@@ -276,7 +266,7 @@ impl StorageSqlx {
             ..Default::default()
         };
 
-        let reqs = self.find_proven_tx_reqs_internal(&args).await?;
+        let reqs = self.find_proven_tx_reqs(args).await?;
 
         if reqs.is_empty() {
             return Ok(None);
@@ -322,18 +312,7 @@ impl StorageSqlx {
                 }
             };
             // Get raw_tx for this proven_tx_req
-            let several = {
-                let mut conn = self.pool().acquire().await?;
-                several::holds_several_users_on(&mut conn).await?
-            };
             let raw_tx = match &req.raw_tx {
-                asked if several => match several::bytes_to_send(self, &req.txid, asked).await? {
-                    Some(tx) => tx,
-                    None => {
-                        tracing::warn!("No raw_tx found for txid {}", req.txid);
-                        continue;
-                    }
-                },
                 Some(tx) if !tx.is_empty() => tx.clone(),
                 _ => {
                     // Try to get from transaction table
@@ -405,12 +384,11 @@ impl StorageSqlx {
 
                 // Rebuild BEEF from DB state
                 let mut conn = self.pool().acquire().await?;
-                let mut beef = match rebuild_beef_for_post(
+                let mut beef = match rebuild_beef_for_broadcast(
                     &mut conn,
                     self.writer(),
-                    &req.txid,
                     &input_txids,
-                    self,
+                    Some(self),
                 )
                 .await
                 {

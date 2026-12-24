@@ -592,14 +592,12 @@ mod concurrent {
         let s_broadcast = storage.clone();
         let s_abort = storage.clone();
         let a_abort = auth.clone();
-        let a_broadcast = auth.clone();
         let txid_clone = txid.clone();
 
         // Race: broadcast success vs abort
         let broadcast_handle = tokio::spawn(async move {
             s_broadcast
                 .update_transaction_status_after_broadcast(
-                    &a_broadcast,
                     &txid_clone,
                     &bsv_wallet_toolbox_rs::BroadcastOutcome::Success,
                 )

@@ -324,22 +324,7 @@ wire!(
     find_proven_tx_reqs,
     "findProvenTxReqs",
     |c: StorageClient<ProtoWallet>| async move {
-        c.find_proven_tx_reqs(
-            &auth(),
-            FindProvenTxReqsArgs {
-                base: base(),
-                status: Some(vec![ProvenTxReqStatus::NoSend]),
-                txids: Some(vec![txid()]),
-            },
-        )
-        .await
-    }
-);
-wire!(
-    find_every_proven_tx_req,
-    "findProvenTxReqs",
-    |c: StorageClient<ProtoWallet>| async move {
-        c.find_every_proven_tx_req(FindProvenTxReqsArgs {
+        c.find_proven_tx_reqs(FindProvenTxReqsArgs {
             base: base(),
             status: Some(vec![ProvenTxReqStatus::NoSend]),
             txids: Some(vec![txid()]),
@@ -435,6 +420,11 @@ wire!(
     }
 );
 wire!(
+    mark_internalized_tx_failed,
+    "markInternalizedTxFailed",
+    |c: StorageClient<ProtoWallet>| async move { c.mark_internalized_tx_failed(&txid()).await }
+);
+wire!(
     insert_certificate,
     "insertCertificateAuth",
     |c: StorageClient<ProtoWallet>| async move { c.insert_certificate(&auth(), certificate()).await }
@@ -490,7 +480,6 @@ wire!(
     "updateTransactionStatusAfterBroadcast",
     |c: StorageClient<ProtoWallet>| async move {
         c.update_transaction_status_after_broadcast(
-            &auth(),
             &txid(),
             &bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome::Success,
         )

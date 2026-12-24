@@ -25,20 +25,16 @@ use bsv_wallet_toolbox_rs::{
 
 use common::{other_lock, paying_derived, payment, wallet_on_manager};
 use sync_support::double::Double;
-use sync_support::{count, exec, store, ALICE, DST, ENTITIES, SRC};
+use sync_support::{count, store, ALICE, BOB, DST, ENTITIES, SRC};
 
 const PREFIX: &str = "cnVubmluZy1wcmVmaXg=";
 const SUFFIX: &str = "cnVubmluZy1zdWZmaXg=";
 
-/// Stores A and B whose rows of `identity` name A. B's numbers start at 2,
-/// so the two stores number `identity` apart; its ids there.
+/// Stores A and B whose rows of `identity` name A. B holds another user
+/// ahead of it, so the two stores number `identity` apart; its ids there.
 async fn two(identity: &str) -> ([Arc<StorageSqlx>; 2], [i64; 2]) {
     let (a, b) = (store(SRC).await, store(DST).await);
-    exec(
-        &b,
-        "INSERT INTO sqlite_sequence (name, seq) VALUES ('users', 1)",
-    )
-    .await;
+    b.find_or_insert_user(BOB).await.unwrap();
     let mut ids = [0; 2];
     for (id, s) in ids.iter_mut().zip([&a, &b]) {
         *id = s.find_or_insert_user(identity).await.unwrap().0.user_id;
@@ -138,6 +134,7 @@ async fn a_switch_is_acted_on_by_the_next_action() {
     assert!(enabled);
     assert_eq!(created, Ok(()));
     assert_eq!(written, (0, 1));
+    assert_eq!(transactions(&stores[1], 1).await, 0, "the other user's");
 }
 
 /// The calls that carry rows of the wallet's user made after a switch by

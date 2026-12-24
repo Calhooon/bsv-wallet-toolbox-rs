@@ -247,21 +247,6 @@ pub enum Error {
     #[error("Sync conflict: {0}")]
     SyncConflict(String),
 
-    /// A store that holds another user than the one it is asked to serve: a
-    /// chunk refused whole by a store of more than one user, or a new user by
-    /// a store whose one user has synced with it. Nothing is written. A store
-    /// of several users is an active store only; a wallet leaves it by a sync
-    /// out of it, and then uses the copy alone. A `StorageClient` answers it
-    /// for a server whose refusal holds this text, in a JSON-RPC error, a
-    /// chunk's result or an HTTP error. The Display
-    /// begins exactly `Shared store: `; at the boundary it is
-    /// `WalletRefusalClass::InvalidOperation`.
-    #[error("{SHARED_STORE}{store}{SHARED_STORE_WAY_OUT}")]
-    SharedStore {
-        /// The store refused, its name and its storage identity key.
-        store: String,
-    },
-
     /// A lock could not be acquired within the timeout period.
     #[error("Lock acquisition timed out: {0}")]
     LockTimeout(String),
@@ -293,34 +278,6 @@ pub enum Error {
     /// An unexpected internal error that does not fit other categories.
     #[error("Internal error: {0}")]
     Internal(String),
-}
-
-/// The words of [`Error::SharedStore`] about the store it names.
-const SHARED_STORE: &str = "Shared store: ";
-const SHARED_STORE_WAY_OUT: &str = " holds another user, so this wallet cannot sync into it: \
-     use a store of the wallet's own. A wallet already in it leaves by a sync out of it, \
-     then opens the copy alone, not beside it";
-
-impl Error {
-    /// The refusal of the store of these settings.
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn shared_store(settings: &crate::storage::entities::TableSettings) -> Self {
-        let (name, key) = (&settings.storage_name, &settings.storage_identity_key);
-        Error::SharedStore {
-            store: format!("{name:?} ({key})"),
-        }
-    }
-
-    /// The same refusal read back from a server's answer that holds its text,
-    /// whatever the server put around it.
-    #[cfg(feature = "remote")]
-    pub(crate) fn shared_store_from(text: &str) -> Option<Self> {
-        let (_, refusal) = text.split_once(SHARED_STORE)?;
-        let (store, _) = refusal.split_once(SHARED_STORE_WAY_OUT)?;
-        Some(Error::SharedStore {
-            store: store.to_string(),
-        })
-    }
 }
 
 fn sdk_error_display(error: &bsv_rs::Error) -> String {
@@ -461,7 +418,6 @@ impl From<Error> for bsv_rs::Error {
             | Error::InvalidTransactionStatus(_)
             | Error::UnspendableCoin { .. }
             | Error::FailedAncestor { .. }
-            | Error::SharedStore { .. }
             | Error::Duplicate { .. } => WalletRefusalClass::InvalidOperation,
             Error::AccessDenied(_) | Error::AuthenticationRequired => {
                 WalletRefusalClass::Unauthorized

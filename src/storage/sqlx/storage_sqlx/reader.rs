@@ -61,17 +61,8 @@ impl WalletStorageReader for StorageSqlx {
 
     async fn find_proven_tx_reqs(
         &self,
-        auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        let user_id = self.user_id_of(auth).await?;
-        let several = {
-            let mut conn = self.pool().acquire().await?;
-            super::several::holds_several_users_on(&mut conn).await?
-        };
-        if several {
-            return super::several::proven_tx_reqs_of(self, user_id, &args).await;
-        }
         self.find_proven_tx_reqs_internal(&args).await
     }
 

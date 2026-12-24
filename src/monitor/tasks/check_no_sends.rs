@@ -79,7 +79,7 @@ where
             ..Default::default()
         };
 
-        let nosend_reqs = match self.storage.find_every_proven_tx_req(args).await {
+        let nosend_reqs = match self.storage.find_proven_tx_reqs(args).await {
             Ok(reqs) => reqs,
             Err(e) => {
                 tracing::warn!(

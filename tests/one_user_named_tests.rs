@@ -1,45 +1,22 @@
-//! Two things a store does alike whether it holds one user or several: the
-//! pass that ages out old actions leaves a payment that waits to be sent, and
-//! a signed transaction spends its action's inputs.
+//! Three things a store does that the reference's does not: the pass that ages
+//! out old actions leaves a payment that waits to be sent, a signed
+//! transaction spends its action's inputs, and a call for a txid the store holds
+//! no transaction of is refused.
 #![cfg(all(feature = "sqlite", feature = "remote"))]
 
+#[path = "common/one_wallet.rs"]
+mod one_wallet;
 #[path = "common/posted.rs"]
 mod posted;
 #[path = "common/roads.rs"]
 mod roads;
-#[path = "common/two_users.rs"]
-mod two_users;
 
 use std::time::Duration;
 
 use bsv_wallet_toolbox_rs::storage::*;
-use bsv_wallet_toolbox_rs::Error;
+use bsv_wallet_toolbox_rs::{BroadcastOutcome, Error};
+use one_wallet::*;
 use posted::Records;
-use two_users::*;
-
-/// A's store: A alone in it, or beside B.
-async fn store_of(users: usize) -> Fixture {
-    let f = Fixture::new().await;
-    if users == 1 {
-        for table in [
-            "outputs",
-            "transactions",
-            "output_baskets",
-            "certificates",
-            "users",
-        ] {
-            let sql = format!("DELETE FROM {table} WHERE user_id = {}", f.b);
-            let sql = ::sqlx::query(::sqlx::AssertSqlSafe(sql));
-            sql.execute(f.store.writer()).await.unwrap();
-        }
-    }
-    let held: i64 = ::sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(f.store.writer())
-        .await
-        .unwrap();
-    assert_eq!(held, i64::try_from(users).unwrap());
-    f
-}
 
 /// Every word a request may read, and whether the send task sends it.
 const REQUESTS: [(&str, bool); 15] = [
@@ -66,41 +43,39 @@ const REQUESTS: [(&str, bool); 15] = [
 #[tokio::test]
 async fn the_age_out_pass_leaves_a_payment_that_waits_to_be_sent() {
     let mut wrong = Vec::new();
-    for users in [1, 2] {
-        for row in ["unsigned", "unprocessed"] {
-            for (request, waits) in REQUESTS {
-                let f = store_of(users).await;
-                let services = Records::new();
-                f.store.set_services(services.clone());
-                let t = raw(Some(&f.coin_a.0), 0x71, 1_000);
-                let id = f.tx(f.a, &t, row, "a-payment", true).await;
-                f.out(f.a, id, &t.0, 1_000, false, None).await;
-                ::sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE txid = ?")
-                    .bind(id)
-                    .bind(&f.coin_a.0)
-                    .execute(f.store.writer())
-                    .await
-                    .unwrap();
-                f.req(&t, request, &[id], 1).await;
-                f.store.abort_abandoned(Duration::ZERO).await.unwrap();
-                let coin = f.coin(f.a, &f.coin_a.0, 0).await;
-                let ended = f.word(id).await == "failed";
-                let s = &f.store;
-                for _ in 0..2 {
-                    s.send_waiting_transactions(Duration::ZERO).await.unwrap();
-                    s.synchronize_transaction_statuses().await.unwrap();
-                    s.un_fail().await.unwrap();
-                    MonitorStorage::review_status(s).await.unwrap();
-                    s.abort_abandoned(Duration::ZERO).await.unwrap();
-                }
-                let posts = services.take().len();
-                let case = format!("{users} user(s), {row}, {request}");
-                if waits && (ended || coin != (false, Some(id)) || posts != 1) {
-                    wrong.push(format!("{case}: ended {ended}, {coin:?}, {posts} posts"));
-                }
-                if ended && (coin != (true, None) || posts != 0) {
-                    wrong.push(format!("{case}: ended, {coin:?}, {posts} posts"));
-                }
+    for row in ["unsigned", "unprocessed"] {
+        for (request, waits) in REQUESTS {
+            let f = Fixture::new().await;
+            let services = Records::new();
+            f.store.set_services(services.clone());
+            let t = raw(Some(&f.coin_a.0), 0x71, 1_000);
+            let id = f.tx(f.a, &t, row, "a-payment", true).await;
+            f.out(f.a, id, &t.0, 1_000, false, None).await;
+            ::sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE txid = ?")
+                .bind(id)
+                .bind(&f.coin_a.0)
+                .execute(f.store.writer())
+                .await
+                .unwrap();
+            f.req(&t, request, &[id], 1).await;
+            f.store.abort_abandoned(Duration::ZERO).await.unwrap();
+            let coin = f.coin(&f.coin_a.0).await;
+            let ended = f.word(id).await == "failed";
+            let s = &f.store;
+            for _ in 0..2 {
+                s.send_waiting_transactions(Duration::ZERO).await.unwrap();
+                s.synchronize_transaction_statuses().await.unwrap();
+                s.un_fail().await.unwrap();
+                MonitorStorage::review_status(s).await.unwrap();
+                s.abort_abandoned(Duration::ZERO).await.unwrap();
+            }
+            let posts = services.take().len();
+            let case = format!("{row}, {request}");
+            if waits && (ended || coin != (false, Some(id)) || posts != 1) {
+                wrong.push(format!("{case}: ended {ended}, {coin:?}, {posts} posts"));
+            }
+            if ended && (coin != (true, None) || posts != 0) {
+                wrong.push(format!("{case}: ended, {coin:?}, {posts} posts"));
             }
         }
     }
@@ -121,67 +96,103 @@ const WAYS: [&str; 5] = [
 #[tokio::test]
 async fn a_signed_transaction_spends_its_actions_inputs() {
     let mut wrong = Vec::new();
-    for users in [1, 2] {
-        for road in ["store", "client"] {
-            for way in WAYS {
-                let f = store_of(users).await;
-                let (made, own, _) = f.action_of_a().await;
-                let mut inputs: Vec<_> = made
-                    .inputs
-                    .iter()
-                    .map(|i| (i.source_txid.clone(), i.source_vout))
+    for road in ["store", "client"] {
+        for way in WAYS {
+            let f = Fixture::new().await;
+            let (made, own, _) = f.action_of_a().await;
+            let mut inputs: Vec<_> = made
+                .inputs
+                .iter()
+                .map(|i| (i.source_txid.clone(), i.source_vout))
+                .collect();
+            let coin = raw(None, 0xa2, 50_000);
+            let row = f.tx(f.a, &coin, "completed", "a-coin", false).await;
+            let (spent, spender) = if way == WAYS[2] {
+                let other = raw(Some(&coin.0), 0x72, 40_000);
+                let other = f.tx(f.a, &other, "unsigned", "a-other", true).await;
+                (true, Some(other))
+            } else {
+                (false, None)
+            };
+            f.out(f.a, row, &coin.0, 50_000, !spent, spender).await;
+            match way {
+                "its own" => {}
+                "a stranger's coin beside" => inputs.push(("5e".repeat(32), 0)),
+                "a held coin left out" => inputs = vec![(coin.0.clone(), 0)],
+                _ => inputs.push((coin.0.clone(), 0)),
+            }
+            let t = if way == "its own" {
+                own
+            } else {
+                let read = bsv_rs::transaction::Transaction::from_binary(&own.1).unwrap();
+                let outputs = read.outputs().iter();
+                let outputs: Vec<_> = outputs
+                    .map(|o| (o.satoshis.unwrap(), o.locking_script.to_binary()))
                     .collect();
-                let coin = raw(None, 0xa2, 50_000);
-                let row = f.tx(f.a, &coin, "completed", "a-coin", false).await;
-                let (spent, spender) = if way == WAYS[2] {
-                    let other = raw(Some(&coin.0), 0x72, 40_000);
-                    let other = f.tx(f.a, &other, "unsigned", "a-other", true).await;
-                    (true, Some(other))
-                } else {
-                    (false, None)
-                };
-                f.out(f.a, row, &coin.0, 50_000, !spent, spender).await;
-                match way {
-                    "its own" => {}
-                    "a stranger's coin beside" => inputs.push(("5e".repeat(32), 0)),
-                    "a held coin left out" => inputs = vec![(coin.0.clone(), 0)],
-                    _ => inputs.push((coin.0.clone(), 0)),
+                signed(&inputs, &outputs, 0x41)
+            };
+            let before = f.rows().await;
+            let road = roads::road(&f, road).await;
+            let args = StorageProcessActionArgs {
+                is_no_send: false,
+                is_delayed: true,
+                ..roads::sign(&made, &t)
+            };
+            let answer = road.storage.process_action(&road.auth, args).await;
+            let case = format!("{way}");
+            let refused = answer.as_ref().map(drop).map_err(Error::to_string);
+            let right = match (way, &refused) {
+                ("its own", answer) => answer.is_ok(),
+                (_, Ok(())) => false,
+                // Its own rule, which names the action that has the coin.
+                ("another action's coin beside", Err(text)) => {
+                    text.contains("is spent by another action of this wallet (reference a-other)")
                 }
-                let t = if way == "its own" {
-                    own
-                } else {
-                    let read = bsv_rs::transaction::Transaction::from_binary(&own.1).unwrap();
-                    let outputs = read.outputs().iter();
-                    let outputs: Vec<_> = outputs
-                        .map(|o| (o.satoshis.unwrap(), o.locking_script.to_binary()))
-                        .collect();
-                    signed(&inputs, &outputs, 0x41)
-                };
-                let before = f.rows().await;
-                let road = roads::road(&f, road).await;
-                let args = StorageProcessActionArgs {
-                    is_no_send: false,
-                    is_delayed: true,
-                    ..roads::sign(&made, &t)
-                };
-                let answer = road.storage.process_action(&road.auth, args).await;
-                let case = format!("{users} user(s), {way}");
-                let right = match &answer {
-                    Ok(_) => way == "its own",
-                    Err(Error::TransactionRefused(text)) => {
-                        way != "its own"
-                            && text.starts_with(
-                                "The rawTx parameter must be the transaction of its action: ",
-                            )
-                            && f.rows().await == before
-                    }
-                    Err(_) => false,
-                };
-                if !right {
-                    wrong.push(format!("{case}: {answer:?}"));
-                }
+                _ => matches!(&answer, Err(Error::TransactionRefused(text)) if text.starts_with(
+                    "The rawTx parameter must be the transaction of its action: ",
+                )),
+            } && (refused.is_ok() || f.rows().await == before);
+            if !right {
+                wrong.push(format!("{case}: {answer:?}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A call about the post of a transaction the store does not hold is refused
+/// by the txid's name, and nothing is written; one of its own is not.
+#[tokio::test]
+async fn a_word_about_a_transaction_the_store_does_not_hold_is_refused() {
+    let f = Fixture::new().await;
+    let t = raw(Some(&f.coin_a.0), 0x71, 1_000);
+    // A request with no transaction beside it.
+    f.req(&t, "unsent", &[], 1).await;
+    let before = f.rows().await;
+    let refused = BroadcastOutcome::InvalidTx { details: vec![] };
+    for outcome in [&BroadcastOutcome::Success, &refused] {
+        for posted in [false, true] {
+            let s = &f.store;
+            let answer = if posted {
+                s.update_transaction_status_after_post(&t.0, outcome, &[], None)
+                    .await
+            } else {
+                s.update_transaction_status_after_broadcast(&t.0, outcome)
+                    .await
+            };
+            match answer {
+                Err(Error::NotFound { entity, id }) => {
+                    assert_eq!((entity.as_str(), &id), ("Transaction", &t.0));
+                }
+                other => panic!("{outcome:?}: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(f.rows().await, before);
+    let id = f.tx(f.a, &t, "sending", "a-payment", true).await;
+    f.store
+        .update_transaction_status_after_broadcast(&t.0, &BroadcastOutcome::Success)
+        .await
+        .unwrap();
+    assert_eq!(f.word(id).await, "unproven");
 }

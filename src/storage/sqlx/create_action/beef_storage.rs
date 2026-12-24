@@ -1,5 +1,3 @@
-use super::super::several;
-pub(in crate::storage::sqlx) use super::super::several::Whose;
 use crate::error::{Error, Result};
 use crate::txid_text::BeefText;
 use bsv_rs::primitives::encoding::Reader;
@@ -59,7 +57,7 @@ pub(in crate::storage::sqlx) fn parse_input_txids(raw_tx: &[u8]) -> Result<Vec<S
 /// which contains all ancestor transactions needed for SPV validation.
 ///
 /// # Arguments
-/// * `whose` - Whose words and bytes, in a store of several users
+/// * `storage` - The storage backend to query
 /// * `txid` - The transaction ID (hex string)
 ///
 /// A transaction this wallet holds as `failed` with no proof is refused
@@ -74,12 +72,8 @@ pub(in crate::storage::sqlx) fn parse_input_txids(raw_tx: &[u8]) -> Result<Vec<S
 /// * `Err(Error::FailedAncestor)` - If the transaction is `failed` here
 pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     conn: &mut SqliteConnection,
-    whose: Whose,
     txid: &str,
 ) -> Result<Option<BeefTxData>> {
-    if several::holds_several_users_on(&mut *conn).await? {
-        return several::get_tx_with_proof(conn, whose, txid).await;
-    }
     // First try proven_txs table - these have merkle proofs
     let proven_row = sqlx::query(
         r#"
@@ -249,7 +243,7 @@ async fn reads_failed(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
 /// merged directly during BEEF construction.
 ///
 /// # Arguments
-/// * `whose` - Whose bytes, in a store of several users
+/// * `storage` - The storage backend to query
 /// * `txid` - The transaction ID (hex string)
 ///
 /// # Returns
@@ -257,12 +251,8 @@ async fn reads_failed(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
 /// * `Ok(None)` - If no stored BEEF found
 pub(in crate::storage::sqlx) async fn get_stored_beef(
     conn: &mut SqliteConnection,
-    whose: Whose,
     txid: &str,
 ) -> Result<Option<Beef>> {
-    if several::holds_several_users_on(&mut *conn).await? {
-        return several::get_stored_beef(conn, whose, txid).await;
-    }
     // Try transactions table first
     let tx_row = sqlx::query(
         r#"

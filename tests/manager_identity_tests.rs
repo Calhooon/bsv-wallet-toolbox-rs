@@ -21,42 +21,27 @@ use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::storage::entities::{TableCertificate, TableCertificateField};
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{
-    BroadcastOutcome, PostBeefResult, PostTxResultForTxid, StorageSqlx, Wallet,
-    WalletStorageManager,
+    PostBeefResult, PostTxResultForTxid, StorageSqlx, Wallet, WalletStorageManager,
 };
 
 use sync_support::{at, count, exec, refusal, seed_all, store, ALICE, BOB, DST, SRC};
 
 const DENIED: &str = "Access denied: Identity key mismatch";
 
-/// Stores A and B. A gives `one` and `two` the ids 1 and 2; B holds `one`
-/// alone, under the id 2, so a sync into it is taken, and [`joins`] brings
-/// `two` to it under the id 1. Every row names A.
+/// Stores A and B and the ids each gives `one` and `two`: 1 and 2 on A, 2
+/// and 1 on B. Every row names A.
 async fn crosswise(one: &str, two: &str) -> [Arc<StorageSqlx>; 2] {
     let (a, b) = (store(SRC).await, store(DST).await);
-    exec(
-        &b,
-        "INSERT INTO sqlite_sequence (name, seq) VALUES ('users', 1)",
-    )
-    .await;
-    for (s, identity, id) in [(&a, one, 1), (&a, two, 2), (&b, one, 2)] {
-        let (user, _) = s.find_or_insert_user(identity).await.unwrap();
-        assert_eq!(user.user_id, id);
-        s.update_user_active_storage(id, SRC).await.unwrap();
+    for (s, order) in [(&a, [one, two]), (&b, [two, one])] {
+        for (i, identity) in order.iter().enumerate() {
+            let (user, _) = s.find_or_insert_user(identity).await.unwrap();
+            assert_eq!(user.user_id, i as i64 + 1);
+            s.update_user_active_storage(user.user_id, SRC)
+                .await
+                .unwrap();
+        }
     }
     [a, b]
-}
-
-/// `identity` comes to `s` under the id 1.
-async fn joins(s: &StorageSqlx, identity: &str) {
-    exec(
-        s,
-        &format!("INSERT INTO users (user_id, identity_key) VALUES (1, '{identity}')"),
-    )
-    .await;
-    let (user, new) = s.find_or_insert_user(identity).await.unwrap();
-    assert_eq!((user.user_id, new), (1, false));
-    s.update_user_active_storage(1, SRC).await.unwrap();
 }
 
 fn manager(identity: &str, stores: &[Arc<StorageSqlx>; 2]) -> WalletStorageManager {
@@ -344,15 +329,6 @@ async fn every_door(
         "relinquishOutput",
         refusal(&mgr.relinquish_output(auth, args).await),
     ));
-    let taken = BroadcastOutcome::Success;
-    let r = mgr
-        .update_transaction_status_after_broadcast(auth, bobs, &taken)
-        .await;
-    out.push(("updateTransactionStatusAfterBroadcast", refusal(&r)));
-    let r = mgr
-        .update_transaction_status_after_post(auth, bobs, &taken, &[], None)
-        .await;
-    out.push(("updateTransactionStatusAfterPost", refusal(&r)));
     let r = WalletStorageWriter::review_status(mgr, auth, at(0)).await;
     out.push(("reviewStatus", refusal(&r)));
     let purge = PurgeParams {
@@ -373,21 +349,19 @@ async fn every_door(
 async fn no_door_reads_or_writes_a_row_of_another_user_after_a_switch() {
     let stores = crosswise(ALICE, BOB).await;
     let alices = seed_all(&stores[0], 1, 'a', true, true).await;
+    let bobs = seed_all(&stores[1], 1, 'b', true, true).await;
+    // Bob's coin is one the wallet would fund an action with.
+    exec(
+        &stores[1],
+        "UPDATE outputs SET provided_by = 'storage', spent_by = NULL, satoshis = 90000",
+    )
+    .await;
+    unsigned(&stores[1], 1, "bob-unsigned").await;
     let mgr = manager(ALICE, &stores);
     mgr.make_available().await.unwrap();
     let services = MockWalletServices::builder().post_beef_success().build();
     mgr.set_services(Arc::new(services)).await;
     mgr.set_active(DST).await.unwrap();
-    joins(&stores[1], BOB).await;
-    let bobs = seed_all(&stores[1], 1, 'b', true, true).await;
-    // Bob's coin is one the wallet would fund an action with.
-    exec(
-        &stores[1],
-        "UPDATE outputs SET provided_by = 'storage', spent_by = NULL, satoshis = 90000 \
-         WHERE user_id = 1",
-    )
-    .await;
-    unsigned(&stores[1], 1, "bob-unsigned").await;
     let before = rows_of(&stores[1], 1).await;
 
     let mut wrong = Vec::new();
@@ -420,9 +394,7 @@ async fn no_door_reads_or_writes_a_row_of_another_user_after_a_switch() {
                         answer.contains("aty") && !answer.contains("bty")
                     }
                     "findOutputBaskets" => answer.contains("abk") && !answer.contains("bbk"),
-                    "abortAction"
-                    | "updateTransactionStatusAfterBroadcast"
-                    | "updateTransactionStatusAfterPost" => answer.contains("not found"),
+                    "abortAction" => answer.contains("not found"),
                     "processAction" => answer.contains("txid mismatch"),
                     "createAction" => answer.contains("Insufficient funds"),
                     "relinquishCertificate" => answer.contains("must exist and be unique"),
@@ -451,7 +423,6 @@ async fn a_row_that_names_another_user_is_refused() {
     let mgr = manager(ALICE, &stores);
     mgr.make_available().await.unwrap();
     mgr.set_active(DST).await.unwrap();
-    joins(&stores[1], BOB).await;
     // Alice's number on A; the rows carry Bob's, Alice's own on B.
     let auth = AuthId::with_user_id(ALICE, 1);
     let one = refusal(&mgr.insert_certificate(&auth, certificate(2, "x")).await);
@@ -502,7 +473,6 @@ async fn a_refusal_quotes_the_words_of_the_callers_own_post_after_a_switch() {
         let (alice_id, bob_id) = (alice.public_key().to_hex(), bob.public_key().to_hex());
         let stores = crosswise(&alice_id, &bob_id).await;
         if !switched {
-            joins(&stores[1], &bob_id).await;
             for s in &stores {
                 for id in [1, 2] {
                     s.update_user_active_storage(id, DST).await.unwrap();
@@ -517,7 +487,6 @@ async fn a_refusal_quotes_the_words_of_the_callers_own_post_after_a_switch() {
             .unwrap();
         if switched {
             alices.storage().set_active(DST).await.unwrap();
-            joins(&stores[1], &bob_id).await;
         }
         assert_eq!(alices.storage().get_active_store().await.unwrap(), DST);
         let on_b = stores[1].as_ref().clone();

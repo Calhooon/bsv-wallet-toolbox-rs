@@ -100,7 +100,7 @@ impl StorageSqlx {
             ..Default::default()
         };
 
-        let reqs = self.find_proven_tx_reqs_internal(&args).await?;
+        let reqs = self.find_proven_tx_reqs(args).await?;
         let gate = self.max_acceptable_proof_height().await?;
         let new_block = {
             let mut conn = self.pool().acquire().await?;

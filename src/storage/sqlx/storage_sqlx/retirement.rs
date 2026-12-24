@@ -218,14 +218,7 @@ impl StorageSqlx {
         let transaction_id = ended[0];
         let walked: &[i64] = if rows.evidence { &ended } else { &[] };
         let (descendants_restored, descendants_kept) = self
-            .retire_poisoned_descendants_of(
-                None,
-                super::super::several::EndedOn::Evidence,
-                txid,
-                transaction_id,
-                walked,
-                now,
-            )
+            .retire_poisoned_descendants_of(None, txid, transaction_id, walked, now)
             .await?;
 
         Ok(RetireOutcome::Retired {
@@ -479,6 +472,7 @@ pub(super) async fn fail_rows_on(
         .bind(id)
         .execute(&mut *conn)
         .await?;
+        super::super::contested_change::record_ended_on(conn, *id, now).await?;
     }
     Ok(())
 }
@@ -526,5 +520,71 @@ impl StorageSqlx {
             return Ok(super::super::competitor_proof::WordAsk::default());
         }
         self.word_ask(&[txid.to_string()]).await
+    }
+
+    pub(super) async fn mark_transaction_rejected_impl(
+        &self,
+        txid: &str,
+        double_spend: bool,
+    ) -> Result<bool> {
+        let now = chrono::Utc::now();
+        let req_status = if double_spend {
+            "doubleSpend"
+        } else {
+            "invalid"
+        };
+
+        // A broadcaster's word ends the rows of the user whose post it
+        // answers (the outgoing rows), a received row only on evidence on
+        // record (`word_scope`).
+        // The word's ask, before the write (`word_scope`).
+        let ask = self.word_ask_for(txid).await?;
+        let mut tx = self.write_tx().await?;
+        // A transaction built on it is proven: the chain holds it, whatever
+        // a broadcaster answers, and its request goes on asking its proof.
+        if super::super::contested_change::shown_mined_txid_on(&mut tx, txid).await? {
+            super::super::contested_change::ask_for_proof_on(&mut tx, txid, now).await?;
+            super::commit(tx).await?;
+            tracing::warn!(
+                txid = %txid,
+                "a broadcaster refused it and a transaction built on it is proven: nothing ended"
+            );
+            return Ok(false);
+        }
+
+        // Terminal-fatal broadcaster verdict: stop re-broadcasting. Deeper
+        // reconciliation (input restoration with UTXO verification, change
+        // invalidation) remains with the existing review/cleanup machinery,
+        // which keys off these req statuses.
+        let req_result = sqlx::query(
+            "UPDATE proven_tx_reqs SET status = ?, updated_at = ? \
+             WHERE txid = ? AND status NOT IN ('completed', 'doubleSpend', 'invalid', 'failed')",
+        )
+        .bind(req_status)
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *tx)
+        .await?;
+        let ended = retired_rows_on(&mut tx, txid, Some(&ask), now).await?;
+        // Their outputs never fund anything again: change chained on a
+        // rejected transaction is how a wallet poisons itself (2026-09-02).
+        // The inputs and the descendants are released / retired by the
+        // reconcile sweep, which has the services for the per-input chain
+        // verification.
+        fail_rows_on(&mut tx, &ended, "", now).await?;
+        super::commit(tx).await?;
+
+        let updated = req_result.rows_affected() > 0 || !ended.is_empty();
+        if updated {
+            // No provider skips it again.
+            self.mark_broadcast_rejected_quiet(txid).await;
+            tracing::warn!(
+                txid = %txid,
+                double_spend = double_spend,
+                "marked rejected by broadcaster: proven_tx_req → {}, transaction → failed",
+                req_status
+            );
+        }
+        Ok(updated)
     }
 }

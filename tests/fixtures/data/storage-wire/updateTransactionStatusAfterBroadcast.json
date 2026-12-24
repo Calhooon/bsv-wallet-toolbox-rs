@@ -3,11 +3,6 @@
   "jsonrpc": "2.0",
   "method": "updateTransactionStatusAfterBroadcast",
   "params": [
-    {
-      "identityKey": "021111111111111111111111111111111111111111111111111111111111111111",
-      "isActive": true,
-      "userId": 7
-    },
     "2222222222222222222222222222222222222222222222222222222222222222",
     true
   ]

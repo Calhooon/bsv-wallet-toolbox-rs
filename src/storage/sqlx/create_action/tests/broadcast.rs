@@ -18,10 +18,6 @@ async fn test_the_broadcast_rebuild_has_a_network_fallback() {
     let storage = StorageSqlx::in_memory().await.unwrap();
     storage.migrate("test", "000000").await.unwrap();
     storage.make_available().await.unwrap();
-    // Beside another user the network's hold of it is recorded.
-    for user in ["a", "b"] {
-        storage.find_or_insert_user(&user.repeat(66)).await.unwrap();
-    }
 
     let compute_txid = |raw: &[u8]| -> String {
         let mut v = sha256d(raw).to_vec();
@@ -76,16 +72,6 @@ async fn test_the_broadcast_rebuild_has_a_network_fallback() {
         stored.is_some(),
         "Network-fetched tx should be stored locally in proven_tx_reqs"
     );
-    // Its request reads `unmined`, on the network's hold of it on record.
-    let named: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT r.status, b.provider, b.status FROM proven_tx_reqs r \
-         JOIN broadcast_seen b ON b.txid = r.txid WHERE r.txid = ?",
-    )
-    .bind(&missing_txid)
-    .fetch_all(&mut *conn)
-    .await
-    .unwrap();
-    assert_eq!(named, [("unmined".into(), "chain".into(), "seen".into())]);
 }
 
 // =========================================================================

@@ -1,10 +1,9 @@
-use super::super::several;
 use super::beef_graph::{
     describe_invalid_beef, merge_beef_linked, needed_by_roots, prune_beef_to_roots,
 };
-use super::beef_storage::{get_tx_with_proof, Whose};
+use super::beef_storage::get_tx_with_proof;
 use super::beef_verification::{read_once, ReadOnce};
-use super::beef_walk::beef_walk_for;
+use super::beef_walk::beef_bfs_walk;
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
@@ -31,7 +30,6 @@ use std::collections::HashSet;
 /// ancestor, `996-1000` for an input).
 async fn resolve_known_txid_only_entries(
     conn: &mut SqliteConnection,
-    user: Option<i64>,
     user_beef: Beef,
     roots: &[String],
 ) -> Result<(Beef, Vec<String>)> {
@@ -46,10 +44,7 @@ async fn resolve_known_txid_only_entries(
     // live across one.
     let (kept, from_storage) = split_txid_only_entries(&user_beef, roots)?;
     for txid in &from_storage {
-        if get_tx_with_proof(&mut *conn, Whose::answer(user), txid)
-            .await?
-            .is_none()
-        {
+        if get_tx_with_proof(&mut *conn, txid).await?.is_none() {
             return Err(Error::ValidationError(format!(
                 "inputBEEF: the txid-only entry {} is not known to this wallet: \
                  trustSelf 'known' vouches only for a transaction the wallet's \
@@ -115,7 +110,7 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
 /// 4. Finally trims known_txids to txid-only format to reduce BEEF size
 ///
 /// # Arguments
-/// * `user` - Whose BEEF it is: `createAction`'s caller
+/// * `storage` - The storage backend to query
 /// * `trackers` - the `AssemblyTrackers` the assembly's roots are read against
 /// * `extended_inputs` - User-provided inputs
 /// * `change_inputs` - Allocated change inputs from storage
@@ -140,7 +135,6 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn assemble_input_beef(
     conn: &mut SqliteConnection,
-    user: Option<i64>,
     writer: Option<&SqlitePool>,
     trackers: AssemblyTrackers<'_>,
     extended_inputs: &[ExtendedInput],
@@ -197,8 +191,7 @@ pub(super) async fn assemble_input_beef(
                         let roots: Vec<String> =
                             pending_txids.iter().map(|(t, _)| t.clone()).collect();
                         let (kept, from_storage) =
-                            resolve_known_txid_only_entries(&mut *conn, user, user_beef, &roots)
-                                .await?;
+                            resolve_known_txid_only_entries(&mut *conn, user_beef, &roots).await?;
                         user_beef = kept;
                         // The walk supplies each from storage; a root is
                         // already queued at depth 0.
@@ -237,9 +230,8 @@ pub(super) async fn assemble_input_beef(
 
     // Delegate the BFS ancestor walk to the shared core function. No
     // storage: the walk asks no provider and finds no tracker of its own.
-    beef_walk_for(
+    beef_bfs_walk(
         &mut *conn,
-        Whose::answer(user),
         writer,
         &mut beef,
         &mut pending_txids,
@@ -350,7 +342,6 @@ pub(super) async fn build_input_beef(
     let (inputs, beef) = (extended_inputs, user_input_beef);
     assemble_input_beef(
         conn,
-        None,
         writer,
         trackers,
         inputs,
@@ -409,8 +400,6 @@ async fn verify_roots(tracker: &dyn ChainTracker, roots: &[(u32, String)]) -> Re
 /// unproven caller transaction is there to judge; its era policy from the
 /// storage's `network`.
 pub(super) struct CallerWord<'a> {
-    /// The caller, whose own transactions were judged at their own doors.
-    pub(super) user_id: i64,
     pub(super) tracker: Option<&'a dyn ChainTracker>,
     pub(super) services: Option<std::sync::Arc<dyn crate::services::WalletServices>>,
     pub(super) network: &'a str,
@@ -454,14 +443,7 @@ fn judged_set(caller: &Beef, assembled: &Beef, held: &HashSet<String>) -> HashSe
 
 /// The txids of `txids` the store holds: a row in `transactions`,
 /// `proven_tx_reqs` or `proven_txs`, read on the pre-check's reader.
-async fn store_holds(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-    txids: &[String],
-) -> Result<HashSet<String>> {
-    if several::holds_several_users_on(&mut *conn).await? {
-        return several::judged_for(conn, user_id, txids).await;
-    }
+async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<HashSet<String>> {
     let mut held = HashSet::new();
     for txid in txids {
         let holds: bool = sqlx::query_scalar(
@@ -511,7 +493,7 @@ pub(super) async fn judge_caller_beef(
     if raw.is_empty() {
         return Ok(());
     }
-    let held = store_holds(conn, word.user_id, &raw).await?;
+    let held = store_holds(conn, &raw).await?;
     let judged = judged_set(&caller, &beef, &held);
     if judged.is_empty() {
         return Ok(());
@@ -584,7 +566,7 @@ async fn judge_read_caller_beef(
     if raw.is_empty() {
         return Ok(());
     }
-    let held: HashSet<Hash32> = store_holds(conn, word.user_id, &raw)
+    let held: HashSet<Hash32> = store_holds(conn, &raw)
         .await?
         .iter()
         .filter_map(|txid| caller_hash(txid))
@@ -611,7 +593,6 @@ fn caller_hash(txid: &str) -> Option<Hash32> {
 /// `None` when the coin's BEEF is complete.
 pub(super) async fn change_coin_gap(
     conn: &mut SqliteConnection,
-    user: Option<i64>,
     writer: Option<&SqlitePool>,
     tracker: Option<&dyn ChainTracker>,
     txid: &str,
@@ -619,9 +600,8 @@ pub(super) async fn change_coin_gap(
     let mut beef = Beef::new();
     let mut pending = vec![(txid.to_string(), 0)];
     let mut processed = HashSet::new();
-    match beef_walk_for(
+    match beef_bfs_walk(
         &mut *conn,
-        Whose::answer(user),
         writer,
         &mut beef,
         &mut pending,

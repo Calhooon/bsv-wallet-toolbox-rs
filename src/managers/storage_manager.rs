@@ -350,9 +350,7 @@ async fn drain_chunks(
     }
     // A chunk never creates its user on the writer: the manager makes the
     // writer's user before any chunk, as the reference's
-    // loadSyncRequest does with findOrInsertUser. A store whose one
-    // user is another wallet that has synced with it refuses it there
-    // (`Error::SharedStore`).
+    // loadSyncRequest does with findOrInsertUser.
     writer.find_or_insert_user(identity_key).await?;
 
     let mut offsets: Vec<SyncOffset> = ENTITY_NAMES
@@ -637,9 +635,7 @@ impl WalletStorageManager {
     ///
     /// # Returns
     ///
-    /// The settings from the active storage. A store whose one user
-    /// is another wallet that has synced with it refuses this one
-    /// (`Error::SharedStore`, naming it, nothing written there), and the call answers so.
+    /// The settings from the active storage.
     pub async fn make_available(&self) -> Result<TableSettings> {
         if let Some(settings) = self.opened_settings().await {
             return Ok(settings);
@@ -1091,8 +1087,6 @@ impl WalletStorageManager {
     /// When every row names the store added, `set_active` to it moves there.
     /// A call dropped or failed part way leaves the store out, or listed and
     /// not open: the next `make_available`, or `set_active` to it, opens it.
-    /// One whose one user is another wallet that has synced with it is left so
-    /// by its own refusal, `Error::SharedStore`, nothing written there.
     ///
     /// Stores are told apart by the object: an add of one already listed
     /// lists nothing, finishes what an earlier add left (opens it, gives it
@@ -1307,11 +1301,7 @@ impl WalletStorageManager {
             .collect()
     }
 
-    /// Updates all backup storages from the active storage. A backup that
-    /// holds other users takes no chunk: the backups after it are updated all
-    /// the same, then the call answers `Error::SharedStore`, naming the
-    /// earliest such backup. Any other error
-    /// ends the call where it happens.
+    /// Updates all backup storages from the active storage.
     pub async fn update_backups(&self) -> Result<String> {
         // Under the sync lock: a switch this call waited behind has moved the
         // backups.
@@ -1327,21 +1317,20 @@ impl WalletStorageManager {
         // A `set_active` from another task can run between two of these
         // syncs: each backup is synced only while it is still a backup, as
         // read under the sync lock.
-        let mut refused = Ok(());
         for backup in backups {
-            let synced = self.sync_to_writer_from_active(&auth.identity_key, backup.clone(), true);
-            match synced.await {
-                Err(e @ Error::SharedStore { .. }) => refused = refused.and(Err(e)),
-                Err(e) => return Err(e),
-                Ok(Some(sync_result)) => log.push_str(&sync_result.log),
-                Ok(None) => log.push_str(&format!(
+            match self
+                .sync_to_writer_from_active(&auth.identity_key, backup.clone(), true)
+                .await?
+            {
+                Some(sync_result) => log.push_str(&sync_result.log),
+                None => log.push_str(&format!(
                     "syncToWriter passes over {}: no longer a backup\n",
                     backup.storage_name()
                 )),
             }
         }
 
-        refused.map(|()| log)
+        Ok(log)
     }
 
     /// Synchronizes from the active storage to a writer storage.
@@ -1774,14 +1763,10 @@ impl WalletStorageReader for WalletStorageManager {
 
     async fn find_proven_tx_reqs(
         &self,
-        auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.run_as_reader(|active| async move {
-            let auth = &self.auth_on(&active, auth).await?;
-            active.find_proven_tx_reqs(auth, args).await
-        })
-        .await
+        self.run_as_reader(|active| async move { active.find_proven_tx_reqs(args).await })
+            .await
     }
 
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>> {
@@ -1926,6 +1911,14 @@ impl WalletStorageWriter for WalletStorageManager {
         .await
     }
 
+    async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
+        let txid_owned = txid.to_string();
+        self.run_as_writer(
+            |active| async move { active.mark_internalized_tx_failed(&txid_owned).await },
+        )
+        .await
+    }
+
     async fn insert_certificate(
         &self,
         auth: &AuthId,
@@ -1993,16 +1986,14 @@ impl WalletStorageWriter for WalletStorageManager {
 
     async fn update_transaction_status_after_broadcast(
         &self,
-        auth: &AuthId,
         txid: &str,
         outcome: &crate::storage::broadcast::BroadcastOutcome,
     ) -> Result<()> {
         let txid_owned = txid.to_string();
         let outcome_owned = outcome.clone();
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await?;
             active
-                .update_transaction_status_after_broadcast(auth, &txid_owned, &outcome_owned)
+                .update_transaction_status_after_broadcast(&txid_owned, &outcome_owned)
                 .await
         })
         .await
@@ -2010,7 +2001,6 @@ impl WalletStorageWriter for WalletStorageManager {
 
     async fn update_transaction_status_after_post(
         &self,
-        auth: &AuthId,
         txid: &str,
         outcome: &crate::storage::broadcast::BroadcastOutcome,
         words: &[crate::services::PostBeefResult],
@@ -2021,10 +2011,8 @@ impl WalletStorageWriter for WalletStorageManager {
         let words_owned = words.to_vec();
         let fault_owned = service_error.map(str::to_string);
         self.run_as_writer(|active| async move {
-            let auth = &self.auth_on(&active, auth).await?;
             active
                 .update_transaction_status_after_post(
-                    auth,
                     &txid_owned,
                     &outcome_owned,
                     &words_owned,
@@ -2255,14 +2243,6 @@ impl MonitorStorage for WalletStorageManager {
             .await
     }
 
-    async fn find_every_proven_tx_req(
-        &self,
-        args: FindProvenTxReqsArgs,
-    ) -> Result<Vec<TableProvenTxReq>> {
-        self.run_as_writer(|active| async move { active.find_every_proven_tx_req(args).await })
-            .await
-    }
-
     async fn find_proven_txs_by_block_hash(
         &self,
         block_hash: &str,
@@ -2408,6 +2388,14 @@ impl MonitorStorage for WalletStorageManager {
             active
                 .mark_transaction_seen_on_network_by(&txid, &provider)
                 .await
+        })
+        .await
+    }
+
+    async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
+        let txid = txid.to_string();
+        self.run_as_writer(|active| async move {
+            active.mark_transaction_rejected(&txid, double_spend).await
         })
         .await
     }

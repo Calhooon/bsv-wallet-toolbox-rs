@@ -209,15 +209,6 @@ fn failed_ancestor() {
 }
 
 #[test]
-fn shared_store() {
-    assert_refusal(
-        Error::SharedStore { store: "\"backup\" (22)".to_string() },
-        WalletRefusalClass::InvalidOperation,
-        "Shared store: \"backup\" (22) holds another user, so this wallet cannot sync into it: use a store of the wallet's own. A wallet already in it leaves by a sync out of it, then opens the copy alone, not beside it",
-    );
-}
-
-#[test]
 fn entity_not_found() {
     for entity in [
         "transaction",

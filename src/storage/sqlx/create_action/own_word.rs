@@ -10,7 +10,7 @@
 //! `verifyUnlockScripts.ts:316-321` skips it. The word is the one verifier's
 //! (`beef_verification::verify_own`), at the tip read before any writer.
 
-use super::beef_storage::{get_tx_with_proof, Whose};
+use super::beef_storage::get_tx_with_proof;
 use super::beef_verification::{header_fault, mining_tip, verify_own, SourceTx};
 use crate::error::{Error, Result};
 use crate::services::services::NO_HEADER_SERVICE;
@@ -71,12 +71,9 @@ fn beef_source(beef: &Beef, txid: &str) -> Option<SourceTx> {
 
 /// Judge `raw_tx`, the wallet's own newly signed transaction, under the
 /// node's word at `tip` (with none, the latest era) on `network`. Bytes
-/// that do not parse are left to processAction's own checks. A source its
-/// input BEEF does not carry is read from what `user_id` holds or is proven:
-/// the answer is the same whatever other users hold.
+/// that do not parse are left to processAction's own checks.
 pub(in crate::storage::sqlx) async fn judge_own_tx(
     conn: &mut SqliteConnection,
-    user_id: i64,
     input_beef: Option<&[u8]>,
     raw_tx: &[u8],
     OwnTip(tip): OwnTip,
@@ -106,7 +103,7 @@ pub(in crate::storage::sqlx) async fn judge_own_tx(
         (sources, stored)
     };
     for txid in stored {
-        match get_tx_with_proof(&mut *conn, Whose::Answer(user_id), &txid).await {
+        match get_tx_with_proof(&mut *conn, &txid).await {
             Ok(Some(found)) => {
                 let proven_height = match found.merkle_path {
                     Some(path) => Some(u64::from(MerklePath::from_binary(&path)?.block_height)),

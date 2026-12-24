@@ -20,20 +20,20 @@ use chrono::{DateTime, Utc};
 use super::retirement::fail_rows_on;
 use super::send_waiting::{append_req_history_note, history_object};
 use super::{
-    commit, parse_input_txids, rebuild_beef_for_post, Error, Result, StorageSqlx, TableProvenTxReq,
-    WalletServices,
+    commit, parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx,
+    TableProvenTxReq, WalletServices,
 };
 use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::services::cadence::{
     next_act, send_waiting_reask_minutes, NextAct, OfferPace, Standing, Whose,
 };
+use crate::storage::sqlx::contested_change::{ask_for_proof_on, shown_mined_txid_on};
 use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::process_action::{reconcile_tx_status_via_services, AliveCheck};
 use crate::storage::sqlx::recovery_records::{carried_whole, record_posted_on};
-use crate::storage::sqlx::several;
 
 /// The key of a request's history that holds its [`Offers`].
-pub(in crate::storage::sqlx) const OFFERS_KEY: &str = "offers";
+const OFFERS_KEY: &str = "offers";
 
 /// The `what` of the note a refused offer leaves, one a request: the newest
 /// replaces the one before.
@@ -368,6 +368,12 @@ impl StorageSqlx {
             tracing::warn!(txid = %txid, ?alive, marker = "received_hold_not_ended", "a received payment no broadcaster took is not ended: not every status source answered that it is absent, or a take of it is on record; asked again later");
             return Ok("sending");
         }
+        if shown_mined_txid_on(&mut tx, txid).await? {
+            // A transaction built on it is proven: the chain holds it.
+            ask_for_proof_on(&mut tx, txid, now).await?;
+            commit(tx).await?;
+            return Ok("sending");
+        }
         let offers = state.offers_nobody_took();
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT transaction_id FROM transactions \
@@ -376,7 +382,6 @@ impl StorageSqlx {
         .bind(txid)
         .fetch_all(&mut *tx)
         .await?;
-        let kept = several::kept_by_another_on(&mut tx, txid).await?;
         fail_rows_on(&mut tx, &ids, "AND spent_by IS NULL", now).await?;
         let history = append_req_history_note(
             &history,
@@ -395,9 +400,6 @@ impl StorageSqlx {
         .bind(txid)
         .execute(&mut *tx)
         .await?;
-        if kept {
-            several::keep_asking_on(&mut tx, txid, now).await?;
-        }
         commit(tx).await?;
         tracing::warn!(txid = %txid, offers, marker = "received_hold_ended", "a received payment no broadcaster took: its hold is over and it is no longer listed");
         Ok("failed")
@@ -414,7 +416,6 @@ impl StorageSqlx {
         .bind(txid)
         .fetch_optional(self.pool())
         .await?;
-        let raw = several::bytes_to_announce(self, txid, raw).await?;
         let Some((raw_tx,)) = raw else {
             return Err(Error::NotFound {
                 entity: "transaction bytes".to_string(),
@@ -424,7 +425,7 @@ impl StorageSqlx {
         let input_txids = parse_input_txids(&raw_tx)?;
         let mut beef = {
             let mut conn = self.pool().acquire().await?;
-            rebuild_beef_for_post(&mut conn, self.writer(), txid, &input_txids, self).await?
+            rebuild_beef_for_broadcast(&mut conn, self.writer(), &input_txids, Some(self)).await?
         };
         beef.merge_raw_tx(raw_tx, None)?;
         crate::proof_leaf::unlink_unprovable(&mut beef);

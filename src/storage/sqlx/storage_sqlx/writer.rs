@@ -88,6 +88,10 @@ impl WalletStorageWriter for StorageSqlx {
         super::internalize_action::internalize_action_internal(self, user_id, args).await
     }
 
+    async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
+        super::internalize_action::mark_internalized_tx_failed(self, txid).await
+    }
+
     async fn insert_certificate(
         &self,
         auth: &AuthId,
@@ -128,30 +132,26 @@ impl WalletStorageWriter for StorageSqlx {
 
     async fn update_transaction_status_after_broadcast(
         &self,
-        auth: &AuthId,
         txid: &str,
         outcome: &super::BroadcastOutcome,
     ) -> Result<()> {
         #[cfg(test)]
         self.busy_status_write()?;
 
-        let user_id = self.user_id_of(auth).await?;
         super::process_action::update_transaction_status_after_broadcast_internal(
-            self, user_id, txid, outcome,
+            self, txid, outcome,
         )
         .await
     }
 
     async fn update_transaction_status_after_post(
         &self,
-        auth: &AuthId,
         txid: &str,
         outcome: &super::BroadcastOutcome,
         words: &[crate::services::PostBeefResult],
         service_error: Option<&str>,
     ) -> Result<()> {
-        let user_id = self.user_id_of(auth).await?;
-        super::process_action::refuse_unheld(self, user_id, txid).await?;
+        super::process_action::refuse_unheld(self, txid).await?;
         // The note goes ahead of the statuses, as on the door's post path: a fault writing
         // it is logged and the statuses still move.
         let txids = [txid.to_string()];
@@ -166,7 +166,7 @@ impl WalletStorageWriter for StorageSqlx {
         // The statuses move with the take recorded in the same write, each
         // accepting instance's name (`update_transaction_status_after_post_words`).
         super::process_action::update_transaction_status_after_post_words(
-            self, user_id, txid, outcome, words,
+            self, txid, outcome, words,
         )
         .await
     }

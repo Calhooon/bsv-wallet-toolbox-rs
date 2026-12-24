@@ -225,15 +225,6 @@ async fn nothing_sent_is_said_and_nothing_is_recorded() {
 /// nothing is posted and no take is recorded.
 #[tokio::test]
 async fn a_payment_whose_proof_waits_is_counted_on_its_checked_root() {
-    proof_that_waits(false).await;
-}
-
-#[tokio::test]
-async fn beside_another_user_a_checked_proof_that_waits_is_the_take() {
-    proof_that_waits(true).await;
-}
-
-async fn proof_that_waits(another_user: bool) {
     let root = PrivateKey::random();
     let sender = PrivateKey::random().public_key();
     let key = common::derived_key(&root, &sender, PREFIX, "ZnVuZA==");
@@ -251,9 +242,6 @@ async fn proof_that_waits(another_user: bool) {
         .set_max_acceptable_proof_height(ProtocolEra::MAINNET_GENESIS_HEIGHT)
         .await
         .unwrap();
-    if another_user {
-        store.find_or_insert_user(&"02".repeat(33)).await.unwrap();
-    }
     let wallet = Wallet::new(Some(root), store, arcade_services(server.url()))
         .await
         .unwrap();
@@ -274,14 +262,5 @@ async fn proof_that_waits(another_user: bool) {
         .broadcast_records(None, std::slice::from_ref(&t))
         .await
         .unwrap();
-    let takes: Vec<_> = takes
-        .iter()
-        .map(|t| (t.provider.as_str(), t.status.as_str()))
-        .collect();
-    let recorded: &[_] = if another_user {
-        &[("chain", "mined")]
-    } else {
-        &[]
-    };
-    assert_eq!(takes, recorded, "another user: {another_user}");
+    assert!(takes.is_empty(), "{takes:?}");
 }

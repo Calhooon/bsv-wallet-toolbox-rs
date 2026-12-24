@@ -293,10 +293,8 @@ async fn the_review_writes_nothing_when_a_row_moved_while_the_tracker_answered()
 async fn a_synced_request_and_proof_row_complete_only_on_a_checked_root() {
     for mode in [REFUTE, CONFIRM] {
         let (f, _tracker, parts) = aborted(mode).await;
-        let identity: String = sqlx::query_scalar("SELECT identity_key FROM users")
-            .fetch_one(f.store.pool())
-            .await
-            .unwrap();
+        let identity = PrivateKey::random().public_key().to_hex();
+        f.store.find_or_insert_user(&identity).await.unwrap();
         let args = RequestSyncChunkArgs {
             from_storage_identity_key: "elsewhere".into(),
             to_storage_identity_key: "here".into(),

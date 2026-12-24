@@ -10,7 +10,6 @@ use bsv_rs::wallet::{
     InternalizeOutput, ListActionsArgs, ListCertificatesArgs, ListOutputsArgs, Outpoint,
     RelinquishCertificateArgs, RelinquishOutputArgs,
 };
-use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
 use bsv_wallet_toolbox_rs::storage::entities::{TableCertificate, TableCertificateField};
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{Error, Result, StorageSqlx};
@@ -38,7 +37,6 @@ enum Door {
     FindCertificates,
     FindOutputBaskets,
     FindOutputs,
-    FindProvenTxReqs,
     ListActions,
     ListCertificates,
     ListOutputs,
@@ -53,8 +51,6 @@ enum Door {
     InsertCertificateWithFields,
     RelinquishCertificate,
     RelinquishOutput,
-    AfterBroadcast,
-    AfterPost,
     ReviewStatus,
     PurgeData,
     FindOrInsertSyncState,
@@ -63,11 +59,10 @@ enum Door {
 
 use Door::*;
 
-const DOORS: [Door; 24] = [
+const DOORS: [Door; 21] = [
     FindCertificates,
     FindOutputBaskets,
     FindOutputs,
-    FindProvenTxReqs,
     ListActions,
     ListCertificates,
     ListOutputs,
@@ -82,8 +77,6 @@ const DOORS: [Door; 24] = [
     InsertCertificateWithFields,
     RelinquishCertificate,
     RelinquishOutput,
-    AfterBroadcast,
-    AfterPost,
     ReviewStatus,
     PurgeData,
     FindOrInsertSyncState,
@@ -218,10 +211,6 @@ impl Fixture {
                 .find_outputs(auth, FindOutputsArgs::default())
                 .await
                 .map(|rows| assert_eq!(rows.len(), 1)),
-            FindProvenTxReqs => s
-                .find_proven_tx_reqs(auth, FindProvenTxReqsArgs::default())
-                .await
-                .map(drop),
             ListActions => {
                 let args: ListActionsArgs = serde_json::from_str(r#"{"labels":[]}"#).unwrap();
                 s.list_actions(auth, args).await.map(drop)
@@ -336,24 +325,6 @@ impl Fixture {
                 )
                 .await
                 .map(|n| assert_eq!(n, 1)),
-            AfterBroadcast => {
-                s.update_transaction_status_after_broadcast(
-                    auth,
-                    &txid(),
-                    &BroadcastOutcome::Success,
-                )
-                .await
-            }
-            AfterPost => {
-                s.update_transaction_status_after_post(
-                    auth,
-                    &txid(),
-                    &BroadcastOutcome::Success,
-                    &[],
-                    None,
-                )
-                .await
-            }
             ReviewStatus => WalletStorageWriter::review_status(s, auth, Utc::now())
                 .await
                 .map(drop),
@@ -461,11 +432,6 @@ async fn the_pair_the_store_gave_is_answered_at_every_door() {
             ),
             ProcessAction | InternalizeAction => assert!(
                 matches!(&answer, Err(e) if !matches!(e, Error::AuthenticationRequired)),
-                "{door:?}: {answer:?}"
-            ),
-            // Bob's action has no txid yet: past the pair, not found.
-            AfterBroadcast | AfterPost => assert!(
-                matches!(answer, Err(Error::NotFound { .. })),
                 "{door:?}: {answer:?}"
             ),
             _ => assert!(answer.is_ok(), "{door:?}: {answer:?}"),

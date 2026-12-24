@@ -15,7 +15,7 @@ use super::checked_evidence_tests::take;
 use super::checked_mark_tests::spending;
 use super::competitor_proof::TakeApplied;
 use super::held_receipt_scope_tests::{
-    output, p_raw, review_invalid, row, seed, user, write_word, Cell, Writer, HEIGHT, PAYMENT,
+    output, p_raw, row, seed, user, write_word, Cell, Writer, HEIGHT, PAYMENT,
 };
 use super::reorg_tests::{single_leaf_bump, txid_of, COINBASE_TXID};
 use super::void_lineage_tests::{apply_rejected_naming, serving};
@@ -116,7 +116,10 @@ async fn a_second_spender_of_a_marked_outpoint_ends_on_the_evidence() {
     receipt(&c, &c.y, basket, q_row, (&q, 0, 333)).await;
     request(&c, &q_raw(), "unmined").await;
 
-    review_invalid(&c.s, &q).await;
+    MonitorStorage::mark_transaction_rejected(&c.s, &q, false)
+        .await
+        .unwrap();
+    MonitorStorage::review_status(&c.s).await.unwrap();
     assert_eq!(
         status_of(&c, q_row).await,
         "failed",

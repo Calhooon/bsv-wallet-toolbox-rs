@@ -38,13 +38,7 @@ impl OutputSync {
         let identity = "output-sync-user";
         let (user, _) = source.find_or_insert_user(identity).await.unwrap();
         // Force user and basket IDs to differ as well as transaction/output IDs.
-        for table in ["users", "output_baskets"] {
-            sqlx::query("INSERT INTO sqlite_sequence (name, seq) VALUES (?, 40)")
-                .bind(table)
-                .execute(target.writer())
-                .await
-                .unwrap();
-        }
+        target.find_or_insert_user("unrelated-user").await.unwrap();
         target.find_or_insert_user(identity).await.unwrap();
         let basket_id = sqlx::query_scalar(
             "SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = 'default'",

@@ -55,12 +55,9 @@ impl StorageSqlx {
         Ok(row.as_ref().map(user_of))
     }
 
-    /// Insert a new user; `Error::SharedStore` in a store whose one user has
-    /// synced with it.
+    /// Insert a new user.
     pub async fn insert_user(&self, identity_key: &str, active_storage: &str) -> Result<TableUser> {
         let now = Utc::now();
-        let mut tx = self.write_tx().await?;
-        super::super::several::refuse_a_second_user_on(&mut tx, self, identity_key).await?;
 
         let result = sqlx::query(
             r#"
@@ -72,9 +69,8 @@ impl StorageSqlx {
         .bind(active_storage)
         .bind(now)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *self.writer_conn().await?)
         .await?;
-        super::commit(tx).await?;
 
         let user_id = result.last_insert_rowid();
 
@@ -149,9 +145,6 @@ impl StorageSqlx {
         }
     }
 
-    /// The user's row, made if absent; `Error::SharedStore`, nothing written,
-    /// where that would be the second user of a store its one user has synced
-    /// with.
     pub(super) async fn find_or_insert_user_impl(
         &self,
         identity_key: &str,
@@ -168,7 +161,6 @@ impl StorageSqlx {
         let active_storage = self.get_settings().storage_identity_key;
         let now = Utc::now();
         let mut tx = self.write_tx().await?;
-        super::super::several::refuse_a_second_user_on(&mut tx, self, identity_key).await?;
         let inserted = sqlx::query(
             r#"
             INSERT INTO users (identity_key, active_storage, created_at, updated_at)

@@ -56,10 +56,9 @@ impl WalletStorageReader for Forwarding {
     }
     async fn find_proven_tx_reqs(
         &self,
-        auth: &AuthId,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>> {
-        self.inner.find_proven_tx_reqs(auth, args).await
+        self.inner.find_proven_tx_reqs(args).await
     }
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>> {
         self.inner.find_transactions(args).await
@@ -142,6 +141,9 @@ impl WalletStorageWriter for Forwarding {
             not_delayed_results: None,
         })
     }
+    async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
+        self.inner.mark_internalized_tx_failed(txid).await
+    }
     async fn insert_certificate(
         &self,
         auth: &AuthId,
@@ -178,12 +180,11 @@ impl WalletStorageWriter for Forwarding {
     }
     async fn update_transaction_status_after_broadcast(
         &self,
-        auth: &AuthId,
         txid: &str,
         outcome: &BroadcastOutcome,
     ) -> Result<()> {
         self.inner
-            .update_transaction_status_after_broadcast(auth, txid, outcome)
+            .update_transaction_status_after_broadcast(txid, outcome)
             .await
     }
     async fn review_status(
