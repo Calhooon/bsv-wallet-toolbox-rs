@@ -4,7 +4,7 @@ use super::{StorageClient, ValidCreateActionArgs};
 use crate::error::Error;
 use crate::storage::traits::*;
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::wallet::{CreateActionArgs, CreateActionOutput, Outpoint, ProtoWallet};
+use bsv_rs::wallet::{CreateActionArgs, CreateActionOutput, Outpoint, OutputInclude, ProtoWallet};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
@@ -532,5 +532,60 @@ fn the_flags_are_the_references_for_each_kind_of_action() {
         super::wire::request_params("createAction", &mut params);
         let [_, sent] = params;
         super::read_create_action_args(sent).unwrap();
+    }
+}
+
+/// The arguments of the recorded `listOutputs` request.
+fn list_request() -> Value {
+    let request = include_str!("../../../tests/fixtures/data/storage-wire/listOutputs.json");
+    serde_json::from_str::<Value>(request).unwrap()["params"][1].take()
+}
+
+fn list_refusal(request: Value) -> String {
+    match super::read_list_outputs_args(request) {
+        Err(Error::ValidationError(text)) => text,
+        other => panic!("not refused by name: {other:?}"),
+    }
+}
+
+#[test]
+fn a_list_request_is_read_as_the_reference_sends_it_and_no_other_way() {
+    for include in [
+        None,
+        Some(OutputInclude::LockingScripts),
+        Some(OutputInclude::EntireTransactions),
+    ] {
+        let mut asked = json!({"basket": "basket", "offset": -2});
+        if let Some(include) = include {
+            asked["include"] = json!(include);
+        }
+        let mut params = [json!({}), asked];
+        super::wire::request_params("listOutputs", &mut params);
+        let [_, sent] = params;
+        assert!(sent.get("include").is_none());
+        let scripts = include == Some(OutputInclude::LockingScripts);
+        let transactions = include == Some(OutputInclude::EntireTransactions);
+        assert_eq!(sent["includeLockingScripts"], scripts);
+        assert_eq!(sent["includeTransactions"], transactions);
+        let read = super::read_list_outputs_args(sent).unwrap();
+        assert_eq!(read.include, include);
+        assert_eq!((read.limit, read.offset), (Some(10), Some(-2)));
+    }
+
+    let mut old = list_request();
+    old["include"] = json!("entire transactions");
+    assert!(list_refusal(old).starts_with("The include parameter must be left out"));
+    let mut both = list_request();
+    both["includeLockingScripts"] = json!(true);
+    assert!(list_refusal(both).starts_with("The includeTransactions parameter must be false"));
+    let whole = list_request();
+    for field in whole.as_object().unwrap().keys().filter(|f| *f != "basket") {
+        let mut request = whole.clone();
+        request.as_object_mut().unwrap().remove(field);
+        let refusal = list_refusal(request);
+        assert!(
+            refusal.starts_with(&format!("The {field} parameter must be a")),
+            "{refusal}"
+        );
     }
 }

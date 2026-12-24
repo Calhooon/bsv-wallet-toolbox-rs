@@ -1,7 +1,7 @@
 //! Storage-only wire names. Local entities and embedded bsv-rs types keep
 //! their own serde contracts. See docs/STORAGE-WIRE.md at the repository root.
 
-use bsv_rs::wallet::{CreateActionArgs, Outpoint};
+use bsv_rs::wallet::{CreateActionArgs, ListOutputsArgs, Outpoint, OutputInclude};
 use serde::de::{Deserialize, DeserializeOwned};
 use serde_json::{json, Value};
 
@@ -171,6 +171,33 @@ fn create_action_to_wire(args: &mut Value) {
     }
 }
 
+/// The reference's `validateListOutputsArgs`: `include` becomes two flags, and
+/// every default is filled. The basket and the tags keep the caller's spelling.
+fn list_outputs_to_wire(args: &mut Value) {
+    let Some(args) = args.as_object_mut() else {
+        return;
+    };
+    let include = args.remove("include");
+    let asks = |what: OutputInclude| include.as_ref().is_some_and(|i| i == what.as_str());
+    let scripts = asks(OutputInclude::LockingScripts);
+    let transactions = asks(OutputInclude::EntireTransactions);
+    args.insert("includeLockingScripts".into(), scripts.into());
+    args.insert("includeTransactions".into(), transactions.into());
+    for (field, default) in [
+        ("tags", json!([])),
+        ("tagQueryMode", json!("any")),
+        ("includeCustomInstructions", json!(false)),
+        ("includeTags", json!(false)),
+        ("includeLabels", json!(false)),
+        ("limit", json!(10)),
+        ("offset", json!(0)),
+        ("seekPermission", json!(true)),
+        ("knownTxids", json!([])),
+    ] {
+        args.entry(field).or_insert(default);
+    }
+}
+
 pub(super) fn request_params(method: &str, params: &mut [Value]) {
     match method {
         "findCertificatesAuth"
@@ -181,6 +208,11 @@ pub(super) fn request_params(method: &str, params: &mut [Value]) {
         "createAction" => {
             if let Some(args) = params.get_mut(1) {
                 create_action_to_wire(args);
+            }
+        }
+        "listOutputs" => {
+            if let Some(args) = params.get_mut(1) {
+                list_outputs_to_wire(args);
             }
         }
         "insertCertificateAuth" => {
@@ -279,6 +311,7 @@ const ARRAY: (Is, &str) = (Value::is_array, "an array");
 const BOOLEAN: (Is, &str) = (Value::is_boolean, "a boolean");
 const INTEGER: (Is, &str) = (Value::is_i64, "an integer");
 const OBJECT: (Is, &str) = (Value::is_object, "an object");
+const TEXT: (Is, &str) = (Value::is_string, "a string");
 
 const fn field(name: &'static str, kind: (Is, &'static str)) -> (&'static str, Is, &'static str) {
     (name, kind.0, kind.1)
@@ -365,4 +398,54 @@ pub fn read_create_action_args(args: Value) -> Result<CreateActionArgs> {
         require_outpoint(Some(outpoint), &format!("options.noSendChange[{i}]"))?;
     }
     read("createAction", args)
+}
+
+/// Reads the arguments of a `listOutputs` request, `params[1]`, as a server
+/// over a store of this crate must: in the shape the reference's client sends.
+///
+/// The shape an earlier client of this crate sends (`include`) is refused with
+/// [`Error::ValidationError`] naming the field. Reading the reference's request
+/// as a [`ListOutputsArgs`] directly drops its two flags, and the answer then
+/// lacks the scripts or the transactions asked for. A store of this crate
+/// trims nothing by `knownTxids`: it answers every transaction whole.
+pub fn read_list_outputs_args(mut args: Value) -> Result<ListOutputsArgs> {
+    if args.get("include").is_some() {
+        return Err(refused(
+            "include",
+            "left out: includeLockingScripts and includeTransactions say it; a client before 0.14.0 sends it and must be upgraded",
+        ));
+    }
+    require(
+        &args,
+        "",
+        &[
+            field("includeLockingScripts", BOOLEAN),
+            field("includeTransactions", BOOLEAN),
+            field("knownTxids", ARRAY),
+            field("tags", ARRAY),
+            field("tagQueryMode", TEXT),
+            field("includeCustomInstructions", BOOLEAN),
+            field("includeTags", BOOLEAN),
+            field("includeLabels", BOOLEAN),
+            field("limit", INTEGER),
+            field("offset", INTEGER),
+            field("seekPermission", BOOLEAN),
+        ],
+    )?;
+    let asks = |flag: &str| args[flag] == true;
+    let include = match (asks("includeLockingScripts"), asks("includeTransactions")) {
+        (false, false) => None,
+        (true, false) => Some(OutputInclude::LockingScripts),
+        (false, true) => Some(OutputInclude::EntireTransactions),
+        (true, true) => {
+            return Err(refused(
+                "includeTransactions",
+                "false beside includeLockingScripts",
+            ))
+        }
+    };
+    if let Some(include) = include {
+        args["include"] = include.as_str().into();
+    }
+    read("listOutputs", args)
 }

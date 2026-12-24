@@ -4,8 +4,8 @@ This audits every literal `rpc_call` in `src/storage/client/storage_client.rs`
 against `ts-stack@edf6e03dad39bd7bc4fc6e73e64de3a2b6f805c9`. There are 41 call
 sites and 40 distinct method names. `insertCertificateAuth` has two callers.
 The request witnesses are `tests/fixtures/data/storage-wire/<method>.json`,
-plus `insertCertificateAuth_with_fields.json` and `createAction_defaults.json`
-(a call that leaves every option out), read by `tests/storage_wire.rs`.
+plus `insertCertificateAuth_with_fields.json`, and `createAction_defaults.json` and
+`listOutputs_defaults.json` (calls that leave the options out), read by `tests/storage_wire.rs`.
 They exercise the real client against loopback mockito without authentication,
 signing, payment, broadcasting, or explorer calls. A null mock response is only
 a terminator for request capture; it makes no claim about result compatibility.
@@ -50,7 +50,7 @@ share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
 Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
-differs and fixed 19; moves with bsv-rs #105 6; owner's word 8;
+differs and fixed 20; moves with bsv-rs #105 6; owner's word 7;
 reference-only 13; toolbox-only 20. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
@@ -63,10 +63,11 @@ is a reference-only capability, not a reason to convert the toolbox to base64.
 ## A server over a store of this crate
 
 This crate has no server; a host writes one over `StorageSqlx`. It reads
-`params[1]` of `createAction` with `storage::client::read_create_action_args`
-(feature `remote`), which takes the reference's shape and refuses the one an
+`params[1]` of `createAction` with `storage::client::read_create_action_args` and of
+`listOutputs` with `read_list_outputs_args` (feature `remote`). Each takes the reference's shape and refuses the one an
 earlier client of this crate sends, naming the field. Reading the request as
-bsv-rs's own type tells neither from the other, and a flag that contradicts its
+bsv-rs's own type does not refuse the older shape and drops the two `listOutputs`
+flags unread. A `createAction` flag that contradicts its
 option (`isNoSend`, `isDelayed`, `isSendWith`) is refused. `tests/storage_wire_coin_tests.rs`
 is such a server over a real store.
 
@@ -169,7 +170,7 @@ hold, or a validation/encoding decision beyond renaming this storage wire.
 | InternalizeResult | `accepted:F,isMerge:F,txid:H,satoshis:N,sendWithResults:[]?,notDelayedResults:[]?` | same I364-377 | same | same |
 | L1 | `labels:S[],labelQueryMode:S?,includeLabels:F?,includeInputs:F?,includeInputSourceLockingScripts:F?,includeInputUnlockingScripts:F?,includeOutputs:F?,includeOutputLockingScripts:F?,limit:N?,offset:N?,seekPermission:F?` | same names, defaults populated V1656-1670 | same | same |
 | L2 common | `basket:S,tags:S[]?,tagQueryMode:S?,includeCustomInstructions:F?,includeTags:F?,includeLabels:F?,limit:N?,offset:N?,seekPermission:F?` | same names V1589-1603 | same | same |
-| L2 include | `include:S?` | `includeLockingScripts:F,includeTransactions:F,knownTxids:H[]` V1640-1650 | those validated flags | owner's word; bsv-rs public args are not validated storage args |
+| L2 include | `includeLockingScripts:F,includeTransactions:F,knownTxids:H[]` (always `[]`), and every L2 common field with its default: `tags` `[]`, `tagQueryMode` `any`, `limit` 10, `offset` 0, `seekPermission` true, the rest false | same V1652-1669 | those validated flags | differs and fixed (#318); was `include:S?`, which the reference's server does not read, so scripts and transactions asked for did not come |
 | L3 | `certifiers:H[],types:B[],limit:N?,offset:N?,privileged:F?,privilegedReason:S?` | same names V1166-1180 | same | same |
 | L3 partial | absent | `partial:{type:B?,serialNumber:B?,certifier:H?,subject:H?,revocationOutpoint:S?,signature:H?}?` V1167-1174 | same | reference-only |
 | D6 | `relinquishCertificate.certificateType:B`; `listCertificates.certificates[].certificate:O` with `certificateType:B` | `type:B`; flat certificate entries | W936-940, W905-908 | moved with bsv-rs #105 at beta.2 |
@@ -317,7 +318,7 @@ embedded SDK types remain material interoperability limits. No public type,
 schema, pin, SQL implementation, or local storage fixture is changed.
 
 The captain should file separate findings for the owner groups: validated
-storage args (the listOutputs flags); proof-update request/result shape; sync deletion/proof/expiry metadata;
+storage names (the spelling of labels, baskets and tags); proof-update request/result shape; sync deletion/proof/expiry metadata;
 structured sync errors and logs; lifecycle and unsupported remote methods.
 The CLI uses a toolbox wallet against toolbox storage, so these wire renames
 are invisible unless it points at a reference server. Tell the bsv-rs captain

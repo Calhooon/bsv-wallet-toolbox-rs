@@ -363,6 +363,14 @@ wire!(list_outputs, "listOutputs", |c: StorageClient<
     )
     .await
 });
+wire!(
+    list_outputs_defaults,
+    "listOutputs_defaults",
+    |c: StorageClient<ProtoWallet>| async move {
+        let args = json!({"basket": "basket", "include": "locking scripts"});
+        c.list_outputs(&auth(), sample(args)).await
+    }
+);
 wire!(list_certificates, "listCertificates", |c: StorageClient<
     ProtoWallet,
 >| async move {
