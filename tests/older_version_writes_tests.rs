@@ -74,8 +74,10 @@ async fn bytes_an_older_sync_puts_in_place_are_told_by_their_request() {
         let store = left_as(include_str!("fixtures/data/older_version/pull.sql")).await;
         let mut statements = vec![
             // This line looked, and moved its marks, after the other store had
-            // signed it.
-            "UPDATE monitor_state SET updated_at = CURRENT_TIMESTAMP WHERE key = 'tx_inputs_whole'",
+            // signed it: by the store's own stamps, not this machine's clock.
+            "UPDATE monitor_state SET updated_at = \
+               (SELECT datetime(MAX(updated_at), '+1 day') FROM transactions) \
+             WHERE key = 'tx_inputs_whole'",
             "INSERT INTO monitor_state (key, value) VALUES ('tx_inputs_read_to:transactions', 2)",
         ];
         if !with_request {

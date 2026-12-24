@@ -69,41 +69,69 @@ async fn old_rows(s: &StorageSqlx, n: u32) -> Vec<i64> {
     write_as_before(s, user, &rows).await
 }
 
-/// Stopped after any batch, the opening after it goes on from there; whole,
-/// the next one writes nothing.
+/// Dates the store and its rows a day before now, by the store's own clock.
+/// One made in the second its marks are set is read from the start whatever
+/// they say, so a test of what they spare or miss is of an older store, or it
+/// tells of the machine's speed.
+async fn made_a_day_ago(s: &StorageSqlx) {
+    exec(
+        s,
+        "UPDATE settings SET created_at = datetime('now', '-1 day')",
+    )
+    .await;
+    exec(
+        s,
+        "UPDATE transactions SET updated_at = datetime('now', '-1 day')",
+    )
+    .await;
+}
+
+/// Stopped after any batch, the opening after it goes on from there: the index
+/// is what the stored bytes say, row for row, with no row noted. Whole, the
+/// next one writes nothing.
 #[tokio::test]
 async fn an_opening_that_is_stopped_is_gone_on_with() {
     let s = storage().await;
     let rows = 2 * BATCH + 7;
     let ids = old_rows(&s, rows as u32).await;
-    // From before this opening, by SQLite's clock or the crate's.
-    exec(
-        &s,
-        "UPDATE transactions SET updated_at = '2026-01-02 03:04:05'",
-    )
-    .await;
-    forget(&s).await;
+    made_a_day_ago(&s).await;
+    let txids: Vec<String> =
+        sqlx::query_scalar("SELECT txid FROM transactions ORDER BY transaction_id")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+    let coin = "ab".repeat(32);
     let (table, id) = HOLDERS[0];
-    for batches in 1..=2 {
-        let read = s.index_a_batch(table, id).await.unwrap();
-        let to = ids[(batches * BATCH - 1) as usize];
-        assert_eq!(read, Some((BATCH as u64, to)));
-        assert_eq!(indexed(&s).await, batches * BATCH);
-        assert_eq!(mark_of(&s, &mark(table)).await, Some(to));
-        assert_eq!(mark_of(&s, WHOLE).await, None, "not whole yet");
-    }
-    // What was read is not read again: its rows would come back.
-    sqlx::query("DELETE FROM tx_inputs WHERE source_vout < 5")
-        .execute(s.writer())
-        .await
-        .unwrap();
-    s.make_available().await.unwrap();
-    assert_eq!(indexed(&s).await, rows - 5);
-    assert_eq!(mark_of(&s, WHOLE).await, Some(1));
+    for taken in [0, 5] {
+        exec(&s, "DELETE FROM tx_inputs").await;
+        forget(&s).await;
+        for batches in 1..=2 {
+            let read = s.index_a_batch(table, id).await.unwrap();
+            let to = ids[(batches * BATCH - 1) as usize];
+            assert_eq!(read, Some((BATCH as u64, to)));
+            assert_eq!(indexed(&s).await, batches * BATCH);
+            assert_eq!(mark_of(&s, &mark(table)).await, Some(to));
+            assert_eq!(mark_of(&s, WHOLE).await, None, "not whole yet");
+        }
+        // What was read is not read again: the rows taken would come back.
+        sqlx::query("DELETE FROM tx_inputs WHERE source_vout < ?")
+            .bind(taken)
+            .execute(s.writer())
+            .await
+            .unwrap();
+        s.make_available().await.unwrap();
+        let held: Vec<(String, i64, String)> = (taken..rows)
+            .map(|at| (coin.clone(), at, txids[at as usize].clone()))
+            .collect();
+        let mut index = index_of(&s).await;
+        index.sort_unstable();
+        assert!(index == held, "{} of {}", index.len(), held.len());
+        assert_eq!(mark_of(&s, WHOLE).await, Some(1));
 
-    let before = changes(&s).await;
-    s.make_available().await.unwrap();
-    assert_eq!(changes(&s).await, before);
+        let before = changes(&s).await;
+        s.make_available().await.unwrap();
+        assert_eq!(changes(&s).await, before);
+    }
 }
 
 /// What this version wrote since is found indexed, and an opening writes
@@ -242,11 +270,7 @@ async fn what_an_earlier_version_writes_after_is_read_at_the_next_opening() {
     let ids = write_as_before(&s, user, &rows).await;
     let at = |n: usize| (coin.clone(), n as i64, txs[n].0.clone());
     let old = "2001-01-01T00:00:00+00:00";
-    sqlx::query("UPDATE transactions SET updated_at = ?")
-        .bind(old)
-        .execute(s.writer())
-        .await
-        .unwrap();
+    made_a_day_ago(&s).await;
     s.make_available().await.unwrap();
     assert_eq!(index_of(&s).await, [at(0)]);
 
@@ -302,8 +326,7 @@ async fn bytes_put_in_place_under_an_old_stamp_wait_for_the_index_read_again() {
     ];
     let ids = write_as_before(&s, user, &rows).await;
     coin_of(&s, user, ids[0], &made.0, 0).await;
-    // The store was not made in the second its marks are set.
-    exec(&s, "UPDATE settings SET created_at = '2001-01-01 00:00:00'").await;
+    made_a_day_ago(&s).await;
     s.make_available().await.unwrap();
     sqlx::query("UPDATE transactions SET raw_tx = ?, updated_at = ? WHERE transaction_id = ?")
         .bind(&x.1)
@@ -451,6 +474,7 @@ async fn whole_bytes_put_where_damaged_ones_were_are_read_at_the_next_opening() 
     .execute(s.writer())
     .await
     .unwrap();
+    made_a_day_ago(&s).await;
     s.make_available().await.unwrap();
     assert_eq!(coins(&s).await, [(true, None)]);
     let before = changes(&s).await;

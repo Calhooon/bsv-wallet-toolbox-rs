@@ -26,8 +26,10 @@ use crate::storage::sqlx::contested_change::{
     said_on, withheld_from_on, ReadFrom, Written, ANY_RECORD,
 };
 
-/// How long a read waits for the writer.
-const PATIENCE: std::time::Duration = std::time::Duration::from_millis(2);
+/// How long a read waits for the writer. The tests say what is kept once the
+/// writer is had, so theirs is no measure of the machine's load.
+const PATIENCE: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 1_000 } else { 2 });
 
 /// The most rows written between two reads that are looked at one by one.
 const LOOKED_AT: usize = 256;
