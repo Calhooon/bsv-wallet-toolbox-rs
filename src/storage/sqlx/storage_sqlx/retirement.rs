@@ -473,6 +473,7 @@ async fn fail_rows_on(
         .bind(id)
         .execute(&mut *conn)
         .await?;
+        super::super::contested_change::record_ended_on(conn, *id, now).await?;
     }
     Ok(())
 }
@@ -528,6 +529,19 @@ impl StorageSqlx {
         double_spend: bool,
     ) -> Result<bool> {
         let now = chrono::Utc::now();
+        // A transaction built on it is proven: the chain holds it, whatever
+        // a broadcaster answers, and its request goes on asking its proof.
+        let shown = {
+            let mut reader = self.pool().acquire().await?;
+            super::super::contested_change::shown_mined_txid_on(&mut reader, txid).await?
+        };
+        if shown {
+            tracing::warn!(
+                txid = %txid,
+                "a broadcaster refused it and a transaction built on it is proven: nothing ended"
+            );
+            return Ok(false);
+        }
         let req_status = if double_spend {
             "doubleSpend"
         } else {

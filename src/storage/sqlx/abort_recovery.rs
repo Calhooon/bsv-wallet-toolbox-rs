@@ -688,12 +688,6 @@ async fn remark_outpoint(
         let taken = spent_by.is_some_and(|existing| own != Some(existing));
         let skipped = own.is_some_and(|r| skip.contains(&r));
         let settled = !spendable && (spent_by.is_some() || own.is_none());
-        // Two transactions of the wallet spend it: while the other stands,
-        // this one's change is not offered (`contested_change`).
-        if let (true, Some(own)) = (taken, own) {
-            super::contested_change::record_contested_input(conn, own, row.get("output_id"), now)
-                .await?;
-        }
         if taken || skipped || settled {
             continue;
         }

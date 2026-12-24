@@ -62,6 +62,9 @@ async fn fail_invalid_word_rows_on(
         now,
     )
     .await?;
+    for id in &failed_ids {
+        super::super::contested_change::record_ended_on(conn, *id, now).await?;
+    }
     Ok(failed_ids)
 }
 
@@ -217,6 +220,10 @@ impl StorageSqlx {
         .execute(&mut *wtx)
         .await?
         .rows_affected();
+        if moved > 0 && new_status == "completed" {
+            super::super::contested_change::record_standing_on(&mut wtx, txid, chrono::Utc::now())
+                .await?;
+        }
         commit(wtx).await?;
         Ok((moved > 0).then(|| {
             if sending {

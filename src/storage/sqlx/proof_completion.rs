@@ -25,6 +25,10 @@
 //! - its own outputs that nothing spent spendable again (counted);
 //! - the cause on the request's history (`provenOverFailed`, the rows).
 //!
+//! Every completion, a `failed` row or none, then tells `contested_change`
+//! (`record_standing_on`): the change of whatever shares a coin with it is
+//! withheld, and what it is built on is shown to be in the chain.
+//!
 //! The inputs and the losers are read from the store's own copy of the
 //! transaction that hashes to the txid (`abort_recovery::
 //! held_transaction_on`); with no such copy the completion marks no input
@@ -101,6 +105,7 @@ pub(crate) async fn complete_on_proof(
     .execute(&mut *conn)
     .await?;
     if failed.is_empty() {
+        super::contested_change::record_standing_on(conn, txid, now).await?;
         return Ok(failed);
     }
     // The inputs and the losers are read from the store's own copy of the
@@ -117,6 +122,7 @@ pub(crate) async fn complete_on_proof(
     for transaction_id in &failed {
         super::abort_recovery::open_own_outputs(conn, *transaction_id, None, now).await?;
     }
+    super::contested_change::record_standing_on(conn, txid, now).await?;
     super::abort_recovery::note_request_on(
         conn,
         txid,

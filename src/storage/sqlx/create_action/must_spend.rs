@@ -7,7 +7,7 @@
 
 use super::allocation::{AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
 use crate::error::{Error, Result, StoreBusyReason};
-use crate::storage::sqlx::contested_change::UNCONTESTED_CHANGE_CLAUSE;
+use crate::storage::sqlx::contested_change::withheld_change_on;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::Row;
@@ -96,8 +96,7 @@ impl NamedCoin {
                    o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
                    o.spendable, o.spent_by, t.status AS tx_status,
                    COALESCE(o.purpose, '') AS purpose,
-                   COALESCE((o.change = 1 AND o.basket_id = ? {MANAGED_CHANGE_CLAUSE}), 0) AS managed,
-                   (1 {UNCONTESTED_CHANGE_CLAUSE}) AS uncontested
+                   COALESCE((o.change = 1 AND o.basket_id = ? {MANAGED_CHANGE_CLAUSE}), 0) AS managed
             FROM outputs o
             JOIN transactions t ON o.transaction_id = t.transaction_id
             WHERE o.output_id = ?
@@ -109,7 +108,7 @@ impl NamedCoin {
     /// wallet-managed change of the default basket, spent or reserved, a
     /// received coin whose transaction is not `completed` when the action
     /// does not name the rule, one whose transaction is neither
-    /// `completed` nor `unproven`, or contested change (the pick's own set).
+    /// `completed` nor `unproven`, or withheld change (the pick's own set).
     async fn read(&self, conn: &mut SqliteConnection) -> Result<AllocatedChangeInput> {
         let row = sqlx::query(sqlx::AssertSqlSafe(Self::sql()))
             .bind(self.basket_id)
@@ -150,11 +149,14 @@ impl NamedCoin {
                 format!("is not spendable: its transaction is {status}"),
             ));
         }
-        if !row.get::<bool, _>("uncontested") {
+        if withheld_change_on(conn, self.user_id)
+            .await?
+            .contains(&self.output_id)
+        {
             return Err(refusal(
                 index,
                 outpoint,
-                "is not spendable: another action of the wallet spends an input its transaction spends",
+                "is not spendable: another action of the wallet spends an input its transaction spends, or its transaction is built on one that ended",
             ));
         }
         let satoshis: i64 = row.get("satoshis");

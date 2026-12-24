@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::error::{Error, Result};
 use crate::storage::entities::*;
@@ -630,6 +630,10 @@ async fn apply_chunk(
         }
     }
 
+    // The transactions whose coins this chunk may have moved, for the last
+    // step ahead of the requests.
+    let mut moved = BTreeSet::new();
+
     // Process transactions
     if let Some(transactions) = &chunk.transactions {
         for tx in transactions {
@@ -647,6 +651,7 @@ async fn apply_chunk(
             }
             let tx = &tx;
             let upsert_result = upsert_transaction(&mut *conn, user_id, tx).await?;
+            moved.insert(upsert_result.local_id);
             remap(
                 transaction_id_map,
                 entity_names::TRANSACTION,
@@ -718,6 +723,7 @@ async fn apply_chunk(
                 local_spent_by,
             )
             .await?;
+            moved.extend(other_spenders_on(&mut *conn, upsert_result.local_id).await?);
             remap(
                 output_id_map,
                 entity_names::OUTPUT,
@@ -820,6 +826,10 @@ async fn apply_chunk(
         }
     }
 
+    if !moved.is_empty() || chunk.outputs.as_ref().is_some_and(|o| !o.is_empty()) {
+        record_moved(&mut *conn, user_id, &moved).await?;
+    }
+
     // Process proven tx reqs last: `notify` names transactions by id.
     if let Some(reqs) = &chunk.proven_tx_reqs {
         for req in reqs {
@@ -849,6 +859,52 @@ async fn apply_chunk(
     }
 
     Ok(result)
+}
+
+/// The transactions that stand and spend the coin `output_id` beside the one
+/// its row names, as the records of inputs have them (`tx_inputs`, written
+/// with the bytes): a transaction comes in a chunk ahead of the coins it
+/// spends, so one brought `completed` is looked for again from its coin.
+async fn other_spenders_on(conn: &mut SqliteConnection, output_id: i64) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT t.transaction_id FROM outputs o \
+         JOIN tx_inputs i ON i.source_txid = lower(o.txid) AND i.source_vout = o.vout \
+         JOIN transactions t ON t.txid = i.txid AND t.user_id = o.user_id \
+         WHERE o.output_id = ? AND t.transaction_id IS NOT o.spent_by AND t.status <> 'failed'",
+    )
+    .bind(output_id)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// What a chunk's rows do to the change offered (`contested_change`), read
+/// once its transactions and its outputs are written: each transaction it
+/// brought or whose coin it brought that ended or stands, and each one in
+/// flight here, whose coins its outputs may have given to another.
+async fn record_moved(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    moved: &BTreeSet<i64>,
+) -> Result<()> {
+    let rows: Vec<(i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT transaction_id, txid, status FROM transactions WHERE user_id = ?1 \
+         AND (transaction_id IN (SELECT value FROM json_each(?2)) \
+              OR status IN ('sending', 'unproven', 'nosend', 'unprocessed', 'nonfinal', 'unfail')) \
+         ORDER BY transaction_id",
+    )
+    .bind(user_id)
+    .bind(serde_json::to_string(moved)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let now = Utc::now();
+    for (id, txid, status) in rows {
+        if status == "failed" {
+            super::contested_change::record_ended_on(conn, id, now).await?;
+        } else if let Some(txid) = txid.filter(|t| !t.is_empty()) {
+            super::contested_change::record_standing_on(conn, &txid, now).await?;
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -2150,7 +2206,7 @@ async fn upsert_output(
     // `partial: { userId, transactionId, vout }`).
     let existing = sqlx::query(
         r#"
-        SELECT output_id, updated_at FROM outputs
+        SELECT output_id, spent_by, updated_at FROM outputs
         WHERE user_id = ? AND transaction_id = ? AND vout = ?
         "#,
     )
@@ -2198,6 +2254,15 @@ async fn upsert_output(
             .bind(local_id)
             .execute(&mut *conn)
             .await?;
+            // The spender the row named is not named any more, and spends
+            // the coin still.
+            let named: Option<i64> = row.get("spent_by");
+            if let (Some(named), Some(_)) =
+                (named.filter(|_| named != local_spent_by), local_spent_by)
+            {
+                super::contested_change::record_displaced_on(conn, named, local_id, Utc::now())
+                    .await?;
+            }
         }
 
         Ok(UpsertResult {

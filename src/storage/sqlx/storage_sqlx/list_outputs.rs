@@ -2,6 +2,7 @@ use super::{
     beef_bfs_walk, prune_beef_to_roots, AuthId, Beef, HashSet, ListOutputsArgs, ListOutputsResult,
     Paged, Result, Row, StorageSqlx,
 };
+use crate::storage::sqlx::contested_change::ANY_RECORD;
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
@@ -48,21 +49,24 @@ impl StorageSqlx {
         let include_locking_scripts = args.include == Some(OutputInclude::LockingScripts);
         let include_transactions = args.include == Some(OutputInclude::EntireTransactions);
 
-        // Find the basket ID
+        // Find the basket ID, and in the same read whether any change may be
+        // withheld (`contested_change`): a wallet with none pays no query.
+        let mut may_withhold = true;
         let basket_id: Option<i64> = if !args.basket.is_empty() {
-            let basket_row = sqlx::query(
-                r#"
-                SELECT basket_id FROM output_baskets
-                WHERE user_id = ? AND name = ? AND is_deleted = 0
-                "#,
-            )
+            let basket_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT basket_id, {ANY_RECORD} AS may_withhold FROM output_baskets \
+                 WHERE user_id = ? AND name = ? AND is_deleted = 0"
+            )))
             .bind(user_id)
             .bind(&args.basket)
             .fetch_optional(&self.reader)
             .await?;
 
             match basket_row {
-                Some(row) => Some(row.get("basket_id")),
+                Some(row) => {
+                    may_withhold = row.get("may_withhold");
+                    Some(row.get("basket_id"))
+                }
                 None => {
                     // Basket doesn't exist, return empty result
                     return Ok(ListOutputsResult {
@@ -127,12 +131,15 @@ impl StorageSqlx {
         // payment or a basket insertion, is not listed and not counted. The
         // wallet's own `sending` action (`is_outgoing = 1`) is listed with
         // every output it carries, a payment merged into it among them. The
-        // change of an action whose input another action holds is not listed
-        // either (`contested_change`).
+        // change withheld now (`contested_change`) is not listed either.
+        let not_withheld = if may_withhold {
+            self.withheld_change_clause(user_id).await?
+        } else {
+            String::new()
+        };
         let listed = format!(
             "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
-             AND NOT (t.status = 'sending' AND t.is_outgoing = 0) {}",
-            crate::storage::sqlx::contested_change::UNCONTESTED_CHANGE_CLAUSE
+             AND NOT (t.status = 'sending' AND t.is_outgoing = 0) {not_withheld}"
         );
 
         // Build the main query

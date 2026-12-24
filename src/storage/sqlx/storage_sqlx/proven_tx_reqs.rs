@@ -226,7 +226,7 @@ impl StorageSqlx {
                 {
                     continue;
                 }
-                out.linked_from_proven_txs += sqlx::query(
+                let linked = sqlx::query(
                     r#"
                     UPDATE transactions
                     SET proven_tx_id = ?, status = 'completed', updated_at = ?
@@ -242,6 +242,11 @@ impl StorageSqlx {
                 .execute(&mut *wtx)
                 .await?
                 .rows_affected();
+                out.linked_from_proven_txs += linked;
+                if linked > 0 {
+                    crate::storage::sqlx::contested_change::record_standing_on(&mut wtx, txid, now)
+                        .await?;
+                }
                 // Retire the proof-eligible req (if any) with the same link so
                 // the next triage does not re-fetch a proof we already hold.
                 sqlx::query(

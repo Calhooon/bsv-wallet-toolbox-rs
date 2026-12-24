@@ -697,6 +697,7 @@ pub async fn internalize_action_internal(
     }
 
     recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
+    super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
     // The door's post, the BEEF as it came, follows the commit, where there
     // are services to post with.
     if door_posts && storage.get_services().is_ok() {
@@ -1650,13 +1651,20 @@ async fn record_door_take(
 /// this via the storage trait (txid only) cannot restore inputs.
 pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> Result<()> {
     let now = Utc::now();
+    let mut tx = storage.write_tx().await?;
 
     // 1. Mark transaction as failed
-    sqlx::query("UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ?")
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *storage.writer_conn().await?)
-        .await?;
+    let ended: Vec<i64> = sqlx::query_scalar(
+        "UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ? \
+         RETURNING transaction_id",
+    )
+    .bind(now)
+    .bind(txid)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in ended {
+        super::contested_change::record_ended_on(&mut tx, id, now).await?;
+    }
 
     // 2. Mark created outputs as unspendable
     // Use a subquery to find the transaction_id, then update outputs for that tx.
@@ -1668,15 +1676,16 @@ pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> R
     )
     .bind(now)
     .bind(txid)
-    .execute(&mut *storage.writer_conn().await?)
+    .execute(&mut *tx)
     .await?;
 
     // 3. Mark proven_tx_req as invalid
     sqlx::query("UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE txid = ?")
         .bind(now)
         .bind(txid)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *tx)
         .await?;
+    super::storage_sqlx::commit(tx).await?;
 
     tracing::info!(
         txid = %txid,

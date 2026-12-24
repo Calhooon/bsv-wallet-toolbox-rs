@@ -5,7 +5,7 @@ use super::outputs::validate_and_extend_outputs;
 use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
-use crate::storage::sqlx::contested_change::UNCONTESTED_CHANGE_CLAUSE;
+use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on};
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -64,6 +64,7 @@ pub(super) async fn count_change_inputs_under_rule(
     basket_id: i64,
     allow_received: bool,
 ) -> Result<usize> {
+    let not_withheld = leaving_out(&withheld_change_on(conn, user_id).await?);
     let sql = format!(
         r#"
         SELECT COUNT(*) as count
@@ -76,7 +77,7 @@ pub(super) async fn count_change_inputs_under_rule(
           AND t.status IN ('completed', 'unproven')
           {MANAGED_CHANGE_CLAUSE}
           {RECEIVED_COIN_CLAUSE}
-          {UNCONTESTED_CHANGE_CLAUSE}
+          {not_withheld}
         "#
     );
 
@@ -335,6 +336,7 @@ pub(super) async fn allocate_change_input_by(
     // between the query and the reservation is passed over and the query
     // asked again (each pass over adds the coin to the unavailable set, so
     // the loop ends within the number of coins).
+    let not_withheld = leaving_out(&withheld_change_on(conn, user_id).await?);
     let row = loop {
         let (pick_clause, pick_ids): (String, Vec<i64>) = match pick {
             #[cfg(any(test, feature = "bench-support"))]
@@ -388,7 +390,7 @@ pub(super) async fn allocate_change_input_by(
               AND t.status IN ('completed', 'unproven')
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
-              {UNCONTESTED_CHANGE_CLAUSE}
+              {not_withheld}
               {pick_clause}
             ORDER BY
                 CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,

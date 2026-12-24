@@ -528,6 +528,9 @@ pub(crate) async fn apply_take_on(
     for (provider, word) in takers {
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
     }
+    if !failed.is_empty() || rows == TakeRows::LiftFailed {
+        super::contested_change::record_standing_on(conn, txid, now).await?;
+    }
     Ok(TakeApplied::Applied)
 }
 

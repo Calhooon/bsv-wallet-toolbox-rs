@@ -32,7 +32,7 @@
 //! that stands (any status but `failed`), is not released: it is spent by
 //! that one (`stored_spenders::close_if_spent_here`, the same rule at every
 //! release and every opening of a transaction's own outputs).
-//! A proven descendant refuses the abort too. The monitor still uses
+//! A proven descendant refuses the abort too (`contested_change::shown_mined_on`). The monitor still uses
 //! `chain_evidence_for`; that check is not the abort rule.
 
 use crate::error::{Error, Result};
@@ -350,7 +350,12 @@ async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<O
     if let Some(word) = proof_accepting_word(conn, txid).await? {
         return Ok(Some(word));
     }
-    tracker_accepting_word(conn, txid).await
+    if let Some(word) = tracker_accepting_word(conn, txid).await? {
+        return Ok(Some(word));
+    }
+    // A transaction built on it is proven: the chain holds it.
+    let shown = super::contested_change::shown_mined_txid_on(conn, txid).await?;
+    Ok(shown.then(|| "a transaction built on it is proven".to_string()))
 }
 
 /// The transaction's own status past the post, or a stored proof link.
@@ -766,8 +771,7 @@ async fn update_transaction_status_to_failed(
     .bind(transaction_id)
     .execute(&mut *conn)
     .await?;
-
-    Ok(())
+    super::contested_change::record_ended_on(conn, transaction_id, now).await
 }
 
 // =============================================================================

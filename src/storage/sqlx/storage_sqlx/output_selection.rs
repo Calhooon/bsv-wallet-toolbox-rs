@@ -1,5 +1,5 @@
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
-use crate::storage::sqlx::contested_change::UNCONTESTED_CHANGE_CLAUSE;
+use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on};
 use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE};
 
 /// The received rule (R1 (d)) the public allocator binds: off. Its signature
@@ -9,6 +9,13 @@ use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_C
 const ALLOW_RECEIVED: bool = false;
 
 impl StorageSqlx {
+    /// The condition that leaves out the change of `user_id` withheld now
+    /// (`contested_change`), over `outputs o`; empty where none is.
+    pub(super) async fn withheld_change_clause(&self, user_id: i64) -> Result<String> {
+        let mut conn = self.pool().acquire().await?;
+        Ok(leaving_out(&withheld_change_on(&mut conn, user_id).await?))
+    }
+
     /// Find a spendable change output suitable for use as input.
     ///
     /// Looks for wallet-managed change in the specified basket: spendable,
@@ -47,6 +54,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
+        let not_withheld = self.withheld_change_clause(user_id).await?;
         let base_query = format!(
             r#"
             SELECT o.output_id, o.satoshis, o.vout, o.txid, o.locking_script
@@ -61,7 +69,7 @@ impl StorageSqlx {
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
-              {UNCONTESTED_CHANGE_CLAUSE}
+              {not_withheld}
             ORDER BY
               CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
               CASE WHEN o.satoshis >= ? THEN o.satoshis ELSE -o.satoshis END
@@ -167,6 +175,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
+        let not_withheld = self.withheld_change_clause(user_id).await?;
         let count: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*)
@@ -180,7 +189,7 @@ impl StorageSqlx {
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
-              {UNCONTESTED_CHANGE_CLAUSE}
+              {not_withheld}
             "#
         )))
         .bind(user_id)
