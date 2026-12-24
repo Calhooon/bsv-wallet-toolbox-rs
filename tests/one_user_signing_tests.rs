@@ -1,17 +1,35 @@
-//! A store of one user, and the doors a signed transaction goes through:
-//! `createAction` that signs, `createAction` then `signAction`,
-//! `internalizeAction` of the wallet's own transaction, a host's word after a
-//! post, and a payment named in `sendWith`. Each is driven where a proof
-//! request ALREADY STANDS for the txid, in every word and with every shape of
-//! stored bytes, under every option, and all that the call leaves is held to
-//! what `tests/fixtures/data/one_user_signing.json` keeps: the answer or the
-//! error, every row, the records of a post, and each post with what it
-//! carried.
+//! A store of one user, held to what the version before the users of a txid
+//! shared one request (`94cc7eb5`) answers.
 //!
-//! The kept answers were taken from the version before the users of a txid
-//! shared one request (`94cc7eb5`), and a store of one user answers them
-//! still. `UPDATE_ONE_USER_SIGNING=<file>` writes the answers of the version
-//! under test to that file: a change meant to move one is read there first.
+//! THE DOORS a signed transaction goes through: `createAction` that signs,
+//! `createAction` then `signAction`, `internalizeAction` of the wallet's own
+//! transaction, a host's word after a post, and a payment named in
+//! `sendWith`. Each is driven where a proof request ALREADY STANDS for the
+//! txid, in every word and with every shape of stored bytes, under every
+//! option. What follows them, and what meets a state, is in
+//! `one_user/histories.rs`.
+//!
+//! Of each act the test holds the answer or the error, the requests, every
+//! row of every table that it made, changed or removed (those with no rowid
+//! too), the calls made to the services by kind, and each post with what it
+//! carried. Left out: the columns named `*_at`, all times, and the times
+//! within a history (each reads `<time>`).
+//!
+//! THE KEPT ANSWERS, `tests/fixtures/data/one_user_*.json`, are that
+//! version's. Where this one must differ, its own answer is kept beside them
+//! (`*_named.json`), and the cell is of a row [`NAMED`] gives the reason of:
+//!
+//! - an abort ends the request whatever word it read, and the pass that ages
+//!   out old actions leaves one waiting to be sent (#975);
+//! - a host's word for a txid the caller has no transaction of is refused.
+//!
+//! A refusal of an abort or a signing is typed for the host; its text, which
+//! is held here, is as it was.
+//!
+//! `UPDATE_ONE_USER=<folder>` writes the answers of the version under test
+//! there, and those that differ from the kept ones: a change meant to move one
+//! is read there first. The two whole sweeps past the doors are ignored tests
+//! with a sample beside each; `ONE_USER_PART=<i>/<n>` runs a part of one.
 //!
 //! The rows no public call can make (a request in a chosen word with chosen
 //! bytes) are written by SQL: every cell but those of the word `none` at the
@@ -21,22 +39,25 @@
 
 #[path = "common/internalize_payment.rs"]
 mod common;
+#[path = "one_user/histories.rs"]
+mod histories;
 #[path = "common/sendwith_seed.rs"]
 mod seed;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::transaction::{Beef, ChainTracker};
+use bsv_rs::transaction::beef_stream::ChainTip;
+use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath};
 use bsv_rs::wallet::{
     BasketInsertion, CreateActionArgs, CreateActionOptions, CreateActionOutput,
     InternalizeActionArgs, InternalizeOutput, SignActionArgs, SignActionOptions, WalletInterface,
 };
-use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
+use bsv_wallet_toolbox_rs::services::mock::{error_post_beef_result, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{
     BlockHeader, BroadcastStatus, FiatCurrency, GetBeefResult, GetMerklePathResult, GetRawTxResult,
     GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult, UtxoVerdict,
@@ -82,12 +103,79 @@ const OPTIONS: [&str; 6] = [
 /// Each post: the txids asked, and the BEEF.
 type Posts = Arc<Mutex<Vec<(Vec<String>, Vec<u8>)>>>;
 
-/// A broadcaster that takes every post and keeps it; a status source that
-/// holds every transaction, or none.
+/// What the services answer, set between the acts of a cell.
+#[derive(Clone, Copy)]
+struct Says {
+    post: Post,
+    /// A status source holds every transaction, or none does.
+    holds: bool,
+    /// A proof is found of every transaction, or of none.
+    proof: bool,
+    /// The headers hold the root of a proof at [`MINED_AT`].
+    root: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Post {
+    Taken,
+    Down,
+    Refused,
+}
+
+/// The height of every proof a cell adds, and the tip above it.
+const MINED_AT: u32 = 850_000;
+const TIP: u32 = 900_000;
+
+/// The headers: every root stands but, while refuted, those at [`MINED_AT`].
+struct Headers {
+    says: Arc<Mutex<Says>>,
+    tip: MockWalletServices,
+}
+
+impl Headers {
+    fn new(says: &Arc<Mutex<Says>>) -> Self {
+        Self {
+            says: says.clone(),
+            tip: MockWalletServices::builder().height(TIP).build(),
+        }
+    }
+}
+
+#[async_trait]
+impl ChainTracker for Headers {
+    async fn is_valid_root_for_height(
+        &self,
+        _root: &str,
+        height: u32,
+    ) -> std::result::Result<bool, ChainTrackerError> {
+        Ok(height != MINED_AT || self.says.lock().unwrap().root)
+    }
+    async fn current_height(&self) -> std::result::Result<u32, ChainTrackerError> {
+        Ok(TIP)
+    }
+    async fn mining_tip(&self) -> std::result::Result<Option<ChainTip>, ChainTrackerError> {
+        let tracker = self.tip.get_chain_tracker().await.unwrap();
+        tracker.mining_tip().await
+    }
+}
+
+/// A broadcaster that keeps every post, a status source and a proof source;
+/// every call is counted.
 struct Net {
     inner: MockWalletServices,
-    holds: bool,
+    headers: Headers,
+    says: Arc<Mutex<Says>>,
     posts: Posts,
+    calls: Calls,
+}
+
+type Calls = Arc<Mutex<BTreeMap<&'static str, usize>>>;
+
+impl Net {
+    fn asked(&self, call: &'static str) -> Says {
+        *self.calls.lock().unwrap().entry(call).or_default() += 1;
+        *self.says.lock().unwrap()
+    }
 }
 
 #[async_trait]
@@ -95,14 +183,19 @@ impl WalletServices for Net {
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
         let post = (txids.to_vec(), beef.to_vec());
         self.posts.lock().unwrap().push(post);
-        self.inner.post_beef(beef, txids).await
+        match self.asked("post").post {
+            Post::Taken => self.inner.post_beef(beef, txids).await,
+            Post::Down => Ok(vec![error_post_beef_result("down", "503 unavailable")]),
+            Post::Refused => Ok(txids.iter().map(|txid| refusal(txid)).collect()),
+        }
     }
     async fn get_status_for_txids(
         &self,
         txids: &[String],
         _use_next: bool,
     ) -> Result<GetStatusForTxidsResult> {
-        let status = if self.holds { "known" } else { "unknown" };
+        let holds = self.asked("status").holds;
+        let status = if holds { "known" } else { "unknown" };
         let detail = |txid: &String| TxStatusDetail {
             txid: txid.clone(),
             status: status.to_string(),
@@ -116,25 +209,45 @@ impl WalletServices for Net {
         })
     }
     async fn get_broadcaster_statuses(&self, txid: &str) -> Vec<(String, BroadcastStatus)> {
+        self.asked("broadcaster statuses");
         self.inner.get_broadcaster_statuses(txid).await
     }
     async fn get_chain_tracker(&self) -> Result<&dyn ChainTracker> {
-        self.inner.get_chain_tracker().await
+        Ok(&self.headers)
     }
     async fn get_height(&self) -> Result<u32> {
         self.inner.get_height().await
     }
     async fn get_header_for_height(&self, height: u32) -> Result<Vec<u8>> {
+        self.asked("header");
         self.inner.get_header_for_height(height).await
     }
     async fn hash_to_header(&self, hash: &str) -> Result<BlockHeader> {
+        self.asked("header of a hash");
         self.inner.hash_to_header(hash).await
     }
     async fn get_raw_tx(&self, txid: &str, use_next: bool) -> Result<GetRawTxResult> {
+        self.asked("bytes");
         self.inner.get_raw_tx(txid, use_next).await
     }
-    async fn get_merkle_path(&self, txid: &str, use_next: bool) -> Result<GetMerklePathResult> {
-        self.inner.get_merkle_path(txid, use_next).await
+    async fn get_merkle_path(&self, txid: &str, _use_next: bool) -> Result<GetMerklePathResult> {
+        let found = self.asked("proof").proof;
+        Ok(GetMerklePathResult {
+            name: Some("a-source".to_string()),
+            merkle_path: found.then(|| hex::encode(mined(txid).to_binary().unwrap())),
+            header: found.then(|| BlockHeader {
+                version: 1,
+                previous_hash: "00".repeat(32),
+                merkle_root: txid.to_string(),
+                time: 1_700_000_000,
+                bits: 0,
+                nonce: 0,
+                hash: "ab".repeat(32),
+                height: MINED_AT,
+            }),
+            error: None,
+            notes: vec![],
+        })
     }
     async fn get_utxo_status(
         &self,
@@ -143,6 +256,7 @@ impl WalletServices for Net {
         outpoint: Option<&str>,
         use_next: bool,
     ) -> Result<GetUtxoStatusResult> {
+        self.asked("coin status");
         self.inner
             .get_utxo_status(output, format, outpoint, use_next)
             .await
@@ -161,6 +275,7 @@ impl WalletServices for Net {
         self.inner.hash_output_script(script)
     }
     async fn is_utxo(&self, txid: &str, vout: u32, lock: &[u8]) -> UtxoVerdict {
+        self.asked("coin");
         self.inner.is_utxo(txid, vout, lock).await
     }
     async fn n_lock_time_is_final(&self, n_lock_time: u32) -> Result<bool> {
@@ -170,8 +285,23 @@ impl WalletServices for Net {
         self.inner.n_lock_time_is_final_for_tx(input).await
     }
     async fn get_beef(&self, txid: &str, known_txids: &[String]) -> Result<GetBeefResult> {
+        self.asked("bundle");
         self.inner.get_beef(txid, known_txids).await
     }
+}
+
+/// A block of one transaction, `txid`.
+fn mined(txid: &str) -> MerklePath {
+    MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), MINED_AT)
+}
+
+/// A broadcaster's refusal of `txid`.
+fn refusal(txid: &str) -> PostBeefResult {
+    let mut refused = common::accepted(txid);
+    refused.status = "error".to_string();
+    refused.txid_results[0].status = "error".to_string();
+    refused.txid_results[0].data = Some("465 fee too low".to_string());
+    refused
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -188,9 +318,10 @@ enum Door {
     Internalize,
     InternalizeHeld,
     /// A host's word after a post: success naming a broadcaster, success
-    /// naming none, a refusal.
+    /// naming none (a status source holds it, or none does), a refusal.
     Taken,
     Bare,
+    BareHeld,
     Refused,
     /// The request stands for a `noSend` payment that the call names in
     /// `sendWith`: beside a new action at each signing door, and alone.
@@ -199,7 +330,7 @@ enum Door {
     NamedAlone,
 }
 
-const DOORS: [Door; 12] = [
+const DOORS: [Door; 13] = [
     Door::Create,
     Door::Sign,
     Door::CreateAgain,
@@ -208,6 +339,7 @@ const DOORS: [Door; 12] = [
     Door::InternalizeHeld,
     Door::Taken,
     Door::Bare,
+    Door::BareHeld,
     Door::Refused,
     Door::NamedCreate,
     Door::NamedSign,
@@ -233,6 +365,8 @@ struct Seeded {
     named: String,
     /// The input BEEF of an action of the wallet's that is no ancestor.
     elsewhere: Vec<u8>,
+    /// A payment to the wallet that the store does not hold.
+    strangers: Subject,
 }
 
 /// The signed transaction whose request stands, as a store without that
@@ -247,7 +381,9 @@ struct Subject {
 struct Scene {
     store: StorageSqlx,
     wallet: Wallet<StorageSqlx, Net>,
+    says: Arc<Mutex<Says>>,
     posts: Posts,
+    calls: Calls,
 }
 
 async fn open(file: &str, root: &PrivateKey, draws: u8, holds: bool) -> Scene {
@@ -260,10 +396,19 @@ async fn open(file: &str, root: &PrivateKey, draws: u8, holds: bool) -> Scene {
     store.migrate("one-user", &identity).await.unwrap();
     store.make_available().await.unwrap();
     let posts = Arc::new(Mutex::new(Vec::new()));
+    let calls = Calls::default();
+    let says = Arc::new(Mutex::new(Says {
+        post: Post::Taken,
+        holds,
+        proof: false,
+        root: true,
+    }));
     let net = Net {
         inner: MockWalletServices::builder().post_beef_success().build(),
-        holds,
+        headers: Headers::new(&says),
+        says: says.clone(),
         posts: posts.clone(),
+        calls: calls.clone(),
     };
     let wallet = Wallet::new(Some(root.clone()), store.clone(), net)
         .await
@@ -271,7 +416,9 @@ async fn open(file: &str, root: &PrivateKey, draws: u8, holds: bool) -> Scene {
     Scene {
         store,
         wallet,
+        says,
         posts,
+        calls,
     }
 }
 
@@ -374,6 +521,12 @@ async fn seeded(folder: &std::path::Path) -> Seeded {
     let elsewhere = subject(&s.store, &made[1]).await;
     let mut beef = Beef::from_binary(&elsewhere.input_beef).unwrap();
     beef.merge_raw_tx(elsewhere.raw_tx, None).unwrap();
+    // Older than the age at which a walk asks for a parent's proof, however
+    // long the test has run.
+    histories::later(&s, 1).await;
+    let (source, strangers) = histories::a_strangers_payment();
+    names.insert(source, "source".to_string());
+    names.insert(strangers.txid.clone(), "payment".to_string());
     let file = folder.join("seeded.db");
     sqlx::query("VACUUM INTO ?")
         .bind(file.to_str().unwrap())
@@ -387,6 +540,7 @@ async fn seeded(folder: &std::path::Path) -> Seeded {
         parent: made[0].clone(),
         named: made[2].clone(),
         elsewhere: beef.to_binary().unwrap(),
+        strangers,
     }
 }
 
@@ -495,45 +649,54 @@ impl Scene {
         }
     }
 
-    /// Every row of every table but the two of the outcome's own lines, by
-    /// table and row, without its times.
-    async fn rows(&self) -> BTreeMap<(String, i64), BTreeMap<String, String>> {
-        let mut all: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+    /// Every row of every table, by table and primary key, without its times;
+    /// of a request its proof link alone, whose other columns have a line of
+    /// their own.
+    async fn rows(&self) -> Rows {
+        let mut all = Rows::new();
         let tables: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' \
-             AND NOT wr AND name NOT LIKE 'sqlite_%' AND name <> 'proven_tx_reqs'",
+             AND name NOT LIKE 'sqlite_%'",
         )
         .fetch_all(self.store.writer())
         .await
         .unwrap();
         for table in tables {
-            let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
-                .bind(&table)
-                .fetch_all(self.store.writer())
-                .await
-                .unwrap();
-            let columns: Vec<String> = columns
-                .into_iter()
-                .filter(|c| !c.ends_with("_at"))
+            let columns: Vec<(String, i64)> =
+                sqlx::query_as("SELECT name, pk FROM pragma_table_info(?) ORDER BY cid")
+                    .bind(&table)
+                    .fetch_all(self.store.writer())
+                    .await
+                    .unwrap();
+            let requests = table == "proven_tx_reqs";
+            let kept = columns.into_iter().filter(|(c, pk)| {
+                !c.ends_with("_at") && (!requests || *pk > 0 || c == "proven_tx_id")
+            });
+            let kept: Vec<(String, i64)> = kept.collect();
+            let quoted: Vec<String> = kept
+                .iter()
+                .map(|(c, _)| format!("quote(\"{c}\")"))
                 .collect();
-            let quoted: Vec<String> = columns.iter().map(|c| format!("quote(\"{c}\")")).collect();
-            let sql = format!(
-                "SELECT rowid, json_array({}) FROM \"{table}\"",
-                quoted.join(", ")
-            );
-            let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            let sql = format!("SELECT json_array({}) FROM \"{table}\"", quoted.join(", "));
+            let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .fetch_all(self.store.writer())
                 .await
                 .unwrap();
-            for (id, cells) in rows {
+            for cells in rows {
                 let cells: Vec<String> = serde_json::from_str(&cells).unwrap();
-                let row = columns.iter().cloned().zip(cells).collect();
-                all.insert((table.clone(), id), row);
+                let (key, row): (Vec<_>, Vec<_>) =
+                    kept.iter().zip(cells).partition(|((_, pk), _)| *pk > 0);
+                let key: Vec<String> = key.into_iter().map(|(_, cell)| cell).collect();
+                let row = row.into_iter().map(|((c, _), cell)| (c.clone(), cell));
+                all.insert((table.clone(), key.join(" ")), row.collect());
             }
         }
         all
     }
 }
+
+/// Rows by table and primary key, each its cells by column.
+type Rows = BTreeMap<(String, String), BTreeMap<String, String>>;
 
 enum Told {
     Refused(String),
@@ -553,7 +716,9 @@ struct Names(Vec<(String, String)>);
 impl Names {
     fn new(seeded: &Seeded, action: &Subject) -> Self {
         let mut names: Vec<_> = seeded.names.clone().into_iter().collect();
-        names.push((action.txid.clone(), "action".to_string()));
+        if !seeded.names.contains_key(&action.txid) {
+            names.push((action.txid.clone(), "action".to_string()));
+        }
         Self(names)
     }
 
@@ -570,7 +735,11 @@ impl Names {
         static TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"20\d\d-\d\d-\d\d[T ][0-9:.]+(Z|\+00:00)?").unwrap()
         });
-        TIME.replace_all(&text, "<time>").into_owned()
+        static DRAWN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}").unwrap()
+        });
+        let text = TIME.replace_all(&text, "<time>");
+        DRAWN.replace_all(&text, "<drawn>").into_owned()
     }
 
     /// Stored bytes by what they hold.
@@ -639,12 +808,7 @@ type Request = (
 );
 
 /// Everything the call left.
-async fn left(
-    s: &Scene,
-    names: &Names,
-    before: &BTreeMap<(String, i64), BTreeMap<String, String>>,
-    told: Told,
-) -> String {
+async fn left(s: &Scene, names: &Names, before: &Rows, told: Told) -> String {
     let mut out = format!("answer: {}", names.told(told));
     let requests: Vec<Request> = sqlx::query_as(
         "SELECT txid, status, raw_tx, input_beef, batch, notify, attempts, history, notified \
@@ -678,25 +842,49 @@ async fn left(
         )
         .unwrap();
     }
-    for ((table, id), row) in s.rows().await {
-        let old = before.get(&(table.clone(), id));
-        let moved: Vec<String> = row
+    let cell = |cell: &str| {
+        let blob = cell.strip_prefix("X'").and_then(|c| c.strip_suffix('\''));
+        match blob {
+            Some(blob) => names.bytes(Some(&hex::decode(blob).unwrap())),
+            None => names.text(cell),
+        }
+    };
+    let mut after = s.rows().await;
+    // By their named keys: a txid is no order two actions share.
+    let mut lines = Vec::new();
+    for (at, old) in before {
+        let Some(row) = after.remove(at) else {
+            lines.push(format!("{} {}: gone", at.0, names.text(&at.1)));
+            continue;
+        };
+        let moved = row
             .iter()
-            .filter(|(column, cell)| old.is_none_or(|old| old.get(*column) != Some(cell)))
-            .filter(|(_, cell)| old.is_some() || *cell != "NULL")
-            .map(|(column, cell)| {
-                let blob = cell.strip_prefix("X'").and_then(|c| c.strip_suffix('\''));
-                let cell = match blob {
-                    Some(blob) => names.bytes(Some(&hex::decode(blob).unwrap())),
-                    None => names.text(cell),
-                };
-                format!("{column} {cell}")
-            })
-            .collect();
+            .filter(|(column, now)| old.get(*column) != Some(now));
+        let moved: Vec<String> = moved.map(|(c, now)| format!("{c} {}", cell(now))).collect();
         if !moved.is_empty() {
-            write!(out, "\n{table} {id}: {}", moved.join(", ")).unwrap();
+            lines.push(format!(
+                "{} {}: {}",
+                at.0,
+                names.text(&at.1),
+                moved.join(", ")
+            ));
         }
     }
+    for (at, row) in after {
+        let set = row.iter().filter(|(_, now)| *now != "NULL");
+        let set: Vec<String> = set.map(|(c, now)| format!("{c} {}", cell(now))).collect();
+        lines.push(format!(
+            "{} {}: new, {}",
+            at.0,
+            names.text(&at.1),
+            set.join(", ")
+        ));
+    }
+    lines.sort();
+    for line in lines {
+        write!(out, "\n{line}").unwrap();
+    }
+    write!(out, "\ncalls: {:?}", s.calls.lock().unwrap()).unwrap();
     for (txids, beef) in s.posts.lock().unwrap().iter() {
         let txids: Vec<_> = txids.iter().map(|t| names.txid(t)).collect();
         write!(
@@ -738,7 +926,7 @@ async fn scene(seeded: &Seeded, folder: &std::path::Path, name: &str, holds: boo
 
 /// One cell: the door, the option, and the standing request's word and bytes.
 async fn cell(
-    s: Scene,
+    s: &Scene,
     seeded: &Seeded,
     action: &Subject,
     (door, option, word, bytes): (Door, &str, &str, &str),
@@ -763,6 +951,7 @@ async fn cell(
         }
     }
     let before = s.rows().await;
+    s.calls.lock().unwrap().clear();
     let txid = &action.txid;
     let told = match door {
         Door::Create | Door::Sign | Door::CreateAgain | Door::SignAgain => {
@@ -789,47 +978,54 @@ async fn cell(
         Door::Internalize | Door::InternalizeHeld => {
             let mut beef = Beef::from_binary(&action.input_beef).unwrap();
             beef.merge_raw_tx(action.raw_tx.clone(), None).unwrap();
-            let args = InternalizeActionArgs {
-                tx: beef
-                    .to_binary_atomic(bsv_rs::Txid::from_hex(txid).unwrap())
-                    .unwrap(),
-                outputs: vec![InternalizeOutput {
-                    output_index: 0,
-                    protocol: "basket insertion".to_string(),
-                    payment_remittance: None,
-                    insertion_remittance: Some(BasketInsertion {
-                        basket: "received".to_string(),
-                        custom_instructions: None,
-                        tags: None,
-                    }),
-                }],
-                description: "the wallet's own".to_string(),
-                labels: None,
-                seek_permission: None,
-            };
+            let args = into_a_basket(&beef, txid);
             let taken = s.wallet.internalize_action(args, Some(ORIGIN)).await;
             Told::Said(format!("{taken:?}"))
         }
+        Door::Taken | Door::Bare | Door::BareHeld | Door::Refused => Told::Said(format!(
+            "{:?}",
+            host_word(&s.store, &auth, txid, door).await
+        )),
+    };
+    left(s, &names, &before, told).await
+}
+
+/// Output 0 of `txid`, which `beef` carries, into a basket of the wallet's.
+fn into_a_basket(beef: &Beef, txid: &str) -> InternalizeActionArgs {
+    let txid = bsv_rs::Txid::from_hex(txid).unwrap();
+    InternalizeActionArgs {
+        tx: beef.clone().to_binary_atomic(txid).unwrap(),
+        outputs: vec![InternalizeOutput {
+            output_index: 0,
+            protocol: "basket insertion".to_string(),
+            payment_remittance: None,
+            insertion_remittance: Some(BasketInsertion {
+                basket: "received".to_string(),
+                custom_instructions: None,
+                tags: None,
+            }),
+        }],
+        description: "the wallet's own".to_string(),
+        labels: None,
+        seek_permission: None,
+    }
+}
+
+/// The word a host has after a post of `txid`, by the door that says it.
+async fn host_word(store: &StorageSqlx, auth: &AuthId, txid: &str, door: Door) -> Result<()> {
+    let success = BroadcastOutcome::Success;
+    match door {
         Door::Taken => {
             let words = [common::accepted(txid)];
-            let after = after_post(&s.store, &auth, txid, &BroadcastOutcome::Success, &words).await;
-            Told::Said(format!("{after:?}"))
-        }
-        Door::Bare => {
-            let after = after_post(&s.store, &auth, txid, &BroadcastOutcome::Success, &[]).await;
-            Told::Said(format!("{after:?}"))
+            after_post(store, auth, txid, &success, &words).await
         }
         Door::Refused => {
             let details = vec!["arc: a refusal".to_string()];
-            let outcome = BroadcastOutcome::InvalidTx { details };
-            let after = after_post(&s.store, &auth, txid, &outcome, &[]).await;
-            Told::Said(format!("{after:?}"))
+            let refused = BroadcastOutcome::InvalidTx { details };
+            after_post(store, auth, txid, &refused, &[]).await
         }
-    };
-    let out = left(&s, &names, &before, told).await;
-    s.store.pool().close().await;
-    s.store.writer().close().await;
-    out
+        _ => after_post(store, auth, txid, &success, &[]).await,
+    }
 }
 
 /// The host's call after a post, for the user whose transaction it is.
@@ -856,124 +1052,278 @@ fn requests() -> Vec<(&'static str, &'static str)> {
     all
 }
 
-type Outcomes = BTreeMap<String, Vec<String>>;
+/// By row of the kept file, by place in the row: what the acts of the cell
+/// left, `None` where the file has no cell there.
+type Outcomes = BTreeMap<String, Vec<Option<Vec<String>>>>;
 
-async fn outcomes() -> Outcomes {
+/// The action of `option` as this version signs it with no request standing.
+async fn signed(seeded: &Seeded, folder: &Path, door: Door, option: &str) -> Subject {
+    let name = format!("{door:?}-{option}");
+    let deferred = matches!(door, Door::Sign | Door::SignAgain | Door::NamedSign);
+    let s = scene(seeded, folder, &name, false).await;
+    let txid = match s.act(option, deferred, false, seeded).await {
+        Told::Made { txid, .. } => txid,
+        Told::Refused(e) | Told::Said(e) => panic!("{name}: no action: {e}"),
+    };
+    let action = subject(&s.store, &txid).await;
+    s.end(folder, &name).await;
+    action
+}
+
+impl Scene {
+    async fn end(self, folder: &Path, name: &str) {
+        self.store.pool().close().await;
+        self.store.writer().close().await;
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(folder.join(format!("{name}{end}")));
+        }
+    }
+}
+
+/// Past four at once the stores wait on SQLite's one memory lock.
+const AT_ONCE: usize = 4;
+
+async fn doors() -> Outcomes {
     let folder = tempfile::tempdir().unwrap();
     let seeded = Arc::new(seeded(folder.path()).await);
-    // Past four at once the stores wait on SQLite's one memory lock.
-    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    let gate = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
     for door in DOORS {
         for option in door.options() {
-            // The action as this version signs it with no request standing.
-            let name = format!("{door:?}-{option}");
-            let deferred = matches!(door, Door::Sign | Door::SignAgain | Door::NamedSign);
-            let s = scene(&seeded, folder.path(), &name, false).await;
-            let txid = match s.act(option, deferred, false, &seeded).await {
-                Told::Made { txid, .. } => txid,
-                Told::Refused(e) | Told::Said(e) => panic!("{name}: no action: {e}"),
-            };
-            let action = Arc::new(subject(&s.store, &txid).await);
+            let action = Arc::new(signed(&seeded, folder.path(), door, option).await);
             for (at, (word, bytes)) in requests().into_iter().enumerate() {
                 let (seeded, action, gate) = (seeded.clone(), action.clone(), gate.clone());
-                let (folder, name) = (folder.path().to_path_buf(), name.clone());
+                let folder = folder.path().to_path_buf();
                 set.spawn(async move {
                     let _turn = gate.acquire_owned().await.unwrap();
-                    let file = format!("{name}-{at}");
-                    let holds = door == Door::InternalizeHeld;
+                    let file = format!("{door:?}-{option}-{at}");
+                    let holds = matches!(door, Door::InternalizeHeld | Door::BareHeld);
                     let s = scene(&seeded, &folder, &file, holds).await;
-                    let out = cell(s, &seeded, &action, (door, option, word, bytes)).await;
-                    for end in ["", "-wal", "-shm"] {
-                        let _ = std::fs::remove_file(folder.join(format!("{file}{end}")));
-                    }
-                    (format!("{door:?}, {option}"), at, out)
+                    let out = cell(&s, &seeded, &action, (door, option, word, bytes)).await;
+                    s.end(&folder, &file).await;
+                    (format!("{door:?}, {option}"), at, vec![out])
                 });
             }
         }
     }
-    let mut all: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
-    while let Some(done) = set.join_next().await {
-        let (row, at, out) = done.unwrap();
-        all.entry(row).or_default().insert(at, out);
-    }
-    let rows = all.into_iter();
-    rows.map(|(row, cells)| (row, cells.into_values().collect()))
-        .collect()
+    gathered(set).await
 }
 
-/// The kept file: each outcome once, and for each door and option the
-/// outcome of each standing request, in [`requests`]' order.
+/// The histories of `all`, or every `sample`th of them.
+async fn follow(which: Which, sample: usize) -> Outcomes {
+    let folder = tempfile::tempdir().unwrap();
+    let seeded = Arc::new(seeded(folder.path()).await);
+    let all = match which {
+        Which::States => histories::states(),
+        Which::Past => {
+            let doors = read(include_str!("fixtures/data/one_user_signing.json"));
+            histories::past(&doors, &seeded, folder.path()).await
+        }
+    };
+    let gate = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
+    let mut set = tokio::task::JoinSet::new();
+    let (part, of) = part();
+    let turns = all.into_iter().enumerate().step_by(sample);
+    for (at, history) in turns.skip(part).step_by(of) {
+        let (seeded, gate) = (seeded.clone(), gate.clone());
+        let folder = folder.path().to_path_buf();
+        set.spawn(async move {
+            let _turn = gate.acquire_owned().await.unwrap();
+            let file = format!("history-{at}");
+            let s = scene(&seeded, &folder, &file, false).await;
+            let out = histories::played(&s, &seeded, &history).await;
+            s.end(&folder, &file).await;
+            (history.row, history.at, out)
+        });
+    }
+    gathered(set).await
+}
+
+/// `ONE_USER_PART=<i>/<n>`: the part a process runs of the histories, from 0,
+/// so that several run a sweep at once. All of them with none.
+fn part() -> (usize, usize) {
+    let part = std::env::var("ONE_USER_PART").unwrap_or_else(|_| "0/1".to_string());
+    let (part, of) = part.split_once('/').expect("<i>/<n>");
+    (part.parse().unwrap(), of.parse().unwrap())
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    States,
+    Past,
+}
+
+async fn gathered(mut set: tokio::task::JoinSet<(String, usize, Vec<String>)>) -> Outcomes {
+    let mut all = Outcomes::new();
+    while let Some(done) = set.join_next().await {
+        let (row, at, out) = done.unwrap();
+        let row = all.entry(row).or_default();
+        if row.len() <= at {
+            row.resize(at + 1, None);
+        }
+        row[at] = Some(out);
+    }
+    all
+}
+
+/// Each of `all` once, by the place it is first met.
+#[derive(Default)]
+struct Pool<T: Ord>(BTreeMap<T, usize>, Vec<T>);
+
+impl<T: Ord + Clone> Pool<T> {
+    fn at(&mut self, one: T) -> usize {
+        let next = self.1.len();
+        *self.0.entry(one).or_insert_with_key(|one| {
+            self.1.push(one.clone());
+            next
+        })
+    }
+}
+
+/// A kept file: each line once; what an act left, once, by its lines; each
+/// cell by what its acts left.
 fn written(all: &Outcomes) -> String {
-    let mut texts: Vec<&String> = Vec::new();
-    let mut at: HashMap<&String, usize> = HashMap::new();
+    let (mut lines, mut acts) = (Pool::default(), Pool::default());
     let mut rows = Vec::new();
     for (row, cells) in all {
-        let cells: Vec<usize> = cells
+        let mut act = |text: &String| {
+            let text = text.lines().map(|line| lines.at(line.to_string()));
+            acts.at(text.collect::<Vec<_>>())
+        };
+        let cells: Vec<Option<Vec<usize>>> = cells
             .iter()
-            .map(|text| {
-                *at.entry(text).or_insert_with(|| {
-                    texts.push(text);
-                    texts.len() - 1
-                })
-            })
+            .map(|cell| Some(cell.as_ref()?.iter().map(&mut act).collect()))
             .collect();
         rows.push(format!(
-            "    {}: {}",
+            "{}:{}",
             serde_json::json!(row),
             serde_json::json!(cells)
         ));
     }
-    let texts: Vec<String> = texts
-        .iter()
-        .map(|text| {
-            let lines: Vec<&str> = text.lines().collect();
-            let lines = serde_json::to_string_pretty(&lines).unwrap();
-            format!("    {}", lines.replace('\n', "\n    "))
-        })
-        .collect();
-    format!(
-        "{{\n  \"cells\": {{\n{}\n  }},\n  \"outcomes\": [\n{}\n  ]\n}}\n",
-        rows.join(",\n"),
-        texts.join(",\n")
-    )
+    let list = |all: Vec<Value>| {
+        let all: Vec<String> = all.iter().map(Value::to_string).collect();
+        all.join(",\n")
+    };
+    let lines = list(lines.1.into_iter().map(Value::from).collect());
+    let acts = list(acts.1.into_iter().map(Value::from).collect());
+    let rows = rows.join(",\n");
+    format!("{{\"cells\":{{\n{rows}\n}},\"acts\":[\n{acts}\n],\"lines\":[\n{lines}\n]}}\n")
 }
 
 fn read(text: &str) -> Outcomes {
-    let kept: Value = serde_json::from_str(text).unwrap();
-    let texts: Vec<Vec<String>> = serde_json::from_value(kept["outcomes"].clone()).unwrap();
-    let cells: BTreeMap<String, Vec<usize>> =
-        serde_json::from_value(kept["cells"].clone()).unwrap();
-    let rows = cells.into_iter();
-    rows.map(|(row, cells)| (row, cells.iter().map(|at| texts[*at].join("\n")).collect()))
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        cells: BTreeMap<String, Vec<Option<Vec<usize>>>>,
+        acts: Vec<Vec<usize>>,
+        lines: Vec<String>,
+    }
+    let kept: Kept = serde_json::from_str(text).unwrap();
+    let act = |at: &usize| {
+        let lines: Vec<&str> = kept.acts[*at].iter().map(|at| &*kept.lines[*at]).collect();
+        lines.join("\n")
+    };
+    let cell = |cell: &Option<Vec<usize>>| Some(cell.as_ref()?.iter().map(act).collect());
+    let rows = kept.cells.iter();
+    rows.map(|(row, cells)| (row.clone(), cells.iter().map(cell).collect()))
         .collect()
+}
+
+/// The rows in which this version differs, each by the act that names it, and
+/// why.
+const NAMED: [(&str, &str); 6] = [
+    (": given up", "an abort ends the request"),
+    ("its named payment given up: ", "an abort ends the request"),
+    (": reviewed", "the aged-out pass leaves a waiting send"),
+    (": a take", "the caller has no transaction of the txid"),
+    (
+        ": a bare success",
+        "the caller has no transaction of the txid",
+    ),
+    (": a refusal", "the caller has no transaction of the txid"),
+];
+
+/// `all` held to the kept file `name` and to the differences `named` keeps,
+/// or written in the folder `UPDATE_ONE_USER` names.
+fn held_to(name: &str, kept: &str, named: &str, all: &Outcomes) {
+    let (kept, named) = (read(kept), read(named));
+    let of = |file: &Outcomes, row: &str, at: usize| file.get(row)?.get(at)?.clone();
+    let mut differ = Outcomes::new();
+    let mut wrong = Vec::new();
+    for (row, cells) in all {
+        for (at, now) in cells.iter().enumerate() {
+            let was = of(&kept, row, at);
+            if now.is_none() || *now == was {
+                continue;
+            }
+            let differs = differ.entry(row.clone()).or_default();
+            differs.resize(at + 1, None);
+            differs[at].clone_from(now);
+            let has_a_reason = NAMED.iter().any(|(act, _)| row.contains(act));
+            if !has_a_reason || *now != of(&named, row, at) {
+                let text = |cell: &Option<Vec<String>>| cell.clone().unwrap_or_default().join("\n");
+                let (was, now) = (text(&was), text(now));
+                wrong.push(format!("{row}; {at}\n--- kept\n{was}\n--- now\n{now}"));
+            }
+        }
+    }
+    if let Ok(folder) = std::env::var("UPDATE_ONE_USER") {
+        let folder = Path::new(&folder);
+        std::fs::write(folder.join(format!("{name}.json")), written(all)).unwrap();
+        let file = folder.join(format!("{name}_named.json"));
+        std::fs::write(file, written(&differ)).unwrap();
+        return;
+    }
+    let first = wrong.iter().take(5).cloned().collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "{} cells differ:\n{}",
+        wrong.len(),
+        first.join("\n\n")
+    );
+}
+
+/// A file of `tests/fixtures/data`.
+macro_rules! kept {
+    ($name:literal) => {
+        include_str!(concat!("fixtures/data/", $name, ".json"))
+    };
+}
+
+fn held_to_states(all: &Outcomes) {
+    let (kept, named) = (kept!("one_user_states"), kept!("one_user_states_named"));
+    held_to("one_user_states", kept, named, all);
+}
+
+fn held_to_past(all: &Outcomes) {
+    let (kept, named) = (kept!("one_user_past"), kept!("one_user_past_named"));
+    held_to("one_user_past", kept, named, all);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_of_one_user_answers_as_it_did() {
-    let all = outcomes().await;
-    if let Ok(file) = std::env::var("UPDATE_ONE_USER_SIGNING") {
-        std::fs::write(file, written(&all)).unwrap();
-        return;
-    }
-    let kept = read(include_str!("fixtures/data/one_user_signing.json"));
-    assert!(all.keys().eq(kept.keys()), "the doors and options");
-    let mut differ = Vec::new();
-    for (row, cells) in &all {
-        for (at, (word, bytes)) in requests().into_iter().enumerate() {
-            if cells[at] != kept[row][at] {
-                differ.push(format!(
-                    "{row}; {word}, {bytes}\n--- kept\n{}\n--- now\n{}",
-                    kept[row][at], cells[at]
-                ));
-            }
-        }
-    }
-    let first = differ.iter().take(5).cloned().collect::<Vec<_>>();
-    assert!(
-        differ.is_empty(),
-        "{} cells differ:\n{}",
-        differ.len(),
-        first.join("\n\n")
-    );
+    let none_named = written(&Outcomes::new());
+    let kept = kept!("one_user_signing");
+    held_to("one_user_signing", kept, &none_named, &doors().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_follows_a_state_a_sample() {
+    held_to_states(&follow(Which::States, 23).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_follows_a_door_a_sample() {
+    held_to_past(&follow(Which::Past, 41).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "minutes: the whole of what the sample beside it reads"]
+async fn what_follows_a_state() {
+    held_to_states(&follow(Which::States, 1).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "minutes: the whole of what the sample beside it reads"]
+async fn what_follows_a_door() {
+    held_to_past(&follow(Which::Past, 1).await);
 }
