@@ -70,6 +70,7 @@ use sqlx::{Row, SqliteConnection};
 use super::contested_change::{record_on, shown_mined_on, unsigned_holders_on};
 use super::spends::{who_spends, Line, Outpoint};
 use super::storage_sqlx::StorageSqlx;
+use super::word_scope::{word_evidence_on, WordEvidence};
 use crate::error::{Error, Result};
 
 /// A transaction this store holds that spends the outpoint, read from its
@@ -344,8 +345,63 @@ async fn close_spent_on(
     Ok(closed)
 }
 
-/// [`close_if_spent_here`] for a release: an output still open beside a payment
-/// whose bytes could not be read is held for the review
+/// The `failed` transactions of each user but `?2` whose bytes spend one of
+/// the outputs `?1` still open, ended by a word and not given up: the request
+/// reads `doubleSpend`, or a take came after the wallet's abort.
+const ENDED_BY_A_WORD_SQL: &str = "\
+    SELECT o.output_id, t.transaction_id, t.txid FROM json_each(?1) asked \
+      CROSS JOIN outputs o ON o.output_id = asked.value \
+      CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
+      CROSS JOIN tx_inputs i ON i.source_txid = lower(COALESCE(NULLIF(o.txid, ''), m.txid)) \
+        AND i.source_vout = o.vout AND i.vin IS NOT NULL \
+      CROSS JOIN transactions t ON t.txid IN (i.txid, upper(i.txid)) \
+      CROSS JOIN proven_tx_reqs r ON r.txid = t.txid \
+      WHERE o.spendable = 1 AND +t.user_id = o.user_id AND t.status = 'failed' \
+        AND t.transaction_id IS NOT ?2 \
+        AND (r.status = 'doubleSpend' OR CASE WHEN json_valid(r.history) \
+             THEN json_extract(r.history, '$.abort.recovered') IS NOT NULL END) \
+      ORDER BY o.output_id, t.transaction_id";
+
+/// THE COIN OF A PAYMENT ENDED BY A WORD IS ASKED OF BEFORE IT OPENS. Of
+/// `outputs`, those `ended` gave back, one that such a payment spends and
+/// that no checked proof says it lost: the network may hold that payment
+/// still, so the coin stays spent by it, as if it had never gone to another,
+/// for the re-check of the ended payments' inputs (`locked_inputs`), which
+/// opens it when a provider answers it unspent. Returns the outputs closed.
+async fn close_for_word_on(
+    conn: &mut SqliteConnection,
+    outputs: &[i64],
+    ended: i64,
+) -> Result<HashSet<i64>> {
+    let by_word: Vec<(i64, i64, String)> = sqlx::query_as(ENDED_BY_A_WORD_SQL)
+        .bind(serde_json::to_string(outputs)?)
+        .bind(ended)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut closed = HashSet::new();
+    for (output, spender, txid) in by_word {
+        let evidence = word_evidence_on(conn, &txid, &Default::default()).await?;
+        if closed.contains(&output) || evidence == Some(WordEvidence::Checked) {
+            continue;
+        }
+        sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
+            .bind(spender)
+            .bind(output)
+            .execute(&mut *conn)
+            .await?;
+        tracing::info!(
+            output_id = output,
+            txid = %txid,
+            "a payment ended by a word spends this coin: it is asked of before it opens"
+        );
+        closed.insert(output);
+    }
+    Ok(closed)
+}
+
+/// [`close_if_spent_here`] for a release: a coin that a payment ended by a
+/// word spends is asked of first ([`close_for_word_on`]), and an output still
+/// open beside a payment whose bytes could not be read is held for the review
 /// (`unread_bytes::hold_beside_on`), but for one of `ending`, what is built on
 /// `ended` and ends with it. Returns the outputs not open.
 pub(crate) async fn close_or_hold_on(
@@ -355,6 +411,9 @@ pub(crate) async fn close_or_hold_on(
     ending: &Line,
 ) -> Result<HashSet<i64>> {
     let mut shut = close_if_spent_here(conn, outputs, ended).await?;
+    if let Some(ended) = ended {
+        shut.extend(close_for_word_on(conn, outputs, ended).await?);
+    }
     let ends = |txid: &str| {
         let mut members = ending.members.values().filter_map(|m| m.txid.as_deref());
         members.any(|member| member.eq_ignore_ascii_case(txid))
