@@ -27,7 +27,6 @@ use chrono::Utc;
 use sqlx::{Row, SqliteConnection};
 
 use super::competitor_proof::waits_for_another_on;
-use super::shared_request::{is_shared_on, settle_shared_request_on};
 use super::storage_sqlx::{is_past_the_post, request_need_on, Beside, RequestNeed};
 use super::StorageSqlx;
 use crate::services::PostBeefResult;
@@ -337,12 +336,10 @@ async fn update_change_output_with_locking_script(
     Ok(())
 }
 
-/// The proof request of a transaction this write signs. One that
-/// transactions of more than one user name is written by the one rule of a
-/// shared request (`shared_request`). Else one that stands is united with: the
-/// ids it notifies gain this row's, and its word, bytes and clock stay while
-/// another row of the txid needs them ([`request_need_on`]), or once a
-/// broadcaster took it.
+/// The proof request of a transaction this write signs. The users of a txid
+/// share one request, so one that stands is united with: the ids it notifies
+/// gain this row's, and its word, bytes and clock stay while another row of
+/// the txid needs them ([`request_need_on`]), or once a broadcaster took it.
 /// A word that asks nothing (`nosend`, or an ended one) gives way to a send,
 /// and to a `noSend` only beside rows that are kept from sending too: beside
 /// one that needs it asked it is sent.
@@ -370,10 +367,6 @@ async fn create_or_update_proven_tx_req(
         .execute(&mut *conn).await?;
         return Ok(());
     };
-    if is_shared_on(&mut *conn, txid).await? {
-        settle_shared_request_on(conn, txid, input_beef, now).await?;
-        return Ok(());
-    }
     let notify = notify_with(&notify, transaction_id);
     let asks_nothing = matches!(
         word.as_str(),
@@ -770,9 +763,6 @@ struct StoredPost {
     input_beef: Option<Vec<u8>>,
 }
 
-/// The caller's stored transaction `handle` names. Its input BEEF is the
-/// request's, or the caller's own where another user's transaction shares the
-/// request: that one may be the other user's.
 async fn find_stored_post(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -780,10 +770,7 @@ async fn find_stored_post(
 ) -> Result<StoredPost> {
     let row = sqlx::query(
         "SELECT t.transaction_id, t.txid, t.status, r.proven_tx_req_id, \
-         r.status AS request_status, r.raw_tx, \
-         CASE WHEN EXISTS (SELECT 1 FROM transactions o \
-                           WHERE o.txid = t.txid AND o.user_id <> t.user_id) \
-              THEN COALESCE(t.input_beef, r.input_beef) ELSE r.input_beef END AS input_beef \
+         r.status AS request_status, r.raw_tx, r.input_beef \
          FROM transactions t LEFT JOIN proven_tx_reqs r ON r.txid = t.txid \
          WHERE t.user_id = ? AND (t.reference = ? OR t.txid = ?)",
     )

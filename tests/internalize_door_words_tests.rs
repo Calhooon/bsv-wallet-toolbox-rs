@@ -188,8 +188,7 @@ fn refusals(txid: &str) -> MockResponse<Vec<PostBeefResult>> {
 /// ITEM 6: N users presenting one transaction nobody takes, beside another
 /// user's `sending` request with a note of its own and two attempts. The
 /// door keeps one note per instance, naming the latest presenter; the
-/// request's own note stays; its clock does not move, and its attempts start
-/// again once, when it stops being one user's alone (#915).
+/// request's own note stays; its attempts and its clock do not move.
 #[tokio::test]
 async fn presentations_keep_one_door_note_per_instance_and_leave_the_clock() {
     const USERS: usize = 40;
@@ -273,7 +272,7 @@ async fn presentations_keep_one_door_note_per_instance_and_leave_the_clock() {
             .count(),
         1
     );
-    assert_eq!(attempts, 0);
+    assert_eq!(attempts, 2);
     assert!((updated - then).num_seconds().abs() < 2, "{updated} {then}");
 }
 

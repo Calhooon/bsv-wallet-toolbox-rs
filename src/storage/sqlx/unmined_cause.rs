@@ -63,11 +63,6 @@ pub(crate) async fn unmined_cause_on(
     if was_taken(&mut *conn, txid).await? {
         return Ok(Some(UnminedCause::TakeOnRecord));
     }
-    // Beside another user's transaction, the word a row or the request reads
-    // may be one user's alone: no cause for the request they share.
-    if super::shared_request::is_shared_on(&mut *conn, txid).await? {
-        return Ok(None);
-    }
     if let Some(word) = row_read_on(&mut *conn, txid).await? {
         return Ok(Some(UnminedCause::RowRead(word)));
     }

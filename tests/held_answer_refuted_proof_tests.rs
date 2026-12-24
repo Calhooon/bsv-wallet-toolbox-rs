@@ -198,7 +198,7 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
     let not_recovered = history.contains(r#""why":"evidenceOnRecord""#);
     let ok = match cause {
         Cause::AbortFree | Cause::Unmarked => {
-            let word = if other_live { "unsent" } else { "unfail" };
+            let word = if other_live { "unmined" } else { "unfail" };
             got.row.as_deref() == Some("failed")
                 && got.request.as_deref() == Some(word)
                 && got.inputs == pairs((true, "none"), (true, "none"))
@@ -207,7 +207,7 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
                 && asked != other_live
         }
         Cause::AbortSpentByOther => {
-            let word = if other_live { "unsent" } else { "invalid" };
+            let word = if other_live { "unmined" } else { "invalid" };
             got.row.as_deref() == Some("failed")
                 && got.request.as_deref() == Some(word)
                 && got.inputs == pairs((false, "other"), (true, "none"))
@@ -216,7 +216,7 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
                 && !asked
         }
         Cause::Mixed | Cause::Refusal => {
-            let word = if other_live { "unsent" } else { "invalid" };
+            let word = if other_live { "unmined" } else { "invalid" };
             let (inputs, balance) = if cause == Cause::Mixed {
                 (pairs((true, "none"), (false, "own")), 1000)
             } else {
@@ -230,7 +230,7 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
                 && !asked
         }
         Cause::Evidence => {
-            let word = if other_live { "unsent" } else { "invalid" };
+            let word = if other_live { "unmined" } else { "invalid" };
             got.row.as_deref() == Some("failed")
                 && got.request.as_deref() == Some(word)
                 && got.inputs == pairs((true, "none"), (true, "none"))

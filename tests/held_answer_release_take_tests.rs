@@ -59,8 +59,7 @@ fn evidence_request(act: Act, asking: bool) -> &'static str {
     match act {
         Act::Retire => "invalid",
         _ if !asking => "invalid",
-        // The door's presenter joins the request: it is one to send.
-        Act::SendWaiting | Act::Door => "unsent",
+        Act::SendWaiting => "unsent",
         _ => "sending",
     }
 }

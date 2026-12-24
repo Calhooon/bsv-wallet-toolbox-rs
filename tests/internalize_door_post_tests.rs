@@ -208,9 +208,13 @@ async fn cell(request: Option<&str>, other_row: &str, outcome: Outcome) -> Readi
     }
 }
 
-/// What a post nobody took leaves of the request's word, whatever it read:
-/// two users' transactions share it and no take is on record, so it is sent.
-const LEFT_BY_NO_TAKE: &str = "unsent";
+/// What a post nobody took leaves of the request's word.
+fn left_by_no_take(word: Option<&str>) -> String {
+    match word {
+        Some("unmined") => "unmined".to_string(),
+        _ => "unsent".to_string(),
+    }
+}
 
 /// The answer the call gives for `outcome`: taken, `accepted`; taken by
 /// nobody, the review-actions refusal with the txid `sending` and the
@@ -236,7 +240,7 @@ async fn matrix(outcome: Outcome) {
             request: if taken {
                 "unmined".to_string()
             } else {
-                LEFT_BY_NO_TAKE.to_string()
+                left_by_no_take(request)
             },
             // One door note per instance (two named; one `*` when none
             // answered); none when taken.

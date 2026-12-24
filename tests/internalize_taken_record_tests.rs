@@ -296,10 +296,7 @@ async fn the_per_user_review_status_does_not_heal_a_receipt_on_a_request_word() 
     println!("review: {}", review.log.trim());
     assert_held(&wallet_b, &root_b, &t, "B after its own review_status").await;
 
-    // With a recorded take, and the request the take's write leaves, the
-    // heal moves it.
-    let taken = "UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?";
-    sql(&wallet_b, taken, &t).await;
+    // With a recorded take the heal moves it.
     sql(
         &wallet_b,
         "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arc', 'accepted')",

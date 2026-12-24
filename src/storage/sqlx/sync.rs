@@ -6,14 +6,15 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
-use super::shared_request::{checked_proof_id_on, make_request_on, settle_shared_request_on};
-use super::storage_sqlx::sequence_number_from_row;
+use super::storage_sqlx::{
+    request_need_on, sequence_number_from_row, serve_request_on, Beside, RequestNeed,
+};
 use super::StorageSqlx;
 
 #[cfg(test)]
@@ -636,7 +637,7 @@ async fn apply_chunk(
             let mut tx = tx.clone();
             let raw = tx.raw_tx.as_deref();
             let named = tx.proof_txid.is_some();
-            match held_proof_link(&mut *conn, user_id, named, tx.txid.as_deref(), raw).await? {
+            match held_proof_link(&mut *conn, named, tx.txid.as_deref(), raw).await? {
                 ProofLink::Held(id) => tx.proof_txid = id.map(|id| id.to_string()),
                 ProofLink::NotHeld => {
                     tx.proof_txid = None;
@@ -826,7 +827,7 @@ async fn apply_chunk(
             let mut req = req.clone();
             let raw = req.raw_tx.as_deref();
             let named = req.proven_tx_id.is_some();
-            match held_proof_link(&mut *conn, user_id, named, Some(&req.txid), raw).await? {
+            match held_proof_link(&mut *conn, named, Some(&req.txid), raw).await? {
                 ProofLink::Held(id) => req.proven_tx_id = id,
                 ProofLink::NotHeld => {
                     req.proven_tx_id = None;
@@ -845,20 +846,6 @@ async fn apply_chunk(
                 result.updates += 1;
             }
             update_max_updated_at(&mut result.max_updated_at, req.updated_at);
-        }
-    }
-
-    // A transaction whose request this chunk does not carry: the request it
-    // shares with another user's serves it too, in this write.
-    let carried = chunk.proven_tx_reqs.iter().flatten();
-    let carried: HashSet<&str> = carried.map(|req| req.txid.as_str()).collect();
-    for tx in chunk.transactions.iter().flatten() {
-        let Some(txid) = tx.txid.as_deref().filter(|txid| !carried.contains(txid)) else {
-            continue;
-        };
-        if named_by_another(&mut *conn, user_id, txid).await? {
-            settle_shared_request_on(&mut *conn, txid, tx.input_beef.as_deref(), Utc::now())
-                .await?;
         }
     }
 
@@ -1669,11 +1656,9 @@ enum ProofLink {
 /// The link a synced transaction or request of `txid` and bytes `raw_tx`
 /// takes here, `named` when the peer's row names a proof row. The peer's id
 /// is its own store's; the row is found here by its txid, whichever chunk or
-/// session brought it. Of a txid another user's transaction names, only a
-/// proof this store checked is linked: any other counts for nobody yet.
+/// session brought it.
 async fn held_proof_link(
     conn: &mut SqliteConnection,
-    user_id: i64,
     named: bool,
     txid: Option<&str>,
     raw_tx: Option<&[u8]>,
@@ -1690,12 +1675,6 @@ async fn held_proof_link(
     if !named {
         return Ok(ProofLink::Held(None));
     }
-    if let Some(txid) = txid {
-        if named_by_another(&mut *conn, user_id, txid).await? {
-            let checked = checked_proof_id_on(&mut *conn, txid).await?;
-            return Ok(checked.map_or(ProofLink::NotHeld, |id| ProofLink::Held(Some(id))));
-        }
-    }
     let held: Option<i64> =
         sqlx::query_scalar("SELECT proven_tx_id FROM proven_txs WHERE txid = ?")
             .bind(txid)
@@ -1710,10 +1689,8 @@ async fn held_proof_link(
 /// Writes a synced proof row [`check_chunk`] found to prove its own bytes.
 /// The chain's answer for the root is not asked here: a row stored by sync
 /// carries no root-check record and is checked by the stored-proof read
-/// check when it is used (`proof_root_checks`), by the monitor's pass over
-/// held proofs (`review_proofs`), and ahead of a shared request's send. A row
-/// this store holds that another user's transaction names is left as it is
-/// ([`named_by_another`]).
+/// check when it is used (`proof_root_checks`). A row this store holds that
+/// another user's transaction names is left as it is ([`named_by_another`]).
 async fn upsert_proven_tx(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -1815,20 +1792,48 @@ async fn named_by_another(conn: &mut SqliteConnection, user_id: i64, txid: &str)
     .await?)
 }
 
-/// Writes a synced request. One of a txid another user's transaction names is
-/// the store's to write ([`upsert_shared_request`]).
+/// The user's transactions of `txid` joined to the ids its held request,
+/// which reads `notify`, names.
+async fn join_notify(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    txid: &str,
+    notify: &str,
+) -> Result<()> {
+    let own: Vec<i64> = sqlx::query_scalar(
+        "SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ?",
+    )
+    .bind(txid)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let joined = own.iter().fold(notify.to_string(), |notify, id| {
+        super::process_action::notify_with(&notify, *id)
+    });
+    if joined != notify {
+        sqlx::query("UPDATE proven_tx_reqs SET notify = ? WHERE txid = ?")
+            .bind(joined)
+            .bind(txid)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Writes a synced request. One this store holds that another user's
+/// transaction names keeps every column; the user's transactions are joined
+/// to its `notify`. A new one beside such a transaction carries bytes that
+/// hash to its txid where any are held, and the word that transaction needs
+/// (`serve_request_on`).
 async fn upsert_proven_tx_req(
     conn: &mut SqliteConnection,
     user_id: i64,
     req: &TableProvenTxReq,
 ) -> Result<UpsertResult> {
-    if named_by_another(&mut *conn, user_id, &req.txid).await? {
-        return upsert_shared_request(conn, user_id, req).await;
-    }
     // Check if exists by txid
     let existing = sqlx::query(
         r#"
-        SELECT proven_tx_req_id, updated_at FROM proven_tx_reqs
+        SELECT proven_tx_req_id, updated_at, notify FROM proven_tx_reqs
         WHERE txid = ?
         "#,
     )
@@ -1837,9 +1842,17 @@ async fn upsert_proven_tx_req(
     .await?;
 
     let status_str = super::request_words::stored(req.status);
+    let shared = named_by_another(&mut *conn, user_id, &req.txid).await?;
 
     if let Some(row) = existing {
         let local_id: i64 = row.get("proven_tx_req_id");
+        if shared {
+            join_notify(&mut *conn, user_id, &req.txid, row.get("notify")).await?;
+            return Ok(UpsertResult {
+                local_id,
+                is_new: false,
+            });
+        }
         let local_updated: DateTime<Utc> = row.get("updated_at");
 
         // Update if chunk is newer. Mirror the INSERT column set: canonical
@@ -1887,6 +1900,13 @@ async fn upsert_proven_tx_req(
         // monitor's notification state; batch groups multi-tx broadcasts in
         // send_waiting). Coalesce a missing raw_tx to an empty blob (real reqs
         // always carry it).
+        let raw_tx = match req.raw_tx.clone().unwrap_or_default() {
+            raw if shared => {
+                let copy = super::storage_sqlx::hashing_copy_on(&mut *conn, &req.txid, Some(&raw));
+                copy.await?.map_or(raw, |copy| copy.raw_tx)
+            }
+            raw => raw,
+        };
         let result = sqlx::query(
             r#"
             INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, input_beef, proven_tx_id, batch, created_at, updated_at)
@@ -1899,7 +1919,7 @@ async fn upsert_proven_tx_req(
         .bind(&req.history)
         .bind(req.notified as i32)
         .bind(&req.notify)
-        .bind(req.raw_tx.clone().unwrap_or_default())
+        .bind(raw_tx)
         .bind(&req.input_beef)
         .bind(req.proven_tx_id)
         .bind(&req.batch)
@@ -1907,44 +1927,16 @@ async fn upsert_proven_tx_req(
         .bind(req.updated_at)
         .execute(&mut *conn)
         .await?;
+        let others = Beside::User(user_id);
+        if shared && request_need_on(&mut *conn, &req.txid, others).await? == RequestNeed::Asked {
+            serve_request_on(&mut *conn, &req.txid, None, Utc::now()).await?;
+        }
 
         Ok(UpsertResult {
             local_id: result.last_insert_rowid(),
             is_new: true,
         })
     }
-}
-
-/// A synced request of a txid another user's transaction names: the store
-/// writes it from what it can vouch for (`shared_request`). Of the chunk's
-/// copy only the bytes and the input BEEF are read, each where the store has
-/// no better. A chunk whose user has no transaction of the txid moves none
-/// that stands.
-async fn upsert_shared_request(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-    req: &TableProvenTxReq,
-) -> Result<UpsertResult> {
-    let now = Utc::now();
-    let held: Option<i64> =
-        sqlx::query_scalar("SELECT proven_tx_req_id FROM proven_tx_reqs WHERE txid = ?")
-            .bind(&req.txid)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let raw = req.raw_tx.clone().unwrap_or_default();
-    let beef = req.input_beef.as_deref();
-    let local_id = match held {
-        Some(id) => id,
-        None => make_request_on(&mut *conn, &req.txid, &raw, beef, now).await?,
-    };
-    let joined = find_transaction_id_for_sync(&mut *conn, user_id, &req.txid).await?;
-    if held.is_none() || joined.is_some() {
-        settle_shared_request_on(conn, &req.txid, beef, now).await?;
-    }
-    Ok(UpsertResult {
-        local_id,
-        is_new: held.is_none(),
-    })
 }
 
 async fn upsert_tx_label(

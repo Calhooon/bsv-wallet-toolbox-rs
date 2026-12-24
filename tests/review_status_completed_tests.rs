@@ -292,7 +292,7 @@ async fn an_unchecked_proof_the_tracker_refutes_completes_no_unproven_row() {
     assert_eq!(reads, 1);
     assert!(after.starts_with("alice unproven bob unproven"), "{after}");
     assert!(
-        after.contains("proof false checked 0 | req unsent link false"),
+        after.contains("proof false checked 0 | req unmined link false"),
         "{after}"
     );
     assert!(after.contains("bob spendable 1"), "{after}");
