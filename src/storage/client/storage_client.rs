@@ -758,7 +758,7 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         .await
     }
 
-    /// The call names no user on the wire, as the reference's: the server
+    /// The call names no user on the wire: the server
     /// answers for the user of its connection.
     async fn find_proven_tx_reqs(
         &self,

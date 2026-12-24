@@ -66,7 +66,8 @@ async fn record_mined_claim(conn: &mut SqliteConnection, txid: &str) -> Result<(
 /// row the LAG gate deferred (recorded as the chain's), the transaction is
 /// `unproven` and its request `unmined`, made of `bytes` where there is none.
 /// With neither, the caller's word is no take: nothing moves, and the answer
-/// is `false`. The reference promotes on the caller's word alone.
+/// is `false`. This differs from the
+/// reference.
 pub(in crate::storage::sqlx) async fn merge_nosend_on(
     conn: &mut SqliteConnection,
     transaction_id: i64,
@@ -116,10 +117,7 @@ pub(in crate::storage::sqlx) async fn serve_receipt_on(
 /// Marks the caller's coins consumed by an internalized transaction's
 /// inputs as spent by it. Runs inside the ambient SQL transaction.
 ///
-/// `markUserInputsSpent` of the reference (wallet-toolbox
-/// storage/methods/internalizeAction.ts:73-97) looks the outpoints up without
-/// a user (:39-56) and closes every user's row at them. Here a call moves its
-/// caller's rows alone: another user's coin at the outpoint is closed for
+/// This differs from the reference. A call moves its caller's rows alone: another user's coin at the outpoint is closed for
 /// that user on evidence, never on this user's word.
 ///
 /// A row is marked only while it is `spendable` and its `spent_by` is NULL or

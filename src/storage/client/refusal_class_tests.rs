@@ -461,7 +461,7 @@ async fn review_refuses_a_txid_neither_empty_nor_sixty_four_hex() {
 async fn a_shared_store_is_typed_whatever_its_text_is_wrapped_in() {
     let (store, text) = shared_store();
     let forms = [
-        // The reference's wire error object, by the names it may carry.
+        // An error object of the wire, by the names it may carry.
         json!({"isError": true, "name": "WERR_INVALID_OPERATION", "message": text}),
         json!({"isError": true, "name": "WERR_INTERNAL", "message": text}),
         json!({"isError": true, "name": "WERR_INVALID_PARAMETER", "message": text, "parameter": "x"}),

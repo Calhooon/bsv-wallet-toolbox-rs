@@ -3654,7 +3654,7 @@ mod tests {
         assert_eq!(spent_by, None);
     }
 
-    /// In a store of several users the lookup is the caller's (the reference's :39-56 has no user):
+    /// In a store of several users the lookup is the caller's:
     /// another user's row at the outpoint keeps its state.
     #[tokio::test]
     async fn test_mark_inputs_spent_marks_the_callers_row_alone() {

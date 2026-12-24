@@ -89,7 +89,7 @@ pub async fn answer(
     auth: AuthId,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, Error> {
-    /// The parameter at `at`; the reference's `partial` lies flat here.
+    /// The parameter at `at`; a `partial` lies flat here.
     fn param<T: serde::de::DeserializeOwned>(body: &serde_json::Value, at: usize) -> T {
         let mut value = body["params"][at].clone();
         if let Some(object) = value.as_object_mut() {

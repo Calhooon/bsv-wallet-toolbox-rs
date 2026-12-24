@@ -242,8 +242,6 @@ async fn reads_failed(conn: &mut SqliteConnection, whose: Whose, txid: &str) -> 
 ///
 /// This is an optimization - instead of recursively fetching each ancestor,
 /// we can merge an entire stored BEEF that already contains the full ancestor chain.
-/// This matches the TypeScript approach where `input_beef` is stored and later
-/// merged directly during BEEF construction.
 ///
 /// The sources are [`get_tx_with_proof`]'s 2 to 4, in that order; each entry
 /// of a BEEF stands under the hash of its own bytes.

@@ -112,7 +112,7 @@ connection, with the requests of the transactions that user has.
 its caller as every `Auth` method does. `StorageClient` sends the `AuthId` its
 caller hands it (a `Wallet`'s, or the manager's for its active store). A server
 takes the identity of the authenticated connection and puts it over the one in
-`params[0]`, as the reference's binds it (S `:1121-1147`), then calls the
+`params[0]`, then calls the
 storage with that user. `update_transaction_status_after_post` has no wire
 method: a `StorageClient` answers it with this one, the per-instance words left
 out, so a server's store hears a success that names no instance.

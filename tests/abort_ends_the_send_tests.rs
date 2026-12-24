@@ -78,11 +78,9 @@ const REQUESTS: [&str; 14] = [
     "doubleSpend",
 ];
 
-/// The pair (`unprocessed`, `unsent`) is what the reference writes for a
-/// delayed broadcast (ts-stack@7adb87465 `processAction.ts:441`,
-/// `{ req: 'unsent', tx: 'unprocessed' }`): a store of this crate holds it
-/// once it has synced from a reference wallet. This crate's own delayed
-/// broadcast is (`sending`, `unsent`).
+/// The pair (`unprocessed`, `unsent`) is a payment that waits to be sent, as
+/// a sync can bring it. This crate's own delayed broadcast is (`sending`,
+/// `unsent`).
 #[tokio::test]
 async fn an_aborted_payment_is_never_posted() {
     never_posted_once_aborted("store").await;

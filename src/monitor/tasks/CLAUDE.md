@@ -413,7 +413,7 @@ FailAbandonedTask::new(storage: Arc<S>, timeout: Duration) -> Self
 - `timeout: Duration` - How long before a transaction is considered abandoned
 
 **Behavior:**
-1. Delegates to `storage.abort_abandoned(timeout)` which queries transactions with status 'unsigned' or 'unprocessed' older than the timeout and calls `abort_action` for each
+1. Delegates to `storage.abort_abandoned(timeout)` which queries transactions with status 'unsigned' or 'unprocessed' older than the timeout and aborts each, but for one whose request waits to be sent (`unsent`, `sending`)
 2. On error: records error in result
 
 ### Service Monitoring Tasks
