@@ -314,9 +314,12 @@ impl Replay {
                 anyhow::ensure!(*seconds > 0, "request age must be positive");
                 let age = chrono::Utc::now() - chrono::Duration::seconds(*seconds);
                 let result =
-                    sqlx::query("UPDATE proven_tx_reqs SET created_at = ?, updated_at = ?")
+                    sqlx::query(
+                        "UPDATE proven_tx_reqs SET created_at = ?1, updated_at = ?1, \
+                         history = json_replace(history, '$.offers.lastAt', ?2, '$.offers.triedAt', ?2)",
+                    )
                         .bind(age)
-                        .bind(age)
+                        .bind(age.to_rfc3339())
                         .execute(self.storage.writer())
                         .await?;
                 Ok(json!({"ok": {"agedRequests": result.rows_affected()}}))

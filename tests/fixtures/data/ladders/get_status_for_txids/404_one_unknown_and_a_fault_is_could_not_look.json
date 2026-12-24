@@ -1,5 +1,5 @@
 {
-  "about": "WhatsOnChain unknown, Bitails 500, BananaBlocks 404: one chain index's negative is not the answer; could not look.",
+  "about": "WhatsOnChain unknown, Bitails 500, BananaBlocks 404: one provider could not look, so two negatives are not the answer.",
   "ladder": "get_status_for_txids",
   "providers": [
     {
@@ -59,7 +59,7 @@
     "results": [
       {
         "ok": {
-          "error": "could not look: no chain index answered abababababababababababababababababababababababababababababababab",
+          "error": "could not look: not every status source answered for abababababababababababababababababababababababababababababababab",
           "name": "WoC",
           "results": [],
           "status": "error"

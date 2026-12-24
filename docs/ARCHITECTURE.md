@@ -449,8 +449,12 @@ unspent beside one not listed, a lone answer) is `status: "error"` with
 outpoint only: for a script's question it is neither asked nor counted.
 `get_raw_tx` is "not found" only when every explorer says no such
 transaction; one fault makes the absence unknown (`could_not_look`).
-`get_status_for_txids` is could-not-look when no chain index answered; two
-chain indexes saying unknown override a broadcaster's known.
+`get_status_for_txids` is `unknown` only when every configured source
+answered that it does not know the transaction; one that holds it makes it
+`known`, and one that could not look makes it could-not-look. With every
+source answering and none placing it, Arcade's orphan word makes it `orphan`:
+held, so nothing is retired or ended on it, and not on the network, so nothing
+is raised; an offer may be made.
 
 **The spender words (#96).** `is_utxo` binds, then proves (`spend_evidence`):
 a provider names the spender (WhatsOnChain's spent route, BananaBlocks' txo
@@ -525,8 +529,9 @@ instance's result on the request. What comes back is classified
 moves the request to `unmined` and the transaction to `unproven`; every other
 word (a refusal, a 465, a double-spend word named or not, an orphan-mempool
 hold, a transient word, no broadcaster reached) is written on the request's
-history, the request stays `unsent` for the re-ask on the cadence
-(`send_waiting_reask_minutes`: one minute, doubling, capped at sixty-four), and
+history, the request stays `unsent` for the next offer by the schedule
+(`services::cadence::next_act`: an hour, doubling, capped at a day; the hold of
+a received payment nobody took ends at its eighth offer), and
 a competitor the word names is queued for a proof ask. Only a competitor's
 proof checked against our headers writes `doubleSpend`.
 
@@ -571,13 +576,13 @@ proof checked against our headers writes `doubleSpend`.
 | the default tracker never takes an explorer's root | `tracker.md section 2` | `the_default_tracker_never_takes_an_explorers_root` |
 | no proof is fetched from an explorer without a header service | `tracker.md section 2` | `no_proof_is_fetched_from_an_explorer_without_a_header_service` |
 | a served path the tracker refuted is a refutation, not a proof | `tracker.md section 4` (`proofFailed`) | `a_served_path_the_tracker_refuted_is_a_refutation_not_a_proof` |
-| two chain indexes saying unknown override a broadcaster's known | `broadcaster.md section 1 B1` | `test_two_chain_indexes_unknown_override_a_broadcasters_known` |
+| absent is every status source's clean answer, and any source that holds the transaction ends the question | `broadcaster.md section 1 B1` | `test_the_status_verdict_is_the_rule_over_all_81_rows_from_both_starts`, `tests/absent_tests.rs` |
 | every rejection code is a hint that keeps the word | `broadcaster.md section 1 B5` | `every_rejection_code_is_a_hint_that_keeps_the_word` |
 | a 465 naming a competitor without its proof writes no word and queues it | `broadcaster.md section 1 B5`; `tracker.md section 1` (`conflicted`) | `a_465_naming_a_competitor_without_its_proof_writes_no_word_and_queues_it` |
 | a 465 naming a competitor whose proof meets our header writes `doubleSpend` | `tracker.md section 1` (`conflicted`) | `a_465_naming_a_competitor_whose_proof_meets_our_header_writes_the_double_spend_word` |
 | a double-spend word naming no competitor writes no word and schedules the re-ask | `tracker.md section 2` | `a_double_spend_word_naming_no_competitor_writes_no_word_and_schedules_the_reask` |
 | a refusal from every source is still a hint | `broadcaster.md section 1 B3` (instances never vote) | `a_refusal_from_every_source_is_still_a_hint` |
-| the cadence is one to sixty-four minutes, doubling | `wallet.md section 4` (the age re-ask on the host's clock) | `the_cadence_is_one_to_sixty_four_minutes_doubling` (`--test rule_28_cadence_tests`) |
+| the broadcasters, when none answers, are left alone for one to sixty-four minutes, doubling | `wallet.md section 4` (the age re-ask on the host's clock) | `the_cadence_is_one_to_sixty_four_minutes_doubling` (`--test rule_28_cadence_tests`) |
 | the sticky provider never moves ahead of a configured Arcade | (no charter) | `sticky_never_moves_ahead_of_a_configured_arcade` |
 | every ladder scene under `tests/fixtures/data/ladders/` replays from its fixture | (no charter; #53) | `ladder_fixtures_replay` (a lib test, included from `src/services/ladder_fixtures_tests.rs`; not in the `fixtures` integration binary) |
 | the status scene's 429 without Retry-After closes the rung at 999 ms and reopens it at 1000 ms on a controlled clock | (no charter window; #194, WhatsOnChain's one-second default) | `ladder_status_429_without_retry_after_uses_the_controlled_clock` |
@@ -684,9 +689,9 @@ wallet's store, so its writes queue on the same writer. The fifteen tasks, from
 | `new_header` | 60 s | the header service's tip (height and hash), never a courier | `monitor_state`: the ring of recent tips and the proof gate (`set_max_acceptable_proof_height`) once a header stayed the tip a full cycle; a remembered hash the service no longer carries is queued for the reorg task |
 | `reorg` | 60 s | queued deactivated headers aged ten minutes (`REORG_PROCESS_DELAY_SECS`), the stored anchors citing them, one local header read per height | a moved root replaced from a checked provider proof, or demoted (`demote_stale_proof`), at most `REPROVES_PER_PASS` (4) a pass; a header unreadable three times (`MAX_RETRY_COUNT`) is dropped |
 | `review_proven_txs` | 10 min | the anchors in the last `REVIEW_HEIGHTS` (12) heights below the gate, one canonical header per height | an empty stored block hash filled when its root is canonical; a moved anchor re-proved or demoted, a few a pass |
-| `check_for_proofs` | 60 s (runs on the header flag or a two hour fallback) | the requests owed a proof, the courier | the funnel (section 4): `proven_txs`, `proof_root_checks`, request and transaction `completed`; attempts on the request; adoption of proof-less transactions |
+| `check_for_proofs` | 60 s (runs on the header flag, when a re-ask is due, or on a two hour fallback) | the requests owed a proof, the courier | the funnel (section 4): `proven_txs`, `proof_root_checks`, request and transaction `completed`; attempts on the request; adoption of proof-less transactions; a payment a broadcaster took is asked after by the schedule (`next_act`), and offered again where every status source answered that it does not know it (`storage_sqlx/reasks.rs`, #943) |
 | `arcade_events` | 60 s health cadence; the SSE stream is persistent | Arcade's status frames on the wallet's own stream | SEEN words: request `unmined`, transaction `unproven`; MINED with an inline BUMP through the funnel; a busy returns as `StoreBusy`, other missed ingests raise the proof flag; REJECTED and DOUBLE_SPEND_ATTEMPTED recorded as hints, the named competitors queued; `reorg_unmined` raises the flag and changes nothing |
-| `send_waiting` | 5 min (minimum age 30 s; a local try-lock beside the task lock) | `unsent` and `sending` requests due by the cadence, their stored bytes | the BEEF rebuilt and posted; an acceptance: request `unmined`, transaction `unproven`; every other word a hint on the history, the request left `unsent`, a competitor queued; stored bytes that are no transaction, with no other copy held: ended by `retire_undeliverable_txid`, and told |
+| `send_waiting` | 5 min (minimum age 30 s; a local try-lock beside the task lock) | `unsent` and `sending` requests due by the schedule, their stored bytes | the BEEF rebuilt and posted; an acceptance: request `unmined`, transaction `unproven`; every other word a hint on the history, the request left `unsent`, a competitor queued; a received payment whose eighth offer nobody took: transaction `failed`, request `invalid` (`storage_sqlx/offers.rs`, #943); stored bytes that are no transaction, with no other copy held: ended by `retire_undeliverable_txid`, and told |
 | `fail_abandoned` | 5 min (timeout 5 min) | `unsigned` and `unprocessed` outgoing transactions older than the timeout | `abort_action` on each: inputs released, status `failed` |
 | `unfail` | 10 min | `failed` transactions whose request is `invalid` or `doubleSpend` (hourly backoff), and `unfail` requests; the courier | a transaction the network knows: request `unmined`, transaction `unproven`; an `unfail` request with no proof back to `invalid`; a provider error holds it |
 | `check_no_sends` | 24 h | `nosend` requests, the courier | `synchronize_transaction_statuses` when a proof is found (its own doc says that pass does not cover `nosend`) |

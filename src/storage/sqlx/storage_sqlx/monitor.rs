@@ -12,6 +12,18 @@ use super::{
 
 #[async_trait]
 impl MonitorStorage for StorageSqlx {
+    fn set_offer_pace(&self, pace: crate::services::cadence::OfferPace) -> Result<()> {
+        self.set_offer_pace_impl(pace)
+    }
+
+    fn reask_is_due(&self) -> bool {
+        StorageSqlx::reask_is_due(self)
+    }
+
+    async fn ask_for_proof_next(&self, txid: &str) -> Result<()> {
+        self.ask_for_proof_next_impl(txid).await
+    }
+
     async fn max_acceptable_proof_height(&self) -> Result<u32> {
         let mut conn = self.pool().acquire().await?;
         super::monitor_state::read_proof_gate_on(&mut conn).await
@@ -197,6 +209,8 @@ impl MonitorStorage for StorageSqlx {
                     BROADCAST_STATUS_SEEN,
                 )
                 .await?;
+                super::record_last_take_on(&mut tx, txid, &[(provider, BROADCAST_STATUS_SEEN)])
+                    .await?;
             }
             super::commit(tx).await?;
             return Ok(false);

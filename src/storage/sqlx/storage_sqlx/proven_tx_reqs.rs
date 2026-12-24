@@ -1,5 +1,6 @@
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
+use super::history_off_schedule;
 use super::list_outputs::{bind_all, push_page};
 use super::{
     commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, Row, StorageSqlx,
@@ -288,8 +289,9 @@ impl StorageSqlx {
                 continue;
             }
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE proven_tx_reqs SET status = 'unmined', proven_tx_id = NULL, updated_at = ? \
-                 WHERE {ASKS_AGAIN}"
+                "UPDATE proven_tx_reqs SET status = 'unmined', proven_tx_id = NULL, updated_at = ?, \
+                 history = {} WHERE {ASKS_AGAIN}",
+                history_off_schedule!()
             )))
             .bind(now)
             .bind(&txid)

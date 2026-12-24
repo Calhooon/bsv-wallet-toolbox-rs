@@ -221,7 +221,19 @@ async fn a_damaged_request_ends_only_when_a_status_source_does_not_know_it() {
     assert!(told.log.unwrap().contains("ask again"));
     assert_eq!(words(&s, &l.p).await, ("sending".into(), "unsent".into()));
 
-    sqlx::query("UPDATE proven_tx_reqs SET updated_at = created_at")
+    // Nothing was posted: no offer is counted, and it waits an hour.
+    let posts: i64 = sqlx::query_scalar(
+        "SELECT history ->> '$.offers.posts' FROM proven_tx_reqs WHERE txid = ?",
+    )
+    .bind(&l.p)
+    .fetch_one(s.pool())
+    .await
+    .unwrap();
+    assert_eq!(posts, 0);
+    let pass = s.send_waiting_transactions(std::time::Duration::ZERO);
+    assert!(pass.await.unwrap().is_none(), "not before its wait");
+    sqlx::query("UPDATE proven_tx_reqs SET history = json_set(history, '$.offers.lastAt', ?)")
+        .bind((chrono::Utc::now() - chrono::Duration::minutes(60)).to_rfc3339())
         .execute(s.writer())
         .await
         .unwrap();

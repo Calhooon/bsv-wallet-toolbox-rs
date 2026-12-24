@@ -18,6 +18,8 @@
 
 #[path = "common/internalize_payment.rs"]
 mod common;
+#[path = "common/offer_clock.rs"]
+mod offer_clock;
 
 use std::sync::Arc;
 
@@ -336,9 +338,9 @@ async fn internalize_taken_by_one_instance_is_unproven_and_counted() {
 
 /// Backdate `txid`'s request so the send-waiting task finds it due.
 async fn due(wallet: &TestWallet, txid: &str) {
-    let past = chrono::Utc::now() - chrono::Duration::hours(3);
-    sqlx::query("UPDATE proven_tx_reqs SET created_at = ?, updated_at = ? WHERE txid = ?")
-        .bind(past)
+    let past = chrono::Utc::now() - chrono::Duration::days(1);
+    offer_clock::last_post_at(wallet.storage(), txid, past).await;
+    sqlx::query("UPDATE proven_tx_reqs SET created_at = ? WHERE txid = ?")
         .bind(past)
         .bind(txid)
         .execute(wallet.storage().writer())
