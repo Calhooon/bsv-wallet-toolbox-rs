@@ -345,32 +345,17 @@ jobs:
           shared-key: checks
           save-if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
 
-      # The vector-backed tests: the Arcade status vector
+      # The vector-backed tests, with `sqlite` alone: the Arcade status vector
       # (tests/vectors/arcade_status_verdicts.json) through its three surfaces and
-      # the push, the same vector's word table in the library, the six rows of the
-      # broadcast-body replay (tests/vectors/broadcast_body/) through the ARC
-      # provider, and the cross-SDK vectors of test_vectors/.
-      - name: vectors, the vector files are present
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          test -s tests/vectors/arcade_status_verdicts.json
-          test -s tests/vectors/reoffer_pace_vectors.json
-          test -s test_vectors/keys/brc29.json
-          for r in example_atomic_payment example small_chain_atomic_true small_chain_true lone_atomic lone; do
-            test -s "tests/vectors/broadcast_body/$r.bin"
-          done
-
+      # the push, the six rows of the broadcast-body replay
+      # (tests/vectors/broadcast_body/) through the ARC provider, and the
+      # cross-SDK vectors of test_vectors/. A vector file that is missing fails
+      # the test that reads it (each is included at compile time, or read with a
+      # panic), and the vector's word table in the library is a lib test of the
+      # Test Suite.
       - name: vectors, the Arcade status vector, the broadcast-body rows and the cross-SDK vectors
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo test --features sqlite --test arcade_status_vector_tests --test arc_broadcast_body_tests --test test_vectors --verbose
-
-      # A filter that matches nothing passes; the grep refuses a renamed test.
-      - name: vectors, the vector's word table in the library
-        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          set -o pipefail
-          cargo test --features sqlite --lib services::providers::arcade::tests::every_arcade_word_has_the_verdict_of_its_class -- --exact | tee "$RUNNER_TEMP/word-table.log"
-          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/word-table.log"
 
       - name: fixtures, replay the golden fixtures
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
