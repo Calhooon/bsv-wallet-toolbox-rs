@@ -1,5 +1,5 @@
 //! A store of one user, held to what the version before the users of a txid
-//! shared one request (`94cc7eb5`) answers.
+//! shared one request (`b189a2a5`) answers.
 //!
 //! THE DOORS a signed transaction goes through: `createAction` that signs,
 //! `createAction` then `signAction`, `internalizeAction` of the wallet's own
