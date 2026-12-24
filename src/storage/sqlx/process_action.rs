@@ -906,8 +906,9 @@ async fn prepare_stored_posts(
 }
 
 /// The caller's `nosend` rows named here whose request was already posted
-/// (for another user's row of the txid) follow it: `unproven`. A set with a
-/// `failed` member sends nothing and moves nothing.
+/// (for another user's row of the txid, so in no store of one user) follow
+/// it: `unproven`. A set with a `failed` member sends nothing and moves
+/// nothing.
 async fn follow_sent_requests(
     storage: &StorageSqlx,
     user_id: i64,
@@ -917,7 +918,7 @@ async fn follow_sent_requests(
         return Ok(());
     }
     for post in posts.iter().filter(|p| p.kept && p.status == "unproven") {
-        sqlx::query("UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ? AND user_id = ? AND status = 'nosend'")
+        sqlx::query("UPDATE transactions SET status = 'unproven', updated_at = ?1 WHERE transaction_id = ?2 AND user_id = ?3 AND status = 'nosend' AND EXISTS (SELECT 1 FROM users WHERE user_id <> ?3)")
             .bind(Utc::now()).bind(post.transaction_id).bind(user_id)
             .execute(&mut *storage.writer_conn().await?).await?;
     }
@@ -1403,6 +1404,7 @@ async fn queue_sends(
     // the caller's own transaction row of it reads `nosend`. For any other
     // nothing is written, and the answer says what that row reads.
     let own = args.txid.as_deref().filter(|_| args.is_new_tx);
+    let shared = holds_another_user_on(&mut *tx, user_id).await?;
     for txid in txids_to_broadcast {
         if own != Some(txid.as_str()) {
             let word: Option<String> = sqlx::query_scalar(
@@ -1424,12 +1426,14 @@ async fn queue_sends(
         let req = find_proven_tx_req_by_txid(&mut *tx, txid).await?;
 
         if let Some((_, current_status)) = req {
-            // A request already posted: this caller's rows follow it. The
-            // monitor completes them beside a proof.
-            let already_sent = matches!(
-                current_status.as_str(),
-                "unmined" | "callback" | "unconfirmed" | "unproven" | "completed"
-            );
+            // A request already posted: where another user may have posted
+            // it, this caller's rows follow it. The monitor completes them
+            // beside a proof.
+            let already_sent = match current_status.as_str() {
+                "unmined" | "unproven" | "completed" => true,
+                "callback" | "unconfirmed" => shared,
+                _ => false,
+            };
             // The wallet posts the action it signs whatever its request
             // reads; a named transaction, only one this write moves.
             let is_own = own == Some(txid.as_str());
@@ -1460,7 +1464,9 @@ async fn queue_sends(
                 queue_request(&mut *tx, txid, user_id, batch.as_deref()).await?;
                 TransactionStatus::Sending
             };
-            update_transaction_status_by_txid(&mut *tx, txid, user_id, word.as_str()).await?;
+            if shared || !already_sent {
+                update_transaction_status_by_txid(&mut *tx, txid, user_id, word.as_str()).await?;
+            }
             send_with_results.push(SendWithResult {
                 txid: txid.clone(),
                 status: word.as_str().to_string(),
