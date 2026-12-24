@@ -44,16 +44,6 @@ pub(crate) fn checked_proof_condition(txid_expr: &str) -> String {
     format!("EXISTS (SELECT 1 FROM {CHECKED_PROOF_JOIN} WHERE p.txid = {txid_expr})")
 }
 
-/// Does the store hold a proof of `txid` it checked
-/// ([`checked_proof_condition`])?
-pub(crate) async fn has_checked_proof_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
-    let sql = format!("SELECT {}", checked_proof_condition("?1"));
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(txid)
-        .fetch_one(&mut *conn)
-        .await?)
-}
-
 /// The join of a stored proof with its root check: the one text the door
 /// ([`checked_proof_condition`]) and migration 006 both read. A row of a
 /// transaction of exactly 64 bytes is no checked proof whatever record

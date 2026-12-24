@@ -167,7 +167,7 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     txid: &str,
 ) -> Result<Option<BeefTxData>> {
     // In a store of one user a row's bytes are taken as they stand.
-    let several = super::super::storage_sqlx::holds_several_users_on(&mut *conn).await?;
+    let several = super::super::several::holds_several_users_on(&mut *conn).await?;
     let serves = |raw: &[u8]| !several || crate::proof_leaf::hashes_to(raw, txid);
     let failed = || Error::FailedAncestor {
         txid: txid.to_string(),

@@ -63,7 +63,6 @@ mod writer;
 pub(crate) use door_notes::InstanceNote;
 pub(crate) use offers::OFFERED_AGAIN_NOTE;
 pub(crate) use outputs::{output_from_row, sequence_number_from_row};
-pub(super) use proven_tx_reqs::notify_of;
 pub use proven_tx_reqs::{UnprovenAdoption, ADOPT_UNPROVEN_TX_LIMIT};
 pub(crate) use proven_txs::{
     bump_leaf_index, hashing_copy_on, store_validated_proof_on, StoreProofOutcome,
@@ -75,13 +74,9 @@ pub use retirement::RetireOutcome;
 pub(super) use send_waiting::append_req_history_note;
 pub(in crate::storage::sqlx) use send_waiting::REQ_HISTORY_NOTES_KEPT;
 use stale_proofs::demote_linked_proof_on;
-pub(super) use stale_proofs::{
-    demote_stale_proof_on, end_request_beside_on, is_past_the_post, live_rows_on, request_need_on,
-    serve_request_on, Beside, EndedOn, RequestNeed,
-};
+pub(super) use stale_proofs::{demote_stale_proof_on, live_rows_on};
 pub(super) use sync_state::find_or_insert_sync_state_on;
 pub(super) use transactions::RAW_TX_REQ_STATUSES;
-pub(super) use users::{holds_another_user_on, holds_several_users_on};
 
 use std::collections::{HashMap, HashSet};
 

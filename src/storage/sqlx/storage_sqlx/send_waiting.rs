@@ -218,8 +218,7 @@ impl StorageSqlx {
         if !matches!(status.as_str(), "unsent" | "sending" | "unprocessed") {
             return Ok(());
         }
-        let shared =
-            super::super::competitor_proof::waits_for_another_on(&mut tx, txid, user_id).await?;
+        let shared = super::super::several::waits_for_another_on(&mut tx, txid, user_id).await?;
         let attempts = attempts.saturating_add(i64::from(!shared));
         let now = chrono::Utc::now();
         // No broadcaster answered: no word about the payment, and the
@@ -311,7 +310,7 @@ impl StorageSqlx {
 
         let several = {
             let mut conn = self.pool().acquire().await?;
-            super::holds_several_users_on(&mut conn).await?
+            super::super::several::holds_several_users_on(&mut conn).await?
         };
         let mut send_with_results = Vec::new();
         // Has a broadcaster answered in this pass?

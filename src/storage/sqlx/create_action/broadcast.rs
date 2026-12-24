@@ -1,7 +1,7 @@
 use super::super::recovery_records::record_inputs_on;
+use super::super::several::holds_several_users_on;
 use super::super::storage_sqlx::{
-    bump_leaf_index, commit, holds_several_users_on, store_validated_proof_on, StoreProofOutcome,
-    ValidatedProofRow,
+    bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
 };
 use super::beef_graph::prune_beef_to_roots;
 use super::beef_storage::BeefTxData;

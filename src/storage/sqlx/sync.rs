@@ -1055,7 +1055,7 @@ async fn fetch_proven_tx_reqs_for_sync(
                 attempts: row.get("attempts"),
                 history: row.get("history"),
                 notified: notified_val != 0,
-                notify: super::storage_sqlx::notify_of(&notify, row.get("held"))?,
+                notify: super::several::notify_of(&notify, row.get("held"))?,
                 raw_tx: row.try_get("raw_tx").ok().flatten(),
                 input_beef: row.try_get("input_beef").ok().flatten(),
                 proven_tx_id: row.get("proven_tx_id"),

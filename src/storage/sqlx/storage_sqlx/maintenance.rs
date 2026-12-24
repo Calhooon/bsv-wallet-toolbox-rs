@@ -502,7 +502,7 @@ impl StorageSqlx {
                 }
                 self.retire_poisoned_descendants(
                     services.as_deref(),
-                    super::EndedOn::TheUsersWord,
+                    crate::storage::sqlx::several::EndedOn::TheUsersWord,
                     txid,
                     *transaction_id,
                     now,

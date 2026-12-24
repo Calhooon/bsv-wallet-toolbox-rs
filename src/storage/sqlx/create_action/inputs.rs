@@ -192,7 +192,7 @@ async fn get_locking_script_from_raw_tx(
     .bind(user_id)
     .fetch_all(&mut *conn)
     .await?;
-    let several = super::super::storage_sqlx::holds_several_users_on(&mut *conn).await?;
+    let several = super::super::several::holds_several_users_on(&mut *conn).await?;
     copies
         .iter()
         .filter(|raw| !several || crate::proof_leaf::hashes_to(raw, txid))

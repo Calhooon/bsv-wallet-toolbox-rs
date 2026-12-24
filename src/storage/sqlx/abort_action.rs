@@ -40,8 +40,8 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
-use super::held_receipts::{checked_proof_condition, has_checked_proof_on};
-use super::storage_sqlx::{end_request_beside_on, holds_another_user_on, EndedOn};
+use super::held_receipts::checked_proof_condition;
+use super::several::{end_request_beside_on, has_checked_proof_on, holds_another_user_on, EndedOn};
 use super::StorageSqlx;
 
 // =============================================================================
@@ -414,7 +414,7 @@ async fn request_accepting_word(
         "unmined" | "callback" | "unconfirmed" | "completed" | "unfail"
     ) || linked
     {
-        let cause = super::unmined_cause::cause_noted(&history).filter(|_| status == "unmined");
+        let cause = super::several::cause_noted(&history).filter(|_| status == "unmined");
         let cause = cause.map(|cause| format!(", {cause}")).unwrap_or_default();
         return Ok(Some(format!(
             "proof request past the post ('{status}'{cause})"

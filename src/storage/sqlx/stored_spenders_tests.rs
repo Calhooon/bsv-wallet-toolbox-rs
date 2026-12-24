@@ -487,7 +487,7 @@ async fn the_pending_spenders_are_read_by_the_index_on_status() {
     let s = storage().await;
     let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
         "EXPLAIN QUERY PLAN {}",
-        super::PENDING_CARRYING
+        crate::storage::sqlx::several::PENDING_CARRYING
     )))
     .bind(1_i64)
     .bind(1_i64)

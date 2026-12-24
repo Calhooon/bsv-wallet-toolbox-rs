@@ -1,7 +1,7 @@
 use super::super::abort_recovery::note_request_on;
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
-use super::super::unmined_cause::{row_read_on, UnminedCause};
+use super::super::several::{notify_of, row_read_on, UnminedCause};
 use super::history_off_schedule;
 use super::list_outputs::{bind_all, push_page};
 use super::{
@@ -35,30 +35,13 @@ async fn adoption_cause_on(
     conn: &mut sqlx::SqliteConnection,
     word: String,
 ) -> Result<UnminedCause> {
-    Ok(if super::holds_several_users_on(conn).await? {
-        UnminedCause::RowRead(word)
-    } else {
-        UnminedCause::NobodyElse
-    })
-}
-
-/// A request's `notify` with the ids of `held` (a JSON array) alone, any
-/// other key kept; `{}` where nothing is left or it does not read.
-pub(in crate::storage::sqlx) fn notify_of(notify: &str, held: &str) -> Result<String> {
-    let held: Vec<i64> = serde_json::from_str(held)?;
-    let mut stored: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(notify).unwrap_or_default();
-    if let Some(ids) = stored.remove("transactionIds") {
-        let ids = ids.as_array().into_iter().flatten();
-        let own: Vec<i64> = ids
-            .filter_map(serde_json::Value::as_i64)
-            .filter(|id| held.contains(id))
-            .collect();
-        if !own.is_empty() {
-            stored.insert("transactionIds".into(), own.into());
-        }
-    }
-    Ok(serde_json::Value::Object(stored).to_string())
+    Ok(
+        if super::super::several::holds_several_users_on(conn).await? {
+            UnminedCause::RowRead(word)
+        } else {
+            UnminedCause::NobodyElse
+        },
+    )
 }
 
 impl StorageSqlx {

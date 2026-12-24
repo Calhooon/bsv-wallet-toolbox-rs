@@ -16,8 +16,8 @@
 
 use sqlx::SqliteConnection;
 
-use super::held_receipts::{checked_proof_condition, was_taken};
-use super::storage_sqlx::{holds_several_users_on, is_past_the_post};
+use super::{holds_several_users_on, is_past_the_post};
+use crate::storage::sqlx::held_receipts::{checked_proof_condition, was_taken};
 use crate::Result;
 
 /// The note's `what`.

@@ -10,8 +10,7 @@
 
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{
-    BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_MINED,
-    BROADCAST_STATUS_SEEN,
+    BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
 };
 use crate::storage::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
@@ -35,9 +34,11 @@ use super::beef_verification::check_received_beef;
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer::{self, DoorAnswer};
 use super::recovery_records;
+use super::several::{
+    holds_another_user_on, record_mined_claim, serve_request_on, take_what_the_network_holds,
+};
 use super::storage_sqlx::{
-    holds_another_user_on, serve_request_on, store_validated_proof_on, InstanceNote,
-    StoreProofOutcome, ValidatedProofRow,
+    store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
 };
 use super::StorageSqlx;
 
@@ -667,7 +668,7 @@ pub async fn internalize_action_internal(
     // already spends is that transaction's (an action may name an output
     // from outside the store, received later). The reference stores it
     // spendable.
-    super::stored_spenders::close_spent_coins(&mut tx, (user_id, transaction_id), &txid).await?;
+    super::several::close_spent_coins(&mut tx, (user_id, transaction_id), &txid).await?;
 
     // Step 9b: Mark the wallet coins consumed by this transaction's INPUTS as
     // spent, inside the ambient SQL transaction.
@@ -1242,7 +1243,7 @@ async fn insert_proven_tx_from_bump(
 ///
 /// Returns `true` if a new req was created, `false` if one already existed
 /// (TS parity with `pr.isNew`), which is left to `serve_request_on`.
-async fn create_proven_tx_req(
+pub(super) async fn create_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
     raw_tx: &[u8],
@@ -1580,46 +1581,6 @@ fn door_note(instance: &str, word: &str) -> InstanceNote {
         instance: answer::clean_words(instance, answer::MAX_INSTANCE_NAME_BYTES),
         word: answer::clean_words(word, answer::MAX_INSTANCE_WORDS_BYTES),
     }
-}
-
-/// A receipt merged into the caller's own `nosend` transaction says that it
-/// was sent, by some other road: the status sources are asked once, nothing
-/// is posted, and one that holds it is the take, on record, in the write
-/// that makes the request (of `bytes`, the transaction and its BEEF) where
-/// there is none. Otherwise the transaction stays `nosend`, its user's to
-/// send or give up.
-async fn take_what_the_network_holds(
-    storage: &StorageSqlx,
-    check: &super::competitor_proof::CompetitorCheck,
-    (raw_tx, beef): (&[u8], &[u8]),
-    user: i64,
-) -> Result<()> {
-    let Ok(services) = storage.get_services() else {
-        return Ok(());
-    };
-    let answer =
-        super::process_action::reconcile_tx_status_via_services(&*services, check.txid()).await;
-    if answer.is_alive() {
-        let takers = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
-        let mut tx = storage.write_tx().await?;
-        create_proven_tx_req(&mut tx, check.txid(), raw_tx, beef, "nosend").await?;
-        let rows = super::competitor_proof::TakeRows::HeldOf(user);
-        super::competitor_proof::apply_take_on(&mut tx, check, &takers, rows, Utc::now()).await?;
-        super::storage_sqlx::commit(tx).await?;
-    }
-    Ok(())
-}
-
-/// The take of a transaction whose BUMP the tracker confirmed and whose
-/// proof row the LAG gate deferred: the chain holds it.
-async fn record_mined_claim(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
-    super::held_receipts::record_take_on(
-        conn,
-        txid,
-        BROADCAST_PROVIDER_CHAIN,
-        BROADCAST_STATUS_MINED,
-    )
-    .await
 }
 
 /// A take of the door's post, through the one write that applies a take

@@ -60,7 +60,7 @@
 use super::storage_sqlx::{history_when_taken, record_last_take_on};
 use sqlx::SqliteConnection;
 
-use super::storage_sqlx::{request_need_on, serve_request_on, Beside, RequestNeed};
+use super::several::{request_need_on, serve_request_on, Beside, RequestNeed};
 use super::StorageSqlx;
 use crate::storage::traits::WalletStorageReader;
 use crate::Result;
@@ -771,27 +771,6 @@ async fn raise_or_hold_on(
         }),
     )
     .await
-}
-
-/// Is `txid`'s request still to be sent while the transaction of a user
-/// other than `user_id` needs it (`request_need_on`)?
-pub(super) async fn waits_for_another_on(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    user_id: i64,
-) -> Result<bool> {
-    let waits: i64 = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM proven_tx_reqs \
-         WHERE txid = ? AND status IN ('unsent', 'sending'))",
-    )
-    .bind(txid)
-    .fetch_one(&mut *conn)
-    .await?;
-    if waits == 0 {
-        return Ok(false);
-    }
-    let need = request_need_on(&mut *conn, txid, Beside::User(user_id)).await?;
-    Ok(need != RequestNeed::Nothing)
 }
 
 /// The note of a take that waits on a stored competitor whose root no

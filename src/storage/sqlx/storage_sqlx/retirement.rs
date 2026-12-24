@@ -220,7 +220,7 @@ impl StorageSqlx {
         let (descendants_restored, descendants_kept) = self
             .retire_poisoned_descendants_of(
                 None,
-                super::EndedOn::Evidence,
+                crate::storage::sqlx::several::EndedOn::Evidence,
                 txid,
                 transaction_id,
                 walked,

@@ -128,7 +128,7 @@ impl StorageSqlx {
             // the request's txid; with none held the BEEF keeps every entry.
             let copy = {
                 let mut conn = self.pool().acquire().await?;
-                if super::holds_several_users_on(&mut conn).await? {
+                if crate::storage::sqlx::several::holds_several_users_on(&mut conn).await? {
                     let copy = super::hashing_copy_on(&mut conn, subject, raw_tx.as_deref());
                     copy.await?.map(|copy| copy.raw_tx)
                 } else {

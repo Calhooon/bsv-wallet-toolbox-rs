@@ -20,8 +20,8 @@ use chrono::{DateTime, Utc};
 use super::retirement::fail_rows_on;
 use super::send_waiting::{append_req_history_note, history_object};
 use super::{
-    commit, hashing_copy_on, holds_several_users_on, parse_input_txids, rebuild_beef_for_post,
-    Error, Result, StorageSqlx, TableProvenTxReq, WalletServices,
+    commit, hashing_copy_on, parse_input_txids, rebuild_beef_for_post, Error, Result, StorageSqlx,
+    TableProvenTxReq, WalletServices,
 };
 use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::services::cadence::{
@@ -30,7 +30,7 @@ use crate::services::cadence::{
 use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::process_action::{reconcile_tx_status_via_services, AliveCheck};
 use crate::storage::sqlx::recovery_records::{carried_whole, record_posted_on};
-use crate::storage::sqlx::unmined_cause::UnminedCause;
+use crate::storage::sqlx::several::{holds_several_users_on, UnminedCause};
 
 /// The key of a request's history that holds its [`Offers`].
 const OFFERS_KEY: &str = "offers";

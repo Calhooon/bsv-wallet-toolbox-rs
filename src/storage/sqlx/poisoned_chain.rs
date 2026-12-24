@@ -53,7 +53,8 @@ use crate::services::broadcast_memory::{
 use crate::services::WalletServices;
 
 use super::locked_inputs::locked_verdict_label;
-use super::storage_sqlx::{end_request_beside_on, holds_several_users_on, EndedOn, StorageSqlx};
+use super::several::{end_request_beside_on, holds_several_users_on, EndedOn};
+use super::storage_sqlx::StorageSqlx;
 
 /// Transaction statuses a poisoned descendant may be in to be retired.
 /// `completed` refuses the whole retire; creation-time statuses
