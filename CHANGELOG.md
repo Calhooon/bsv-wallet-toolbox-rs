@@ -149,7 +149,8 @@
     are left.
     Nothing is read at open. Three `monitor_state` rows
     (`tx_inputs_read_to:` and the table) say how far it is. A store whose
-    host runs no `Monitor` answers the same, slower.
+    host runs no `Monitor` answers the same, slower. The proofs and the
+    offers of that pass are not kept waiting for it.
   - A limit: a transaction that a version older than 0.14.0 writes on a
     migrated store is not in the records until this version next catches up,
     and bytes such a version writes into a row that already existed are not
@@ -157,7 +158,12 @@
   - Two transactions that stand and spend one coin cannot both be mined. The
     change of the mined one is offered, else of the one the coin's row names,
     else of the oldest; the others', and that of what is built on them, is
-    withheld.
+    withheld. What is withheld is read again after any write to the store,
+    and otherwise kept, on one connection more while there is any.
+  - A payment kept with `noSend` and aborted, which the network takes after
+    all, has its change back also where the status review ran in between: the
+    review closed it, the abort's mark did not name it, and it stayed closed
+    for good. An abort made by an earlier version keeps the mark it wrote.
   - The change of a transaction built on one that is `failed` is withheld
     while that one is, to any depth, though another built on it is mined.
     What is built on a `completed` transaction is offered. A transaction
