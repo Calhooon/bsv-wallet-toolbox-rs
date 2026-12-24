@@ -241,7 +241,8 @@ pub enum Error {
     /// a store whose one user has synced with it. Nothing is written. A store
     /// of several users is an active store only; a wallet leaves it by a sync
     /// out of it, and then uses the copy alone. A `StorageClient` answers it
-    /// for a server whose refusal holds this text. The Display
+    /// for a server whose refusal holds this text, in a JSON-RPC error, a
+    /// chunk's result or an HTTP error. The Display
     /// begins exactly `Shared store: `; at the boundary it is
     /// `WalletRefusalClass::InvalidOperation`.
     #[error("{SHARED_STORE}{store}{SHARED_STORE_WAY_OUT}")]

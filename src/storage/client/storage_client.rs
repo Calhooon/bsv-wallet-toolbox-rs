@@ -573,10 +573,7 @@ impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
 
         if http_response.status >= 400 {
             let body_text = String::from_utf8_lossy(&http_response.body);
-            return Err(Error::NetworkError(format!(
-                "HTTP error {}: {}",
-                http_response.status, body_text
-            )));
+            return Err(Self::http_error(http_response.status, &body_text));
         }
 
         Self::parse_rpc_response(method, &http_response.body, id)
@@ -602,10 +599,7 @@ impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(Error::NetworkError(format!(
-                "HTTP error {}: {}",
-                status, body
-            )));
+            return Err(Self::http_error(status, &body));
         }
 
         let response_body = response
@@ -614,6 +608,25 @@ impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
             .or_door(|e| Error::NetworkError(format!("Failed to read response body: {}", e)))?;
 
         Self::parse_rpc_response(method, &response_body, id)
+    }
+
+    /// The error of an answer whose HTTP status is one: a store of another
+    /// user typed as at the store, where a server said it so, its text the
+    /// body or a text of the JSON the body is.
+    fn http_error(status: impl std::fmt::Display, body: &str) -> Error {
+        fn refusal_in(value: &Value) -> Option<Error> {
+            match value {
+                Value::String(text) => Error::shared_store_from(text),
+                Value::Array(values) => values.iter().find_map(refusal_in),
+                Value::Object(fields) => fields.values().find_map(refusal_in),
+                _ => None,
+            }
+        }
+        let refusal = match serde_json::from_str(body) {
+            Ok(value) => refusal_in(&value),
+            Err(_) => Error::shared_store_from(body),
+        };
+        refusal.unwrap_or_else(|| Error::NetworkError(format!("HTTP error {status}: {body}")))
     }
 
     /// Both transports share response correlation, wire aliases and errors.
@@ -1143,11 +1156,14 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageSync for StorageClient<W
         args: RequestSyncChunkArgs,
         chunk: SyncChunk,
     ) -> Result<ProcessSyncChunkResult> {
-        self.rpc_call(
-            "processSyncChunk",
-            vec![Self::to_value(&args)?, Self::to_value(&chunk)?],
-        )
-        .await
+        let params = vec![Self::to_value(&args)?, Self::to_value(&chunk)?];
+        let result: ProcessSyncChunkResult = self.rpc_call("processSyncChunk", params).await?;
+        // A server may say it in the result; any other error there is the
+        // caller's to read.
+        match result.error.as_deref().and_then(Error::shared_store_from) {
+            Some(refusal) => Err(refusal),
+            None => Ok(result),
+        }
     }
 }
 
