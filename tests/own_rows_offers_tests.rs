@@ -20,6 +20,22 @@ use two_users::{raw, Fixture, Tx};
 const OFFERS: &str =
     r#"{"offers":{"posts":5,"lastAt":"2026-12-01T12:00:00Z","triedAt":"2026-12-01T12:00:00Z"}}"#;
 
+/// Services whose one status source answers `status` for `t`.
+fn answering(t: &Tx, status: &str) -> Arc<MockWalletServices> {
+    let answer = MockResponse::Success(GetStatusForTxidsResult {
+        name: "a-source".into(),
+        status: "success".into(),
+        error: None,
+        results: vec![TxStatusDetail {
+            txid: t.0.clone(),
+            status: status.into(),
+            ..Default::default()
+        }],
+    });
+    let services = MockWalletServices::builder().get_status_for_txids_response(answer);
+    Arc::new(services.build())
+}
+
 impl Fixture {
     /// A's row of a payment and B's, beside a request that was offered.
     async fn offered(&self, ours: &str, theirs: &str, word: &str) -> Tx {
@@ -40,14 +56,19 @@ impl Fixture {
 
     /// The request's word, and what its history keeps of its offers.
     async fn kept(&self, t: &Tx) -> (String, serde_json::Value) {
+        let (word, mut history) = self.request_history(t).await;
+        (word, history["offers"].take())
+    }
+
+    /// The request's word and its history.
+    async fn request_history(&self, t: &Tx) -> (String, serde_json::Value) {
         let (word, history): (String, String) =
             ::sqlx::query_as("SELECT status, history FROM proven_tx_reqs WHERE txid = ?")
                 .bind(&t.0)
                 .fetch_one(self.store.pool())
                 .await
                 .unwrap();
-        let mut history: serde_json::Value = serde_json::from_str(&history).unwrap();
-        (word, history["offers"].take())
+        (word, serde_json::from_str(&history).unwrap())
     }
 }
 
@@ -114,18 +135,7 @@ impl Fixture {
             .execute(self.store.writer())
             .await
             .unwrap();
-        let absent = MockResponse::Success(GetStatusForTxidsResult {
-            name: "a-source".into(),
-            status: "success".into(),
-            error: None,
-            results: vec![TxStatusDetail {
-                txid: t.0.clone(),
-                status: "unknown".into(),
-                ..Default::default()
-            }],
-        });
-        let services = MockWalletServices::builder().get_status_for_txids_response(absent);
-        self.store.set_services(Arc::new(services.build()));
+        self.store.set_services(answering(&t, "unknown"));
         (t, rows)
     }
 
@@ -163,6 +173,80 @@ async fn a_bare_success_takes_a_received_payment_off_the_offers() {
     assert_eq!(f.words(&rows).await, ["unproven"]);
     let off = ("unmined".to_string(), serde_json::Value::Null);
     assert_eq!(f.kept(&t).await, off);
+}
+
+/// A request's history with a take on it, by a broadcaster that has pushed its
+/// word since, and the first block after it.
+const TAKEN: &str =
+    r#"{"reasks":{"reasks":3,"from":899000},"lastTake":{"by":["arc"],"pushedBy":"arc"}}"#;
+
+/// One user's success that names no broadcaster asks no status source, and
+/// writes the same whether one holds the transaction or not: the request
+/// `unmined`, a last take that names nobody, and the blocks counted anew.
+#[tokio::test]
+async fn a_bare_success_of_one_user_asks_no_source() {
+    let mut wrong = Vec::new();
+    for row in ["sending", "unproven", "nosend", "failed", "completed"] {
+        for request in ["unsent", "sending", "invalid", "unmined", "unknown"] {
+            for source in ["known", "mined", "unknown"] {
+                let f = Fixture::new().await;
+                let t = raw(None, 0x73, 5_000);
+                let ours = f.tx(f.a, &t, row, "a-payment", false).await;
+                f.req(&t, request, &[ours], 1).await;
+                ::sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+                    .bind(TAKEN)
+                    .bind(&t.0)
+                    .execute(f.store.writer())
+                    .await
+                    .unwrap();
+                let services = answering(&t, source);
+                f.store.set_services(services.clone());
+                f.bare_success(&t).await;
+
+                // A payment already waiting for its proof keeps its re-asks.
+                let history = if matches!(request, "unmined" | "unknown") {
+                    serde_json::json!({ "reasks": { "reasks": 3 }, "lastTake": { "by": [] } })
+                } else {
+                    serde_json::json!({ "lastTake": { "by": [] } })
+                };
+                let ours = match f.word(ours).await {
+                    word if matches!(row, "failed" | "completed") => word == row,
+                    word => word == "unproven",
+                };
+                let reads = services.call_count("get_status_for_txids");
+                let kept = f.request_history(&t).await;
+                if !ours || reads != 0 || kept != ("unmined".to_string(), history) {
+                    wrong.push(format!(
+                        "{row}, {request}, {source}: {reads} reads, {kept:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A bare success on a payment already ended leaves a request beside no live
+/// row: the proof pass reads its status at every pass, and nothing ends it.
+#[tokio::test]
+#[ignore = "states a history that is not handled yet: a request `unmined` beside ended rows alone is asked after for ever"]
+async fn a_request_beside_no_live_payment_is_not_asked_after_for_ever() {
+    let f = Fixture::new().await;
+    let t = raw(None, 0x74, 5_000);
+    let ours = f.tx(f.a, &t, "failed", "a-received", false).await;
+    f.req(&t, "invalid", &[ours], 1).await;
+    f.bare_success(&t).await;
+    let services = answering(&t, "unknown");
+    f.store.set_services(services.clone());
+    for block in 0..12 {
+        let height = f.store.set_max_acceptable_proof_height(901_000 + block);
+        height.await.unwrap();
+        f.store.synchronize_transaction_statuses().await.unwrap();
+        f.send_waiting().await;
+        f.store.un_fail().await.unwrap();
+        MonitorStorage::review_status(&f.store).await.unwrap();
+    }
+    assert!(services.call_count("get_status_for_txids") < 12);
 }
 
 /// A bare success on a received payment whose hold ended, one user's or two

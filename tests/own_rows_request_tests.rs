@@ -584,17 +584,22 @@ async fn signing_leaves_a_taken_request() {
     }
 }
 
-/// A success that names no instance, all a storage client's wire carries: a
-/// status source that holds the transaction is asked, and named; with none
-/// the request of the one user who has the transaction is `unmined` on that
-/// user's word, no take on record, and the monitor asks for its proof.
+/// A success that names no instance, all a storage client's wire carries. The
+/// request of the one user who has the transaction is `unmined` on that user's
+/// word, no take on record. Beside another user's payment that waits for the
+/// request, a status source that holds the transaction is named, and with none
+/// the request is still to be sent. Each way the monitor finds the proof.
 #[tokio::test]
-async fn a_success_with_no_name_asks_a_status_source() {
-    for held in [false, true] {
+async fn a_success_with_no_name_asks_a_source_for_another_user_alone() {
+    for (held, beside) in [(false, false), (true, false), (false, true), (true, true)] {
         let f = Fixture::with_tracker().await;
         let (t, inputs, _) = payment();
         let ours = f.tx(f.a, &t, "sending", "a-sent", true).await;
-        f.req(&t, "unsent", &[ours], 1).await;
+        let mut rows = vec![ours];
+        if beside {
+            rows.push(f.tx(f.b, &t, "sending", "b-received", false).await);
+        }
+        f.req(&t, "unsent", &rows, 1).await;
         f.set_input_beef(&inputs).await;
         f.store
             .set_services(unreachable(&t, if held { "known" } else { "unknown" }));
@@ -608,12 +613,15 @@ async fn a_success_with_no_name_asks_a_status_source() {
             .await
             .unwrap();
         assert_eq!(f.word(ours).await, "unproven");
-        assert_eq!(f.request(&t.0).await.0, "unmined");
-        assert_eq!(f.takes(&t).await.is_empty(), !held);
+        let word = if beside && !held { "unsent" } else { "unmined" };
+        assert_eq!(f.request(&t.0).await.0, word, "{held} {beside}");
+        assert_eq!(f.takes(&t).await.is_empty(), !(held && beside));
         f.proofs_open().await;
         f.store.set_services(taking(&t, true));
         f.monitor_pass().await;
-        assert_eq!(f.word(ours).await, "completed");
+        for row in rows {
+            assert_eq!(f.word(row).await, "completed", "{held} {beside}");
+        }
     }
 }
 

@@ -1696,8 +1696,9 @@ fn outcome_by_words(
 /// named instance's take or a status source, and is else left to its send.
 ///
 /// Behavior varies by `BroadcastOutcome`:
-/// - **Success**: tx->'unproven', req->'unmined' with its take on record; with
-///   none to name (no words, no status source), req->'unsent'.
+/// - **Success**: tx->'unproven', req->'unmined', the take on record where an
+///   instance or a status source is named; with none to name, beside another
+///   user's row that needs the request, req->'unsent'.
 /// - **Every other outcome** (a broadcaster's refusal, a 465 and every other
 ///   `is_rejection` code, Arcade's REJECTED, a double-spend word named or
 ///   not, an orphan-mempool hold, a transient word, no broadcaster reached):
@@ -1739,6 +1740,13 @@ pub(super) async fn refuse_unheld(storage: &StorageSqlx, user_id: i64, txid: &st
     Ok(())
 }
 
+/// Does the transaction of a user other than `user_id` need `txid`'s request?
+async fn another_needs_request(storage: &StorageSqlx, user_id: i64, txid: &str) -> Result<bool> {
+    let mut conn = storage.pool().acquire().await?;
+    let need = request_need_on(&mut conn, txid, Beside::User(user_id)).await?;
+    Ok(need != RequestNeed::Nothing)
+}
+
 /// [`update_transaction_status_after_broadcast_internal`] with the post's
 /// per-instance `words`: a success records the take in the same write as
 /// the status moves (`held_receipts::record_take_on`), each accepting
@@ -1746,9 +1754,9 @@ pub(super) async fn refuse_unheld(storage: &StorageSqlx, user_id: i64, txid: &st
 /// source holds a refused transaction, as the internalize door and
 /// send-waiting record theirs. So a later receipt of the txid by another
 /// user reads the take whichever services a host built (DECISIONS 29.1, the held word). With
-/// no words and no status source holding it (a host's bare success) nothing
-/// is recorded, and the request is `unmined`, or one the monitor sends where
-/// another user's row needs it.
+/// no words (a host's bare success) nothing is asked or recorded, and the
+/// request is `unmined`; where another user's row needs it the status sources
+/// are read once, and with none holding the transaction the monitor sends it.
 pub(crate) async fn update_transaction_status_after_post_words(
     storage: &StorageSqlx,
     user_id: i64,
@@ -1761,15 +1769,16 @@ pub(crate) async fn update_transaction_status_after_post_words(
     // word: with the per-instance words in hand, a success none of whose
     // entries names `txid` (a bundle accepted with no word about it) is no
     // word about `txid` (`broadcast::classify_for_txid`), and its own
-    // status is read once, as after a refusal; so is it for a success with
-    // no words at all (a host's own call, a remote client's). The outcome
-    // given stands for the caller's rows, and the request waits for a take
-    // with a name.
+    // status is read once, as after a refusal. With no words at all (a
+    // host's own call, a remote client's) the outcome given stands; it is
+    // read only where another user's row needs the request, which then waits
+    // for a take with a name.
     // So is a take one entry names beside another's double-spend word.
     let (outcome, unnamed) = outcome_by_words(outcome, words, txid);
     let outcome = &outcome;
+    let bare = words.is_empty() && outcome.is_success();
     let ask = unnamed
-        || (words.is_empty() && outcome.is_success())
+        || (bare && another_needs_request(storage, user_id, txid).await?)
         || matches!(
             outcome,
             BroadcastOutcome::DoubleSpend { .. }
