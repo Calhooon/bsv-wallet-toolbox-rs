@@ -49,7 +49,7 @@ share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
 Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
-differs and fixed 17; moves with bsv-rs #105 6; owner's word 9;
+differs and fixed 18; moves with bsv-rs #105 6; owner's word 8;
 reference-only 13; toolbox-only 20. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
@@ -154,7 +154,7 @@ hold, or a validation/encoding decision beyond renaming this storage wire.
 | D1 | `options.knownTxids:A[]?` | `H[]` V662-664 | H[] | moved with bsv-rs #105 at beta.2 |
 | D2 | `options.sendWith:A[]?` | `H[]` V670 | H[] | moved with bsv-rs #105 at beta.2 |
 | D3 | `options.returnTxidOnly:F?` | `returnTXIDOnly:F` V665 | same | moved with bsv-rs #105 at beta.2 |
-| D4 | `options.noSendChange:S[]? (H.N)` | `{txid:H,vout:N}[]` V667-669 | validated OutPoint objects | owner's word; distinct from #105's public BRC form |
+| D4 | `options.noSendChange:{txid:H,vout:N}[]` | same V682-684,702 | validated OutPoint objects | differs and fixed (#318); was `S[] (H.N)`, #105's public BRC form, which is not changed |
 | C missing defaults | optional arrays, options and numbers may be absent; own derived defaults | fully validated V751-806, default delayed true, flags derived from validated inputs | uses validated values | owner's word; validation/default behavior is not a wire rename |
 | Create extra | absent | `isTestWerrReviewActions:F,randomVals:N[]?,logger:O?` V710,728,565 | optional behavior/test hooks | reference-only |
 | Process | `isNewTx:F,isSendWith:F,isNoSend:F,isDelayed:F,reference:B?,txid:H?,rawTx:A?,sendWith:H[]` | same I352-361 | same | same |
@@ -314,13 +314,12 @@ embedded SDK types remain material interoperability limits. No public type,
 schema, pin, SQL implementation, or local storage fixture is changed.
 
 The captain should file separate findings for the owner groups: validated
-storage args and default semantics (including parsed `noSendChange` outpoints and
-listOutputs flags); proof-update request/result shape; sync deletion/proof/expiry metadata;
+storage args and default semantics (including the listOutputs
+flags); proof-update request/result shape; sync deletion/proof/expiry metadata;
 structured sync errors and logs; lifecycle and unsupported remote methods.
 The CLI uses a toolbox wallet against toolbox storage, so these wire renames
 are invisible unless it points at a reference server. Tell the bsv-rs captain
-that D1-D3, D5-D6 and D8 move with #105; D4 remains a separate
-validated-storage question. Re-run and review the witnesses when
+that D1-D3, D5-D6 and D8 move with #105. Re-run and review the witnesses when
 the dependency pin changes; do not auto-bless a mismatch.
 
 T1: work is limited to a request/result's fields, without a chain query.

@@ -165,6 +165,10 @@ fn create_action_to_wire(args: &mut Value) {
             }
         }
     }
+    let kept = args.pointer_mut("/options/noSendChange");
+    if let Some(kept) = kept.and_then(Value::as_array_mut) {
+        kept.iter_mut().for_each(outpoint_to_wire);
+    }
 }
 
 pub(super) fn request_params(method: &str, params: &mut [Value]) {
@@ -266,6 +270,11 @@ pub fn read_create_action_args(args: Value) -> Result<CreateActionArgs> {
     let inputs = args.get("inputs").and_then(Value::as_array);
     for (i, input) in inputs.into_iter().flatten().enumerate() {
         require_outpoint(input.get("outpoint"), &format!("inputs[{i}].outpoint"))?;
+    }
+    let kept = args.pointer("/options/noSendChange");
+    let kept = kept.and_then(Value::as_array);
+    for (i, outpoint) in kept.into_iter().flatten().enumerate() {
+        require_outpoint(Some(outpoint), &format!("options.noSendChange[{i}]"))?;
     }
     read("createAction", args)
 }

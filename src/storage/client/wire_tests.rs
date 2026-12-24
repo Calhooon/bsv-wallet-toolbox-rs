@@ -379,19 +379,26 @@ fn create_refusal(change: impl FnOnce(&mut Value)) -> String {
 }
 
 #[test]
-fn an_input_outpoint_is_read_as_the_reference_sends_it_and_no_other_way() {
+fn an_outpoint_is_read_as_the_reference_sends_it_and_no_other_way() {
     let hex = "ab".repeat(32);
     for txid in [hex.clone(), hex.to_uppercase()] {
         for vout in [0, 1, u32::MAX] {
             let mut request = create_request();
             request["inputs"][0]["outpoint"] = json!({"txid": txid, "vout": vout});
+            request["options"]["noSendChange"] = json!([{"txid": txid, "vout": vout}]);
             let read = super::read_create_action_args(request).unwrap();
             let text = Outpoint::from_string(&format!("{txid}.{vout}")).unwrap();
             assert_eq!(read.inputs.unwrap()[0].outpoint, text);
-            let mut params = [json!({}), json!({"inputs": [{"outpoint": text}]})];
+            let kept = read.options.unwrap().no_send_change.unwrap();
+            assert_eq!(kept, std::slice::from_ref(&text));
+            let mut params = [
+                json!({}),
+                json!({"inputs": [{"outpoint": text}], "options": {"noSendChange": [text]}}),
+            ];
             super::wire::request_params("createAction", &mut params);
-            let sent = &params[1]["inputs"][0]["outpoint"];
-            assert_eq!(*sent, json!({"txid": hex, "vout": vout}));
+            let sent = json!({"txid": hex, "vout": vout});
+            assert_eq!(params[1]["inputs"][0]["outpoint"], sent);
+            assert_eq!(params[1]["options"]["noSendChange"], json!([sent]));
         }
     }
     for old in [
@@ -405,6 +412,14 @@ fn an_input_outpoint_is_read_as_the_reference_sends_it_and_no_other_way() {
         let refusal = create_refusal(|request| request["inputs"][0]["outpoint"] = old.clone());
         assert!(
             refusal.starts_with("The inputs[0].outpoint parameter must be an object {txid, vout}"),
+            "{old}: {refusal}"
+        );
+        let refusal = create_refusal(|request| {
+            let kept = request["options"]["noSendChange"].as_array_mut().unwrap();
+            kept.push(old.clone());
+        });
+        assert!(
+            refusal.starts_with("The options.noSendChange[1] parameter must be an object"),
             "{old}: {refusal}"
         );
     }

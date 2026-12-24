@@ -9,7 +9,8 @@ use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::{LockingScript, UnlockingScript};
 use bsv_rs::transaction::{MerklePath, Transaction, TransactionInput, TransactionOutput};
 use bsv_rs::wallet::{
-    CreateActionArgs, CreateActionInput, CreateActionOutput, Outpoint, ProtoWallet,
+    CreateActionArgs, CreateActionInput, CreateActionOptions, CreateActionOutput, Outpoint,
+    ProtoWallet,
 };
 use bsv_wallet_toolbox_rs::storage::client::{read_create_action_args, StorageClient};
 use bsv_wallet_toolbox_rs::{AuthId, StorageSqlx, WalletStorageWriter};
@@ -88,6 +89,8 @@ struct Scene {
     auth: AuthId,
     /// The coins at `VOUTS` are the caller's own, in a basket of its own.
     named: String,
+    /// The coins at `VOUTS` are the wallet's change.
+    change: String,
 }
 
 /// A proven transaction of `LARGE_VOUT + 1` outputs, its coins at `VOUTS`
@@ -140,7 +143,7 @@ async fn scene() -> Scene {
     store.make_available().await.unwrap();
     let (user, _) = store.find_or_insert_user(&identity).await.unwrap();
     let named = seed(&store, user.user_id, 100_000, false).await;
-    seed(&store, user.user_id, 100_001, true).await;
+    let change = seed(&store, user.user_id, 100_001, true).await;
     let server = Arc::new(Server {
         store,
         read: Mutex::default(),
@@ -158,6 +161,7 @@ async fn scene() -> Scene {
         client: StorageClient::new_unauthenticated(ProtoWallet::new(Some(root)), url),
         auth: AuthId::with_user_id(&identity, user.user_id),
         named,
+        change,
     }
 }
 
@@ -220,6 +224,40 @@ async fn a_named_input_spends_the_same_coin_of_the_servers_store() {
             assert_eq!(made.inputs[0].source_txid, scene.named);
             assert_eq!(made.inputs[0].source_vout, vout);
             assert_eq!(scene.spent().await, [(scene.named.clone(), vout)]);
+        }
+    }
+}
+
+/// A `noSend` action spends one coin and names another as `noSendChange`: the
+/// server reads the outpoint of that coin of its store, which stays unspent.
+#[tokio::test]
+async fn a_named_no_send_change_is_the_same_coin_of_the_servers_store() {
+    for (spent, kept) in [(0, LARGE_VOUT), (LARGE_VOUT, 0), (0, 1)] {
+        for upper in [false, true] {
+            let scene = scene().await;
+            let txid = match upper {
+                true => scene.change.to_uppercase(),
+                false => scene.change.clone(),
+            };
+            let mut args = spending(outpoint(&scene.named, spent));
+            args.options = Some(CreateActionOptions {
+                no_send: Some(true),
+                no_send_change: Some(vec![outpoint(&txid, kept)]),
+                ..Default::default()
+            });
+            scene.client.create_action(&scene.auth, args).await.unwrap();
+            assert_eq!(scene.spent().await, [(scene.named.clone(), spent)]);
+
+            let read = scene.server.read.lock().unwrap().pop().unwrap();
+            let named = read.options.unwrap().no_send_change.unwrap();
+            assert_eq!(named.len(), 1);
+            let coin: Vec<(String, u32)> = sqlx::query_as("SELECT txid, vout FROM outputs WHERE txid = ? AND vout = ? AND change = 1 AND spendable = 1 AND spent_by IS NULL")
+                .bind(named[0].txid.to_string())
+                .bind(named[0].vout)
+                .fetch_all(scene.server.store.pool())
+                .await
+                .unwrap();
+            assert_eq!(coin, [(scene.change.clone(), kept)]);
         }
     }
 }
