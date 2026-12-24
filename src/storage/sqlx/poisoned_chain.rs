@@ -273,7 +273,6 @@ impl StorageSqlx {
         also: &[i64],
     ) -> Result<Vec<PoisonedTx>> {
         let mut conn = self.pool().acquire().await?;
-        let spends = super::spends::Spends::on_read(&mut conn).await?;
         let mut roots: Vec<i64> =
             sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ? LIMIT 1")
                 .bind(root_txid)
@@ -285,9 +284,9 @@ impl StorageSqlx {
         let held = !roots.is_empty();
         roots.extend(also);
         if !held {
-            roots.extend(spends.spenders_of(&mut conn, root_txid).await?);
+            roots.extend(super::spends::spenders_of(&mut conn, root_txid).await?);
         }
-        let line = spends.built_on(&mut conn, &roots).await?;
+        let line = super::spends::built_on(&mut conn, &roots).await?;
         let mut walked = line.walk(&roots);
         if !held {
             let first = roots.iter().filter(|id| !also.contains(id));

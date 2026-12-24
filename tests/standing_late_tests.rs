@@ -30,6 +30,8 @@ async fn spends_from_outside(store: &StorageSqlx, source: &str, on_row: bool) ->
     .execute(store.writer())
     .await
     .unwrap();
+    // Written by hand: the opening reads it, as an earlier version's row.
+    index_again(store).await;
     tx
 }
 
@@ -43,28 +45,23 @@ async fn in_basket(w: &W, basket: &str) -> usize {
 
 #[tokio::test]
 async fn a_payment_received_after_its_spender_is_not_offered() {
-    for caught_up in [false, true] {
-        let root = PrivateKey::random();
-        let (store, w) = open(&root, "1").await;
-        let sender = PrivateKey::random().public_key();
-        let (tx, m) = common::paying_derived(&root, &sender, PREFIX, SUFFIXES[0]);
-        let t = spends_from_outside(&store, &m, true).await;
-        if caught_up {
-            store.synchronize_transaction_statuses().await.unwrap();
-        }
-        let args = InternalizeActionArgs {
-            tx,
-            outputs: vec![common::payment(0, PREFIX, SUFFIXES[0], &sender.to_hex())],
-            description: "a payment in".into(),
-            labels: None,
-            seek_permission: None,
-        };
-        w.internalize_action(args, APP).await.unwrap();
-        seen(&store, &m).await;
-        assert!(listed(&w).await.is_empty(), "caught up: {caught_up}");
-        assert!(!offered(&store, &w, &m).await);
-        assert_eq!(coin(&store, &m).await, (false, Some(t.id())));
-    }
+    let root = PrivateKey::random();
+    let (store, w) = open(&root, "1").await;
+    let sender = PrivateKey::random().public_key();
+    let (tx, m) = common::paying_derived(&root, &sender, PREFIX, SUFFIXES[0]);
+    let t = spends_from_outside(&store, &m, true).await;
+    let args = InternalizeActionArgs {
+        tx,
+        outputs: vec![common::payment(0, PREFIX, SUFFIXES[0], &sender.to_hex())],
+        description: "a payment in".into(),
+        labels: None,
+        seek_permission: None,
+    };
+    w.internalize_action(args, APP).await.unwrap();
+    seen(&store, &m).await;
+    assert!(listed(&w).await.is_empty());
+    assert!(!offered(&store, &w, &m).await);
+    assert_eq!(coin(&store, &m).await, (false, Some(t.id())));
 }
 
 #[tokio::test]
@@ -146,8 +143,8 @@ async fn a_coin_a_sync_brings_beside_its_spender_is_not_offered() {
 // ---- 2. a standing payment whose bytes cannot be read
 
 /// X stands and spends the coin, whose row names Y, kept after X was given
-/// up. X's bytes read as nothing, in every place that holds them; the store
-/// is one no index was made of.
+/// up. X's bytes read as nothing, in every place that holds them, as the
+/// store is opened.
 async fn beside_an_unreadable() -> (StorageSqlx, W, String, [String; 2], Vec<u8>) {
     let (store, w, funds) = funded(1).await;
     let x = pay(&w, 1000).await;
@@ -162,11 +159,10 @@ async fn beside_an_unreadable() -> (StorageSqlx, W, String, [String; 2], Vec<u8>
     for statement in [
         "UPDATE transactions SET raw_tx = x'010203' WHERE txid = ?",
         "UPDATE proven_tx_reqs SET raw_tx = x'010203' WHERE txid = ?",
-        "DELETE FROM tx_inputs WHERE ? <> ''",
-        "DELETE FROM monitor_state WHERE key LIKE 'tx_inputs_read_to:%' AND ? <> ''",
     ] {
         sql(&store, statement, &x).await;
     }
+    index_again(&store).await;
     (store, w, funds[0].clone(), [x, y], raw)
 }
 
@@ -231,28 +227,24 @@ async fn an_unreadable_payment_holds_nothing_else() {
 
 #[tokio::test]
 async fn a_payment_whose_bytes_a_bundle_carries_is_read_from_it() {
-    for caught_up in [false, true] {
-        let (store, w, fund, [x, y], raw) = beside_an_unreadable().await;
-        let mut bundle = Beef::new();
-        bundle.merge_raw_tx(raw.clone(), None).unwrap();
-        sqlx::query("UPDATE transactions SET input_beef = ? WHERE txid = ?")
-            .bind(bundle.to_binary().unwrap())
-            .bind(&x)
-            .execute(store.writer())
-            .await
-            .unwrap();
-        if caught_up {
-            store.synchronize_transaction_statuses().await.unwrap();
-        }
-        abort(&w, &y).await;
-        assert_eq!(coin(&store, &fund).await, (false, Some(x.clone())));
-        let read: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
-            .bind(&x)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(read, raw, "the row holds its own bytes again");
-    }
+    let (store, w, fund, [x, y], raw) = beside_an_unreadable().await;
+    let mut bundle = Beef::new();
+    bundle.merge_raw_tx(raw.clone(), None).unwrap();
+    sqlx::query("UPDATE transactions SET input_beef = ? WHERE txid = ?")
+        .bind(bundle.to_binary().unwrap())
+        .bind(&x)
+        .execute(store.writer())
+        .await
+        .unwrap();
+    index_again(&store).await;
+    abort(&w, &y).await;
+    assert_eq!(coin(&store, &fund).await, (false, Some(x.clone())));
+    let read: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
+        .bind(&x)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(read, raw, "the row holds its own bytes again");
 }
 
 // ---- 3. an abort an earlier version made
@@ -349,36 +341,4 @@ async fn every_page_leaves_the_withheld_change_out() {
         }
         assert_eq!(shown, whole, "from the end: {from_the_end}");
     }
-}
-
-// ---- 6. the bytes a proof's row alone holds
-
-/// The proof of X is taken away while the index has not reached its row, and
-/// has passed the request that takes its bytes: X spends its coin still.
-#[tokio::test]
-async fn a_proof_taken_away_ahead_of_the_index_leaves_what_it_spends_known() {
-    let (store, w, funds) = funded(1).await;
-    let x = pay(&w, 1000).await;
-    abort(&w, &x).await;
-    let y = pay(&w, 3000).await;
-    seen(&store, &x).await;
-    mined(&store, &x).await;
-    for statement in [
-        "UPDATE transactions SET raw_tx = NULL WHERE txid = ?",
-        "UPDATE proven_tx_reqs SET raw_tx = x'' WHERE txid = ?",
-        "DELETE FROM tx_inputs WHERE ? <> ''",
-        "DELETE FROM monitor_state WHERE key LIKE 'tx_inputs_read_to:%' AND ? <> ''",
-        "INSERT INTO monitor_state (key, value) \
-         SELECT 'tx_inputs_read_to:transactions', MAX(transaction_id) FROM transactions WHERE ? <> ''",
-        "INSERT INTO monitor_state (key, value) \
-         SELECT 'tx_inputs_read_to:proven_tx_reqs', MAX(proven_tx_req_id) FROM proven_tx_reqs WHERE ? <> ''",
-    ] {
-        sql(&store, statement, &x).await;
-    }
-    MonitorStorage::demote_stale_proof(&store, &x)
-        .await
-        .unwrap();
-    assert_eq!(word(&store, &x).await, "unproven");
-    abort(&w, &y).await;
-    assert_eq!(coin(&store, &funds[0]).await, (false, Some(x)));
 }

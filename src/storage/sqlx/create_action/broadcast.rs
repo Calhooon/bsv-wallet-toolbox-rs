@@ -373,7 +373,7 @@ async fn store_fetched_bytes(
     .bind(now)
     .execute(&mut *write)
     .await?;
-    super::super::spends::index_on(&mut write, txid, raw_tx).await?;
+    super::super::recovery_records::record_inputs_on(&mut write, txid, raw_tx).await?;
     commit(write).await
 }
 

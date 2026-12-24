@@ -1,7 +1,7 @@
 use super::history_off_schedule;
 use super::{commit, Error, Result, StorageSqlx, WalletStorageReader};
 use crate::storage::entities::ProvenTxReqStatus as Word;
-use crate::storage::sqlx::recovery_records::{record_inputs_on, record_posted_of_proof_on};
+use crate::storage::sqlx::recovery_records::record_posted_of_proof_on;
 use crate::storage::sqlx::request_words;
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
@@ -111,7 +111,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     .execute(&mut *conn)
     .await?;
     // 3 and 4. the mined memory, the proof row and its root-check record.
-    let forgotten = remove_proof_row_on(&mut *conn, txid, proven_tx_id, &raw_tx).await?;
+    let forgotten = remove_proof_row_on(&mut *conn, txid, proven_tx_id).await?;
     // 5. a `failed` row of the txid stays so; the unfail task may be asked.
     let asked =
         crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(&mut *conn, txid, now)
@@ -189,12 +189,8 @@ async fn remove_proof_row_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     proven_tx_id: i64,
-    raw_tx: &[u8],
 ) -> Result<u64> {
     record_posted_of_proof_on(&mut *conn, txid).await?;
-    // The index may not have reached this row, and have passed the rows its
-    // bytes were put back in.
-    record_inputs_on(&mut *conn, txid, raw_tx).await?;
     let forgotten = super::broadcast_seen::forget_mined_on(&mut *conn, txid).await?;
     sqlx::query("DELETE FROM proven_txs WHERE proven_tx_id = ?")
         .bind(proven_tx_id)
@@ -294,7 +290,7 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     .bind(txid)
     .execute(&mut *conn)
     .await?;
-    remove_proof_row_on(&mut *conn, txid, proven_tx_id, &raw_tx).await?;
+    remove_proof_row_on(&mut *conn, txid, proven_tx_id).await?;
     let live = live_rows_on(&mut *conn, txid).await? > 0;
     let gives_way = word
         .as_deref()

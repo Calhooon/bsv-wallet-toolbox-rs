@@ -170,6 +170,21 @@ pub async fn sql(store: &StorageSqlx, statement: &'static str, bind: &str) {
         .unwrap();
 }
 
+/// The store opened by this version as an earlier one left it, with nothing
+/// said of what its transactions spend.
+pub async fn index_again(store: &StorageSqlx) {
+    for statement in [
+        "DELETE FROM tx_inputs",
+        "DELETE FROM monitor_state WHERE key LIKE 'tx_inputs%'",
+    ] {
+        sqlx::query(statement)
+            .execute(store.writer())
+            .await
+            .unwrap();
+    }
+    store.make_available().await.unwrap();
+}
+
 pub async fn word(store: &StorageSqlx, txid: &str) -> String {
     sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
         .bind(txid)

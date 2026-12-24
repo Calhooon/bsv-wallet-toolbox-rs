@@ -699,7 +699,7 @@ pub async fn internalize_action_internal(
         own_request = create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, req_status).await?;
     }
 
-    super::spends::index_on(&mut tx, &txid, &raw_tx).await?;
+    recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
     // A payment that stands may have spent one of them before it came here.
     super::stored_spenders::close_inserted_if_spent(&mut tx, &inserted).await?;
     super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;

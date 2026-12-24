@@ -79,25 +79,15 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
-        // Beside the pass, and not ahead of it: the proofs and the offers
-        // wait for one batch at the most, and an answer asked before the
-        // index is whole is read from the bytes.
-        let catch_up = async {
-            self.return_change_left_closed().await?;
-            self.catch_up_inputs().await
-        };
-        let (caught_up, results) = tokio::join!(catch_up, async {
-            // A competitor a broadcaster's word named is asked for first: its
-            // checked proof is the one evidence for the double-spend word
-            // (bsv-stack-lean #66). Then this wallet's own requests.
-            let mut results = self.ask_queued_competitor_proofs().await?;
-            results.extend(self.synchronize_own_reqs().await?);
-            Result::Ok(results)
-        });
-        if let Err(e) = caught_up {
-            tracing::warn!(error = %e, "the inputs of stored transactions were not all indexed; the next pass goes on");
+        if let Err(e) = self.return_change_left_closed().await {
+            tracing::warn!(error = %e, "the change an earlier version left closed was not looked at; the next pass does");
         }
-        results
+        // A competitor a broadcaster's word named is asked for first: its
+        // checked proof is the one evidence for the double-spend word
+        // (bsv-stack-lean #66). Then this wallet's own requests.
+        let mut results = self.ask_queued_competitor_proofs().await?;
+        results.extend(self.synchronize_own_reqs().await?);
+        Ok(results)
     }
 
     async fn send_waiting_transactions(

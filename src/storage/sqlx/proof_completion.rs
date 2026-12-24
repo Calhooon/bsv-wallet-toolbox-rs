@@ -106,8 +106,8 @@ pub(crate) async fn complete_on_proof(
         None => None,
     };
     let touched = match coins {
-        Some(_) => super::spends::touched(),
-        None => "1".to_string(),
+        Some(_) => super::spends::TOUCHED,
+        None => "1",
     };
     let rows: Vec<(i64, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT transaction_id, status = 'failed', {touched} AS touched FROM transactions \

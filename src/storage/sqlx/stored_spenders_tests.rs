@@ -493,6 +493,8 @@ async fn a_completed_spender_of_any_date_closes_the_coin() {
     let x = insert_tx(&s, user_id, &x, "completed", Some(&x_raw), None).await;
     let ending = insert_tx(&s, user_id, &"ef".repeat(32), "failed", None, None).await;
     insert_output(&s, user_id, owner, &source, 0, None).await;
+    // Rows written by hand, as an earlier version's are read at the opening.
+    crate::storage::sqlx::whole_index::tests::index_again(&s).await;
     let long_ago = chrono::Utc::now() - chrono::Duration::days(3650);
     let mut w = s.write_tx().await.unwrap();
     sqlx::query("UPDATE transactions SET created_at = ?, updated_at = ? WHERE transaction_id = ?")

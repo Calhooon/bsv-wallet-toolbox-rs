@@ -932,10 +932,7 @@ async fn record_moved(
     moved: &BTreeSet<i64>,
     coins: &[i64],
 ) -> Result<Vec<String>> {
-    let mut spends = super::spends::Spends::on_own_write(conn).await?;
-    // The rows below may write some.
-    spends.recorded = true;
-    super::stored_spenders::close_spent_on(conn, &spends, coins, None).await?;
+    super::stored_spenders::close_if_spent_here(conn, coins, None).await?;
     let outpoints: Vec<(String, u32)> = sqlx::query_as(
         "SELECT lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
          FROM json_each(?) brought CROSS JOIN outputs o ON o.output_id = brought.value \
@@ -946,10 +943,10 @@ async fn record_moved(
     .fetch_all(&mut *conn)
     .await?;
     let mut touched = moved.clone();
-    let named = spends.named_at(conn, user_id, &outpoints).await?;
+    let named = super::spends::named_at(conn, user_id, &outpoints).await?;
     touched.extend(named.into_iter().flatten());
     let brought: Vec<i64> = moved.iter().copied().collect();
-    let line = spends.built_on(conn, &brought).await?;
+    let line = super::spends::built_on(conn, &brought).await?;
     let mined = line.members.iter().filter(|(_, m)| m.status == "completed");
     touched.extend(mined.map(|(id, _)| *id));
 
@@ -967,13 +964,13 @@ async fn record_moved(
     for (id, txid, status) in rows {
         if status == "failed" {
             if moved.contains(&id) {
-                super::contested_change::record_ended_with(conn, &spends, &line, id, now).await?;
+                super::contested_change::record_ended_with(conn, &line, id, now).await?;
             }
         } else if let Some(txid) = txid.filter(|t| !t.is_empty()) {
             standing.push((id, txid, status));
         }
     }
-    super::contested_change::record_brought_on(conn, &spends, user_id, standing, now).await
+    super::contested_change::record_brought_on(conn, user_id, standing, now).await
 }
 
 // =============================================================================

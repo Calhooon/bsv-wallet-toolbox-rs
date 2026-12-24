@@ -116,6 +116,7 @@ mod sync_map;
 mod unread_bytes;
 #[cfg(test)]
 mod void_lineage_tests;
+mod whole_index;
 mod word_scope;
 mod writer_floor;
 #[cfg(test)]

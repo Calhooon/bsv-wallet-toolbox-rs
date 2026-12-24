@@ -44,7 +44,7 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
-use super::spends::{Line, Spends};
+use super::spends::{built_on_rows_of, Line};
 use super::StorageSqlx;
 
 // =============================================================================
@@ -135,10 +135,7 @@ pub async fn abort_action_internal(
     // Step 2: Validate the transaction can be aborted
     let kind = validate_transaction_for_abort(&tx, reference)?;
     // What is built on it, read once for the guard and for the end.
-    let spends = Spends::on_write(&mut db_tx).await?;
-    let line = spends
-        .built_on_rows_of(&mut db_tx, tx.transaction_id, tx.txid.as_deref())
-        .await?;
+    let line = built_on_rows_of(&mut db_tx, tx.transaction_id, tx.txid.as_deref()).await?;
     if let Some(txid) = tx.txid.as_deref() {
         // The shared guard's text and class (`InvalidOperation`), its
         // stored acceptance typed for the host (bsv-rs #439).
@@ -167,8 +164,8 @@ pub async fn abort_action_internal(
     }
 
     match kind {
-        AbortKind::Pending => abort_pending(db_tx, &tx, &spends, &line).await,
-        AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx, &spends, &line).await,
+        AbortKind::Pending => abort_pending(db_tx, &tx, &line).await,
+        AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx, &line).await,
     }
 }
 
@@ -176,17 +173,16 @@ pub async fn abort_action_internal(
 async fn abort_pending(
     mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     tx: &TransactionRecord,
-    spends: &Spends,
     line: &Line,
 ) -> Result<AbortActionResult> {
     // Step 3: Check that transaction outputs haven't been spent
     check_outputs_not_spent(&mut db_tx, tx.transaction_id).await?;
 
     // Step 4: Release locked outputs (make them spendable again)
-    release_locked_outputs(&mut db_tx, spends, line, tx.transaction_id).await?;
+    release_locked_outputs(&mut db_tx, line, tx.transaction_id).await?;
 
     // Step 5: Update transaction status to 'failed'
-    update_transaction_status_to_failed(&mut db_tx, spends, line, tx.transaction_id).await?;
+    update_transaction_status_to_failed(&mut db_tx, line, tx.transaction_id).await?;
 
     // The abort's mark, which a later take reads (`abort_recovery`). It
     // names the outputs left open here: the review-status pass closes them,
@@ -246,7 +242,6 @@ async fn abort_broadcast(
     storage: &StorageSqlx,
     mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     tx: &TransactionRecord,
-    spends: &Spends,
     line: &Line,
 ) -> Result<AbortActionResult> {
     let txid = tx.txid.as_deref().ok_or_else(|| {
@@ -276,7 +271,7 @@ async fn abort_broadcast(
     let now = Utc::now();
 
     // Its inputs come back: the caller vouches the transaction never mines.
-    release_locked_outputs(&mut db_tx, spends, line, tx.transaction_id).await?;
+    release_locked_outputs(&mut db_tx, line, tx.transaction_id).await?;
 
     // Its own outputs never fund anything again; the ones it closes are
     // named on the abort's mark, which a later take reads
@@ -288,7 +283,7 @@ async fn abort_broadcast(
         .execute(&mut *db_tx)
         .await?;
 
-    update_transaction_status_to_failed(&mut db_tx, spends, line, tx.transaction_id).await?;
+    update_transaction_status_to_failed(&mut db_tx, line, tx.transaction_id).await?;
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
     // asking for it.
@@ -780,7 +775,6 @@ async fn check_outputs_not_spent(conn: &mut SqliteConnection, transaction_id: i6
 /// transaction still standing spends by its bytes, which is spent by that one.
 async fn release_locked_outputs(
     conn: &mut SqliteConnection,
-    spends: &Spends,
     line: &Line,
     transaction_id: i64,
 ) -> Result<()> {
@@ -801,8 +795,7 @@ async fn release_locked_outputs(
     .bind(transaction_id)
     .fetch_all(&mut *conn)
     .await?;
-    super::stored_spenders::close_or_hold_on(conn, spends, &released, Some(transaction_id), line)
-        .await?;
+    super::stored_spenders::close_or_hold_on(conn, &released, Some(transaction_id), line).await?;
 
     Ok(())
 }
@@ -810,7 +803,6 @@ async fn release_locked_outputs(
 /// Update transaction status to 'failed'.
 async fn update_transaction_status_to_failed(
     conn: &mut SqliteConnection,
-    spends: &Spends,
     line: &Line,
     transaction_id: i64,
 ) -> Result<()> {
@@ -827,7 +819,7 @@ async fn update_transaction_status_to_failed(
     .bind(transaction_id)
     .execute(&mut *conn)
     .await?;
-    super::contested_change::record_ended_with(conn, spends, line, transaction_id, now).await
+    super::contested_change::record_ended_with(conn, line, transaction_id, now).await
 }
 
 // =============================================================================

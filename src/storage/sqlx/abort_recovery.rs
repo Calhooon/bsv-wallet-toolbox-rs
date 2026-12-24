@@ -296,8 +296,7 @@ async fn shut_again_on(
     if opened.is_empty() {
         return Ok(Default::default());
     }
-    let spends = super::spends::Spends::on_write(conn).await?;
-    super::stored_spenders::close_or_hold_on(conn, &spends, opened, None, &Default::default()).await
+    super::stored_spenders::close_or_hold_on(conn, opened, None, &Default::default()).await
 }
 
 /// The done-marker of [`StorageSqlx::return_change_left_closed`].

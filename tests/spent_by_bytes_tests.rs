@@ -290,7 +290,7 @@ async fn a_synced_payment_loses_to_the_mined_one_its_coins_row_does_not_name() {
         mined(&a, &y).await;
         sql(&a, NAME_NOBODY, &y).await;
         if from_before_the_index {
-            as_before_the_index(&a).await;
+            index_again(&a).await;
         }
         pass(&a, 5).await;
         let x = pay(&wb, 5000).await;
@@ -304,20 +304,6 @@ async fn a_synced_payment_loses_to_the_mined_one_its_coins_row_does_not_name() {
 
 const NAME_NOBODY: &str = "UPDATE outputs SET spent_by = NULL WHERE spent_by = \
     (SELECT transaction_id FROM transactions WHERE txid = ?)";
-
-/// The store as a version from before migration 010 leaves it: bytes, and
-/// nothing said of what they spend.
-async fn as_before_the_index(store: &StorageSqlx) {
-    for statement in [
-        "DELETE FROM tx_inputs",
-        "DELETE FROM monitor_state WHERE key LIKE 'tx_inputs%'",
-    ] {
-        sqlx::query(statement)
-            .execute(store.writer())
-            .await
-            .unwrap();
-    }
-}
 
 // ---- 6. a mined child that arrived
 

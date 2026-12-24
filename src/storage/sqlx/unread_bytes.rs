@@ -30,9 +30,6 @@ use crate::error::Result;
 /// were looked through, then 1.
 const NO_SOURCE: &str = "";
 
-/// Whether the store holds a note: one seek of the index's key.
-pub(crate) const ANY_NOTE: &str = "EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '')";
-
 /// The most unreadable payments a request's note names.
 const NAMED: usize = 8;
 

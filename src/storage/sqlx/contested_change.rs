@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use sqlx::{Row, SqliteConnection};
 
 use super::competitor_proof::inputs_of;
-use super::spends::{Line, Outpoint, Spends};
+use super::spends::{self, Line, Outpoint};
 use crate::error::Result;
 
 /// The `monitor_events` name of the record. Its details:
@@ -281,14 +281,13 @@ pub(crate) async fn withheld_from_on(
         coin.by.insert(row.get("tx"));
         line_of.insert(row.get("maker"));
     }
-    let spends = Spends::on_read(conn).await?;
     let outpoints: Vec<Outpoint> = coins.values().map(|c| c.outpoint.clone()).collect();
-    let by_bytes = spends.named_at(conn, user_id, &outpoints).await?;
+    let by_bytes = spends::named_at(conn, user_id, &outpoints).await?;
     for (coin, by_bytes) in coins.values_mut().zip(by_bytes) {
         coin.by.extend(by_bytes);
         line_of.extend(&coin.by);
     }
-    let line = spends.line_from(conn, &line_of).await?;
+    let line = spends::line_from(conn, &line_of).await?;
     let mined = line.mined();
     let mut withheld: HashSet<i64> = HashSet::new();
     for coin in coins.values() {
@@ -327,7 +326,7 @@ pub(crate) async fn shown_mined_on(
     conn: &mut SqliteConnection,
     ids: &[i64],
 ) -> Result<HashSet<i64>> {
-    let line = Spends::on_read(conn).await?.built_on(conn, ids).await?;
+    let line = spends::built_on(conn, ids).await?;
     let shown = line.shown();
     let by_another = |id: &i64| line.shown_by_another(*id, &shown);
     Ok(ids.iter().copied().filter(by_another).collect())
@@ -430,14 +429,10 @@ pub(crate) async fn record_standing_on(
         return Ok(());
     };
     let tx = [tx];
-    let mut spends = None;
     for (id, user_id, status) in rows {
         let inputs = inputs_on(conn, user_id, &tx).await?.remove(0);
         if inputs.is_empty() {
             continue;
-        }
-        if spends.is_none() {
-            spends = Some(Spends::on_write(conn).await?);
         }
         let standing = Standing {
             id,
@@ -445,21 +440,17 @@ pub(crate) async fn record_standing_on(
             status,
             inputs,
         };
-        if let Some(spends) = &spends {
-            record_rows_on(conn, spends, user_id, vec![standing], now).await?;
-        }
+        record_rows_on(conn, user_id, vec![standing], now).await?;
     }
     Ok(())
 }
 
 /// [`record_standing_on`] for the rows a sync brought or whose coins it
-/// brought, `(id, txid, status)` each that stands, `spends` read once for the
-/// chunk: each coin they spend that is free is closed as spent by one that
-/// spends it. Answers the txids of those `completed` on a proof this store
+/// brought, `(id, txid, status)` each that stands: each coin they spend that
+/// is free is closed as spent by one that spends it. Answers the txids of those `completed` on a proof this store
 /// has yet to check and that would show a parent.
 pub(crate) async fn record_brought_on(
     conn: &mut SqliteConnection,
-    spends: &Spends,
     user_id: i64,
     rows: Vec<(i64, String, String)>,
     now: chrono::DateTime<chrono::Utc>,
@@ -473,7 +464,7 @@ pub(crate) async fn record_brought_on(
     }
     let inputs = inputs_on(conn, user_id, &txs).await?;
     let coins: Vec<i64> = inputs.iter().flatten().map(|i| i.output_id).collect();
-    super::stored_spenders::close_spent_on(conn, spends, &coins, None).await?;
+    super::stored_spenders::close_if_spent_here(conn, &coins, None).await?;
     let standing = held
         .into_iter()
         .zip(inputs)
@@ -483,7 +474,7 @@ pub(crate) async fn record_brought_on(
             status,
             inputs,
         });
-    record_rows_on(conn, spends, user_id, standing.collect(), now).await
+    record_rows_on(conn, user_id, standing.collect(), now).await
 }
 
 /// A row that stands, and the coins it spends.
@@ -496,7 +487,6 @@ struct Standing {
 
 async fn record_rows_on(
     conn: &mut SqliteConnection,
-    spends: &Spends,
     user_id: i64,
     standing: Vec<Standing>,
     now: chrono::DateTime<chrono::Utc>,
@@ -505,14 +495,14 @@ async fn record_rows_on(
         .iter()
         .flat_map(|row| row.inputs.iter().map(|input| (row.id, input)))
         .collect();
-    record_inputs_of(conn, spends, user_id, &spending, now).await?;
+    record_inputs_of(conn, user_id, &spending, now).await?;
     let mut to_check = Vec::new();
     for row in standing {
         if row.status != "completed" || row.inputs.iter().all(|i| i.maker_status == "completed") {
             continue;
         }
         if has_checked_proof(conn, &row.txid).await? {
-            show_parents_on(conn, spends, user_id, row.inputs, now).await?;
+            show_parents_on(conn, user_id, row.inputs, now).await?;
         } else {
             to_check.push(row.txid);
         }
@@ -535,13 +525,12 @@ async fn has_checked_proof(conn: &mut SqliteConnection, txid: &str) -> Result<bo
 /// by its bytes, or, with none yet, as the coin's row names it.
 async fn record_inputs_of(
     conn: &mut SqliteConnection,
-    spends: &Spends,
     user_id: i64,
     spending: &[(i64, &Input)],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let coins: Vec<Outpoint> = spending.iter().map(|(_, i)| i.outpoint.clone()).collect();
-    let spenders = spends.who_spends(conn, user_id, &coins, None).await?;
+    let spenders = spends::who_spends(conn, user_id, &coins, None).await?;
     for ((id, input), spenders) in spending.iter().zip(spenders) {
         let holder = input.spent_by.filter(|_| input.held);
         let others: BTreeSet<i64> = spenders
@@ -575,7 +564,6 @@ async fn record_inputs_of(
 /// back that the chain has already shown.)
 async fn show_parents_on(
     conn: &mut SqliteConnection,
-    spends: &Spends,
     user_id: i64,
     inputs: Vec<Input>,
     now: chrono::DateTime<chrono::Utc>,
@@ -605,7 +593,7 @@ async fn show_parents_on(
             parents = inputs_on(conn, user_id, &tx).await?.remove(0);
         }
         let spending: Vec<(i64, &Input)> = parents.iter().map(|i| (input.maker, i)).collect();
-        record_inputs_of(conn, spends, user_id, &spending, now).await?;
+        record_inputs_of(conn, user_id, &spending, now).await?;
         tracing::warn!(
             txid = %txid,
             was = %input.maker_status,
@@ -658,29 +646,24 @@ pub(crate) async fn record_ended_on(
     transaction_id: i64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    let spends = Spends::on_write(conn).await?;
-    let line = spends.built_on(conn, &[transaction_id]).await?;
-    record_ended_with(conn, &spends, &line, transaction_id, now).await
+    let line = spends::built_on(conn, &[transaction_id]).await?;
+    record_ended_with(conn, &line, transaction_id, now).await
 }
 
-/// [`record_ended_on`], `spends` and `line`, what is built on it, read by
-/// the caller.
+/// [`record_ended_on`], `line`, what is built on it, read by the caller.
 pub(crate) async fn record_ended_with(
     conn: &mut SqliteConnection,
-    spends: &Spends,
     line: &Line,
     transaction_id: i64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    if spends.recorded {
-        sqlx::query(
-            "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother' \
-             AND CASE WHEN json_valid(details) THEN json_extract(details, '$.transactionId') END = ?",
-        )
-        .bind(transaction_id)
-        .execute(&mut *conn)
-        .await?;
-    }
+    sqlx::query(
+        "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother' \
+         AND CASE WHEN json_valid(details) THEN json_extract(details, '$.transactionId') END = ?",
+    )
+    .bind(transaction_id)
+    .execute(&mut *conn)
+    .await?;
     let mined = line.mined();
     for (vout, child) in line.children(transaction_id) {
         if !line.stands(child, &mined) {

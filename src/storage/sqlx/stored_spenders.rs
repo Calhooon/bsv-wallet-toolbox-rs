@@ -68,7 +68,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use sqlx::{Row, SqliteConnection};
 
 use super::contested_change::{shown_mined_on, unsigned_holders_on};
-use super::spends::{Line, Outpoint, Spends};
+use super::spends::{who_spends, Line, Outpoint};
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
 
@@ -273,11 +273,7 @@ pub(crate) async fn close_if_spent_here(
     outputs: &[i64],
     ending: Option<i64>,
 ) -> Result<HashSet<i64>> {
-    if outputs.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let spends = Spends::on_write(conn).await?;
-    close_spent_on(conn, &spends, outputs, ending).await
+    close_spent_on(conn, outputs, ending, true).await
 }
 
 /// [`close_if_spent_here`] for outputs this write inserted: no record can
@@ -286,23 +282,21 @@ pub(crate) async fn close_inserted_if_spent(
     conn: &mut SqliteConnection,
     inserted: &[i64],
 ) -> Result<()> {
-    if inserted.is_empty() {
-        return Ok(());
-    }
-    let mut spends = Spends::on_write(conn).await?;
-    spends.recorded = false;
-    close_spent_on(conn, &spends, inserted, None).await?;
+    close_spent_on(conn, inserted, None, false).await?;
     Ok(())
 }
 
-/// [`close_if_spent_here`], `spends` read by the caller.
-pub(crate) async fn close_spent_on(
+/// [`close_if_spent_here`]; the records are read where `recorded`.
+async fn close_spent_on(
     conn: &mut SqliteConnection,
-    spends: &Spends,
     outputs: &[i64],
     ending: Option<i64>,
+    recorded: bool,
 ) -> Result<HashSet<i64>> {
     let mut closed = HashSet::new();
+    if outputs.is_empty() {
+        return Ok(closed);
+    }
     let open: Vec<(i64, i64, String, u32)> = sqlx::query_as(
         "SELECT o.output_id, o.user_id, \
                 lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
@@ -320,8 +314,8 @@ pub(crate) async fn close_spent_on(
             .filter(|(_, of, ..)| *of == user)
             .map(|(id, _, txid, vout)| (*id, (txid.clone(), *vout)))
             .unzip();
-        let spenders = spends.who_spends(conn, user, &coins, ending).await?;
-        let mut holders = match spends.recorded {
+        let spenders = who_spends(conn, user, &coins, ending).await?;
+        let mut holders = match recorded {
             true => unsigned_holders_on(conn, &ids, ending).await?,
             false => HashMap::new(),
         };
@@ -343,23 +337,22 @@ pub(crate) async fn close_spent_on(
     Ok(closed)
 }
 
-/// [`close_spent_on`] for a release: an output still open beside a payment
+/// [`close_if_spent_here`] for a release: an output still open beside a payment
 /// whose bytes could not be read is held for the review
 /// (`unread_bytes::hold_beside_on`), but for one of `ending`, what is built on
 /// `ended` and ends with it. Returns the outputs not open.
 pub(crate) async fn close_or_hold_on(
     conn: &mut SqliteConnection,
-    spends: &Spends,
     outputs: &[i64],
     ended: Option<i64>,
     ending: &Line,
 ) -> Result<HashSet<i64>> {
-    let mut shut = close_spent_on(conn, spends, outputs, ended).await?;
+    let mut shut = close_if_spent_here(conn, outputs, ended).await?;
     let ends = |txid: &str| {
         let mut members = ending.members.values().filter_map(|m| m.txid.as_deref());
         members.any(|member| member.eq_ignore_ascii_case(txid))
     };
-    let mut beside = spends.unread.clone();
+    let mut beside = super::unread_bytes::settle_on(conn).await?;
     beside.retain(|txid| !ends(txid));
     shut.extend(super::unread_bytes::hold_beside_on(conn, &beside, outputs, ended).await?);
     Ok(shut)
