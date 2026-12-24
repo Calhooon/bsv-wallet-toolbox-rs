@@ -105,4 +105,30 @@ impl StorageSqlx {
         let mut conn = self.pool().acquire().await?;
         scripts.whole_on(&mut conn, output_id).await
     }
+
+    /// The script the services are asked about a coin with. `None`, and a
+    /// warning naming the coin, where the store does not hold it: such a coin
+    /// is not asked about, and its verdict is `Unknown`.
+    pub(super) async fn script_to_ask_with(
+        &self,
+        scripts: &mut KeptScripts,
+        output_id: i64,
+        held: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>> {
+        if held.is_some() {
+            return Ok(held);
+        }
+        let mut conn = self.pool().acquire().await?;
+        match scripts.read_back(&mut conn, output_id).await? {
+            KeptScript::Whole(script) => Ok(Some(script)),
+            KeptScript::NotSigned | KeptScript::NotHeld(_) => {
+                tracing::warn!(
+                    output_id,
+                    marker = "coin_script_not_held",
+                    "the coin's locking script is not held: no service is asked about it"
+                );
+                Ok(None)
+            }
+        }
+    }
 }
