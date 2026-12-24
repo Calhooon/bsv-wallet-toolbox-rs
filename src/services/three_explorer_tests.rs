@@ -898,7 +898,7 @@ async fn the_status_ladder_with_both_chain_indexes_down_and_a_bananablocks_404_c
     assert_eq!(result.status, "error", "{result:?}");
     assert!(
         result.error.as_deref().is_some_and(|e| e
-            .contains("could not look: no chain index answered")
+            .contains("could not look: not every status source answered")
             && e.contains(&txid)),
         "{result:?}"
     );

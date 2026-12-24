@@ -1,0 +1,1002 @@
+{
+  "schema": "reoffer-pace-vectors/2",
+  "title": "The re-offer pace vectors: what a host that holds a payment does next about it, each row's answer computed by the Lean",
+  "label": "[M]",
+  "generated_by": "tools/pace_export.py from lean/Pace/Export.lean (lake env lean --run); never edited by hand: change the Lean, re-export",
+  "date": "2026-12-23",
+  "lean_names": [
+    "Pace.Host",
+    "Pace.Whose",
+    "Pace.State",
+    "Pace.Next",
+    "Pace.wait",
+    "Pace.next"
+  ],
+  "defaults": {
+    "cap_seconds": 86400,
+    "ends_after": 8,
+    "opening_blocks": 6,
+    "threshold_seconds": 3600
+  },
+  "load_at_the_defaults": {
+    "offers_after_the_opening_post": 8,
+    "seconds_from_the_opening_post_to_the_end": 370800
+  },
+  "pins": {
+    "lean/Pace.lean": "d5e2913eb52f79126b80e87a57901c5a5c7bf99e95ff0b18d679493dc70a7f2e",
+    "lean/Pace/Rows.lean": "ab3120ec56743f5132713a9aac67bc0f962d5a285cd50124a511a6f298e81d15",
+    "lean/Pace/Export.lean": "61e39f2f67711b91deeaa0160d462bb22364946303efe5cb57c9b6902095f29a"
+  },
+  "row_shape": {
+    "name": "the row's name",
+    "shows": "one line of what the row shows",
+    "threshold_seconds": "the host's threshold, in seconds: the opening wait, doubled after each act that settled nothing",
+    "cap_seconds": "the host's cap, in seconds: no wait passes it",
+    "ends_after": "the re-offers nobody took at which the hold of a received payment ends",
+    "whose": "own (a payment this wallet made) or received",
+    "standing": "untaken (no broadcaster has taken it) or taken (a broadcaster took it, refused since or not)",
+    "instance_pushes": "taken only: whether an instance can push its words to this host; else null",
+    "offers_nobody_took": "untaken: the re-offers nobody took, the opening post NOT counted; taken: null",
+    "blocks_since_take": "taken only: the new blocks seen since the take; else null",
+    "reasks_made": "taken only: the age re-asks that settled nothing, a re-announce every broadcaster refused among them; else null",
+    "next": "Pace.next: what the host does next, {does, wait_seconds}. does: offer_again (wait, then one post to each named instance), read_status_at_next_block_or_reask (read the status once at the next new block; or, where the wait passes with no hint and no block, the age re-ask), reask (wait with no hint, then the age re-ask), end_hold (now). wait_seconds: counted from the host's last act on the payment or, for a taken payment, from the last hint where that is later; null for end_hold",
+    "label": "[M]: computed by the Lean, never edited by hand"
+  },
+  "row_count": 53,
+  "rows": [
+    {
+      "name": "own-untaken-0",
+      "shows": "an own payment, its opening post not taken: offered again after the threshold",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 0,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-1",
+      "shows": "the wait doubles after a re-offer nobody took",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 1,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 7200
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-2",
+      "shows": "and doubles again",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 2,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 14400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-3",
+      "shows": "and again",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 3,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 28800
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-4",
+      "shows": "the last wait under the cap",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 4,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 57600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-5",
+      "shows": "the doubling would be 32 hours: the cap of a day holds",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 5,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-6",
+      "shows": "the wait stays at the cap",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 6,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-7",
+      "shows": "the wait stays at the cap",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 7,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-8",
+      "shows": "at the count a received payment ends; an own one goes on, one offer a day",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 8,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-9",
+      "shows": "past the count, still one offer a day",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 9,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-64",
+      "shows": "two months on, still one offer a day: a doubling kept in 64 bits has overflowed by here",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 64,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-0",
+      "shows": "a received payment, its opening post not taken: offered again after the threshold",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 0,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-1",
+      "shows": "the wait doubles after a re-offer nobody took",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 1,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 7200
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-2",
+      "shows": "and doubles again",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 2,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 14400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-3",
+      "shows": "and again",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 3,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 28800
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-4",
+      "shows": "the last wait under the cap",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 4,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 57600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-5",
+      "shows": "the doubling would be 32 hours: the cap of a day holds",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 5,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-6",
+      "shows": "the wait stays at the cap",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 6,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-7",
+      "shows": "seven re-offers nobody took: one more, the eighth",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 7,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-8",
+      "shows": "eight re-offers nobody took: the hold ends, with no further wait",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 8,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "end_hold",
+        "wait_seconds": null
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-9",
+      "shows": "past the count the answer is still the end: no second run of eight",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 9,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "end_hold",
+        "wait_seconds": null
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-0-threshold-10-minutes",
+      "shows": "a host's shorter threshold is the opening wait",
+      "threshold_seconds": 600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 0,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-4-threshold-10-minutes",
+      "shows": "doubled four times, under the cap",
+      "threshold_seconds": 600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 4,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 9600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-8-threshold-10-minutes",
+      "shows": "doubled eight times it passes a day: the cap holds, and no end",
+      "threshold_seconds": 600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 8,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-0-threshold-10-minutes",
+      "shows": "a host's shorter threshold is the opening wait",
+      "threshold_seconds": 600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 0,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-4-threshold-10-minutes",
+      "shows": "doubled four times, under the cap",
+      "threshold_seconds": 600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 4,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 9600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-8-threshold-10-minutes",
+      "shows": "the end is by the count, whatever the threshold",
+      "threshold_seconds": 600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 8,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "end_hold",
+        "wait_seconds": null
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-0-threshold-2-hours",
+      "shows": "a host's longer threshold is the opening wait",
+      "threshold_seconds": 7200,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 0,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 7200
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-4-threshold-2-hours",
+      "shows": "the doubling would be 32 hours: the cap of a day holds",
+      "threshold_seconds": 7200,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 4,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "own-untaken-8-threshold-2-hours",
+      "shows": "at the cap, and no end",
+      "threshold_seconds": 7200,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 8,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-0-threshold-2-hours",
+      "shows": "a host's longer threshold is the opening wait",
+      "threshold_seconds": 7200,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 0,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 7200
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-4-threshold-2-hours",
+      "shows": "the doubling would be 32 hours: the cap of a day holds",
+      "threshold_seconds": 7200,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 4,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "offer_again",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "received-untaken-8-threshold-2-hours",
+      "shows": "the end is by the count, whatever the threshold",
+      "threshold_seconds": 7200,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "untaken",
+      "instance_pushes": null,
+      "offers_nobody_took": 8,
+      "blocks_since_take": null,
+      "reasks_made": null,
+      "next": {
+        "does": "end_hold",
+        "wait_seconds": null
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-block-0",
+      "shows": "just taken, no instance can push: the status is read at the next block, or the age re-ask made where the threshold passes with no hint",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 0,
+      "reasks_made": 0,
+      "next": {
+        "does": "read_status_at_next_block_or_reask",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-block-5",
+      "shows": "five blocks seen: the sixth read, the last, and the age re-ask still due",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 5,
+      "reasks_made": 0,
+      "next": {
+        "does": "read_status_at_next_block_or_reask",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-block-6",
+      "shows": "six blocks seen: no more reads, the age re-ask after the threshold",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 6,
+      "reasks_made": 0,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-block-7",
+      "shows": "a seventh block starts no read and moves no wait",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 7,
+      "reasks_made": 0,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-reask-0",
+      "shows": "an own payment is asked after at the same pace as a received one",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 10,
+      "reasks_made": 0,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-reask-1",
+      "shows": "the wait doubles after a re-ask that settled nothing",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 20,
+      "reasks_made": 1,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 7200
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-reask-5",
+      "shows": "the doubling would be 32 hours: the cap of a day holds",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 200,
+      "reasks_made": 5,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-reask-9",
+      "shows": "past eight re-asks a received payment that was taken has no end",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 800,
+      "reasks_made": 9,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-reask-64",
+      "shows": "two months on, still one re-ask a day: a doubling kept in 64 bits has overflowed by here",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 9000,
+      "reasks_made": 64,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-no-push-block-2-reask-1",
+      "shows": "no block came for the threshold and one re-ask was made: the read is still due, and the re-ask's wait has doubled",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 2,
+      "reasks_made": 1,
+      "next": {
+        "does": "read_status_at_next_block_or_reask",
+        "wait_seconds": 7200
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-pushed-received",
+      "shows": "an instance pushes: no read at a block, and the age re-ask where the threshold passes with no hint",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": true,
+      "offers_nobody_took": null,
+      "blocks_since_take": 0,
+      "reasks_made": 0,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-pushed-own",
+      "shows": "the same for an own payment, any number of blocks on",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "own",
+      "standing": "taken",
+      "instance_pushes": true,
+      "offers_nobody_took": null,
+      "blocks_since_take": 7,
+      "reasks_made": 0,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-pushed-reask-0",
+      "shows": "inside the opening six blocks too, an instance that pushes means no read",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": true,
+      "offers_nobody_took": null,
+      "blocks_since_take": 3,
+      "reasks_made": 0,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-pushed-reask-1",
+      "shows": "the wait doubles after a re-ask that settled nothing",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": true,
+      "offers_nobody_took": null,
+      "blocks_since_take": 20,
+      "reasks_made": 1,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 7200
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-pushed-reask-5",
+      "shows": "the doubling would be 32 hours: the cap of a day holds",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": true,
+      "offers_nobody_took": null,
+      "blocks_since_take": 200,
+      "reasks_made": 5,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-pushed-reask-9",
+      "shows": "past eight re-asks, no end",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": true,
+      "offers_nobody_took": null,
+      "blocks_since_take": 800,
+      "reasks_made": 9,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-pushed-reask-64",
+      "shows": "two months with no push, still one re-ask a day: a doubling kept in 64 bits has overflowed by here",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": true,
+      "offers_nobody_took": null,
+      "blocks_since_take": 9000,
+      "reasks_made": 64,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-then-refused-reask-0",
+      "shows": "taken, then refused by every broadcaster ahead of any re-ask: still a taken payment, its re-ask after the threshold",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 10,
+      "reasks_made": 0,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 3600
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-then-refused-reask-5",
+      "shows": "five re-announces every broadcaster refused, each one more re-ask nobody took: the cap of a day, no pace started over",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 200,
+      "reasks_made": 5,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    },
+    {
+      "name": "taken-then-refused-reask-8",
+      "shows": "eight of them, the count at which an untaken payment ends: no end, a broadcaster took it once",
+      "threshold_seconds": 3600,
+      "cap_seconds": 86400,
+      "ends_after": 8,
+      "whose": "received",
+      "standing": "taken",
+      "instance_pushes": false,
+      "offers_nobody_took": null,
+      "blocks_since_take": 700,
+      "reasks_made": 8,
+      "next": {
+        "does": "reask",
+        "wait_seconds": 86400
+      },
+      "label": "[M]"
+    }
+  ]
+}

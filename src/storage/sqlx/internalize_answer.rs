@@ -148,6 +148,23 @@ pub(crate) fn unnamed_success(words: &[PostBeefResult], txid: &str) -> bool {
     })
 }
 
+/// Did any broadcaster answer the post of `txid`, whatever it said: a take, a
+/// refusal, a parent it does not hold, an acceptance with no word about it?
+/// None did when each one faulted, timed out or could not serve: that is no
+/// word about the payment.
+pub(crate) fn answered(words: &[PostBeefResult], txid: &str) -> bool {
+    unnamed_success(words, txid)
+        || words.iter().any(|w| {
+            w.txid_results
+                .iter()
+                .any(|r| r.txid == txid && is_refusal(r))
+        })
+        || !matches!(
+            crate::storage::broadcast::classify_for_txid(words, txid),
+            crate::storage::BroadcastOutcome::ServiceError { .. }
+        )
+}
+
 /// One instance's word on `txid`.
 pub(crate) fn instance_word(result: &PostBeefResult, txid: &str) -> InstanceWord {
     if takes(result, txid) {

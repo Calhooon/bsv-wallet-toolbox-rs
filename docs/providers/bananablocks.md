@@ -184,9 +184,6 @@ The consequences in the code:
   negative, "unspent" or "absent", needs a second provider).
 - `is_utxo` asks for a spender even after two unspent answers. A spender
   bound by its own bytes stands on one provider.
-- In `get_status_for_txids`, BananaBlocks is not a chain index. Its 404
-  (`unknown`) is a gap, never an absence vote: it is left out, and the
-  answer says "could not look". Its `known` holds against one chain
-  index's `unknown`; a transaction's absence stands only when WhatsOnChain
-  and Bitails both answer `unknown`, and then it stands against any
-  `known`, BananaBlocks' or a broadcaster's.
+- In `get_status_for_txids`, its 404 (`unknown`) is one source's word: a
+  transaction is absent only when every configured source answers so. Its
+  `known` ends the question: the transaction is not absent.

@@ -90,6 +90,7 @@ where
 **Methods:**
 - `new(storage, services)` - Create with default options
 - `with_options(storage, services, options)` - Create with custom configuration
+- `with_offer_pace(storage, services, options, pace)` - The same with the host's threshold, cap and count for offering a payment again (`offer_pace.rs`, #943); refuses a wait below one second
 - `start()` - Spawn all 12 enabled tasks as background tokio tasks
 - `stop()` - Cancel all running tasks
 - `is_running()` - Check daemon status
@@ -258,7 +259,7 @@ pub enum TaskType {
 
 #### CheckForProofsTask
 
-Fetches merkle proofs for unconfirmed transactions.
+Fetches merkle proofs for unconfirmed transactions. Runs its pass on a new block, when a payment is due to be asked after again (`MonitorStorage::reask_is_due`), or two hours after the last one.
 
 | Property | Value |
 |----------|-------|

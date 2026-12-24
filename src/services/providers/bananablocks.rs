@@ -449,9 +449,7 @@ impl BananaBlocks {
     /// Status for txids (Rule 28, T11 and T12), one `GET /tx/{txid}` each:
     /// in a block is `mined` at depth 1 (the tip is the header service's,
     /// T15), no block is `known`, a 404 is `unknown`. The index lags the
-    /// mempool, so the ladder treats this provider's `unknown` as a gap and
-    /// its `known` as a word (the ladder's `is_chain_index` is
-    /// false). A fault stops the batch: the txids not yet looked at are left
+    /// mempool, so its `unknown` alone is no absence. A fault stops the batch: the txids not yet looked at are left
     /// out (no word), and a batch where nothing was looked at is the fault.
     pub async fn get_status_for_txids(&self, txids: &[String]) -> Result<GetStatusForTxidsResult> {
         let mut results = Vec::new();
