@@ -67,7 +67,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use sqlx::{Row, SqliteConnection};
 
-use super::contested_change::shown_mined_on;
+use super::contested_change::{shown_mined_on, unsigned_holder_on};
 use super::spends::{Outpoint, Spends};
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
@@ -261,7 +261,8 @@ pub(crate) async fn stored_spenders_of_output(
 /// RELEASE. Called in the write that opened `outputs`, whatever opened them:
 /// each one that a transaction of its own user but `ending`, whose end opened
 /// them, spends by its bytes and stands (`spends`) is closed again as spent
-/// by it, a mined one ahead of any other. Two transactions of the wallet
+/// by it, a mined one ahead of any other, and with none one not signed yet
+/// that a record says holds it. Two transactions of the wallet
 /// spend one coin where the network took one the wallet had given up, after
 /// the coin went to another: the coin's row names one of them, and only the
 /// bytes tell of the other once that one ends. No date decides it: a row's
@@ -306,11 +307,15 @@ pub(crate) async fn close_spent_on(
             .unzip();
         let spenders = spends.who_spends(conn, user, &coins, ending).await?;
         for (output, spenders) in ids.into_iter().zip(spenders) {
-            let Some(first) = spenders.first() else {
+            let first = match spenders.first() {
+                Some(first) => Some(first.transaction_id),
+                None => unsigned_holder_on(conn, output, ending).await?,
+            };
+            let Some(first) = first else {
                 continue;
             };
             sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
-                .bind(first.transaction_id)
+                .bind(first)
                 .bind(output)
                 .execute(&mut *conn)
                 .await?;

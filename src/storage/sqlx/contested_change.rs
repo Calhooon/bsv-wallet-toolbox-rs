@@ -239,17 +239,20 @@ pub(crate) async fn record_standing_on(
         return Ok(());
     }
     let spends = Spends::on_write(conn).await?;
-    record_rows_on(conn, &spends, txid, standing, now).await
+    record_rows_on(conn, &spends, txid, standing, now).await?;
+    Ok(())
 }
 
 /// [`record_standing_on`] for a row a sync brought, `spends` read once for
 /// the chunk: each coin it spends that is free is closed as spent by it.
+/// Answers whether it is `completed` on a proof this store has yet to check
+/// and would show a parent.
 pub(crate) async fn record_brought_on(
     conn: &mut SqliteConnection,
     spends: &Spends,
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
+) -> Result<bool> {
     let standing = standing_on(conn, txid).await?;
     let coins: Vec<i64> = standing
         .iter()
@@ -289,17 +292,20 @@ async fn record_rows_on(
     txid: &str,
     standing: Vec<Standing>,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut to_check = false;
     for (id, user_id, status, inputs) in standing {
         record_inputs_of(conn, spends, user_id, id, &inputs, now).await?;
-        let proven = status == "completed"
-            && inputs.iter().any(|i| i.maker_status != "completed")
-            && has_checked_proof(conn, txid).await?;
-        if proven {
+        if status != "completed" || inputs.iter().all(|i| i.maker_status == "completed") {
+            continue;
+        }
+        if has_checked_proof(conn, txid).await? {
             show_parents_on(conn, spends, user_id, inputs, now).await?;
+        } else {
+            to_check = true;
         }
     }
-    Ok(())
+    Ok(to_check)
 }
 
 async fn has_checked_proof(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
@@ -471,8 +477,9 @@ pub(crate) async fn record_ended_with(
     Ok(())
 }
 
-/// The coin `output_id` came to name another spender than `holder` (a row a
-/// sync brought): recorded for `holder`, which spends it still.
+/// The coin `output_id` names another spender than `holder`, or none, after a
+/// row a sync brought: recorded for `holder`, which spends it still. For one
+/// with no bytes yet nothing else says so ([`unsigned_holder_on`]).
 pub(crate) async fn record_displaced_on(
     conn: &mut SqliteConnection,
     holder: i64,
@@ -489,6 +496,32 @@ pub(crate) async fn record_displaced_on(
         record_on(conn, holder, output_id, now).await?;
     }
     Ok(())
+}
+
+/// The transaction with no bytes yet (an action not signed), but `except`,
+/// that stands and holds the coin `output_id` as the records have it, where the
+/// coin's row names no other that stands: what it spends is in no index.
+pub(crate) async fn unsigned_holder_on(
+    conn: &mut SqliteConnection,
+    output_id: i64,
+    except: Option<i64>,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT t.transaction_id FROM monitor_events e \
+         CROSS JOIN transactions t ON t.transaction_id = \
+           CASE WHEN json_valid(e.details) THEN json_extract(e.details, '$.transactionId') END \
+         WHERE e.event = 'inputHeldByAnother' \
+           AND CASE WHEN json_valid(e.details) THEN json_extract(e.details, '$.outputId') END = ?1 \
+           AND t.transaction_id IS NOT ?2 AND t.status <> 'failed' \
+           AND COALESCE(length(t.raw_tx), 0) = 0 AND t.proven_tx_id IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM outputs o JOIN transactions h ON h.transaction_id = o.spent_by \
+                           WHERE o.output_id = ?1 AND h.transaction_id IS NOT ?2 AND h.status <> 'failed') \
+         ORDER BY t.transaction_id LIMIT 1",
+    )
+    .bind(output_id)
+    .bind(except)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 /// One record, once.

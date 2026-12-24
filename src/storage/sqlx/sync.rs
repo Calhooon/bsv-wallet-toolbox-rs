@@ -432,7 +432,7 @@ pub async fn process_sync_chunk_internal(
     )
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
-    let result = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
+    let (result, to_check) = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
     let stored = super::sync_map::stored_after(ids.clone(), &args, &checked.chunk, result.done)?;
     sqlx::query("UPDATE sync_states SET sync_map = ?, updated_at = ? WHERE sync_state_id = ?")
         .bind(stored)
@@ -442,7 +442,40 @@ pub async fn process_sync_chunk_internal(
         .await?;
     super::storage_sqlx::commit(write).await?;
     *sync_map = ids;
+    // The chunk is stored whatever becomes of these.
+    for txid in &to_check {
+        if let Err(e) = check_brought_proof(storage, txid).await {
+            tracing::warn!(txid = %txid, error = %e, "sync: a proof brought was not checked; the next read of it checks it");
+        }
+    }
     Ok(result)
+}
+
+/// Asks the tracker of the proof a chunk brought for `txid`, which is built
+/// on a transaction not `completed` here: checked, it shows that one in the
+/// chain (`contested_change`). Every other proof waits for the first read
+/// that needs it.
+async fn check_brought_proof(storage: &StorageSqlx, txid: &str) -> Result<()> {
+    let tracker = storage.get_chain_tracker().await;
+    let mut conn = storage.pool().acquire().await?;
+    let path: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT merkle_path FROM proven_txs WHERE txid = ?")
+            .bind(txid)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let path = path.and_then(|p| bsv_rs::transaction::MerklePath::from_binary(&p).ok());
+    if let Some(path) = path {
+        super::proof_root_checks::check_unchecked_stored_proof_on(
+            &mut conn,
+            Some(storage.writer()),
+            tracker.as_deref(),
+            txid,
+            &path,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// A chunk that passed its checks.
@@ -511,7 +544,7 @@ async fn apply_chunk(
     user_id: i64,
     checked: &CheckedChunk,
     sync_map: &mut crate::storage::SyncMap,
-) -> Result<ProcessSyncChunkResult> {
+) -> Result<(ProcessSyncChunkResult, Vec<String>)> {
     let chunk = &checked.chunk;
     let mut result = ProcessSyncChunkResult {
         done: false,
@@ -549,7 +582,7 @@ async fn apply_chunk(
 
     if chunk_is_empty {
         result.done = true;
-        return Ok(result);
+        return Ok((result, Vec::new()));
     }
 
     // Process output baskets
@@ -634,6 +667,7 @@ async fn apply_chunk(
     // step ahead of the requests.
     let mut moved = BTreeSet::new();
     let mut coins = Vec::new();
+    let mut to_check = Vec::new();
 
     // Process transactions
     if let Some(transactions) = &chunk.transactions {
@@ -828,7 +862,7 @@ async fn apply_chunk(
     }
 
     if !moved.is_empty() || !coins.is_empty() {
-        record_moved(&mut *conn, user_id, &moved, &coins).await?;
+        to_check = record_moved(&mut *conn, user_id, &moved, &coins).await?;
     }
 
     // Process proven tx reqs last: `notify` names transactions by id.
@@ -859,7 +893,7 @@ async fn apply_chunk(
         }
     }
 
-    Ok(result)
+    Ok((result, to_check))
 }
 
 /// What a chunk's rows do to the coins and to the change offered, read once
@@ -868,13 +902,14 @@ async fn apply_chunk(
 /// stands and spends one of `coins`, the outputs it brought, since a
 /// transaction comes in a chunk ahead of the coins it spends; and each
 /// `completed` one built on one it brought. A coin that reads free and that
-/// one of them spends is closed as spent by it.
+/// one of them spends is closed as spent by it. Returns the `completed` ones
+/// whose proof, not checked here yet, would show a parent.
 async fn record_moved(
     conn: &mut SqliteConnection,
     user_id: i64,
     moved: &BTreeSet<i64>,
     coins: &[i64],
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let spends = super::spends::Spends::on_write(conn).await?;
     super::stored_spenders::close_spent_on(conn, &spends, coins, None).await?;
     let outpoints: Vec<(String, u32)> = sqlx::query_as(
@@ -891,8 +926,8 @@ async fn record_moved(
     touched.extend(named.into_iter().flatten());
     let brought: Vec<i64> = moved.iter().copied().collect();
     let line = spends.built_on(conn, &brought).await?;
-    let proven = line.members.iter().filter(|(_, member)| member.proven);
-    touched.extend(proven.map(|(id, _)| *id));
+    let mined = line.members.iter().filter(|(_, m)| m.status == "completed");
+    touched.extend(mined.map(|(id, _)| *id));
 
     let rows: Vec<(i64, Option<String>, String)> = sqlx::query_as(
         "SELECT transaction_id, txid, status FROM json_each(?2) \
@@ -904,16 +939,19 @@ async fn record_moved(
     .fetch_all(&mut *conn)
     .await?;
     let now = Utc::now();
+    let mut to_check = Vec::new();
     for (id, txid, status) in rows {
         if status == "failed" {
             if moved.contains(&id) {
                 super::contested_change::record_ended_with(conn, &spends, id, now).await?;
             }
         } else if let Some(txid) = txid.filter(|t| !t.is_empty()) {
-            super::contested_change::record_brought_on(conn, &spends, &txid, now).await?;
+            if super::contested_change::record_brought_on(conn, &spends, &txid, now).await? {
+                to_check.push(txid);
+            }
         }
     }
-    Ok(())
+    Ok(to_check)
 }
 
 // =============================================================================
@@ -2266,12 +2304,17 @@ async fn upsert_output(
             // The spender the row named is not named any more, and spends
             // the coin still.
             let named: Option<i64> = row.get("spent_by");
-            if let (Some(named), Some(_)) =
-                (named.filter(|_| named != local_spent_by), local_spent_by)
-            {
+            if let Some(named) = named.filter(|_| named != local_spent_by) {
                 super::contested_change::record_displaced_on(conn, named, local_id, Utc::now())
                     .await?;
             }
+        } else if let Some(holder) =
+            local_spent_by.filter(|by| Some(*by) != row.get::<Option<i64>, _>("spent_by"))
+        {
+            // The row held here is the newer and does not name the spender
+            // the chunk's does.
+            super::contested_change::record_displaced_on(conn, holder, local_id, Utc::now())
+                .await?;
         }
 
         Ok(UpsertResult {

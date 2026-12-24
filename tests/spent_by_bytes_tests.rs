@@ -8,8 +8,7 @@ mod common;
 #[path = "common/standing.rs"]
 mod standing;
 
-use bsv_rs::primitives::PrivateKey;
-use bsv_rs::wallet::WalletInterface;
+use bsv_rs::primitives::{to_base64, PrivateKey};
 use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, WalletStorageWriter};
 use standing::*;
@@ -230,6 +229,40 @@ async fn a_synced_payment_is_recorded_beside_the_holder_of_its_coin() {
     assert_eq!(listed(&wa).await, only(&[&z]));
 }
 
+/// An action not signed has no bytes to tell what it holds: made on B with
+/// the coin A gave back, or on both, its coin stays closed on A.
+#[tokio::test]
+async fn a_coin_an_unsigned_action_holds_is_opened_by_no_sync_and_no_abort() {
+    let (a, wa, b, wb, who, fund) = two_devices().await;
+    let x = pay(&wa, 1000).await;
+    unsigned(&wb, 1100).await;
+    pass(&b, 5).await;
+    abort(&wa, &x).await;
+    assert_eq!(coin(&a, &fund).await, (true, None));
+    sync(&b, &a, &who).await;
+    assert!(!coin(&a, &fund).await.0);
+    assert!(!offered(&a, &wa, &fund).await);
+
+    let (a, wa, b, wb, who, fund) = two_devices().await;
+    unsigned(&wa, 1000).await;
+    pass(&a, 5).await;
+    let theirs = unsigned(&wb, 1100).await;
+    sync(&b, &a, &who).await;
+    abort(&wa, &to_base64(&theirs)).await;
+    assert!(!coin(&a, &fund).await.0, "A's own action holds it");
+    assert!(!offered(&a, &wa, &fund).await);
+
+    // B made and gave up a payment with the coin: its row reads it free.
+    let (a, wa, b, wb, who, fund) = two_devices().await;
+    unsigned(&wa, 1000).await;
+    pass(&a, 5).await;
+    let y = pay(&wb, 1100).await;
+    abort(&wb, &y).await;
+    sync(&b, &a, &who).await;
+    assert!(!coin(&a, &fund).await.0, "A's own action holds it");
+    assert!(!offered(&a, &wa, &fund).await);
+}
+
 /// Two devices of one wallet that hold the same received coin.
 async fn two_devices() -> (StorageSqlx, W, StorageSqlx, W, String, String) {
     let root = PrivateKey::random();
@@ -303,11 +336,8 @@ async fn a_mined_child_a_sync_brings_shows_its_parent() {
     assert_eq!(coin(&a, &fund).await, (true, None));
     pass(&b, 5).await;
     sync(&b, &a, &who).await;
-    // The proof a sync brings is checked by the first read that needs it.
-    let whole = r#"{"basket":"default","include":"entire transactions"}"#;
-    let listing = serde_json::from_str(whole).unwrap();
-    wa.list_outputs(listing, APP).await.unwrap();
-    MonitorStorage::review_status(&a).await.unwrap();
+    // Its proof is checked as it arrives, since it shows a parent.
+    assert_eq!(coin(&a, &fund).await, (false, Some(p.clone())));
     assert_eq!(word(&a, &c).await, "completed");
     recheck(&a).await;
     assert_eq!(word(&a, &p).await, "failed", "its own proof raises it");
