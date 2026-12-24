@@ -49,7 +49,7 @@ Read-only operations for querying wallet state:
 | `find_certificates()` | Query certificates with filters |
 | `find_output_baskets()` | Query output baskets |
 | `find_outputs()` | Query UTXOs with filters |
-| `find_proven_tx_reqs()` | Query the proof requests of the caller's transactions |
+| `find_proven_tx_reqs()` | Query proof requests; in a store of several users, those of the caller's transactions |
 | `list_actions()` | List transactions for a user |
 | `list_certificates()` | List certificates for a user |
 | `list_outputs()` | List outputs for a user |
@@ -69,12 +69,12 @@ Write operations (extends `WalletStorageReader`):
 | `process_action()` | Process action after signing |
 | `internalize_action()` | Import an external transaction |
 | `insert_certificate()` | Add a certificate |
-| `insert_certificate_field()` | Add a value to a certificate of the caller's; any other certificate is `AccessDenied` |
+| `insert_certificate_field()` | Add a certificate field value; in a store of several users, to a certificate of the caller's alone (`AccessDenied` else) |
 | `relinquish_certificate()` | Verify one match by user, type, certifier and serial, then soft-delete it in one write transaction; zero or multiple matches refuse with `BadRequest` and `Result must exist and be unique.` (#430) |
 | `relinquish_output()` | Release an output |
 | `update_transaction_status_after_broadcast()` | Update the caller's transaction, and the request its txid's users share, after a broadcast attempt; `NotFound` for a txid the caller has no transaction of. `update_transaction_status_after_post()` is the same with the per-instance words |
 | `review_status()` | Review storage status, clean up aged items |
-| `purge_data()` | Remove old records that are the caller's alone: a request another user's row names stays, and monitor events are the monitor's own purge's |
+| `purge_data()` | Remove old completed/failed records; in a store of several users the caller's alone: a request another user's row names stays, and monitor events are the monitor's own purge's |
 | `begin_transaction()` | Start a new transaction scope, returns `TrxToken` |
 | `commit_transaction()` | Commit all operations under a `TrxToken` |
 | `rollback_transaction()` | Discard all operations under a `TrxToken` |
