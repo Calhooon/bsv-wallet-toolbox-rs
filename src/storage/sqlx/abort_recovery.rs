@@ -660,16 +660,17 @@ pub(crate) fn transaction_of(txid: &str, raw: &[u8]) -> Option<bsv_rs::transacti
 }
 
 /// The store's own copy of `txid`'s transaction (the request's, a row's or
-/// the proof row's), one that hashes to `txid` ([`transaction_of`]);
+/// the proof row's), whatever the case either spells it in, one that hashes to
+/// `txid` ([`transaction_of`]);
 /// `None` when no copy is held or none hashes to it. One read.
 pub(crate) async fn held_transaction_on(
     conn: &mut SqliteConnection,
     txid: &str,
 ) -> Result<Option<bsv_rs::transaction::Transaction>> {
     let copies: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?1 AND raw_tx IS NOT NULL AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL AND length(raw_tx) > 0 \
-         UNION ALL SELECT raw_tx FROM proven_txs WHERE txid = ?1 AND raw_tx IS NOT NULL AND length(raw_tx) > 0",
+        "SELECT raw_tx FROM proven_tx_reqs WHERE txid IN (lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+         UNION ALL SELECT raw_tx FROM transactions WHERE txid IN (lower(?1), upper(?1)) AND length(raw_tx) > 0 \
+         UNION ALL SELECT raw_tx FROM proven_txs WHERE txid IN (lower(?1), upper(?1)) AND length(raw_tx) > 0",
     )
     .bind(txid)
     .fetch_all(&mut *conn)
