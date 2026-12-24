@@ -223,6 +223,125 @@ async fn an_abort_reads_the_callers_transaction_and_the_requests_record() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What a store's record says of a txid beside its request's word.
+const RECORDS: [&str; 5] = [
+    "nothing",
+    "a take",
+    "a proof not checked",
+    "a proof checked",
+    "a post in the history",
+];
+
+/// Every word a request may read, and no request at all.
+const REQUEST_WORDS: [&str; 18] = [
+    "none",
+    "pending",
+    "inprogress",
+    "completed",
+    "failed",
+    "notFound",
+    "unsent",
+    "sending",
+    "unmined",
+    "unknown",
+    "callback",
+    "unconfirmed",
+    "unfail",
+    "nosend",
+    "invalid",
+    "doubleSpend",
+    "nonfinal",
+    "unprocessed",
+];
+
+/// One store, A's action in every state of the request, B's transaction of
+/// each txid beside it where `theirs` gives its word: what an abort answers A
+/// in each, and what A's transaction reads after it.
+async fn aborts_beside(theirs: Option<&str>) -> Vec<(String, String)> {
+    let f = Fixture::new().await;
+    let mut answers = Vec::new();
+    for mine in ["nosend", "sending"] {
+        for word in REQUEST_WORDS {
+            for record in RECORDS {
+                let n = u32::try_from(answers.len()).unwrap();
+                let t = raw(Some(&format!("{:064x}", n + 1)), 0x71, 5_000);
+                let reference = format!("a-{n}");
+                let a = f.tx(f.a, &t, mine, &reference, true).await;
+                if let Some(theirs) = theirs {
+                    f.tx(f.b, &t, theirs, &format!("b-{n}"), true).await;
+                }
+                if word != "none" {
+                    f.req(&t, word, &[a], 1).await;
+                }
+                let height = 800_000 + n;
+                match record {
+                    "a take" => {
+                        let take = f
+                            .store
+                            .record_broadcast_seen(&t.0, "an-instance", "accepted");
+                        take.await.unwrap();
+                    }
+                    "a proof not checked" | "a proof checked" => {
+                        let proof = f.proven(&t, height).await;
+                        let link = "UPDATE proven_tx_reqs SET proven_tx_id = ? WHERE txid = ?";
+                        let link = ::sqlx::query(link).bind(proof).bind(&t.0);
+                        link.execute(f.store.writer()).await.unwrap();
+                        if record == "a proof checked" {
+                            let check = "INSERT INTO proof_root_checks \
+                                 (height, txid, merkle_root, checked_at) \
+                                 VALUES (?1, ?2, ?2, CURRENT_TIMESTAMP)";
+                            let check = ::sqlx::query(check).bind(height).bind(&t.0);
+                            check.execute(f.store.writer()).await.unwrap();
+                        }
+                    }
+                    "a post in the history" => {
+                        let note = serde_json::json!({"notes": [{
+                            "what": "processActionPost",
+                            "words": [{"instance": "an-instance", "status": "success"}],
+                        }]});
+                        let write = "UPDATE proven_tx_reqs SET history = ? WHERE txid = ?";
+                        let write = ::sqlx::query(write).bind(note.to_string()).bind(&t.0);
+                        write.execute(f.store.writer()).await.unwrap();
+                    }
+                    _ => {}
+                }
+                let answer = f.store.abort_action(&f.auth_a(), abort(&reference)).await;
+                let answer = match answer {
+                    Ok(done) => format!("aborted {}", done.aborted),
+                    Err(refused) => refused.to_string(),
+                };
+                let state = format!("{mine}, request {word}, {record}");
+                answers.push((state, format!("{answer}; now {}", f.word(a).await)));
+            }
+        }
+    }
+    answers
+}
+
+/// An abort reads the caller's own transaction and the request's record, the
+/// same in a store of one user and of two.
+#[tokio::test]
+async fn an_abort_answers_the_same_beside_another_users_transaction() {
+    let alone = aborts_beside(None).await;
+    let aborted = |(_, answer): &&(String, String)| answer.starts_with("aborted true");
+    let given_up = alone.iter().filter(aborted).count();
+    assert!(given_up > 0 && given_up < alone.len());
+    // A post on the request's history is read whoever else holds the txid.
+    for (state, answer) in &alone {
+        if state.ends_with("in the history") && !state.contains("request none") {
+            assert!(
+                answer.contains("a recorded acceptance"),
+                "{state}: {answer}"
+            );
+        }
+    }
+    for theirs in ["nosend", "sending", "unproven", "completed", "failed"] {
+        let beside = aborts_beside(Some(theirs)).await;
+        let wrong: Vec<_> = alone.iter().zip(&beside).filter(|(a, b)| a != b).collect();
+        assert!(wrong.is_empty(), "beside {theirs}: {wrong:#?}");
+    }
+}
+
 /// B's post succeeds and names no broadcaster: B's transaction reads
 /// `unproven`, the request is one to send, and A can give its own up.
 #[tokio::test]

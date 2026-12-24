@@ -388,10 +388,7 @@ async fn transaction_accepting_word(
 /// by `proof_accepting_word` whatever the request's label says.
 ///
 /// For the abort of the row `own` a proof link counts once this store checked
-/// the proof; and of a txid another user's transaction names, the history
-/// counts only where the broadcast memory holds a word of the txid, as it
-/// does after any post of this store's: a request a sync brought carries the
-/// history it was given.
+/// the proof.
 async fn request_accepting_word(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -420,33 +417,10 @@ async fn request_accepting_word(
     }
     if serde_json::from_str::<serde_json::Value>(&history)
         .is_ok_and(|history| history_has_acceptance(&history, txid))
-        && (own.is_none()
-            || !is_shared_on(&mut *conn, txid).await?
-            || posted_on(conn, txid).await?)
     {
         return Ok(Some("acceptance in the request's post history".to_string()));
     }
     Ok(None)
-}
-
-/// Do transactions of more than one user name `txid`?
-async fn is_shared_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT COUNT(DISTINCT user_id) > 1 FROM transactions WHERE txid = ?")
-            .bind(txid)
-            .fetch_one(&mut *conn)
-            .await?,
-    )
-}
-
-/// Does the broadcast memory hold a word of `txid`?
-async fn posted_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = ?)")
-            .bind(txid)
-            .fetch_one(&mut *conn)
-            .await?,
-    )
 }
 
 /// A broadcaster's memory row that accepted, saw or mined the transaction,
