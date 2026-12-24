@@ -594,7 +594,8 @@ const HEARD: [&str; 6] = [
 
 /// The maker's call moves the maker's transaction; the receiver's row, its
 /// coins and the re-ask of the request the two share stay. An instance's
-/// take is the request's word; a success that names none is no take.
+/// take is the request's word; a success that names none is so only where the
+/// receiver's row does not need the request.
 #[tokio::test]
 async fn the_word_of_a_post_moves_the_callers_transaction_alone() {
     let mut wrong = Vec::new();
@@ -638,7 +639,7 @@ async fn the_word_of_a_post_moves_the_callers_transaction_alone() {
                 let needs = b_word != "failed";
                 let named = with_words && name == "taken";
                 let right = match (taken, needs) {
-                    (true, _) if named => now.0 == "unmined",
+                    (true, _) if named || !needs => now.0 == "unmined",
                     (false, false) => (now.0.as_str(), now.1) == ("unsent", 1),
                     _ => now == clock,
                 };
@@ -676,12 +677,7 @@ async fn a_take_after_a_release_recovers_the_callers_transaction_alone() {
             wrong.push(format!("with words {with_words}: {b_moved:?}"));
         }
         assert_eq!(f.word(ours).await, "unproven");
-        let word = if with_words { "unmined" } else { "unsent" };
-        assert_eq!(
-            f.clock(&t.0).await.0,
-            word,
-            "a take is on record or awaited"
-        );
+        assert_eq!(f.clock(&t.0).await.0, "unmined");
         let coin: (bool, Option<i64>) = ::sqlx::query_as(
             "SELECT spendable, spent_by FROM outputs WHERE user_id = ? AND txid = ?",
         )
