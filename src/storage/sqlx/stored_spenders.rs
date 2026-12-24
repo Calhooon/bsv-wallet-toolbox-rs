@@ -309,7 +309,8 @@ pub(crate) async fn close_spent_on(
         for (output, spenders) in ids.into_iter().zip(spenders) {
             let first = match spenders.first() {
                 Some(first) => Some(first.transaction_id),
-                None => unsigned_holder_on(conn, output, ending).await?,
+                None if spends.recorded => unsigned_holder_on(conn, output, ending).await?,
+                None => None,
             };
             let Some(first) = first else {
                 continue;

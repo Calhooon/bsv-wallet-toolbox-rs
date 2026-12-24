@@ -44,6 +44,7 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
+use super::spends::{Line, Spends};
 use super::StorageSqlx;
 
 // =============================================================================
@@ -133,10 +134,28 @@ pub async fn abort_action_internal(
 
     // Step 2: Validate the transaction can be aborted
     let kind = validate_transaction_for_abort(&tx, reference)?;
+    // What is built on it, read once for the guard and for the end.
+    let spends = Spends::on_write(&mut db_tx).await?;
+    let line = spends
+        .built_on_rows_of(&mut db_tx, tx.transaction_id, tx.txid.as_deref())
+        .await?;
     if let Some(txid) = tx.txid.as_deref() {
         // The shared guard's text and class (`InvalidOperation`), its
         // stored acceptance typed for the host (bsv-rs #439).
-        if let Some(word) = accepting_word_for(&mut db_tx, txid).await? {
+        let word = match stored_accepting_word(&mut db_tx, txid).await? {
+            None => {
+                let shown = line.shown();
+                let rows = line
+                    .members
+                    .iter()
+                    .filter(|(_, m)| m.txid.as_deref() == Some(txid));
+                let mut rows = rows.map(|(id, _)| *id);
+                rows.any(|id| line.shown_by_another(id, &shown))
+                    .then(|| SHOWN_WORD.to_string())
+            }
+            word => word,
+        };
+        if let Some(word) = word {
             return Err(accepted("abort action", txid, &word).abort_accepted(
                 reference,
                 bsv_rs::WalletRefusalClass::InvalidOperation,
@@ -148,8 +167,8 @@ pub async fn abort_action_internal(
     }
 
     match kind {
-        AbortKind::Pending => abort_pending(db_tx, &tx).await,
-        AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx).await,
+        AbortKind::Pending => abort_pending(db_tx, &tx, &spends, &line).await,
+        AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx, &spends, &line).await,
     }
 }
 
@@ -157,15 +176,17 @@ pub async fn abort_action_internal(
 async fn abort_pending(
     mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     tx: &TransactionRecord,
+    spends: &Spends,
+    line: &Line,
 ) -> Result<AbortActionResult> {
     // Step 3: Check that transaction outputs haven't been spent
     check_outputs_not_spent(&mut db_tx, tx.transaction_id).await?;
 
     // Step 4: Release locked outputs (make them spendable again)
-    release_locked_outputs(&mut db_tx, tx.transaction_id).await?;
+    release_locked_outputs(&mut db_tx, spends, tx.transaction_id).await?;
 
     // Step 5: Update transaction status to 'failed'
-    update_transaction_status_to_failed(&mut db_tx, tx.transaction_id).await?;
+    update_transaction_status_to_failed(&mut db_tx, spends, line, tx.transaction_id).await?;
 
     // The abort's mark, which a later take reads (`abort_recovery`).
     if let Some(txid) = tx.txid.as_deref() {
@@ -209,6 +230,8 @@ async fn abort_broadcast(
     storage: &StorageSqlx,
     mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     tx: &TransactionRecord,
+    spends: &Spends,
+    line: &Line,
 ) -> Result<AbortActionResult> {
     let txid = tx.txid.as_deref().ok_or_else(|| {
         Error::InvalidTransactionStatus(format!(
@@ -219,18 +242,25 @@ async fn abort_broadcast(
 
     // Everything built on it goes with it, unless something is proven,
     // which means the transaction is on chain after all.
-    let descendants = storage.poisoned_descendants(txid).await?;
-    if let Some(proven) = descendants.iter().find(|d| d.status == "completed") {
+    let rows = line.members.iter();
+    let roots: Vec<i64> = rows
+        .filter(|(_, m)| m.txid.as_deref() == Some(txid))
+        .map(|(id, _)| *id)
+        .collect();
+    let descendants = line.walk(&roots);
+    let members = descendants.iter().map(|(id, _)| &line.members[id]);
+    if let Some(proven) = members.into_iter().find(|m| m.status == "completed") {
         return Err(Error::InvalidTransactionStatus(format!(
             "cannot abort action: transaction {} has a proven descendant {}, so it is on chain",
-            txid, proven.txid
+            txid,
+            proven.txid.as_deref().unwrap_or_default()
         )));
     }
 
     let now = Utc::now();
 
     // Its inputs come back: the caller vouches the transaction never mines.
-    release_locked_outputs(&mut db_tx, tx.transaction_id).await?;
+    release_locked_outputs(&mut db_tx, spends, tx.transaction_id).await?;
 
     // Its own outputs never fund anything again; the ones it closes are
     // named on the abort's mark, which a later take reads
@@ -247,7 +277,7 @@ async fn abort_broadcast(
         .execute(&mut *db_tx)
         .await?;
 
-    update_transaction_status_to_failed(&mut db_tx, tx.transaction_id).await?;
+    update_transaction_status_to_failed(&mut db_tx, spends, line, tx.transaction_id).await?;
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
     // asking for it.
@@ -333,11 +363,24 @@ fn accepted(operation: &str, txid: &str, word: &str) -> Error {
     ))
 }
 
+/// The guard's word for a transaction a mined child shows in the chain.
+const SHOWN_WORD: &str = "a transaction built on it is proven";
+
+/// [`stored_accepting_word`], or a transaction built on it is proven: the
+/// chain holds it.
+async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
+    if let Some(word) = stored_accepting_word(conn, txid).await? {
+        return Ok(Some(word));
+    }
+    let shown = super::contested_change::shown_mined_txid_on(conn, txid).await?;
+    Ok(shown.then(|| SHOWN_WORD.to_string()))
+}
+
 /// Reads only stored words, including acceptance kept after a later refusal
 /// replaced a provider's memory row. `sending` / `unsent` precede the post.
 /// Each reader below asks one table, in the order written; the earliest
 /// reader holding a word names the refusal.
-async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
+async fn stored_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
     if let Some(word) = transaction_accepting_word(conn, txid).await? {
         return Ok(Some(word));
     }
@@ -350,12 +393,7 @@ async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<O
     if let Some(word) = proof_accepting_word(conn, txid).await? {
         return Ok(Some(word));
     }
-    if let Some(word) = tracker_accepting_word(conn, txid).await? {
-        return Ok(Some(word));
-    }
-    // A transaction built on it is proven: the chain holds it.
-    let shown = super::contested_change::shown_mined_txid_on(conn, txid).await?;
-    Ok(shown.then(|| "a transaction built on it is proven".to_string()))
+    tracker_accepting_word(conn, txid).await
 }
 
 /// The transaction's own status past the post, or a stored proof link.
@@ -729,7 +767,11 @@ async fn check_outputs_not_spent(conn: &mut SqliteConnection, transaction_id: i6
 /// This sets `spendable = true` and `spent_by = NULL` for outputs that
 /// were being spent by this transaction, but for one that another
 /// transaction still standing spends by its bytes, which is spent by that one.
-async fn release_locked_outputs(conn: &mut SqliteConnection, transaction_id: i64) -> Result<()> {
+async fn release_locked_outputs(
+    conn: &mut SqliteConnection,
+    spends: &Spends,
+    transaction_id: i64,
+) -> Result<()> {
     let now = Utc::now();
 
     // Find outputs that were being spent by this transaction and release them
@@ -747,8 +789,7 @@ async fn release_locked_outputs(conn: &mut SqliteConnection, transaction_id: i64
     .bind(transaction_id)
     .fetch_all(&mut *conn)
     .await?;
-    super::stored_spenders::close_if_spent_here(&mut *conn, &released, Some(transaction_id))
-        .await?;
+    super::stored_spenders::close_spent_on(conn, spends, &released, Some(transaction_id)).await?;
 
     Ok(())
 }
@@ -756,6 +797,8 @@ async fn release_locked_outputs(conn: &mut SqliteConnection, transaction_id: i64
 /// Update transaction status to 'failed'.
 async fn update_transaction_status_to_failed(
     conn: &mut SqliteConnection,
+    spends: &Spends,
+    line: &Line,
     transaction_id: i64,
 ) -> Result<()> {
     let now = Utc::now();
@@ -771,7 +814,7 @@ async fn update_transaction_status_to_failed(
     .bind(transaction_id)
     .execute(&mut *conn)
     .await?;
-    super::contested_change::record_ended_on(conn, transaction_id, now).await
+    super::contested_change::record_ended_with(conn, spends, line, transaction_id, now).await
 }
 
 // =============================================================================

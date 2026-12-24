@@ -76,6 +76,10 @@ struct Held {
     raw_tx: Option<Vec<u8>>,
 }
 
+/// The `holder` of the one row that is none: it is there where the store
+/// holds a record of a coin two transactions want (`contested_change`).
+const RECORDS: i64 = HOLDERS.len() as i64;
+
 impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Held {
     fn from_row(row: &sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
         Ok(Self {
@@ -110,17 +114,21 @@ async fn read_in(conn: &mut SqliteConnection, rows: &[Held]) -> Result<()> {
             super::recovery_records::record_inputs_on(&mut *conn, txid, raw).await?;
         }
     }
-    for ((table, _), id) in HOLDERS.iter().zip(to) {
-        if let Some(id) = id {
-            sqlx::query(
-                "INSERT INTO monitor_state (key, value) VALUES (?, ?) ON CONFLICT(key) \
-                 DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
-            )
-            .bind(mark(table))
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
-        }
+    let marks: Vec<(String, i64)> = HOLDERS
+        .iter()
+        .zip(to)
+        .filter_map(|((table, _), id)| Some((mark(table), id?)))
+        .collect();
+    if !marks.is_empty() {
+        let mut upsert =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("INSERT INTO monitor_state (key, value) ");
+        upsert.push_values(marks, |mut row, (key, id)| {
+            row.push_bind(key).push_bind(id);
+        });
+        upsert.push(
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+        );
+        upsert.build().execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -155,6 +163,8 @@ impl StorageSqlx {
 #[derive(Default)]
 pub(crate) struct Spends {
     past: HashMap<String, BTreeSet<(u32, String)>>,
+    /// Whether the store may hold a record of `contested_change`.
+    pub recorded: bool,
 }
 
 /// A transaction of a [`Line`].
@@ -188,6 +198,12 @@ impl Line {
         let makers = self.spends.iter().map(|(maker, _, by)| (*by, *maker));
         let proven = self.members.iter().filter(|(_, m)| m.proven);
         reach(proven.map(|(id, _)| *id), makers, |_| true)
+    }
+
+    /// Whether a transaction built on `id` shows it in the chain: its own
+    /// proof is no such thing. `shown` is [`Self::shown`].
+    pub fn shown_by_another(&self, id: i64, shown: &HashSet<i64>) -> bool {
+        self.children(id).any(|(_, by)| shown.contains(&by))
     }
 
     /// Whether `id` spends what its bytes name: it is not `failed`, or the
@@ -265,7 +281,8 @@ pub(crate) struct Spender {
 
 /// The transactions of the user `?1` the index names at the coins `?2`
 /// (`[txid, vout]` each), by the coin's place, and those of `?3`
-/// (`[place, txid]`).
+/// (`[place, txid]`): but for one that is `failed` and that nothing was built
+/// on, by the index, a coin's row or `?4` (txids), which spends nothing.
 const AT_COINS_SQL: &str = "\
     WITH named(at, txid) AS ( \
       SELECT c.key, i.txid FROM json_each(?2) c \
@@ -274,12 +291,18 @@ const AT_COINS_SQL: &str = "\
       UNION SELECT value ->> 0, value ->> 1 FROM json_each(?3)) \
     SELECT named.at, t.transaction_id FROM named \
       CROSS JOIN transactions t ON t.txid IN (named.txid, upper(named.txid)) \
-      WHERE +t.user_id = ?1 ORDER BY named.at, t.transaction_id";
+      WHERE +t.user_id = ?1 \
+        AND (t.status <> 'failed' \
+             OR EXISTS (SELECT 1 FROM tx_inputs i WHERE i.source_txid = lower(t.txid)) \
+             OR EXISTS (SELECT 1 FROM outputs o \
+                        WHERE o.transaction_id = t.transaction_id AND o.spent_by IS NOT NULL) \
+             OR lower(t.txid) IN (SELECT value FROM json_each(?4))) \
+      ORDER BY named.at, t.transaction_id";
 
-/// The transactions `?1` and all that is built on them, by the index and by
-/// the coins' own rows: `(maker, vout, transaction)`, the first two NULL for
-/// one asked of. No further than a `completed` one, but from one asked of
-/// where `?2`.
+/// The transactions `?1`, every row of the txid `?3` where one is given, and
+/// all that is built on them, by the index and by the coins' own rows:
+/// `(maker, vout, transaction)`, the first two NULL for one asked of. No
+/// further than a `completed` one, but from one asked of where `?2`.
 fn line_sql() -> String {
     let proven = super::held_receipts::checked_proof_condition("t.txid");
     let opened = "JOIN transactions m ON m.transaction_id = line.id \
@@ -287,6 +310,7 @@ fn line_sql() -> String {
     format!(
         "WITH RECURSIVE line(maker, vout, id) AS ( \
            SELECT NULL, NULL, value FROM json_each(?1) \
+           UNION SELECT NULL, NULL, transaction_id FROM transactions WHERE txid = ?3 \
            UNION SELECT m.transaction_id, i.source_vout, by.transaction_id FROM line \
              CROSS {opened} \
              CROSS JOIN tx_inputs i ON i.source_txid = lower(m.txid) AND i.vin IS NOT NULL \
@@ -323,12 +347,21 @@ impl Spends {
     /// For a question asked in a write: the few rows past the marks are read
     /// into the index first.
     pub async fn on_write(conn: &mut SqliteConnection) -> Result<Self> {
-        let rows: Vec<Held> = sqlx::query_as(sqlx::AssertSqlSafe(past_the_marks_sql()))
+        let sql = format!(
+            "{} UNION ALL SELECT {RECORDS}, 0, NULL, NULL WHERE {}",
+            past_the_marks_sql(),
+            super::contested_change::ANY_RECORD
+        );
+        let mut rows: Vec<Held> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(FEW + 1)
             .fetch_all(&mut *conn)
             .await?;
+        let recorded = rows.pop_if(|last| last.holder == RECORDS).is_some();
         if rows.is_empty() {
-            return Ok(Self::default());
+            return Ok(Self {
+                recorded,
+                ..Self::default()
+            });
         }
         if (0..HOLDERS.len() as i64)
             .any(|at| rows.iter().filter(|r| r.holder == at).count() as i64 > FEW)
@@ -336,7 +369,10 @@ impl Spends {
             return Self::on_read(conn).await;
         }
         read_in(conn, &rows).await?;
-        Ok(Self::default())
+        Ok(Self {
+            recorded,
+            ..Self::default()
+        })
     }
 
     /// For a question asked on a reader: every row past the marks is parsed.
@@ -345,7 +381,10 @@ impl Spends {
         let mut rows = sqlx::query_as::<_, Held>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(-1_i64)
             .fetch(&mut *conn);
-        let mut spends = Self::default();
+        let mut spends = Self {
+            recorded: true,
+            ..Self::default()
+        };
         while let Some(row) = rows.try_next().await? {
             let Some((txid, raw)) = row.bytes() else {
                 continue;
@@ -361,8 +400,9 @@ impl Spends {
         Ok(spends)
     }
 
-    /// Every transaction of `user_id` whose bytes name each of `coins`,
-    /// whatever became of it, by the coin's place in `coins`.
+    /// Every transaction of `user_id` whose bytes name each of `coins`, by the
+    /// coin's place in `coins`: those that stand, and of the ended ones those
+    /// something was built on, which the chain may show.
     pub async fn named_at(
         &self,
         conn: &mut SqliteConnection,
@@ -382,6 +422,9 @@ impl Spends {
             .bind(user_id)
             .bind(serde_json::to_string(coins)?)
             .bind(serde_json::to_string(&past)?)
+            .bind(serde_json::to_string(
+                &self.past.keys().collect::<Vec<_>>(),
+            )?)
             .fetch_all(&mut *conn)
             .await?;
         for (at, id) in rows {
@@ -419,7 +462,7 @@ impl Spends {
             at.retain(|id| Some(*id) != except);
         }
         let ids: BTreeSet<i64> = named.iter().flatten().copied().collect();
-        let line = self.line_from(conn, &ids, false).await?;
+        let line = self.line_from(conn, &ids).await?;
         let mined = line.mined();
         let spenders = named.into_iter().map(|at| {
             let standing = at.into_iter().filter(|id| line.stands(*id, &mined));
@@ -439,16 +482,38 @@ impl Spends {
     /// user that spends an output of one, to any depth, no further than a
     /// `completed` one.
     pub async fn built_on(&self, conn: &mut SqliteConnection, ids: &[i64]) -> Result<Line> {
-        self.line_from(conn, &ids.iter().copied().collect(), true)
+        self.line_of(conn, &ids.iter().copied().collect(), None, true)
             .await
     }
 
-    /// `ids` and what is built on them; on a `completed` one of them too
-    /// where `past_completed`.
+    /// [`Self::built_on`] of the transaction `id` and of every other row of
+    /// its txid, any user's.
+    pub async fn built_on_rows_of(
+        &self,
+        conn: &mut SqliteConnection,
+        id: i64,
+        txid: Option<&str>,
+    ) -> Result<Line> {
+        let txid = txid.filter(|txid| !txid.is_empty());
+        self.line_of(conn, &BTreeSet::from([id]), txid, true).await
+    }
+
+    /// `ids` and what is built on them, on none that is `completed`.
     pub async fn line_from(
         &self,
         conn: &mut SqliteConnection,
         ids: &BTreeSet<i64>,
+    ) -> Result<Line> {
+        self.line_of(conn, ids, None, false).await
+    }
+
+    /// `ids`, every row of `txid`, and what is built on them; on a
+    /// `completed` one of them too where `past_completed`.
+    async fn line_of(
+        &self,
+        conn: &mut SqliteConnection,
+        ids: &BTreeSet<i64>,
+        mut txid: Option<&str>,
         past_completed: bool,
     ) -> Result<Line> {
         let mut line = Line::default();
@@ -459,6 +524,7 @@ impl Spends {
             let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(serde_json::to_string(&next)?)
                 .bind(asked)
+                .bind(txid.take())
                 .fetch_all(&mut *conn)
                 .await?;
             let mut opened = Vec::new();
@@ -472,7 +538,8 @@ impl Spends {
                     status: row.get("status"),
                     proven: row.get("proven"),
                 };
-                let opens = member.status != "completed" || (asked && next.contains(&id));
+                let root = row.get::<Option<i64>, _>("maker").is_none();
+                let opens = member.status != "completed" || (asked && root);
                 if line.members.insert(id, member).is_none() && opens {
                     opened.push(id);
                 }

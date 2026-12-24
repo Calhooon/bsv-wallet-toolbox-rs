@@ -910,7 +910,9 @@ async fn record_moved(
     moved: &BTreeSet<i64>,
     coins: &[i64],
 ) -> Result<Vec<String>> {
-    let spends = super::spends::Spends::on_write(conn).await?;
+    let mut spends = super::spends::Spends::on_write(conn).await?;
+    // The rows below may write some.
+    spends.recorded = true;
     super::stored_spenders::close_spent_on(conn, &spends, coins, None).await?;
     let outpoints: Vec<(String, u32)> = sqlx::query_as(
         "SELECT lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
@@ -943,7 +945,7 @@ async fn record_moved(
     for (id, txid, status) in rows {
         if status == "failed" {
             if moved.contains(&id) {
-                super::contested_change::record_ended_with(conn, &spends, id, now).await?;
+                super::contested_change::record_ended_with(conn, &spends, &line, id, now).await?;
             }
         } else if let Some(txid) = txid.filter(|t| !t.is_empty()) {
             if super::contested_change::record_brought_on(conn, &spends, &txid, now).await? {

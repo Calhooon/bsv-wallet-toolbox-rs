@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use sqlx::{Row, SqliteConnection};
 
-use super::spends::{Outpoint, Spends};
+use super::spends::{Line, Outpoint, Spends};
 use crate::error::Result;
 
 /// The `monitor_events` name of the record. Its details:
@@ -110,7 +110,7 @@ pub(crate) async fn withheld_change_on(
         coin.by.extend(by_bytes);
         line_of.extend(&coin.by);
     }
-    let line = spends.line_from(conn, &line_of, false).await?;
+    let line = spends.line_from(conn, &line_of).await?;
     let mined = line.mined();
     let mut withheld: HashSet<i64> = HashSet::new();
     for coin in coins.values() {
@@ -153,8 +153,7 @@ pub(crate) async fn shown_mined_on(
 ) -> Result<HashSet<i64>> {
     let line = Spends::on_read(conn).await?.built_on(conn, ids).await?;
     let shown = line.shown();
-    // One proven itself is not shown by its own proof.
-    let by_another = |id: &i64| line.children(*id).any(|(_, by)| shown.contains(&by));
+    let by_another = |id: &i64| line.shown_by_another(*id, &shown);
     Ok(ids.iter().copied().filter(by_another).collect())
 }
 
@@ -440,24 +439,28 @@ pub(crate) async fn record_ended_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let spends = Spends::on_write(conn).await?;
-    record_ended_with(conn, &spends, transaction_id, now).await
+    let line = spends.built_on(conn, &[transaction_id]).await?;
+    record_ended_with(conn, &spends, &line, transaction_id, now).await
 }
 
-/// [`record_ended_on`], `spends` read once for a sync's chunk.
+/// [`record_ended_on`], `spends` and `line`, what is built on it, read by
+/// the caller.
 pub(crate) async fn record_ended_with(
     conn: &mut SqliteConnection,
     spends: &Spends,
+    line: &Line,
     transaction_id: i64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    sqlx::query(
-        "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother' \
-         AND CASE WHEN json_valid(details) THEN json_extract(details, '$.transactionId') END = ?",
-    )
-    .bind(transaction_id)
-    .execute(&mut *conn)
-    .await?;
-    let line = spends.built_on(conn, &[transaction_id]).await?;
+    if spends.recorded {
+        sqlx::query(
+            "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother' \
+             AND CASE WHEN json_valid(details) THEN json_extract(details, '$.transactionId') END = ?",
+        )
+        .bind(transaction_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     let mined = line.mined();
     for (vout, child) in line.children(transaction_id) {
         if !line.stands(child, &mined) {
