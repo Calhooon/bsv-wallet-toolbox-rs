@@ -1,8 +1,11 @@
 //! Storage-only wire names. Local entities and embedded bsv-rs types keep
 //! their own serde contracts. See docs/STORAGE-WIRE.md at the repository root.
 
-use serde::de::DeserializeOwned;
-use serde_json::Value;
+use bsv_rs::wallet::{CreateActionArgs, Outpoint};
+use serde::de::{Deserialize, DeserializeOwned};
+use serde_json::{json, Value};
+
+use crate::error::{Error, Result};
 
 const ENTITY_GROUPS: &[&str] = &[
     "provenTxs",
@@ -146,6 +149,24 @@ fn find_params(method: &str, params: &mut [Value]) {
     }
 }
 
+/// An outpoint as storage names it, `{txid, vout}`. bsv-rs writes BRC-100's
+/// text, `txid.vout`, which stays the wallet's own form.
+fn outpoint_to_wire(value: &mut Value) {
+    if let Ok(outpoint) = Outpoint::deserialize(&*value) {
+        *value = json!({"txid": outpoint.txid.to_string(), "vout": outpoint.vout});
+    }
+}
+
+fn create_action_to_wire(args: &mut Value) {
+    if let Some(inputs) = args.get_mut("inputs").and_then(Value::as_array_mut) {
+        for input in inputs {
+            if let Some(outpoint) = input.get_mut("outpoint") {
+                outpoint_to_wire(outpoint);
+            }
+        }
+    }
+}
+
 pub(super) fn request_params(method: &str, params: &mut [Value]) {
     match method {
         "findCertificatesAuth"
@@ -153,6 +174,11 @@ pub(super) fn request_params(method: &str, params: &mut [Value]) {
         | "findOutputsAuth"
         | "findProvenTxReqs"
         | "findTransactions" => find_params(method, params),
+        "createAction" => {
+            if let Some(args) = params.get_mut(1) {
+                create_action_to_wire(args);
+            }
+        }
         "insertCertificateAuth" => {
             if let Some(certificate) = params.get_mut(1) {
                 entity_to_wire(certificate, "certificates");
@@ -202,4 +228,44 @@ pub(super) fn result<T: DeserializeOwned>(method: &str, mut value: Value) -> ser
         _ => {}
     }
     serde_json::from_value(value)
+}
+
+// =============================================================================
+// The server's reading
+// =============================================================================
+
+fn refused(name: &str, must_be: &str) -> Error {
+    Error::ValidationError(format!("The {name} parameter must be {must_be}"))
+}
+
+fn read<T: DeserializeOwned>(method: &str, args: Value) -> Result<T> {
+    serde_json::from_value(args)
+        .map_err(|error| Error::ValidationError(format!("{method} arguments: {error}")))
+}
+
+fn require_outpoint(value: Option<&Value>, name: &str) -> Result<()> {
+    let txid = value.and_then(|v| v.get("txid")).and_then(Value::as_str);
+    let vout = value.and_then(|v| v.get("vout")).and_then(Value::as_u64);
+    let is_txid = |txid: &str| txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit());
+    if txid.is_some_and(is_txid) && vout.is_some_and(|vout| u32::try_from(vout).is_ok()) {
+        return Ok(());
+    }
+    Err(refused(
+        name,
+        "an object {txid, vout}; a client before 0.14.0 sends another form and must be upgraded",
+    ))
+}
+
+/// Reads the arguments of a `createAction` request, `params[1]`, as a server
+/// over a store of this crate must: in the shape the reference's client sends.
+///
+/// The shape an earlier client of this crate sends is refused with
+/// [`Error::ValidationError`] naming the field. Reading the request as a
+/// [`CreateActionArgs`] directly tells neither shape from the other.
+pub fn read_create_action_args(args: Value) -> Result<CreateActionArgs> {
+    let inputs = args.get("inputs").and_then(Value::as_array);
+    for (i, input) in inputs.into_iter().flatten().enumerate() {
+        require_outpoint(input.get("outpoint"), &format!("inputs[{i}].outpoint"))?;
+    }
+    read("createAction", args)
 }

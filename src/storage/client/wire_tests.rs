@@ -1,9 +1,10 @@
 //! Reference response names, through the client's actual deserializer.
 
 use super::{StorageClient, ValidCreateActionArgs};
+use crate::error::Error;
 use crate::storage::traits::*;
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::wallet::{CreateActionArgs, CreateActionOutput, ProtoWallet};
+use bsv_rs::wallet::{CreateActionArgs, CreateActionOutput, Outpoint, ProtoWallet};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
@@ -357,5 +358,54 @@ async fn sync_result_accepts_reference_max_updated_at_and_keeps_legacy_name() {
         assert_eq!(result.max_updated_at, Some(date()), "{field}");
         assert_eq!((result.updates, result.inserts), (2, 3));
         mock.assert_async().await;
+    }
+}
+
+/// The arguments of the recorded `createAction` request, in the shape the
+/// reference's client sends.
+fn create_request() -> Value {
+    let request = include_str!("../../../tests/fixtures/data/storage-wire/createAction.json");
+    serde_json::from_str::<Value>(request).unwrap()["params"][1].take()
+}
+
+/// What a server answers the recorded request once `change` is made to it.
+fn create_refusal(change: impl FnOnce(&mut Value)) -> String {
+    let mut request = create_request();
+    change(&mut request);
+    match super::read_create_action_args(request) {
+        Err(Error::ValidationError(text)) => text,
+        other => panic!("not refused by name: {other:?}"),
+    }
+}
+
+#[test]
+fn an_input_outpoint_is_read_as_the_reference_sends_it_and_no_other_way() {
+    let hex = "ab".repeat(32);
+    for txid in [hex.clone(), hex.to_uppercase()] {
+        for vout in [0, 1, u32::MAX] {
+            let mut request = create_request();
+            request["inputs"][0]["outpoint"] = json!({"txid": txid, "vout": vout});
+            let read = super::read_create_action_args(request).unwrap();
+            let text = Outpoint::from_string(&format!("{txid}.{vout}")).unwrap();
+            assert_eq!(read.inputs.unwrap()[0].outpoint, text);
+            let mut params = [json!({}), json!({"inputs": [{"outpoint": text}]})];
+            super::wire::request_params("createAction", &mut params);
+            let sent = &params[1]["inputs"][0]["outpoint"];
+            assert_eq!(*sent, json!({"txid": hex, "vout": vout}));
+        }
+    }
+    for old in [
+        json!(format!("{hex}.1")),
+        json!(null),
+        json!({"txid": hex}),
+        json!({"txid": hex, "vout": "1"}),
+        json!({"txid": hex, "vout": 4_294_967_296_u64}),
+        json!({"txid": "ab", "vout": 1}),
+    ] {
+        let refusal = create_refusal(|request| request["inputs"][0]["outpoint"] = old.clone());
+        assert!(
+            refusal.starts_with("The inputs[0].outpoint parameter must be an object {txid, vout}"),
+            "{old}: {refusal}"
+        );
     }
 }

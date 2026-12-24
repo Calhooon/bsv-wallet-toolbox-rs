@@ -9,6 +9,10 @@ They exercise the real client against loopback mockito without authentication,
 signing, payment, broadcasting, or explorer calls. A null mock response is only
 a terminator for request capture; it makes no claim about result compatibility.
 
+The rows marked `differs and fixed (#318)` were read again at
+`ts-stack@7adb874651059388195df550611fa05f13d1a674` (2026-12-19), and their `V`
+lines are of that commit; every other line number is of the older pin above.
+
 The table was drawn at the beta.1 dependency (`bsv-rs =0.9.0-beta.1`). Fields
 owned by bsv-rs are not rewritten here. Its #105 / PR #271 reached this wire at
 the `=0.9.0-beta.2` pin: D1-D3, D5 and D6 now send the reference's form, and
@@ -45,7 +49,7 @@ share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
 Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
-differs and fixed 16; moves with bsv-rs #105 6; owner's word 10;
+differs and fixed 17; moves with bsv-rs #105 6; owner's word 9;
 reference-only 13; toolbox-only 20. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
@@ -54,6 +58,15 @@ The reference also negotiates optional binary JSON: C `:888-890`,
 encodes binary as A. Opted-in binary JSON uses `{$bsvBinary:"base64",data:B}`.
 The toolbox does not request that protocol. Plain A remains accepted, so this
 is a reference-only capability, not a reason to convert the toolbox to base64.
+
+## A server over a store of this crate
+
+This crate has no server; a host writes one over `StorageSqlx`. It reads
+`params[1]` of `createAction` with `storage::client::read_create_action_args`
+(feature `remote`), which takes the reference's shape and refuses the one an
+earlier client of this crate sends, naming the field. Reading the request as
+bsv-rs's own type tells neither from the other. `tests/storage_wire_coin_tests.rs`
+is such a server over a real store.
 
 ## Method inventory
 
@@ -135,7 +148,7 @@ hold, or a validation/encoding decision beyond renaming this storage wire.
 | C2 | `description:S,lockTime:N?,version:N?,labels:S[]?` | same names, validated values populated V714-725 | same | same |
 | C3 | `isNewTx:F,isNoSend:F,isDelayed:F,isSendWith:F,isRemixChange:F,isSignAction:F,includeAllSourceTransactions:F` | same names V699-733 | same | same |
 | C4 | `inputs[].inputDescription:S,unlockingScript:H?,unlockingScriptLength:N?,sequenceNumber:N?` | same names V569-576 | same | same |
-| C4 outpoint | `inputs[].outpoint:S (H.N)` | `{txid:H,vout:N}` V570,606 | validated OutPoint object | owner's word; bsv-rs public Outpoint encoding is not changed |
+| C4 outpoint | `inputs[].outpoint:{txid:H,vout:N}` | same V583,621 | validated OutPoint object | differs and fixed (#318); was `S (H.N)`, bsv-rs's public form, which is not changed |
 | C5 | `outputs[].lockingScript:H,satoshis:N,outputDescription:S,basket:S?,customInstructions:S?,tags:S[]?` | same names V615-622 | same | same |
 | C6 | `options.signAndProcess:F?,acceptDelayedBroadcast:F?,trustSelf:"known"?,noSend:F?,randomizeOutputs:F?` | same names V658-688 | same | same |
 | D1 | `options.knownTxids:A[]?` | `H[]` V662-664 | H[] | moved with bsv-rs #105 at beta.2 |
@@ -301,13 +314,13 @@ embedded SDK types remain material interoperability limits. No public type,
 schema, pin, SQL implementation, or local storage fixture is changed.
 
 The captain should file separate findings for the owner groups: validated
-storage args and default semantics (including parsed outpoints and listOutputs
-flags); proof-update request/result shape; sync deletion/proof/expiry metadata;
+storage args and default semantics (including parsed `noSendChange` outpoints and
+listOutputs flags); proof-update request/result shape; sync deletion/proof/expiry metadata;
 structured sync errors and logs; lifecycle and unsupported remote methods.
 The CLI uses a toolbox wallet against toolbox storage, so these wire renames
 are invisible unless it points at a reference server. Tell the bsv-rs captain
-that D1-D3, D5-D6 and D8 move with #105; D4 and the storage outpoint row remain a
-separate validated-storage question. Re-run and review the witnesses when
+that D1-D3, D5-D6 and D8 move with #105; D4 remains a separate
+validated-storage question. Re-run and review the witnesses when
 the dependency pin changes; do not auto-bless a mismatch.
 
 T1: work is limited to a request/result's fields, without a chain query.
