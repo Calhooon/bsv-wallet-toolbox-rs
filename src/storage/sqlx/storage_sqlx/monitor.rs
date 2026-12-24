@@ -13,6 +13,7 @@ use super::{
 #[async_trait]
 impl MonitorStorage for StorageSqlx {
     fn set_offer_pace(&self, pace: crate::services::cadence::OfferPace) -> Result<()> {
+        self.refuse_shared()?;
         self.set_offer_pace_impl(pace)
     }
 
@@ -30,8 +31,9 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn set_max_acceptable_proof_height(&self, height: u32) -> Result<()> {
-        let mut conn = self.writer_conn().await?;
-        super::monitor_state::write_proof_gate_on(&mut conn, height).await
+        let mut tx = self.write_tx().await?;
+        super::monitor_state::write_proof_gate_on(&mut tx, height).await?;
+        super::commit(tx).await
     }
 
     async fn load_header_tracker_state(&self) -> Result<Option<HeaderTrackerState>> {
@@ -40,8 +42,9 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn save_header_tracker_state(&self, state: &HeaderTrackerState) -> Result<()> {
-        let mut conn = self.writer_conn().await?;
-        super::monitor_state::write_header_tracker_on(&mut conn, state).await
+        let mut tx = self.write_tx().await?;
+        super::monitor_state::write_header_tracker_on(&mut tx, state).await?;
+        super::commit(tx).await
     }
 
     async fn set_proven_tx_block_hash_if_empty(
@@ -124,7 +127,7 @@ impl MonitorStorage for StorageSqlx {
         instance_id: &str,
         ttl: Duration,
     ) -> Result<bool> {
-        self.refuse_shared().await?;
+        self.refuse_shared()?;
         let now = std::time::Instant::now();
         let mut locks = self.task_locks.write().await;
 
@@ -149,6 +152,7 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn release_task_lock(&self, task_name: &str, instance_id: &str) -> Result<()> {
+        self.refuse_shared()?;
         let mut locks = self.task_locks.write().await;
         if let Some((holder, _)) = locks.get(task_name) {
             if holder == instance_id {
@@ -285,6 +289,7 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn queue_competitor_proof_asks(&self, txid: &str, competitors: &[String]) -> Result<()> {
+        self.refuse_shared()?;
         self.queue_competitors(txid, competitors).await.map(|_| ())
     }
 

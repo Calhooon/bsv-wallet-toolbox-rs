@@ -4,6 +4,8 @@
 //! See [`crate::services::broadcast_memory`] for what the memory is for, the
 //! status ladder and how `Services::post_beef` uses it.
 
+use std::sync::Arc;
+
 use std::collections::HashSet;
 
 use async_trait::async_trait;
@@ -79,9 +81,18 @@ pub(crate) async fn apply_migration_sql(pool: &Pool<Sqlite>, name: &str, sql: &s
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| migration_error(name, &e, &guard))?;
-            if !pending {
-                continue;
+            if pending {
+                // A write of rows: it asks what every one asks.
+                drop(conn);
+                let mut tx = super::storage_sqlx::begin_immediate(pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| migration_error(name, &e, &statement))?;
+                super::storage_sqlx::commit(tx).await?;
+                conn = super::storage_sqlx::acquire_writer(pool).await?;
             }
+            continue;
         }
         sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
             .execute(&mut *conn)
@@ -251,6 +262,8 @@ pub struct SqlxBroadcastMemory {
     pool: Pool<Sqlite>,
     /// Writes and write transactions (`BEGIN IMMEDIATE`).
     writer: Pool<Sqlite>,
+    /// The store's, where it is seen to hold several users.
+    several: Option<Arc<super::one_wallet::Several>>,
     schema: OnceCell<()>,
 }
 
@@ -265,8 +278,28 @@ impl SqlxBroadcastMemory {
         Self {
             pool: reader,
             writer,
+            several: None,
             schema: OnceCell::new(),
         }
+    }
+
+    /// The memory of a `StorageSqlx`, over its two pools: a store seen to
+    /// hold several users refuses its reads too.
+    pub(super) fn of_store(
+        reader: Pool<Sqlite>,
+        writer: Pool<Sqlite>,
+        several: Arc<super::one_wallet::Several>,
+    ) -> Self {
+        Self {
+            several: Some(several),
+            ..Self::with_pools(reader, writer)
+        }
+    }
+
+    /// The pool of the reads.
+    fn reads(&self) -> &Pool<Sqlite> {
+        let refused = self.several.as_ref().and_then(|several| several.refused());
+        refused.unwrap_or(&self.pool)
     }
 
     /// Apply migration 002 once per instance (idempotent `IF NOT EXISTS`).
@@ -293,7 +326,7 @@ impl SqlxBroadcastMemory {
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
              AND name IN ('broadcast_seen', 'broadcast_prefs')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.reads())
         .await?;
         Ok(tables == 2)
     }
@@ -337,7 +370,7 @@ impl SqlxBroadcastMemory {
             for txid in chunk {
                 query = query.bind(txid);
             }
-            for row in query.fetch_all(&self.pool).await? {
+            for row in query.fetch_all(self.reads()).await? {
                 let seen_at: String = row.get("seen_at");
                 out.push(BroadcastSeenRecord {
                     txid: row.get("txid"),
@@ -425,22 +458,23 @@ impl BroadcastMemory for SqlxBroadcastMemory {
         let row: Option<(String,)> =
             sqlx::query_as("SELECT value FROM broadcast_prefs WHERE key = ?")
                 .bind(key)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.reads())
                 .await?;
         Ok(row.map(|(value,)| value))
     }
 
     async fn set_broadcast_pref(&self, key: &str, value: &str) -> Result<()> {
         self.ensure_schema().await?;
+        let mut tx = super::storage_sqlx::begin_immediate(&self.writer).await?;
         sqlx::query(
             "INSERT INTO broadcast_prefs (key, value) VALUES (?, ?) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )
         .bind(key)
         .bind(value)
-        .execute(&mut *super::storage_sqlx::acquire_writer(&self.writer).await?)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        super::storage_sqlx::commit(tx).await
     }
 }
 

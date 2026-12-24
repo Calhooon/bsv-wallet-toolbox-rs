@@ -22,6 +22,8 @@
 //!
 //! [`writer_floor::heed_on`]: super::writer_floor::heed_on
 
+use std::sync::OnceLock;
+
 use bsv_rs::transaction::Beef;
 use serde_json::{Map, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -32,6 +34,51 @@ use super::create_action::{parse_input_txids, prune_beef_to_roots};
 use super::storage_sqlx::history_object;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableProvenTxReq;
+
+/// Whether there is a second user.
+const SEVERAL: &str = "SELECT EXISTS (SELECT 1 FROM users LIMIT 1 OFFSET 1)";
+
+/// What a store seen to hold several users answers its reads with: shared by
+/// every handle of it, set once, by its writer as it connects
+/// (`writer_floor::connected_on`).
+pub(super) struct Several {
+    options: SqliteConnectOptions,
+    /// The store as the refusal names it, and the reader that answers it.
+    refused: OnceLock<(String, Pool<Sqlite>)>,
+}
+
+impl Several {
+    pub(super) fn new(options: SqliteConnectOptions) -> Self {
+        Self {
+            options,
+            refused: OnceLock::new(),
+        }
+    }
+
+    /// The store holds several: from now every read but the way out's is
+    /// the refusal of `store`.
+    pub(super) fn seen(&self, store: String) {
+        self.refused.get_or_init(|| {
+            let refusal = Error::SharedStore {
+                store: store.clone(),
+            };
+            let reader = refused_reader(self.options.clone(), &refusal);
+            (store, reader)
+        });
+    }
+
+    /// The refusal, for a call that asks the store nothing.
+    pub(super) fn refusal(&self) -> Option<Error> {
+        let store = self.refused.get()?.0.clone();
+        Some(Error::SharedStore { store })
+    }
+
+    /// The reader whose every use is the refusal, once the store is seen to
+    /// hold several.
+    pub(super) fn refused(&self) -> Option<&Pool<Sqlite>> {
+        self.refused.get().map(|(_, reader)| reader)
+    }
+}
 
 /// The refusal of the store of `conn` where it holds several users.
 pub(super) async fn shared_on(
@@ -45,12 +92,23 @@ pub(super) async fn shared_on(
     if !made {
         return Ok(None);
     }
-    let several: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users LIMIT 1 OFFSET 1)")
-        .fetch_one(&mut *conn)
-        .await?;
+    let several: bool = sqlx::query_scalar(SEVERAL).fetch_one(&mut *conn).await?;
     match several {
         true => refusal_on(conn).await.map(Some),
         false => Ok(None),
+    }
+}
+
+/// Whether the store of `conn` holds a second user, asked by every write as it
+/// begins (`begin_immediate`): one step of the table. A store with no such
+/// table yet, or none any more, holds none.
+pub(super) async fn several_on(
+    conn: &mut SqliteConnection,
+) -> std::result::Result<bool, sqlx::Error> {
+    let several = sqlx::query_scalar(SEVERAL).fetch_one(&mut *conn).await;
+    match several {
+        Ok(several) => Ok(several),
+        Err(_) => Ok(shared_on(conn).await?.is_some()),
     }
 }
 
@@ -71,7 +129,9 @@ pub(super) async fn refuse_another_on(
 }
 
 /// `Error::SharedStore`, naming the store of `conn`.
-async fn refusal_on(conn: &mut SqliteConnection) -> std::result::Result<Error, sqlx::Error> {
+pub(super) async fn refusal_on(
+    conn: &mut SqliteConnection,
+) -> std::result::Result<Error, sqlx::Error> {
     let settings: Option<(String, String)> =
         sqlx::query_as("SELECT storage_name, storage_identity_key FROM settings LIMIT 1")
             .fetch_optional(conn)
@@ -87,7 +147,7 @@ async fn refusal_on(conn: &mut SqliteConnection) -> std::result::Result<Error, s
 /// and its error, `no such vfs: <the text>`, is read back as the refusal
 /// where any sqlx error is converted. The name travels in the file's URI,
 /// where a space would be read back as a plus: a no-break one goes instead.
-pub(super) fn refused_reader(options: SqliteConnectOptions, refusal: &Error) -> Pool<Sqlite> {
+fn refused_reader(options: SqliteConnectOptions, refusal: &Error) -> Pool<Sqlite> {
     let name = refusal.to_string().replace(' ', "\u{a0}");
     SqlitePoolOptions::new().connect_lazy_with(options.vfs(name))
 }

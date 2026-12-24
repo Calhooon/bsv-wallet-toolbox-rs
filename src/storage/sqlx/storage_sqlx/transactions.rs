@@ -113,7 +113,7 @@ impl StorageSqlx {
                 query = query.bind(label);
             }
 
-            let rows = query.fetch_all(&self.reader).await?;
+            let rows = query.fetch_all(self.pool()).await?;
             label_ids = rows
                 .iter()
                 .map(|r| r.get::<i64, _>("tx_label_id"))
@@ -157,7 +157,7 @@ impl StorageSqlx {
             }
             query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-            let rows = query.fetch_all(&self.reader).await?;
+            let rows = query.fetch_all(self.pool()).await?;
 
             // Get total count
             let count_sql = format!(
@@ -171,7 +171,7 @@ impl StorageSqlx {
             for status in &valid_statuses {
                 count_query = count_query.bind(*status);
             }
-            let count_row = count_query.fetch_one(&self.reader).await?;
+            let count_row = count_query.fetch_one(self.pool()).await?;
             let total: i64 = count_row.get("total");
 
             (rows, total as u32)
@@ -215,7 +215,7 @@ impl StorageSqlx {
                 .bind(i64::from(limit))
                 .bind(i64::from(offset));
 
-            let rows = query.fetch_all(&self.reader).await?;
+            let rows = query.fetch_all(self.pool()).await?;
 
             // Get total count
             let count_sql = format!(
@@ -236,7 +236,7 @@ impl StorageSqlx {
             let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), label_ids)
                 .bind(user_id)
                 .bind(required_count as i32);
-            let count_row = count_query.fetch_one(&self.reader).await?;
+            let count_row = count_query.fetch_one(self.pool()).await?;
             let total: i64 = count_row.get("total");
 
             (rows, total as u32)
@@ -303,7 +303,7 @@ impl StorageSqlx {
                 "#;
                 let label_rows = sqlx::query(labels_sql)
                     .bind(transaction_id)
-                    .fetch_all(&self.reader)
+                    .fetch_all(self.pool())
                     .await?;
                 let labels: Vec<String> = label_rows.iter().map(|r| r.get("label")).collect();
                 action.labels = Some(labels);
@@ -321,7 +321,7 @@ impl StorageSqlx {
                 "#;
                 let output_rows = sqlx::query(outputs_sql)
                     .bind(transaction_id)
-                    .fetch_all(&self.reader)
+                    .fetch_all(self.pool())
                     .await?;
 
                 let mut wallet_outputs: Vec<WalletActionOutput> = Vec::new();
@@ -348,7 +348,7 @@ impl StorageSqlx {
                     "#;
                     let tag_rows = sqlx::query(tags_sql)
                         .bind(output_id)
-                        .fetch_all(&self.reader)
+                        .fetch_all(self.pool())
                         .await?;
                     let tags: Vec<String> = tag_rows.iter().map(|r| r.get("tag")).collect();
 
@@ -381,7 +381,7 @@ impl StorageSqlx {
                 "#;
                 let input_rows = sqlx::query(inputs_sql)
                     .bind(transaction_id)
-                    .fetch_all(&self.reader)
+                    .fetch_all(self.pool())
                     .await?;
 
                 let mut wallet_inputs: Vec<WalletActionInput> = Vec::new();

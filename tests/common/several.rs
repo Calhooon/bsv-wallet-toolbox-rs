@@ -58,13 +58,6 @@ pub async fn wallet_of(root: &PrivateKey, store: &StorageSqlx) -> W {
     w
 }
 
-async fn exec(store: &StorageSqlx, sql: String) {
-    ::sqlx::query(::sqlx::AssertSqlSafe(sql))
-        .execute(store.writer())
-        .await
-        .unwrap();
-}
-
 pub async fn close(store: StorageSqlx) {
     store.pool().close().await;
     store.writer().close().await;
@@ -154,29 +147,81 @@ async fn certify(store: &StorageSqlx, owner: &Owner) {
         .unwrap();
 }
 
+/// The users of the file, all of them or one: this version serves a store
+/// that holds one, so each wallet has the file to itself while it acts, and
+/// the file holds them all in the end, as an earlier version's did.
+struct Users(SqliteConnection);
+
+impl Users {
+    async fn of(path: &str) -> Self {
+        let mut conn = connect(path).await;
+        ::sqlx::raw_sql("PRAGMA foreign_keys = OFF")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        Self(conn)
+    }
+
+    async fn are(&mut self, owners: &[Owner]) {
+        let mut write = self.0.begin().await.unwrap();
+        ::sqlx::raw_sql("DELETE FROM users")
+            .execute(&mut *write)
+            .await
+            .unwrap();
+        for owner in owners {
+            add_user(&mut write, owner.user_id, &owner.identity).await;
+        }
+        write.commit().await.unwrap();
+    }
+}
+
+/// A `users` row, as an earlier version's `find_or_insert_user` wrote it.
+pub async fn add_user(conn: &mut SqliteConnection, user_id: i64, identity: &str) {
+    ::sqlx::query("INSERT INTO users (user_id, identity_key, active_storage) VALUES (?, ?, ?)")
+        .bind(user_id)
+        .bind(identity)
+        .bind(SHARED)
+        .execute(conn)
+        .await
+        .unwrap();
+}
+
+/// A connection of the test's own to the file at `path`.
+pub async fn connect(path: &str) -> SqliteConnection {
+    let options = ::sqlx::sqlite::SqliteConnectOptions::new().filename(path);
+    SqliteConnection::connect_with(&options).await.unwrap()
+}
+
 impl Several {
     pub async fn new() -> Self {
+        Self::named("several.db").await
+    }
+
+    /// The store in a file of that name.
+    pub async fn named(file: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("several.db").to_str().unwrap().to_string();
+        let path = dir.path().join(file).to_str().unwrap().to_string();
         let store = StorageSqlx::open(&path).await.unwrap();
         store.migrate("several", SHARED).await.unwrap();
-        store.make_available().await.unwrap();
+        close(store).await;
+        let mut users = Users::of(&path).await;
 
-        // The rows an earlier version's `find_or_insert_user` wrote. This
-        // handle was opened on an empty store, so it serves them all.
         let mut owners = Vec::new();
         let mut wallets = Vec::new();
         for (at, byte) in ["11", "12", "13"].into_iter().enumerate() {
             let root = PrivateKey::from_hex(&byte.repeat(32)).unwrap();
-            let identity = root.public_key().to_hex();
-            let user_id = i64::try_from(at).unwrap() + 1;
-            exec(&store, format!("INSERT INTO users (user_id, identity_key, active_storage) VALUES ({user_id}, '{identity}', '{SHARED}')")).await;
-            store.find_or_create_default_basket(user_id).await.unwrap();
             let owner = Owner {
+                identity: root.public_key().to_hex(),
                 root,
-                identity,
-                user_id,
+                user_id: i64::try_from(at).unwrap() + 1,
             };
+            users.are(std::slice::from_ref(&owner)).await;
+            let store = StorageSqlx::open(&path).await.unwrap();
+            store.make_available().await.unwrap();
+            store
+                .find_or_create_default_basket(owner.user_id)
+                .await
+                .unwrap();
             let w = wallet_of(&owner.root, &store).await;
             for number in 0..COINS {
                 let suffix = to_base64(format!("a coin, number {number}").as_bytes());
@@ -188,29 +233,54 @@ impl Several {
             owners.push(owner);
             wallets.push(w);
         }
+        let turn = |at: usize| std::slice::from_ref(&owners[at]);
         let [alice, bob, carol] = &owners[..] else {
             unreachable!()
         };
         let third = to_base64(b"a third suffix");
 
+        users.are(turn(0)).await;
         let (tx, proven) = pay_to(&wallets[0], &alice.root, &bob.root, SUFFIXES[0]).await;
+        users.are(turn(1)).await;
         take(&wallets[1], &alice.root, tx, SUFFIXES[0]).await;
-        mined_at(&store, &proven, HEIGHT + 50).await;
+        mined_at(wallets[1].storage(), &proven, HEIGHT + 50).await;
 
         let beside = pay(&wallets[1], 700).await;
         let (tx, waits) = pay_to(&wallets[1], &bob.root, &carol.root, SUFFIXES[0]).await;
+        users.are(turn(2)).await;
         take(&wallets[2], &bob.root, tx, SUFFIXES[0]).await;
-        seen(&store, &waits).await;
+        seen(wallets[2].storage(), &waits).await;
+
+        users.are(turn(0)).await;
+        let (tx, aborted) = pay_to(&wallets[0], &alice.root, &bob.root, &third).await;
+        abort(&wallets[0], &aborted).await;
+        users.are(turn(1)).await;
+        take(&wallets[1], &alice.root, tx, &third).await;
+
+        // A payment nobody here took.
+        users.are(turn(2)).await;
+        pay_to(&wallets[2], &carol.root, &alice.root, &third).await;
+
+        for (at, w) in wallets.iter().enumerate() {
+            users.are(turn(at)).await;
+            unsigned(w, 600).await;
+        }
+        users.are(&owners).await;
+        for w in wallets {
+            close(w.storage().clone()).await;
+        }
+
+        let mut file = users.0;
         // What the payment is not built on, in its request's input BEEF.
         let bytes: Vec<u8> = ::sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
             .bind(&beside)
-            .fetch_one(store.pool())
+            .fetch_one(&mut file)
             .await
             .unwrap();
         let held: Vec<u8> =
             ::sqlx::query_scalar("SELECT input_beef FROM proven_tx_reqs WHERE txid = ?")
                 .bind(&waits)
-                .fetch_one(store.pool())
+                .fetch_one(&mut file)
                 .await
                 .unwrap();
         let mut beef = Beef::from_binary(&held).unwrap();
@@ -218,25 +288,19 @@ impl Several {
         ::sqlx::query("UPDATE proven_tx_reqs SET input_beef = ? WHERE txid = ?")
             .bind(beef.to_binary().unwrap())
             .bind(&waits)
-            .execute(store.writer())
+            .execute(&mut file)
             .await
             .unwrap();
-
-        let (tx, aborted) = pay_to(&wallets[0], &alice.root, &bob.root, &third).await;
-        abort(&wallets[0], &aborted).await;
-        take(&wallets[1], &alice.root, tx, &third).await;
-
-        // A payment nobody here took.
-        pay_to(&wallets[2], &carol.root, &alice.root, &third).await;
-
-        for (owner, w) in owners.iter().zip(&wallets) {
-            unsigned(w, 600).await;
-            exec(&store, format!("INSERT INTO commissions (user_id, transaction_id, satoshis, key_offset, is_redeemed, locking_script) SELECT user_id, MIN(transaction_id), 10, 'offset', 0, x'51' FROM transactions WHERE user_id = {}", owner.user_id)).await;
+        for sql in [
+            "INSERT INTO commissions (user_id, transaction_id, satoshis, key_offset, is_redeemed, locking_script) \
+             SELECT user_id, MIN(transaction_id), 10, 'offset', 0, x'51' FROM transactions GROUP BY user_id",
+            // Every request says whose rows it is about, as 0.13's did.
+            "UPDATE proven_tx_reqs SET notify = json_object('transactionIds', \
+             (SELECT json_group_array(transaction_id) FROM transactions t WHERE t.txid = proven_tx_reqs.txid))",
+        ] {
+            ::sqlx::raw_sql(sql).execute(&mut file).await.unwrap();
         }
-        // Every request says whose rows it is about, as 0.13's did.
-        exec(&store, "UPDATE proven_tx_reqs SET notify = json_object('transactionIds', (SELECT json_group_array(transaction_id) FROM transactions t WHERE t.txid = proven_tx_reqs.txid))".into()).await;
-        drop(wallets);
-        close(store).await;
+        file.close().await.unwrap();
         Self {
             _dir: dir,
             path,
@@ -254,9 +318,7 @@ impl Several {
 
     /// A connection of the test's own to the file.
     pub async fn file(&self) -> SqliteConnection {
-        SqliteConnection::connect(&format!("sqlite:{}", self.path))
-            .await
-            .unwrap()
+        connect(&self.path).await
     }
 }
 

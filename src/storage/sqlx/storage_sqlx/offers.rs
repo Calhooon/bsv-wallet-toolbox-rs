@@ -15,6 +15,7 @@
 //!
 //! A payment a broadcaster took is `reasks.rs`'s.
 
+use super::WriteOne;
 use chrono::{DateTime, Utc};
 
 use super::retirement::fail_rows_on;
@@ -246,7 +247,7 @@ impl StorageSqlx {
         .bind(SILENCE_KEY)
         .bind(i64::from(silences.saturating_add(1)))
         .bind(now)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         Ok(())
     }
@@ -256,7 +257,7 @@ impl StorageSqlx {
         if self.broadcasters_silence().await?.is_some() {
             sqlx::query("DELETE FROM monitor_state WHERE key = ?")
                 .bind(SILENCE_KEY)
-                .execute(&mut *self.writer_conn().await?)
+                .write_on(self)
                 .await?;
         }
         Ok(())

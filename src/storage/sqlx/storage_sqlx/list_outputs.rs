@@ -64,7 +64,7 @@ impl StorageSqlx {
             )))
             .bind(user_id)
             .bind(&args.basket)
-            .fetch_optional(&self.reader)
+            .fetch_optional(self.pool())
             .await?;
 
             match basket_row {
@@ -103,7 +103,7 @@ impl StorageSqlx {
                     query = query.bind(tag);
                 }
 
-                let rows = query.fetch_all(&self.reader).await?;
+                let rows = query.fetch_all(self.pool()).await?;
                 tag_ids = rows
                     .iter()
                     .map(|r| r.get::<i64, _>("output_tag_id"))
@@ -163,7 +163,7 @@ impl StorageSqlx {
             }
             let count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql)).bind(user_id);
             let row = bind_all(count_query, basket_id)
-                .fetch_one(&self.reader)
+                .fetch_one(self.pool())
                 .await?;
             Result::Ok(row.get::<i64, _>("total"))
         };
@@ -183,7 +183,7 @@ impl StorageSqlx {
                 bind_all(query, basket_id)
                     .bind(i64::from(limit))
                     .bind(i64::from(actual_offset))
-                    .fetch_all(&self.reader)
+                    .fetch_all(self.pool())
             };
             let mut rows = page("").await?;
             // Those withheld are looked for only where one comes ahead of the
@@ -236,7 +236,7 @@ impl StorageSqlx {
                 .bind(i64::from(limit))
                 .bind(i64::from(actual_offset));
 
-            let rows = query.fetch_all(&self.reader).await?;
+            let rows = query.fetch_all(self.pool()).await?;
 
             // Get total count
             let count_sql = format!(
@@ -259,7 +259,7 @@ impl StorageSqlx {
             let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), tag_ids);
             let count_row = bind_all(count_query.bind(user_id), basket_id)
                 .bind(required_count as i32)
-                .fetch_one(&self.reader)
+                .fetch_one(self.pool())
                 .await?;
             let total: i64 = count_row.get("total");
 
@@ -317,7 +317,7 @@ impl StorageSqlx {
                 "#;
                 let tag_rows = sqlx::query(tags_sql)
                     .bind(output_id)
-                    .fetch_all(&self.reader)
+                    .fetch_all(self.pool())
                     .await?;
                 Some(tag_rows.iter().map(|r| r.get("tag")).collect())
             } else {
@@ -333,7 +333,7 @@ impl StorageSqlx {
                 "#;
                 let label_rows = sqlx::query(labels_sql)
                     .bind(transaction_id)
-                    .fetch_all(&self.reader)
+                    .fetch_all(self.pool())
                     .await?;
                 Some(label_rows.iter().map(|r| r.get("label")).collect())
             } else {
@@ -379,8 +379,8 @@ impl StorageSqlx {
 
             // A store above this build is read, and the walk records nothing.
             let above =
-                crate::storage::sqlx::writer_floor::is_above_this_build(&self.reader).await?;
-            let mut conn = self.reader.acquire().await?;
+                crate::storage::sqlx::writer_floor::is_above_this_build(self.pool()).await?;
+            let mut conn = self.pool().acquire().await?;
 
             beef_bfs_walk(
                 &mut conn,

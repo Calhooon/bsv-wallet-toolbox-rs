@@ -42,6 +42,7 @@
 //! the root is on chain and the verdict was wrong.
 
 use super::storage_sqlx::history_when_taken;
+use super::storage_sqlx::WriteOne;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -583,7 +584,7 @@ impl StorageSqlx {
                 )
                 .bind(now)
                 .bind(root_txid)
-                .execute(&mut *self.writer_conn().await?)
+                .write_on(self)
                 .await?;
                 sqlx::query(
                     "UPDATE transactions SET status = 'unproven', updated_at = ? \
@@ -591,7 +592,7 @@ impl StorageSqlx {
                 )
                 .bind(now)
                 .bind(root_txid)
-                .execute(&mut *self.writer_conn().await?)
+                .write_on(self)
                 .await?;
             }
             let mut report = PoisonReport::new(root_txid, PoisonOutcome::Alive);

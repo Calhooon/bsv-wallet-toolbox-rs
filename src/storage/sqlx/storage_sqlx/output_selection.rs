@@ -1,3 +1,4 @@
+use super::WriteOne;
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
 use crate::storage::sqlx::contested_change::leaving_out;
 use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE};
@@ -81,7 +82,7 @@ impl StorageSqlx {
                     .bind(ALLOW_RECEIVED)
                     .bind(target_satoshis)
                     .bind(target_satoshis)
-                    .fetch_optional(&self.reader)
+                    .fetch_optional(self.pool())
                     .await?;
 
             let Some((output_id, _satoshis, _vout, _txid, locking_script)) = row else {
@@ -100,7 +101,7 @@ impl StorageSqlx {
             )
             .bind(transaction_id)
             .bind(output_id)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?
             .rows_affected();
             if claimed == 0 {
@@ -119,7 +120,7 @@ impl StorageSqlx {
                 "#,
             )
             .bind(output_id)
-            .fetch_one(&self.reader)
+            .fetch_one(self.pool())
             .await?;
 
             let now = chrono::Utc::now();

@@ -102,11 +102,15 @@ impl StorageSqlx {
         storage_name: &str,
     ) -> Result<(TableSyncState, bool)> {
         // One the store holds is answered from a reader.
-        if let Some(held) = find_sync_state(&self.reader, user_id, storage_identity_key).await? {
+        if let Some(held) = find_sync_state(self.pool(), user_id, storage_identity_key).await? {
             return Ok((held, false));
         }
-        let mut conn = self.writer_conn().await?;
-        find_or_insert_sync_state_on(&mut conn, user_id, storage_identity_key, storage_name).await
+        let mut tx = self.write_tx().await?;
+        let state =
+            find_or_insert_sync_state_on(&mut tx, user_id, storage_identity_key, storage_name)
+                .await?;
+        super::commit(tx).await?;
+        Ok(state)
     }
 }
 

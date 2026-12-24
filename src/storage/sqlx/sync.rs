@@ -421,8 +421,6 @@ pub async fn process_sync_chunk_internal(
     // A chunk never creates its user, as in the reference: who syncs to a
     // store calls `find_or_insert_user` there first.
     let Some(user) = storage.find_user(&args.identity_key).await? else {
-        let mut conn = storage.pool().acquire().await?;
-        super::one_wallet::refuse_another_on(&mut conn, &args.identity_key).await?;
         return Err(Error::UserNotFound(args.identity_key));
     };
 
@@ -1169,7 +1167,8 @@ async fn fetch_proven_tx_reqs_for_sync(
         .collect();
 
     // Out of a store of several users, a request says its user's part alone.
-    if storage.is_shared() {
+    // Asked after they were read: a second user added meanwhile is seen.
+    if storage.holds_several().await? {
         let mut conn = storage.pool().acquire().await?;
         for req in &mut reqs {
             super::one_wallet::own_part(&mut conn, user_id, req).await?;

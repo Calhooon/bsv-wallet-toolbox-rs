@@ -31,7 +31,7 @@ use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{Error, StorageSqlx, Wallet, WalletStorageManager};
 use chrono::Utc;
 use serde_json::Value;
-use several::{close, dump, wallet_of, Several, SHARED};
+use several::{add_user, close, connect, dump, wallet_of, Several, SHARED};
 use standing::*;
 
 const WAY_OUT: &str =
@@ -140,6 +140,12 @@ async fn of_two_identities_at_once_one_is_the_stores() {
     }
 }
 
+/// A token of a transaction scope, given by a store of one wallet.
+async fn token_of_another() -> TrxToken {
+    let store = StorageSqlx::in_memory().await.unwrap();
+    store.begin_transaction().await.unwrap()
+}
+
 /// Collects the calls that answered anything but the refusal.
 macro_rules! refuse {
     ($wrong:ident, $($call:expr),+ $(,)?) => {$({
@@ -236,6 +242,8 @@ async fn calls(s: &StorageSqlx, f: &Several) -> Vec<String> {
         s.migrate("another", SHARED),
         s.destroy(),
         s.find_or_insert_user("02ab"),
+        s.commit_transaction(token_of_another().await),
+        s.rollback_transaction(token_of_another().await),
         s.abort_action(auth, reference()),
         s.create_action(auth, payment_of(1_000, true, false)),
         async {
@@ -301,6 +309,11 @@ async fn calls(s: &StorageSqlx, f: &Several) -> Vec<String> {
     // The store's own.
     refuse!(
         wrong,
+        s.find_user("02ab"),
+        s.get_sync_chunk(args_out("02ab")),
+        s.release_task_lock("a", "b"),
+        async { s.set_offer_pace(Default::default()) },
+        s.queue_competitor_proof_asks(&f.seen, &[]),
         s.index_inputs_again(),
         s.write_tx(),
         s.find_user_by_id(user),
@@ -380,8 +393,6 @@ async fn a_store_of_several_answers_the_way_out_and_nothing_else() {
             let chunk = s.get_sync_chunk(args_out(&owner.identity)).await.unwrap();
             assert_eq!(chunk.user.unwrap().user_id, owner.user_id);
         }
-        assert!(s.find_user("02ab").await.unwrap().is_none());
-
         let wrong = calls(&s, &f).await;
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
@@ -394,28 +405,150 @@ async fn a_store_of_several_answers_the_way_out_and_nothing_else() {
             assert!(listed.unwrap_err().to_string().contains(WAY_OUT));
         }
 
-        // The monitor: every task that asks the store is the refusal.
+        // The monitor: no task runs or is set up, by either way to run it.
         let monitor = Monitor::new(Arc::new(s.clone()), Arc::new(unspent()));
-        let ran = monitor.run_once().await.unwrap();
-        let mut quiet: Vec<String> = Vec::new();
-        for (task, result) in &ran {
-            assert!(
-                result.errors.iter().all(|e| e.contains(WAY_OUT)),
-                "{result:?}"
-            );
-            if result.errors.is_empty() {
-                quiet.push(format!("{task:?}"));
-            }
-        }
-        quiet.sort();
-        // These four ask the store nothing where nothing is queued for them.
-        let asks_nothing = ["Clock", "MonitorCallHistory", "Reorg", "SyncWhenIdle"];
-        assert_eq!(quiet, asks_nothing);
-        assert!(ran.values().all(|r| r.items_processed == 0), "{ran:?}");
+        assert!(refused(monitor.run_once().await, SHARED));
+        assert!(refused(monitor.start().await, SHARED));
+        assert!(!monitor.is_running());
+        assert_eq!(monitor.health().await.task_count, 0);
 
         close(s).await;
         assert!(dump(&mut file).await == before, "a row or a table moved");
     }
+}
+
+/// ANOTHER PROGRAM ADDS A SECOND USER WHILE THE STORE IS OPEN. The store
+/// serves the wallet it was opened with and no other, whatever its rows say;
+/// its next write, by any road, finds the second user, writes nothing and
+/// makes it a store of several for every handle of it: from then the way out
+/// alone is answered, for both.
+#[tokio::test]
+async fn a_second_user_added_to_an_open_store_ends_its_writes() {
+    type Next = fn(StorageSqlx, Arc<W>, AuthId) -> futures::future::BoxFuture<'static, String>;
+    fn told<T>(answer: Result<T, Error>) -> String {
+        answer.map_or_else(|e| e.to_string(), |_| "answered".into())
+    }
+    // Each next write: a payment, one statement alone, a setting of the
+    // broadcast memory's, a pass, an opening again of this handle.
+    let next: [(&str, Next); 7] = [
+        ("pays", |_, w, _| {
+            Box::pin(async move {
+                let paid = w.create_action(payment_of(1_000, true, true), APP).await;
+                paid.map_or_else(|e| e.to_string(), |_| "answered".into())
+            })
+        }),
+        ("sync state", |s, _, a| {
+            Box::pin(async move { told(s.find_or_insert_sync_state(&a, "ab", "s").await) })
+        }),
+        ("one statement", |s, _, _| {
+            Box::pin(async move { told(s.log_monitor_event("e", None).await) })
+        }),
+        ("preference", |s, _, _| {
+            Box::pin(async move { told(s.set_broadcast_pref("k", "v").await) })
+        }),
+        ("proof gate", |s, _, _| {
+            Box::pin(async move { told(s.set_max_acceptable_proof_height(1).await) })
+        }),
+        ("send waiting", |s, _, _| {
+            Box::pin(async move { told(s.synchronize_transaction_statuses().await) })
+        }),
+        ("chunk", |s, _, a| {
+            Box::pin(async move {
+                // Its own is answered: the way out.
+                let chunk = s.get_sync_chunk(args_out(&a.identity_key)).await.unwrap();
+                assert!(chunk.proven_tx_reqs.is_some_and(|reqs| !reqs.is_empty()));
+                told(s.abort_abandoned(Duration::ZERO).await)
+            })
+        }),
+    ];
+    for (name, next) in next {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w.db").to_str().unwrap().to_string();
+        let s = StorageSqlx::open(&path).await.unwrap();
+        s.migrate("one", SHARED).await.unwrap();
+        s.make_available().await.unwrap();
+        let root = bsv_rs::primitives::PrivateKey::from_hex(&"11".repeat(32)).unwrap();
+        let first = root.public_key().to_hex();
+        let (user, _) = s.find_or_insert_user(&first).await.unwrap();
+        let auth = AuthId::with_user_id(&first, user.user_id);
+        let w = Arc::new(wallet_of(&root, &s).await);
+        fund(&root, &w, SUFFIXES[0]).await;
+        fund(&root, &w, SUFFIXES[1]).await;
+        let handle = s.clone();
+
+        let mut file = connect(&path).await;
+        let second = one_wallet::key("bb");
+        add_user(&mut file, 2, &second).await;
+        let of_second = "INSERT INTO output_baskets (user_id, name, number_of_desired_utxos, minimum_desired_utxo_value, is_deleted) VALUES (2, 'default', 6, 10000, 0)";
+        ::sqlx::raw_sql(of_second).execute(&mut file).await.unwrap();
+        let before = dump(&mut file).await;
+
+        // Before any write: the second is nobody here.
+        let auth_2 = AuthId::with_user_id(&second, 2);
+        assert!(refused(s.find_user(&second).await, SHARED), "{name}");
+        assert!(refused(s.find_or_insert_user(&second).await, SHARED));
+        assert!(refused(s.find_user_by_id(2).await, SHARED), "{name}");
+        assert!(refused(s.get_sync_chunk(args_out(&second)).await, SHARED));
+        let listed = s.find_output_baskets(&auth_2, Default::default()).await;
+        assert!(refused(listed, SHARED), "{name}");
+        let paid = s.create_action(&auth_2, payment_of(1_000, true, false));
+        assert!(refused(paid.await, SHARED), "{name}");
+
+        // The next write, and from then every call but the way out.
+        let answer = next(s.clone(), w.clone(), auth.clone()).await;
+        assert!(answer.contains(WAY_OUT), "{name}: {answer}");
+        for s in [&s, &handle] {
+            let read = s.find_outputs(&auth, Default::default()).await;
+            assert!(refused(read, SHARED), "{name}");
+            assert!(
+                refused(
+                    s.broadcast_seen_any(&[])
+                        .await
+                        .and(s.get_broadcast_pref("k").await),
+                    SHARED
+                ),
+                "{name}"
+            );
+            assert!(refused(
+                s.find_or_insert_sync_state(&auth, SHARED, "s").await,
+                SHARED
+            ));
+            assert!(refused(MonitorStorage::review_status(s).await, SHARED));
+            s.make_available().await.unwrap();
+            assert!(refused(s.write_tx().await, SHARED), "{name}");
+            for who in [&first, &second] {
+                let chunk = s.get_sync_chunk(args_out(who)).await.unwrap();
+                assert_eq!(&chunk.user.unwrap().identity_key, who, "{name}");
+            }
+        }
+        assert!(dump(&mut file).await == before, "{name}: a row moved");
+    }
+}
+
+/// A monitor that runs when its store comes to hold a second user ends: at
+/// its next write or at another's no task of it is left.
+#[tokio::test]
+async fn a_running_monitor_ends_with_a_second_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.db").to_str().unwrap().to_string();
+    let s = StorageSqlx::open(&path).await.unwrap();
+    s.migrate("one", SHARED).await.unwrap();
+    s.make_available().await.unwrap();
+    s.find_or_insert_user(&one_wallet::key("aa")).await.unwrap();
+    let monitor = Monitor::new(Arc::new(s.clone()), Arc::new(unspent()));
+    monitor.start().await.unwrap();
+    assert!(monitor.health().await.task_count > 0);
+    add_user(&mut connect(&path).await, 2, &one_wallet::key("bb")).await;
+    assert!(refused(s.log_monitor_event("e", None).await, SHARED));
+    for _ in 0..100 {
+        if monitor.health().await.task_count == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!monitor.is_running());
+    assert_eq!(monitor.health().await.task_count, 0);
+    assert!(refused(monitor.start().await, SHARED));
 }
 
 fn args_out(identity: &str) -> RequestSyncChunkArgs {

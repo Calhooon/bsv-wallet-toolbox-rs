@@ -63,6 +63,7 @@
 //!
 //! A caller that would free a coin frees none while a counted row is held.
 
+use super::storage_sqlx::WriteOne;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sqlx::{Row, SqliteConnection};
@@ -549,7 +550,7 @@ impl StorageSqlx {
             .bind(now)
             .bind(output.output_id)
             .bind(output.spent_by)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?
             .rows_affected();
             if recorded == 1 {

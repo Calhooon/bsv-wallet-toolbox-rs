@@ -26,6 +26,7 @@
 //! not unspent is a hint (`spent-hint`): never terminal, asked again.
 //! Every verdict is logged.
 
+use super::storage_sqlx::WriteOne;
 use chrono::{DateTime, Utc};
 use sqlx::Row;
 
@@ -221,7 +222,7 @@ impl StorageSqlx {
         .bind(verdict)
         .bind(format!("+{} minutes", minutes))
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         if verdict != LOCKED_VERDICT_SPENT_PROVEN
             && existing.is_some()
@@ -270,7 +271,7 @@ impl StorageSqlx {
              JOIN transactions src ON src.transaction_id = o.transaction_id \
              WHERE o.spendable = 0 AND t.status = 'failed' AND src.status <> 'failed'",
         )
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         Ok(result.rows_affected() as u32)
     }
@@ -440,7 +441,7 @@ impl StorageSqlx {
                         .bind(check.attempts as i64)
                         .bind(LOCKED_VERDICT_SPENT_PROVEN)
                         .bind(row.output_id)
-                        .execute(&mut *self.writer_conn().await?)
+                        .write_on(self)
                         .await?;
                     }
                     tracing::warn!(
@@ -481,7 +482,7 @@ impl StorageSqlx {
                         .bind(format!("+{} minutes", minutes))
                         .bind(row.output_id)
                         .bind(LOCKED_VERDICT_SPENT_PROVEN)
-                        .execute(&mut *self.writer_conn().await?)
+                        .write_on(self)
                         .await?;
                     }
                     tracing::info!(
@@ -509,7 +510,7 @@ impl StorageSqlx {
         )
         .bind(output_id)
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         Ok(())
     }

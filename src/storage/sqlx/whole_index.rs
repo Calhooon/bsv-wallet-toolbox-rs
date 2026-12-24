@@ -360,7 +360,9 @@ impl StorageSqlx {
             .await?
             .is_none()
         {
-            began_on(&mut *self.writer_conn().await?, Utc::now()).await?;
+            let mut write = self.write_tx().await?;
+            began_on(&mut write, Utc::now()).await?;
+            super::storage_sqlx::commit(write).await?;
         }
         for (table, id) in HOLDERS {
             let last: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(

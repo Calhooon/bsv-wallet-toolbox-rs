@@ -1,3 +1,4 @@
+use super::WriteOne;
 use super::{Error, Result, Row, StorageSqlx, TableMonitorEvent};
 
 impl StorageSqlx {
@@ -21,7 +22,7 @@ impl StorageSqlx {
         .bind(details)
         .bind(now)
         .bind(now)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.last_insert_rowid())
@@ -49,7 +50,7 @@ impl StorageSqlx {
             )
             .bind(event)
             .bind(limit)
-            .fetch_all(&self.reader)
+            .fetch_all(self.pool())
             .await?
         } else {
             sqlx::query(
@@ -61,7 +62,7 @@ impl StorageSqlx {
                 "#,
             )
             .bind(limit)
-            .fetch_all(&self.reader)
+            .fetch_all(self.pool())
             .await?
         };
 
@@ -96,7 +97,7 @@ impl StorageSqlx {
         .bind(cutoff)
         .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
         .bind(crate::storage::sqlx::contested_change::CONTESTED_INPUT_EVENT)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.rows_affected())

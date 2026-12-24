@@ -1,4 +1,5 @@
 use super::list_outputs::{bind_all, push_page};
+use super::WriteOne;
 use super::{
     AuthId, FindOutputsArgs, RelinquishOutputArgs, Result, Row, StorageSqlx, TableOutput, Utc,
 };
@@ -96,7 +97,7 @@ impl StorageSqlx {
         if let Some(ref since) = args.base.since {
             query = query.bind(since);
         }
-        let rows = bind_all(query, page).fetch_all(&self.reader).await?;
+        let rows = bind_all(query, page).fetch_all(self.pool()).await?;
 
         let mut scripts = KeptScripts::default();
         let mut outputs = Vec::new();
@@ -160,7 +161,7 @@ impl StorageSqlx {
         .bind(user_id)
         .bind(txid)
         .bind(vout as i32)
-        .fetch_optional(&self.reader)
+        .fetch_optional(self.pool())
         .await?;
 
         Ok(row)
@@ -193,7 +194,7 @@ impl StorageSqlx {
         .bind(user_id)
         .bind(&txid)
         .bind(vout)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.rows_affected() as i64)

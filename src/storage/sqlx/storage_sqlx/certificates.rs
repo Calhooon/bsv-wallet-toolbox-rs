@@ -1,6 +1,7 @@
 use super::list_outputs::{bind_all, push_page, short_page_total};
 #[cfg(test)]
 use super::StoreBusyReason;
+use super::WriteOne;
 
 use super::{
     commit, AuthId, Error, FindCertificatesArgs, ListCertificatesArgs, ListCertificatesResult,
@@ -76,7 +77,7 @@ impl StorageSqlx {
         if let Some(ref since) = args.base.since {
             query = query.bind(since);
         }
-        let rows = bind_all(query, page).fetch_all(&self.reader).await?;
+        let rows = bind_all(query, page).fetch_all(self.pool()).await?;
 
         let mut certificates = Vec::new();
         for row in rows {
@@ -196,7 +197,7 @@ impl StorageSqlx {
 
         query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-        let rows = query.fetch_all(&self.reader).await?;
+        let rows = query.fetch_all(self.pool()).await?;
 
         // Get total count
         let mut count_sql = String::from(
@@ -224,7 +225,7 @@ impl StorageSqlx {
             count_query = count_query.bind(cert_type);
         }
 
-        let count_row = count_query.fetch_one(&self.reader).await?;
+        let count_row = count_query.fetch_one(self.pool()).await?;
         let total: i64 = count_row.get("total");
 
         // Build certificate results with fields
@@ -249,7 +250,7 @@ impl StorageSqlx {
             let field_rows = sqlx::query(fields_sql)
                 .bind(certificate_id)
                 .bind(user_id)
-                .fetch_all(&self.reader)
+                .fetch_all(self.pool())
                 .await?;
 
             let mut fields: IndexMap<String, String> = IndexMap::new();
@@ -339,7 +340,7 @@ impl StorageSqlx {
         .bind(&certificate.signature)
         .bind(now)
         .bind(now)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.last_insert_rowid())
@@ -374,7 +375,7 @@ impl StorageSqlx {
         .bind(&field.master_key)
         .bind(now)
         .bind(now)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.last_insert_rowid())

@@ -184,7 +184,7 @@ impl WalletStorageWriter for StorageSqlx {
     }
 
     async fn begin_transaction(&self) -> Result<TrxToken> {
-        self.refuse_shared().await?;
+        self.refuse_shared()?;
         let token = TrxToken::new();
         let mut active = self.active_transactions.write().await;
         active.insert(token.id(), ());
@@ -192,6 +192,7 @@ impl WalletStorageWriter for StorageSqlx {
     }
 
     async fn commit_transaction(&self, trx: TrxToken) -> Result<()> {
+        self.refuse_shared()?;
         let mut active = self.active_transactions.write().await;
         if active.remove(&trx.id()).is_some() {
             Ok(())
@@ -204,6 +205,7 @@ impl WalletStorageWriter for StorageSqlx {
     }
 
     async fn rollback_transaction(&self, trx: TrxToken) -> Result<()> {
+        self.refuse_shared()?;
         let mut active = self.active_transactions.write().await;
         if active.remove(&trx.id()).is_some() {
             Ok(())

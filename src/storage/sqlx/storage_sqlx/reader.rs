@@ -70,7 +70,7 @@ impl WalletStorageReader for StorageSqlx {
         &self,
         _args: FindTransactionsArgs,
     ) -> Result<Vec<TableTransaction>> {
-        self.refuse_shared().await?;
+        self.refuse_shared()?;
         // TODO: Implement for SQLite storage
         Ok(vec![])
     }

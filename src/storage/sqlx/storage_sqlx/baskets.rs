@@ -68,7 +68,7 @@ impl StorageSqlx {
         if let Some(ref since) = args.base.since {
             query = query.bind(since);
         }
-        let rows = bind_all(query, page).fetch_all(&self.reader).await?;
+        let rows = bind_all(query, page).fetch_all(self.pool()).await?;
 
         let mut baskets = Vec::new();
         for row in rows {
@@ -104,8 +104,9 @@ impl StorageSqlx {
         // Create new default basket
         let now = Utc::now();
 
-        let basket_id =
-            insert_default_basket_on(&mut *self.writer_conn().await?, user_id, now).await?;
+        let mut tx = self.write_tx().await?;
+        let basket_id = insert_default_basket_on(&mut tx, user_id, now).await?;
+        super::commit(tx).await?;
 
         Ok(TableOutputBasket {
             basket_id,

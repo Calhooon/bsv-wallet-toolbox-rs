@@ -1,3 +1,4 @@
+use super::WriteOne;
 use super::{Result, Row, StorageSqlx, TableCommission};
 
 impl StorageSqlx {
@@ -34,7 +35,7 @@ impl StorageSqlx {
         .bind(key_offset)
         .bind(now)
         .bind(now)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.last_insert_rowid())
@@ -53,7 +54,7 @@ impl StorageSqlx {
         )
         .bind(now)
         .bind(commission_id)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(())
@@ -70,7 +71,7 @@ impl StorageSqlx {
             "#,
         )
         .bind(user_id)
-        .fetch_all(&self.reader)
+        .fetch_all(self.pool())
         .await?;
 
         let commissions = rows

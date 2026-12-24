@@ -8,8 +8,9 @@
 //! record of 010 may be read as if none had written since
 //! (`recovery_reads.rs`).
 //!
-//! WHO READS IT: the writer connection, each time the pool opens one, and
-//! `make_available` and `migrate`. Where the floor is above this build that
+//! WHO READS IT: the writer connection, each time the pool opens one
+//! ([`connected_on`]), and `make_available` and `migrate` ([`heed`]). Where
+//! the floor is above this build that
 //! connection is set `query_only`, and every write is refused where it takes
 //! the writer (`begin_immediate`, `acquire_writer`) with the word to upgrade.
 
@@ -52,33 +53,53 @@ pub(crate) async fn floor_on(
         .await
 }
 
-/// Read the floor on `conn`, a writer connection, and set it `query_only`
-/// where the store is above this build or holds several users
-/// (`one_wallet`). Answers whether it does.
-pub(crate) async fn heed_on(conn: &mut SqliteConnection) -> std::result::Result<bool, sqlx::Error> {
-    let refuses = floor_on(&mut *conn)
-        .await?
-        .is_some_and(|floor| floor > WRITER_GENERATION)
-        || super::one_wallet::shared_on(&mut *conn).await?.is_some();
+/// What a writer connection reads as it opens: the floor, and whether the
+/// store holds several users (`one_wallet`). Where the store is above this
+/// build or holds several, the connection is set `query_only`; `several` is
+/// told of the second.
+pub(super) async fn connected_on(
+    conn: &mut SqliteConnection,
+    several: &super::one_wallet::Several,
+) -> std::result::Result<(), sqlx::Error> {
+    let shared = super::one_wallet::shared_on(&mut *conn).await?;
+    let refuses = shared.is_some() || is_above_on(&mut *conn).await?;
     if refuses {
         sqlx::query("PRAGMA query_only = ON")
             .execute(&mut *conn)
             .await?;
     }
-    Ok(refuses)
+    if let Some(Error::SharedStore { store }) = shared {
+        several.seen(store);
+    }
+    Ok(())
 }
 
-/// [`heed_on`] on the one connection of `writer`: the refusal of every write,
-/// `None` where the store takes them.
+async fn is_above_on(conn: &mut SqliteConnection) -> std::result::Result<bool, sqlx::Error> {
+    Ok(floor_on(conn)
+        .await?
+        .is_some_and(|floor| floor > WRITER_GENERATION))
+}
+
+/// The refusal of every write to the store of `writer`, `None` where it takes
+/// them. Where the one connection was opened before the store came to refuse,
+/// it is closed and opened again, so [`connected_on`] reads it anew and every
+/// handle hears it.
 pub(crate) async fn heed(writer: &Pool<Sqlite>) -> Result<Option<Error>> {
-    let mut conn = writer
-        .acquire()
-        .await
-        .map_err(super::storage_sqlx::writer_acquire_error)?;
-    match heed_on(&mut conn).await? {
-        true => Ok(Some(refusal_on(&mut conn).await?)),
-        false => Ok(None),
+    let mut conn = connection(writer).await?;
+    if !refuses(&mut conn).await? {
+        let shared = super::one_wallet::shared_on(&mut conn).await?.is_some();
+        if !shared && !is_above_on(&mut conn).await? {
+            return Ok(None);
+        }
+        conn.close().await?;
+        conn = connection(writer).await?;
     }
+    Ok(Some(refusal_on(&mut conn).await?))
+}
+
+async fn connection(writer: &Pool<Sqlite>) -> Result<sqlx::pool::PoolConnection<Sqlite>> {
+    let conn = writer.acquire().await;
+    conn.map_err(super::storage_sqlx::writer_acquire_error)
 }
 
 /// Whether `conn`, a writer connection, has been set to refuse writes.
@@ -90,10 +111,7 @@ pub(crate) async fn refuses(conn: &mut SqliteConnection) -> std::result::Result<
 
 /// Whether the store is above this build, asked of a reader.
 pub(crate) async fn is_above_this_build(reader: &Pool<Sqlite>) -> Result<bool> {
-    let mut conn = reader.acquire().await?;
-    Ok(floor_on(&mut conn)
-        .await?
-        .is_some_and(|floor| floor > WRITER_GENERATION))
+    Ok(is_above_on(&mut *reader.acquire().await?).await?)
 }
 
 /// Raise the store's floor to this build's generation, in the migration's
