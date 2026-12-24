@@ -156,9 +156,9 @@ async fn internalize_judges_the_stack_at_the_node_policy_figure() {
 /// bsv-rs's policy verdict lifted (`set_stack_memory_policy(0)`), so the
 /// local budget alone bounds the stack. `memory_limit` is
 /// `DOOR_STACK_MEMORY_BYTES`, as `judge_input` passes it: 999 elements run,
-/// 1,000 stop with a stack decline at the figure. bsv-rs 0.9.0-beta.5 reads
-/// `None` under a word as the same figure, so only a moved figure, not `None`,
-/// turns this red today.
+/// 1,000 stop with a stack decline at the figure. From bsv-rs 0.11 `None` is
+/// 32,000,000 bytes, which declines the 999, and the budget counts the
+/// scripts' chunk headers beside the stacks.
 #[test]
 fn the_door_memory_figure_declines_the_stack_past_it() {
     let word = ChainParams::mainnet()
@@ -193,5 +193,7 @@ fn the_door_memory_figure_declines_the_stack_past_it() {
     let limit = judge(999).unwrap_err().1.unwrap();
     assert!(matches!(limit.resource, ScriptResource::Stack));
     assert_eq!(limit.limit, 100_000_000);
-    assert_eq!(limit.attempted, 100_032_000);
+    // The 1,000 elements at 100,032 bytes, and the headers of the two
+    // scripts' 1,999 chunks at 32 bytes.
+    assert_eq!(limit.attempted, 100_095_968);
 }

@@ -232,7 +232,7 @@ fn word_verdict(
         source_satoshis: parent.outputs()[0].satoshis.unwrap(),
         locking_script: parent.outputs()[0].locking_script.clone(),
         unlocking_script: child.inputs()[0].unlocking_script.clone().unwrap(),
-        memory_limit: None,
+        memory_limit: Some(crate::spend_verifier::DOOR_STACK_MEMORY_BYTES),
         work_limit: None,
     })
     .unwrap();

@@ -193,6 +193,10 @@ resolved at the move, #905), in both workspaces. A caret on 0.9 does not take
 0.10, so a dependent moves its own `bsv-rs` requirement to `"0.10"` with this
 crate; `tools/dependents-check.sh` was not run at the move.
 
+It then moves from `"0.10"` to `"0.11"` (0.11.0 resolved at the move, #972), in
+both workspaces, and a dependent moves its own requirement with it;
+`tools/dependents-check.sh` was not run at the move.
+
 ### Re-pin plan
 
 The toolbox's #419 pin moves this tree to `bsv-rs =0.9.0-beta.3` in both
