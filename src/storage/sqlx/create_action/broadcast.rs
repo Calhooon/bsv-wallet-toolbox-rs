@@ -1,6 +1,7 @@
 use super::super::recovery_records::record_inputs_on;
 use super::super::storage_sqlx::{
-    bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
+    bump_leaf_index, commit, holds_several_users_on, store_validated_proof_on, StoreProofOutcome,
+    ValidatedProofRow,
 };
 use super::beef_graph::prune_beef_to_roots;
 use super::beef_storage::BeefTxData;
@@ -415,7 +416,8 @@ async fn keep_fetched_tx(storage: &StorageSqlx, txid: &str, raw_tx: &[u8]) -> Re
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    if made.rows_affected() > 0 {
+    // In a store of one user nobody shares the request: its word needs no take.
+    if made.rows_affected() > 0 && holds_several_users_on(&mut tx).await? {
         super::super::held_receipts::record_take_on(
             &mut tx,
             txid,

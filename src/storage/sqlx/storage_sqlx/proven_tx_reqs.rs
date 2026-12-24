@@ -29,6 +29,19 @@ pub struct UnprovenAdoption {
     pub reqs_created: u64,
 }
 
+/// What an adoption rests on: the `word` its transaction reads, or nothing
+/// said in a store of one user.
+async fn adoption_cause_on(
+    conn: &mut sqlx::SqliteConnection,
+    word: String,
+) -> Result<UnminedCause> {
+    Ok(if super::holds_several_users_on(conn).await? {
+        UnminedCause::RowRead(word)
+    } else {
+        UnminedCause::NobodyElse
+    })
+}
+
 /// A request's `notify` with the ids of `held` (a JSON array) alone, any
 /// other key kept; `{}` where nothing is left or it does not read.
 pub(in crate::storage::sqlx) fn notify_of(notify: &str, held: &str) -> Result<String> {
@@ -360,8 +373,9 @@ impl StorageSqlx {
             .rows_affected();
             if asks > 0 {
                 if let Some(word) = row_read_on(&mut wtx, &txid).await? {
-                    let note = UnminedCause::RowRead(word).note(now);
-                    note_request_on(&mut wtx, &txid, note).await?;
+                    if let Some(note) = adoption_cause_on(&mut wtx, word).await?.note(now) {
+                        note_request_on(&mut wtx, &txid, note).await?;
+                    }
                 }
             }
             commit(wtx).await?;
@@ -390,7 +404,14 @@ impl StorageSqlx {
         for (transaction_id, word, txid, raw_tx, input_beef) in candidates {
             // The word the request rests on is on its history, and the row
             // still reads it in this write.
-            let note = UnminedCause::RowRead(word.clone()).note(now);
+            let cause = {
+                let mut conn = self.pool().acquire().await?;
+                adoption_cause_on(&mut conn, word.clone()).await?
+            };
+            let history = cause.note(now).map_or_else(
+                || "{}".to_string(),
+                |note| append_req_history_note("{}", note),
+            );
             // `txid` is UNIQUE on proven_tx_reqs, so OR IGNORE makes the
             // adoption atomic against any concurrent creator (a req that
             // appeared since the SELECT keeps its own owner/status).
@@ -403,7 +424,7 @@ impl StorageSqlx {
                 "#,
             )
             .bind(&txid)
-            .bind(append_req_history_note("{}", note))
+            .bind(history)
             .bind(&raw_tx)
             .bind(&input_beef)
             .bind(now)

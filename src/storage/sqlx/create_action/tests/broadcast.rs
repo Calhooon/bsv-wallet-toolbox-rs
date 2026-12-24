@@ -18,6 +18,10 @@ async fn test_the_broadcast_rebuild_has_a_network_fallback() {
     let storage = StorageSqlx::in_memory().await.unwrap();
     storage.migrate("test", "000000").await.unwrap();
     storage.make_available().await.unwrap();
+    // Beside another user the network's hold of it is recorded.
+    for user in ["a", "b"] {
+        storage.find_or_insert_user(&user.repeat(66)).await.unwrap();
+    }
 
     let compute_txid = |raw: &[u8]| -> String {
         let mut v = sha256d(raw).to_vec();

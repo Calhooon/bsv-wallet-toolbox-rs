@@ -53,7 +53,7 @@ use crate::services::broadcast_memory::{
 use crate::services::WalletServices;
 
 use super::locked_inputs::locked_verdict_label;
-use super::storage_sqlx::{end_request_beside_on, EndedOn, StorageSqlx};
+use super::storage_sqlx::{end_request_beside_on, holds_several_users_on, EndedOn, StorageSqlx};
 
 /// Transaction statuses a poisoned descendant may be in to be retired.
 /// `completed` refuses the whole retire; creation-time statuses
@@ -282,10 +282,33 @@ impl StorageSqlx {
         self.walk_descendants(HashSet::new(), spenders).await
     }
 
+    /// What is built on `row`, a row of `root_txid` that is ended, and on
+    /// each of `also`, rows of the txid ended with it. In a store of one user
+    /// the walk is the txid's, from its first row.
+    pub(super) async fn descendants_of_ended(
+        &self,
+        (root_txid, row): (&str, i64),
+        also: &[i64],
+    ) -> Result<Vec<PoisonedTx>> {
+        let mut conn = self.pool().acquire().await?;
+        let first: Option<i64> = if holds_several_users_on(&mut conn).await? {
+            None
+        } else {
+            sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+                .bind(root_txid)
+                .fetch_optional(&mut *conn)
+                .await?
+        };
+        drop(conn);
+        let mut roots = vec![first.unwrap_or(row)];
+        roots.extend(also);
+        self.descendants_of_rows(&roots).await
+    }
+
     /// What is built on the transaction rows `roots`, walked from the rows
     /// themselves: `spent_by` names a row of the coin's own user, so the walk
     /// stays in the rows of the users whose rows it starts from.
-    pub(super) async fn descendants_of_rows(&self, roots: &[i64]) -> Result<Vec<PoisonedTx>> {
+    async fn descendants_of_rows(&self, roots: &[i64]) -> Result<Vec<PoisonedTx>> {
         let mut spenders = Vec::new();
         for id in roots {
             spenders.extend(self.spenders_of_transaction(*id).await?);
@@ -678,9 +701,8 @@ impl StorageSqlx {
         ended: &[i64],
         now: DateTime<Utc>,
     ) -> Result<(u32, u32)> {
-        let mut roots = vec![root_transaction_id];
-        roots.extend(ended);
-        let descendants = self.descendants_of_rows(&roots).await?;
+        let root = (root_txid, root_transaction_id);
+        let descendants = self.descendants_of_ended(root, ended).await?;
         if descendants.is_empty() {
             return Ok((0, 0));
         }

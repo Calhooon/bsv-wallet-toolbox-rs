@@ -400,7 +400,10 @@ impl StorageSqlx {
         );
         if kept {
             let cause = UnminedCause::RowRead("unproven".to_string());
-            history = append_req_history_note(&without_offers(&history), cause.note(now));
+            history = without_offers(&history);
+            if let Some(note) = cause.note(now) {
+                history = append_req_history_note(&history, note);
+            }
         }
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = ?, history = ?, updated_at = ? WHERE txid = ?",

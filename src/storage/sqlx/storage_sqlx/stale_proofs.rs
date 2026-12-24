@@ -27,7 +27,7 @@ pub(in crate::storage::sqlx) use may_be_taken;
 ///    row keeps its word, and its request asks for no proof, it is one the
 ///    monitor sends ([`serve_request_on`]). With none and no such row the
 ///    request asks nothing, and a `nosend` one stays so
-///    ([`keep_request_on`]).
+///    ([`keep_request_on`]). A store of one user asks for no cause.
 /// 1. `proven_tx_reqs`: the row goes back to `unmined`, its cause noted,
 ///    attempts 0, no proof link; when the completed row had been purged, a new `unmined` row is
 ///    inserted with the raw bytes taken from the proof row, so the bytes
@@ -224,8 +224,8 @@ async fn rest_request_on(
                 .bind(txid)
                 .fetch_optional(&mut *conn)
                 .await?;
-        if word.as_deref() == Some("unmined") {
-            super::super::abort_recovery::note_request_on(conn, txid, cause.note(now)).await?;
+        if let (Some("unmined"), Some(note)) = (word.as_deref(), cause.note(now)) {
+            super::super::abort_recovery::note_request_on(conn, txid, note).await?;
         }
     } else if live_rows_on(&mut *conn, txid).await? > 0 {
         let input_beef: Option<Vec<u8>> = sqlx::query_scalar(
@@ -426,6 +426,8 @@ pub(in crate::storage::sqlx) async fn serve_request_on(
 pub(in crate::storage::sqlx) enum EndedOn {
     /// Its user's: the abort, and the walk of what was built on it.
     TheUsersWord,
+    /// Its user's, of a transaction not yet posted: no attempt was made.
+    BeforeThePost,
     /// The store's: a refusal or a competitor's proof the monitor acts on.
     Evidence,
 }
@@ -434,7 +436,9 @@ pub(in crate::storage::sqlx) enum EndedOn {
 /// where no other row needs it, `nosend` where the others are kept from
 /// sending, and as it is where one asks. One a broadcaster took (its record,
 /// or beside another row its word) keeps its word whatever the other rows
-/// are; with none, only evidence ends it. Whether it ended.
+/// are; with none, only evidence ends it. In a store of one user the first
+/// give-up of a posted transaction ends it, whatever else reads. Whether it
+/// ended.
 pub(in crate::storage::sqlx) async fn end_request_beside_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
@@ -443,17 +447,23 @@ pub(in crate::storage::sqlx) async fn end_request_beside_on(
     on: EndedOn,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
-    let need = request_need_on(&mut *conn, txid, Beside::Row(transaction_id)).await?;
+    let several = super::holds_several_users_on(&mut *conn).await?;
+    let need = if several || on == EndedOn::BeforeThePost {
+        request_need_on(&mut *conn, txid, Beside::Row(transaction_id)).await?
+    } else {
+        // Its rows are one user's: it ends with the first of them.
+        RequestNeed::Nothing
+    };
     let sql = match need {
         RequestNeed::Asked => return Ok(false),
-        RequestNeed::Nothing if on == EndedOn::Evidence => ENDED,
+        RequestNeed::Nothing if on == EndedOn::Evidence || !several => ENDED,
         _ if super::super::held_receipts::was_taken(&mut *conn, txid).await? => return Ok(false),
         RequestNeed::Nothing => ENDED,
         RequestNeed::Kept => {
             concat!(
                 "UPDATE proven_tx_reqs SET status = 'nosend', updated_at = ?2, history = ",
                 history_off_schedule!(),
-                " WHERE txid = ?3 AND ?1 IS NOT NULL \
+                " WHERE txid = ?3 AND ?1 IS NOT NULL AND ?4 IS NOT NULL \
                    AND status NOT IN ('completed', 'unmined', 'callback', 'unconfirmed')"
             )
         }
@@ -462,15 +472,14 @@ pub(in crate::storage::sqlx) async fn end_request_beside_on(
         .bind(ended)
         .bind(now)
         .bind(txid)
+        .bind(i64::from(on != EndedOn::BeforeThePost))
         .execute(&mut *conn)
         .await?;
     Ok(need == RequestNeed::Nothing)
 }
 
-/// A request kept from sending made no attempt.
 const ENDED: &str =
-    "UPDATE proven_tx_reqs SET status = ?1, attempts = attempts + (status <> 'nosend'), \
-     updated_at = ?2 \
+    "UPDATE proven_tx_reqs SET status = ?1, attempts = attempts + ?4, updated_at = ?2 \
      WHERE txid = ?3 AND status <> 'completed'";
 
 /// Does a request reading `word` take the unfail task's word beside a

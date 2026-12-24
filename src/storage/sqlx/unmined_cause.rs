@@ -10,11 +10,14 @@
 //! what it rests on in the same write, a note on the request's history:
 //! `what` [`NOTE`], `why` one of [`UnminedCause`]'s, `read` the word where it
 //! rests on one. With no cause the word is not written.
+//!
+//! In a store of one user nobody shares the request: these writes ask for no
+//! cause and note none ([`UnminedCause::NobodyElse`]).
 
 use sqlx::SqliteConnection;
 
 use super::held_receipts::{checked_proof_condition, was_taken};
-use super::storage_sqlx::is_past_the_post;
+use super::storage_sqlx::{holds_several_users_on, is_past_the_post};
 use crate::Result;
 
 /// The note's `what`.
@@ -22,6 +25,8 @@ const NOTE: &str = "unminedOn";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UnminedCause {
+    /// The store holds no second user: the word needs no cause.
+    NobodyElse,
     /// A proof of it this store checked once stood: a block held it.
     ProvenOnce,
     /// A record of a take (`broadcast_seen`).
@@ -33,9 +38,10 @@ pub(crate) enum UnminedCause {
 }
 
 impl UnminedCause {
-    /// The note of this cause.
-    pub(crate) fn note(&self, now: chrono::DateTime<chrono::Utc>) -> serde_json::Value {
+    /// The note of this cause; none where the word needed none.
+    pub(crate) fn note(&self, now: chrono::DateTime<chrono::Utc>) -> Option<serde_json::Value> {
         let (why, read) = match self {
+            Self::NobodyElse => return None,
             Self::ProvenOnce => ("provenOnce", None),
             Self::TakeOnRecord => ("takeOnRecord", None),
             Self::RowRead(word) => ("rowRead", Some(word)),
@@ -45,7 +51,7 @@ impl UnminedCause {
         if let Some(word) = read {
             note["read"] = word.as_str().into();
         }
-        note
+        Some(note)
     }
 }
 
@@ -55,6 +61,9 @@ pub(crate) async fn unmined_cause_on(
     conn: &mut SqliteConnection,
     txid: &str,
 ) -> Result<Option<UnminedCause>> {
+    if !holds_several_users_on(&mut *conn).await? {
+        return Ok(Some(UnminedCause::NobodyElse));
+    }
     let sql = format!("SELECT {}", checked_proof_condition("?1"));
     let checked: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(txid)

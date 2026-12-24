@@ -41,7 +41,7 @@ use sqlx::Row;
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
 use super::held_receipts::{checked_proof_condition, has_checked_proof_on};
-use super::storage_sqlx::{end_request_beside_on, EndedOn};
+use super::storage_sqlx::{end_request_beside_on, holds_another_user_on, EndedOn};
 use super::StorageSqlx;
 
 // =============================================================================
@@ -133,8 +133,11 @@ pub async fn abort_action_internal(
     let kind = validate_transaction_for_abort(&tx, reference)?;
     if let Some(txid) = tx.txid.as_deref() {
         // The shared guard's text and class (`InvalidOperation`), its
-        // stored acceptance typed for the host (bsv-rs #439).
-        if let Some(word) = accepting_word_for(&mut db_tx, txid, Some(tx.transaction_id)).await? {
+        // stored acceptance typed for the host (bsv-rs #439). Its own row
+        // is told from the txid's others where another user may hold one.
+        let shared = holds_another_user_on(&mut db_tx, user_id).await?;
+        let own = shared.then_some(tx.transaction_id);
+        if let Some(word) = accepting_word_for(&mut db_tx, txid, own).await? {
             return Err(accepted("abort action", txid, &word).abort_accepted(
                 reference,
                 bsv_rs::WalletRefusalClass::InvalidOperation,
@@ -188,7 +191,7 @@ async fn abort_pending(
             txid,
             tx.transaction_id,
             "invalid",
-            EndedOn::TheUsersWord,
+            EndedOn::BeforeThePost,
             Utc::now(),
         )
         .await?;
@@ -215,7 +218,9 @@ async fn abort_broadcast(
 
     // Everything this user built on it goes with it, unless something is
     // proven, which means the transaction is on chain after all.
-    let descendants = storage.descendants_of_rows(&[tx.transaction_id]).await?;
+    let descendants = storage
+        .descendants_of_ended((txid, tx.transaction_id), &[])
+        .await?;
     if let Some(proven) = descendants.iter().find(|d| d.status == "completed") {
         return Err(Error::InvalidTransactionStatus(format!(
             "cannot abort action: transaction {} has a proven descendant {}, so it is on chain",
@@ -1613,12 +1618,11 @@ mod tests {
         assert!(is_output_spent_by_null(&storage, c.coin_a).await);
         assert!(!is_output_spendable(&storage, c.change_a).await);
 
-        // The descendant: failed, its own change dead, its req as it was (a
-        // broadcaster took it: a proof of it may still come), the
+        // The descendant: failed, req invalid, its own change dead, the
         // poisoned input left as it was, and the outside coin KEPT locked
         // (no chain call on the abort path) with a re-check scheduled.
         assert_eq!(get_transaction_status(&storage, c.d).await, "failed");
-        assert_eq!(req_status(&storage, &c.d_txid).await, "unmined");
+        assert_eq!(req_status(&storage, &c.d_txid).await, "invalid");
         assert!(!is_output_spendable(&storage, c.change_d).await);
         assert!(!is_output_spent_by_null(&storage, c.change_a).await);
         assert!(!is_output_spendable(&storage, c.coin_d).await);
@@ -1628,7 +1632,7 @@ mod tests {
             Some("unknown")
         );
 
-        // The memory of the root reads rejected; the descendant's take stands.
+        // The memory forgets both: every row rejected, plus the network's.
         assert_eq!(
             memory_statuses(&storage, &c.a_txid).await,
             vec![
@@ -1644,12 +1648,50 @@ mod tests {
         );
         assert_eq!(
             memory_statuses(&storage, &c.d_txid).await,
+            vec![
+                (
+                    PROVIDER_ARCADE_V2.to_string(),
+                    BROADCAST_STATUS_REJECTED.to_string()
+                ),
+                (
+                    BROADCAST_PROVIDER_NETWORK.to_string(),
+                    BROADCAST_STATUS_REJECTED.to_string()
+                ),
+            ]
+        );
+        assert_eq!(services.total_calls(), 0, "no explorer or header call");
+    }
+
+    /// A broadcaster took the descendant: a proof of it may still come, for
+    /// whoever shares its request.
+    #[tokio::test]
+    async fn test_abort_beside_another_user_leaves_a_taken_descendant_its_request() {
+        let (storage, user_id, auth) = setup_test_storage().await;
+        let another = "b".repeat(66);
+        storage.find_or_insert_user(&another).await.unwrap();
+        let reference = "test-abort-ref-12c";
+        let c = seed_unaccepted_root(&storage, user_id, reference).await;
+        storage
+            .record_broadcast_status(&c.d_txid, PROVIDER_ARCADE_V2, BROADCAST_STATUS_ACCEPTED)
+            .await
+            .unwrap();
+
+        let args = AbortActionArgs {
+            reference: reference.to_string(),
+        };
+        let result = abort_action_internal(&storage, auth.user_id.unwrap(), args).await;
+        assert!(result.unwrap().aborted);
+
+        assert_eq!(req_status(&storage, &c.a_txid).await, "invalid");
+        assert_eq!(get_transaction_status(&storage, c.d).await, "failed");
+        assert_eq!(req_status(&storage, &c.d_txid).await, "unmined");
+        assert_eq!(
+            memory_statuses(&storage, &c.d_txid).await,
             vec![(
                 PROVIDER_ARCADE_V2.to_string(),
                 BROADCAST_STATUS_ACCEPTED.to_string()
             )]
         );
-        assert_eq!(services.total_calls(), 0, "no explorer or header call");
     }
 
     #[tokio::test]

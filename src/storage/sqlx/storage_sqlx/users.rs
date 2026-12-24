@@ -43,6 +43,15 @@ pub(in crate::storage::sqlx) async fn holds_another_user_on(
     Ok(query.fetch_one(conn).await?)
 }
 
+/// Does the store hold more than one user? For the store's own passes, which
+/// act for no user: with one, or none, no request is shared.
+pub(in crate::storage::sqlx) async fn holds_several_users_on(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<bool> {
+    let query = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users LIMIT 1 OFFSET 1)");
+    Ok(query.fetch_one(conn).await?)
+}
+
 impl StorageSqlx {
     // =========================================================================
     // User Repository

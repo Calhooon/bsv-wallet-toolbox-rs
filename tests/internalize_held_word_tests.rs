@@ -221,6 +221,9 @@ async fn receipt_beside_a_foreign_request(word: &str) {
     let root = PrivateKey::random();
     let (beef, _, output, txid) = paying(&root, "Zm9yZWlnbg==");
     let wallet = common::wallet_posting("held-word", &root, no_answer()).await;
+    let another = "02".repeat(33);
+    let store = wallet.storage();
+    store.find_or_insert_user(&another).await.unwrap();
     foreign_request(&wallet, &txid, word).await;
     internalize(&wallet, args(beef, output), "held").await;
     let balance = wallet.balance().await.unwrap().total;

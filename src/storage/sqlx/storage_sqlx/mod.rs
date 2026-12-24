@@ -81,7 +81,7 @@ pub(super) use stale_proofs::{
 };
 pub(super) use sync_state::find_or_insert_sync_state_on;
 pub(super) use transactions::RAW_TX_REQ_STATUSES;
-pub(super) use users::holds_another_user_on;
+pub(super) use users::{holds_another_user_on, holds_several_users_on};
 
 use std::collections::{HashMap, HashSet};
 

@@ -143,6 +143,9 @@ pub async fn internalize_action_internal(
     // Begin a SQL transaction to ensure atomicity of all subsequent DB operations.
     // If any step fails or the function returns early, sqlx will auto-rollback on drop.
     let mut tx = storage.write_tx().await?;
+    // In a store of one user nobody shares the request: it keeps the word it
+    // reads, whatever this receipt is.
+    let shared = holds_another_user_on(&mut tx, user_id).await?;
 
     // Step 3: Check for existing transaction
     let existing_tx = find_existing_transaction(&mut tx, user_id, &txid).await?;
@@ -383,7 +386,7 @@ pub async fn internalize_action_internal(
                 .bind(&txid)
                 .execute(&mut *tx)
                 .await?;
-            } else if !holds_another_user_on(&mut tx, user_id).await? {
+            } else if !shared {
                 sqlx::query(
                     "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
                 )
@@ -417,7 +420,7 @@ pub async fn internalize_action_internal(
             } else {
                 asks_the_network = true;
             }
-        } else if etx.status == TransactionStatus::Sending && !etx.is_outgoing {
+        } else if shared && etx.status == TransactionStatus::Sending && !etx.is_outgoing {
             // A held receipt, repeated: the request serves it.
             serve_request_on(&mut tx, &txid, Some(&args.tx), now).await?;
         }
@@ -704,10 +707,10 @@ pub async fn internalize_action_internal(
     if !proof_stored && !is_merge {
         let req_status = if has_proof { "unmined" } else { "unsent" };
         own_request = create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, req_status).await?;
-        if has_proof {
+        if shared && has_proof {
             record_mined_claim(&mut tx, &txid).await?;
         }
-        if !own_request {
+        if shared && !own_request {
             // Another user's act wrote the word it has: it serves this
             // user's transaction too, and one made to send for it counts
             // from here.

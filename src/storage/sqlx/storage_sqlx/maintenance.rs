@@ -472,7 +472,9 @@ impl StorageSqlx {
                 // canary judges the root). A completed descendant makes the
                 // retirement refuse, so the root is skipped, uncounted, and
                 // the pass stays quiet (review 4 G3).
-                let descendants = self.descendants_of_rows(&[*transaction_id]).await?;
+                let descendants = self
+                    .descendants_of_ended((txid, *transaction_id), &[])
+                    .await?;
                 if descendants.iter().any(|d| d.status == "completed") {
                     tracing::debug!(
                         txid = %txid,
