@@ -13,6 +13,8 @@
 //! request's own sending. Its status: a request still to send (`unsent`,
 //! `sending`, `unprocessed`) is left `unsent`; any other word stays.
 
+use super::offers::{waiting_after_post, whose_on, Met};
+use super::send_waiting::history_object;
 use super::{commit, Result, StorageSqlx, REQ_HISTORY_NOTES_KEPT};
 
 /// The `what` of the door's note.
@@ -30,15 +32,7 @@ pub(crate) struct InstanceNote {
 /// `history` with the door's `notes` in place of the door's older note for
 /// each of their instances, the newest kept within the history's bound.
 fn replace_door_notes(history: &str, notes: Vec<serde_json::Value>) -> String {
-    let mut object = match serde_json::from_str::<serde_json::Value>(history) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ if history.trim().is_empty() => serde_json::Map::new(),
-        _ => {
-            let mut map = serde_json::Map::new();
-            map.insert("previous".to_string(), serde_json::Value::from(history));
-            map
-        }
-    };
+    let mut object = history_object(history);
     let mut kept = match object.remove("notes") {
         Some(serde_json::Value::Array(kept)) => kept,
         _ => Vec::new(),
@@ -65,14 +59,17 @@ impl StorageSqlx {
     /// The door's post of `user`'s presentation of `txid` drew no take:
     /// each instance's note replaces the door's older one for it (see the
     /// module). `own_request` is whether this presentation created the
-    /// request; only then does its sending clock move. A named competitor
+    /// request; only then does its sending clock move, and the post is its
+    /// first only where some broadcaster `answered`. A named competitor
     /// is queued for a proof ask. The request is read and written in one
     /// write transaction, so a word or a note another write sets stands.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::storage::sqlx) async fn record_door_post_note(
         &self,
         txid: &str,
         user: i64,
         own_request: bool,
+        answered: bool,
         outcome: &str,
         instances: &[InstanceNote],
         competitors: &[String],
@@ -105,7 +102,12 @@ impl StorageSqlx {
                 })
             })
             .collect();
-        let history = replace_door_notes(&history, notes);
+        let mut history = replace_door_notes(&history, notes);
+        if clock && answered {
+            let whose = whose_on(&mut tx, txid).await?;
+            history =
+                waiting_after_post(&history, &self.offer_pace()?, whose, Met::Answer, now).history;
+        }
         let status = if sends { "unsent" } else { status.as_str() };
         let sql = if clock {
             "UPDATE proven_tx_reqs SET status = ?, history = ?, attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?"

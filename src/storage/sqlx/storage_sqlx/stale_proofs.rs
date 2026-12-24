@@ -1,11 +1,7 @@
-use super::{
-    commit, parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx,
-    WalletStorageReader,
-};
+use super::history_off_schedule;
+use super::{commit, Error, Result, StorageSqlx, WalletStorageReader};
 use crate::storage::entities::ProvenTxReqStatus as Word;
-use crate::storage::sqlx::recovery_records::{
-    carried_whole, record_posted_of_proof_on, record_posted_on,
-};
+use crate::storage::sqlx::recovery_records::record_posted_of_proof_on;
 use crate::storage::sqlx::request_words;
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
@@ -145,7 +141,8 @@ async fn ask_again_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<u64> {
     Ok(sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ? WHERE txid = ?",
+        concat!("UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ?, history = ",
+            history_off_schedule!(), " WHERE txid = ?"),
     )
     .bind(raw_tx)
     .bind(now)
@@ -352,31 +349,9 @@ impl StorageSqlx {
                 "transaction {txid} has no row a broadcaster may have taken: not announced"
             )));
         }
-        let raw: Option<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL \
-             UNION ALL SELECT raw_tx FROM transactions WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1",
-        )
-        .bind(txid)
-        .bind(txid)
-        .fetch_optional(self.pool())
-        .await?;
-        let Some((raw_tx,)) = raw else {
-            return Err(Error::NotFound {
-                entity: "transaction bytes".to_string(),
-                id: txid.to_string(),
-            });
-        };
-        let input_txids = parse_input_txids(&raw_tx)?;
-        let mut beef = {
-            let mut conn = self.pool().acquire().await?;
-            rebuild_beef_for_broadcast(&mut conn, self.writer(), &input_txids, Some(self)).await?
-        };
-        beef.merge_raw_tx(raw_tx, None)?;
-        let beef_bytes = beef.to_binary()?;
-        let mut tx = self.write_tx().await?;
-        record_posted_on(&mut tx, &carried_whole(&beef)).await?;
-        commit(tx).await?;
-        let results = services.post_beef(&beef_bytes, &[txid.to_string()]).await?;
+        let (beef, carried) = self.beef_to_announce(txid).await?;
+        self.record_posted(&carried).await?;
+        let results = services.post_beef(&beef, &[txid.to_string()]).await?;
         let outcome = classify_broadcast_results(&results);
         let word = match &outcome {
             BroadcastOutcome::Success => "accepted",

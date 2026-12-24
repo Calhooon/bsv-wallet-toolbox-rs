@@ -14,6 +14,9 @@
 
 #![cfg(feature = "sqlite")]
 
+#[path = "common/offer_clock.rs"]
+mod offer_clock;
+
 use std::sync::Arc;
 
 use bsv_rs::primitives::{hash160, PrivateKey};
@@ -394,12 +397,8 @@ async fn create_action_answered_a_double_spend_word_naming_no_competitor_schedul
         1,
         "the re-ask waits for the cadence"
     );
-    sqlx::query("UPDATE proven_tx_reqs SET updated_at = ? WHERE txid = ?")
-        .bind(chrono::Utc::now() - chrono::Duration::days(1))
-        .bind(&txid)
-        .execute(storage.writer())
-        .await
-        .unwrap();
+    let past = chrono::Utc::now() - chrono::Duration::days(1);
+    offer_clock::last_post_at(storage, &txid, past).await;
     storage
         .send_waiting_transactions(std::time::Duration::ZERO)
         .await
@@ -441,12 +440,8 @@ async fn a_status_source_holding_it_on_the_next_pass_promotes_it() {
     // The next pass: the broadcaster still refuses, a status source holds it.
     let next = Arc::new(holding(&txid, word("465", false, None)));
     WalletStorageProvider::set_services(storage, next.clone() as Arc<dyn WalletServices>);
-    sqlx::query("UPDATE proven_tx_reqs SET updated_at = ? WHERE txid = ?")
-        .bind(chrono::Utc::now() - chrono::Duration::days(1))
-        .bind(&txid)
-        .execute(storage.writer())
-        .await
-        .unwrap();
+    let past = chrono::Utc::now() - chrono::Duration::days(1);
+    offer_clock::last_post_at(storage, &txid, past).await;
     storage
         .send_waiting_transactions(std::time::Duration::ZERO)
         .await

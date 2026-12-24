@@ -56,6 +56,7 @@
 //! too; a root a reorg has taken away stands no more, and a take heard
 //! after that counts.
 
+use super::storage_sqlx::{history_when_taken, record_last_take_on};
 use sqlx::SqliteConnection;
 
 use super::StorageSqlx;
@@ -528,6 +529,7 @@ pub(crate) async fn apply_take_on(
     for (provider, word) in takers {
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
     }
+    record_last_take_on(conn, txid, takers).await?;
     Ok(TakeApplied::Applied)
 }
 
@@ -697,12 +699,20 @@ async fn raise_or_hold_on(
     .fetch_one(&mut *conn)
     .await?;
     if stands == 0 || live > 0 {
+        // One taken from a word that asks for no proof starts the schedule
+        // of a taken payment; one already on it keeps its counts.
         sqlx::query(if rows == TakeRows::HeldAndOpen && live == 0 {
-            "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
-             WHERE txid = ? AND status NOT IN ('completed', 'invalid', 'doubleSpend')"
+            concat!(
+                "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ?, history = ",
+                history_when_taken!(),
+                " WHERE txid = ? AND status NOT IN ('completed', 'invalid', 'doubleSpend')"
+            )
         } else {
-            "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
-             WHERE txid = ? AND status <> 'completed'"
+            concat!(
+                "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ?, history = ",
+                history_when_taken!(),
+                " WHERE txid = ? AND status <> 'completed'"
+            )
         })
         .bind(now)
         .bind(txid)

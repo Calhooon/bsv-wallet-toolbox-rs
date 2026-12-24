@@ -101,9 +101,19 @@ impl StorageSqlx {
         };
 
         let reqs = self.find_proven_tx_reqs(args).await?;
+        let gate = self.max_acceptable_proof_height().await?;
+        let new_block = {
+            let mut conn = self.pool().acquire().await?;
+            gate > super::monitor_state::read_proof_attempt_height_on(&mut conn).await?
+        };
+        let (reqs, pass) = self.on_schedule(reqs, gate, new_block).await?;
         let reqs = self.without_unprovable(reqs).await?;
 
         if reqs.is_empty() {
+            if new_block {
+                self.count_block_asked(gate).await?;
+            }
+            self.set_next_reask(&pass, chrono::Utc::now())?;
             return Ok(Vec::new());
         }
 
@@ -123,6 +133,40 @@ impl StorageSqlx {
         let txids: Vec<String> = reqs.iter().map(|r| r.txid.clone()).collect();
         let triage_result = services.get_status_for_txids(&txids, false).await;
 
+        let results = self
+            .prove_triaged(&reqs, &triage_result, services.as_ref())
+            .await?;
+        // After the proofs, so an offer never keeps one waiting, and never
+        // an error of theirs: what is not offered now stays due.
+        if let Err(e) = self
+            .follow_schedule(pass, &reqs, &triage_result, services.as_ref())
+            .await
+        {
+            tracing::warn!(error = %e, "synchronize_transaction_statuses: the re-asks of taken payments ended early");
+        }
+        Ok(results)
+    }
+
+    /// The pass asked at the processed height `gate`: whether it was the
+    /// first to.
+    async fn count_block_asked(&self, gate: u32) -> Result<bool> {
+        let mut tx = self.write_tx().await?;
+        let counted = super::monitor_state::read_proof_attempt_height_on(&mut tx).await?;
+        if gate > counted {
+            super::monitor_state::write_proof_attempt_height_on(&mut tx, gate).await?;
+        }
+        commit(tx).await?;
+        Ok(gate > counted)
+    }
+
+    /// The proofs of the requests the triage calls mined, and the attempt
+    /// count of the rest.
+    async fn prove_triaged(
+        &self,
+        reqs: &[crate::storage::entities::TableProvenTxReq],
+        triage_result: &Result<crate::services::GetStatusForTxidsResult>,
+        services: &dyn crate::services::WalletServices,
+    ) -> Result<Vec<TxSynchronizedStatus>> {
         // Build txid -> status lookup from triage results, plus the proofs
         // the triage answer already carried (Arcade's MINED document does;
         // WhatsOnChain's and Bitails' batch status answers never do).
@@ -130,7 +174,7 @@ impl StorageSqlx {
         let (confirmed_txids, triage_proofs): (
             std::collections::HashSet<String>,
             std::collections::HashMap<String, (Vec<u8>, u32, String)>,
-        ) = match &triage_result {
+        ) = match triage_result {
             Ok(status_result) if status_result.status == "success" => {
                 let mut confirmed = 0u32;
                 let mut mempool = 0u32;
@@ -221,7 +265,7 @@ impl StorageSqlx {
 
         // What the status sources hold right now (mempool or a block), for
         // the attempt backstop below.
-        let held_txids: std::collections::HashSet<String> = match &triage_result {
+        let held_txids: std::collections::HashSet<String> = match triage_result {
             Ok(status_result) => status_result
                 .results
                 .iter()
@@ -250,15 +294,7 @@ impl StorageSqlx {
         // TaskCheckForProofs.ts:49), so its 144 is about a day of blocks. A
         // pass at a gate already counted (an Arcade MINED word, the 2-hour
         // fallback, a `tick`, a nosend proof) asks but counts nothing.
-        let counts_as_attempt = {
-            let mut tx = self.write_tx().await?;
-            let counted = super::monitor_state::read_proof_attempt_height_on(&mut tx).await?;
-            if proof_gate > counted {
-                super::monitor_state::write_proof_attempt_height_on(&mut tx, proof_gate).await?;
-            }
-            commit(tx).await?;
-            proof_gate > counted
-        };
+        let counts_as_attempt = self.count_block_asked(proof_gate).await?;
 
         let mut results = Vec::new();
 
@@ -297,20 +333,18 @@ impl StorageSqlx {
         .await?
         .into_iter()
         .collect();
-        for req in &reqs {
+        let mut attempted = Vec::new();
+        for req in reqs {
             if sending_ids.contains(&req.proven_tx_req_id) {
                 continue;
             }
-            let now = chrono::Utc::now();
             if i64::from(req.attempts) > attempts_limit && !held_txids.contains(&req.txid) {
                 // #357's hold checks, no refusing provider: a fresh seen/mined
                 // memory row, or a broadcaster's own status read. They decide
                 // nothing now; they say which case the log line is.
                 let evidence = match self.memory_holds(&req.txid, None, false).await {
                     Some(e) => Some(e),
-                    None => {
-                        Self::network_holds(services.as_ref(), &req.txid, None, false, false).await
-                    }
+                    None => Self::network_holds(services, &req.txid, None, false, false).await,
                 };
                 match evidence {
                     Some(evidence) => tracing::info!(
@@ -331,11 +365,15 @@ impl StorageSqlx {
             if confirmed_txids.contains(&req.txid) || !counts_as_attempt {
                 continue;
             }
+            attempted.push(req.proven_tx_req_id);
+        }
+        if !attempted.is_empty() {
             sqlx::query(
-                "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?",
+                "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? \
+                 WHERE proven_tx_req_id IN (SELECT value FROM json_each(?))",
             )
-            .bind(now)
-            .bind(req.proven_tx_req_id)
+            .bind(chrono::Utc::now())
+            .bind(serde_json::to_string(&attempted)?)
             .execute(&mut *self.writer_conn().await?)
             .await?;
         }
