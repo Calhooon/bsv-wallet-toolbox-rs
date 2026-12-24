@@ -52,6 +52,7 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::WalletServices;
 
+use super::kept_script::KeptScripts;
 use super::locked_inputs::locked_verdict_label;
 use super::several::{self, EndedOn};
 use super::storage_sqlx::StorageSqlx;
@@ -255,6 +256,20 @@ pub async fn utxo_verdict(
     locking_script: &[u8],
 ) -> UtxoVerdict {
     services.is_utxo(txid, vout, locking_script).await
+}
+
+/// [`utxo_verdict`] of a coin of this store: `Unknown` with no services, and
+/// with no script to ask with (`StorageSqlx::script_to_ask_with`).
+pub(super) async fn coin_verdict(
+    services: Option<&dyn WalletServices>,
+    txid: &str,
+    vout: u32,
+    locking_script: Option<&[u8]>,
+) -> UtxoVerdict {
+    match (services, locking_script) {
+        (Some(services), Some(script)) => utxo_verdict(services, txid, vout, script).await,
+        _ => UtxoVerdict::Unknown,
+    }
 }
 
 impl StorageSqlx {
@@ -669,16 +684,16 @@ impl StorageSqlx {
     /// `(restored, kept)` over the descendants' outside inputs; nothing
     /// happens when a descendant is proven. Without `services` no chain
     /// oracle is available: every outside input stays locked and is
-    /// scheduled for the re-checks (an unknown never releases money). `on`:
-    /// on whose word the root ended, which a store of several users asks.
-    pub(in crate::storage::sqlx) async fn retire_poisoned_descendants(
+    /// scheduled for the re-checks (an unknown never releases money). The
+    /// root ended on its user's word.
+    pub(crate) async fn retire_poisoned_descendants(
         &self,
         services: Option<&dyn WalletServices>,
-        on: EndedOn,
         root_txid: &str,
         root_transaction_id: i64,
         now: DateTime<Utc>,
     ) -> Result<(u32, u32)> {
+        let on = EndedOn::TheUsersWord;
         self.retire_poisoned_descendants_of(services, on, root_txid, root_transaction_id, &[], now)
             .await
     }
@@ -686,7 +701,8 @@ impl StorageSqlx {
     /// [`StorageSqlx::retire_poisoned_descendants`] walked also from each
     /// row of `ended` (every row of the root's txid a competitor's checked
     /// proof ended, the received ones included), so each one's own
-    /// descendants are retired with it.
+    /// descendants are retired with it. `on`: on whose word the root ended,
+    /// which a store of several users asks.
     pub(in crate::storage::sqlx) async fn retire_poisoned_descendants_of(
         &self,
         services: Option<&dyn WalletServices>,
@@ -798,6 +814,7 @@ impl StorageSqlx {
         .bind(tx.transaction_id)
         .fetch_all(self.pool())
         .await?;
+        let mut scripts = KeptScripts::default();
         for input in &inputs {
             let output_id: i64 = input.get("output_id");
             let parent_id: i64 = input.get("parent_id");
@@ -814,12 +831,11 @@ impl StorageSqlx {
                 );
                 continue;
             }
-            let locking_script: Option<Vec<u8>> = input.get("locking_script");
-            let script = locking_script.as_deref().unwrap_or(&[]);
-            let verdict = match services {
-                Some(services) => utxo_verdict(services, &source_txid, vout as u32, script).await,
-                None => UtxoVerdict::Unknown,
-            };
+            let script = self
+                .script_to_ask_with(&mut scripts, output_id, input.get("locking_script"))
+                .await?;
+            let verdict =
+                coin_verdict(services, &source_txid, vout as u32, script.as_deref()).await;
             match verdict {
                 UtxoVerdict::UnspentHint => {
                     // A coin a checked proof showed spent stays locked:

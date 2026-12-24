@@ -415,6 +415,45 @@ async fn output_newer_row_update_writes_only_the_reference_columns() {
     sync.assert_stored().await;
 }
 
+/// A newer row with no script leaves the held one (#997), also where the held
+/// row came before its action was signed and names no txid; the script of a row
+/// that names another transaction is not this output's, and goes.
+#[tokio::test]
+async fn output_newer_row_without_a_script_leaves_the_held_script() {
+    let another = "ab".repeat(32);
+    for (stored_txid, kept) in [
+        (Some(format!("{:064x}", 101)), true),
+        (Some(String::new()), true),
+        (None, true),
+        (Some(another), false),
+    ] {
+        let mut sync = OutputSync::new().await;
+        let original = sync.export().await;
+        sync.apply(original).await;
+        sqlx::query("UPDATE outputs SET txid = ?")
+            .bind(&stored_txid)
+            .execute(sync.target.writer())
+            .await
+            .unwrap();
+
+        let mut newer = sync.export().await;
+        let incoming = &mut newer.outputs.as_mut().unwrap()[0];
+        incoming.locking_script = None;
+        incoming.custom_instructions = Some("newer".into());
+        incoming.updated_at += Duration::seconds(1);
+        sync.apply(newer).await;
+
+        let (script, instructions): (Option<Vec<u8>>, String) =
+            sqlx::query_as("SELECT locking_script, custom_instructions FROM outputs")
+                .fetch_one(sync.target.pool())
+                .await
+                .unwrap();
+        let held = sync.expected.locking_script.clone();
+        assert_eq!(script, held.filter(|_| kept), "{stored_txid:?}");
+        assert_eq!(instructions, "newer");
+    }
+}
+
 #[tokio::test]
 async fn output_incoming_row_on_another_transaction_is_another_output() {
     // mergeFind keys on (userId, mapped transactionId, vout) (ts-stack edf6e03,

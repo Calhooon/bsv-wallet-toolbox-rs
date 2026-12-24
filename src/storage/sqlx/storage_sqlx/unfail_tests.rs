@@ -85,8 +85,8 @@ mod tests {
         ) -> i64 {
             let now = chrono::Utc::now();
             sqlx::query(
-                "INSERT INTO outputs (user_id, transaction_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid, created_at, updated_at) \
-                 VALUES (?, ?, ?, 1, ?, 9000, 'storage', 'change', 'P2PKH', ?, ?, ?)",
+                "INSERT INTO outputs (user_id, transaction_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid, locking_script, created_at, updated_at) \
+                 VALUES (?, ?, ?, 1, ?, 9000, 'storage', 'change', 'P2PKH', ?, X'51', ?, ?)",
             )
             .bind(user_id)
             .bind(transaction_id)

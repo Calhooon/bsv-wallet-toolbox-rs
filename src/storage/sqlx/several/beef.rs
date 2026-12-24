@@ -333,40 +333,6 @@ pub(in crate::storage::sqlx) async fn judged_for(
     Ok(held)
 }
 
-/// The locking script of an output whose row holds none (longer than
-/// `maxOutputScript`), read at its place in its transaction's bytes: the
-/// request's copy, the caller's own transaction's, then the proof row's, the
-/// first that hashes to `txid`. Another user's transaction is never read.
-pub(in crate::storage::sqlx) async fn get_locking_script_from_raw_tx(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-    txid: &str,
-    offset: usize,
-    length: usize,
-) -> Result<Vec<u8>> {
-    let copies: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT raw_tx FROM ( \
-           SELECT raw_tx, 0 AS o FROM proven_tx_reqs WHERE txid = ?1 \
-           UNION ALL SELECT raw_tx, 1 FROM transactions WHERE txid = ?1 AND user_id = ?2 \
-           UNION ALL SELECT raw_tx, 2 FROM proven_txs WHERE txid = ?1) \
-         WHERE raw_tx IS NOT NULL ORDER BY o",
-    )
-    .bind(txid)
-    .bind(user_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    copies
-        .iter()
-        .filter(|raw| crate::proof_leaf::hashes_to(raw, txid))
-        .find_map(|raw| raw.get(offset..offset.checked_add(length)?))
-        .map(<[u8]>::to_vec)
-        .ok_or_else(|| {
-            Error::TransactionError(format!(
-                "Could not read locking script from rawTx for txid {txid}"
-            ))
-        })
-}
-
 /// The bytes `stored_fragment` (`create_action/review_beef.rs`) answers
 /// `user_id` with: proven, or of a request this user has a row of.
 pub(in crate::storage::sqlx) async fn fragment_row(

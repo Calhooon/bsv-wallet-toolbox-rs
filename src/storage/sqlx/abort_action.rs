@@ -350,7 +350,7 @@ async fn abort_broadcast(
     // review-status pass, which retires the unproven descendants of a
     // failed root with an `invalid` req and no chain evidence.
     let (restored, kept) = match storage
-        .retire_poisoned_descendants(None, EndedOn::TheUsersWord, txid, tx.transaction_id, now)
+        .retire_poisoned_descendants(None, txid, tx.transaction_id, now)
         .await
     {
         Ok(counts) => counts,

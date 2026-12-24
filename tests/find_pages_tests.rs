@@ -34,8 +34,8 @@ INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoin
 SELECT x, 1, 'completed', 'reference-' || x, 0, 'action-' || x, 'txid-' || x FROM n;
 WITH n(x) AS (VALUES (1), (2), (3), (4), (5))
 INSERT INTO outputs (output_id, user_id, transaction_id, basket_id, spendable, vout, satoshis,
-  provided_by, purpose, type, updated_at)
-SELECT x, 1, x, 101, 1, x, x, 'you', '', 'custom', '2026-01-01T00:00:0' || x || '+00:00' FROM n;
+  provided_by, purpose, type, updated_at, locking_script)
+SELECT x, 1, x, 101, 1, x, x, 'you', '', 'custom', '2026-01-01T00:00:0' || x || '+00:00', x'51' FROM n;
 INSERT INTO output_tags (output_tag_id, user_id, tag) VALUES (31, 1, 'odd'), (32, 1, 'even');
 INSERT INTO output_tags_map (output_tag_id, output_id) SELECT 32 - output_id % 2, output_id FROM outputs;
 INSERT INTO tx_labels (tx_label_id, user_id, label) VALUES (41, 1, 'odd'), (42, 1, 'even');

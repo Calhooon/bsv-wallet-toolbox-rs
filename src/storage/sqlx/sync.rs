@@ -12,9 +12,10 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
+use super::kept_script::{KeptScript, KeptScripts};
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::several;
-use super::storage_sqlx::sequence_number_from_row;
+use super::storage_sqlx::output_from_row;
 use super::StorageSqlx;
 
 #[cfg(test)]
@@ -1240,38 +1241,37 @@ async fn fetch_outputs_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let outputs = rows
+    let mut outputs = rows
         .iter()
         .map(|row| {
-            Ok(TableOutput {
-                output_id: row.get("output_id"),
-                user_id: row.get("user_id"),
-                transaction_id: row.get("transaction_id"),
-                basket_id: row.get("basket_id"),
-                txid: row.get("txid"),
-                vout: row.get("vout"),
-                satoshis: row.get("satoshis"),
-                locking_script: row.get("locking_script"),
-                script_length: row.get("script_length"),
-                script_offset: row.get("script_offset"),
-                output_type: row.get("type"),
-                provided_by: row.get("provided_by"),
-                purpose: row.get("purpose"),
-                output_description: row.get("output_description"),
-                spent_by: row.get("spent_by"),
-                sequence_number: sequence_number_from_row(row)?,
-                spending_description: row.get("spending_description"),
-                spendable: row.get("spendable"),
-                change: row.get("change"),
-                derivation_prefix: row.get("derivation_prefix"),
-                derivation_suffix: row.get("derivation_suffix"),
-                sender_identity_key: row.get("sender_identity_key"),
-                custom_instructions: row.get("custom_instructions"),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
+            output_from_row(row).map_err(|unreadable| {
+                let id = row.try_get::<i64, _>("output_id").unwrap_or_default();
+                Error::StorageError(format!(
+                    "the row of output {id} cannot be read: {unreadable}"
+                ))
             })
         })
-        .collect::<std::result::Result<Vec<_>, sqlx::Error>>()?;
+        .collect::<Result<Vec<_>>>()?;
+
+    // The other store gets each script whole, as this one answers it. A row
+    // whose script is not held goes as it is stored: one damaged output never
+    // stops the copy of the rest (#997).
+    let mut scripts = KeptScripts::default();
+    for output in &mut outputs {
+        if output.locking_script.is_some() {
+            continue;
+        }
+        let mut conn = storage.pool().acquire().await?;
+        match scripts.read_back(&mut conn, output.output_id).await? {
+            KeptScript::Whole(script) => output.locking_script = Some(script),
+            KeptScript::NotSigned => {}
+            KeptScript::NotHeld(outpoint) => tracing::warn!(
+                %outpoint,
+                marker = "synced_script_not_held",
+                "the output's locking script is not held: its row is synced as stored"
+            ),
+        }
+    }
 
     Ok(outputs)
 }
@@ -2169,11 +2169,18 @@ async fn upsert_output(
         // edf6e03, :340-357) assigns these columns and no others: it leaves
         // transaction_id (the match key), satoshis, derivation_prefix,
         // derivation_suffix and sequence_number as stored (#276, #298).
+        //
+        // A row that carries no script leaves the one held for the same txid
+        // and vout, which the sender may have lost since it sent it (#997). A
+        // row that came before its action was signed names no txid still:
+        // this merge does not write one.
         if output.updated_at > local_updated {
             sqlx::query(
                 r#"
                 UPDATE outputs
-                SET basket_id = ?, locking_script = ?,
+                SET basket_id = ?,
+                    locking_script = COALESCE(?,
+                        CASE WHEN COALESCE(txid, '') IN ('', ?) THEN locking_script END),
                     script_length = ?, script_offset = ?, type = ?, spendable = ?, change = ?,
                     sender_identity_key = ?, custom_instructions = ?, provided_by = ?, purpose = ?,
                     output_description = ?, spent_by = ?, spending_description = ?,
@@ -2183,6 +2190,7 @@ async fn upsert_output(
             )
             .bind(local_basket_id)
             .bind(&output.locking_script)
+            .bind(&output.txid)
             .bind(output.script_length)
             .bind(output.script_offset)
             .bind(&output.output_type)

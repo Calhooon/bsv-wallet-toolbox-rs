@@ -120,8 +120,8 @@ async fn fixture() -> Fixture {
     .last_insert_rowid();
     ::sqlx::query(
         "INSERT INTO outputs (user_id, transaction_id, basket_id, spendable, vout, satoshis, \
-         provided_by, purpose, type, txid) \
-         SELECT ?, ?, basket_id, 0, 0, 1000, 'you', '', 'custom', ? \
+         provided_by, purpose, type, txid, locking_script) \
+         SELECT ?, ?, basket_id, 0, 0, 1000, 'you', '', 'custom', ?, X'51' \
          FROM output_baskets WHERE user_id = ?",
     )
     .bind(bob)

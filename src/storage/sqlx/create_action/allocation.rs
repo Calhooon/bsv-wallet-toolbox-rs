@@ -5,6 +5,7 @@ use super::outputs::validate_and_extend_outputs;
 use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -287,6 +288,7 @@ pub(in crate::storage::sqlx) async fn allocate_change_input(
         transaction_id,
         target_satoshis,
         &mut ChangePick::Allocate,
+        &mut KeptScripts::default(),
     )
     .await
 }
@@ -321,6 +323,7 @@ pub(crate) async fn benchmark_allocate_change_input(
 /// outputId asc`, below it by `satoshis desc, outputId desc`. This crate ends
 /// every branch on `output_id ASC`, so below the target it picks the same
 /// value as the reference and the opposite id (#108).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn allocate_change_input_by(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -328,6 +331,7 @@ pub(super) async fn allocate_change_input_by(
     transaction_id: i64,
     target_satoshis: u64,
     pick: &mut ChangePick<'_>,
+    scripts: &mut KeptScripts,
 ) -> Result<Option<AllocatedChangeInput>> {
     // A dry run reserves each coin it picks; a coin another call reserved
     // between the query and the reservation is passed over and the query
@@ -423,14 +427,16 @@ pub(super) async fn allocate_change_input_by(
         let satoshis: i64 = row.get("satoshis");
         let txid: String = row.get("txid");
         let vout: i32 = row.get("vout");
-        let locking_script: Option<Vec<u8>> = row.get("locking_script");
+        let mut locking_script: Option<Vec<u8>> = row.get("locking_script");
         let derivation_prefix: Option<String> = row.get("derivation_prefix");
         let derivation_suffix: Option<String> = row.get("derivation_suffix");
         let sender_identity_key: Option<String> = row.get("sender_identity_key");
 
         if let ChangePick::DryRun { .. } = pick {
-            // Reserved above; a dry run marks nothing.
+            // Reserved above; a dry run marks nothing, and nothing is signed
+            // against its scripts: none is read back.
         } else {
+            locking_script = Some(coin_script(conn, output_id, locking_script, scripts).await?);
             // Mark as allocated (spent_by this transaction)
             let now = Utc::now();
             sqlx::query(
@@ -456,6 +462,23 @@ pub(super) async fn allocate_change_input_by(
     } else {
         Ok(None)
     }
+}
+
+/// The script a picked coin is signed against, read back where its row holds
+/// none; an error naming the coin where the store does not hold it.
+pub(super) async fn coin_script(
+    conn: &mut SqliteConnection,
+    output_id: i64,
+    held: Option<Vec<u8>>,
+    scripts: &mut KeptScripts,
+) -> Result<Vec<u8>> {
+    if let Some(script) = held {
+        return Ok(script);
+    }
+    scripts
+        .whole_on(conn, output_id)
+        .await?
+        .ok_or_else(|| not_held(&output_id.to_string()))
 }
 
 /// `?, ?, ?` for `n` binds.
@@ -487,13 +510,15 @@ impl Door<'_> {
         chain_tracker: Option<&dyn ChainTracker>,
         storage_tracker: Option<&dyn ChainTracker>,
         reserved: &mut PickReservation,
+        scripts: &mut KeptScripts,
     ) -> Result<Vec<i64>> {
         // A second pre-check picks afresh: the first one's coins go back.
         reserved.release_all();
         let mut conn = self.storage.pool().acquire().await?;
         let extended_outputs = validate_and_extend_outputs(self.args)?;
         let extended_inputs =
-            validate_and_extend_inputs(self.storage, &mut conn, self.user_id, self.args).await?;
+            validate_and_extend_inputs(self.storage, &mut conn, self.user_id, self.args, scripts)
+                .await?;
         let available_change_count = count_change_inputs_under_rule(
             &mut conn,
             self.user_id,
@@ -537,6 +562,7 @@ impl Door<'_> {
                 available_change_count,
                 &mut self.dry_run(&mut *reserved, &skip),
                 &self.storage.rng,
+                scripts,
             )
             .await;
             // Uncovered: planned once more without the other calls'
@@ -559,6 +585,7 @@ impl Door<'_> {
                     available_change_count,
                     &mut self.dry_run(&mut own_only, &skip),
                     &self.storage.rng,
+                    scripts,
                 )
                 .await
                 .is_ok();
@@ -700,6 +727,7 @@ mod received_rule_tests {
                 allow_received: false,
                 must_spend: &[],
             },
+            &mut KeptScripts::default(),
         )
         .await
         .unwrap();
@@ -749,6 +777,7 @@ mod received_rule_tests {
                     allow_received,
                     must_spend: &[],
                 },
+                &mut KeptScripts::default(),
             )
             .await
             .unwrap();

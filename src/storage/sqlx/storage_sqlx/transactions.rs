@@ -6,6 +6,7 @@ use super::{
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
+use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::label::normalize_label;
 use crate::wallet::internalize_args::validate_label;
 
@@ -243,6 +244,7 @@ impl StorageSqlx {
 
         // Convert rows to WalletAction
         let mut actions: Vec<WalletAction> = Vec::new();
+        let mut scripts = KeptScripts::default();
         for row in &transactions {
             let transaction_id: i64 = row.get("transaction_id");
             let txid_str: Option<String> = row.get("txid");
@@ -329,7 +331,8 @@ impl StorageSqlx {
                     let o_satoshis: i64 = o_row.get("satoshis");
                     let spendable: i32 = o_row.get("spendable");
                     let locking_script: Option<Vec<u8>> = if include_output_locking_scripts {
-                        o_row.get("locking_script")
+                        self.whole_script(&mut scripts, output_id, o_row.get("locking_script"))
+                            .await?
                     } else {
                         None
                     };
@@ -370,7 +373,8 @@ impl StorageSqlx {
                 // transaction, in the unpaged finder's order (:73-76): no
                 // ORDER BY there, so the rows come by output id.
                 let inputs_sql = r#"
-                    SELECT o.txid, o.vout, o.satoshis, o.locking_script, o.output_description
+                    SELECT o.output_id, o.txid, o.vout, o.satoshis, o.locking_script,
+                           o.output_description
                     FROM outputs o
                     WHERE o.spent_by = ?
                     ORDER BY o.output_id ASC
@@ -406,7 +410,12 @@ impl StorageSqlx {
                     let source_satoshis: i64 = i_row.get("satoshis");
                     let source_locking_script: Option<Vec<u8>> =
                         if include_input_source_locking_scripts {
-                            i_row.get("locking_script")
+                            self.whole_script(
+                                &mut scripts,
+                                i_row.get("output_id"),
+                                i_row.get("locking_script"),
+                            )
+                            .await?
                         } else {
                             None
                         };
