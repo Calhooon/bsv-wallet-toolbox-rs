@@ -33,49 +33,38 @@ impl Recorded {
     }
 }
 
-/// Does the transaction `txid` spend the coin? No only where its inputs are
-/// recorded and the coin is not among them; one only named as the coin's
-/// spender is unknown. Whether they are recorded is asked of every one of its
-/// inputs, taken from the bytes the store holds.
+/// Does the transaction `txid` spend the coin? Its bytes name every coin it
+/// spends, so where the store holds them they alone answer, yes or no, and no
+/// record is read. Where it does not, a coin recorded as an input read from
+/// those bytes is a yes, and any other is unknown.
 pub(crate) async fn spends(
     conn: &mut SqliteConnection,
     txid: &str,
     source_txid: &str,
     source_vout: u32,
 ) -> Result<Recorded> {
-    if input_recorded(&mut *conn, txid, source_txid, source_vout).await? {
-        return Ok(Recorded::Yes);
-    }
     let copies: Vec<Vec<u8>> = sqlx::query_scalar(HELD_BYTES_SQL)
         .bind(txid)
         .fetch_all(&mut *conn)
         .await?;
-    let Some(tx) = copies
+    if let Some(tx) = copies
         .iter()
         .find_map(|raw| super::abort_recovery::transaction_of(txid, raw))
-    else {
-        return Ok(Recorded::Unknown);
-    };
-    let inputs = super::competitor_proof::inputs_of(&tx);
-    // An input that names no source is in no record, so not all are there.
-    if inputs.is_empty() || inputs.len() != tx.inputs().len() {
-        return Ok(Recorded::Unknown);
+    {
+        let coin = (source_txid.to_ascii_lowercase(), source_vout);
+        return Ok(if super::competitor_proof::inputs_of(&tx).contains(&coin) {
+            Recorded::Yes
+        } else {
+            Recorded::No
+        });
     }
-    let whole: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT 1 FROM json_each(?1) i WHERE NOT EXISTS \
-             (SELECT 1 FROM tx_inputs WHERE source_txid = json_extract(i.value, '$[0]') \
-              AND source_vout = json_extract(i.value, '$[1]') AND txid = lower(?2) \
-              AND vin IS NOT NULL))",
+    Ok(
+        if input_recorded(conn, txid, source_txid, source_vout).await? {
+            Recorded::Yes
+        } else {
+            Recorded::Unknown
+        },
     )
-    .bind(serde_json::to_string(&inputs)?)
-    .bind(txid)
-    .fetch_one(conn)
-    .await?;
-    Ok(if whole {
-        Recorded::No
-    } else {
-        Recorded::Unknown
-    })
 }
 
 /// Every copy of a transaction's bytes the store holds.
