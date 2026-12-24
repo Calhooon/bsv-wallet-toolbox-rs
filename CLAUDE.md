@@ -42,6 +42,6 @@ Each folder has its own `CLAUDE.md` with the detail; read it before changing the
 - A transaction is `nosend`, `unsigned`, `unprocessed`, `sending`, `unproven`, `completed`, `failed`, `nonfinal` or `unfail`. An immediate broadcast writes the transaction `sending` (not `unproven`) and its request `unsent` (not `unprocessed`, which the resend task does not read).
 - A security defect is never an issue, a commit message or a public note before its fix is released. It goes in a private draft advisory on this repository, never to RustSec.
 - A limit on the size of a bundle or a request is never the fix: find the cause.
-- `bsv-rs` is asked as `"0.11"`, and sqlx as the manifest says. For versions read `Cargo.toml`, not this page.
+- `bsv-rs` is asked as `"0.11.1"`, and sqlx as the manifest says. For versions read `Cargo.toml`, not this page.
 
 History is in `CHANGELOG.md`, `docs/` and git.
