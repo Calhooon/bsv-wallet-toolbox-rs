@@ -1,11 +1,7 @@
-use super::{
-    commit, parse_input_txids, rebuild_beef_for_post, Error, Result, StorageSqlx,
-    WalletStorageReader,
-};
+use super::history_off_schedule;
+use super::{commit, Error, Result, StorageSqlx, WalletStorageReader};
 use crate::storage::entities::ProvenTxReqStatus as Word;
-use crate::storage::sqlx::recovery_records::{
-    carried_whole, record_posted_of_proof_on, record_posted_on,
-};
+use crate::storage::sqlx::recovery_records::record_posted_of_proof_on;
 use crate::storage::sqlx::request_words;
 use crate::storage::sqlx::unmined_cause::{unmined_cause_on, UnminedCause};
 
@@ -165,7 +161,8 @@ async fn ask_again_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<u64> {
     Ok(sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ? WHERE txid = ?",
+        concat!("UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, proven_tx_id = NULL, raw_tx = COALESCE(raw_tx, ?), updated_at = ?, history = ",
+            history_off_schedule!(), " WHERE txid = ?"),
     )
     .bind(raw_tx)
     .bind(now)
@@ -199,11 +196,13 @@ async fn unlink_request_on(
 /// beside a row never broadcast, which its user may still send, else
 /// `invalid`. One that asks nothing keeps its word.
 async fn keep_request_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<()> {
-    sqlx::query(
+    sqlx::query(concat!(
         "UPDATE proven_tx_reqs SET status = CASE WHEN EXISTS (SELECT 1 FROM transactions t \
-             WHERE t.txid = ?1 AND t.status <> 'failed') THEN 'nosend' ELSE 'invalid' END \
-         WHERE txid = ?1 AND status IN ('unsent', 'sending', 'unprocessed', 'unknown', 'unfail')",
-    )
+                 WHERE t.txid = ?1 AND t.status <> 'failed') THEN 'nosend' ELSE 'invalid' END, \
+               history = ",
+        history_off_schedule!(),
+        " WHERE txid = ?1 AND status IN ('unsent', 'sending', 'unprocessed', 'unknown', 'unfail')"
+    ))
     .bind(txid)
     .execute(&mut *conn)
     .await?;
@@ -371,8 +370,8 @@ pub(in crate::storage::sqlx) fn is_past_the_post(word: &str) -> bool {
 /// row that reads so too; and one ended (`invalid`, `doubleSpend`) with a
 /// checked proof against the transaction on record. Any other word is
 /// another user's act (an abort, a `noSend`) or one nothing bears out, and
-/// no evidence about the transaction. Its attempts and its clock start
-/// again, and it takes `input_beef` where it holds none. Whether it moved.
+/// no evidence about the transaction. Its attempts, its offers and its clock
+/// start again, and it takes `input_beef` where it holds none. Whether it moved.
 pub(in crate::storage::sqlx) async fn serve_request_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
@@ -407,10 +406,12 @@ pub(in crate::storage::sqlx) async fn serve_request_on(
     if !serves {
         return Ok(false);
     }
-    sqlx::query(
+    sqlx::query(concat!(
         "UPDATE proven_tx_reqs SET status = ?, attempts = 0, updated_at = ?, \
-           input_beef = COALESCE(input_beef, ?) WHERE txid = ?",
-    )
+               input_beef = COALESCE(input_beef, ?), history = ",
+        history_off_schedule!(),
+        " WHERE txid = ?"
+    ))
     .bind(if taken { "unmined" } else { "unsent" })
     .bind(now)
     .bind(input_beef)
@@ -449,9 +450,12 @@ pub(in crate::storage::sqlx) async fn end_request_beside_on(
         _ if super::super::held_receipts::was_taken(&mut *conn, txid).await? => return Ok(false),
         RequestNeed::Nothing => ENDED,
         RequestNeed::Kept => {
-            "UPDATE proven_tx_reqs SET status = 'nosend', updated_at = ?2 \
-             WHERE txid = ?3 AND ?1 IS NOT NULL \
-               AND status NOT IN ('completed', 'unmined', 'callback', 'unconfirmed')"
+            concat!(
+                "UPDATE proven_tx_reqs SET status = 'nosend', updated_at = ?2, history = ",
+                history_off_schedule!(),
+                " WHERE txid = ?3 AND ?1 IS NOT NULL \
+                   AND status NOT IN ('completed', 'unmined', 'callback', 'unconfirmed')"
+            )
         }
     };
     sqlx::query(sql)
@@ -606,24 +610,9 @@ impl StorageSqlx {
                 "transaction {txid} has no row a broadcaster may have taken: not announced"
             )));
         }
-        // Only a copy that hashes to the txid is it.
-        let mut conn = self.pool().acquire().await?;
-        let Some(copy) = super::hashing_copy_on(&mut conn, txid, None).await? else {
-            return Err(Error::NotFound {
-                entity: "transaction bytes".to_string(),
-                id: txid.to_string(),
-            });
-        };
-        let input_txids = parse_input_txids(&copy.raw_tx)?;
-        let mut beef =
-            rebuild_beef_for_post(&mut conn, self.writer(), txid, &input_txids, self).await?;
-        drop(conn);
-        beef.merge_raw_tx(copy.raw_tx, None)?;
-        let beef_bytes = beef.to_binary()?;
-        let mut tx = self.write_tx().await?;
-        record_posted_on(&mut tx, &carried_whole(&beef)).await?;
-        commit(tx).await?;
-        let results = services.post_beef(&beef_bytes, &[txid.to_string()]).await?;
+        let (beef, carried) = self.beef_to_announce(txid).await?;
+        self.record_posted(&carried).await?;
+        let results = services.post_beef(&beef, &[txid.to_string()]).await?;
         let outcome = classify_broadcast_results(&results);
         let word = match &outcome {
             BroadcastOutcome::Success => "accepted",

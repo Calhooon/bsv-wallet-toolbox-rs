@@ -180,6 +180,7 @@ async fn a_never_held_never_mined_req_is_counted_past_the_limit_and_never_writte
 
     for pass in 1..=(LIMIT + 3) {
         open_gate(&s, 1000 + pass as u32).await;
+        s.ask_for_proof_next(&b.txid).await.unwrap();
         let out = s.synchronize_transaction_statuses().await.unwrap();
         assert!(out.is_empty(), "pass {pass} writes nothing");
         assert_eq!(
@@ -255,6 +256,7 @@ async fn the_357_incident_shape_stays_unproven_past_the_limit_and_proves() {
 
     for pass in 1..=3 {
         open_gate(&s, 1000 + pass as u32).await;
+        s.ask_for_proof_next(&b.txid).await.unwrap();
         assert!(s
             .synchronize_transaction_statuses()
             .await
@@ -289,6 +291,7 @@ async fn the_357_incident_shape_stays_unproven_past_the_limit_and_proves() {
         .build();
     WalletStorageProvider::set_services(&s, Arc::new(mock));
 
+    s.ask_for_proof_next(&b.txid).await.unwrap();
     let out = s.synchronize_transaction_statuses().await.unwrap();
 
     assert_eq!(out.len(), 1);

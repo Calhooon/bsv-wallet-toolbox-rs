@@ -30,6 +30,7 @@ use super::competitor_proof::waits_for_another_on;
 use super::recovery_records;
 use super::storage_sqlx::{is_past_the_post, request_need_on, Beside, RequestNeed};
 use super::StorageSqlx;
+use crate::services::traits::TX_STATUS_ORPHAN;
 use crate::services::PostBeefResult;
 #[cfg(test)]
 use crate::storage::broadcast::classify_broadcast_results;
@@ -1509,23 +1510,71 @@ fn named_txid_not_sent(word: Option<&str>) -> &'static str {
 pub(crate) enum AliveCheck {
     /// A source that answered says the network holds it or it is mined.
     Alive,
-    /// A source that answered says it does not know it (the absence the
-    /// status ladder lets stand).
+    /// Every source answered that it does not know it.
     NotAlive,
-    /// No source answered for it, or the call erred: no answer. Nothing is
-    /// retired, failed or released on it; the next pass asks again.
+    /// Every source answered, and a node holds it as an orphan: its parent
+    /// is missing. Held, so nothing is retired or ended on it; not on the
+    /// network, so nothing is raised. An offer may still be made: it brings
+    /// the parent.
+    Orphan,
+    /// A source could not look and none holds it, or the call erred: no
+    /// answer. Nothing is retired, failed or released on it; the next pass
+    /// asks again.
     CouldNotLook,
 }
 
-/// The refusal of a retire whose alive check could not look (no status
-/// source answered, or the call erred): nothing was retired.
-pub(crate) fn could_not_look(txid: &str) -> crate::Error {
-    crate::Error::ServiceError(format!(
-        "no status source answered for {txid}: nothing retired, ask again"
-    ))
-}
-
 impl AliveCheck {
+    /// The refusal of a retire on this answer: not every status source
+    /// answered (or the call erred), or a node holds it as an orphan.
+    /// Nothing was retired.
+    pub(crate) fn refuse_unless_answered(self, txid: &str) -> Result<()> {
+        let why = match self {
+            Self::Alive | Self::NotAlive => return Ok(()),
+            Self::Orphan => format!("a status source holds {txid} as an orphan"),
+            Self::CouldNotLook => format!("not every status source answered for {txid}"),
+        };
+        Err(crate::Error::ServiceError(format!(
+            "{why}: nothing retired, ask again"
+        )))
+    }
+
+    /// What `answer` says of `txid`: the one place that decides a
+    /// transaction is absent, read by the check made at each block and by
+    /// every alive check.
+    ///
+    /// Absent ([`Self::NotAlive`]) is an answer: a detail for `txid` reading
+    /// `unknown` in an answer that succeeded. The status ladder gives
+    /// that word only where every source answered it. A source that erred or
+    /// was not reached answers nothing, so a txid with no detail, any other
+    /// word or a failed answer is could-not-look, never absent.
+    pub(crate) fn of(
+        answer: &Result<crate::services::GetStatusForTxidsResult>,
+        txid: &str,
+    ) -> Self {
+        let detail = answer
+            .iter()
+            .flat_map(|a| &a.results)
+            .find(|d| d.txid == txid);
+        Self::from_detail(answer, detail)
+    }
+
+    /// [`Self::of`] with the transaction's own detail in hand: a pass over
+    /// many finds each in a map, not in the list.
+    pub(crate) fn from_detail(
+        answer: &Result<crate::services::GetStatusForTxidsResult>,
+        detail: Option<&crate::services::TxStatusDetail>,
+    ) -> Self {
+        let Ok(answer) = answer else {
+            return Self::CouldNotLook;
+        };
+        match detail.map(|d| d.status.as_str()) {
+            Some("known" | "mined") => Self::Alive,
+            Some("unknown") if answer.status == "success" => Self::NotAlive,
+            Some(TX_STATUS_ORPHAN) if answer.status == "success" => Self::Orphan,
+            _ => Self::CouldNotLook,
+        }
+    }
+
     /// Whether a source holds it.
     pub(crate) fn is_alive(self) -> bool {
         self == Self::Alive
@@ -1554,59 +1603,36 @@ async fn reconcile_tx_status(storage: &StorageSqlx, txid: &str) -> AliveCheck {
 }
 
 /// The alive check: what the status sources answer of `txid`, three ways
-/// ([`AliveCheck`]). A detail for `txid` reading `known` or `mined` is alive;
-/// one reading `unknown` (an answered absence) is not alive; no detail for
-/// it, any other word, or an error is could-not-look. The shared
-/// implementation of the immediate broadcast path, the internalize door,
-/// `send_waiting_transactions`, the retire path and the poisoned-chain
-/// retire.
+/// ([`AliveCheck::of`]). The shared implementation of the immediate
+/// broadcast path, the internalize door, `send_waiting_transactions`, the
+/// retire path and the poisoned-chain retire.
 pub(super) async fn reconcile_tx_status_via_services(
     services: &dyn crate::services::WalletServices,
     txid: &str,
 ) -> AliveCheck {
     let txids = vec![txid.to_string()];
-    match services.get_status_for_txids(&txids, false).await {
-        Ok(result) => {
-            let word = result
-                .results
-                .iter()
-                .find(|detail| detail.txid == txid)
-                .map(|detail| detail.status.as_str());
-            match word {
-                Some("known" | "mined") => {
-                    tracing::info!(
-                        txid = %txid,
-                        status = ?word,
-                        "Reconciliation: tx found alive despite broadcast failure — treating as success"
-                    );
-                    AliveCheck::Alive
-                }
-                Some("unknown") => {
-                    tracing::debug!(
-                        txid = %txid,
-                        "Reconciliation: tx not found in mempool or chain"
-                    );
-                    AliveCheck::NotAlive
-                }
-                _ => {
-                    tracing::warn!(
-                        txid = %txid,
-                        status = ?word,
-                        "Reconciliation: no status source answered for the tx: could not look"
-                    );
-                    AliveCheck::CouldNotLook
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                txid = %txid,
-                error = %e,
-                "Reconciliation: status check failed: could not look"
-            );
-            AliveCheck::CouldNotLook
-        }
+    let answer = services.get_status_for_txids(&txids, false).await;
+    let check = AliveCheck::of(&answer, txid);
+    match check {
+        AliveCheck::Alive => tracing::info!(
+            txid = %txid,
+            "Reconciliation: tx found alive despite broadcast failure — treating as success"
+        ),
+        AliveCheck::NotAlive => tracing::debug!(
+            txid = %txid,
+            "Reconciliation: tx not found in mempool or chain"
+        ),
+        AliveCheck::Orphan => tracing::debug!(
+            txid = %txid,
+            "Reconciliation: a node holds the tx as an orphan; not in a mempool or the chain"
+        ),
+        AliveCheck::CouldNotLook => tracing::warn!(
+            txid = %txid,
+            answer = ?answer.map(|a| a.error),
+            "Reconciliation: not every status source answered for the tx: could not look"
+        ),
     }
+    check
 }
 
 /// The outcome of a post for `txid`, read from its per-instance `words`

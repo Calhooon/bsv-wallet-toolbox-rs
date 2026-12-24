@@ -3,7 +3,7 @@ use super::{
 };
 
 use super::super::competitor_proof::TakeRows;
-use super::super::process_action::{could_not_look, AliveCheck};
+use super::super::process_action::AliveCheck;
 
 /// Outcome of `StorageSqlx::retire_undeliverable_tx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,16 +124,15 @@ impl StorageSqlx {
     ) -> Result<RetireOutcome> {
         match basis {
             RetireBasis::Undelivered => {
-                match self
+                let answer = self
                     .promote_if_alive(services, txid, TakeRows::Held)
-                    .await?
-                {
-                    AliveCheck::Alive => return Ok(RetireOutcome::Alive),
-                    AliveCheck::NotAlive => {}
-                    // A question that could not be asked is not an answer:
-                    // nothing retired, failed or released; the caller asks
-                    // again.
-                    AliveCheck::CouldNotLook => return Err(could_not_look(txid)),
+                    .await?;
+                // A question that could not be asked is not an answer, and an
+                // orphan is held: nothing retired, failed or released; the
+                // caller asks again.
+                answer.refuse_unless_answered(txid)?;
+                if answer.is_alive() {
+                    return Ok(RetireOutcome::Alive);
                 }
             }
             RetireBasis::CompetitorProven { competitor, .. } => {
@@ -457,7 +456,7 @@ async fn retired_rows_on(
 
 /// `ids` `failed`, each one's own unspent outputs unspendable, on the
 /// caller's write.
-async fn fail_rows_on(
+pub(super) async fn fail_rows_on(
     conn: &mut sqlx::SqliteConnection,
     ids: &[i64],
     now: chrono::DateTime<chrono::Utc>,

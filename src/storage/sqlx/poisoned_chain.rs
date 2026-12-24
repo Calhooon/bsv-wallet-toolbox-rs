@@ -39,6 +39,7 @@
 //! that reaches a proven transaction is refused: a proven descendant means
 //! the root is on chain and the verdict was wrong.
 
+use super::storage_sqlx::history_when_taken;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -224,6 +225,10 @@ pub async fn chain_knowledge(services: &dyn WalletServices, txid: &str) -> Chain
             match result.results.iter().find(|d| d.txid == txid) {
                 Some(d) if d.status == "mined" => ChainKnowledge::Mined,
                 Some(d) if d.status == "known" => ChainKnowledge::Known,
+                // Held by a node, not by the network: no verdict.
+                Some(d) if d.status == crate::services::traits::TX_STATUS_ORPHAN => {
+                    ChainKnowledge::Unavailable
+                }
                 _ => ChainKnowledge::Unknown,
             }
         }
@@ -564,11 +569,9 @@ impl StorageSqlx {
         // (mempool or chain) and ends the retire.
         let answer =
             super::process_action::reconcile_tx_status_via_services(services, root_txid).await;
-        if answer == super::process_action::AliveCheck::CouldNotLook {
-            // A question that could not be asked is not an answer: nothing
-            // of the chain is retired; the caller asks again.
-            return Err(super::process_action::could_not_look(root_txid));
-        }
+        // A question that could not be asked is not an answer, and an orphan
+        // is held: nothing of the chain is retired; the caller asks again.
+        answer.refuse_unless_answered(root_txid)?;
         if answer.is_alive() {
             // The status service knows it: chain evidence, so no reconciler
             // re-examines the same root every pass.
@@ -580,8 +583,11 @@ impl StorageSqlx {
             .await;
             if execute {
                 sqlx::query(
-                    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
-                     WHERE txid = ? AND status IN ('unsent', 'sending', 'unknown', 'callback', 'unconfirmed', 'invalid')",
+                    concat!(
+                        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ?, history = ",
+                        history_when_taken!(),
+                        " WHERE txid = ? AND status IN ('unsent', 'sending', 'unknown', 'callback', 'unconfirmed', 'invalid')"
+                    ),
                 )
                 .bind(now)
                 .bind(root_txid)

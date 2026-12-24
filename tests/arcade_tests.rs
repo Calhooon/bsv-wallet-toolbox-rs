@@ -1197,8 +1197,8 @@ mod arcade_reads {
         );
         assert_eq!(result.results[0].status, "mined");
         assert!(result.results[0].merkle_path.is_some());
-        assert_eq!(result.results[1].txid, broken);
-        assert_eq!(result.results[1].status, "unknown");
+        assert_eq!(result.results.len(), 1, "no word about the failing one");
+        assert!(result.error.is_some());
     }
 
     #[tokio::test]

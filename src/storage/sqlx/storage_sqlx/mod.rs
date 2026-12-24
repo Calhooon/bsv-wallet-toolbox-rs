@@ -26,6 +26,9 @@ mod monitor;
 #[cfg(test)]
 mod monitor_event_tests;
 mod monitor_events;
+mod offers;
+#[cfg(test)]
+pub(in crate::storage::sqlx) use offers::Met;
 mod output_selection;
 mod outputs;
 #[cfg(test)]
@@ -34,6 +37,7 @@ mod proof_requests;
 mod proven_tx_reqs;
 mod proven_txs;
 mod reader;
+mod reasks;
 mod retirement;
 #[cfg(test)]
 mod rng_tests;
@@ -57,6 +61,7 @@ mod users;
 mod validation_tests;
 mod writer;
 pub(crate) use door_notes::InstanceNote;
+pub(crate) use offers::OFFERED_AGAIN_NOTE;
 pub(crate) use outputs::{output_from_row, sequence_number_from_row};
 pub(super) use proven_tx_reqs::notify_of;
 pub use proven_tx_reqs::{UnprovenAdoption, ADOPT_UNPROVEN_TX_LIMIT};
@@ -64,6 +69,7 @@ pub(crate) use proven_txs::{
     bump_leaf_index, hashing_copy_on, store_validated_proof_on, StoreProofOutcome,
     ValidatedProofRow,
 };
+pub(super) use reasks::{history_off_schedule, history_when_taken, record_last_take_on};
 pub(crate) use retirement::RetireBasis;
 pub use retirement::RetireOutcome;
 pub(super) use send_waiting::append_req_history_note;
@@ -273,6 +279,9 @@ pub struct StorageSqlx {
     /// The transactions a BEEF walk asked the providers a proof of a moment
     /// ago: no walk asks again until the interval has passed.
     proof_asks: Arc<super::create_action::ProofAsks>,
+    /// The host's pace for offering a payment again, and when the next
+    /// re-ask is due.
+    offer_clock: Arc<reasks::OfferClock>,
     /// Tests only: the next process step answers busy at its first write,
     /// inside its write transaction.
     #[cfg(test)]
@@ -322,6 +331,7 @@ impl Clone for StorageSqlx {
             broadcast_memory: Arc::clone(&self.broadcast_memory),
             in_flight_picks: Arc::clone(&self.in_flight_picks),
             proof_asks: Arc::clone(&self.proof_asks),
+            offer_clock: Arc::clone(&self.offer_clock),
             #[cfg(test)]
             busy_next_process_action: Arc::clone(&self.busy_next_process_action),
             #[cfg(test)]
@@ -461,6 +471,7 @@ impl StorageSqlx {
             broadcast_memory,
             in_flight_picks: Default::default(),
             proof_asks: Default::default(),
+            offer_clock: Default::default(),
             #[cfg(test)]
             busy_next_process_action: Default::default(),
             #[cfg(test)]

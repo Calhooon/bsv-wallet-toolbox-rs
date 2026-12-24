@@ -2,6 +2,7 @@ use super::super::abort_recovery::note_request_on;
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
 use super::super::unmined_cause::{row_read_on, UnminedCause};
+use super::history_off_schedule;
 use super::list_outputs::{bind_all, push_page};
 use super::{
     append_req_history_note, commit, FindProvenTxReqsArgs, MerklePath, Result, Row, StorageSqlx,
@@ -341,8 +342,9 @@ impl StorageSqlx {
             }
             let mut wtx = self.write_tx().await?;
             let asks = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE proven_tx_reqs SET status = 'unmined', proven_tx_id = NULL, updated_at = ? \
-                 WHERE {ASKS_AGAIN}"
+                "UPDATE proven_tx_reqs SET status = 'unmined', proven_tx_id = NULL, updated_at = ?, \
+                 history = {} WHERE {ASKS_AGAIN}",
+                history_off_schedule!()
             )))
             .bind(now)
             .bind(&txid)

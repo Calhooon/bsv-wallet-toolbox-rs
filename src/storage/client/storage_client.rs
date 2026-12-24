@@ -1196,6 +1196,25 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
             .await
     }
 
+    /// Refused: the host that keeps the store runs its schedule and sets its
+    /// pace.
+    fn set_offer_pace(&self, _pace: crate::services::cadence::OfferPace) -> Result<()> {
+        Err(Error::InvalidOperation(
+            "a remote store takes no offer pace: the host that keeps it sets it".to_string(),
+        ))
+    }
+
+    /// Never: the host that keeps the store asks.
+    fn reask_is_due(&self) -> bool {
+        false
+    }
+
+    /// Nothing to tell: the words are pushed to the host that keeps the
+    /// store.
+    async fn ask_for_proof_next(&self, _txid: &str) -> Result<()> {
+        Ok(())
+    }
+
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
         self.rpc_call("synchronizeTransactionStatuses", vec![])
             .await

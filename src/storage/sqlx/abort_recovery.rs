@@ -287,14 +287,16 @@ pub(crate) async fn open_own_outputs(
 /// The notes on a request's history that record bytes handed to an
 /// instance: the door's post, the wallet's own post (its stored post's
 /// words and its immediate post's hint), send-waiting's post, a refusal
-/// heard from a broadcaster, a lost proof's re-announce.
-const POST_NOTES: [&str; 6] = [
+/// heard from a broadcaster, a lost proof's re-announce, a refused offer of
+/// a payment the network forgot.
+const POST_NOTES: [&str; 7] = [
     "doorPost",
     "processActionPost",
     "immediateBroadcastHint",
     "sendWaitingHint",
     "broadcasterRefusalHint",
     "lostProofAnnounce",
+    super::storage_sqlx::OFFERED_AGAIN_NOTE,
 ];
 
 /// What the store's own records say of a `failed` descendant's bytes.

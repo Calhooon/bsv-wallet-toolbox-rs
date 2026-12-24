@@ -32,6 +32,7 @@ use bsv_rs::wallet::{
 };
 
 use crate::error::{Error, Result};
+use crate::services::cadence::OfferPace;
 use crate::services::WalletServices;
 use chrono::{DateTime, Utc};
 
@@ -239,6 +240,8 @@ struct ServiceStores {
     all: Vec<Arc<dyn MonitorStorage>>,
     /// The active; before the earliest open, the store ahead in the order.
     active: Option<Arc<dyn MonitorStorage>>,
+    /// The host's offer pace, for a store that joins later.
+    pace: Option<OfferPace>,
 }
 
 /// The synced entities in the order the reference's reader takes their
@@ -454,6 +457,7 @@ impl WalletStorageManager {
         let service_stores = ServiceStores {
             active: stores.first().map(|s| s.storage.clone()),
             all: stores.iter().map(|s| s.storage.clone()).collect(),
+            pace: None,
         };
         Self {
             stores: RwLock::new(stores),
@@ -1123,6 +1127,10 @@ impl WalletStorageManager {
         let services = lock_read(&self.services_sync)?.clone();
         if let Some(services) = services {
             provider.set_services(services);
+        }
+        if let Some(pace) = service_stores.pace {
+            // A store that takes no pace is paced by the host that keeps it.
+            let _ = provider.set_offer_pace(pace);
         }
         service_stores.all.push(provider.clone());
         stores.push(ManagedStorage::new(provider));
@@ -2180,6 +2188,37 @@ impl WalletStorageProvider for WalletStorageManager {
 
 #[async_trait]
 impl MonitorStorage for WalletStorageManager {
+    /// Every store takes the pace, for whichever is active; one that takes
+    /// none (a remote store: its own host paces it) is an error only where
+    /// no store takes it.
+    fn set_offer_pace(&self, pace: OfferPace) -> Result<()> {
+        pace.check()?;
+        let mut service_stores = self.lock_service_stores();
+        service_stores.pace = Some(pace);
+        let mut refused = None;
+        let mut taken = 0;
+        for storage in &service_stores.all {
+            match storage.set_offer_pace(pace) {
+                Ok(()) => taken += 1,
+                Err(e) => refused = Some(e),
+            }
+        }
+        refused.filter(|_| taken == 0).map_or(Ok(()), Err)
+    }
+
+    fn reask_is_due(&self) -> bool {
+        self.lock_service_stores()
+            .active
+            .as_ref()
+            .is_some_and(|active| active.reask_is_due())
+    }
+
+    async fn ask_for_proof_next(&self, txid: &str) -> Result<()> {
+        let txid = txid.to_string();
+        self.run_as_writer(|active| async move { active.ask_for_proof_next(&txid).await })
+            .await
+    }
+
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
         self.run_as_writer(|active| async move { active.synchronize_transaction_statuses().await })
             .await

@@ -355,6 +355,7 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: |
           test -s tests/vectors/arcade_status_verdicts.json
+          test -s tests/vectors/reoffer_pace_vectors.json
           test -s test_vectors/keys/brc29.json
           for r in example_atomic_payment example small_chain_atomic_true small_chain_true lone_atomic lone; do
             test -s "tests/vectors/broadcast_body/$r.bin"

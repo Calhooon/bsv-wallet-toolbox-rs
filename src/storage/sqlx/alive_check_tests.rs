@@ -111,3 +111,27 @@ async fn the_poisoned_chain_retire_ends_nothing_when_it_could_not_look() {
         assert_eq!((req.as_str(), x.as_str()), kept, "{read_as:?}");
     }
 }
+
+/// Absent is an answer: `unknown`, named, in an answer that succeeded. A
+/// failed call or answer, a gap and any word but `unknown` are not.
+#[test]
+fn absent_is_only_an_unknown_that_was_answered() {
+    use crate::storage::sqlx::process_action::AliveCheck;
+    let read = |status: &str, txid: &str, word: &str| {
+        let answer = Ok(GetStatusForTxidsResult {
+            name: "status".to_string(),
+            status: status.to_string(),
+            error: None,
+            results: vec![TxStatusDetail::new(txid.to_string(), word, None)],
+        });
+        AliveCheck::of(&answer, "p")
+    };
+    assert_eq!(read("success", "p", "unknown"), AliveCheck::NotAlive);
+    assert_eq!(read("success", "p", "known"), AliveCheck::Alive);
+    assert_eq!(read("success", "p", "mined"), AliveCheck::Alive);
+    assert_eq!(read("error", "p", "unknown"), AliveCheck::CouldNotLook);
+    assert_eq!(read("success", "p", "queued"), AliveCheck::CouldNotLook);
+    assert_eq!(read("success", "q", "unknown"), AliveCheck::CouldNotLook);
+    let erred = Err(crate::Error::NetworkError("no answer".to_string()));
+    assert_eq!(AliveCheck::of(&erred, "p"), AliveCheck::CouldNotLook);
+}

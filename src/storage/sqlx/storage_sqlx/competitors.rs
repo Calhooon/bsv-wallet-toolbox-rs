@@ -1,3 +1,4 @@
+use super::send_waiting::history_object;
 use super::{
     append_req_history_note, commit, GetRawTxResult, MerklePath, MonitorStorage, ProvenTxReqStatus,
     Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus, WalletServices,
@@ -28,15 +29,7 @@ pub(crate) fn queued_competitors(history: &str) -> Vec<String> {
 
 /// `history` with `queued` as its queued competitors.
 fn with_competitors_queued(history: &str, queued: &[String]) -> String {
-    let mut object = match serde_json::from_str::<serde_json::Value>(history) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ if history.trim().is_empty() => serde_json::Map::new(),
-        _ => {
-            let mut map = serde_json::Map::new();
-            map.insert("previous".to_string(), serde_json::Value::from(history));
-            map
-        }
-    };
+    let mut object = history_object(history);
     object.insert(
         COMPETITORS_QUEUED.to_string(),
         serde_json::Value::from(queued.to_vec()),
@@ -91,7 +84,7 @@ impl StorageSqlx {
     /// Rewrite the history of `txid`'s request, read and written in one
     /// write transaction, so a note another write adds stands. Answers
     /// whether there is a request; with none the writer is not taken.
-    async fn rewrite_req_history(
+    pub(super) async fn rewrite_req_history(
         &self,
         txid: &str,
         rewrite: impl FnOnce(&str) -> String + Send,
