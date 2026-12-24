@@ -327,6 +327,7 @@ mod tests {
                     MerklePathLeaf::new(7, hash(17)),
                 ],
                 vec![MerklePathLeaf::new(2, hash(24))],
+                vec![],
             ],
         )
         .unwrap();
