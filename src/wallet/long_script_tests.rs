@@ -182,11 +182,18 @@ fn chunk_args(identity: &str) -> RequestSyncChunkArgs {
     }
 }
 
-/// A second store that took `chunk`.
-async fn synced(identity: &str, chunk: SyncChunk) -> (StorageSqlx, AuthId) {
+/// A second store that holds the user and nothing of theirs.
+async fn empty_second(identity: &str) -> StorageSqlx {
     let store = StorageSqlx::in_memory().await.unwrap();
     store.migrate("second", &"c".repeat(66)).await.unwrap();
     store.make_available().await.unwrap();
+    store.find_or_insert_user(identity).await.unwrap();
+    store
+}
+
+/// A second store that took `chunk`.
+async fn synced(identity: &str, chunk: SyncChunk) -> (StorageSqlx, AuthId) {
+    let store = empty_second(identity).await;
     let (user, _) = store.find_or_insert_user(identity).await.unwrap();
     store
         .process_sync_chunk(chunk_args(identity), chunk)
@@ -560,10 +567,6 @@ async fn a_script_the_store_does_not_hold_is_an_error_that_names_the_output() {
     assert_eq!(found.unwrap_err().to_string(), want);
     let actions = store.list_actions(&auth, listed_actions(true)).await;
     assert_eq!(actions.unwrap_err().to_string(), want);
-    let chunk = store
-        .get_sync_chunk(chunk_args(wallet.identity_key()))
-        .await;
-    assert_eq!(chunk.unwrap_err().to_string(), want);
     let refused = spend(&wallet, &[(&txid, 0)]).await.unwrap_err().to_string();
     assert!(refused.contains(&format!("{txid}.0")), "{refused}");
 
@@ -589,6 +592,132 @@ async fn a_script_the_store_does_not_hold_is_an_error_that_names_the_output() {
             .await
             .unwrap();
     assert_eq!(kept, 1, "the output is tried again at a later pass");
+}
+
+/// A wallet whose basket holds 50 outputs, 25 of each of two transactions,
+/// the first output of each with a long script; the bytes of the first
+/// transaction, `lost`, are held nowhere.
+async fn fifty_with_one_lost() -> (tempfile::TempDir, TestWallet, String, String) {
+    let locks = |first: u8| {
+        let short = (first..first + 24).map(|i| vec![0x01, i, 0x75]);
+        std::iter::once(long_lock(12_000 + usize::from(first)))
+            .chain(short)
+            .collect::<Vec<_>>()
+    };
+    let (dir, wallet, lost) = made(locks(1)).await;
+    let done = wallet
+        .create_action(action(locks(101), None), Some(ORIGINATOR))
+        .await
+        .unwrap();
+    // The funding coins' proofs, linked to their transactions, sync with them.
+    sqlx::query(
+        "UPDATE transactions SET proven_tx_id = \
+         (SELECT p.proven_tx_id FROM proven_txs p WHERE p.txid = transactions.txid)",
+    )
+    .execute(wallet.storage().writer())
+    .await
+    .unwrap();
+    forget_bytes(wallet.storage(), &lost).await;
+    (dir, wallet, lost, done.txid.unwrap().to_string())
+}
+
+type Answer = std::result::Result<String, String>;
+
+/// `listOutputs` with scripts, one output a page: each output's answer.
+async fn answers(store: &StorageSqlx, auth: &AuthId) -> Vec<Answer> {
+    let mut answers = Vec::new();
+    for page in 0..50 {
+        let mut one = listing(OutputInclude::LockingScripts);
+        (one.limit, one.offset) = (Some(1), Some(page));
+        answers.push(match store.list_outputs(auth, one).await {
+            Ok(listed) => {
+                assert_eq!(listed.total_outputs, 50);
+                let output = &listed.outputs[0];
+                let script = hex::encode(output.locking_script.as_ref().unwrap());
+                Ok(format!("{} {script}", output.outpoint))
+            }
+            Err(refused) => Err(refused.to_string()),
+        });
+    }
+    answers.sort();
+    answers
+}
+
+/// `second`, which took the chunks of `wallet`'s store, answers as that store
+/// does: the named error for `lost.0`, and every other output whole.
+async fn assert_copied_whole(wallet: &TestWallet, second: StorageSqlx, lost: &str, held: &str) {
+    let want = format!(
+        "Storage error: the locking script of output {lost}.0 is not held: \
+         neither its row nor the transaction's bytes in this store give it"
+    );
+    let root = wallet.proto_wallet.key_deriver().root_key().clone();
+    let copy = Wallet::new(Some(root), second, MockWalletServices::new())
+        .await
+        .unwrap();
+    let (first, second) = (wallet.storage(), copy.storage());
+    let answered = answers(first, &auth(wallet)).await;
+    assert_eq!(answered.iter().filter(|a| a.is_ok()).count(), 49);
+    assert_eq!(answered.last().unwrap(), &Err(want.clone()));
+    assert!(answers(second, &auth(&copy)).await == answered);
+
+    assert_eq!(row(second, lost, 0).await, row(first, lost, 0).await);
+    assert_eq!(row(second, lost, 0).await.0, None);
+    let mut refusals = Vec::new();
+    for wallet in [wallet, &copy] {
+        let (store, auth) = (wallet.storage(), auth(wallet));
+        let found = store.find_outputs(&auth, FindOutputsArgs::default()).await;
+        assert_eq!(found.unwrap_err().to_string(), want);
+        let found = store.find_output_by_outpoint(wallet.user_id, lost, 0).await;
+        assert_eq!(found.unwrap_err().to_string(), want);
+        let actions = store.list_actions(&auth, listed_actions(true)).await;
+        assert_eq!(actions.unwrap_err().to_string(), want);
+        let refused = spend(wallet, &[(lost, 0)]).await.unwrap_err().to_string();
+        assert!(refused.contains(&format!("{lost}.0")), "{refused}");
+        refusals.push(refused);
+        spend(wallet, &[(held, 0), (held, 1)]).await.unwrap();
+    }
+    assert_eq!(refusals[0], refusals[1], "createAction");
+}
+
+/// One output whose script cannot be read back does not stop the copy: the
+/// chunk carries its row as stored, and the rest whole.
+#[tokio::test]
+async fn a_sync_carries_an_output_whose_script_is_not_held_as_stored() {
+    let (_dir, wallet, lost, held) = fifty_with_one_lost().await;
+    let identity = wallet.identity_key();
+    let chunk = wallet.storage().get_sync_chunk(chunk_args(identity)).await;
+    let chunk = chunk.unwrap();
+    let (_, length, offset) = row(wallet.storage(), &lost, 0).await;
+    let without: Vec<_> = chunk
+        .outputs
+        .iter()
+        .flatten()
+        .filter(|o| o.locking_script.is_none())
+        .map(|o| (o.txid.as_str(), o.vout, o.script_length, o.script_offset))
+        .collect();
+    let stored = |n: Option<i64>| i32::try_from(n.unwrap()).unwrap();
+    assert_eq!(without, [(&*lost, 0, stored(length), stored(offset))]);
+    let (second, _) = synced(identity, chunk).await;
+    assert_copied_whole(&wallet, second, &lost, &held).await;
+}
+
+/// The same through the storage client: the first store read behind a server,
+/// and the second written behind one.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_sync_through_the_client_carries_it_as_stored() {
+    use super::remote_refusal_tests::served;
+    let (_dir, wallet, lost, held) = fifty_with_one_lost().await;
+    let identity = wallet.identity_key();
+    let root = wallet.proto_wallet.key_deriver().root_key().clone();
+    let second = empty_second(identity).await;
+    let (_first, from) = served(wallet.storage().clone(), root.clone()).await;
+    let (_second, to) = served(second.clone(), root).await;
+    let chunk = from.get_sync_chunk(chunk_args(identity)).await.unwrap();
+    to.process_sync_chunk(chunk_args(identity), chunk)
+        .await
+        .unwrap();
+    assert_copied_whole(&wallet, second, &lost, &held).await;
 }
 
 /// Bytes that are not the transaction's are not read from.

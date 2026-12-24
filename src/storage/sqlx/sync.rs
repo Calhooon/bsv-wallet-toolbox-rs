@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
-use super::kept_script::KeptScripts;
+use super::kept_script::{KeptScript, KeptScripts};
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::sequence_number_from_row;
 use super::StorageSqlx;
@@ -1273,13 +1273,24 @@ async fn fetch_outputs_for_sync(
         })
         .collect::<std::result::Result<Vec<_>, sqlx::Error>>()?;
 
-    // The other store gets each script whole, as this one answers it.
+    // The other store gets each script whole, as this one answers it. A row
+    // whose script is not held goes as it is stored: one damaged output never
+    // stops the copy of the rest (#997).
     let mut scripts = KeptScripts::default();
     for output in &mut outputs {
-        let held = output.locking_script.take();
-        output.locking_script = storage
-            .whole_script(&mut scripts, output.output_id, held)
-            .await?;
+        if output.locking_script.is_some() {
+            continue;
+        }
+        let mut conn = storage.pool().acquire().await?;
+        match scripts.read_back(&mut conn, output.output_id).await? {
+            KeptScript::Whole(script) => output.locking_script = Some(script),
+            KeptScript::NotSigned => {}
+            KeptScript::NotHeld(outpoint) => tracing::warn!(
+                %outpoint,
+                marker = "synced_script_not_held",
+                "the output's locking script is not held: its row is synced as stored"
+            ),
+        }
     }
 
     Ok(outputs)
