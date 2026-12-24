@@ -8,8 +8,9 @@
 -- this crate that writes to the store leaves none of these rows. So no column
 -- of a fact has a default, and a version writes only what stays true whatever
 -- else writes the store. The reads: recovery_reads.rs. This version feeds
--- tx_inputs and action_records.posted (recovery_records.rs); spends.rs reads
--- the first, no rule the second yet.
+-- tx_inputs and action_records.posted (recovery_records.rs) and one kind of
+-- action_relations; spends.rs reads the first and the last, no rule the
+-- second yet.
 --
 -- A txid here is lower case, checked by the table, so a read is a plain "="
 -- on the index whichever way another table spells its own: lower() goes on the
@@ -42,6 +43,8 @@
 -- action_relations: what an action was made to do to another transaction, by
 -- kind, with the word the caller gave. holds: 1 it does, 0 it does not. Found
 -- by the action, and by the other txid ("who replaces this").
+-- names:<vout> is a coin of the other transaction that an action not signed yet
+-- names and the store held no row of (spends.rs).
 --
 -- output_marks: whether a coin is held out of offer, one row a coin. held: 1
 -- it is, 0 it was let go. kind says how the mark was written (by a proof, or

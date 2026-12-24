@@ -35,7 +35,7 @@
   - The cost, the first post included: a payment that never settles is posted to each broadcaster 5 times in its first day, 11 in its first week and 34 in thirty days; a received one nobody takes 9 times in all. The status sources are asked less than before.
   - Where this line differs from the reference: the reference stops looking for a proof after 144 tries on mainnet, 100 elsewhere, and then posts the transaction again; this line offers by the times above, whatever the count of tries.
   - No migration. The counts and times are in the request's `history`, under `offers` before a take, and `reasks` and `lastTake` (who took it last, and whether that broadcaster has pushed since) after one; the broadcasters' silence is the `monitor_state` row `broadcasters_silent`. New in `services::cadence`: `next_act`, `OfferPace`, `Whose`, `Standing`, `NextAct`, `OPENING_BLOCKS`. New on `MonitorStorage`, each with a default: `set_offer_pace` (refuses), `reask_is_due` (false), `ask_for_proof_next` (nothing). `send_waiting_reask_minutes` keeps its name and its numbers and is now the broadcasters' pause.
-- A SQLite store gets migration 010 (#957): five tables of records (`tx_inputs`, `spenders`, `action_relations`, `output_marks`, `action_records`) and one row in `writer_floor`. No row a store holds is touched, and no answer changes. What a host does: nothing, `make_available()` and `migrate()` both bring it.
+- A SQLite store gets migration 010 (#957): five tables of records (`tx_inputs`, `spenders`, `action_relations`, `output_marks`, `action_records`) and one row in `writer_floor`. No row a store holds is touched, and no answer changes. What a host does: nothing, `make_available()` and `migrate()` both bring it. The first of them takes longer on a large store, once: the entry of #967 below.
   - This version writes two records from now on, each only a thing that stays true whatever else writes the store: what every transaction whose bytes it stores spends, found by coin (`tx_inputs`); and that a transaction of the wallet's was given to a broadcaster (`action_records.posted`), written before the post for each one the posted BEEF carries whole, unless the store holds a checked proof of it: the proof says it. The entry of #967 below reads the first. A record is written only beside bytes or a proof the store takes in, or ahead of a post: `listOutputs` with entire transactions records inputs where it fetches a missing ancestor and stores it, as it did before, and nothing otherwise. The inputs of a transaction are recorded whole, in the write that stores its bytes, or neither is stored.
   - A limit: a transaction a store holds under a txid not in lower case may read not known through these records, and never a false no.
   - What the records cost a store, over 10,000 payments of one input each: a posted payment takes 3,155 bytes of file where it took 2,810, a payment kept with `noSend` 2,241 where it took 2,066.
@@ -139,38 +139,47 @@
   - Who spends a coin, and what is built on a transaction, is read from the
     transactions' bytes, whatever clock stamped them and whichever store
     brought them: `outputs.spent_by` names one spender of a coin that can
-    have several. The answer comes from the records of migration 010
-    (`tx_inputs`), and from the bytes themselves of every row those records
-    are not known to cover yet. `abortAction` takes the same time in a wallet
-    of 10,000 transactions and one of 100,000.
+    have several. Every write that opens a coin or brings one asks it (an
+    abort, a release, a sync, `internalizeAction`), from an index of what
+    each transaction spends (`tx_inputs`, migration 010), which each write
+    that stores a transaction's bytes keeps.
+  - For operators: the first start after the upgrade takes longer, once, and
+    needs no step of yours. The store reads the bytes of the transactions it
+    already holds into that index before it serves its first call
+    (`make_available`). A store of 10,000 transactions of ten inputs each
+    took under half a second, 100,000 took 4 to 5 seconds, and 1,000,000 took
+    3.5 to 4 minutes, its file growing from 4.5 to 6.1 GB. It logs how far it is every 5
+    seconds, writes in batches, and goes on from the last one if it is
+    stopped. Every later start reads one row to learn it is done. A host
+    with a start deadline should allow for it.
   - A coin that arrives after the payment that spends it, by
     `internalizeAction` or a sync, is stored closed, held by that payment.
     It was listed, and `createAction` took it.
-  - A payment that stands and whose stored bytes cannot be read is read from
-    another copy the store holds (another row, its request, a bundle that
-    carried it) where one hashes to its txid. Where none does, a coin that an
-    abort or a release would open stays closed until the `Monitor`'s re-check
-    of locked inputs has asked a provider: the ended payment's request carries
-    a note, `heldBesideUnreadable`, that names the unreadable one. Nothing
-    else is held for it.
-  - After the upgrade, what a store held before migration 010 is read into
-    the records by the `Monitor`'s proof pass: 500 rows of a table a write,
-    and none begun after 5 seconds of a pass; the next pass (a minute later
-    by default) goes on from there. 100,000 transactions of ten inputs each
-    took two passes, under 6 seconds of work in all. Answers are right
-    meanwhile, and slower: an `abortAction` on that store took 0.6 seconds
-    before the first pass. Nothing is read at open. A write that asks who
-    spends a coin (an abort, a release, a sync) reads in what it finds
-    unread, where that is 17 to 2,000 rows of a table; a listing writes
-    nothing. Three `monitor_state` rows (`tx_inputs_read_to:` and the table)
-    say how far it is, and every door that stores a transaction moves them
-    over its own rows. A store whose host runs no `Monitor` answers the same,
-    slower. The proofs and the offers of that pass are not kept waiting for
-    it.
-  - A limit: a transaction that a version older than 0.14.0 writes on a
-    migrated store is not in the records until this version next catches up,
-    and bytes such a version writes into a row that already existed are not
-    seen: the limit migration 010 has for its records.
+  - An action made with `signAndProcess: false` holds the coins it names from
+    the moment `createAction` answers, those the wallet does not hold yet
+    included: one that arrives before the action is signed is stored closed,
+    held by the action. It was listed, and a second action could take it.
+    `signAction` refuses an input that another action of the wallet has taken
+    meanwhile: `the input <txid>.<vout> is spent by another action of this
+    wallet (reference <reference>)`. The refused action stays as it was, and
+    can be aborted.
+  - A coin of a payment that a word ended (`doubleSpend`, or an abort the
+    network then took back) stays closed at a later abort, until the
+    `Monitor`'s re-check of locked inputs hears from a provider that it is
+    unspent. It opened at once, though the network could hold that payment.
+  - A payment that stands and whose stored bytes cannot be read may spend any
+    coin, so what an abort or a release would open for its user stays closed
+    while that lasts; the ended payment's request carries a note,
+    `heldBesideUnreadable`, that names the unreadable one. It ends in one of
+    two ways, and the coins then open. The bytes are found: in another copy
+    the store holds, else from the services, which the `Monitor`'s unfail
+    task asks by the txid; bytes that hash to it are stored. Or no service
+    holds them and every status source answers that it does not know the
+    payment: 30 minutes after its last change the payment is ended (its
+    request `invalid`, the note `unreadableAndAbsent`), one kept with
+    `noSend` and never sent included, since nothing can send it without its
+    bytes. A `completed` or proven payment is never ended so. While a service
+    cannot answer, the coins wait. A store with no such payment asks nobody.
   - Two transactions that stand and spend one coin cannot both be mined. The
     change of the mined one is offered, else of the one the coin's row names,
     else of the oldest; the others', and that of what is built on them, is
@@ -202,8 +211,12 @@
   - A retired chain ends the transactions built on it that were not signed or
     not sent yet too, and gives a coin back only in the write that ends the
     transaction it was held for.
-  - Limits. A pair made before this version is not
-    known until one of the two changes status. What is withheld is change:
+  - Limits. A transaction that a version older than migration 010 writes to
+    the store after this one opened it is not in the index: run one version
+    on a store. The coins an unsigned action names from outside the wallet do
+    not travel by a sync; the store that signs it closes them then. A pair of
+    payments over one coin made before this version is not known until one
+    of the two changes status. What is withheld is change:
     an output in another basket is listed as before. The transaction that
     lost its coin to a mined one is not ended here (#944).
 - A closed coin comes back by the `Monitor` alone, and only while its

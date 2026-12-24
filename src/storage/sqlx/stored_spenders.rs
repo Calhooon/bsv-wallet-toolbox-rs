@@ -413,9 +413,10 @@ pub(crate) async fn close_released_on(
     Ok(shut)
 }
 
-/// [`close_released_on`], and an output still open beside a payment whose bytes could not be read is held for the review
-/// (`unread_bytes::hold_beside_on`), but for one of `ending`, what is built on
-/// `ended` and ends with it. Returns the outputs not open.
+/// [`close_released_on`], and an output still open beside a payment whose
+/// bytes could not be read is held (`unread_bytes::hold_beside_on`), but for
+/// one of `ending`, what is built on `ended` and ends with it. Returns the
+/// outputs not open.
 pub(crate) async fn close_or_hold_on(
     conn: &mut SqliteConnection,
     outputs: &[i64],

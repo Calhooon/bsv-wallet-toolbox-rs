@@ -485,8 +485,9 @@ pub(crate) async fn record_standing_on(
 
 /// [`record_standing_on`] for the rows a sync brought or whose coins it
 /// brought, `(id, txid, status)` each that stands: each coin they spend that
-/// is free is closed as spent by one that spends it. Answers the txids of those `completed` on a proof this store
-/// has yet to check and that would show a parent.
+/// is free is closed as spent by one that spends it. Answers the txids of those
+/// `completed` on a proof this store has yet to check and that would show a
+/// parent.
 pub(crate) async fn record_brought_on(
     conn: &mut SqliteConnection,
     user_id: i64,
