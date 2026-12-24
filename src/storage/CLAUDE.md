@@ -88,7 +88,7 @@ Synchronization operations (extends `WalletStorageWriter`):
 | `find_or_insert_sync_state()` | Get or create sync state record |
 | `set_active()` | Set active storage for a user |
 | `get_sync_chunk()` | Get data chunk for sync |
-| `process_sync_chunk()` | Apply received sync chunk |
+| `process_sync_chunk()` | Apply received sync chunk; `SharedStore` where the store holds more than one user |
 
 ### WalletStorageProvider
 

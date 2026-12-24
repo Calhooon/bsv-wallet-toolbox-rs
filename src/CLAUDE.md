@@ -243,7 +243,7 @@ The `Error` enum in `error.rs` organizes errors by category:
 | Service | `ServiceError`, `NetworkError`, `BroadcastFailed`, `NoServicesAvailable` | External service calls |
 | Transaction | `TransactionError`, `InvalidTransactionStatus`, `InsufficientFunds` | Transaction processing |
 | Validation | `ValidationError`, `InvalidArgument`, `InvalidOperation` | Input validation and operation errors |
-| Sync | `SyncError`, `SyncConflict`, `LockTimeout` | Multi-storage synchronization and lock acquisition |
+| Sync | `SyncError`, `SyncConflict`, `SharedStore` (a store of more than one user takes no sync chunk), `LockTimeout` | Multi-storage synchronization and lock acquisition |
 | Wrapped | `SdkError`, `JsonError`, `IoError`, `SqlxError` (sqlite feature), `HttpError`, `Internal` | Errors from dependencies and internal failures (a monitor task's panic, etc.) |
 
 ## Usage

@@ -92,7 +92,7 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `findOrInsertSyncStateAuth` | `[Auth,storageIdentityKey:H,storageName:S]` | same C657-668 | same | `{syncState:SyncState,isNew:F}`; E12 |
 | `setActive` | `[Auth,newActiveStorageIdentityKey:H]` | same C1056-1057 | same | N; same |
 | `getSyncChunk` | `[SyncArgs]` | same core C849-884, optional transfer fields | same I596-660 | `SyncChunk`; Y1, entity groups |
-| `processSyncChunk` | `[SyncArgs,SyncChunk]` | same C825-840, binary conversion per `syncChunkBinary.ts` | same I687-723, S1061-1065 | `{done:F,maxUpdated_at:D?,updates:N,inserts:N,error:O?}`; Y2-Y3 and entity groups |
+| `processSyncChunk` | `[SyncArgs,SyncChunk]` | same C825-840, binary conversion per `syncChunkBinary.ts` | same I687-723, S1061-1065 | `{done:F,maxUpdated_at:D?,updates:N,inserts:N,error:O?}`; Y2-Y3 and entity groups; a store of more than one user refuses it, `Shared store: ...` (ARCHITECTURE D32) |
 | `synchronizeTransactionStatuses` | `[]` | absent | absent | `{txid:H,status:S,blockHeight:N?,blockHash:H?,merkleRoot:H?,merklePath:A?}[]`; toolbox-only |
 | `sendWaitingTransactions` | `[minTransactionAge:N milliseconds]` | absent | absent | `ProcessResult?`; toolbox-only |
 | `abortAbandoned` | `[timeout:N milliseconds]` | absent | absent | null; toolbox-only |
