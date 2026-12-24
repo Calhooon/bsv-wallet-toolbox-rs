@@ -36,7 +36,8 @@ use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer::{self, DoorAnswer};
 use super::recovery_records;
 use super::storage_sqlx::{
-    serve_request_on, store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
+    holds_another_user_on, serve_request_on, store_validated_proof_on, InstanceNote,
+    StoreProofOutcome, ValidatedProofRow,
 };
 use super::StorageSqlx;
 
@@ -351,7 +352,9 @@ pub async fn internalize_action_internal(
         // and the req 'unmined' (created if absent) so CheckForProofs owns it.
         // With neither, the caller's word is no take: nothing moves here,
         // and the status sources are asked once after the commit (below).
-        // The reference promotes on the caller's word alone.
+        // The reference promotes on the caller's word alone, and so does a
+        // store of one user, where no other user's transaction waits on the
+        // request.
         //
         // Other statuses are intentionally left alone ('sending' is owned by
         // SendWaiting; 'unproven'/'completed' by CheckForProofs) — this
@@ -380,6 +383,23 @@ pub async fn internalize_action_internal(
                 .bind(&txid)
                 .execute(&mut *tx)
                 .await?;
+            } else if !holds_another_user_on(&mut tx, user_id).await? {
+                sqlx::query(
+                    "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
+                )
+                .bind(now)
+                .bind(tx_id)
+                .execute(&mut *tx)
+                .await?;
+                if !create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, "unmined").await? {
+                    sqlx::query(
+                        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status = 'nosend'",
+                    )
+                    .bind(now)
+                    .bind(&txid)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             } else if has_proof || super::held_receipts::was_taken(&mut tx, &txid).await? {
                 if has_proof {
                     record_mined_claim(&mut tx, &txid).await?;
@@ -2866,19 +2886,24 @@ mod tests {
         assert_eq!(count_selectable_coins(&storage, user_id).await, 0);
     }
 
-    /// Merge into a pre-existing 'nosend' tx without proof: with a take on
-    /// record the tx is promoted to 'unproven', the 'nosend' req is advanced
-    /// to 'unmined' and the merged coin becomes selectable; with none the
-    /// tx and the req keep their words (the reference promotes on the
-    /// caller's word, internalizeAction.ts:526-554).
+    /// Merge into a pre-existing 'nosend' tx without proof: the tx is
+    /// promoted to 'unproven', the 'nosend' req is advanced to 'unmined' and
+    /// the merged coin becomes selectable (internalizeAction.ts:526-554). In
+    /// a store that holds another user that asks for a take on record; with
+    /// none the tx and the req keep their words.
     #[tokio::test]
     async fn test_merge_nosend_promotes_tx_and_advances_req() {
-        for (taken, tx_word, req_word, coins) in [
-            (true, "unproven", "unmined", 1),
-            (false, "nosend", "nosend", 0),
+        for (alone, taken, tx_word, req_word, coins) in [
+            (true, false, "unproven", "unmined", 1),
+            (true, true, "unproven", "unmined", 1),
+            (false, true, "unproven", "unmined", 1),
+            (false, false, "nosend", "nosend", 0),
         ] {
             let storage = create_test_storage().await;
             let user_id = create_test_user(&storage).await;
+            if !alone {
+                storage.find_or_insert_user("02other").await.unwrap();
+            }
             let (beef_bytes, txid, _satoshis) = create_test_atomic_beef();
 
             insert_existing_tx(&storage, user_id, &txid, "nosend").await;

@@ -241,15 +241,9 @@ async fn nosend_merged_by_its_owner() -> (
         "accepted",
     )
     .await;
-    // The merge names no take, so nothing moves; an earlier version raised
-    // both words, and a store it wrote still reads so.
-    assert_eq!(request_word(&wallet_a, &t).await, "nosend");
-    for raised in [
-        "UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?",
-        "UPDATE transactions SET status = 'unproven' WHERE txid = ?",
-    ] {
-        sql(&wallet_a, raised, &t).await;
-    }
+    // A is the store's one user: the merge raises both words on A's own.
+    assert_eq!(request_word(&wallet_a, &t).await, "unmined");
+    assert_eq!(status_of(&wallet_a, &root_a, &t).await, "unproven");
     assert!(records(&wallet_a, &t).await.is_empty(), "nobody posted T");
 
     let wallet_b = beside(&wallet_a, &root_b, no_answer()).await;
