@@ -30,6 +30,7 @@ async fn guard_named_input(
         &mut conn,
         user_id,
         &named_input_args(txid, no_send),
+        &mut KeptScripts::default(),
     )
     .await
 }

@@ -31,6 +31,7 @@ use crate::storage::traits::{
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 
+use super::kept_script::KeptScripts;
 use super::{beef_verification, proof_root_checks, StorageSqlx};
 #[cfg(test)]
 use beef::build_input_beef;
@@ -215,13 +216,20 @@ pub async fn create_action_at_door_internal(
     // This call's pre-check picks, reserved until it returns (review 2 F1):
     // a concurrent call of this process never pre-checks the same coin.
     let mut reserved = PickReservation::new(storage.in_flight_picks().clone());
+    // The scripts read back for this call, the pre-check's and the step's.
+    let mut scripts = KeptScripts::default();
     let mut again = None;
     loop {
         let prechecked = door
-            .precheck(chain_tracker, storage_tracker.as_deref(), &mut reserved)
+            .precheck(
+                chain_tracker,
+                storage_tracker.as_deref(),
+                &mut reserved,
+                &mut scripts,
+            )
             .await?;
         let mut reviews = review_beef::PreparedReviews::read(storage, user_id, &args).await?;
-        let step = match door.step(&prechecked).await {
+        let step = match door.step(&prechecked, &mut scripts).await {
             Err(DoorRefusal::Create(Error::ReviewActions(mut refusal))) => {
                 if reviews.attach(&mut refusal)? {
                     return Err(DoorRefusal::Create(Error::ReviewActions(refusal)));
@@ -361,7 +369,11 @@ impl Door<'_> {
     /// Nothing but the database is awaited while the lock is held.
     /// Every error, and every `Again`, drops the transaction: rolled back,
     /// nothing written.
-    async fn step(&self, prechecked: &[i64]) -> std::result::Result<Step, DoorRefusal> {
+    async fn step(
+        &self,
+        prechecked: &[i64],
+        scripts: &mut KeptScripts,
+    ) -> std::result::Result<Step, DoorRefusal> {
         let user_id = self.user_id;
         let args = self.args;
         let change_basket = self.change_basket;
@@ -384,7 +396,7 @@ impl Door<'_> {
 
         // Step 4: Process caller-provided inputs
         let extended_inputs =
-            validate_and_extend_inputs(self.storage, &mut tx, user_id, args).await?;
+            validate_and_extend_inputs(self.storage, &mut tx, user_id, args, scripts).await?;
 
         // Step 5: Count available change outputs for targeting
         let available_change_count = count_change_inputs_under_rule(
@@ -425,6 +437,7 @@ impl Door<'_> {
                 must_spend: self.must_spend,
             },
             &self.storage.rng,
+            scripts,
         )
         .await
         {

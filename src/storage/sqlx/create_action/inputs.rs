@@ -33,6 +33,7 @@ pub(super) async fn validate_and_extend_inputs(
     conn: &mut SqliteConnection,
     user_id: i64,
     args: &bsv_rs::wallet::CreateActionArgs,
+    scripts: &mut KeptScripts,
 ) -> Result<Vec<ExtendedInput>> {
     use bsv_rs::transaction::Beef;
 
@@ -56,7 +57,8 @@ pub(super) async fn validate_and_extend_inputs(
                 .await?;
 
             let (satoshis, locking_script, output) = if let Some(ref row) = output_row {
-                let (out, script) = apply_stored_input_script(conn, row, i, &txid, vout).await?;
+                let (out, script) =
+                    apply_stored_input_script(conn, row, i, &txid, vout, scripts).await?;
                 (out.satoshis as u64, script, Some(out))
             } else if let Some(ref beef) = input_beef {
                 // Output not in storage - look it up in the input_beef
@@ -140,6 +142,7 @@ async fn apply_stored_input_script(
     vin: usize,
     txid: &str,
     vout: u32,
+    scripts: &mut KeptScripts,
 ) -> Result<(TableOutput, Vec<u8>)> {
     if row.get::<bool, _>("change") {
         return Err(Error::ValidationError(format!(
@@ -149,10 +152,7 @@ async fn apply_stored_input_script(
     }
     let script = match row.get("locking_script") {
         Some(script) => Some(script),
-        None => match KeptScripts::default()
-            .read_back(conn, row.get("output_id"))
-            .await?
-        {
+        None => match scripts.read_back(conn, row.get("output_id")).await? {
             KeptScript::Whole(script) => Some(script),
             KeptScript::NotSigned | KeptScript::NotHeld(_) => None,
         },

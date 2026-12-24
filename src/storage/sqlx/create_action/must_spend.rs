@@ -7,6 +7,7 @@
 
 use super::allocation::{coin_script, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::kept_script::KeptScripts;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::Row;
@@ -41,6 +42,7 @@ pub(super) async fn allocate_named_change_input(
     pick: &mut ChangePick<'_>,
     index: usize,
     output_id: i64,
+    scripts: &mut KeptScripts,
 ) -> Result<AllocatedChangeInput> {
     let named = NamedCoin {
         index,
@@ -49,7 +51,7 @@ pub(super) async fn allocate_named_change_input(
         basket_id,
         allow_received: pick.allows_received(),
     };
-    let input = named.read(conn).await?;
+    let input = named.read(conn, scripts).await?;
     if let ChangePick::DryRun { reserved, .. } = pick {
         // Another call of this process holds it: transient, as the pick's
         // own coins held by calls in flight.
@@ -108,7 +110,11 @@ impl NamedCoin {
     /// received coin whose transaction is not `completed` when the action
     /// does not name the rule, or one whose transaction is neither
     /// `completed` nor `unproven` (the pick's own set).
-    async fn read(&self, conn: &mut SqliteConnection) -> Result<AllocatedChangeInput> {
+    async fn read(
+        &self,
+        conn: &mut SqliteConnection,
+        scripts: &mut KeptScripts,
+    ) -> Result<AllocatedChangeInput> {
         let row = sqlx::query(sqlx::AssertSqlSafe(Self::sql()))
             .bind(self.basket_id)
             .bind(self.output_id)
@@ -155,7 +161,7 @@ impl NamedCoin {
             satoshis: satoshis.cast_unsigned(),
             txid,
             vout,
-            locking_script: coin_script(conn, self.output_id, locking_script).await?,
+            locking_script: coin_script(conn, self.output_id, locking_script, scripts).await?,
             derivation_prefix: row.get("derivation_prefix"),
             derivation_suffix: row.get("derivation_suffix"),
             sender_identity_key: row.get("sender_identity_key"),

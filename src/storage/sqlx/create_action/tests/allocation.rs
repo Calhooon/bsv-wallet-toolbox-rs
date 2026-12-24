@@ -533,6 +533,7 @@ mod sync_received {
                     must_spend: &[],
                     allow_received,
                 },
+                &mut KeptScripts::default(),
             )
             .await
             .unwrap();
