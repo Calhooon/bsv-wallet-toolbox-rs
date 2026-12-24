@@ -52,6 +52,19 @@ pub(crate) async fn record_root_checked_on(
     Ok(())
 }
 
+/// [`record_root_checked_on`] of a proof the store held unchecked: a row
+/// `completed` on it before (a sync brings one) shows its parents from here
+/// on (`contested_change`).
+pub(crate) async fn confirm_held_root_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    height: u32,
+    merkle_root: &str,
+) -> Result<()> {
+    record_root_checked_on(conn, txid, height, merkle_root).await?;
+    super::contested_change::record_standing_on(conn, txid, chrono::Utc::now()).await
+}
+
 /// Was `merkle_root` at `height` for `txid` confirmed by a ChainTracker?
 pub(crate) async fn root_checked_on(
     conn: &mut SqliteConnection,
@@ -206,8 +219,9 @@ async fn write_verdict(
             let Some(writer) = writer else {
                 return Ok(ReadCheck::Confirmed);
             };
-            let mut w = super::storage_sqlx::acquire_writer(writer).await?;
-            record_root_checked_on(&mut w, txid, height, root).await?;
+            let mut wtx = super::storage_sqlx::begin_immediate(writer).await?;
+            confirm_held_root_on(&mut wtx, txid, height, root).await?;
+            super::storage_sqlx::commit(wtx).await?;
             tracing::info!(
                 txid = %txid,
                 height = height,

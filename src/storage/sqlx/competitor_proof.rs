@@ -577,7 +577,7 @@ async fn standing_refusal_on(
     if let Some(root) = &standing.unrecorded_root {
         // A stored proof the tracker confirmed now: recorded in this write,
         // so the next read is a record's.
-        super::proof_root_checks::record_root_checked_on(conn, &competitor, standing.height, root)
+        super::proof_root_checks::confirm_held_root_on(conn, &competitor, standing.height, root)
             .await?;
     }
     note_take_refused(conn, txid, Some(&competitor), &[], takers, now).await?;
