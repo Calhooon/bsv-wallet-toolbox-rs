@@ -299,12 +299,12 @@ impl Error {
         }
     }
 
-    /// The same refusal read back from its text, a server's answer.
+    /// The same refusal read back from a server's answer that holds its text,
+    /// whatever the server put around it.
     #[cfg(feature = "remote")]
     pub(crate) fn shared_store_from(text: &str) -> Option<Self> {
-        let store = text
-            .strip_prefix(SHARED_STORE)?
-            .strip_suffix(SHARED_STORE_WAY_OUT)?;
+        let (_, refusal) = text.split_once(SHARED_STORE)?;
+        let (store, _) = refusal.split_once(SHARED_STORE_WAY_OUT)?;
         Some(Error::SharedStore {
             store: store.to_string(),
         })

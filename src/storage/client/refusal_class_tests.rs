@@ -415,3 +415,47 @@ async fn review_refuses_a_txid_neither_empty_nor_sixty_four_hex() {
         assert_generic(review_of(bad, json!({})).await, 5, REVIEW_WORDS);
     }
 }
+
+/// The refusal of a store that holds another user, typed as the local door
+/// answers it, in every form a server gives its text.
+#[tokio::test]
+async fn a_shared_store_is_typed_whatever_its_text_is_wrapped_in() {
+    let store = "\"backup\" (22)";
+    let refusal = Error::SharedStore {
+        store: store.to_string(),
+    };
+    let text = refusal.to_string();
+    let forms = [
+        // The reference's wire error object, by the names it may carry.
+        json!({"isError": true, "name": "WERR_INVALID_OPERATION", "message": text}),
+        json!({"isError": true, "name": "WERR_INTERNAL", "message": text}),
+        json!({"isError": true, "name": "WERR_INVALID_PARAMETER", "message": text, "parameter": "x"}),
+        // The plain JSON-RPC error.
+        json!({"code": -32000, "message": text}),
+        // A prefix.
+        json!({"code": -32000, "message": format!("Storage error: {text}")}),
+        json!({"isError": true, "name": "WERR_INTERNAL", "message": format!("Internal error: {text}")}),
+        // Other words on both sides.
+        json!({"code": -32603, "message": format!("the store said: {text}; ask its operator")}),
+        json!({"isError": true, "name": "WERR_INVALID_OPERATION", "message": format!("findOrInsertUser failed ({text}).")}),
+    ];
+    for form in forms {
+        let words = form.to_string();
+        match refused_with(form).await {
+            Error::SharedStore { store: named } => assert_eq!(named, store, "{words}"),
+            other => panic!("{words}: expected the typed refusal, got {other:?}"),
+        }
+    }
+}
+
+/// Words that only resemble the refusal stay what the server's error is.
+#[tokio::test]
+async fn words_like_a_shared_store_are_not_typed() {
+    for message in [
+        "Shared store: down for repair",
+        "the store holds another user, so this wallet cannot sync into it",
+    ] {
+        let err = refused_with(json!({"code": -32000, "message": message})).await;
+        assert_generic(err, -32000, message);
+    }
+}
