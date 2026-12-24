@@ -91,10 +91,8 @@ writes a name twice: that name keeps the later bytes even when another name
 already holds them (`tsc_proof`'s three `get_merkle_path` names hold one body
 this way; one name for `bhs`, whose header scenes all answer the same header;
 #724).
-`fuzz/seed_corpus_test.py` holds the held set's cases on a scratch corpus
-(`python3 -m unittest fuzz/seed_corpus_test.py`); a person who changes the
-seeder runs it, and `python3 fuzz/seed_corpus.py --report-stale` with
-`git status --porcelain` over `fuzz/corpus` printing nothing. The stale
+A person who changes the seeder runs `python3 fuzz/seed_corpus.py --report-stale`,
+with `git status --porcelain` over `fuzz/corpus` printing nothing. The stale
 report (#743) prints each named seed on disk the run no longer writes as
 `stale: <path>` and exits 1: a removed or renamed fixture leaves its
 seed behind, and the seeder deletes nothing. A file named by 40 lowercase hex
