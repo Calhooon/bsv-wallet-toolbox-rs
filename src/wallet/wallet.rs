@@ -61,6 +61,10 @@ mod rng_tests;
 mod named_input_tests;
 
 #[cfg(all(test, feature = "sqlite"))]
+#[path = "long_script_tests.rs"]
+mod long_script_tests;
+
+#[cfg(all(test, feature = "sqlite"))]
 #[path = "own_word_tests.rs"]
 mod own_word_tests;
 
