@@ -67,7 +67,8 @@ pub(in crate::storage::sqlx) async fn request_of_signed(
 /// gain this row's, it holds the signed bytes, which are the txid's own (a
 /// sync may have left it none), and its word, input BEEF and clock stay while
 /// another row of the txid needs them ([`request_need_on`]), or once a
-/// broadcaster took it; an input BEEF that does not read gives way to this one.
+/// broadcaster took it; an input BEEF that does not carry the transaction's
+/// ancestry ([`carries_ancestry`]) gives way to this one.
 /// A word that asks nothing (`nosend`, or an ended one) gives way to a send,
 /// and to a `noSend` only beside rows that are kept from sending too: beside
 /// one that needs it asked it is sent.
@@ -114,11 +115,14 @@ async fn unite_with_request(
                 .bind(id)
                 .fetch_one(&mut *conn)
                 .await?;
-        let standing = standing.filter(|beef| Beef::from_binary(beef).is_ok());
+        let kept = match &standing {
+            Some(standing) if carries_ancestry(standing, raw_tx) => Some(&standing[..]),
+            _ => input_beef.or(standing.as_deref()),
+        };
         sqlx::query(
             "UPDATE proven_tx_reqs SET notify = ?, raw_tx = ?, input_beef = ? WHERE proven_tx_req_id = ?",
         )
-        .bind(&notify).bind(raw_tx).bind(standing.as_deref().or(input_beef)).bind(id)
+        .bind(&notify).bind(raw_tx).bind(kept).bind(id)
         .execute(&mut *conn).await?;
     } else {
         sqlx::query(
@@ -128,6 +132,16 @@ async fn unite_with_request(
         .execute(&mut *conn).await?;
     }
     Ok(())
+}
+
+/// Does `beef` carry every ancestor of `raw_tx`, whole, down to proofs? One
+/// that reads but is empty, of another transaction or short of an ancestor
+/// does not: a post built on it is refused.
+fn carries_ancestry(beef: &[u8], raw_tx: &[u8]) -> bool {
+    let Ok(mut beef) = Beef::from_binary(beef) else {
+        return false;
+    };
+    beef.merge_raw_tx(raw_tx.to_vec(), None).is_ok() && beef.verify_valid(false).valid
 }
 
 /// The send of each txid of a processed action's set, in call order: its
