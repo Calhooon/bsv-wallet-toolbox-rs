@@ -473,17 +473,100 @@ fn a_create_request_without_a_field_the_reference_always_sends_is_refused_by_its
     assert_eq!(names, 13 + 8 + 2 + 1);
 }
 
+/// Each of the six flags sent wrong, for each kind of action, is refused by its
+/// name. The scenes are what a client sends, `(scene, change to the recorded
+/// request)`, each with the flags true in it.
 #[test]
-fn a_flag_that_contradicts_its_option_is_refused() {
-    for (flag, option) in [
-        ("isNoSend", "noSend"),
-        ("isDelayed", "acceptDelayedBroadcast"),
-        ("isSendWith", "sendWith"),
-    ] {
-        let refusal = create_refusal(|request| request[flag] = json!(false));
-        let text = format!("The {flag} parameter must be what options.{option} says");
-        assert_eq!(refusal, text);
+fn a_flag_that_contradicts_the_arguments_is_refused_by_its_name() {
+    const FLAGS: [(&str, &str); 6] = [
+        ("isNoSend", "options.noSend says"),
+        ("isDelayed", "options.acceptDelayedBroadcast says"),
+        ("isSendWith", "options.sendWith says"),
+        ("isNewTx", "inputs, outputs and options.sendWith say"),
+        ("isRemixChange", "inputs, outputs and options.sendWith say"),
+        (
+            "isSignAction",
+            "options.signAndProcess and the inputs' unlocking scripts say",
+        ),
+    ];
+    let unsigned = {
+        let mut input = create_request()["inputs"][0].take();
+        input.as_object_mut().unwrap().remove("unlockingScript");
+        input
+    };
+    let signed = create_request()["inputs"][0].take();
+    let scenes: [(&str, Value, &[&str]); 7] = [
+        ("all signed", json!({}), &["isNewTx"]),
+        ("outputs alone", json!({"inputs": []}), &["isNewTx"]),
+        (
+            "a remix",
+            json!({"inputs": [], "outputs": []}),
+            &["isNewTx", "isRemixChange"],
+        ),
+        (
+            "sendWith alone",
+            json!({"inputs": [], "outputs": [], "options": {"sendWith": ["cd".repeat(32)]}}),
+            &["isSendWith"],
+        ),
+        (
+            "signed later",
+            json!({"options": {"signAndProcess": false}}),
+            &["isNewTx", "isSignAction"],
+        ),
+        (
+            "one input unsigned",
+            json!({"inputs": [signed, unsigned]}),
+            &["isNewTx", "isSignAction"],
+        ),
+        (
+            "not sent, at once",
+            json!({"options": {"noSend": true, "acceptDelayedBroadcast": false}}),
+            &["isNewTx", "isNoSend"],
+        ),
+    ];
+    for (scene, change, raised) in scenes {
+        let mut honest = create_request();
+        honest["options"]["sendWith"] = json!([]);
+        honest["options"]["noSend"] = json!(false);
+        for (field, value) in change.as_object().unwrap() {
+            match value.as_object() {
+                Some(options) => options
+                    .iter()
+                    .for_each(|(name, value)| honest["options"][name] = value.clone()),
+                None => honest[field] = value.clone(),
+            }
+        }
+        for (flag, _) in FLAGS {
+            honest[flag] = json!(raised.contains(&flag));
+        }
+        honest["isDelayed"] = honest["options"]["acceptDelayedBroadcast"].clone();
+        super::read_create_action_args(honest.clone()).unwrap_or_else(|e| panic!("{scene}: {e}"));
+        for (flag, by) in FLAGS {
+            let mut wrong = honest.clone();
+            wrong[flag] = json!(honest[flag] == false);
+            match super::read_create_action_args(wrong) {
+                Err(Error::ValidationError(text)) => {
+                    assert_eq!(text, format!("The {flag} parameter must be what {by}"));
+                }
+                other => panic!("{scene}, {flag} sent wrong: {other:?}"),
+            }
+        }
     }
+}
+
+/// Inputs that carry lengths and no script: a client that keeps its scripts
+/// sends them so as one that signs later does. Either `isSignAction` is read,
+/// and what the store is handed does not depend on it.
+#[test]
+fn a_sign_flag_the_arguments_do_not_tell_changes_nothing_the_store_is_handed() {
+    let read = [false, true].map(|signs_later| {
+        let mut request = create_request();
+        let input = request["inputs"][0].as_object_mut().unwrap();
+        input.remove("unlockingScript");
+        request["isSignAction"] = json!(signs_later);
+        serde_json::to_value(super::read_create_action_args(request).unwrap()).unwrap()
+    });
+    assert_eq!(read[0], read[1]);
 }
 
 #[test]

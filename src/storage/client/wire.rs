@@ -348,23 +348,51 @@ const fn field(name: &'static str, kind: (Is, &'static str)) -> (&'static str, I
     (name, kind.0, kind.1)
 }
 
-/// Each flag that repeats an option says what the option says: the
-/// reference's server acts on the flag, a store of this crate on the option.
-fn require_flags_of_options(args: &Value, options: &Value) -> Result<()> {
-    let sends_with = options["sendWith"]
-        .as_array()
-        .is_some_and(|s| !s.is_empty());
-    for (flag, option, says) in [
-        ("isNoSend", "noSend", options["noSend"] == true),
+/// Each flag says what the arguments say. None is handed on: a store of this
+/// crate acts on the arguments alone.
+///
+/// `isSignAction` cannot be told where a new action signs at once and no input
+/// carries an unlocking script: a client may keep the scripts it holds and send
+/// their lengths alone, so either value is taken there.
+fn require_flags(args: &Value) -> Result<()> {
+    let options = &args["options"];
+    let inputs = args["inputs"].as_array().map_or(&[][..], Vec::as_slice);
+    let has = |list: &Value| list.as_array().is_some_and(|list| !list.is_empty());
+    let sends_with = has(&options["sendWith"]);
+    let builds = !inputs.is_empty() || has(&args["outputs"]);
+    let remixes = !builds && !sends_with;
+    let is_new = builds || remixes;
+    let unlocked = inputs.iter().filter(|i| i["unlockingScript"].is_string());
+    let signs_later = match unlocked.count() {
+        _ if !is_new => Some(false),
+        _ if options["signAndProcess"] == false => Some(true),
+        count if count == inputs.len() => Some(false),
+        0 => None,
+        _ => Some(true),
+    };
+    let lists = "inputs, outputs and options.sendWith say";
+    for (flag, says, by) in [
+        (
+            "isNoSend",
+            Some(options["noSend"] == true),
+            "options.noSend says",
+        ),
         (
             "isDelayed",
-            "acceptDelayedBroadcast",
-            options["acceptDelayedBroadcast"] == true,
+            Some(options["acceptDelayedBroadcast"] == true),
+            "options.acceptDelayedBroadcast says",
         ),
-        ("isSendWith", "sendWith", sends_with),
+        ("isSendWith", Some(sends_with), "options.sendWith says"),
+        ("isNewTx", Some(is_new), lists),
+        ("isRemixChange", Some(remixes), lists),
+        (
+            "isSignAction",
+            signs_later,
+            "options.signAndProcess and the inputs' unlocking scripts say",
+        ),
     ] {
-        if args[flag] != says {
-            return Err(refused(flag, &format!("what options.{option} says")));
+        if says.is_some_and(|says| args[flag] != says) {
+            return Err(refused(flag, &format!("what {by}")));
         }
     }
     Ok(())
@@ -374,7 +402,8 @@ fn require_flags_of_options(args: &Value, options: &Value) -> Result<()> {
 /// over a store of this crate must: in the shape the reference's client sends.
 ///
 /// The shape an earlier client of this crate sends is refused with
-/// [`Error::ValidationError`] naming the field. Reading the request as a
+/// [`Error::ValidationError`] naming the field, and so is a flag (`isNewTx` and
+/// the five beside it) that contradicts the arguments. Reading the request as a
 /// [`CreateActionArgs`] directly tells neither shape from the other.
 pub fn read_create_action_args(args: Value) -> Result<CreateActionArgs> {
     require(
@@ -411,7 +440,6 @@ pub fn read_create_action_args(args: Value) -> Result<CreateActionArgs> {
             field("randomizeOutputs", BOOLEAN),
         ],
     )?;
-    require_flags_of_options(&args, options)?;
     for (i, input) in args["inputs"].as_array().into_iter().flatten().enumerate() {
         require_outpoint(input.get("outpoint"), &format!("inputs[{i}].outpoint"))?;
         let within = format!("inputs[{i}].");
@@ -428,6 +456,7 @@ pub fn read_create_action_args(args: Value) -> Result<CreateActionArgs> {
     for (i, outpoint) in kept.into_iter().flatten().enumerate() {
         require_outpoint(Some(outpoint), &format!("options.noSendChange[{i}]"))?;
     }
+    require_flags(&args)?;
     read("createAction", args)
 }
 
