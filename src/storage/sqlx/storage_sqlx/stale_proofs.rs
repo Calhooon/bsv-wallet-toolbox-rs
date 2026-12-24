@@ -458,8 +458,10 @@ pub(in crate::storage::sqlx) async fn end_request_beside_on(
     Ok(need == RequestNeed::Nothing)
 }
 
+/// A request kept from sending made no attempt.
 const ENDED: &str =
-    "UPDATE proven_tx_reqs SET status = ?1, attempts = attempts + 1, updated_at = ?2 \
+    "UPDATE proven_tx_reqs SET status = ?1, attempts = attempts + (status <> 'nosend'), \
+     updated_at = ?2 \
      WHERE txid = ?3 AND status <> 'completed'";
 
 /// Does a request reading `word` take the unfail task's word beside a

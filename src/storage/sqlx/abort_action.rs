@@ -41,7 +41,7 @@ use sqlx::Row;
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
 use super::held_receipts::{checked_proof_condition, has_checked_proof_on};
-use super::storage_sqlx::{end_request_beside_on, request_need_on, Beside, EndedOn, RequestNeed};
+use super::storage_sqlx::{end_request_beside_on, EndedOn};
 use super::StorageSqlx;
 
 // =============================================================================
@@ -177,22 +177,21 @@ async fn abort_pending(
         .await?;
     }
 
-    // A `noSend` transaction's request ends with its row, in this write, as
-    // a broadcast abort's does: `invalid`, so no reader of the request alone
-    // takes it for a transaction still to send. Left as it is while another
-    // row of the txid needs it.
+    // Its request ends with it, in this write, as a broadcast abort's does:
+    // whatever word it read (`unsent` beside an `unprocessed` row is a
+    // delayed broadcast a sync brought from a reference wallet), no pass of
+    // the monitor sends the transaction once this call has answered. Another
+    // row of the txid that needs it sent, or kept, is served.
     if let Some(txid) = tx.txid.as_deref().filter(|t| !t.is_empty()) {
-        let beside = Beside::Row(tx.transaction_id);
-        if request_need_on(&mut db_tx, txid, beside).await? == RequestNeed::Nothing {
-            sqlx::query(
-                "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
-                 WHERE txid = ? AND status = 'nosend'",
-            )
-            .bind(Utc::now())
-            .bind(txid)
-            .execute(&mut *db_tx)
-            .await?;
-        }
+        end_request_beside_on(
+            &mut db_tx,
+            txid,
+            tx.transaction_id,
+            "invalid",
+            EndedOn::TheUsersWord,
+            Utc::now(),
+        )
+        .await?;
     }
 
     // Commit the transaction to make all changes durable.

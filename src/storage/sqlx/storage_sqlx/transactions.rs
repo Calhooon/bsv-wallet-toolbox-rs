@@ -484,6 +484,11 @@ impl StorageSqlx {
         );
 
         // Query transactions older than cutoff in standard abortable statuses.
+        // A signed one whose request the send task still sends is not
+        // abandoned: it waits to be posted, and ending it would give up a
+        // payment its user made (the reference leaves its signed pending
+        // rows too, `isSignedPending`, ts-stack@7adb87465
+        // storage/methods/pendingSubmission.ts).
         let rows: Vec<(i64, i64, String)> = sqlx::query_as(
             r#"
             SELECT transaction_id, user_id, reference
@@ -491,6 +496,10 @@ impl StorageSqlx {
             WHERE status IN ('unsigned', 'unprocessed')
               AND is_outgoing = 1
               AND created_at < ?
+              AND NOT EXISTS (
+                SELECT 1 FROM proven_tx_reqs r
+                WHERE r.txid = transactions.txid AND r.status IN ('unsent', 'sending')
+              )
             "#,
         )
         .bind(cutoff)
