@@ -8,8 +8,10 @@ use super::{
 const KNOWN_USERS_LIMIT: usize = 10_000;
 
 /// The one statement that makes a user, `?1` its identity key: no row where
-/// another user has synced with this store, which takes no chunk once it
-/// holds two. What says so is the sync state a chunk leaves in its own write
+/// this store holds one user, another, who has synced with it, since it takes
+/// no chunk once it holds two. A store of several takes none already, so one
+/// more user there ends nobody's syncs. What says that a user has synced is
+/// the sync state a chunk leaves in its own write
 /// (`sync::process_sync_chunk_internal`): its map, never `{}` again, or, of a
 /// version that stored no map, the name `sync` that chunk door gave it. A
 /// state asked for with no chunk (`find_or_insert_sync_state`) has neither,
@@ -18,7 +20,8 @@ const INSERT_USER: &str =
     "INSERT INTO users (identity_key, active_storage, created_at, updated_at) \
      SELECT ?1, ?2, ?3, ?3 WHERE NOT EXISTS \
        (SELECT 1 FROM sync_states s JOIN users u ON u.user_id = s.user_id \
-        WHERE u.identity_key <> ?1 AND (s.sync_map <> '{}' OR s.storage_name = 'sync'))";
+        WHERE u.identity_key <> ?1 AND (s.sync_map <> '{}' OR s.storage_name = 'sync') \
+          AND NOT EXISTS (SELECT 1 FROM users o WHERE o.user_id <> u.user_id))";
 
 /// The `users` row as the entity.
 fn user_of(row: &sqlx::sqlite::SqliteRow) -> TableUser {
@@ -68,8 +71,8 @@ impl StorageSqlx {
         Ok(row.as_ref().map(user_of))
     }
 
-    /// Insert a new user; `Error::SharedStore` in a store another has synced
-    /// with.
+    /// Insert a new user; `Error::SharedStore` in a store whose one user has
+    /// synced with it.
     pub async fn insert_user(&self, identity_key: &str, active_storage: &str) -> Result<TableUser> {
         let now = Utc::now();
 
@@ -157,7 +160,8 @@ impl StorageSqlx {
     }
 
     /// The user's row, made if absent; `Error::SharedStore`, nothing written,
-    /// where that would be a second user of a store another has synced with.
+    /// where that would be the second user of a store its one user has synced
+    /// with.
     pub(super) async fn find_or_insert_user_impl(
         &self,
         identity_key: &str,
@@ -194,7 +198,7 @@ impl StorageSqlx {
         .bind(identity_key)
         .fetch_optional(&mut *tx)
         .await?;
-        // Neither held nor made: another user has synced with this store.
+        // Neither held nor made: this store's one user has synced with it.
         let Some(user) = row.as_ref().map(user_of) else {
             return Err(Error::shared_store(&self.get_settings()));
         };

@@ -63,7 +63,7 @@ Write operations (extends `WalletStorageReader`):
 | `make_available()` | Initialize storage, return settings |
 | `migrate()` | Run database migrations |
 | `destroy()` | Delete all storage data |
-| `find_or_insert_user()` | Get or create user by identity key; a new one is refused `SharedStore` once another user has synced with the store |
+| `find_or_insert_user()` | Get or create user by identity key; a new one is refused `SharedStore` where the store holds exactly one user and that user has synced with it |
 | `abort_action()` | Cancel an in-progress action |
 | `create_action()` | Create a new transaction action |
 | `process_action()` | Process action after signing |

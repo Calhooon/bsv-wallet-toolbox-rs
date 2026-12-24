@@ -238,8 +238,8 @@ pub enum Error {
 
     /// A store that holds another user than the one it is asked to serve: a
     /// chunk refused whole by a store of more than one user, or a new user by
-    /// a store another has synced with. Nothing is written. A store of
-    /// several users is an active store only; a wallet leaves it by a sync
+    /// a store whose one user has synced with it. Nothing is written. A store
+    /// of several users is an active store only; a wallet leaves it by a sync
     /// out of it, and then uses the copy alone. A `StorageClient` answers it
     /// for a server whose refusal holds this text. The Display
     /// begins exactly `Shared store: `; at the boundary it is

@@ -347,8 +347,9 @@ async fn drain_chunks(
     }
     // A chunk never creates its user on the writer: the manager makes the
     // writer's user before any chunk, as the reference's
-    // loadSyncRequest does with findOrInsertUser. A store another wallet
-    // syncs with refuses it there (`Error::SharedStore`).
+    // loadSyncRequest does with findOrInsertUser. A store whose one
+    // user is another wallet that has synced with it refuses it there
+    // (`Error::SharedStore`).
     writer.find_or_insert_user(identity_key).await?;
 
     let mut offsets: Vec<SyncOffset> = ENTITY_NAMES
@@ -632,9 +633,9 @@ impl WalletStorageManager {
     ///
     /// # Returns
     ///
-    /// The settings from the active storage. A store that another wallet
-    /// syncs with refuses this one (`Error::SharedStore`, naming it, nothing
-    /// written there), and the call answers so.
+    /// The settings from the active storage. A store whose one user
+    /// is another wallet that has synced with it refuses this one
+    /// (`Error::SharedStore`, naming it, nothing written there), and the call answers so.
     pub async fn make_available(&self) -> Result<TableSettings> {
         if let Some(settings) = self.opened_settings().await {
             return Ok(settings);
@@ -1086,8 +1087,8 @@ impl WalletStorageManager {
     /// When every row names the store added, `set_active` to it moves there.
     /// A call dropped or failed part way leaves the store out, or listed and
     /// not open: the next `make_available`, or `set_active` to it, opens it.
-    /// One that another wallet syncs with is left so by its own refusal,
-    /// `Error::SharedStore`, nothing written there.
+    /// One whose one user is another wallet that has synced with it is left so
+    /// by its own refusal, `Error::SharedStore`, nothing written there.
     ///
     /// Stores are told apart by the object: an add of one already listed
     /// lists nothing, finishes what an earlier add left (opens it, gives it

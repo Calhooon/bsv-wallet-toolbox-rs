@@ -1,8 +1,8 @@
 //! A store that holds more than one user takes no sync chunk: the chunk is
 //! refused whole, `Error::SharedStore`, and nothing is written. A store of
 //! one user syncs. What a shared store sends stays its reader's own. A store
-//! a wallet has synced with takes no second user, whoever asks, and a shared
-//! store is left by a sync out of it.
+//! whose one user has synced with it takes no second, whoever asks; one of
+//! several users takes more, and is left by a sync out of it.
 #![cfg(all(feature = "sqlite", feature = "remote"))]
 
 #[path = "common/two_users.rs"]
@@ -405,6 +405,16 @@ async fn a_store_a_wallet_syncs_with_takes_no_second_user() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Writes `who`'s sync state as a chunk of some version left it.
+async fn state_left(s: &StorageSqlx, who: &str, name: &str, map: &str) {
+    let user = s.find_user(who).await.unwrap().unwrap().user_id;
+    let state = "INSERT INTO sync_states (user_id, storage_identity_key, storage_name, status, init, ref_num, sync_map, created_at, updated_at) \
+         VALUES (?, ?, ?, 'unknown', 0, 'r', ?, datetime('now'), datetime('now'))";
+    let state = ::sqlx::query(state).bind(user).bind(SRC);
+    let state = state.bind(name).bind(map);
+    state.execute(s.writer()).await.unwrap();
+}
+
 /// What says that a user has synced with the store: the sync state a chunk
 /// leaves, this version's with its map, an earlier version's under the name
 /// `sync` with none. A state a caller asks for with no chunk after it does
@@ -430,10 +440,7 @@ async fn a_chunk_taken_closes_the_store_to_a_new_user() {
             taken.unwrap();
         }
         if left.starts_with("an earlier") {
-            let state = "INSERT INTO sync_states (user_id, storage_identity_key, storage_name, status, init, ref_num, sync_map, created_at, updated_at) \
-                 VALUES (?, ?, 'sync', 'unknown', 0, 'r', '{}', datetime('now'), datetime('now'))";
-            let state = ::sqlx::query(state).bind(bob).bind(SRC);
-            state.execute(s.writer()).await.unwrap();
+            state_left(&s, BOB, "sync", "{}").await;
         }
         let before = dump(&s).await;
         let join = s.find_or_insert_user(ALICE).await;
@@ -445,6 +452,43 @@ async fn a_chunk_taken_closes_the_store_to_a_new_user() {
         // A user the store holds is answered as before.
         assert!(!s.find_or_insert_user(BOB).await.unwrap().1, "{left}");
     }
+}
+
+/// A store that already holds several users takes one more, on both roads,
+/// though one of them, first or last in, has synced with it: it takes no
+/// chunk whoever joins. The store of that one user alone refuses.
+#[tokio::test]
+async fn a_store_of_several_users_takes_one_more() {
+    let (carol, dave) = (key("dd"), key("ee"));
+    let mut wrong = Vec::new();
+    for road in ["store", "client"] {
+        for (name, map) in [("sync", "{}"), ("a store's name", "{\"a\":1}")] {
+            for held in [&[BOB][..], &[BOB, &carol], &[BOB, &carol, &dave]] {
+                for synced in [held[0], held[held.len() - 1]] {
+                    let s = of_users(held).await;
+                    state_left(&s, synced, name, map).await;
+                    let (target, _server) = over(road, &s).await;
+                    let join = target.find_or_insert_user(ALICE).await;
+                    let insert = s.insert_user(THIRD_USER, DST).await;
+                    let alone = held.len() == 1;
+                    let as_ruled = if alone {
+                        refuses(&join, DST) && refuses(&insert, DST)
+                    } else {
+                        matches!(&join, Ok((_, true))) && insert.is_ok()
+                    };
+                    if !as_ruled {
+                        let users = held.len();
+                        wrong.push(format!("{road} {name} {users}: {join:?} {insert:?}"));
+                    }
+                    if !alone {
+                        let taken = s.process_sync_chunk(args_for(synced), chunk(synced)).await;
+                        assert!(refuses(&taken, DST), "{road} {name}: {taken:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A manager makes its user in a store no wallet has synced with, on both

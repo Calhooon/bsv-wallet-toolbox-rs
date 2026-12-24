@@ -631,9 +631,10 @@ pub trait WalletStorageWriter: WalletStorageReader {
     /// Destroy the storage (delete all data).
     async fn destroy(&self) -> Result<()>;
 
-    /// Find or create a user by identity key. A store another user has synced
-    /// with makes no new one: `Error::SharedStore`, nothing written. It would
-    /// take no chunk of that user's again.
+    /// Find or create a user by identity key. A store whose one user has
+    /// synced with it makes no second: `Error::SharedStore`, nothing written.
+    /// It would take no chunk of that user's again. A store that already
+    /// holds several takes the new one.
     async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)>;
 
     /// Abort an in-progress action.
