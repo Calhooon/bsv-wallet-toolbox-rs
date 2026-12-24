@@ -140,6 +140,11 @@ name = "door"
 harness = false
 required-features = ["bench-support"]
 
+[[bench]]
+name = "bundle_memory"
+harness = false
+required-features = ["sqlite", "remote"]
+
 [[example]]
 name = "basic_wallet"
 path = "examples/basic_wallet.rs"
