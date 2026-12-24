@@ -163,8 +163,14 @@ pub(crate) async fn abort_on(
     }
 
     // Step 2: Validate the transaction can be aborted
-    let kind = validate_transaction_for_abort(&tx, reference)?;
-    if let Some(txid) = tx.txid.as_deref() {
+    let word = (tx.txid.as_deref(), tx.status.as_str());
+    let unposted = several::is_not_yet_posted_on(storage, &mut db_tx, user_id, word).await?;
+    let kind = if unposted {
+        AbortKind::Broadcast
+    } else {
+        validate_transaction_for_abort(&tx, reference)?
+    };
+    if let Some(txid) = tx.txid.as_deref().filter(|_| !unposted) {
         // The shared guard's text and class (`InvalidOperation`), its
         // stored acceptance typed for the host (bsv-rs #439).
         let word = if several::holds_several_users_on(&mut db_tx).await? {

@@ -211,6 +211,9 @@ pub(in crate::storage::sqlx) async fn queue_sends(
                     .execute(&mut *tx)
                     .await?;
             }
+            if is_own && already_sent && !args.is_delayed {
+                storage.own_posts.await_for(user_id, txid);
+            }
             if !args.is_delayed && (is_own || !already_sent) {
                 let own = if is_own {
                     (own_beef, trimmed)

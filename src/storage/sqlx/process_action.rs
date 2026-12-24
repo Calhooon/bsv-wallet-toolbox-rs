@@ -1539,6 +1539,7 @@ pub(crate) async fn update_transaction_status_after_post_words(
     outcome: &BroadcastOutcome,
     words: &[PostBeefResult],
 ) -> Result<()> {
+    storage.own_posts.heard(user_id, txid);
     refuse_unheld(storage, user_id, txid).await?;
     // A take is lifted only on an entry naming `txid` with an accepting
     // word: with the per-instance words in hand, a success none of whose
