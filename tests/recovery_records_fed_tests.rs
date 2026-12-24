@@ -1017,6 +1017,40 @@ async fn a_signing_whose_request_stood_with_no_bytes() {
     assert_eq!(failing(cases).await, [""; 0]);
 }
 
+/// The request of the action stood before its signing with an input BEEF that
+/// is empty or does not read: `returnTXIDOnly`, which posts by the request's
+/// copy, posts the action all the same, and the request holds the action's.
+#[tokio::test]
+async fn a_signing_whose_request_stood_with_no_ancestry() {
+    let txid = fixed_txid().await;
+    let mut cases = Vec::new();
+    for word in ["unmined", "callback", "unsent", "nosend", "invalid"] {
+        for beef in ["", "010203"] {
+            let txid = txid.clone();
+            let case = async move {
+                let s = scene().await;
+                let sql = format!(
+                    "INSERT INTO proven_tx_reqs (txid, status, raw_tx, input_beef) \
+                     VALUES (?, '{word}', x'', x'{beef}')"
+                );
+                s.run(sql, &txid).await;
+                let ask = Ask {
+                    txid_only: true,
+                    ..Ask::default()
+                };
+                assert_eq!(s.create_fixed(&ask).await, txid);
+                assert!(s.settled(1).await.contains(&txid));
+                let sql = "SELECT input_beef FROM proven_tx_reqs WHERE txid = ?";
+                let held = sqlx::query_scalar(sql).bind(&txid);
+                let held: Vec<u8> = held.fetch_one(s.store.pool()).await.unwrap();
+                assert!(Beef::from_binary(&held).is_ok(), "the request's ancestry");
+            };
+            cases.push((format!("{word}, x'{beef}'"), case));
+        }
+    }
+    assert_eq!(failing(cases).await, [""; 0]);
+}
+
 /// A payment queued with an action goes with the monitor's send: a second
 /// action of the same txid, posted at once, that names it again does not carry
 /// it, whatever became of the first action's request. One that second action is

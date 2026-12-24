@@ -28,7 +28,9 @@ use sqlx::{Row, SqliteConnection};
 
 use super::competitor_proof::waits_for_another_on;
 use super::recovery_records;
-use super::storage_sqlx::{is_past_the_post, request_need_on, Beside, RequestNeed};
+use super::storage_sqlx::{
+    holds_another_user_on, is_past_the_post, request_need_on, Beside, RequestNeed,
+};
 use super::StorageSqlx;
 use crate::services::traits::TX_STATUS_ORPHAN;
 use crate::services::PostBeefResult;
@@ -345,14 +347,15 @@ async fn update_change_output_with_locking_script(
 /// another row of the txid needs them ([`request_need_on`]), or once a broadcaster took it.
 /// A word that asks nothing (`nosend`, or an ended one) gives way to a send,
 /// and to a `noSend` only beside rows that are kept from sending too: beside
-/// one that needs it asked it is sent.
+/// one that needs it asked it is sent. In a store of one user nobody shares
+/// it, and it is written anew.
 async fn create_or_update_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
     raw_tx: &[u8],
     input_beef: Option<&[u8]>,
     status: &str,
-    transaction_id: i64,
+    (user_id, transaction_id): (i64, i64),
 ) -> Result<()> {
     let now = Utc::now();
     let existing: Option<(i64, String, String)> = sqlx::query_as(
@@ -370,13 +373,19 @@ async fn create_or_update_proven_tx_req(
         .execute(&mut *conn).await?;
         return Ok(());
     };
-    let notify = notify_with(&notify, transaction_id);
+    let shared = holds_another_user_on(&mut *conn, user_id).await?;
+    let notify = notify_with(if shared { &notify } else { "{}" }, transaction_id);
     let asks_nothing = matches!(
         word.as_str(),
         "nosend" | "invalid" | "doubleSpend" | "failed"
     );
-    let need = request_need_on(&mut *conn, txid, Beside::Row(transaction_id)).await?;
-    let stands = is_past_the_post(&word) || (need != RequestNeed::Nothing && !asks_nothing);
+    let need = if shared {
+        request_need_on(&mut *conn, txid, Beside::Row(transaction_id)).await?
+    } else {
+        RequestNeed::Nothing
+    };
+    let stands =
+        (shared && is_past_the_post(&word)) || (need != RequestNeed::Nothing && !asks_nothing);
     let status = match need {
         RequestNeed::Asked if status == proven_tx_req_status::NOSEND => {
             proven_tx_req_status::UNSENT
@@ -1338,7 +1347,7 @@ pub(super) async fn process_action_writes(
             raw_tx,
             found_tx.input_beef.as_deref(),
             req_status,
-            found_tx.transaction_id,
+            (user_id, found_tx.transaction_id),
         )
         .await?;
         own_beef = found_tx.input_beef;
