@@ -63,7 +63,7 @@ Write operations (extends `WalletStorageReader`):
 | `make_available()` | Initialize storage, return settings |
 | `migrate()` | Run database migrations |
 | `destroy()` | Delete all storage data |
-| `find_or_insert_user()` | Get or create user by identity key |
+| `find_or_insert_user()` | Get or create user by identity key; a new one is refused `SharedStore` once another user has synced with the store |
 | `abort_action()` | Cancel an in-progress action |
 | `create_action()` | Create a new transaction action |
 | `process_action()` | Process action after signing |
@@ -85,7 +85,6 @@ Synchronization operations (extends `WalletStorageWriter`):
 
 | Method | Description |
 |--------|-------------|
-| `find_or_insert_sole_user()` | Get the user's row, made only in a store no other user is in (`SharedStore` otherwise); the default asks a server by its chunk calls, `StorageSqlx` in one write |
 | `find_or_insert_sync_state()` | Get or create sync state record |
 | `set_active()` | Set active storage for a user |
 | `get_sync_chunk()` | Get data chunk for sync |
