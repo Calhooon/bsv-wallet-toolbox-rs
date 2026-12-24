@@ -4,7 +4,7 @@ Current state, as of 2026-12-23. This page is one screen: it is replaced, never 
 
 ## The lines
 
-- `beta` is the line under work. It is `0.14.0-beta.10` plus what has landed since, on `bsv-rs` `"0.10"` and sqlx 0.9.1 from crates.io, and it becomes `main` at the cut of 0.14.0. Of the milestone's pieces, the move to `bsv-rs` 0.10 (#905), the move to sqlx 0.9.1 (#821) and the cut of what a change waits on (#904) are on it; the 64-byte rule (#911) and then the take per transaction (#912) come next.
+- `beta` is the line under work. It is `0.14.0-beta.10` plus what has landed since, on `bsv-rs` `"0.11"` and sqlx 0.9.1 from crates.io, and it becomes `main` at the cut of 0.14.0. Of the milestone's pieces, the moves to `bsv-rs` 0.10 (#905) and 0.11 (#972), the move to sqlx 0.9.1 (#821) and the cut of what a change waits on (#904) are on it; the 64-byte rule (#911) and then the take per transaction (#912) come next.
 - `main` is the published stable line, `v0.13.10`. It is closed but for an emergency.
 
 ## The plan

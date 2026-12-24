@@ -98,6 +98,45 @@ async fn bad_request_keeps_its_class_and_text() {
     assert_class(err, WalletRefusalClass::BadRequest, message);
 }
 
+/// #980: a spend refusal is the store's own again in every form a server
+/// gives it, a budget's decline apart from a verdict; a review's own message
+/// that quotes one stays the review.
+#[tokio::test]
+async fn a_spend_refusal_is_read_whatever_is_around_it() {
+    let refused = |why: &str| {
+        format!(
+            "spend refused at offset 5, input 0 of {}: {why}",
+            "ab".repeat(32)
+        )
+    };
+    for (why, declined) in [
+        ("Stack memory usage has exceeded 100000000 bytes", true),
+        ("The signature must use SIGHASH_FORKID.", false),
+    ] {
+        let text = refused(why);
+        for error in [
+            json!({"isError": true, "name": "WERR_INVALID_PARAMETER", "message": text}),
+            json!({"isError": true, "name": "WERR_INTERNAL", "message": format!("storage: {text}")}),
+            json!({"code": -32602, "message": text}),
+        ] {
+            let err = refused_with(error).await;
+            assert_eq!(err.to_string(), text);
+            assert!(
+                matches!(&err, Error::SpendRefused { why, .. } if why.is_decline() == declined),
+                "{err:?}"
+            );
+        }
+    }
+    let review = json!({
+        "isError": true, "name": "WERR_REVIEW_ACTIONS", "message": refused("a word"),
+        "reviewActionResults": [], "sendWithResults": []
+    });
+    assert!(matches!(
+        refused_with(review).await,
+        Error::ReviewActions(_)
+    ));
+}
+
 #[tokio::test]
 async fn invalid_parameter_keeps_its_class_and_text() {
     let message = "The type parameter must be valid base64.";
