@@ -541,3 +541,75 @@ async fn sign_action_judges_its_own_input_at_the_latest_era_without_a_tip() {
         kept.then_signs(&scene, signable, script).await;
     }
 }
+
+/// #972: `script` behind 1,600,000 pushes of one byte. The stacks and the
+/// chunk headers pass the doors' memory budget (100,000,000 bytes) while the
+/// node's own count, 52,800,000, stays under its policy, so the input was
+/// not judged.
+fn past_the_memory_budget(script: &[u8]) -> Vec<u8> {
+    let mut long = vec![0x51; 1_600_000];
+    long.extend_from_slice(script);
+    long
+}
+
+/// The refusal is a decline that names the limit, class `InvalidParameter`.
+fn assert_memory_declined<T>(result: bsv_rs::Result<T>) {
+    match result {
+        Err(bsv_rs::Error::WalletRefusal {
+            class: bsv_rs::WalletRefusalClass::InvalidParameter,
+            message,
+        }) => assert!(
+            message.starts_with("spend refused at offset ")
+                && message.contains(", input 0 of ")
+                && message.ends_with(": Stack memory usage has exceeded 100000000 bytes"),
+            "{message}"
+        ),
+        Ok(_) => panic!("the wallet accepted an input it did not judge"),
+        Err(error) => panic!("unexpected refusal: {error}"),
+    }
+}
+
+/// createAction with an input past the memory budget is refused: nothing
+/// stored, nothing posted, no coin held.
+#[tokio::test]
+async fn create_declines_its_own_input_past_the_memory_budget() {
+    let scene = named_input_scene().await;
+    // The fee of a 1.6 MB input.
+    for tag in 1..=3 {
+        fund_tagged(&scene.wallet, &own_lock(&scene.wallet), tag).await;
+    }
+    let before = store_snapshot(&scene.wallet).await;
+    let script = past_the_memory_budget(&script_for_create_action(&scene));
+    assert_memory_declined(create_with_caller_script(&scene, script, false).await);
+    assert_eq!(
+        store_snapshot(&scene.wallet).await,
+        before,
+        "nothing stored"
+    );
+    assert_eq!(posts(&scene), 0, "nothing posted");
+}
+
+/// signAction with an input past the memory budget is refused and the action
+/// is not ended: its coins stay its own, and the caller signs it again.
+#[tokio::test]
+async fn sign_action_past_the_memory_budget_keeps_the_action() {
+    let scene = named_input_scene().await;
+    for tag in 1..=3 {
+        fund_tagged(&scene.wallet, &own_lock(&scene.wallet), tag).await;
+    }
+    let mut args = payment(1_000);
+    args.options.as_mut().unwrap().sign_and_process = Some(false);
+    args.inputs = Some(vec![scene.caller_input(
+        None,
+        Some(1_600_110),
+        "caller unlocks an owned output",
+    )]);
+    let made = scene.wallet.create_action(args, Some(ORIGINATOR)).await;
+    let signable = made.unwrap().signable_transaction.unwrap();
+    let kept = Kept::read(&scene, &signable).await;
+    let script = caller_script(&scene, &signable);
+    let long = past_the_memory_budget(&script);
+    let result = sign_named(&scene, kept.reference.clone(), spend_map(0, long, None)).await;
+    assert_memory_declined(result);
+    kept.then_signs(&scene, signable, script).await;
+}
