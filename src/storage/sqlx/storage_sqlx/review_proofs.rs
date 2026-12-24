@@ -2,7 +2,7 @@
 //! beside a row or a request of its txid whose word does not agree with it.
 //! A word moves only on a proof this store has checked against its own
 //! headers (the keeper's readings 19 and 23 of section 30: a wallet credits,
-//! and offers, only on a proof it checked). Four kinds, by the request:
+//! and offers, only on a proof it checked). Three kinds, by the request:
 //!
 //! - INVALID: the request reads `invalid` and no row of the txid is
 //!   `failed`. The proof is evidence and the word is not, so check 1 fails
@@ -14,10 +14,6 @@
 //!   request or one whose word no proof, send or unfail task asks
 //!   (`nosend`, `doubleSpend`, `notFound`, `invalid` beside a `failed` row);
 //!   or a row that reads `unproven` has no request at all, linked or not.
-//! - WAITING: the request waits to be sent, or is kept from it, and
-//!   transactions of more than one user name the txid. A proof one of them brought counts for nobody until
-//!   it is checked: here, and ahead of the send of that request
-//!   (`check_waiting_proof`), so a mined transaction is not posted again.
 //!
 //! Each proof is checked the way this line checks an unchecked stored proof
 //! everywhere (`proof_root_checks::check_unchecked_stored_proof_on`): the
@@ -37,7 +33,7 @@
 //!   COMPLETED are demoted as every refuted unchecked proof is
 //!   (`demote_stale_proof_on`: the live rows that link it `unproven`, the
 //!   request `unmined` for a live row, `stale_proofs::live_rows_on`).
-//!   LINKED and WAITING (`demote_linked_proof_on`): the proof row and its record go and
+//!   LINKED (`demote_linked_proof_on`): the proof row and its record go and
 //!   the link is cleared, and the row keeps its word. For a live row of the
 //!   txid an `invalid` request asks again (`unmined`) and one that asks is
 //!   made where the txid holds none; any other request keeps its word.
@@ -94,9 +90,6 @@ const CANDIDATES: &str = "SELECT * FROM ( \
                     WHERE t.txid = p.txid AND t.status <> 'completed' \
                       AND (t.proven_tx_id = p.proven_tx_id \
                            OR (r.status IS NULL AND t.status = 'unproven'))) THEN 'linked' \
-       WHEN r.status IN ('unsent', 'sending', 'nosend') \
-        AND (SELECT COUNT(DISTINCT t.user_id) FROM transactions t WHERE t.txid = p.txid) > 1 \
-         THEN 'waiting' \
        END AS kind \
      FROM proven_txs p LEFT JOIN proven_tx_reqs r ON r.txid = p.txid \
    ) WHERE kind IS NOT NULL";
@@ -107,7 +100,6 @@ enum Kind {
     Invalid,
     Completed,
     Linked,
-    Waiting,
 }
 
 /// One candidate, as read before the tracker is asked.
@@ -166,7 +158,6 @@ async fn read_candidate(
         kind: match kind.as_str() {
             "invalid" => Kind::Invalid,
             "completed" => Kind::Completed,
-            "waiting" => Kind::Waiting,
             _ => Kind::Linked,
         },
         txid,
@@ -275,7 +266,7 @@ impl StorageSqlx {
                 return Ok(());
             }
             match read.kind {
-                Kind::Linked | Kind::Waiting => demote_linked_proof_on(&mut tx, txid).await?,
+                Kind::Linked => demote_linked_proof_on(&mut tx, txid).await?,
                 Kind::Invalid | Kind::Completed => demote_stale_proof_on(&mut tx, txid).await?,
             };
             commit(tx).await?;
@@ -298,35 +289,6 @@ impl StorageSqlx {
         done.completed += read.rows.iter().filter(|(_, s)| s != "completed").count();
         done.invalid_stood += usize::from(read.kind == Kind::Invalid);
         Ok(())
-    }
-
-    /// The proof held beside `txid`'s request that waits to be sent, checked
-    /// ahead of its post. Whether the request waits no more: completed on it.
-    /// Refuted, the proof goes; undecided, nothing moves; the request is sent.
-    pub(in crate::storage::sqlx::storage_sqlx) async fn check_waiting_proof(
-        &self,
-        txid: &str,
-    ) -> Result<bool> {
-        let id: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT proven_tx_id FROM ({CANDIDATES}) WHERE txid = ? AND kind = 'waiting'"
-        )))
-        .bind(txid)
-        .fetch_optional(self.pool())
-        .await?;
-        let Some(id) = id else {
-            return Ok(false);
-        };
-        let tracker = self.get_chain_tracker().await;
-        let Some(asked) = self.read_and_ask(tracker.as_deref(), id).await? else {
-            return Ok(false);
-        };
-        if matches!(asked.1, ReadCheck::Undecided | ReadCheck::ProvesNothing) {
-            return Ok(false);
-        }
-        let mut done = ProofPass::default();
-        self.write_verdict(asked, &mut String::new(), &mut done)
-            .await?;
-        Ok(done.completed > 0)
     }
 
     /// The pass over held proofs of `review_status_impl` (see the module).

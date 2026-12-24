@@ -10,11 +10,6 @@ use crate::services::broadcast_memory::{
 };
 
 use super::super::competitor_proof::TakeRows;
-use super::super::shared_request::{carries_inputs, input_beefs_on, is_shared_on};
-use crate::storage::beef_verification::verify_beef_merkle_proofs;
-use crate::storage::BeefVerificationMode;
-use bsv_rs::transaction::ChainTracker;
-use std::collections::HashSet;
 
 /// How many notes a request's history keeps, the newest.
 pub(in crate::storage::sqlx) const REQ_HISTORY_NOTES_KEPT: usize = 32;
@@ -288,12 +283,6 @@ impl StorageSqlx {
         let mut told: Vec<String> = Vec::new();
 
         for req in &reqs {
-            // A proof one of its users brought: checked, there is nothing to
-            // send.
-            if self.check_waiting_proof(&req.txid).await? {
-                continue;
-            }
-
             // Get raw_tx for this proven_tx_req
             let raw_tx = match &req.raw_tx {
                 Some(tx) if !tx.is_empty() => tx.clone(),
@@ -392,28 +381,37 @@ impl StorageSqlx {
                             "send_waiting: rebuild_beef_for_broadcast failed for {}: {e}",
                             req.txid
                         );
-                        // Fall back to a stored input BEEF + compact if rebuild fails
-                        let tracker = self.get_chain_tracker().await;
-                        let tracker = tracker.as_deref();
-                        let held = self.held_input_beef(&mut conn, req, &raw_tx, tracker);
-                        let Some(mut fallback_beef) = held.await? else {
-                            tracing::warn!("send_waiting: no input BEEF of {} reads", req.txid);
+                        // Fall back to stored input_beef + compact if rebuild fails
+                        if let Some(ref input_beef) = req.input_beef {
+                            match Beef::from_binary(input_beef) {
+                                Ok(mut fallback_beef) => {
+                                    let tracker = self.get_chain_tracker().await;
+                                    if let Err(e2) = super::create_action::compact_stored_beef(
+                                        &mut conn,
+                                        Some(self.writer()),
+                                        &mut fallback_beef,
+                                        tracker.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        tracing::debug!(
+                                                "send_waiting: compact fallback also failed for {}: {e2}",
+                                                req.txid
+                                            );
+                                    }
+                                    fallback_beef
+                                }
+                                Err(e2) => {
+                                    tracing::warn!(
+                                        "send_waiting: fallback parse also failed for {}: {e2}",
+                                        req.txid
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else {
                             continue;
-                        };
-                        if let Err(e2) = super::create_action::compact_stored_beef(
-                            &mut conn,
-                            Some(self.writer()),
-                            &mut fallback_beef,
-                            tracker,
-                        )
-                        .await
-                        {
-                            tracing::debug!(
-                                "send_waiting: compact fallback also failed for {}: {e2}",
-                                req.txid
-                            );
                         }
-                        fallback_beef
                     }
                 };
 
@@ -642,10 +640,6 @@ impl StorageSqlx {
                                 status: "sending".to_string(),
                             });
                             continue;
-                        } else if self.shared_and_alive(&*services, &req.txid).await? {
-                            send_with_results
-                                .push(self.after_take(req, true, &results_vec, now).await?);
-                            continue;
                         } else {
                             // A transient word (a 5xx, a 429, ARC's 400 for a
                             // request it could not read): a hint. Recorded, the
@@ -679,10 +673,6 @@ impl StorageSqlx {
                         attempts,
                         e
                     );
-                    if self.shared_and_alive(&*services, &req.txid).await? {
-                        send_with_results.push(self.after_take(req, true, &[], now).await?);
-                        continue;
-                    }
 
                     // A fault reaching the broadcasters is no word about the
                     // transaction: recorded, the re-ask scheduled, never a
@@ -708,57 +698,6 @@ impl StorageSqlx {
             not_delayed_results: None,
             log: (!told.is_empty()).then(|| told.join("\n")),
         }))
-    }
-
-    /// A post nobody answered for, of a txid that transactions of more than
-    /// one user name: one of them may have been taken where its user came
-    /// from, so the status sources are read once, and one that holds it is
-    /// its take.
-    async fn shared_and_alive(
-        &self,
-        services: &dyn crate::services::WalletServices,
-        txid: &str,
-    ) -> Result<bool> {
-        let mut conn = self.pool().acquire().await?;
-        let shared = is_shared_on(&mut conn, txid).await?;
-        drop(conn);
-        Ok(shared
-            && self
-                .promote_if_alive(services, txid, TakeRows::HeldAndOpen)
-                .await?
-                .is_alive())
-    }
-
-    /// The input BEEF `req` is sent with where the store cannot build one: its
-    /// own, or, where transactions of more than one user name the txid, one of
-    /// theirs. The first that carries every source of `raw_tx` and whose
-    /// proofs `tracker` bears out, else the first that reads.
-    async fn held_input_beef(
-        &self,
-        conn: &mut sqlx::SqliteConnection,
-        req: &TableProvenTxReq,
-        raw_tx: &[u8],
-        tracker: Option<&dyn ChainTracker>,
-    ) -> Result<Option<Beef>> {
-        let mut held: Vec<Vec<u8>> = req.input_beef.clone().into_iter().collect();
-        if is_shared_on(&mut *conn, &req.txid).await? {
-            held.extend(input_beefs_on(&mut *conn, &req.txid).await?);
-        }
-        for bytes in held.iter().filter(|beef| carries_inputs(beef, raw_tx)) {
-            let mut beef = Beef::from_binary(bytes)?;
-            let stands = match tracker {
-                Some(tracker) => {
-                    let (mode, known) = (BeefVerificationMode::Strict, HashSet::new());
-                    let checked = verify_beef_merkle_proofs(&mut beef, tracker, mode, &known);
-                    checked.await.is_ok()
-                }
-                None => true,
-            };
-            if stands {
-                return Ok(Some(beef));
-            }
-        }
-        Ok(held.iter().find_map(|beef| Beef::from_binary(beef).ok()))
     }
 
     /// `req` holds bytes that are not a transaction, and the store no other
