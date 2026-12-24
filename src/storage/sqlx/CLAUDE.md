@@ -628,10 +628,15 @@ The judge passes `memory_limit: Some(100_000_000)`
 memory policy on the node's count, one budget over both stacks with 32 bytes an
 element over its bytes, a policy limit; the operator's consensus knob
 (`-maxstackmemoryusageconsensus`) judges a mined spend and stays outside the
-door. Before #395 it passed `None`, which bsv-rs 0.9.0-beta.5 reads under a
-word as the same figure; the figure is explicit so a later reading of `None`
-cannot move the door, and no verdict moved (the mempool word's policy verdict
-at the same figure is tested before it; the keeper's reading of 2026-11-01 10:5xZ).
+door (the keeper's reading of 2026-11-01 10:5xZ). It is always named: from
+bsv-rs 0.11 `None` is 32,000,000 bytes (#972). The mempool word's policy verdict
+at the same figure is tested first, on the stacks alone; the budget also counts
+the two scripts' chunk headers (32 bytes a chunk) and what a step holds, a
+signature check's scriptCode and preimage among them (about three times the
+script's length). A spend past it was not judged: `SpendRefusal::Resource`,
+`Stack memory usage has exceeded 100000000 bytes`, which refuses the call at the
+receive door, the create pre-check and the signer, writes nothing and ends
+nothing (`*_past_the_memory_budget`, one a place; `memory_decline.rs`).
 It passes `work_limit: Some(2^31)` units per input
 (#487: one unit per opcode reached plus each byte hashed and, since bsv-rs
 0.10, each byte written onto either stack; at 0.10.0 the costliest input the
@@ -840,12 +845,8 @@ door: 999 elements of 100,000 bytes (99,931,968) accepted, 1,000 (100,032,000)
 refused with `Stack size limit exceeded: 100032000 bytes, the stack memory
 policy is 100000000 bytes.`; `the_door_memory_figure_declines_the_stack_past_it`
 lifts bsv-rs's policy verdict at the `Spend` the door builds and shows the
-figure declining the 1,000-element stack: a pin of the figure, not a proof
-that the explicit argument differs from `None`, since bsv-rs 0.9.0-beta.5
-reads `None` under a word as the same 100,000,000 (no witness turns red with
-`None` planted at the judge or in that test); the explicit argument and the
-constant's pin test are the guards against a later bsv-rs reading `None`
-otherwise.
+figure declining the 1,000-element stack at 100,095,968 bytes, the elements
+and the headers of the scripts' 1,999 chunks.
 
 ## Create Action Implementation
 

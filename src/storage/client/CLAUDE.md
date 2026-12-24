@@ -153,6 +153,14 @@ object has no numeric `code` (`WalletError.ts:145-149`): `JsonRpcError.code`
 reads absent, a string or anything but an `i32` as `-32000`, so the object
 parses and the string `code` reaches the mapper.
 
+A refusal of a spend (any method) or of the signed transaction (`processAction`
+alone) is read first, from its own sentence in the message, whatever the name,
+code or prefix (`error::from_wire`, #980; `WERR_REVIEW_ACTIONS` excepted):
+`Error::SpendRefused`, a budget's decline apart from a verdict
+(`why.is_decline()`), and `Error::TransactionRefused`, the one store refusal
+that ends an action. A sentence changed in the store is changed there too
+(`a_client_reads_each_transaction_refusal_back`). Everything else:
+
 | Server `name` | Toolbox error | At the boundary |
 |---------------|---------------|-----------------|
 | `WERR_BAD_REQUEST`, `WERR_INVALID_PARAMETER`, `WERR_INVALID_OPERATION`, `WERR_INSUFFICIENT_FUNDS`, `WERR_MISSING_PARAMETER`, `WERR_UNAUTHORIZED`, `WERR_NOT_ACTIVE`, `WERR_NOT_IMPLEMENTED`, `WERR_NETWORK_CHAIN`, `WERR_INVALID_PUBLIC_KEY`, `WERR_BROADCAST_UNAVAILABLE`, `WERR_ACTION_BATCH_STATE`, `WERR_UTXO_REVIEW_INCONCLUSIVE` | `SdkError(WalletRefusal { class, message })`, the class `WalletRefusalClass::from_name` reads, the server's message byte for byte | the same refusal |

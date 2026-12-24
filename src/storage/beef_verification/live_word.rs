@@ -494,7 +494,8 @@ pub(super) fn no_word_refusal(txid: Hash32, body: &TxBody, vin: usize, why: NoWo
 /// judge every route shares, under `work_limit` units of work and the doors'
 /// stack memory figure (`DOOR_STACK_MEMORY_BYTES`). Answers the
 /// work it spent. A refusal names the input's offset; exhausted work is not
-/// judged (`NotJudgedCause::WorkBudgetExceeded`, bsv-rs #472), never invalid.
+/// judged (`NotJudgedCause::WorkBudgetExceeded`, bsv-rs #472), never invalid,
+/// and a script past the memory figure is `SpendRefusal::Resource`, the same.
 pub(super) fn judge_input(
     word: std::result::Result<ScriptFlags, NoWord>,
     txid: Hash32,
