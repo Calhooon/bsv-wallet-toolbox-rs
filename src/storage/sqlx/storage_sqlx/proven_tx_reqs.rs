@@ -81,7 +81,8 @@ impl StorageSqlx {
             SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history,
                    notified, raw_tx, input_beef, batch, notify, created_at, updated_at,
                    (SELECT json_group_array(t.transaction_id) FROM transactions t
-                    WHERE t.txid = proven_tx_reqs.txid AND t.user_id = ?) AS held
+                    WHERE t.txid IN (proven_tx_reqs.txid, upper(proven_tx_reqs.txid))
+                      AND t.user_id = ?) AS held
             FROM proven_tx_reqs
             WHERE 1=1
             "#,

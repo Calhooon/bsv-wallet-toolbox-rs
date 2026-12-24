@@ -366,6 +366,32 @@ async fn an_abort_beside_a_success_that_named_no_broadcaster() {
     assert_eq!(f.request(&t.0).await.0, "unsent");
 }
 
+/// The `notify` a caller reads names the caller's transaction whichever case
+/// its row holds the txid in, and still nobody else's.
+#[tokio::test]
+async fn a_request_names_the_callers_transaction_in_either_case() {
+    let f = Fixture::new().await;
+    let t = raw(Some(&f.coin_a.0), 0x71, 5_000);
+    let a = f.tx(f.a, &t, "sending", "a-payment", true).await;
+    let b = f.tx(f.b, &t, "sending", "b-payment", true).await;
+    f.req(&t, "unsent", &[a, b], 1).await;
+    ::sqlx::query("UPDATE transactions SET txid = upper(txid) WHERE transaction_id = ?")
+        .bind(a)
+        .execute(f.store.writer())
+        .await
+        .unwrap();
+    for (auth, id) in [(f.auth_a(), a), (f.auth_b(), b)] {
+        let args = FindProvenTxReqsArgs::default();
+        let found = f.store.find_proven_tx_reqs(&auth, args).await.unwrap();
+        let notify: Vec<_> = found
+            .iter()
+            .filter(|r| r.txid == t.0)
+            .map(|r| r.notify.as_str())
+            .collect();
+        assert_eq!(notify, [format!("{{\"transactionIds\":[{id}]}}")]);
+    }
+}
+
 // --- `unmined` is a take on record ------------------------------------------
 
 /// A receipt merged into the caller's own `nosend` transaction that nobody
