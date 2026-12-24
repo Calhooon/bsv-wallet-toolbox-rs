@@ -1,6 +1,7 @@
 //! The reads of migration 010's records, each of three answers ([`Recorded`]).
 //! No rule of this version calls one: they are what a rule asks, so that none
-//! reads the tables itself and takes a missing row for a "no".
+//! reads the tables itself and takes a missing row for a "no". Who spends a
+//! coin is asked of `spends.rs`, which knows how far `tx_inputs` is whole.
 //!
 //! A fact of an action ([`action_fact`]) is a "yes" or not known, never a
 //! "no": an earlier version of this crate, run on the store after this one,

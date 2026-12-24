@@ -22,7 +22,7 @@
   - Where this line differs from the reference: the reference stops looking for a proof after 144 tries on mainnet, 100 elsewhere, and then posts the transaction again; this line offers by the times above, whatever the count of tries.
   - No migration. The counts and times are in the request's `history`, under `offers` before a take, and `reasks` and `lastTake` (who took it last, and whether that broadcaster has pushed since) after one; the broadcasters' silence is the `monitor_state` row `broadcasters_silent`. New in `services::cadence`: `next_act`, `OfferPace`, `Whose`, `Standing`, `NextAct`, `OPENING_BLOCKS`. New on `MonitorStorage`, each with a default: `set_offer_pace` (refuses), `reask_is_due` (false), `ask_for_proof_next` (nothing). `send_waiting_reask_minutes` keeps its name and its numbers and is now the broadcasters' pause.
 - A SQLite store gets migration 010 (#957): five tables of records (`tx_inputs`, `spenders`, `action_relations`, `output_marks`, `action_records`) and one row in `writer_floor`. No row a store holds is touched, and no answer changes. What a host does: nothing, `make_available()` and `migrate()` both bring it.
-  - This version writes two records from now on, each only a thing that stays true whatever else writes the store: what every transaction whose bytes it stores spends, found by coin (`tx_inputs`); and that a transaction of the wallet's was given to a broadcaster (`action_records.posted`), written before the post for each one the posted BEEF carries whole, unless the store holds a checked proof of it: the proof says it. No rule reads them yet. A record is written only beside bytes or a proof the store takes in, or ahead of a post: `listOutputs` with entire transactions records inputs where it fetches a missing ancestor and stores it, as it did before, and nothing otherwise. The inputs of a transaction are recorded whole, in the write that stores its bytes, or neither is stored.
+  - This version writes two records from now on, each only a thing that stays true whatever else writes the store: what every transaction whose bytes it stores spends, found by coin (`tx_inputs`); and that a transaction of the wallet's was given to a broadcaster (`action_records.posted`), written before the post for each one the posted BEEF carries whole, unless the store holds a checked proof of it: the proof says it. The entry of #967 below reads the first. A record is written only beside bytes or a proof the store takes in, or ahead of a post: `listOutputs` with entire transactions records inputs where it fetches a missing ancestor and stores it, as it did before, and nothing otherwise. The inputs of a transaction are recorded whole, in the write that stores its bytes, or neither is stored.
   - A limit: a transaction a store holds under a txid not in lower case may read not known through these records, and never a false no.
   - What the records cost a store, over 10,000 payments of one input each: a posted payment takes 3,155 bytes of file where it took 2,810, a payment kept with `noSend` 2,241 where it took 2,066.
   - What was done with an action's bytes reads yes or not known, never no: an earlier version leaves no record, and a call that gives bytes out does not write that it did.
@@ -122,23 +122,44 @@
   is any status but `failed`. What an application sees: `listOutputs`, the
   balance and `createAction` leave change out in the cases below, and offer it
   again by themselves when the case ends.
-  - No date is read: every transaction of the user's that stands is searched
-    by its bytes, whatever clock stamped it and whichever store brought it.
+  - Who spends a coin, and what is built on a transaction, is read from the
+    transactions' bytes, whatever clock stamped them and whichever store
+    brought them: `outputs.spent_by` names one spender of a coin that can
+    have several. The answer comes from the records of migration 010
+    (`tx_inputs`), and from the bytes themselves of every row those records
+    are not known to cover yet. `abortAction` takes the same time in a wallet
+    of 10,000 transactions and one of 100,000.
+  - What a store held before migration 010 is read into the records by the
+    `Monitor`'s proof pass, 500 rows of a table a write, and by a call that
+    needs an answer where no more than 2,000 rows of a table are left.
+    Nothing is read at open. Three `monitor_state` rows
+    (`tx_inputs_read_to:` and the table) say how far it is. A store whose
+    host runs no `Monitor` answers the same, slower.
+  - A limit: a transaction that a version older than 0.14.0 writes on a
+    migrated store is not in the records until this version next catches up,
+    and bytes such a version writes into a row that already existed are not
+    seen: the limit migration 010 has for its records.
   - Two transactions that stand and spend one coin cannot both be mined. The
-    change of the mined one is offered, else of the one the coin's row names;
-    the others', and that of what is built on them, is withheld.
+    change of the mined one is offered, else of the one the coin's row names,
+    else of the oldest; the others', and that of what is built on them, is
+    withheld.
   - The change of a transaction built on one that is `failed` is withheld
-    while that one is. It keeps its own coins while it stands.
+    while that one is, to any depth, though another built on it is mined.
+    What is built on a `completed` transaction is offered. A transaction
+    keeps its own coins while it stands.
   - A transaction with one built on it `completed` on a checked proof is in
     the chain, whatever the wallet did to it: none of its inputs is offered,
-    `abortAction` and a broadcaster's refusal do not end it, its child's
-    change is offered, and its own proof is asked for until it is stored
-    (a fetch, never a post; not where the store holds no bytes of it).
+    `abortAction`, a broadcaster's refusal, the status review and the end of
+    a hold do not end it, its child's change is offered, and its own proof is
+    asked for until it is stored (a fetch, never a post; not where the store
+    holds no bytes of it). It says nothing of the others built on it.
+  - A sync that brings a transaction closes the free coins it spends, and
+    asks the chain tracker of a proof it brings where that proof shows such a
+    parent. Where the tracker cannot answer, the next read of the proof asks.
   - A retired chain ends the transactions built on it that were not signed or
     not sent yet too, and gives a coin back only in the write that ends the
     transaction it was held for.
-  - Limits. `abortAction` reads the bytes of every transaction the user has,
-    so its time grows with them. A pair made before this version is not
+  - Limits. A pair made before this version is not
     known until one of the two changes status. What is withheld is change:
     an output in another basket is listed as before. The transaction that
     lost its coin to a mined one is not ended here (#944).

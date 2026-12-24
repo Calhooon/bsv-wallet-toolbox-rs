@@ -8,8 +8,8 @@
 -- this crate that writes to the store leaves none of these rows. So no column
 -- of a fact has a default, and a version writes only what stays true whatever
 -- else writes the store. The reads: recovery_reads.rs. This version feeds
--- tx_inputs and action_records.posted (recovery_records.rs); no rule reads
--- them yet.
+-- tx_inputs and action_records.posted (recovery_records.rs); spends.rs reads
+-- the first, no rule the second yet.
 --
 -- A txid here is lower case, checked by the table, so a read is a plain "="
 -- on the index whichever way another table spells its own: lower() goes on the
