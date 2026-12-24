@@ -294,6 +294,63 @@ async fn pass(store: &StorageSqlx, minutes: i64) {
 
 // ---- no date decides
 
+/// Two devices of one wallet, honest clocks. A gives X up; B sees it mined;
+/// A pays Y with the coin `gap` minutes later; B's rows reach A; A gives Y
+/// up. X spent the coin whatever the hour.
+#[tokio::test]
+async fn a_coin_a_synced_transaction_spent_is_opened_by_no_abort_whatever_its_date() {
+    for gap in [0, 5, 30, 60, 60 * 24 * 40] {
+        let root = PrivateKey::random();
+        let identity = root.public_key().to_hex();
+        let (a, wa) = open(&root, "1").await;
+        let (b, _wb) = open(&root, "2").await;
+        let fund = fund(&root, &wa, SUFFIXES[0]).await;
+        let x = pay(&wa, 1000).await;
+        sync(&a, &b, &identity).await;
+        for store in [&a, &b] {
+            pass(store, 2).await;
+        }
+        abort(&wa, &x).await;
+        for store in [&a, &b] {
+            pass(store, 2).await;
+        }
+        seen(&b, &x).await;
+        mined(&b, &x).await;
+        for store in [&a, &b] {
+            pass(store, gap).await;
+        }
+        let y = pay(&wa, 1100).await;
+        sync(&b, &a, &identity).await;
+        assert_eq!(word(&a, &x).await, "completed", "gap {gap}");
+        abort(&wa, &y).await;
+        assert_eq!(coin(&a, &fund).await, (false, Some(x)), "gap {gap}");
+        assert!(!offered(&a, &wa, &fund).await, "gap {gap}");
+    }
+}
+
+/// One store whose host's clock was set back when X was mined.
+#[tokio::test]
+async fn a_clock_set_back_opens_no_spent_coin() {
+    for back in ["-5 minutes", "-30 minutes", "-400 days"] {
+        let (store, w, funds) = funded(1).await;
+        let x = pay(&w, 1000).await;
+        abort(&w, &x).await;
+        let y = pay(&w, 1100).await;
+        mined(&store, &x).await;
+        sqlx::query(
+            "UPDATE transactions SET created_at = datetime(created_at, ?1), \
+             updated_at = datetime(updated_at, ?1) WHERE txid = ?2",
+        )
+        .bind(back)
+        .bind(&x)
+        .execute(store.writer())
+        .await
+        .unwrap();
+        abort(&w, &y).await;
+        assert_eq!(coin(&store, &funds[0]).await, (false, Some(x)), "{back}");
+    }
+}
+
 // ---- every way back writes the record
 
 /// The ways a transaction this store had ended comes to stand again.
@@ -669,6 +726,82 @@ async fn the_abort_of_a_parent_leaves_the_childs_coin_held() {
 
 // ---- a child mined shows its parents
 
+/// P is given up, its coin is free, and C, built on P, is mined: P was in
+/// the chain ahead of it. No input of P is offered, C's change is, P's end
+/// is no longer the user's to say, and P's own proof is asked for until it
+/// is stored.
+#[tokio::test]
+async fn a_mined_child_shows_its_ended_parent() {
+    let (store, w, funds, p, c) = family().await;
+    abort(&w, &c).await;
+    not_yet_answered(&store, &p).await;
+    abort(&w, &p).await;
+    assert_eq!(coin(&store, &funds[0]).await, (true, None));
+    mined(&store, &c).await;
+    assert_eq!(word(&store, &c).await, "completed");
+    assert!(!coin(&store, &funds[0]).await.0, "P spent it on the chain");
+    assert_eq!(listed(&w).await, only(&[&c]));
+    assert!(offered(&store, &w, &c).await);
+    assert!(!offered(&store, &w, &funds[0]).await);
+    assert!(try_abort(&w, &p).await.is_err());
+
+    // No pass of the monitor opens it, though a provider reads it unspent.
+    for _ in 0..3 {
+        sql(
+            &store,
+            "UPDATE locked_input_checks SET next_check_at = ?",
+            "2000-01-01T00:00:00+00:00",
+        )
+        .await;
+        MonitorStorage::un_fail(&store).await.unwrap();
+        MonitorStorage::review_status(&store).await.unwrap();
+    }
+    assert!(!coin(&store, &funds[0]).await.0);
+    assert_eq!(listed(&w).await, only(&[&c]));
+
+    // The ask: a proof ask, kept over a fault, never a post.
+    assert_eq!(request(&store, &p).await.as_deref(), Some("unmined"));
+    let down = MockResponse::Error(MockErrorKind::ServiceError, "down".into());
+    let services = Arc::new(
+        MockWalletServices::builder()
+            .is_utxo_response(MockResponse::Success(true))
+            .get_status_for_txids_response(MockResponse::Sequence(vec![
+                down,
+                MockResponse::Success(status_of(&p, "unknown")),
+                MockResponse::Success(with_proof(&p)),
+            ]))
+            .build(),
+    );
+    store.set_services(services.clone() as Arc<dyn WalletServices>);
+    for ask in 0..2 {
+        MonitorStorage::synchronize_transaction_statuses(&store)
+            .await
+            .unwrap();
+        MonitorStorage::review_status(&store).await.unwrap();
+        assert_eq!(
+            request(&store, &p).await.as_deref(),
+            Some("unmined"),
+            "ask {ask}"
+        );
+        assert_eq!(services.call_count("get_status_for_txids"), ask + 1);
+    }
+    // A broadcaster's refusal of P says nothing against the chain.
+    MonitorStorage::mark_transaction_rejected(&store, &p, false)
+        .await
+        .unwrap();
+    assert_eq!(request(&store, &p).await.as_deref(), Some("unmined"));
+    MonitorStorage::send_waiting_transactions(&store, Duration::ZERO)
+        .await
+        .unwrap();
+    MonitorStorage::synchronize_transaction_statuses(&store)
+        .await
+        .unwrap();
+    assert_eq!(word(&store, &p).await, "completed");
+    assert_eq!(coin(&store, &funds[0]).await, (false, Some(p)));
+    assert_eq!(services.call_count("post_beef"), 0);
+    assert_eq!(listed(&w).await, only(&[&c]));
+}
+
 fn with_proof(txid: &str) -> GetStatusForTxidsResult {
     let mut answer = status_of(txid, "mined");
     let detail = &mut answer.results[0];
@@ -713,6 +846,28 @@ async fn a_mined_child_refuses_the_abort_of_its_parent() {
     }
 }
 
+/// E took P's coin before C was mined: P spent it on the chain, so E's
+/// change is worth nothing and C's is offered.
+#[tokio::test]
+async fn a_mined_child_outranks_the_payment_that_took_its_parents_coin() {
+    let (store, w, funds, p, c) = family().await;
+    abort(&w, &c).await;
+    not_yet_answered(&store, &p).await;
+    abort(&w, &p).await;
+    let e = pay(&w, 1100).await;
+    seen(&store, &e).await;
+    let taken = coin(&store, &funds[0]).await;
+    assert_eq!(taken, (false, Some(e.clone())));
+    mined(&store, &c).await;
+    assert_eq!(listed(&w).await, only(&[&c]));
+    // E given up: the coin does not come back.
+    not_yet_answered(&store, &e).await;
+    abort(&w, &e).await;
+    assert!(!coin(&store, &funds[0]).await.0);
+    assert_eq!(listed(&w).await, only(&[&c]));
+    let _ = p;
+}
+
 /// G, C's child, is mined: C and P are both shown, both ended.
 #[tokio::test]
 async fn a_mined_grandchild_shows_the_whole_line() {
@@ -733,5 +888,45 @@ async fn a_mined_grandchild_shows_the_whole_line() {
     }
     for txid in [&p, &c] {
         assert_eq!(request(&store, txid).await.as_deref(), Some("unmined"));
+    }
+}
+
+/// A stranger's proven spend is on record at P's coin (`spent-proven`), then
+/// its proof is gone, neither proven nor shown dead, and C is mined: the
+/// coin is not offered. This crate never takes the mark back, so the walk in
+/// which the stranger is shown dead and the coin freed has no state here; a
+/// mark taken away by hand opens nothing either.
+#[tokio::test]
+async fn a_strangers_spend_of_a_shown_parents_coin_opens_nothing() {
+    for mark_gone in [false, true] {
+        let (store, w, funds, p, c) = family().await;
+        abort(&w, &c).await;
+        not_yet_answered(&store, &p).await;
+        store
+            .retire_undeliverable_txid(&unspent(), &p, "doubleSpend")
+            .await
+            .unwrap();
+        assert_eq!(word(&store, &p).await, "failed");
+        let mark = "UPDATE locked_input_checks SET last_verdict = 'spent-proven' \
+                    WHERE output_id = (SELECT output_id FROM outputs WHERE txid = ?)";
+        sql(&store, mark, &funds[0]).await;
+        mined(&store, &c).await;
+        if mark_gone {
+            let gone = "DELETE FROM locked_input_checks \
+                        WHERE output_id = (SELECT output_id FROM outputs WHERE txid = ?)";
+            sql(&store, gone, &funds[0]).await;
+        }
+        for _ in 0..2 {
+            sql(
+                &store,
+                "UPDATE locked_input_checks SET next_check_at = ?",
+                "2000-01-01T00:00:00+00:00",
+            )
+            .await;
+            MonitorStorage::un_fail(&store).await.unwrap();
+        }
+        assert!(!coin(&store, &funds[0]).await.0, "mark gone {mark_gone}");
+        assert!(!offered(&store, &w, &funds[0]).await);
+        assert_eq!(listed(&w).await, only(&[&c]));
     }
 }

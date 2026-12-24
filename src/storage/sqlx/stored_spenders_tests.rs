@@ -7,7 +7,7 @@ use sqlx::Row;
 
 use super::super::reorg_tests::{seed_user, storage};
 use super::super::StorageSqlx;
-use super::{stored_spenders_of_output, StoredSpenders, STANDING_SPENDERS_SQL};
+use super::{close_if_spent_here, stored_spenders_of_output, StoredSpenders};
 use crate::storage::traits::WalletStorageWriter;
 
 const SOURCE: &str = "0102030405060708091011121314151617181920212223242526272829303132";
@@ -480,34 +480,41 @@ async fn a_spender_recorded_on_another_users_row_of_the_outpoint_is_read() {
     assert!(!a.none_held());
 }
 
-/// The abort's search does not grow with the `completed` transactions behind
-/// it: every read of `transactions` seeks an index, and the status index is
-/// sought on ranges that leave `completed` out, never on the word itself.
+/// No date decides whether a coin is spent: a `completed` transaction of the
+/// user's stamped long before the one that ends, and written before it, is
+/// read, and the coin it spends is closed again as spent by it.
 #[tokio::test]
-async fn the_standing_spenders_are_sought_and_not_scanned() {
-    let storage = StorageSqlx::in_memory().await.unwrap();
-    storage.migrate("plan", &"0".repeat(64)).await.unwrap();
-    storage.make_available().await.unwrap();
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN QUERY PLAN {STANDING_SPENDERS_SQL}"
-    )))
-    .bind(1)
-    .bind(chrono::Utc::now())
-    .bind(1)
-    .bind("[]")
-    .fetch_all(storage.pool())
-    .await
-    .unwrap();
-    let plan: Vec<String> = rows.iter().map(|r| r.get("detail")).collect();
-    assert!(
-        !plan
-            .iter()
-            .any(|step| step.starts_with("SCAN t") || step.contains("status=?")),
-        "{plan:#?}"
-    );
-    assert!(
-        plan.iter()
-            .any(|step| step.contains("idx_transactions_updated_at (updated_at>?)")),
-        "{plan:#?}"
-    );
+async fn a_completed_spender_of_any_date_closes_the_coin() {
+    let s = storage().await;
+    let (user_id, _) = seed_user(&s).await;
+    let (raw, source) = tx_of(&[(&"cd".repeat(32), 0)], P2PKH);
+    let owner = insert_tx(&s, user_id, &source, "completed", Some(&raw), None).await;
+    let (x_raw, x) = tx_of(&[(&source, 0)], P2PKH);
+    let x = insert_tx(&s, user_id, &x, "completed", Some(&x_raw), None).await;
+    let ending = insert_tx(&s, user_id, &"ef".repeat(32), "failed", None, None).await;
+    insert_output(&s, user_id, owner, &source, 0, None).await;
+    let long_ago = chrono::Utc::now() - chrono::Duration::days(3650);
+    let mut w = s.write_tx().await.unwrap();
+    sqlx::query("UPDATE transactions SET created_at = ?, updated_at = ? WHERE transaction_id = ?")
+        .bind(long_ago)
+        .bind(long_ago)
+        .bind(x)
+        .execute(&mut *w)
+        .await
+        .unwrap();
+    let coin: i64 = sqlx::query_scalar("UPDATE outputs SET spendable = 1 RETURNING output_id")
+        .fetch_one(&mut *w)
+        .await
+        .unwrap();
+    let closed = close_if_spent_here(&mut w, &[coin], Some(ending))
+        .await
+        .unwrap();
+    assert!(closed.contains(&coin));
+    let row: (bool, Option<i64>) =
+        sqlx::query_as("SELECT spendable, spent_by FROM outputs WHERE output_id = ?")
+            .bind(coin)
+            .fetch_one(&mut *w)
+            .await
+            .unwrap();
+    assert_eq!(row, (false, Some(x)));
 }
