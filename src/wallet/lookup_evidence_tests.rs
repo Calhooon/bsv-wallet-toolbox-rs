@@ -385,6 +385,41 @@ async fn an_answer_past_the_script_memory_budget_is_refused() {
     );
 }
 
+/// Where the 16 MiB differs from the reference's (#972): `bsv-rs` counts 32
+/// bytes for each stack element and each opcode beside the elements' bytes,
+/// the reference the elements' bytes alone. So this valid spend, one element
+/// of 100 bytes copied 100,000 times (10 MB of elements), is accepted there
+/// and refuses the answer here; at 80,000 copies the answer is kept.
+#[tokio::test]
+async fn many_small_elements_pass_the_budget_before_the_references_count_does() {
+    for (copies, kept) in [(80_000usize, true), (100_000, false)] {
+        let lock = format!("{}{}", "76".repeat(copies), "6d".repeat(copies / 2));
+        let parent = transaction(LockingScript::from_hex(&lock).unwrap());
+        let mut push = vec![0x4c, 100];
+        push.extend([1; 100]);
+        let mut input = TransactionInput::new(crate::tid(&parent.id()), 0);
+        input.set_unlocking_script(bsv_rs::script::UnlockingScript::from_binary(&push).unwrap());
+        let mut child = transaction(alices_token(&alice(2).await));
+        *child.inputs_mut() = vec![input];
+        let mut beef = Beef::from_binary(&proven(&parent, HEIGHT)).unwrap();
+        beef.merge_raw_tx(child.to_binary(), None).unwrap();
+        assert!(100 * (copies + 1) < 16 * 1024 * 1024);
+        let outputs = vec![published(&alice(3).await), at(beef.to_binary().unwrap(), 0)];
+        let answer = overlay_certificates(outputs, &tracker(), &ChainParams::mainnet()).await;
+        match answer {
+            Ok(certificates) => assert!(kept && certificates.len() == 2, "{copies}"),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(!kept, "{copies}: {text}");
+                assert!(
+                    text.ends_with("memory usage has exceeded 16777216 bytes"),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
 /// The subject the reader picks from `output`'s BEEF: its Atomic txid, else
 /// its last entry's.
 fn subject(output: &OutputListItem) -> String {
