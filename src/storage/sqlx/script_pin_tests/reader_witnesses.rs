@@ -7,6 +7,9 @@
 
 use super::{internalize_on, payment, proof, signed_payment, FixtureTracker};
 use crate::spend_verifier::DOOR_STACK_MEMORY_BYTES;
+use crate::storage::sqlx::memory_decline::{
+    assert_memory_decline, long_signature_coin, JUNK_SIGNATURE,
+};
 use crate::Error;
 use bsv_rs::block::ChainParams;
 use bsv_rs::primitives::bsv::sighash::{parse_transaction, TxSighashCache};
@@ -156,9 +159,9 @@ async fn internalize_judges_the_stack_at_the_node_policy_figure() {
 /// bsv-rs's policy verdict lifted (`set_stack_memory_policy(0)`), so the
 /// local budget alone bounds the stack. `memory_limit` is
 /// `DOOR_STACK_MEMORY_BYTES`, as `judge_input` passes it: 999 elements run,
-/// 1,000 stop with a stack decline at the figure. bsv-rs 0.9.0-beta.5 reads
-/// `None` under a word as the same figure, so only a moved figure, not `None`,
-/// turns this red today.
+/// 1,000 stop with a stack decline at the figure. From bsv-rs 0.11 `None` is
+/// 32,000,000 bytes, which declines the 999, and the budget counts the
+/// scripts' chunk headers beside the stacks.
 #[test]
 fn the_door_memory_figure_declines_the_stack_past_it() {
     let word = ChainParams::mainnet()
@@ -193,5 +196,42 @@ fn the_door_memory_figure_declines_the_stack_past_it() {
     let limit = judge(999).unwrap_err().1.unwrap();
     assert!(matches!(limit.resource, ScriptResource::Stack));
     assert_eq!(limit.limit, 100_000_000);
-    assert_eq!(limit.attempted, 100_032_000);
+    // The 1,000 elements at 100,032 bytes, and the headers of the two
+    // scripts' 1,999 chunks at 32 bytes.
+    assert_eq!(limit.attempted, 100_095_968);
+}
+
+/// #972: a coin whose script is 34 MB, a key and `OP_CHECKSIG` and then data no
+/// spend runs, spent by a well-formed signature: the check's
+/// scriptCode and preimage would pass the door's memory budget, so the spend
+/// was not judged. The call is refused naming the limit, as a resource
+/// decline and not a script verdict, and nothing is written of either
+/// transaction.
+#[tokio::test]
+async fn internalize_declines_a_signature_check_past_the_memory_budget() {
+    let (parent, mut child) = payment(&long_signature_coin());
+    child.inputs_mut()[0].unlocking_script =
+        Some(UnlockingScript::from_hex(JUNK_SIGNATURE).unwrap());
+    let bytes = atomic(
+        &child,
+        vec![(parent.clone(), Some(0)), (child.clone(), None)],
+        &parent,
+    );
+    let mut root: [u8; 32] = hex::decode(parent.id()).unwrap().try_into().unwrap();
+    root.reverse();
+    let tracker = FixtureTracker {
+        roots: vec![(u64::from(HEIGHT), root)],
+        tip: HEIGHT + 6,
+    };
+    let (storage, result) = internalize_on("mainnet", tracker, bytes).await;
+    let error = result.map(|_| ()).unwrap_err();
+    assert_memory_decline(error, &child);
+    let written: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM transactions) + (SELECT COUNT(*) FROM outputs) \
+         + (SELECT COUNT(*) FROM proven_tx_reqs) + (SELECT COUNT(*) FROM proven_txs)",
+    )
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+    assert_eq!(written, 0);
 }

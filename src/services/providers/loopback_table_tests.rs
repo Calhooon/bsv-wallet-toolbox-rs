@@ -303,7 +303,7 @@ where
     let started = std::time::Instant::now();
     let through_table = ask(table.building(|| build(&url))).await;
     let table_took = started.elapsed();
-    // The record quotes these texts and seconds (docs/census/ci-speed-loop-4.md).
+    // Both texts and their times, for a reader running with --nocapture.
     eprintln!("socket ({socket_took:?}): {socket}\ntable ({table_took:?}):  {through_table}");
     (socket, through_table)
 }

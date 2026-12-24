@@ -1,5 +1,7 @@
 # Mutation evidence (#57)
 
+The records named `8ff53482:docs/census/...` are finished and live in git: `git show 8ff53482:docs/census/<file>`.
+
 The independent `Mutants` workflow (`mutants.yml`, named `Nightly mutants` until 2026-10-27) runs on manual dispatch only. Its
 04:41 UTC schedule is off since 2026-10-25 (#153). Two dispatches against beta
 (runs 40126339129 and 40136138380) showed sixteen round-robin shards over 1994
@@ -111,7 +113,7 @@ target reads a door file's text, so the oracle is the reach set; a new target
 that enters a door joins the list in both the config and the workflow's compile
 step. The set came from a probe that logs each door function on entry, run over
 every target once; the table and the figures before and after the widening are
-`docs/census/mutants-oracle-2026-11-01.md`, and the door floors in
+`8ff53482:docs/census/mutants-oracle-2026-11-01.md`, and the door floors in
 `tools/mutants-floor.json` come from the widened figure only.
 
 The 124 door mutants (45 before #572 added `beef_verification/own_word.rs` and
@@ -134,7 +136,7 @@ stored BUMP and demotes nothing`) is on the paths that judge the chain's
 evidence, and six integration targets enter it (`arc_broadcast_body_tests`,
 `caller_complete_funding_tests`, `fixtures`, `immediate_broadcast_hint_tests`,
 `known_ancestor_tests`, `monitor_tests`; the reach table of
-`docs/census/mutants-paths-widened-2026-11-02.md`). That set is not the door
+`8ff53482:docs/census/mutants-paths-widened-2026-11-02.md`). That set is not the door
 oracle's, so the file runs from its own catalogue, `.cargo/mutants-evidence.toml`:
 the lib and those six targets, features `sqlite,remote,bench-support`. The floor's
 oracle is the one whose targets enter the file, never `--lib` alone: a `--lib`-only
@@ -162,7 +164,7 @@ equivalent mutant, counted as missed as cargo-mutants counts it:
   stored rows agree; only the queue's length differs, bounded by the inputs of
   the transactions walked.
 
-The record: `docs/census/mutants-paths-widened-2026-11-02.md`, the section
+The record: `8ff53482:docs/census/mutants-paths-widened-2026-11-02.md`, the section
 after #601, and the complete record's json under `issue_601`.
 
 ## The create door under the door oracle (#604, 2026-11-04)
@@ -192,14 +194,14 @@ counted as missed as cargo-mutants counts them:
   refuses `InsufficientFunds`; a caller-complete plan has a caller input by its
   definition. The two forms agree on every call that reaches the guard.
 
-The record: `docs/census/mutants-complete-2026-11-02.md`, the section after
+The record: `8ff53482:docs/census/mutants-complete-2026-11-02.md`, the section after
 #604, and the json under `issue_604` in it, the widened record and
-`docs/census/mutants-oracle-2026-11-01`.
+`8ff53482:docs/census/mutants-oracle-2026-11-01`.
 
 ## The floors from the complete figure (#534, 2026-11-02)
 
 `tools/mutants-floor.json` holds an entry for every file the complete record
-catalogues (`docs/census/mutants-complete-2026-11-02.{md,json}`: the Mutants
+catalogues (`8ff53482:docs/census/mutants-complete-2026-11-02.{md,json}`: the Mutants
 workflow's set at base `42559923` under the `--lib` oracle, 59.22 percent of
 1,974 viable), written by the owner's 23.5 (c) word and the keeper's reading of
 2026-11-02 10:4xZ. The rule per entry:
@@ -270,7 +272,7 @@ load (one-minute 37) took 122 s alone and held the lib pass to 309 s, past the
 270 s timeout. The ledger, every run's `mutants.out` and log, the queue and the
 driver are under `/Volumes/Lanes/out/bsv-wallet-toolbox-rs/p5-mutants-floors/`.
 The host's load held the floors lane's run at 13 of the 217 survivors; the
-re-measure lane finished the rest on the box (`docs/census/mutants-paths-widened-2026-11-02`),
+re-measure lane finished the rest on the box (`8ff53482:docs/census/mutants-paths-widened-2026-11-02`),
 so every path entry's comment carries its widened figure and its finding rests on it.
 
 ## Filters in cargo-mutants 27.1.0

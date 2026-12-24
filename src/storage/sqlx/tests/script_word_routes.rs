@@ -15,6 +15,9 @@
 use super::process_action_internal;
 use crate::services::mock::MockWalletServices;
 use crate::storage::sqlx::create_action::create_action_internal;
+use crate::storage::sqlx::memory_decline::{
+    assert_memory_decline, long_signature_coin, JUNK_SIGNATURE,
+};
 use crate::storage::sqlx::StorageSqlx;
 use crate::storage::traits::{
     StorageProcessActionArgs, WalletStorageProvider, WalletStorageWriter,
@@ -82,12 +85,23 @@ fn lineage(bad: bool, parent_lock: &str) -> (Transaction, Beef, MockChainTracker
     } else {
         "51".to_string()
     };
-    let grandparent = spend(&"11".repeat(32), "00", 10_000, &coin);
+    lineage_of(&coin, parent_lock, |coin, parent| {
+        if bad {
+            sign_without_forkid(parent, coin, 10_000, &key);
+        }
+    })
+}
+
+/// `lineage` over the grandparent's `coin`, the parent's input as `unlock`
+/// leaves it.
+fn lineage_of(
+    coin: &str,
+    parent_lock: &str,
+    unlock: impl FnOnce(&LockingScript, &mut Transaction),
+) -> (Transaction, Beef, MockChainTracker) {
+    let grandparent = spend(&"11".repeat(32), "00", 10_000, coin);
     let mut parent = spend(&grandparent.id(), "", 9_000, parent_lock);
-    if bad {
-        let coin = &grandparent.outputs()[0].locking_script;
-        sign_without_forkid(&mut parent, coin, 10_000, &key);
-    }
+    unlock(&grandparent.outputs()[0].locking_script, &mut parent);
     let bump = MerklePath::from_coinbase_txid(crate::tid(&grandparent.id()), HEIGHT);
     let mut tracker = MockChainTracker::new(HEIGHT + 6);
     tracker.add_root(HEIGHT, bump.compute_root(None).unwrap().to_string());
@@ -446,6 +460,21 @@ async fn process_new_tx_refuses_its_own_input_without_forkid() {
     }
 }
 
+/// #972: the wallet's own signed input whose signature check would pass the
+/// memory budget was not judged: the call is refused naming the limit, and
+/// the action stays `unsigned` with no request, neither ended nor failed.
+#[tokio::test]
+async fn process_new_tx_declines_its_own_input_past_the_memory_budget() {
+    let (storage, user_id) = store().await;
+    let (parent, mut beef, tracker) = lineage(false, &long_signature_coin());
+    let child = spend(&parent.id(), JUNK_SIGNATURE, 8_000, "51");
+    storage.set_services(Arc::new(MockWalletServices::new()));
+    storage.set_chain_tracker(Arc::new(tracker)).await;
+    let processed = sign_on(&storage, user_id, &mut beef, &child, false).await;
+    assert_memory_decline(processed.unwrap_err(), &child);
+    assert_eq!(signed_rows(&storage).await, ("unsigned".into(), 0));
+}
+
 // processAction: a new signed transaction's call joining stored members
 
 /// A transaction proven at `HEIGHT + 1`, its root added to `tracker`, and a
@@ -641,6 +670,29 @@ async fn assert_create_refused(txid_only: bool) {
     eprintln!("returnTXIDOnly={txid_only}; action rows={actions}");
     assert_forkid_refusal(created.unwrap_err(), &parent);
     assert_eq!(actions, 0);
+}
+
+/// #972: the caller's unproven parent spends a coin whose signature check
+/// would pass the memory budget, so it was not judged: the call is refused
+/// naming the limit, before anything is written.
+#[tokio::test]
+async fn create_declines_a_caller_parent_past_the_memory_budget() {
+    let (storage, user_id) = store().await;
+    let p2pkh = "76a914dbc0a7c84983c5bf199b7b2d41b3acf0408ee5aa88ac";
+    let (parent, mut beef, tracker) = lineage_of(&long_signature_coin(), p2pkh, |_, parent| {
+        parent.inputs_mut()[0].unlocking_script =
+            Some(UnlockingScript::from_hex(JUNK_SIGNATURE).unwrap());
+    });
+    let args = caller_args(&parent, &beef.to_binary().unwrap(), false);
+    let created = create_action_internal(&storage, Some(&tracker), user_id, args).await;
+    assert_memory_decline(created.map(|_| ()).unwrap_err(), &parent);
+    let written: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM transactions) + (SELECT COUNT(*) FROM proven_tx_reqs)",
+    )
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+    assert_eq!(written, 0);
 }
 
 /// Control: the same shape, every input passing the word, is created.

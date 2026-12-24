@@ -10,8 +10,7 @@ remaining steps are skipped and the job reports success; any other path runs
 the job's full set. The docs set, exactly:
 
   docs        every path under docs/, every *.md (HANDOFF.md, CHANGELOG.md,
-              README.md, a CLAUDE.md under src/, benches/README.md);
-              docs/census/*.json and docs/lanes/*.md among them
+              README.md, a CLAUDE.md under src/, benches/README.md)
   not docs    a *.md under a directory a test or a tool reads
               at run time or that decides what runs: tests/ (the fixture
               readers walk their data directories, storage_wire parses

@@ -9,7 +9,18 @@
 //! a recorded answer is read by the providers as a socket's would be, and
 //! the texts the transport itself produces (a send fault, an error status,
 //! a body that fails to decode) are reqwest 0.12's, byte for byte. The
-//! differences are named in `docs/census/ci-speed-loop-4.md`.
+//! differences:
+//!
+//! | difference | the socket | the table |
+//! |---|---|---|
+//! | no table installed, `bench-support` on, a host that is not loopback | production's `error sending request for url (<url>)` | the #182 refusal, `test/bench transport refuses non-loopback host <host>` |
+//! | a client built at call time, outside `building` (fiat rates, the Arcade event stream, the BRC-104 peer, a lookup or storage client) | as above | the #182 refusal, as above |
+//! | the error's source chain, `is_connect`, `is_timeout` | reqwest's error with its hyper source | the text alone, no source; the crate reads neither |
+//! | a redirect | followed under the #182 policy | a recorded 3xx is the answer |
+//! | a body cut short, a slow body | `error decoding response body` or `request or response body error` | no form: a body is whole |
+//! | a delayed answer, a client timeout | the client's timer | no timer; a timeout's text is `SendFault` |
+//! | a charset other than UTF-8 | decoded by `Content-Type` | UTF-8 with replacement, a leading BOM dropped |
+//! | a status with no canonical phrase, or a server's own phrase, through `error_for_status` | the server's phrase: `(599 <none>)`, `(500 Oops)` | the `StatusCode` text: `(599 <unknown status code>)` |
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

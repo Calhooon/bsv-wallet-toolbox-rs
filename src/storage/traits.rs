@@ -652,8 +652,10 @@ pub trait WalletStorageWriter: WalletStorageReader {
     /// SQL storage) does it all in one write transaction, so a refusal
     /// leaves nothing written. This default runs `create_action`, the signer
     /// and `process_action` as separate steps, aborting the action when the
-    /// signer or the process step refuses (a busy there is then a
-    /// `StorageError`: the abort wrote), and refuses an `offer` and a
+    /// signer refuses or the process step refuses the signed transaction
+    /// itself (`Error::TransactionRefused`); any other process error ends
+    /// nothing, the action left as the store holds it (#980; a busy there is
+    /// a `StorageError`: the create step wrote). It refuses an `offer` and a
     /// `must_spend` list, which it cannot enforce.
     async fn create_action_at_door(
         &self,
@@ -719,7 +721,9 @@ pub trait WalletStorageWriter: WalletStorageReader {
                 }),
             }),
             Err(e) => {
-                if let Err(abort_err) = abort(&e).await {
+                if !matches!(e, Error::TransactionRefused(_)) {
+                    tracing::warn!(reference = %created.reference, error = %e, "createAction's process step was not answered with a refusal of the transaction; the action is left as the store holds it");
+                } else if let Err(abort_err) = abort(&e).await {
                     tracing::error!(reference = %created.reference, error = %abort_err, "Failed to abort transaction after process error");
                 }
                 Err(DoorRefusal::Process(not_busy(e)))

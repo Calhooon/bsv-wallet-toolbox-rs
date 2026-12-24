@@ -2,7 +2,7 @@
 # word of 2026-11-01 14:1xZ, 23.5 (c), and 14:4xZ; #535): their witnesses live in
 # the `fixtures` suite and five other integration targets as well as the lib, so
 # the oracle is the lib and every integration target that enters a door function
-# (docs/census/mutants-oracle-2026-11-01.md, the reach table), under the CI
+# (git show 8ff53482:docs/census/mutants-oracle-2026-11-01.md, the reach table), under the CI
 # integration step's features. A target that never enters a file's functions
 # cannot kill its mutants; a new target that does is added here.
 # `.cargo/mutants.toml` excludes these files; the Mutants workflow runs this

@@ -75,11 +75,11 @@ async fn process_action_takes_only_one_whole_transaction() {
                 .process_action(&auth, process(raw.clone(), reference))
                 .await;
             match refused {
-                Err(Error::ValidationError(why)) => assert!(
+                Err(Error::TransactionRefused(why)) => assert!(
                     why.starts_with("raw_tx is not one whole transaction: "),
                     "{what}: {why}"
                 ),
-                other => panic!("{what}: expected a validation error, got {other:?}"),
+                other => panic!("{what}: expected the transaction refused, got {other:?}"),
             }
         }
         let status: String =
