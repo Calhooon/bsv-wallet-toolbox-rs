@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use super::super::contested_change::{ask_for_proof_on, shown_mined_on};
 use super::stale_proofs::may_be_taken;
 use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
@@ -48,13 +49,24 @@ async fn invalid_word_candidates_on(
 }
 
 /// Check 1's write: [`invalid_word_rows_on`]'s rows `failed`, on its
-/// write. Returns their ids.
+/// write, but those a transaction built on them shows in the chain, whose
+/// request asks for their proof again. Returns their ids.
 async fn fail_invalid_word_rows_on(
     conn: &mut sqlx::SqliteConnection,
     ask: &super::super::competitor_proof::WordAsk,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
-    let failed_ids = invalid_word_rows_on(conn, ask, now).await?;
+    let mut failed_ids = invalid_word_rows_on(conn, ask, now).await?;
+    let shown = shown_mined_on(conn, &failed_ids).await?;
+    for id in &shown {
+        let txid: String =
+            sqlx::query_scalar("SELECT txid FROM transactions WHERE transaction_id = ?")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?;
+        ask_for_proof_on(conn, &txid, now).await?;
+    }
+    failed_ids.retain(|id| !shown.contains(id));
     update_by_ids_on(
         conn,
         "UPDATE transactions SET status = 'failed', updated_at = ?",
@@ -445,16 +457,25 @@ impl StorageSqlx {
         // its success, and this pass finishes it. A root is a failed
         // transaction whose req is `invalid` or `doubleSpend`, with no chain
         // evidence, spent by a transaction neither `failed` nor `completed`
-        // (one not signed yet among them); retiring from it is the abort's own retirement (outside
+        // (one not signed yet among them): by the coin's row, or by its bytes,
+        // as the records of what is built on an ended one have it
+        // (`contested_change`). Retiring from it is the abort's own retirement (outside
         // inputs released only on verification). A root with a completed
         // descendant, or a descendant with chain evidence, is left.
         let roots: Vec<(i64, String)> = sqlx::query_as(
             r#"
+            WITH spent(maker, child) AS (
+              SELECT o.transaction_id, o.spent_by FROM outputs o WHERE o.spent_by IS NOT NULL
+              UNION ALL
+              SELECT o.transaction_id, json_extract(e.details, '$.transactionId')
+              FROM monitor_events e
+              CROSS JOIN outputs o ON o.output_id = json_extract(e.details, '$.outputId')
+              WHERE e.event = 'inputHeldByAnother' AND json_valid(e.details))
             SELECT DISTINCT p.transaction_id, p.txid
             FROM transactions p
             JOIN proven_tx_reqs r ON r.txid = p.txid
-            JOIN outputs o ON o.transaction_id = p.transaction_id
-            JOIN transactions c ON c.transaction_id = o.spent_by
+            JOIN spent ON spent.maker = p.transaction_id
+            JOIN transactions c ON c.transaction_id = spent.child
             WHERE p.status = 'failed'
               AND p.txid IS NOT NULL
               AND r.status IN ('invalid', 'doubleSpend')

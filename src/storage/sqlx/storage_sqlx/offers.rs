@@ -27,6 +27,7 @@ use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STAT
 use crate::services::cadence::{
     next_act, send_waiting_reask_minutes, NextAct, OfferPace, Standing, Whose,
 };
+use crate::storage::sqlx::contested_change::{ask_for_proof_on, shown_mined_txid_on};
 use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::process_action::{reconcile_tx_status_via_services, AliveCheck};
 use crate::storage::sqlx::recovery_records::{carried_whole, record_posted_on};
@@ -365,6 +366,12 @@ impl StorageSqlx {
                 .await?;
             commit(tx).await?;
             tracing::warn!(txid = %txid, ?alive, marker = "received_hold_not_ended", "a received payment no broadcaster took is not ended: not every status source answered that it is absent, or a take of it is on record; asked again later");
+            return Ok("sending");
+        }
+        if shown_mined_txid_on(&mut tx, txid).await? {
+            // A transaction built on it is proven: the chain holds it.
+            ask_for_proof_on(&mut tx, txid, now).await?;
+            commit(tx).await?;
             return Ok("sending");
         }
         let offers = state.offers_nobody_took();
