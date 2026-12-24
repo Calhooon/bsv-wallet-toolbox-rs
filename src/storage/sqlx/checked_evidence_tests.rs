@@ -15,14 +15,12 @@ use chrono::Utc;
 
 use super::competitor_proof::{apply_take_on, TakeApplied, TakeRows};
 use super::held_receipt_scope_tests::{
-    p_raw, r_raw, read, review_invalid, seed, user, write_word, z_spends_c, Cell, Writer, HEIGHT,
+    p_raw, r_raw, read, review_invalid, seed, write_word, z_spends_c, Cell, Writer, HEIGHT,
     PAYMENT, P_HEIGHT,
 };
-use super::reorg_tests::{single_leaf_bump, storage, txid_of};
-use super::sync::{entity_names, get_sync_chunk_internal, process_sync_chunk_internal};
+use super::reorg_tests::{single_leaf_bump, txid_of};
 use super::void_lineage_tests::serving;
 use crate::services::WalletServices;
-use crate::storage::traits::{RequestSyncChunkArgs, SyncOffset};
 use crate::storage::MonitorStorage;
 
 /// A tracker that cannot answer.
@@ -53,14 +51,6 @@ pub(super) async fn checked(c: &Cell, txid: &str) -> bool {
         .fetch_one(c.s.pool())
         .await
         .unwrap()
-}
-
-/// A sync offset at the start of `name`.
-fn from_zero(name: &str) -> SyncOffset {
-    SyncOffset {
-        name: name.to_string(),
-        offset: 0,
-    }
 }
 
 /// With a tracker that refutes every root, a take of P is applied and Y's
@@ -124,16 +114,13 @@ async fn the_ask_keeps_the_competitors_checked_proof() {
 }
 
 /// Z's R and its proof row in `c`'s store, at a height whose root our
-/// headers do not carry, with no root-check record.
+/// headers do not carry, with no root-check record: a row a chunk wrote
+/// while the store held Z alone.
 async fn synced_r(c: &Cell) {
-    let other = storage().await;
-    // Z is the third user of either store (the rows' references name it).
-    user(&other, &"a".repeat(66)).await;
-    user(&other, &"b".repeat(66)).await;
-    z_spends_c(&other, "completed").await;
+    z_spends_c(&c.s, "completed").await;
     let r = txid_of(&r_raw());
     super::reorg_tests::insert_proven(
-        &other,
+        &c.s,
         &r,
         950,
         &"0".repeat(64),
@@ -141,38 +128,14 @@ async fn synced_r(c: &Cell) {
         &single_leaf_bump(950, &r),
     )
     .await;
-    // A user's chunk carries the proofs its transactions are linked to.
     sqlx::query(
         "UPDATE transactions SET proven_tx_id = (SELECT proven_tx_id FROM proven_txs WHERE txid = ?1)
          WHERE txid = ?1",
     )
     .bind(&r)
-    .execute(other.writer())
+    .execute(c.s.writer())
     .await
     .unwrap();
-    let identity = "c".repeat(66);
-    crate::storage::WalletStorageWriter::find_or_insert_user(&c.s, &identity)
-        .await
-        .unwrap();
-    let args = RequestSyncChunkArgs {
-        from_storage_identity_key: "0".repeat(64),
-        to_storage_identity_key: "0".repeat(64),
-        identity_key: identity,
-        since: None,
-        max_rough_size: 1_000_000,
-        max_items: 1000,
-        offsets: vec![
-            from_zero(entity_names::PROVEN_TX),
-            from_zero(entity_names::OUTPUT_BASKET),
-            from_zero(entity_names::TRANSACTION),
-            from_zero(entity_names::OUTPUT),
-        ],
-    };
-    let chunk = get_sync_chunk_internal(&other, args.clone()).await.unwrap();
-    let mut map = crate::storage::SyncMap::default();
-    process_sync_chunk_internal(&c.s, args, chunk, &mut map)
-        .await
-        .unwrap();
     let placed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proven_txs WHERE txid = ?")
         .bind(&r)
         .fetch_one(c.s.pool())

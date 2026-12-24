@@ -236,6 +236,16 @@ pub enum Error {
     #[error("Sync conflict: {0}")]
     SyncConflict(String),
 
+    /// A sync chunk came to a store that holds more than one user, or that
+    /// one user has and another's chunk came to: refused whole, nothing
+    /// written. Such a store is an active store only; a host backs up to a
+    /// store of the wallet's own. A `StorageClient` answers it for a server
+    /// that refused with this text. The Display begins exactly
+    /// `Shared store: `; at the boundary it is
+    /// `WalletRefusalClass::InvalidOperation`.
+    #[error("Shared store: a store that holds more than one user takes no sync chunk")]
+    SharedStore,
+
     /// A lock could not be acquired within the timeout period.
     #[error("Lock acquisition timed out: {0}")]
     LockTimeout(String),
@@ -406,6 +416,7 @@ impl From<Error> for bsv_rs::Error {
             | Error::InvalidTransactionStatus(_)
             | Error::UnspendableCoin { .. }
             | Error::FailedAncestor { .. }
+            | Error::SharedStore
             | Error::Duplicate { .. } => WalletRefusalClass::InvalidOperation,
             Error::AccessDenied(_) | Error::AuthenticationRequired => {
                 WalletRefusalClass::Unauthorized

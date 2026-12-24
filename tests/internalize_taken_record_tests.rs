@@ -320,12 +320,11 @@ async fn a_request_word_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
         let root = PrivateKey::random();
         let (beef, output, txid) = paying(&root, &PrivateKey::random().public_key(), "c3luYw==");
         let wallet = common::wallet_posting("taken-record", &root, no_answer()).await;
-        let other = PrivateKey::random().public_key().to_hex();
-        wallet.storage().find_or_insert_user(&other).await.unwrap();
+        let own = root.public_key().to_hex();
         let sync_args = RequestSyncChunkArgs {
             from_storage_identity_key: "elsewhere".into(),
             to_storage_identity_key: "here".into(),
-            identity_key: other.clone(),
+            identity_key: own.clone(),
             since: None,
             max_rough_size: 100_000,
             max_items: 100,
@@ -335,7 +334,7 @@ async fn a_request_word_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
         let chunk = SyncChunk {
             from_storage_identity_key: "elsewhere".into(),
             to_storage_identity_key: "here".into(),
-            user_identity_key: other,
+            user_identity_key: own,
             proven_tx_reqs: Some(vec![TableProvenTxReq {
                 proven_tx_req_id: 7,
                 txid: txid.clone(),
@@ -496,13 +495,7 @@ async fn a_proof_row_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
     let root_b = PrivateKey::random();
     let (beef, output, txid) = paying(&root_b, &PrivateKey::random().public_key(), "cHJvb2Y=");
     let wallet_b = common::wallet_posting("taken-record", &root_b, no_answer()).await;
-    let user_a = PrivateKey::random().public_key().to_hex();
-    wallet_b
-        .storage()
-        .find_or_insert_user(&user_a)
-        .await
-        .unwrap();
-    let (sync_args, mut chunk) = chunk_for(&user_a);
+    let (sync_args, mut chunk) = chunk_for(&root_b.public_key().to_hex());
     let now = chrono::Utc::now();
     // A row the sync door stores: its path proves its own bytes with its
     // root. No tracker of this store checked that root.

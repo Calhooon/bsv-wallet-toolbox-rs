@@ -111,6 +111,10 @@ pub async fn answer(
         "findProvenTxReqs" => {
             serde_json::to_value(store.find_proven_tx_reqs(auth, param(&body, 0)).await?)
         }
+        "processSyncChunk" => {
+            let (args, chunk) = (param(&body, 0), param(&body, 1));
+            serde_json::to_value(store.process_sync_chunk(args, chunk).await?)
+        }
         other => panic!("{other} is not served here"),
     };
     Ok(result.unwrap())

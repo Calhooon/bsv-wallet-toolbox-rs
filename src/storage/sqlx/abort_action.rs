@@ -40,8 +40,7 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
-use super::held_receipts::checked_proof_condition;
-use super::shared_request::{checked_proof_id_on, is_shared_on};
+use super::held_receipts::{checked_proof_condition, has_checked_proof_on};
 use super::storage_sqlx::{end_request_beside_on, request_need_on, Beside, EndedOn, RequestNeed};
 use super::StorageSqlx;
 
@@ -407,8 +406,8 @@ async fn request_accepting_word(
     let Some((status, history, proof)) = req else {
         return Ok(None);
     };
-    let linked = proof.is_some()
-        && (own.is_none() || checked_proof_id_on(&mut *conn, txid).await?.is_some());
+    let linked =
+        proof.is_some() && (own.is_none() || has_checked_proof_on(&mut *conn, txid).await?);
     if matches!(
         status.as_str(),
         "unmined" | "callback" | "unconfirmed" | "completed" | "unfail"
@@ -429,6 +428,16 @@ async fn request_accepting_word(
         return Ok(Some("acceptance in the request's post history".to_string()));
     }
     Ok(None)
+}
+
+/// Do transactions of more than one user name `txid`?
+async fn is_shared_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT COUNT(DISTINCT user_id) > 1 FROM transactions WHERE txid = ?")
+            .bind(txid)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
 }
 
 /// Does the broadcast memory hold a word of `txid`?
@@ -464,8 +473,8 @@ async fn proof_accepting_word(
     own: Option<i64>,
 ) -> Result<Option<String>> {
     if own.is_some() {
-        let checked = checked_proof_id_on(&mut *conn, txid).await?;
-        return Ok(checked.map(|_| "a stored merkle proof".to_string()));
+        let checked = has_checked_proof_on(&mut *conn, txid).await?;
+        return Ok(checked.then(|| "a stored merkle proof".to_string()));
     }
     let proof: Option<i64> =
         sqlx::query_scalar("SELECT proven_tx_id FROM proven_txs WHERE txid = ?")

@@ -203,6 +203,15 @@ fn failed_ancestor() {
 }
 
 #[test]
+fn shared_store() {
+    assert_refusal(
+        Error::SharedStore,
+        WalletRefusalClass::InvalidOperation,
+        "Shared store: a store that holds more than one user takes no sync chunk",
+    );
+}
+
+#[test]
 fn entity_not_found() {
     for entity in [
         "transaction",

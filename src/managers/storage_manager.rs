@@ -1293,7 +1293,10 @@ impl WalletStorageManager {
             .collect()
     }
 
-    /// Updates all backup storages from the active storage.
+    /// Updates all backup storages from the active storage. A backup that
+    /// holds other users takes no chunk: the backups after it are updated all
+    /// the same, then the call answers `Error::SharedStore`. Any other error
+    /// ends the call where it happens.
     pub async fn update_backups(&self) -> Result<String> {
         // Under the sync lock: a switch this call waited behind has moved the
         // backups.
@@ -1309,20 +1312,21 @@ impl WalletStorageManager {
         // A `set_active` from another task can run between two of these
         // syncs: each backup is synced only while it is still a backup, as
         // read under the sync lock.
+        let mut refused = Ok(());
         for backup in backups {
-            match self
-                .sync_to_writer_from_active(&auth.identity_key, backup.clone(), true)
-                .await?
-            {
-                Some(sync_result) => log.push_str(&sync_result.log),
-                None => log.push_str(&format!(
+            let synced = self.sync_to_writer_from_active(&auth.identity_key, backup.clone(), true);
+            match synced.await {
+                Err(Error::SharedStore) => refused = Err(Error::SharedStore),
+                Err(e) => return Err(e),
+                Ok(Some(sync_result)) => log.push_str(&sync_result.log),
+                Ok(None) => log.push_str(&format!(
                     "syncToWriter passes over {}: no longer a backup\n",
                     backup.storage_name()
                 )),
             }
         }
 
-        Ok(log)
+        refused.map(|()| log)
     }
 
     /// Synchronizes from the active storage to a writer storage.

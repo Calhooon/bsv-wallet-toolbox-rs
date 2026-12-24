@@ -642,6 +642,11 @@ impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
                     message = %rpc_error.message,
                     "JSON-RPC error from storage server"
                 );
+                // A store of several users takes no sync chunk: typed here
+                // as at the store, whatever name its server gave the text.
+                if rpc_error.message == Error::SharedStore.to_string() {
+                    return Err(Error::SharedStore);
+                }
                 // The reference's client rebuilds the server's WalletError
                 // by name (StorageClient.ts:178-181); outside its whitelist,
                 // or malformed, the generic text.
