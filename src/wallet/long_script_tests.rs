@@ -1139,6 +1139,276 @@ async fn an_output_the_bytes_do_not_have_is_not_held() {
     assert_eq!(answer().await, Err(refusal(format!("{other}.0"))));
 }
 
+/// Two actions whose first outputs have long scripts, `first.0` of 12,000
+/// bytes and `second.0` of 20,000.
+async fn two_long() -> (tempfile::TempDir, TestWallet, String, String) {
+    let (dir, wallet) = funded(6).await;
+    let mut txids = Vec::new();
+    for locks in [vec![long_lock(12_000), vec![0x51]], vec![long_lock(20_000)]] {
+        let made = wallet.create_action(action(locks, None), Some(ORIGINATOR));
+        txids.push(made.await.unwrap().txid.unwrap().to_string());
+    }
+    let second = txids.pop().unwrap();
+    (dir, wallet, txids.pop().unwrap(), second)
+}
+
+/// `id`'s row made to name `txid`, its link to its transaction as it was.
+async fn name_another(store: &StorageSqlx, id: i64, txid: &str) {
+    sqlx::query("UPDATE outputs SET txid = ? WHERE output_id = ?")
+        .bind(txid)
+        .bind(id)
+        .execute(store.writer())
+        .await
+        .unwrap();
+}
+
+fn not_held(outpoint: &str) -> String {
+    format!(
+        "Storage error: the locking script of output {outpoint} is not held: \
+         neither its row nor the transaction's bytes in this store give it"
+    )
+}
+
+/// What each reader answers about the script of the row `id`, whose own txid
+/// is `other` and whose transaction is another: the error, or its length.
+async fn answers_of_row(
+    store: &StorageSqlx,
+    auth: &AuthId,
+    id: i64,
+    other: &str,
+) -> Vec<(&'static str, Answer)> {
+    let user_id = auth.user_id.unwrap();
+    let said = |script: Option<Vec<u8>>| format!("{:?} bytes", script.map(|s| s.len()));
+    let scripts = listing(OutputInclude::LockingScripts);
+    let listed = store.list_outputs(auth, scripts).await;
+    let found = store.find_outputs(auth, FindOutputsArgs::default()).await;
+    let by_outpoint = store.find_output_by_outpoint(user_id, other, 0).await;
+    let actions = store.list_actions(auth, listed_actions(true)).await;
+    vec![
+        (
+            "listOutputs",
+            listed
+                .map(|l| said(l.outputs[0].locking_script.clone()))
+                .map_err(|e| e.to_string()),
+        ),
+        (
+            "find_outputs",
+            found
+                .map(|f| {
+                    let row = f.into_iter().find(|o| o.output_id == id);
+                    said(row.unwrap().locking_script)
+                })
+                .map_err(|e| e.to_string()),
+        ),
+        (
+            "by outpoint",
+            by_outpoint
+                .map(|o| said(o.unwrap().locking_script))
+                .map_err(|e| e.to_string()),
+        ),
+        (
+            "listActions, outputs",
+            actions
+                .map(|_| "every script".to_string())
+                .map_err(|e| e.to_string()),
+        ),
+    ]
+}
+
+/// A row that names one transaction and links to another is not believed: its
+/// script is not held, and the error names the output of the transaction it
+/// links to, from every reader, here and in a store that took the chunk.
+#[tokio::test]
+async fn a_row_that_names_two_transactions_has_no_script_to_answer() {
+    let unknown = "ab".repeat(32);
+    for held in [true, false] {
+        let (_dir, wallet, first, second) = two_long().await;
+        let other = if held { &second } else { &unknown };
+        let (store, auth) = (wallet.storage(), auth(&wallet));
+        let id = row_id(store, &first, 0).await;
+        name_another(store, id, other).await;
+        let want = Err(not_held(&format!("{first}.0")));
+        let mut wrong = Vec::new();
+        let mut judge = |place: &str, answers: Vec<(&str, Answer)>| {
+            for (reader, answer) in answers {
+                println!("{place}, {reader}: {answer:?}");
+                if answer != want {
+                    wrong.push(format!("{place}, {reader}"));
+                }
+            }
+        };
+        judge("here", answers_of_row(store, &auth, id, other).await);
+
+        let identity = wallet.identity_key();
+        let chunk = store.get_sync_chunk(chunk_args(identity)).await.unwrap();
+        let sent = chunk.outputs.as_ref().unwrap();
+        let row = sent.iter().find(|o| o.output_id == id).unwrap();
+        let carried = row.locking_script.as_ref().map(Vec::len);
+        let (copy, copy_auth) = synced(identity, chunk).await;
+        let copied: i64 = sqlx::query_scalar(
+            "SELECT o.output_id FROM outputs o JOIN transactions t USING (transaction_id) \
+             WHERE t.txid = ? AND o.vout = 0",
+        )
+        .bind(&first)
+        .fetch_one(copy.pool())
+        .await
+        .unwrap();
+        judge(
+            "the copy",
+            answers_of_row(&copy, &copy_auth, copied, other).await,
+        );
+
+        // A spend of the outpoint the row names is refused by name.
+        let spent = spend(&wallet, &[(other, 0)]).await;
+        println!("createAction: {spent:?}");
+        if !spent.is_err_and(|e| e.to_string().contains(&format!("{other}.0"))) {
+            wrong.push("createAction".to_string());
+        }
+        assert!(wrong.is_empty(), "held {held}: {wrong:#?}");
+        assert_eq!(carried, None, "the chunk carries the row as stored");
+    }
+}
+
+/// The source script of an input whose coin's row was damaged after its spend.
+#[tokio::test]
+async fn an_input_whose_row_names_two_transactions_has_no_source_script() {
+    let (_dir, wallet, first, second) = two_long().await;
+    let (store, auth) = (wallet.storage(), auth(&wallet));
+    spend(&wallet, &[(&first, 0)]).await.unwrap();
+    name_another(store, row_id(store, &first, 0).await, &second).await;
+    let answer = store.list_actions(&auth, listed_actions(false));
+    let answered = answer.await.map(|listed| {
+        let inputs = listed.actions.into_iter().flat_map(|a| a.inputs);
+        let scripts = inputs.flatten().filter_map(|i| i.source_locking_script);
+        scripts.map(|script| script.len()).max()
+    });
+    assert_eq!(
+        answered.map_err(|e| e.to_string()),
+        Err(not_held(&format!("{first}.0")))
+    );
+}
+
+/// The wallet's own coin whose row names another coin's transaction: neither
+/// signed when it is offered nor allocated as change.
+#[tokio::test]
+async fn a_change_coin_that_names_two_transactions_is_not_taken() {
+    let mut wrong = Vec::new();
+    for offered in [true, false] {
+        let (_dir, wallet) = wallet().await;
+        let store = wallet.storage();
+        let coin = fund_tagged(&wallet, &own_lock(&wallet), 0).await;
+        let other = fund_tagged(&wallet, &own_lock(&wallet), 1).await;
+        let other: String = sqlx::query_scalar(
+            "UPDATE outputs SET spendable = 0 WHERE output_id = ? RETURNING txid",
+        )
+        .bind(other)
+        .fetch_one(store.writer())
+        .await
+        .unwrap();
+        let (own, vout): (String, i64) = sqlx::query_as(
+            "UPDATE outputs SET locking_script = NULL WHERE output_id = ? RETURNING txid, vout",
+        )
+        .bind(coin)
+        .fetch_one(store.writer())
+        .await
+        .unwrap();
+        name_another(store, coin, &other).await;
+        let answer = if offered {
+            let args = action(vec![vec![0x51]], None);
+            wallet
+                .create_action_offering(args, Some(ORIGINATOR), &[coin], &[coin])
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else {
+            let basket = store
+                .find_or_create_default_basket(wallet.user_id)
+                .await
+                .unwrap();
+            store
+                .allocate_change_input(wallet.user_id, basket.basket_id, 1_000, false, 0)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        println!("offered {offered}: {answer:?}");
+        let named = not_held(&format!("{own}.{vout}"));
+        if !answer.is_err_and(|refused| refused.contains(&named)) {
+            wrong.push(offered);
+        }
+    }
+    assert!(wrong.is_empty(), "offered: {wrong:?}");
+}
+
+/// The locked inputs' re-check asks nobody about a coin whose row names two
+/// transactions, and keeps it.
+#[tokio::test]
+async fn the_locked_inputs_review_asks_nobody_about_a_row_that_names_two_transactions() {
+    let (_dir, wallet, first, second) = two_long().await;
+    let store = wallet.storage();
+    let id = row_id(store, &first, 0).await;
+    let spender = spend(&wallet, &[(&first, 0)]).await.unwrap();
+    fail(store, &spender).await;
+    name_another(store, id, &second).await;
+    wallet.services().reset_history();
+    let report = store
+        .recheck_locked_inputs(wallet.services(), 20, false)
+        .await
+        .unwrap();
+    let nobody: [&str; 0] = [];
+    assert_eq!(asked(wallet.services(), &first), nobody);
+    assert_eq!(asked(wallet.services(), &second), nobody);
+    let check = report.checks.iter().find(|c| c.output_id == id).unwrap();
+    assert_eq!(check.verdict, crate::LockedInputVerdict::Unknown);
+}
+
+/// So does the walk of a dead chain, and so does the unfail task's try of a
+/// withheld output.
+#[tokio::test]
+async fn the_other_reviews_ask_nobody_about_a_row_that_names_two_transactions() {
+    let nobody: [&str; 0] = [];
+    let (_dir, wallet, first, second) = two_long().await;
+    let store = wallet.storage();
+    let id = row_id(store, &first, 0).await;
+    let done = wallet
+        .create_action(action(vec![vec![0x61]], None), Some(ORIGINATOR))
+        .await
+        .unwrap();
+    let root = done.txid.unwrap().to_string();
+    spend(&wallet, &[(&root, 0), (&first, 0)]).await.unwrap();
+    name_another(store, id, &second).await;
+    wallet.services().reset_history();
+    let root_id = sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+        .bind(&root)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    store
+        .retire_poisoned_descendants(Some(wallet.services()), &root, root_id, Utc::now())
+        .await
+        .unwrap();
+    let dead_chain = [&first, &second].map(|txid| asked(wallet.services(), txid));
+    let locked: bool = sqlx::query_scalar(
+        "SELECT spendable = 0 AND spent_by IS NOT NULL FROM outputs WHERE output_id = ?",
+    )
+    .bind(id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+
+    let (_dir, wallet, first, second) = two_long().await;
+    let store = wallet.storage();
+    let id = row_id(store, &first, 0).await;
+    let services = withhold(store, &first).await;
+    name_another(store, id, &second).await;
+    store.un_fail().await.unwrap();
+    let withheld = [&first, &second].map(|txid| asked(&services, txid));
+    println!("the dead chain: {dead_chain:?}, withheld: {withheld:?}");
+    assert_eq!(dead_chain, [nobody, nobody], "the dead chain");
+    assert_eq!(withheld, [nobody, nobody], "withheld");
+    assert!(locked, "the coin stays locked");
+}
+
 /// 100 long scripts of 10 transactions, their rows interleaved: each reader
 /// reads and hashes each transaction's bytes once a call, and so does a
 /// `createAction` that spends them all.

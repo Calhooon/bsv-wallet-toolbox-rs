@@ -9,7 +9,8 @@
 //! that hashes to the txid ([`hashing_copy_on`], as every other read of a held
 //! transaction) is parsed, and the script is that of its output `vout`. The
 //! place the row gives (`script_offset`, `script_length`) decides nothing: it
-//! may be damaged, or another store's word brought by a sync.
+//! may be damaged, or another store's word brought by a sync. A row whose own
+//! txid and its transaction's differ names two outputs, and gets neither's.
 
 use super::storage_sqlx::hashing_copy_on;
 use super::StorageSqlx;
@@ -32,7 +33,8 @@ pub(super) enum KeptScript {
     /// change output of it has no script.
     NotSigned,
     /// The output (`txid.vout`) whose script the store does not hold: no held
-    /// copy hashes to the txid, or the transaction has no such output.
+    /// copy hashes to the txid, the transaction has no such output, or the
+    /// row's own txid is not that of the transaction it links to.
     NotHeld(String),
 }
 
@@ -70,16 +72,20 @@ impl KeptScripts {
         conn: &mut SqliteConnection,
         output_id: i64,
     ) -> Result<KeptScript> {
-        let (txid, vout): (Option<String>, i64) = sqlx::query_as(
-            "SELECT COALESCE(NULLIF(o.txid, ''), NULLIF(t.txid, '')), o.vout \
+        let (named, linked, vout): (Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT NULLIF(o.txid, ''), NULLIF(t.txid, ''), o.vout \
              FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
              WHERE o.output_id = ?",
         )
         .bind(output_id)
         .fetch_one(&mut *conn)
         .await?;
-        let Some(txid) = txid else {
-            return Ok(KeptScript::NotSigned);
+        let txid = match (named, linked) {
+            (Some(named), Some(linked)) if named != linked => {
+                return Ok(KeptScript::NotHeld(format!("{linked}.{vout}")));
+            }
+            (Some(txid), _) | (None, Some(txid)) => txid,
+            (None, None) => return Ok(KeptScript::NotSigned),
         };
         if !self.read.contains_key(&txid) {
             #[cfg(test)]
