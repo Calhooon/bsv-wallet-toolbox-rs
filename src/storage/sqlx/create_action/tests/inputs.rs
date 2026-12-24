@@ -319,6 +319,17 @@ async fn remove_stored_field(storage: &StorageSqlx, txid: &str, field: MissingSt
                 .execute(storage.writer())
                 .await
                 .unwrap();
+            // The bytes answer a script the row does not hold (#997).
+            for forget in [
+                "UPDATE transactions SET raw_tx = NULL WHERE txid = ?",
+                "UPDATE proven_txs SET raw_tx = X'' WHERE txid = ?",
+            ] {
+                sqlx::query(forget)
+                    .bind(txid)
+                    .execute(storage.writer())
+                    .await
+                    .unwrap();
+            }
         }
         MissingStoredField::Satoshis => {
             // Only this in-memory fixture permits NULL. The production schema

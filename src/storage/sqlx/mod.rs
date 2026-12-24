@@ -68,7 +68,7 @@ use crate::storage::beef_verification;
 use crate::wallet::label;
 #[cfg(test)]
 mod beef_site_bytes_tests;
-mod kept_script;
+pub(crate) mod kept_script;
 mod locked_inputs;
 #[cfg(test)]
 mod memory_decline;

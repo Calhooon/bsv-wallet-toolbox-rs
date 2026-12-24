@@ -1,18 +1,29 @@
 //! An output's locking script, whole, whatever its length (#997).
 //!
 //! `processAction` keeps a script longer than the store's `max_output_script`
-//! (10,000 bytes by default) out of the output's row, which then holds only
-//! its place, `script_offset` and `script_length`, in the transaction's bytes.
-//! This is the one place that reads such a script back; every reader of a
-//! row's script calls it. A row that holds its script costs no read here.
+//! (10,000 bytes by default) out of the output's row. This is the one place
+//! that reads such a script back; every reader of a row's script calls it. A
+//! row that holds its script costs no read here.
 //!
-//! The bytes are the store's own copy that hashes to the txid
-//! ([`hashing_copy_on`]), as every other read of a held transaction.
+//! The script is found by the bytes and by nothing else: the store's own copy
+//! that hashes to the txid ([`hashing_copy_on`], as every other read of a held
+//! transaction) is parsed, and the script is that of its output `vout`. The
+//! place the row gives (`script_offset`, `script_length`) decides nothing: it
+//! may be damaged, or another store's word brought by a sync.
 
 use super::storage_sqlx::hashing_copy_on;
 use super::StorageSqlx;
 use crate::error::{Error, Result};
+use bsv_rs::transaction::{ScriptOffset, Transaction};
 use sqlx::sqlite::SqliteConnection;
+use std::collections::HashMap;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a transaction's bytes were read and hashed here, on
+    /// this test's thread.
+    pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// What the store keeps of the script of an output whose row holds none.
 pub(super) enum KeptScript {
@@ -20,17 +31,37 @@ pub(super) enum KeptScript {
     /// The output's transaction is not signed yet, so it has no bytes and a
     /// change output of it has no script.
     NotSigned,
-    /// The output (`txid.vout`) whose script the store does not hold: its row
-    /// has no place for it, or no held copy of the transaction reaches there.
+    /// The output (`txid.vout`) whose script the store does not hold: no held
+    /// copy hashes to the txid, or the transaction has no such output.
     NotHeld(String),
 }
 
-/// Reads scripts back for a run of rows. It keeps the bytes of the
-/// transaction it read last: the rows of one transaction come together, and
-/// its bytes are then read and hashed once.
+/// A held transaction: its bytes, and where its outputs' scripts stand.
+struct HeldTx {
+    raw_tx: Vec<u8>,
+    outputs: Vec<ScriptOffset>,
+}
+
+impl HeldTx {
+    /// `None` where the bytes are not one whole transaction.
+    fn parse(raw_tx: Vec<u8>) -> Option<Self> {
+        let outputs = Transaction::parse_script_offsets(&raw_tx).ok()?.outputs;
+        Some(Self { raw_tx, outputs })
+    }
+
+    fn script(&self, vout: i64) -> Option<&[u8]> {
+        let place = self.outputs.get(usize::try_from(vout).ok()?)?;
+        let end = place.offset.checked_add(place.length)?;
+        self.raw_tx.get(place.offset..end)
+    }
+}
+
+/// Reads scripts back for one call. Each transaction's bytes are read, hashed
+/// and parsed once, however the call's rows are ordered, and kept until it
+/// ends.
 #[derive(Default)]
 pub(super) struct KeptScripts {
-    last: Option<(String, Option<Vec<u8>>)>,
+    read: HashMap<String, Option<HeldTx>>,
 }
 
 impl KeptScripts {
@@ -39,32 +70,29 @@ impl KeptScripts {
         conn: &mut SqliteConnection,
         output_id: i64,
     ) -> Result<KeptScript> {
-        let (txid, vout, offset, length): (Option<String>, i64, Option<i64>, Option<i64>) =
-            sqlx::query_as(
-                "SELECT COALESCE(NULLIF(o.txid, ''), NULLIF(t.txid, '')), o.vout, \
-                        o.script_offset, o.script_length \
-                 FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
-                 WHERE o.output_id = ?",
-            )
-            .bind(output_id)
-            .fetch_one(&mut *conn)
-            .await?;
+        let (txid, vout): (Option<String>, i64) = sqlx::query_as(
+            "SELECT COALESCE(NULLIF(o.txid, ''), NULLIF(t.txid, '')), o.vout \
+             FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+             WHERE o.output_id = ?",
+        )
+        .bind(output_id)
+        .fetch_one(&mut *conn)
+        .await?;
         let Some(txid) = txid else {
             return Ok(KeptScript::NotSigned);
         };
-        let not_held = KeptScript::NotHeld(format!("{txid}.{vout}"));
-        let place = |n: Option<i64>| n.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
-        let (Some(offset), Some(length)) = (place(offset), place(length)) else {
-            return Ok(not_held);
-        };
-        if self.last.as_ref().is_none_or(|(last, _)| *last != txid) {
+        if !self.read.contains_key(&txid) {
+            #[cfg(test)]
+            READS.with(|reads| reads.set(reads.get() + 1));
             let copy = hashing_copy_on(conn, &txid, None).await?;
-            self.last = Some((txid, copy.map(|copy| copy.raw_tx)));
+            let held = copy.and_then(|copy| HeldTx::parse(copy.raw_tx));
+            self.read.insert(txid.clone(), held);
         }
-        let raw_tx = self.last.as_ref().and_then(|(_, raw_tx)| raw_tx.as_ref());
-        Ok(raw_tx
-            .and_then(|raw_tx| raw_tx.get(offset..offset.checked_add(length)?))
-            .map_or(not_held, |script| KeptScript::Whole(script.to_vec())))
+        let held = self.read.get(&txid).and_then(Option::as_ref);
+        Ok(match held.and_then(|held| held.script(vout)) {
+            Some(script) => KeptScript::Whole(script.to_vec()),
+            None => KeptScript::NotHeld(format!("{txid}.{vout}")),
+        })
     }
 
     /// The script of an output whose row holds none: an error naming the

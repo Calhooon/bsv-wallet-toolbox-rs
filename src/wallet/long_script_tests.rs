@@ -22,13 +22,13 @@ use bsv_rs::wallet::{
     OutputInclude, RelinquishOutputArgs,
 };
 
-const ORIGINATOR: &str = "long-script.test";
+pub(super) const ORIGINATOR: &str = "long-script.test";
 const BASKET: &str = "long scripts";
-type TestWallet = Wallet<StorageSqlx, MockWalletServices>;
+pub(super) type TestWallet = Wallet<StorageSqlx, MockWalletServices>;
 
 /// A locking script of `length` bytes that any true value unlocks: one push
 /// of the whole length, dropped.
-fn long_lock(length: usize) -> Vec<u8> {
+pub(super) fn long_lock(length: usize) -> Vec<u8> {
     let data = length - if length - 4 <= 0xffff { 4 } else { 6 };
     let mut lock = if length - 4 <= 0xffff {
         let mut push = vec![0x4d];
@@ -45,7 +45,10 @@ fn long_lock(length: usize) -> Vec<u8> {
     lock
 }
 
-fn action(outputs: Vec<Vec<u8>>, inputs: Option<Vec<CreateActionInput>>) -> CreateActionArgs {
+pub(super) fn action(
+    outputs: Vec<Vec<u8>>,
+    inputs: Option<Vec<CreateActionInput>>,
+) -> CreateActionArgs {
     CreateActionArgs {
         description: "an output with a long script".to_string(),
         input_beef: None,
@@ -74,12 +77,18 @@ fn action(outputs: Vec<Vec<u8>>, inputs: Option<Vec<CreateActionInput>>) -> Crea
     }
 }
 
-/// A funded wallet whose `createAction` kept one output a script of `locks`.
-async fn made(locks: Vec<Vec<u8>>) -> (tempfile::TempDir, TestWallet, String) {
+/// A wallet with this many coins of 100,000 satoshis.
+pub(super) async fn funded(coins: u32) -> (tempfile::TempDir, TestWallet) {
     let (dir, wallet) = wallet().await;
-    for tag in 0..3 {
+    for tag in 0..coins {
         fund_tagged(&wallet, &own_lock(&wallet), tag).await;
     }
+    (dir, wallet)
+}
+
+/// A funded wallet whose `createAction` kept one output a script of `locks`.
+pub(super) async fn made(locks: Vec<Vec<u8>>) -> (tempfile::TempDir, TestWallet, String) {
+    let (dir, wallet) = funded(3).await;
     let done = wallet
         .create_action(action(locks, None), Some(ORIGINATOR))
         .await
@@ -132,11 +141,11 @@ async fn received(lock: Vec<u8>) -> (tempfile::TempDir, TestWallet, String) {
     (dir, wallet, txid)
 }
 
-fn auth(wallet: &TestWallet) -> AuthId {
+pub(super) fn auth(wallet: &TestWallet) -> AuthId {
     AuthId::with_user_id(wallet.identity_key(), wallet.user_id)
 }
 
-fn listing(include: OutputInclude) -> ListOutputsArgs {
+pub(super) fn listing(include: OutputInclude) -> ListOutputsArgs {
     ListOutputsArgs {
         basket: BASKET.to_string(),
         tags: None,
@@ -151,7 +160,7 @@ fn listing(include: OutputInclude) -> ListOutputsArgs {
     }
 }
 
-fn chunk_args(identity: &str) -> RequestSyncChunkArgs {
+pub(super) fn chunk_args(identity: &str) -> RequestSyncChunkArgs {
     RequestSyncChunkArgs {
         from_storage_identity_key: "a".repeat(66),
         to_storage_identity_key: "c".repeat(66),
@@ -203,7 +212,7 @@ async fn synced(identity: &str, chunk: SyncChunk) -> (StorageSqlx, AuthId) {
 }
 
 /// What the row holds: script bytes, `script_length`, `script_offset`.
-async fn row(
+pub(super) async fn row(
     store: &StorageSqlx,
     txid: &str,
     vout: u32,
@@ -228,7 +237,7 @@ async fn row_id(store: &StorageSqlx, txid: &str, vout: u32) -> i64 {
         .unwrap()
 }
 
-fn listed_actions(outputs: bool) -> ListActionsArgs {
+pub(super) fn listed_actions(outputs: bool) -> ListActionsArgs {
     ListActionsArgs {
         labels: vec![],
         label_query_mode: None,
@@ -244,7 +253,7 @@ fn listed_actions(outputs: bool) -> ListActionsArgs {
     }
 }
 
-fn at(txid: &str, vout: u32) -> Outpoint {
+pub(super) fn at(txid: &str, vout: u32) -> Outpoint {
     Outpoint {
         txid: crate::tid(txid),
         vout,
@@ -301,7 +310,7 @@ async fn fail(store: &StorageSqlx, txid: &str) {
 }
 
 /// Every copy of `txid`'s bytes gone from the store.
-async fn forget_bytes(store: &StorageSqlx, txid: &str) {
+pub(super) async fn forget_bytes(store: &StorageSqlx, txid: &str) {
     for forget in [
         "UPDATE transactions SET raw_tx = NULL WHERE txid = ?",
         "DELETE FROM proven_tx_reqs WHERE txid = ?",
@@ -320,10 +329,7 @@ async fn forget_bytes(store: &StorageSqlx, txid: &str) {
 async fn assert_readers_answer(wallet: &TestWallet, txid: &str, lock: &[u8]) {
     let (store, auth) = (wallet.storage(), auth(wallet));
     let whole = Some(lock.to_vec());
-    assert!(
-        listed(store, &auth, txid).await == [whole.clone()],
-        "listOutputs"
-    );
+    assert!(listed(store, &auth, txid).await[0] == whole, "listOutputs");
 
     let entire = store
         .list_outputs(&auth, listing(OutputInclude::EntireTransactions))
@@ -367,7 +373,7 @@ async fn assert_readers_answer(wallet: &TestWallet, txid: &str, lock: &[u8]) {
     assert!(sent.locking_script == whole, "the sync chunk");
     let (second, second_auth) = synced(identity, chunk).await;
     assert!(
-        listed(&second, &second_auth, txid).await == [whole],
+        listed(&second, &second_auth, txid).await[0] == whole,
         "listOutputs of the store that took the chunk"
     );
 }
@@ -908,4 +914,318 @@ async fn a_change_coin_whose_row_holds_no_script_is_signed_from_the_bytes() {
                 .unwrap();
         assert!(spendable, "a coin that is not answered is not taken");
     }
+}
+
+/// Sets the place `txid.vout`'s row gives its script in the bytes.
+pub(super) async fn place(
+    store: &StorageSqlx,
+    txid: &str,
+    vout: u32,
+    offset: Option<i64>,
+    length: Option<i64>,
+) {
+    sqlx::query(
+        "UPDATE outputs SET script_offset = ?, script_length = ? WHERE txid = ? AND vout = ?",
+    )
+    .bind(offset)
+    .bind(length)
+    .bind(txid)
+    .bind(vout)
+    .execute(store.writer())
+    .await
+    .unwrap();
+}
+
+/// The script is found by the bytes: whatever place the row gives, the answer
+/// is the locking script of the row's own output, from every reader.
+#[tokio::test]
+async fn the_bytes_say_which_script_an_output_has_and_not_its_row() {
+    let lock = long_lock(12_000);
+    let (_dir, wallet, txid) = made(vec![lock.clone(), long_lock(12_500), vec![0x51]]).await;
+    let (store, auth) = (wallet.storage(), auth(&wallet));
+    let (_, length, offset) = row(store, &txid, 0).await;
+    let (_, other_length, other_offset) = row(store, &txid, 1).await;
+    let (length, offset) = (length.unwrap(), offset.unwrap());
+    let (other_length, other_offset) = (other_length.unwrap(), other_offset.unwrap());
+    let max = i64::from(i32::MAX);
+    let tampers = [
+        ("another output's script", other_offset, other_length),
+        ("another output's offset", other_offset, length),
+        ("an offset inside the script", offset + 5, length),
+        ("a length one short", offset, length - 1),
+        ("a length one long", offset, length + 1),
+        ("a length of zero", offset, 0),
+        ("a negative length", offset, -1),
+        ("a huge length", offset, max),
+        ("an offset of zero", 0, length),
+        ("a negative offset", -1, length),
+        ("an offset past the end", 1_000_000, length),
+        ("a huge offset", max, max),
+    ];
+    let mut wrong = Vec::new();
+    for (case, offset, length) in tampers {
+        place(store, &txid, 0, Some(offset), Some(length)).await;
+        let scripts = listing(OutputInclude::LockingScripts);
+        let answer = match store.list_outputs(&auth, scripts).await {
+            Ok(listed) => {
+                let mut outputs = listed.outputs.into_iter();
+                let own = outputs.find(|o| o.outpoint.vout == 0).unwrap();
+                let script = own.locking_script.unwrap();
+                let whose = if script == lock {
+                    "its own"
+                } else {
+                    "OTHER BYTES"
+                };
+                format!("{} bytes, {whose}", script.len())
+            }
+            Err(refused) => refused.to_string(),
+        };
+        println!("{case}: {answer}");
+        if answer != "12000 bytes, its own" {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    for (_, offset, length) in tampers {
+        place(store, &txid, 0, Some(offset), Some(length)).await;
+        assert_readers_answer(&wallet, &txid, &lock).await;
+        assert_eq!(
+            row(store, &txid, 0).await,
+            (None, Some(length), Some(offset)),
+            "the row is left as stored"
+        );
+    }
+
+    // Judged, listed and asked about with its own script, whatever the row says.
+    place(store, &txid, 0, Some(other_offset), Some(other_length)).await;
+    let spender = spend(&wallet, &[(&txid, 0)]).await.unwrap();
+    let actions = store.list_actions(&auth, listed_actions(false)).await;
+    let actions = actions.unwrap().actions;
+    let action = actions.iter().find(|a| a.txid == spender).unwrap();
+    let mut inputs = action.inputs.as_ref().unwrap().iter();
+    let input = inputs.find(|i| i.source_outpoint.txid == txid).unwrap();
+    assert!(input.source_locking_script == Some(lock));
+    fail(store, &spender).await;
+    wallet.services().reset_history();
+    store
+        .recheck_locked_inputs(wallet.services(), 20, false)
+        .await
+        .unwrap();
+    assert_eq!(asked(wallet.services(), &txid), ["script_len=12000"]);
+}
+
+/// A place no `i32` holds: the readers that answer no place give the script,
+/// and the ones that carry the place refuse by name, without a panic.
+#[tokio::test]
+async fn a_place_out_of_range_is_an_error_that_names_the_row() {
+    let lock = long_lock(12_000);
+    let (_dir, wallet, txid) = made(vec![lock.clone()]).await;
+    let (store, auth) = (wallet.storage(), auth(&wallet));
+    let id = row_id(store, &txid, 0).await;
+    let huge = i64::MAX;
+    for (column, offset, length) in [
+        ("script_length", 164, huge),
+        ("script_offset", huge, 12_000),
+        ("script_length", huge, i64::MIN),
+    ] {
+        place(store, &txid, 0, Some(offset), Some(length)).await;
+        assert!(listed(store, &auth, &txid).await == [Some(lock.clone())]);
+        let found = store.find_outputs(&auth, FindOutputsArgs::default()).await;
+        assert!(found.unwrap_err().to_string().contains(column));
+        spend(&wallet, &[(&txid, 0)]).await.unwrap_err();
+        let chunk = store
+            .get_sync_chunk(chunk_args(wallet.identity_key()))
+            .await;
+        let refused = chunk.unwrap_err().to_string();
+        assert!(
+            refused.contains(column) && refused.contains(&format!("output {id}")),
+            "{refused}"
+        );
+    }
+}
+
+/// A transaction of 300 outputs, the long one first, in the middle and last,
+/// its row pointing at its neighbour's script: each output its own.
+#[tokio::test]
+async fn each_of_300_outputs_has_its_own_script() {
+    for long in [0_u32, 150, 299] {
+        let mut locks: Vec<Vec<u8>> = (0..300_u16)
+            .map(|i| vec![0x02, i.to_le_bytes()[0], i.to_le_bytes()[1], 0x75, 0x51])
+            .collect();
+        locks[long as usize] = long_lock(12_000);
+        let (_dir, wallet) = funded(3).await;
+        let mut args = action(locks.clone(), None);
+        for output in args.outputs.as_mut().unwrap() {
+            output.satoshis = 1;
+        }
+        let made = wallet.create_action(args, Some(ORIGINATOR)).await.unwrap();
+        let txid = made.txid.unwrap().to_string();
+        let store = wallet.storage();
+        let (_, length, offset) = row(store, &txid, long).await;
+        assert_eq!(length, Some(12_000));
+        let near = if long == 0 { 1 } else { long - 1 };
+        let (_, near_length, near_offset) = row(store, &txid, near).await;
+        for (offset, length) in [(offset, length), (near_offset, near_length)] {
+            place(store, &txid, long, offset, length).await;
+            for (vout, lock) in locks.iter().enumerate() {
+                let found = store
+                    .find_output_by_outpoint(wallet.user_id, &txid, vout as u32)
+                    .await;
+                let script = found.unwrap().unwrap().locking_script.unwrap();
+                assert!(script == *lock, "long at {long}: output {vout}");
+            }
+        }
+    }
+}
+
+/// An output the transaction does not have, and bytes that hash to the txid
+/// and are no transaction: the script is not held, and the error names it.
+#[tokio::test]
+async fn an_output_the_bytes_do_not_have_is_not_held() {
+    let (_dir, wallet, txid) = made(vec![long_lock(12_000)]).await;
+    let (store, auth) = (wallet.storage(), auth(&wallet));
+    let id = row_id(store, &txid, 0).await;
+    let outputs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outputs WHERE txid = ?")
+        .bind(&txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let refusal = |outpoint: String| {
+        format!(
+            "Storage error: the locking script of output {outpoint} is not held: \
+             neither its row nor the transaction's bytes in this store give it"
+        )
+    };
+    let answer = || async {
+        let scripts = listing(OutputInclude::LockingScripts);
+        store
+            .list_outputs(&auth, scripts)
+            .await
+            .map(|listed| listed.outputs[0].locking_script.as_ref().unwrap().len())
+            .map_err(|refused| refused.to_string())
+    };
+    for vout in [outputs, outputs + 1, i64::from(i32::MAX), -1] {
+        sqlx::query("UPDATE outputs SET vout = ? WHERE output_id = ?")
+            .bind(vout)
+            .bind(id)
+            .execute(store.writer())
+            .await
+            .unwrap();
+        assert_eq!(answer().await, Err(refusal(format!("{txid}.{vout}"))));
+    }
+
+    let no_transaction = vec![0x02; 20_000];
+    let mut hash = bsv_rs::primitives::hash::sha256d(&no_transaction);
+    hash.reverse();
+    let other = hex::encode(hash);
+    for (change, bytes) in [
+        (
+            "UPDATE outputs SET vout = 0, txid = ?1 WHERE txid = ?2 AND vout = -1",
+            false,
+        ),
+        (
+            "UPDATE transactions SET txid = ?1, raw_tx = ?3 WHERE txid = ?2",
+            true,
+        ),
+    ] {
+        let change = sqlx::query(change).bind(&other).bind(&txid);
+        let change = if bytes {
+            change.bind(&no_transaction)
+        } else {
+            change
+        };
+        change.execute(store.writer()).await.unwrap();
+    }
+    assert_eq!(answer().await, Err(refusal(format!("{other}.0"))));
+}
+
+/// 100 long scripts of 10 transactions, their rows interleaved: each reader
+/// reads and hashes each transaction's bytes once a call, and so does a
+/// `createAction` that spends them all.
+#[tokio::test]
+async fn a_call_reads_each_transactions_bytes_once() {
+    use crate::storage::sqlx::kept_script::READS;
+    let (_dir, wallet) = funded(12).await;
+    let mut locks = std::collections::HashMap::new();
+    let mut txids = Vec::new();
+    for n in 0..10 {
+        let ten: Vec<_> = (0..10).map(|i| long_lock(10_001 + 10 * n + i)).collect();
+        let done = wallet.create_action(action(ten.clone(), None), Some(ORIGINATOR));
+        let txid = done.await.unwrap().txid.unwrap().to_string();
+        for (vout, lock) in ten.into_iter().enumerate() {
+            locks.insert((txid.clone(), vout as u32), lock);
+        }
+        txids.push(txid);
+    }
+    let (store, auth) = (wallet.storage(), auth(&wallet));
+    // The rows' order, by id and by date: output 0 of each, output 1 of each.
+    let base = Utc::now();
+    let mut coins = Vec::new();
+    for vout in 0..10_u32 {
+        for txid in &txids {
+            let nth = coins.len() as i64;
+            sqlx::query(
+                "UPDATE outputs SET output_id = ?, updated_at = ? WHERE txid = ? AND vout = ?",
+            )
+            .bind(100_000 + nth)
+            .bind(base + chrono::Duration::seconds(nth))
+            .bind(txid)
+            .bind(vout)
+            .execute(store.writer())
+            .await
+            .unwrap();
+            coins.push((txid.as_str(), vout));
+        }
+    }
+    let whole = |txid: &str, vout: u32, script: Option<&Vec<u8>>| {
+        locks
+            .get(&(txid.to_string(), vout))
+            .is_none_or(|lock| Some(lock) == script)
+    };
+
+    let mut reads = Vec::new();
+    READS.set(0);
+    let scripts = listing(OutputInclude::LockingScripts);
+    let page = store.list_outputs(&auth, scripts).await.unwrap().outputs;
+    reads.push(("listOutputs", READS.replace(0)));
+    assert_eq!(page.len(), 100);
+    assert!(page.iter().all(|o| whole(
+        &o.outpoint.txid.to_string(),
+        o.outpoint.vout,
+        o.locking_script.as_ref()
+    )));
+
+    let found = store.find_outputs(&auth, FindOutputsArgs::default()).await;
+    reads.push(("find_outputs", READS.replace(0)));
+    assert!(found.unwrap().iter().all(|o| whole(
+        &o.txid,
+        o.vout as u32,
+        o.locking_script.as_ref()
+    )));
+
+    let chunk = store
+        .get_sync_chunk(chunk_args(wallet.identity_key()))
+        .await
+        .unwrap();
+    reads.push(("the sync chunk", READS.replace(0)));
+    assert!(chunk.outputs.unwrap().iter().all(|o| whole(
+        &o.txid,
+        o.vout as u32,
+        o.locking_script.as_ref()
+    )));
+
+    spend(&wallet, &coins).await.unwrap();
+    reads.push(("createAction", READS.replace(0)));
+    let actions = store.list_actions(&auth, listed_actions(false)).await;
+    reads.push(("listActions, inputs", READS.replace(0)));
+    let actions = actions.unwrap().actions;
+    let inputs = actions.iter().flat_map(|a| a.inputs.iter().flatten());
+    assert!(inputs.clone().count() >= 100);
+    assert!(inputs.clone().all(|i| whole(
+        &i.source_outpoint.txid.to_string(),
+        i.source_outpoint.vout,
+        i.source_locking_script.as_ref()
+    )));
+    println!("{reads:?}");
+    assert!(reads.iter().all(|(_, n)| *n == 10), "{reads:?}");
 }
