@@ -398,7 +398,7 @@ async fn create_or_update_proven_tx_req(
 
 /// A request's `notify` with `transaction_id` among its `transactionIds`,
 /// everything else in it kept. A text that is no object holds nothing.
-pub(super) fn notify_with(notify: &str, transaction_id: i64) -> String {
+fn notify_with(notify: &str, transaction_id: i64) -> String {
     let mut notify: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(notify).unwrap_or_default();
     let ids = notify
