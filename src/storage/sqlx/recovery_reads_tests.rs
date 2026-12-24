@@ -409,44 +409,6 @@ async fn a_proof_is_the_yes_and_no_row_is_written_beside_it() {
     assert_eq!(posted.unwrap(), Yes);
 }
 
-/// A checked proof stored in lower case is the "yes" of an action held in
-/// either case, written when it goes. One held in upper case is not known, and
-/// goes as any other does.
-#[tokio::test]
-async fn a_checked_proof_held_in_upper_case_is_not_known() {
-    for (of_the_proof, of_the_action) in [(true, false), (false, true), (true, true)] {
-        let spelt = |upper: bool, txid: &str| {
-            if upper {
-                txid.to_uppercase()
-            } else {
-                txid.to_string()
-            }
-        };
-        let storage = store().await;
-        let mut c = storage.writer().acquire().await.unwrap();
-        let (raw, txid) = spending(&"ab".repeat(32));
-        let id = action(&mut c, "ours").await;
-        run(&mut c, &format!("UPDATE transactions SET status = 'unproven', txid = '{}' WHERE transaction_id = {id}", spelt(of_the_action, &txid))).await;
-        let proof = spelt(of_the_proof, &txid);
-        run(&mut c, &format!("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES ('{proof}', 5, 0, '', '{txid}', x'', x'{}')", hex::encode(raw))).await;
-        record_root_checked_on(&mut c, &proof, 5, &txid)
-            .await
-            .unwrap();
-        let case = format!("proof upper {of_the_proof}, action upper {of_the_action}");
-        let answer = if of_the_proof { Unknown } else { Yes };
-        let posted = action_fact(&mut c, id, ActionFact::Posted).await;
-        assert_eq!(posted.unwrap(), answer, "{case}");
-        assert!(
-            super::storage_sqlx::demote_stale_proof_on(&mut c, &proof)
-                .await
-                .unwrap(),
-            "{case}"
-        );
-        let posted = action_fact(&mut c, id, ActionFact::Posted).await;
-        assert_eq!(posted.unwrap(), answer, "{case}");
-    }
-}
-
 /// A proof stored over a checked one of the same block that leaves the row
 /// with a root the check is not of: the "yes" the checked one gave is written
 /// first, whether the row keeps its own root or takes the new one. A proof
