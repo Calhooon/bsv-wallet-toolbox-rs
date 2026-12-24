@@ -1,7 +1,9 @@
 //! Storage-only wire names. Local entities and embedded bsv-rs types keep
 //! their own serde contracts. See docs/STORAGE-WIRE.md at the repository root.
 
-use bsv_rs::wallet::{CreateActionArgs, ListOutputsArgs, Outpoint, OutputInclude};
+use bsv_rs::wallet::{
+    CreateActionArgs, ListOutputsArgs, ListOutputsResult, Outpoint, OutputInclude,
+};
 use serde::de::{Deserialize, DeserializeOwned};
 use serde_json::{json, Value};
 
@@ -264,6 +266,35 @@ pub(super) fn result<T: DeserializeOwned>(method: &str, mut value: Value) -> ser
         _ => {}
     }
     serde_json::from_value(value)
+}
+
+/// Refuses a `listOutputs` answer that lacks what `include` asked for: an
+/// output without a locking script (one of no bytes is an answer), or outputs
+/// without a BEEF. An answer of no outputs lacks nothing.
+pub(super) fn require_included(
+    include: Option<OutputInclude>,
+    answer: &ListOutputsResult,
+) -> Result<()> {
+    let outputs = &answer.outputs;
+    let lacks = match include {
+        Some(OutputInclude::LockingScripts) => outputs
+            .iter()
+            .find(|output| output.locking_script.is_none())
+            .map(|output| format!("locking script asked for of output {}", output.outpoint)),
+        Some(OutputInclude::EntireTransactions) if answer.beef.is_none() && !outputs.is_empty() => {
+            Some(format!(
+                "transactions asked for of {} outputs",
+                outputs.len()
+            ))
+        }
+        _ => None,
+    };
+    match lacks {
+        None => Ok(()),
+        Some(lacks) => Err(Error::StorageError(format!(
+            "the store did not answer the {lacks}: it may read an older storage wire and need an upgrade"
+        ))),
+    }
 }
 
 // =============================================================================

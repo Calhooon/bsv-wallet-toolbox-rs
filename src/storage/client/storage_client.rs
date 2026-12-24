@@ -795,11 +795,10 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         auth: &AuthId,
         args: ListOutputsArgs,
     ) -> Result<ListOutputsResult> {
-        self.rpc_call(
-            "listOutputs",
-            vec![Self::to_value(auth)?, Self::to_value(&args)?],
-        )
-        .await
+        let params = vec![Self::to_value(auth)?, Self::to_value(&args)?];
+        let answer = self.rpc_call("listOutputs", params).await?;
+        super::wire::require_included(args.include, &answer)?;
+        Ok(answer)
     }
 }
 

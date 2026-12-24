@@ -4,7 +4,10 @@ use super::{StorageClient, ValidCreateActionArgs};
 use crate::error::Error;
 use crate::storage::traits::*;
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::wallet::{CreateActionArgs, CreateActionOutput, Outpoint, OutputInclude, ProtoWallet};
+use bsv_rs::wallet::{
+    CreateActionArgs, CreateActionOutput, ListOutputsArgs, ListOutputsResult, Outpoint,
+    OutputInclude, ProtoWallet,
+};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
@@ -587,5 +590,105 @@ fn a_list_request_is_read_as_the_reference_sends_it_and_no_other_way() {
             refusal.starts_with(&format!("The {field} parameter must be a")),
             "{refusal}"
         );
+    }
+}
+
+fn list_args(include: Option<OutputInclude>) -> ListOutputsArgs {
+    serde_json::from_value(json!({"basket": "basket", "include": include})).unwrap()
+}
+
+fn listed(vout: u32) -> Value {
+    json!({"satoshis": 1, "spendable": true, "outpoint": format!("{}.{vout}", "ab".repeat(32))})
+}
+
+/// What the client says of an answer that lacks what it asked for.
+fn lacks(answer: crate::Result<ListOutputsResult>) -> String {
+    match answer {
+        Err(Error::StorageError(text)) => text,
+        other => panic!("returned as if whole: {other:?}"),
+    }
+}
+
+const OLDER: &str = "it may read an older storage wire and need an upgrade";
+
+#[tokio::test]
+async fn a_store_that_reads_include_alone_never_answers_a_list_that_asks_for_more() {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", "/")
+        .with_body_from_request(|request| {
+            let request: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            let mut result = json!({"totalOutputs": 1, "outputs": [listed(0)]});
+            match request["params"][1]["include"].as_str() {
+                Some("locking scripts") => result["outputs"][0]["lockingScript"] = json!("51"),
+                Some("entire transactions") => result["BEEF"] = json!([1, 2, 3]),
+                _ => {}
+            }
+            let answer = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+            answer.to_string().into_bytes()
+        })
+        .expect(3)
+        .create_async()
+        .await;
+    let wallet = ProtoWallet::new(Some(PrivateKey::from_bytes(&[7; 32]).unwrap()));
+    let client = StorageClient::new_unauthenticated(wallet, server.url());
+    let auth = AuthId::new("identity");
+    let ask = |include| client.list_outputs(&auth, list_args(include));
+
+    let plain = ask(None).await.unwrap();
+    assert_eq!((plain.outputs.len(), plain.beef), (1, None));
+    let coin = format!("{}.0", "ab".repeat(32));
+    assert_eq!(
+        lacks(ask(Some(OutputInclude::LockingScripts)).await),
+        format!("the store did not answer the locking script asked for of output {coin}: {OLDER}")
+    );
+    assert_eq!(
+        lacks(ask(Some(OutputInclude::EntireTransactions)).await),
+        format!("the store did not answer the transactions asked for of 1 outputs: {OLDER}")
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_list_answer_is_whole_when_each_output_has_what_was_asked() {
+    const SCRIPTS: OutputInclude = OutputInclude::LockingScripts;
+    const TRANSACTIONS: OutputInclude = OutputInclude::EntireTransactions;
+    let with = |vout: u32, script: Value| {
+        let mut output = listed(vout);
+        output["lockingScript"] = script;
+        output
+    };
+    for (include, outputs, beef, whole) in [
+        // Nothing listed, so nothing to carry: no match, or a sum alone.
+        (SCRIPTS, json!([]), None, true),
+        (TRANSACTIONS, json!([]), None, true),
+        (SCRIPTS, json!([with(0, json!("51"))]), None, true),
+        // A script of no bytes is an answer.
+        (SCRIPTS, json!([with(0, json!(""))]), None, true),
+        (TRANSACTIONS, json!([listed(0)]), Some(json!([1])), true),
+        (SCRIPTS, json!([with(0, Value::Null)]), None, false),
+        // One output of the page is enough.
+        (
+            SCRIPTS,
+            json!([with(0, json!("51")), listed(1)]),
+            None,
+            false,
+        ),
+        // The other include is no answer to this one.
+        (SCRIPTS, json!([listed(0)]), Some(json!([1])), false),
+        (TRANSACTIONS, json!([with(0, json!("51"))]), None, false),
+        (TRANSACTIONS, json!([listed(0)]), Some(Value::Null), false),
+    ] {
+        let mut result = json!({"totalOutputs": 7, "outputs": outputs});
+        if let Some(beef) = beef {
+            result["BEEF"] = beef;
+        }
+        let (_server, _mock, client) = reply(result.clone()).await;
+        let args = list_args(Some(include));
+        let answer = client.list_outputs(&AuthId::new("identity"), args).await;
+        match whole {
+            true => assert_eq!(answer.unwrap().total_outputs, 7, "{result}"),
+            false => assert!(lacks(answer).ends_with(OLDER), "{result}"),
+        }
     }
 }
