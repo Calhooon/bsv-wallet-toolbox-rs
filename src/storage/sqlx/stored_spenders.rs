@@ -255,6 +255,7 @@ pub(crate) async fn stored_spenders_of_output(
     .await?
     .get("n");
     answer.unreadable += bare as u64;
+    answer.unreadable += super::unread_bytes::beside_on(conn, output_id).await?;
     Ok(answer)
 }
 
@@ -371,7 +372,7 @@ const ENDED_BY_A_WORD_SQL: &str = "\
 async fn close_for_word_on(
     conn: &mut SqliteConnection,
     outputs: &[i64],
-    ended: i64,
+    ended: Option<i64>,
 ) -> Result<HashSet<i64>> {
     let by_word: Vec<(i64, i64, String)> = sqlx::query_as(ENDED_BY_A_WORD_SQL)
         .bind(serde_json::to_string(outputs)?)
@@ -399,9 +400,20 @@ async fn close_for_word_on(
     Ok(closed)
 }
 
-/// [`close_if_spent_here`] for a release: a coin that a payment ended by a
-/// word spends is asked of first ([`close_for_word_on`]), and an output still
-/// open beside a payment whose bytes could not be read is held for the review
+/// Closes each of `outputs`, just released, that a transaction which stands
+/// spends ([`close_if_spent_here`]) or one ended by a word does
+/// ([`close_for_word_on`]). Returns the outputs closed.
+pub(crate) async fn close_released_on(
+    conn: &mut SqliteConnection,
+    outputs: &[i64],
+    ended: Option<i64>,
+) -> Result<HashSet<i64>> {
+    let mut shut = close_if_spent_here(conn, outputs, ended).await?;
+    shut.extend(close_for_word_on(conn, outputs, ended).await?);
+    Ok(shut)
+}
+
+/// [`close_released_on`], and an output still open beside a payment whose bytes could not be read is held for the review
 /// (`unread_bytes::hold_beside_on`), but for one of `ending`, what is built on
 /// `ended` and ends with it. Returns the outputs not open.
 pub(crate) async fn close_or_hold_on(
@@ -410,10 +422,7 @@ pub(crate) async fn close_or_hold_on(
     ended: Option<i64>,
     ending: &Line,
 ) -> Result<HashSet<i64>> {
-    let mut shut = close_if_spent_here(conn, outputs, ended).await?;
-    if let Some(ended) = ended {
-        shut.extend(close_for_word_on(conn, outputs, ended).await?);
-    }
+    let mut shut = close_released_on(conn, outputs, ended).await?;
     let ends = |txid: &str| {
         let mut members = ending.members.values().filter_map(|m| m.txid.as_deref());
         members.any(|member| member.eq_ignore_ascii_case(txid))

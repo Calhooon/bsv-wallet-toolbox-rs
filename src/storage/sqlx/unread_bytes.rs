@@ -8,27 +8,46 @@
 //!    ([`note_on`]): a row of `tx_inputs` with no source ([`NO_SOURCE`]).
 //! 2. A write that asks who spends a coin LOOKS FOR ANOTHER COPY that hashes
 //!    to the txid ([`settle_on`]): the transaction's other rows, and once, as
-//!    it passes over every bundle, the bundles. One found is indexed.
-//! 3. Where there is none, a coin an abort or a release opens while that
-//!    payment stands IS HELD FOR THE REVIEW that asks a provider before it
-//!    opens one ([`hold_beside_on`]), and nothing else is held.
+//!    it passes over every bundle, the bundles. One found is the payment's
+//!    ([`read_on`]).
+//! 3. Where there is none, a coin of that user an abort or a release opens
+//!    while the payment stands IS HELD ([`hold_beside_on`]): closed, with no
+//!    spender on its row, its record in `locked_input_checks` saying why.
+//! 4. THE HOLD ENDS ([`end_holds_on`]) in the write in which the user's last
+//!    such payment is read or ends, however it ends: the coin opens as the
+//!    release would have opened it. The unfail task sees to it that one of
+//!    the two comes (`storage_sqlx/unreadable.rs`): it asks the services for
+//!    the bytes, and ends a payment the network does not have.
 //!
 //! A row with no bytes at all is none of these: an action not signed, or one
 //! whose bytes a purge left to its proof.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use bsv_rs::transaction::{Beef, Transaction};
 use futures::TryStreamExt;
 use sqlx::SqliteConnection;
 
 use super::abort_recovery::{held_transaction_on, note_request_on, transaction_of};
+use super::contested_change::record_brought_on;
+use super::locked_inputs::{LOCKED_VERDICT_BESIDE_UNREADABLE, LOCKED_VERDICT_SPENT_PROVEN};
 use super::recovery_records::record_inputs_on;
+use super::stored_spenders::close_released_on;
 use crate::error::Result;
 
 /// `tx_inputs.source_txid` of a note. Its `source_vout`: 0 until the bundles
 /// were looked through, then 1.
 const NO_SOURCE: &str = "";
+
+/// Whether the store holds a note: one seek of the index's key.
+pub(crate) const ANY_NOTE: &str = "SELECT EXISTS (SELECT 1 FROM tx_inputs WHERE source_txid = '')";
+
+/// The noted payments of the user `o.user_id` that stand, but the maker of the
+/// output `o`: the rest of a query, over the row `noted`.
+const BESIDE: &str = "FROM tx_inputs noted CROSS JOIN transactions u \
+      ON u.txid IN (noted.txid, upper(noted.txid)) \
+    WHERE noted.source_txid = '' AND +u.user_id = o.user_id AND u.status <> 'failed' \
+      AND u.transaction_id <> o.transaction_id";
 
 /// The most unreadable payments a request's note names.
 const NAMED: usize = 8;
@@ -64,35 +83,123 @@ pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>
         let mut copy = held_transaction_on(conn, &txid).await?;
         if copy.is_none() && !looked {
             copy = carried_on(conn, &txid).await?;
-            if let Some(tx) = &copy {
-                // Its row holds its own bytes again, for every other reader.
-                sqlx::query("UPDATE transactions SET raw_tx = ? WHERE txid IN (?, upper(?))")
-                    .bind(tx.to_binary())
-                    .bind(&txid)
-                    .bind(&txid)
-                    .execute(&mut *conn)
-                    .await?;
-            }
         }
-        let end = match &copy {
-            Some(tx) => {
-                record_inputs_on(conn, &txid, &tx.to_binary()).await?;
-                "DELETE FROM tx_inputs WHERE source_txid = ? AND txid = ?"
-            }
-            None => "UPDATE tx_inputs SET source_vout = 1 WHERE source_txid = ? AND txid = ?",
-        };
-        if copy.is_some() || !looked {
-            sqlx::query(end)
-                .bind(NO_SOURCE)
-                .bind(&txid)
-                .execute(&mut *conn)
-                .await?;
+        if let Some(tx) = copy {
+            read_on(conn, &txid, tx).await?;
+            continue;
         }
-        if copy.is_none() {
-            unread.push(txid);
+        if !looked {
+            sqlx::query(
+                "UPDATE tx_inputs SET source_vout = 1 WHERE source_txid = ? AND source_vout = 0 \
+                 AND txid = ?",
+            )
+            .bind(NO_SOURCE)
+            .bind(&txid)
+            .execute(&mut *conn)
+            .await?;
         }
+        unread.push(txid);
     }
     Ok(unread)
+}
+
+/// THE BYTES OF A NOTED PAYMENT ARE FOUND: `tx`, which hashes to `txid`. Every
+/// row that held others holds them, what they spend is indexed and is spent
+/// from here on, and what was held for the payment opens.
+pub(crate) async fn read_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    tx: Transaction,
+) -> Result<()> {
+    let raw = tx.to_binary();
+    for table in ["transactions", "proven_tx_reqs", "proven_txs"] {
+        let store = format!(
+            "UPDATE {table} SET raw_tx = ?1 WHERE txid IN (?2, upper(?2)) \
+             AND length(raw_tx) > 0 AND raw_tx <> ?1"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(store))
+            .bind(&raw)
+            .bind(txid)
+            .execute(&mut *conn)
+            .await?;
+    }
+    record_inputs_on(conn, txid, &raw).await?;
+    sqlx::query("DELETE FROM tx_inputs WHERE source_txid = ? AND txid = ?")
+        .bind(NO_SOURCE)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+    let rows: Vec<(i64, i64, String, String)> = sqlx::query_as(
+        "SELECT user_id, transaction_id, txid, status FROM transactions \
+         WHERE txid IN (?1, upper(?1)) AND status <> 'failed'",
+    )
+    .bind(txid)
+    .fetch_all(&mut *conn)
+    .await?;
+    let now = chrono::Utc::now();
+    for (user_id, id, txid, status) in rows {
+        record_brought_on(conn, user_id, vec![(id, txid, status)], now).await?;
+    }
+    tracing::info!(txid = %txid, "the bytes of a payment that could not be read are found");
+    end_holds_on(conn).await
+}
+
+/// Opens every coin held for a user none of whose payments is unreadable any
+/// more, as the release that would have opened it does: not one that a
+/// transaction which stands spends, or that took a spender meanwhile.
+pub(crate) async fn end_holds_on(conn: &mut SqliteConnection) -> Result<()> {
+    let over: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT c.output_id FROM locked_input_checks c \
+           CROSS JOIN outputs o ON o.output_id = c.output_id \
+         WHERE c.last_verdict = ? AND NOT EXISTS (SELECT 1 {BESIDE})"
+    )))
+    .bind(LOCKED_VERDICT_BESIDE_UNREADABLE)
+    .fetch_all(&mut *conn)
+    .await?;
+    if over.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::to_string(&over)?;
+    sqlx::query(
+        "DELETE FROM locked_input_checks WHERE output_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
+    let opened: Vec<i64> = sqlx::query_scalar(
+        "UPDATE outputs SET spendable = 1, updated_at = ?1 \
+         WHERE output_id IN (SELECT value FROM json_each(?2)) \
+           AND spendable = 0 AND spent_by IS NULL \
+           AND transaction_id IN (SELECT transaction_id FROM transactions WHERE status <> 'failed') \
+         RETURNING output_id",
+    )
+    .bind(chrono::Utc::now())
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    close_released_on(conn, &opened, None).await?;
+    tracing::info!(outputs = ?opened, "no payment of theirs is unreadable any more: these coins are held no longer");
+    Ok(())
+}
+
+/// A payment ended: [`end_holds_on`], where the store holds a note at all.
+pub(crate) async fn one_ended_on(conn: &mut SqliteConnection) -> Result<()> {
+    if sqlx::query_scalar(ANY_NOTE).fetch_one(&mut *conn).await? {
+        end_holds_on(conn).await?;
+    }
+    Ok(())
+}
+
+/// How many payments beside the output `output_id` could not be read.
+pub(crate) async fn beside_on(conn: &mut SqliteConnection, output_id: i64) -> Result<u64> {
+    let beside: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT (SELECT COUNT(DISTINCT u.txid) {BESIDE}) FROM outputs o WHERE o.output_id = ?"
+    )))
+    .bind(output_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or(0);
+    Ok(beside as u64)
 }
 
 /// `txid` out of a stored bundle: its own rows', that of a transaction whose
@@ -126,12 +233,10 @@ async fn carried_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Tr
     Ok(None)
 }
 
-/// HOLDS FOR THE REVIEW each of `outputs`, just opened and still open, whose
-/// user has a payment of `unread` that stands, and says so on the request of
-/// the transaction that held it. Opened by the end of `ended`, it stays spent
-/// by that one, as a refused payment's coins do (`locked_inputs`); an output
-/// of a payment that came back (no `ended`) is recorded as the unfail task
-/// records those it leaves closed. Returns the outputs held.
+/// HOLDS each of `outputs`, just opened and still open, whose user has a
+/// payment of `unread` that stands: closed until [`end_holds_on`], which the
+/// request of the transaction that gave it back says (`ended`, else the coin's
+/// own, that came back). Returns the outputs held.
 pub(crate) async fn hold_beside_on(
     conn: &mut SqliteConnection,
     unread: &[String],
@@ -141,52 +246,61 @@ pub(crate) async fn hold_beside_on(
     if unread.is_empty() || outputs.is_empty() {
         return Ok(HashSet::new());
     }
-    // Held: the output, and the txid whose request says so.
-    let held: Vec<(i64, Option<String>)> = sqlx::query_as(
+    // Held: the output, the txid whose request says so, and beside what.
+    let held: Vec<(i64, Option<String>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.output_id, (SELECT txid FROM transactions \
-                              WHERE transaction_id = COALESCE(?3, o.transaction_id)) \
+                              WHERE transaction_id = COALESCE(?3, o.transaction_id)), \
+                (SELECT json_group_array(DISTINCT noted.txid) {BESIDE} \
+                   AND u.transaction_id IS NOT ?3 \
+                   AND noted.txid IN (SELECT value FROM json_each(?2))) AS beside \
          FROM json_each(?1) asked CROSS JOIN outputs o ON o.output_id = asked.value \
-         WHERE o.spendable = 1 AND EXISTS (SELECT 1 FROM json_each(?2) u \
-           CROSS JOIN transactions t ON t.txid IN (u.value, upper(u.value)) \
-           WHERE +t.user_id = o.user_id AND t.status <> 'failed' \
-             AND t.transaction_id IS NOT ?3 AND t.transaction_id <> o.transaction_id)",
-    )
+         WHERE o.spendable = 1 AND beside <> '[]'"
+    )))
     .bind(serde_json::to_string(outputs)?)
     .bind(serde_json::to_string(unread)?)
     .bind(ended)
     .fetch_all(&mut *conn)
     .await?;
     let now = chrono::Utc::now();
-    let ids: Vec<i64> = held.iter().map(|(id, _)| *id).collect();
-    sqlx::query(
-        "UPDATE outputs SET spendable = 0, spent_by = ? \
-         WHERE output_id IN (SELECT value FROM json_each(?))",
-    )
-    .bind(ended)
-    .bind(serde_json::to_string(&ids)?)
-    .execute(&mut *conn)
-    .await?;
-    let named = &unread[..unread.len().min(NAMED)];
-    let of: HashSet<&str> = held.iter().filter_map(|(_, t)| t.as_deref()).collect();
-    for txid in of {
-        if ended.is_none() {
-            super::stored_spenders::record_withheld_of(conn, txid, now).await?;
+    let mut said: BTreeMap<String, (Vec<i64>, Vec<String>)> = BTreeMap::new();
+    for (output, txid, beside) in &held {
+        sqlx::query("UPDATE outputs SET spendable = 0, spent_by = NULL WHERE output_id = ?")
+            .bind(output)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO locked_input_checks \
+               (output_id, attempts, last_verdict, last_checked_at, next_check_at) \
+             VALUES (?1, 0, ?2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) \
+             ON CONFLICT(output_id) DO UPDATE SET last_verdict = excluded.last_verdict \
+             WHERE last_verdict IS NOT ?3",
+        )
+        .bind(output)
+        .bind(LOCKED_VERDICT_BESIDE_UNREADABLE)
+        .bind(LOCKED_VERDICT_SPENT_PROVEN)
+        .execute(&mut *conn)
+        .await?;
+        if let Some(txid) = txid {
+            let mut beside: Vec<String> = serde_json::from_str(beside)?;
+            beside.truncate(NAMED);
+            let one = said.entry(txid.clone()).or_insert((Vec::new(), beside));
+            one.0.push(*output);
         }
+    }
+    for (txid, (outputs, unreadable)) in said {
+        tracing::warn!(
+            ?outputs,
+            ?unreadable,
+            marker = "held_beside_unreadable",
+            "the stored bytes of a payment that stands cannot be read, so it may spend these coins: they are held until it is read or ends"
+        );
         let note = serde_json::json!({
             "what": "heldBesideUnreadable",
             "when": now.to_rfc3339(),
-            "outputs": ids,
-            "unreadable": named,
+            "outputs": outputs,
+            "unreadable": unreadable,
         });
-        note_request_on(conn, txid, note).await?;
+        note_request_on(conn, &txid, note).await?;
     }
-    if !ids.is_empty() {
-        tracing::warn!(
-            outputs = ?ids,
-            unreadable = ?named,
-            marker = "held_beside_unreadable",
-            "the stored bytes of a payment that stands cannot be read, so it may spend these coins: each is asked of before it opens"
-        );
-    }
-    Ok(ids.into_iter().collect())
+    Ok(held.into_iter().map(|(id, ..)| id).collect())
 }

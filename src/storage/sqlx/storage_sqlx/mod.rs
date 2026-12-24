@@ -54,6 +54,7 @@ mod unfail;
 mod unfail_empty_tests;
 #[cfg(test)]
 mod unfail_tests;
+mod unreadable;
 #[cfg(test)]
 mod user_tests;
 mod users;

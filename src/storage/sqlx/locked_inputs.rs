@@ -57,6 +57,11 @@ pub const LOCKED_VERDICT_SPENT_HINT: &str = "spent-hint";
 /// `last_verdict` of "could not look".
 pub const LOCKED_VERDICT_UNKNOWN: &str = "unknown";
 
+/// `last_verdict` of a coin held because its user has a payment whose bytes
+/// cannot be read (`unread_bytes`): no provider is asked of it, the hold ends
+/// with that payment's reading or its end.
+pub(crate) const LOCKED_VERDICT_BESIDE_UNREADABLE: &str = "beside-unreadable";
+
 /// The `last_verdict` a kept-locked input is scheduled with.
 pub(crate) fn locked_verdict_label(verdict: UtxoVerdict) -> &'static str {
     match verdict {
@@ -280,11 +285,12 @@ impl StorageSqlx {
              JOIN outputs o ON o.output_id = c.output_id \
              JOIN transactions src ON src.transaction_id = o.transaction_id \
              LEFT JOIN transactions spender ON spender.transaction_id = o.spent_by \
-             WHERE (c.last_verdict IS NULL OR c.last_verdict <> ?) \
+             WHERE (c.last_verdict IS NULL OR c.last_verdict NOT IN (?, ?)) \
                AND datetime(c.next_check_at) <= datetime('now') \
              ORDER BY datetime(c.next_check_at) ASC, c.output_id ASC LIMIT ?",
         )
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
+        .bind(LOCKED_VERDICT_BESIDE_UNREADABLE)
         .bind(limit as i64)
         .fetch_all(self.pool())
         .await?;

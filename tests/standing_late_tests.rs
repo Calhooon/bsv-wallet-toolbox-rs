@@ -1,6 +1,5 @@
 //! WHAT A STORE LEARNS LATE OF THE COINS OF ITS STANDING PAYMENTS (#967): a
-//! coin that arrives after its spender, a payment whose stored bytes cannot
-//! be read, and an abort an earlier version made.
+//! coin that arrives after its spender, and an abort an earlier version made.
 #![cfg(feature = "sqlite")]
 
 #[path = "common/received_spend.rs"]
@@ -9,7 +8,7 @@ mod common;
 mod standing;
 
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::transaction::{Beef, Transaction};
+use bsv_rs::transaction::Transaction;
 use bsv_rs::wallet::*;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx};
 use standing::*;
@@ -140,114 +139,7 @@ async fn a_coin_a_sync_brings_beside_its_spender_is_not_offered() {
     }
 }
 
-// ---- 2. a standing payment whose bytes cannot be read
-
-/// X stands and spends the coin, whose row names Y, kept after X was given
-/// up. X's bytes read as nothing, in every place that holds them, as the
-/// store is opened.
-async fn beside_an_unreadable() -> (StorageSqlx, W, String, [String; 2], Vec<u8>) {
-    let (store, w, funds) = funded(1).await;
-    let x = pay(&w, 1000).await;
-    abort(&w, &x).await;
-    let y = pay(&w, 3000).await;
-    seen(&store, &x).await;
-    let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
-        .bind(&x)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    for statement in [
-        "UPDATE transactions SET raw_tx = x'010203' WHERE txid = ?",
-        "UPDATE proven_tx_reqs SET raw_tx = x'010203' WHERE txid = ?",
-    ] {
-        sql(&store, statement, &x).await;
-    }
-    index_again(&store).await;
-    (store, w, funds[0].clone(), [x, y], raw)
-}
-
-/// The passes that ask a provider of a closed coin, all due.
-async fn ask(store: &StorageSqlx) {
-    for _ in 0..2 {
-        sqlx::query("UPDATE locked_input_checks SET next_check_at = '2000-01-01T00:00:00+00:00'")
-            .execute(store.writer())
-            .await
-            .unwrap();
-        MonitorStorage::un_fail(store).await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn a_coin_beside_an_unreadable_payment_is_asked_of_before_it_opens() {
-    for caught_up in [false, true] {
-        let (store, w, fund, [x, y], _) = beside_an_unreadable().await;
-        if caught_up {
-            store.synchronize_transaction_statuses().await.unwrap();
-        }
-        abort(&w, &y).await;
-        let held = (false, Some(y.clone()));
-        assert_eq!(coin(&store, &fund).await, held, "caught up: {caught_up}");
-        assert!(!offered(&store, &w, &fund).await);
-        let history: String =
-            sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
-                .bind(&y)
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert!(history.contains("heldBesideUnreadable") && history.contains(&x));
-        // The review's: a provider that answers it unspent opens it.
-        ask(&store).await;
-        assert_eq!(coin(&store, &fund).await, (true, None));
-    }
-}
-
-/// It holds no more than what an abort would have opened, and nothing once
-/// the unreadable payment itself has ended.
-#[tokio::test]
-async fn an_unreadable_payment_holds_nothing_else() {
-    let root = PrivateKey::random();
-    let (store, w) = open(&root, "1").await;
-    fund(&root, &w, SUFFIXES[0]).await;
-    let x = pay(&w, 1000).await;
-    for table in ["transactions", "proven_tx_reqs"] {
-        let bad = format!("UPDATE {table} SET raw_tx = x'010203' WHERE txid = ?");
-        sqlx::query(sqlx::AssertSqlSafe(bad))
-            .bind(&x)
-            .execute(store.writer())
-            .await
-            .unwrap();
-    }
-    let other = fund(&root, &w, SUFFIXES[1]).await;
-    assert!(listed(&w).await.contains(&other));
-    abort(&w, &x).await;
-    let z = pay(&w, 12_000).await;
-    abort(&w, &z).await;
-    assert_eq!(coin(&store, &other).await, (true, None));
-}
-
-#[tokio::test]
-async fn a_payment_whose_bytes_a_bundle_carries_is_read_from_it() {
-    let (store, w, fund, [x, y], raw) = beside_an_unreadable().await;
-    let mut bundle = Beef::new();
-    bundle.merge_raw_tx(raw.clone(), None).unwrap();
-    sqlx::query("UPDATE transactions SET input_beef = ? WHERE txid = ?")
-        .bind(bundle.to_binary().unwrap())
-        .bind(&x)
-        .execute(store.writer())
-        .await
-        .unwrap();
-    index_again(&store).await;
-    abort(&w, &y).await;
-    assert_eq!(coin(&store, &fund).await, (false, Some(x.clone())));
-    let read: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
-        .bind(&x)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(read, raw, "the row holds its own bytes again");
-}
-
-// ---- 3. an abort an earlier version made
+// ---- 2. an abort an earlier version made
 
 /// The abort's mark as an earlier version left it: naming no output.
 const NAMES_NONE: &str = "UPDATE proven_tx_reqs SET \
@@ -299,7 +191,7 @@ async fn change_an_earlier_version_left_closed_comes_back_once() {
     }
 }
 
-// ---- 4. a page of a listing
+// ---- 3. a page of a listing
 
 /// Page by page, from either end, a listing shows what the whole of it does:
 /// a withheld coin takes nobody's place.

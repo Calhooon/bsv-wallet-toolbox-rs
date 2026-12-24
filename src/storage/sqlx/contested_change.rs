@@ -718,7 +718,8 @@ pub(crate) async fn record_ended_with(
             record_on(conn, child, coin, now).await?;
         }
     }
-    Ok(())
+    // It may be the last one whose bytes could not be read.
+    super::unread_bytes::one_ended_on(conn).await
 }
 
 /// The coin `output_id` names another spender than `holder`, or none, after a
