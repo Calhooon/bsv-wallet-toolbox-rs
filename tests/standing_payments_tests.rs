@@ -489,6 +489,41 @@ async fn a_payment_a_sync_brings_is_recorded_beside_the_one_held_here() {
 
 // ---- a release ends what it frees
 
+/// P is refused by a broadcaster; U, made on P's change and a coin from
+/// outside, is not signed yet. U ends with the chain, in the write that
+/// gives its outside coin back, and can no longer be signed.
+#[tokio::test]
+async fn an_unsigned_child_ends_with_the_chain_that_frees_its_coin() {
+    let root = PrivateKey::random();
+    let (store, w) = open(&root, "1").await;
+    fund(&root, &w, SUFFIXES[0]).await;
+    let p = pay(&w, 1000).await;
+    seen(&store, &p).await;
+    let outside = fund(&root, &w, SUFFIXES[1]).await;
+    let u = unsigned(&w, 12_000).await;
+    assert!(!coin(&store, &outside).await.0);
+    store
+        .retire_poisoned_chain(&unspent(), &p, "invalid", true)
+        .await
+        .unwrap();
+    let ended: String =
+        sqlx::query_scalar("SELECT status FROM transactions ORDER BY transaction_id DESC LIMIT 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(ended, "failed", "U spends an output that can never exist");
+    assert_eq!(coin(&store, &outside).await, (true, None));
+    let next = pay(&w, 8000).await;
+    assert_eq!(coin(&store, &outside).await, (false, Some(next.clone())));
+    let args = SignActionArgs {
+        spends: Default::default(),
+        reference: to_base64(&u),
+        options: None,
+    };
+    assert!(w.sign_action(args, APP).await.is_err());
+    assert_eq!(coin(&store, &outside).await, (false, Some(next)));
+}
+
 // ---- any two standing payments that share a coin
 
 /// X2 and Y are given up in turn and X1 holds the coin; then X2 is mined, or

@@ -29,13 +29,15 @@
 //! verdict was about the child, and the parent gets the same absence clock
 //! every other unproven transaction gets.
 //!
-//! [`StorageSqlx::retire_poisoned_chain`] retires the root and every unproven
-//! descendant under THE RELEASE RULE (`retire_undeliverable_tx`): the root is
+//! [`StorageSqlx::retire_poisoned_chain`] retires the root and every
+//! descendant not proven under THE RELEASE RULE (`retire_undeliverable_tx`): the root is
 //! alive-checked first, an input from outside the poisoned set is released
 //! only on its own chain verification (and scheduled for re-checks with
 //! backoff when the chain cannot say, see `locked_inputs`), the set's own
 //! outputs go unspendable, the transactions turn `failed` with their reqs
-//! `invalid`, and the broadcast memory forgets them (`rejected`). A chain
+//! `invalid`, and the broadcast memory forgets them (`rejected`). A
+//! descendant not signed yet ends too: it can never be valid. An input is
+//! released only in the write that ends the transaction it was held for. A chain
 //! that reaches a proven transaction is refused: a proven descendant means
 //! the root is on chain and the verdict was wrong.
 
@@ -53,11 +55,6 @@ use crate::services::WalletServices;
 
 use super::locked_inputs::locked_verdict_label;
 use super::storage_sqlx::StorageSqlx;
-
-/// Transaction statuses a poisoned descendant may be in to be retired.
-/// `completed` refuses the whole retire; creation-time statuses
-/// (`unsigned`, `unprocessed`, `nonfinal`) are left to `abort_action`.
-const RETIRABLE_STATUSES: &[&str] = &["unproven", "sending", "nosend"];
 
 /// Statuses a parent may be in for the upward climb to pass through it (not
 /// proven: a `completed` parent is on chain by definition).
@@ -92,9 +89,11 @@ pub struct PoisonedTx {
 }
 
 impl PoisonedTx {
-    /// Whether this transaction's status lets the retire touch it.
+    /// Whether the retire ends this transaction: every one that stands, one
+    /// not signed yet too, since what it spends can never exist. A
+    /// `completed` one refuses the whole retire.
     pub fn is_retirable(&self) -> bool {
-        RETIRABLE_STATUSES.contains(&self.status.as_str())
+        !matches!(self.status.as_str(), "completed" | "failed")
     }
 }
 
@@ -770,8 +769,9 @@ impl StorageSqlx {
             );
             return Ok(());
         }
-        // Inputs: released one by one, each on a chain verification, and
-        // only when the coin came from OUTSIDE the poisoned set.
+        // Inputs: each asked of the chain first, with no lock held, and only
+        // a coin from OUTSIDE the poisoned set. What the answers release is
+        // written below, in the write that ends the transaction.
         let inputs = sqlx::query(
             "SELECT o.output_id, o.transaction_id AS parent_id, t.txid AS source_txid, \
                     o.vout, o.locking_script, o.satoshis \
@@ -781,6 +781,8 @@ impl StorageSqlx {
         .bind(tx.transaction_id)
         .fetch_all(self.pool())
         .await?;
+        // (output, its source, vout, satoshis) an explorer lists unspent.
+        let mut unspent: Vec<(i64, String, i64, i64)> = Vec::new();
         for input in &inputs {
             let output_id: i64 = input.get("output_id");
             let parent_id: i64 = input.get("parent_id");
@@ -805,58 +807,7 @@ impl StorageSqlx {
             };
             match verdict {
                 UtxoVerdict::UnspentHint => {
-                    // A coin a checked proof showed spent stays locked:
-                    // an explorer's unspent set never releases it. So does
-                    // one another transaction that stands spends.
-                    let mut write = self.write_tx().await?;
-                    let released = sqlx::query(
-                        "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? \
-                         WHERE output_id = ? AND spent_by = ? \
-                           AND NOT EXISTS (SELECT 1 FROM locked_input_checks c \
-                                           WHERE c.output_id = outputs.output_id AND c.last_verdict = ?)",
-                    )
-                    .bind(now)
-                    .bind(output_id)
-                    .bind(tx.transaction_id)
-                    .bind(super::LOCKED_VERDICT_SPENT_PROVEN)
-                    .execute(&mut *write)
-                    .await?;
-                    let spent = super::stored_spenders::close_if_spent_here(
-                        &mut write,
-                        &[output_id],
-                        Some(tx.transaction_id),
-                    )
-                    .await?;
-                    super::storage_sqlx::commit(write).await?;
-                    if !spent.is_empty() {
-                        report.kept += 1;
-                        tracing::info!(
-                            txid = %tx.txid,
-                            source = %source_txid,
-                            vout,
-                            "poisoned chain: another transaction that stands spends the outside input, an unspent hint releases nothing"
-                        );
-                        continue;
-                    }
-                    if released.rows_affected() == 0 {
-                        report.kept += 1;
-                        tracing::info!(
-                            txid = %tx.txid,
-                            source = %source_txid,
-                            vout,
-                            "poisoned chain: outside input carries a spent-proven verdict, an unspent hint releases nothing"
-                        );
-                        continue;
-                    }
-                    report.restored += 1;
-                    report.restored_sats += satoshis.max(0);
-                    tracing::warn!(
-                        txid = %tx.txid,
-                        source = %source_txid,
-                        vout,
-                        satoshis,
-                        "poisoned chain: outside input in an explorer's unspent set (a hint), restored to coin selection"
-                    );
+                    unspent.push((output_id, source_txid, vout, satoshis));
                 }
                 verdict @ (UtxoVerdict::Spent | UtxoVerdict::SpentHint | UtxoVerdict::Unknown) => {
                     report.kept += 1;
@@ -913,11 +864,6 @@ impl StorageSqlx {
                 });
             }
         }
-        sqlx::query("UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ?")
-            .bind(now)
-            .bind(tx.transaction_id)
-            .execute(&mut *self.writer_conn().await?)
-            .await?;
 
         // The req, then the transaction: a retire interrupted between the
         // two leaves an `invalid` req on a live row, which review_status's
@@ -937,20 +883,15 @@ impl StorageSqlx {
                 reason: crate::error::StoreBusyReason::SqliteBusy { code: 5 },
             });
         }
-        if tx.is_retirable() {
-            let failed = sqlx::query(
-                "UPDATE transactions SET status = 'failed', updated_at = ? \
-                 WHERE transaction_id = ? AND status IN ('unproven', 'sending', 'nosend')",
-            )
-            .bind(now)
-            .bind(tx.transaction_id)
-            .execute(&mut *self.writer_conn().await?)
-            .await?;
-            report.failed += failed.rows_affected() as u32;
+        let ended = self.end_poisoned(tx, &unspent, now, report).await?;
+        if !ended {
+            return Ok(());
         }
 
-        // No provider ever skips it again.
-        self.mark_broadcast_rejected_quiet(&tx.txid).await;
+        // No provider ever skips it again. (An action not signed has no txid.)
+        if !tx.txid.is_empty() {
+            self.mark_broadcast_rejected_quiet(&tx.txid).await;
+        }
 
         tracing::warn!(
             txid = %tx.txid,
@@ -960,5 +901,98 @@ impl StorageSqlx {
             "poisoned chain: transaction retired"
         );
         Ok(())
+    }
+
+    /// THE WRITE THAT ENDS ONE OF THE CHAIN, all of it or none: a coin is
+    /// freed only in the write that ends the transaction it was held for.
+    /// `tx` `failed` (one ended already stays so), its own outputs
+    /// unspendable, and each of `unspent` it still holds given back, but one
+    /// a checked proof showed spent or another standing transaction spends.
+    /// A row `completed` since the walk read it is left whole: `false`.
+    async fn end_poisoned(
+        &self,
+        tx: &PoisonedTx,
+        unspent: &[(i64, String, i64, i64)],
+        now: DateTime<Utc>,
+        report: &mut PoisonReport,
+    ) -> Result<bool> {
+        let mut write = self.write_tx().await?;
+        let word: Option<String> =
+            sqlx::query_scalar("SELECT status FROM transactions WHERE transaction_id = ?")
+                .bind(tx.transaction_id)
+                .fetch_optional(&mut *write)
+                .await?;
+        if word.is_none_or(|word| word == "completed")
+            || super::contested_change::shown_mined_on(&mut write, tx.transaction_id).await?
+        {
+            write.rollback().await?;
+            tracing::warn!(
+                txid = %tx.txid,
+                "poisoned chain: proven since the walk, left as it is"
+            );
+            return Ok(false);
+        }
+        let failed = sqlx::query(
+            "UPDATE transactions SET status = 'failed', updated_at = ? \
+             WHERE transaction_id = ? AND status <> 'failed'",
+        )
+        .bind(now)
+        .bind(tx.transaction_id)
+        .execute(&mut *write)
+        .await?
+        .rows_affected();
+        sqlx::query("UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ?")
+            .bind(now)
+            .bind(tx.transaction_id)
+            .execute(&mut *write)
+            .await?;
+        let mut released = Vec::new();
+        for (output_id, ..) in unspent {
+            // A coin a checked proof showed spent stays locked: an
+            // explorer's unspent set never releases it.
+            let freed = sqlx::query(
+                "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? \
+                 WHERE output_id = ? AND spent_by = ? \
+                   AND NOT EXISTS (SELECT 1 FROM locked_input_checks c \
+                                   WHERE c.output_id = outputs.output_id AND c.last_verdict = ?)",
+            )
+            .bind(now)
+            .bind(output_id)
+            .bind(tx.transaction_id)
+            .bind(super::LOCKED_VERDICT_SPENT_PROVEN)
+            .execute(&mut *write)
+            .await?
+            .rows_affected();
+            if freed > 0 {
+                released.push(*output_id);
+            }
+        }
+        let spent = super::stored_spenders::close_if_spent_here(
+            &mut write,
+            &released,
+            Some(tx.transaction_id),
+        )
+        .await?;
+        super::contested_change::record_ended_on(&mut write, tx.transaction_id, now).await?;
+        super::storage_sqlx::commit(write).await?;
+        report.failed += failed as u32;
+        for (output_id, source_txid, vout, satoshis) in unspent {
+            let restored = released.contains(output_id) && !spent.contains(output_id);
+            if restored {
+                report.restored += 1;
+                report.restored_sats += (*satoshis).max(0);
+            } else {
+                report.kept += 1;
+            }
+            tracing::warn!(
+                txid = %tx.txid,
+                source = %source_txid,
+                vout,
+                satoshis,
+                restored,
+                "poisoned chain: outside input in an explorer's unspent set (a hint), restored to coin selection unless a proof or another transaction that stands spends it"
+            );
+        }
+        Ok(true)
     }
 }

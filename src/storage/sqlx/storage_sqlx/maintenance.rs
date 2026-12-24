@@ -444,8 +444,8 @@ impl StorageSqlx {
         // busy store, the process dying in between) the abort still answers
         // its success, and this pass finishes it. A root is a failed
         // transaction whose req is `invalid` or `doubleSpend`, with no chain
-        // evidence, spent by a transaction still `unproven`, `sending` or
-        // `nosend`; retiring from it is the abort's own retirement (outside
+        // evidence, spent by a transaction neither `failed` nor `completed`
+        // (one not signed yet among them); retiring from it is the abort's own retirement (outside
         // inputs released only on verification). A root with a completed
         // descendant, or a descendant with chain evidence, is left.
         let roots: Vec<(i64, String)> = sqlx::query_as(
@@ -458,7 +458,7 @@ impl StorageSqlx {
             WHERE p.status = 'failed'
               AND p.txid IS NOT NULL
               AND r.status IN ('invalid', 'doubleSpend')
-              AND c.status IN ('unproven', 'sending', 'nosend')
+              AND c.status NOT IN ('failed', 'completed')
             ORDER BY p.transaction_id
             "#,
         )
