@@ -405,6 +405,27 @@ async fn a_damaged_row_is_read_from_the_copy_that_hashes() {
     }
 }
 
+/// The same where the rows spell the txid in upper case: a note is in lower.
+#[tokio::test]
+async fn a_damaged_row_in_upper_case_is_read_from_the_copy_that_hashes() {
+    let s = storage().await;
+    let (user, _) = seed_user(&s).await;
+    let coin = "cd".repeat(32);
+    let tx = spending(&[(&coin, 0)], 1);
+    write_as_before(&s, user, &[row(&tx, "unproven", Some(&[1, 2, 3]))]).await;
+    exec(&s, "UPDATE transactions SET txid = upper(txid)").await;
+    sqlx::query(
+        "INSERT INTO proven_tx_reqs (status, txid, raw_tx) VALUES ('unmined', upper(?), ?)",
+    )
+    .bind(&tx.0)
+    .bind(&tx.1)
+    .execute(s.writer())
+    .await
+    .unwrap();
+    s.make_available().await.unwrap();
+    assert_eq!(index_of(&s).await, [(coin, 0, tx.0.clone())]);
+}
+
 /// An earlier version's store, or its later writes, may hold a coin open that
 /// a payment which stands spends: it is closed before a call is served.
 #[tokio::test]

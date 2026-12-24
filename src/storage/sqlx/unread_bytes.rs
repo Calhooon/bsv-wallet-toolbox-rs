@@ -30,7 +30,7 @@ use bsv_rs::transaction::{Beef, Transaction};
 use futures::TryStreamExt;
 use sqlx::SqliteConnection;
 
-use super::abort_recovery::{held_transaction_on, note_request_on, transaction_of};
+use super::abort_recovery::{note_request_on, transaction_of};
 use super::contested_change::record_brought_on;
 use super::locked_inputs::{LOCKED_VERDICT_BESIDE_UNREADABLE, LOCKED_VERDICT_SPENT_PROVEN};
 use super::recovery_records::record_inputs_on;
@@ -99,6 +99,22 @@ async fn was_read_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
     Ok(())
 }
 
+/// The copy a row holds of the noted `txid`, one that hashes to it. A note is
+/// in lower case, as the index is, and the row it is of may spell its txid in
+/// upper case: `abort_recovery::held_transaction_on`, asked with a row's own
+/// txid, compares exactly and would find none.
+async fn copy_of_on(conn: &mut SqliteConnection, txid: &str) -> Result<Option<Transaction>> {
+    let copies: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT raw_tx FROM proven_tx_reqs WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0 \
+         UNION ALL SELECT raw_tx FROM transactions WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0 \
+         UNION ALL SELECT raw_tx FROM proven_txs WHERE txid IN (?1, upper(?1)) AND length(raw_tx) > 0",
+    )
+    .bind(txid)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(copies.iter().find_map(|raw| transaction_of(txid, raw)))
+}
+
 /// Reads at most `most` of the transactions whose bytes were written and not
 /// looked at, whatever their word, each from any copy that hashes to its txid;
 /// how many there were. What none does is noted, and what no row holds the
@@ -113,7 +129,7 @@ pub(crate) async fn read_written_on(conn: &mut SqliteConnection, most: i64) -> R
     .fetch_all(&mut *conn)
     .await?;
     for txid in &written {
-        if let Some(tx) = held_transaction_on(conn, txid).await? {
+        if let Some(tx) = copy_of_on(conn, txid).await? {
             read_on(conn, txid, tx).await?;
             continue;
         }
@@ -151,7 +167,7 @@ pub(crate) async fn settle_on(conn: &mut SqliteConnection) -> Result<Vec<String>
     .await?;
     let mut unread = Vec::new();
     for (txid, looked) in noted {
-        let mut copy = held_transaction_on(conn, &txid).await?;
+        let mut copy = copy_of_on(conn, &txid).await?;
         if copy.is_none() && !looked {
             copy = carried_on(conn, &txid).await?;
         }
