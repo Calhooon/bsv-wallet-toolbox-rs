@@ -4,6 +4,7 @@ use bsv_rs::primitives::encoding::Reader;
 use bsv_rs::transaction::{Beef, Transaction};
 use bsv_rs::Txid;
 use sqlx::sqlite::SqliteConnection;
+use sqlx::Row;
 
 // =============================================================================
 // BEEF Construction
@@ -192,7 +193,7 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
 
     // The word, and the copies of the rows that carry it: one that is not
     // failed is read before a failed one.
-    let rows: Vec<(String, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+    let rows = sqlx::query(
         r#"
         SELECT status, raw_tx, input_beef
         FROM transactions
@@ -204,8 +205,10 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     .bind(whose.user())
     .fetch_all(&mut *conn)
     .await?;
-    if rows.first().is_some_and(|(status, ..)| status == "failed") {
-        return Err(failed());
+    if let Some(row) = rows.first() {
+        if row.try_get::<String, _>("status")? == "failed" {
+            return Err(failed());
+        }
     }
 
     let mut unhashed = None;
@@ -224,8 +227,9 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
             }
         }
     };
-    for (_, raw_tx, input_beef) in rows {
-        if let Some(found) = take((raw_tx, input_beef))? {
+    for row in rows {
+        let copy = (row.try_get("raw_tx")?, row.try_get("input_beef")?);
+        if let Some(found) = take(copy)? {
             return Ok(Some(found));
         }
     }

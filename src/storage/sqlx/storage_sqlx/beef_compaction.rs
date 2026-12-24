@@ -1,12 +1,15 @@
 use super::{parse_input_txids, prune_beef_to_roots, Result, StorageSqlx};
 
+/// A request's id and txid, its input BEEF and its raw bytes.
+type StoredRequest = (i64, String, Vec<u8>, Option<Vec<u8>>);
+
 impl StorageSqlx {
     pub(super) async fn compact_input_beefs_impl(&self) -> Result<u32> {
         use bsv_rs::transaction::{Beef, MerklePath};
 
         // Find completed proven_tx_reqs with non-null input_beef.
         // Process in batches of 50 to avoid holding the connection too long.
-        let rows: Vec<(i64, String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        let rows: Vec<StoredRequest> = sqlx::query_as(
             r#"
             SELECT proven_tx_req_id, txid, input_beef, raw_tx
             FROM proven_tx_reqs
