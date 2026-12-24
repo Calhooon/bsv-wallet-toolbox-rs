@@ -382,7 +382,9 @@ impl Fixture {
 }
 
 /// The doors that answer `auth`, or change a row for it, where each must
-/// refuse it with `Authentication required` and leave every row as it was.
+/// refuse it and leave every row as it was: another identity than the store's
+/// by `SharedStore`, a number that is not its user's by `Authentication
+/// required`.
 async fn doors_not_refusing(pair: impl Fn(&Fixture) -> AuthId) -> Vec<String> {
     let mut open = Vec::new();
     for door in DOORS {
@@ -390,7 +392,12 @@ async fn doors_not_refusing(pair: impl Fn(&Fixture) -> AuthId) -> Vec<String> {
         let auth = pair(&f);
         let before = f.rows().await;
         let answer = f.call(door, &auth).await;
-        if !matches!(answer, Err(Error::AuthenticationRequired)) {
+        let refused = match answer {
+            Err(Error::SharedStore { .. }) => auth.identity_key != bob(),
+            Err(Error::AuthenticationRequired) => auth.identity_key == bob(),
+            _ => false,
+        };
+        if !refused {
             open.push(format!("{door:?} answered {answer:?}"));
         }
         if f.rows().await != before {
@@ -456,7 +463,7 @@ async fn a_number_already_answered_is_refused_to_another_identity() {
                 FindOutputsArgs::default(),
             )
             .await;
-        assert!(matches!(answer, Err(Error::AuthenticationRequired)));
+        assert!(matches!(answer, Err(Error::SharedStore { .. })));
     }
 }
 
@@ -500,7 +507,7 @@ async fn a_pair_from_before_destroy_is_refused_after_it() {
         .store
         .find_outputs(&before, FindOutputsArgs::default())
         .await;
-    assert!(matches!(answer, Err(Error::AuthenticationRequired)));
+    assert!(matches!(answer, Err(Error::SharedStore { .. })));
 }
 
 /// The monitor's abandoned-action task acts for the row's own user, with no

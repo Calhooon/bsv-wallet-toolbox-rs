@@ -76,7 +76,7 @@ async fn a_store_above_this_build_is_read_and_not_written() {
 
     let storage = StorageSqlx::open(&path).await.unwrap();
     assert_refused(
-        storage.find_or_insert_user(OTHER_USER).await,
+        storage.log_monitor_event("e", None).await,
         "a write ahead of make_available",
     );
     let settings = storage.make_available().await.unwrap();
@@ -92,7 +92,9 @@ async fn a_store_above_this_build_is_read_and_not_written() {
     let lead = storage.set_broadcast_pref("lead", "woc").await;
     assert_refused(lead, "the broadcast memory");
 
-    assert_refused(storage.find_or_insert_user(OTHER_USER).await, "a new user");
+    // Another identity than the store's is no write: refused as itself.
+    let another = storage.find_or_insert_user(OTHER_USER).await;
+    assert!(matches!(another, Err(Error::SharedStore { .. })));
     assert_refused(storage.log_monitor_event("e", None).await, "one statement");
     assert_refused(storage.write_tx().await.map(drop), "a transaction");
     assert_refused(storage.migrate("again", KEY).await, "migrate");
