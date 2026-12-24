@@ -100,13 +100,31 @@
     reads (`inProgress`, `notFound`, `doubleSpend`); rows an earlier sync
     left in lower case are found too. No variant was added.
 - A coin that a transaction of the wallet still standing spends is opened by
-  no `abortAction` and no release. Where the network takes a transaction the
-  wallet had aborted, after the coin went to another action, and that other
-  one is aborted, the coin is now recorded as spent by the first, which the
-  store finds by its bytes; it was offered again. While both stand only one
-  can be mined, so the change of the one that came back, and of any action
-  that stands on it, is not listed by `listOutputs` nor offered to a payment
-  until the other is dead or it is mined itself; both were offered.
+  no `abortAction`, no abandoned-action pass and no retired chain, and of the
+  transactions that share a coin the change of one is offered (#967). "Stands"
+  is any status but `failed`. What an application sees: `listOutputs`, the
+  balance and `createAction` leave change out in the cases below, and offer it
+  again by themselves when the case ends.
+  - No date is read: every transaction of the user's that stands is searched
+    by its bytes, whatever clock stamped it and whichever store brought it.
+  - Two transactions that stand and spend one coin cannot both be mined. The
+    change of the mined one is offered, else of the one the coin's row names;
+    the others', and that of what is built on them, is withheld.
+  - The change of a transaction built on one that is `failed` is withheld
+    while that one is. It keeps its own coins while it stands.
+  - A transaction with one built on it `completed` on a checked proof is in
+    the chain, whatever the wallet did to it: none of its inputs is offered,
+    `abortAction` and a broadcaster's refusal do not end it, its child's
+    change is offered, and its own proof is asked for until it is stored
+    (a fetch, never a post; not where the store holds no bytes of it).
+  - A retired chain ends the transactions built on it that were not signed or
+    not sent yet too, and gives a coin back only in the write that ends the
+    transaction it was held for.
+  - Limits. `abortAction` reads the bytes of every transaction the user has,
+    so its time grows with them. A pair made before this version is not
+    known until one of the two changes status. What is withheld is change:
+    an output in another basket is listed as before. The transaction that
+    lost its coin to a mined one is not ended here (#944).
 - A closed coin comes back by the `Monitor` alone, and only while its
   transaction stands:
   - For hosts: the Monitor now runs the re-check of the inputs a failed
