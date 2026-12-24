@@ -50,7 +50,7 @@ share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
 Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
-differs and fixed 20; moves with bsv-rs #105 6; owner's word 7;
+differs and fixed 20; differs 1; moves with bsv-rs #105 6; owner's word 6;
 reference-only 13; toolbox-only 20. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
@@ -67,9 +67,30 @@ This crate has no server; a host writes one over `StorageSqlx`. It reads
 `listOutputs` with `read_list_outputs_args` (feature `remote`). Each takes the reference's shape and refuses the one an
 earlier client of this crate sends, naming the field. Reading the request as
 bsv-rs's own type does not refuse the older shape and drops the two `listOutputs`
-flags unread. A `createAction` flag that contradicts its
-option (`isNoSend`, `isDelayed`, `isSendWith`) is refused. `tests/storage_wire_coin_tests.rs`
-is such a server over a real store.
+flags unread. `tests/storage_wire_coin_tests.rs` is such a server over a real store.
+
+A `createAction` flag that contradicts the arguments is refused by its name, and
+none is handed to the store, which acts on the arguments alone: `isNoSend` is
+`options.noSend`; `isDelayed` is `options.acceptDelayedBroadcast`; `isSendWith` is
+that `options.sendWith` has items; `isRemixChange` is no inputs, no outputs and no
+`sendWith`; `isNewTx` is inputs, outputs or a remix; `isSignAction` is a new
+transaction whose `signAndProcess` is false or that has inputs with an unlocking
+script beside inputs without. Where a new transaction signs at once and no input
+of it carries a script, `isSignAction` is read as either value: a client may send
+the lengths alone of scripts it holds.
+
+## An answer that lacks what was asked
+
+`StorageClient::list_outputs` returns `Error::StorageError` and no list where it
+asked for locking scripts and an output of the answer has none, absent or null, or
+where it asked for transactions and an answer with outputs has no `BEEF`: `the store
+did not answer the locking script asked for of output <outpoint>: it may read an
+older storage wire and need an upgrade`. These are whole answers: one without
+outputs (no such basket, no such tag, a balance or another sum), and a
+locking script of no bytes.
+A store of this crate keeps no copy of a script longer than its `max_output_script`
+(10,000 bytes by default) and answers that output without one, so a page that
+holds such an output, asked for with its scripts, is this error too.
 
 ## Method inventory
 
@@ -132,7 +153,8 @@ are reference-only capabilities, not calls missing a toolbox witness.
 ## Shared arguments and results, field by field
 
 Status `differs and fixed` marks a toolbox-owned wire correction committed
-with its changed witness. `moves with bsv-rs #105` was left at beta.1; the rows
+with its changed witness. `differs` is a difference this crate keeps for now,
+beside the issue that tracks it. `moves with bsv-rs #105` was left at beta.1; the rows
 marked `moved with bsv-rs #105 at beta.2` carry the reference's form since the pin.
 `owner's word` requires information or a shape the current public type does not
 hold, or a validation/encoding decision beyond renaming this storage wire.
@@ -159,7 +181,7 @@ hold, or a validation/encoding decision beyond renaming this storage wire.
 | D3 | `options.returnTxidOnly:F?` | `returnTXIDOnly:F` V665 | same | moved with bsv-rs #105 at beta.2 |
 | D4 | `options.noSendChange:{txid:H,vout:N}[]` | same V682-684,702 | validated OutPoint objects | differs and fixed (#318); was `S[] (H.N)`, #105's public BRC form, which is not changed |
 | C missing defaults | every array, option and number, defaults filled: `inputs,outputs,labels,tags,knownTxids,noSendChange,sendWith` `[]`, `lockTime` 0, `version` 1, `sequenceNumber` 0xffffffff, `unlockingScriptLength` the script's, `signAndProcess,acceptDelayedBroadcast,randomizeOutputs` true, `returnTXIDOnly,noSend` false; flags derived from the filled arguments | same V602-829 | uses validated values | differs and fixed (#318); an absent option was left out, `isDelayed` was false by default, `isNewTx` false for a remix of change, and `isSignAction` was `signAndProcess` |
-| C names | labels, baskets and tags in the caller's spelling | trimmed and lowercased V409-419 | as sent | owner's word; the list, internalize and relinquish calls send the caller's spelling too, so one call alone cannot move, and rows already stored keep theirs |
+| C names | labels, baskets and tags in the caller's spelling | trimmed and lowercased V409-419 | as sent | differs; #995; the list, internalize and relinquish calls send the caller's spelling too, so one call alone cannot move, and rows already stored keep theirs |
 | Create extra | absent | `isTestWerrReviewActions:F,randomVals:N[]?,logger:O?` V710,728,565 | optional behavior/test hooks | reference-only |
 | Process | `isNewTx:F,isSendWith:F,isNoSend:F,isDelayed:F,reference:B?,txid:H?,rawTx:A?,sendWith:H[]` | same I352-361 | same | same |
 | Process extra | absent | `logger:O?` I361 | remote logging object | reference-only |
@@ -170,7 +192,7 @@ hold, or a validation/encoding decision beyond renaming this storage wire.
 | InternalizeResult | `accepted:F,isMerge:F,txid:H,satoshis:N,sendWithResults:[]?,notDelayedResults:[]?` | same I364-377 | same | same |
 | L1 | `labels:S[],labelQueryMode:S?,includeLabels:F?,includeInputs:F?,includeInputSourceLockingScripts:F?,includeInputUnlockingScripts:F?,includeOutputs:F?,includeOutputLockingScripts:F?,limit:N?,offset:N?,seekPermission:F?` | same names, defaults populated V1656-1670 | same | same |
 | L2 common | `basket:S,tags:S[]?,tagQueryMode:S?,includeCustomInstructions:F?,includeTags:F?,includeLabels:F?,limit:N?,offset:N?,seekPermission:F?` | same names V1589-1603 | same | same |
-| L2 include | `includeLockingScripts:F,includeTransactions:F,knownTxids:H[]` (always `[]`), and every L2 common field with its default: `tags` `[]`, `tagQueryMode` `any`, `limit` 10, `offset` 0, `seekPermission` true, the rest false | same V1652-1669 | those validated flags | differs and fixed (#318); was `include:S?`, which the reference's server does not read, so scripts and transactions asked for did not come |
+| L2 include | `includeLockingScripts:F,includeTransactions:F,knownTxids:H[]` (always `[]`), and every L2 common field with its default: `tags` `[]`, `tagQueryMode` `any`, `limit` 10, `offset` 0, `seekPermission` true, the rest false | same V1652-1669 | those validated flags | differs and fixed (#318); was `include:S?`; an answer that lacks what was asked is an error (above) |
 | L3 | `certifiers:H[],types:B[],limit:N?,offset:N?,privileged:F?,privilegedReason:S?` | same names V1166-1180 | same | same |
 | L3 partial | absent | `partial:{type:B?,serialNumber:B?,certifier:H?,subject:H?,revocationOutpoint:S?,signature:H?}?` V1167-1174 | same | reference-only |
 | D6 | `relinquishCertificate.certificateType:B`; `listCertificates.certificates[].certificate:O` with `certificateType:B` | `type:B`; flat certificate entries | W936-940, W905-908 | moved with bsv-rs #105 at beta.2 |
