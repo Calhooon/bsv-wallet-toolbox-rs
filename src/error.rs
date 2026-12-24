@@ -1,5 +1,8 @@
 //! Error types for the wallet toolbox.
 
+#[cfg(feature = "remote")]
+pub(crate) mod from_wire;
+
 use thiserror::Error;
 
 /// Result type alias using the toolbox Error type.
@@ -179,6 +182,14 @@ pub enum Error {
     /// Input data failed validation (e.g., invalid format, out-of-range values).
     #[error("Validation error: {0}")]
     ValidationError(String),
+
+    /// `processAction` refused the signed transaction itself: its bytes are
+    /// not one whole transaction, not the txid's, or not the action the store
+    /// holds. The one store refusal that ends an action (#980): every other
+    /// leaves the action as the store holds it. A remote store's reads the
+    /// same (`error::from_wire`).
+    #[error("Validation error: {0}")]
+    TransactionRefused(String),
 
     /// A BEEF's bytes are invalid: the offset of the byte bsv-rs's streaming
     /// reader names and the kind. Never a size or a count: a valid BEEF is
@@ -440,6 +451,7 @@ impl From<Error> for bsv_rs::Error {
 
         let class = match err {
             Error::ValidationError(_)
+            | Error::TransactionRefused(_)
             | Error::InvalidArgument(_)
             | Error::InvalidBeef { .. }
             | Error::SpendRefused { .. }

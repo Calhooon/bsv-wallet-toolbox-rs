@@ -64,6 +64,10 @@ mod named_input_tests;
 #[path = "own_word_tests.rs"]
 mod own_word_tests;
 
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "remote_refusal_tests.rs"]
+mod remote_refusal_tests;
+
 #[cfg(all(test, feature = "sqlite"))]
 #[path = "txid_only_tests.rs"]
 mod txid_only_tests;
@@ -1608,18 +1612,18 @@ where
                     e
                 )));
             }
-            // Busy inside the door's one transaction: rolled back, nothing
-            // written, so the call may be repeated unchanged.
-            Err(crate::storage::DoorRefusal::Process(e @ Error::StoreBusy { .. })) => {
-                return Err(e.into())
-            }
-            Err(crate::storage::DoorRefusal::Process(e)) => {
+            // The signed transaction itself refused: nothing of it stands.
+            Err(crate::storage::DoorRefusal::Process(e @ Error::TransactionRefused(_))) => {
                 tracing::error!(error = %e, "Process action failed in create_action; the action was not written");
                 return Err(internal_fault(format!(
                     "Process action failed: {}. Transaction aborted and UTXOs released.",
                     e
                 )));
             }
+            // Any other error keeps its class and says nothing of the coins: a
+            // local store rolled the one transaction back (a busy one may be
+            // repeated unchanged), a remote one holds the action (#980).
+            Err(crate::storage::DoorRefusal::Process(e)) => return Err(e.into()),
         };
         let storage_result = done.created;
 
@@ -2442,20 +2446,18 @@ where
 
         let mut process_result = match self.storage.process_action(&auth, process_args).await {
             Ok(result) => result,
-            // Refusals before the writer, nothing written: the action is not
-            // aborted and the pending transaction stays cached, so the caller
-            // may repeat this signAction. Busy: the store refused before
-            // acting. The node's word refused the signed transaction (#450),
-            // bsv-rs's refusal, class InvalidParameter. The word's tip unread
-            // (#450): a header hold.
-            Err(
-                e @ (Error::StoreBusy { .. }
-                | Error::SpendRefused { .. }
-                | Error::ServiceError(_)
-                | Error::SdkError(bsv_rs::Error::TransportFault { .. })),
-            ) => return Err(e.into()),
+            // Only a refusal of the signed transaction itself ends the action
+            // (#980). After any other error (a spend refused or not judged,
+            // #450; a busy store; a fault; a lost answer, the store having
+            // taken the action or not) the action is as the store holds it
+            // and its pending transaction stays cached: one left `unsigned`
+            // is signed again, or ended by the abandoned-action task.
+            Err(e) if !matches!(e, Error::TransactionRefused(_)) => {
+                tracing::warn!(reference = %reference, error = %e, "Process action not answered with a refusal of the transaction; the action is left as the store holds it");
+                return Err(e.into());
+            }
             Err(e) => {
-                // Processing failed - abort the transaction to release locked UTXOs
+                // The transaction is refused - abort the transaction to release locked UTXOs
                 tracing::error!(reference = %reference, error = %e, "Process action failed, aborting transaction to release UTXOs");
                 let released = self
                     .release_after_failure(&auth, &reference, "process")

@@ -46,7 +46,7 @@ def paths(ps, event="pull_request"):
 
 # The docs set, each path alone.
 for p in ("HANDOFF.md", "CHANGELOG.md", "README.md", "docs/lanes/README.md",
-          "docs/census/ci-speed-2026-11-02.md", "docs/census/a-census.json",
+          "docs/FUZZ.md", "docs/a8/cycle-1-beef-bytes.json",
           "docs/ARCHITECTURE.md", "docs/NORTH-STAR.md",
           "docs/design/ump-token-format.md", "src/wallet/CLAUDE.md", "benches/README.md"):
     check(f"{p} is a doc", paths([p]) == "true")

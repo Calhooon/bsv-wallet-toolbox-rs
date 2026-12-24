@@ -259,10 +259,15 @@ fn spends(raw: &[u8], txid: &str, vout: u32, satoshis: u64, lock: &[u8]) -> Opti
         unlocking_script: UnlockingScript::from_binary(&ours.script).unwrap(),
         input_sequence: ours.sequence,
         lock_time: parsed.locktime,
-        memory_limit: None,
+        // The doors' figure, `DOOR_STACK_MEMORY_BYTES`.
+        memory_limit: Some(100_000_000),
         work_limit: None,
     });
-    Some(matches!(spend.validate(), Ok(true)))
+    let verdict = spend.validate();
+    if let Err(error) = &verdict {
+        assert!(!error.is_resource_limit(), "not judged: {}", error.message);
+    }
+    Some(matches!(verdict, Ok(true)))
 }
 
 /// The number of actions the wallet created.

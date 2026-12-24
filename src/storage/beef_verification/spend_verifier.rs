@@ -104,11 +104,13 @@ pub(crate) const DOOR_WORK_BUDGET: WorkBudget = WorkBudget::new()
 /// under the node's word at tip+1, the policy era, so it takes the stricter
 /// mainnet node's policy (Teranode's is 104,857,600). The operator's
 /// `-maxstackmemoryusageconsensus` knob judges a mined spend and stays
-/// outside the door. Passed explicitly as `SpendParams::memory_limit`, where
-/// bsv-rs 0.9.0-beta.5 reads `None` under a word as this same figure, so a
-/// later bsv-rs reading of `None` cannot move the door; the keeper's reading
+/// outside the door. Passed explicitly as `SpendParams::memory_limit`, whose
+/// `None` is 32,000,000 bytes from bsv-rs 0.11 (#972); the keeper's reading
 /// of 2026-11-01 10:5xZ (#395). Under the mempool word bsv-rs tests its
-/// policy verdict at the same figure before it, so no verdict moved.
+/// policy verdict at the same figure first, on the stacks alone; the budget
+/// also counts the scripts' chunk headers and what a step holds, a signature
+/// check's scriptCode and preimage among them. Past it the spend is not
+/// judged: `SpendRefusal::Resource`, a refusal of the call and no verdict.
 pub(crate) const DOOR_STACK_MEMORY_BYTES: usize = 100_000_000;
 
 #[cfg(test)]

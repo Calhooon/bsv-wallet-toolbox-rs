@@ -125,7 +125,7 @@ fn compute_txid(raw_tx: &[u8]) -> String {
 fn validate_txid_matches_raw_tx(txid: &str, raw_tx: &[u8]) -> Result<()> {
     let computed = compute_txid(raw_tx);
     if computed != txid {
-        return Err(Error::ValidationError(format!(
+        return Err(Error::TransactionRefused(format!(
             "txid mismatch: provided {}, computed from raw_tx: {}",
             txid, computed
         )));
@@ -143,7 +143,7 @@ fn validate_txid_matches_raw_tx(txid: &str, raw_tx: &[u8]) -> Result<()> {
 /// nothing is allocated from a number the bytes claim.
 fn script_offsets_of(raw_tx: &[u8]) -> Result<ScriptOffsets> {
     Transaction::parse_script_offsets(raw_tx)
-        .map_err(|e| Error::ValidationError(format!("raw_tx is not one whole transaction: {e}")))
+        .map_err(|e| Error::TransactionRefused(format!("raw_tx is not one whole transaction: {e}")))
 }
 
 /// The bytes of one script of `raw_tx`.
@@ -152,7 +152,7 @@ fn script_at<'a>(raw_tx: &'a [u8], script: &ScriptOffset) -> Result<&'a [u8]> {
         .offset
         .checked_add(script.length)
         .and_then(|end| raw_tx.get(script.offset..end))
-        .ok_or_else(|| Error::ValidationError("a script is not inside raw_tx".to_string()))
+        .ok_or_else(|| Error::TransactionRefused("a script is not inside raw_tx".to_string()))
 }
 
 /// The script of output `vout`, if the transaction has that output.
@@ -1211,7 +1211,7 @@ pub(super) async fn process_action_writes(
         // (BRC-237, `proof_leaf`): refused by name before any row of it is
         // written, on the one write `createAction` and `signAction` share.
         if !crate::proof_leaf::path_can_prove(raw_tx) {
-            return Err(Error::ValidationError(SIXTY_FOUR_BYTE_ACTION.into()));
+            return Err(Error::TransactionRefused(SIXTY_FOUR_BYTE_ACTION.into()));
         }
         let script_offsets = script_offsets_of(raw_tx)?;
 
@@ -1260,11 +1260,11 @@ pub(super) async fn process_action_writes(
             if let Some(ref db_script) = output.locking_script {
                 let vout = output.vout;
                 let script = output_script(&script_offsets, vout).ok_or_else(|| {
-                    Error::ValidationError(format!("Output vout {vout} is out of range"))
+                    Error::TransactionRefused(format!("Output vout {vout} is out of range"))
                 })?;
                 let raw_script = script_at(raw_tx, script)?;
                 if raw_script != db_script.as_slice() {
-                    return Err(Error::ValidationError(format!(
+                    return Err(Error::TransactionRefused(format!(
                         "Locking script mismatch at vout {}",
                         vout
                     )));
@@ -1885,8 +1885,36 @@ mod tests {
         let raw_tx = hex::decode("01000000000000000000").unwrap();
         let wrong_txid = "0000000000000000000000000000000000000000000000000000000000000000";
         let result = validate_txid_matches_raw_tx(wrong_txid, &raw_tx);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("txid mismatch"));
+        assert!(
+            matches!(result, Err(Error::TransactionRefused(text)) if text.contains("txid mismatch"))
+        );
+    }
+
+    /// The client of a remote store reads each refusal of the transaction
+    /// itself back from this store's own sentence (#980).
+    #[cfg(feature = "remote")]
+    #[test]
+    fn a_client_reads_each_transaction_refusal_back() {
+        let raw_tx = hex::decode("01000000000000000000").unwrap();
+        let past = ScriptOffset {
+            index: 0,
+            offset: 9,
+            length: 9,
+        };
+        for refused in [
+            validate_txid_matches_raw_tx(&"00".repeat(32), &raw_tx).unwrap_err(),
+            script_offsets_of(&[1]).unwrap_err(),
+            script_at(&raw_tx, &past).unwrap_err(),
+            Error::TransactionRefused(SIXTY_FOUR_BYTE_ACTION.into()),
+        ] {
+            let read = crate::error::from_wire::refusal("processAction", &refused.to_string());
+            let (Error::TransactionRefused(was), Some(Error::TransactionRefused(is))) =
+                (&refused, &read)
+            else {
+                panic!("{refused:?} read as {read:?}")
+            };
+            assert_eq!(was, is);
+        }
     }
 
     #[test]
@@ -4059,7 +4087,7 @@ mod tests {
             async move { process_action_internal(&storage, user.user_id, args).await }
         };
         match answer(64).await {
-            Err(Error::ValidationError(text)) => assert_eq!(text, SIXTY_FOUR_BYTE_ACTION),
+            Err(Error::TransactionRefused(text)) => assert_eq!(text, SIXTY_FOUR_BYTE_ACTION),
             other => panic!("expected the refusal by name, got {other:?}"),
         }
         assert!(

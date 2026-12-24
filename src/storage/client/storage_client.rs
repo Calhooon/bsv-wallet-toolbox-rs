@@ -660,6 +660,16 @@ impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
                 if let Some(refusal) = Error::shared_store_from(&rpc_error.message) {
                     return Err(refusal);
                 }
+                // A refusal of a spend or of the signed transaction is read
+                // from its text, whatever the server puts around it (#980).
+                let named = rpc_error.name.as_deref();
+                if named != Some("WERR_REVIEW_ACTIONS") {
+                    if let Some(refusal) =
+                        crate::error::from_wire::refusal(method, &rpc_error.message)
+                    {
+                        return Err(refusal);
+                    }
+                }
                 // The reference's client rebuilds the server's WalletError
                 // by name (StorageClient.ts:178-181); outside its whitelist,
                 // or malformed, the generic text.

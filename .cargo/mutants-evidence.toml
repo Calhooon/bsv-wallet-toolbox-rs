@@ -2,7 +2,7 @@
 # judge the chain's evidence (docs/ARCHITECTURE.md section 4, the row `the BEEF
 # walk skips a refuted stored BUMP and demotes nothing`; #601): its witnesses
 # live in the lib and in six integration targets that enter `beef_bfs_walk`
-# (docs/census/mutants-paths-widened-2026-11-02.md, the reach table), not the
+# (git show 8ff53482:docs/census/mutants-paths-widened-2026-11-02.md, the reach table), not the
 # doors catalogue's set, so the oracle is the lib and those targets, under the
 # CI integration step's features. A --lib-only oracle gave false survivors (the
 # mutation incident of 2026-11-02). `.cargo/mutants.toml` excludes this file;

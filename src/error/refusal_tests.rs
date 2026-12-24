@@ -40,6 +40,12 @@ string_refusal!(
     "Validation error: "
 );
 string_refusal!(
+    transaction_refused,
+    TransactionRefused,
+    InvalidParameter,
+    "Validation error: "
+);
+string_refusal!(
     argument,
     InvalidArgument,
     InvalidParameter,

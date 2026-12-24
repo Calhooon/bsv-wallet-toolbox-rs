@@ -194,7 +194,7 @@ Under `cfg(test)` or `feature = "bench-support"` only, a child of `http_client.r
 - `LoopbackTable::new()`, `on(method, host, path, answer)` (host or `host:port`; path exact, path and query when the row has `?`, a prefix when it ends in `*`; the earliest matching row answers), `requests()` (`METHOD url`, in order).
 - `LoopbackAnswer::status(code, body)`, `::json(code, &value)`, `.with_header(name, value)`, `::SendFault`. An unmatched request is `SendFault`: `error sending request for url (<url>)`, reqwest 0.12's text for a refused connection, a timeout, a TLS and a DNS fault alike.
 - `send` returns `http_client::Response` (production: `reqwest::Response`; under the seam an enum of reqwest's and the table's, with `status`, `headers`, `text`, `json`, `bytes` as `Vec<u8>`, `bytes_stream`, `error_for_status`). The table's error texts are reqwest's (`HTTP status server error (503 Service Unavailable) for url (<url>)`, `error decoding response body`), carried as `RequestError::Loopback(text)`, which converts to `Error::HttpError(text)` as a `reqwest::Error` does.
-- A host's tests reach it as `benchmark_support::{LoopbackTable, LoopbackAnswer}`. The texts against the socket's, and the differences per fixture, are `docs/census/ci-speed-loop-4.md`; the tests are `loopback_table_tests.rs` and `tests/loopback_table_tests.rs`.
+- A host's tests reach it as `benchmark_support::{LoopbackTable, LoopbackAnswer}`. The texts against the socket's, and the differences between the two, are in the comment at the head of `loopback_table.rs`; the tests are `loopback_table_tests.rs` and `tests/loopback_table_tests.rs`.
 
 ---
 

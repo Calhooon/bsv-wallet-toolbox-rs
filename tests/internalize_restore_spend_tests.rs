@@ -157,7 +157,8 @@ async fn spends_the_coin(wallet: &TestWallet, tx: &Transaction, txid: &str, vout
         source_satoshis: u64::try_from(satoshis).unwrap(),
         locking_script: lock,
         unlocking_script: input.unlocking_script.clone().expect("an unlocking script"),
-        memory_limit: None,
+        // The doors' figure, `DOOR_STACK_MEMORY_BYTES`.
+        memory_limit: Some(100_000_000),
         work_limit: None,
     })
     .unwrap();
