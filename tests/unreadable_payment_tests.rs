@@ -13,7 +13,7 @@ use std::sync::Arc;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::transaction::Beef;
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
-use bsv_wallet_toolbox_rs::services::{GetRawTxResult, GetStatusForTxidsResult, TxStatusDetail};
+use bsv_wallet_toolbox_rs::services::GetRawTxResult;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, WalletStorageProvider};
 use standing::*;
 
@@ -58,39 +58,18 @@ fn answers(raw_tx: Option<Vec<u8>>, could_not_look: bool) -> MockResponse<GetRaw
     })
 }
 
-/// Services that read every coin unspent, hold no proof, answer `raw` for a
-/// transaction's bytes and know the txids of `known`.
-fn network(raw: MockResponse<GetRawTxResult>, known: &[&String]) -> Arc<MockWalletServices> {
-    let known = known.iter().map(|txid| (*txid).clone());
-    let statuses = GetStatusForTxidsResult {
-        name: "status".into(),
-        status: "success".into(),
-        error: None,
-        results: known
-            .map(|txid| TxStatusDetail::new(txid, "known", Some(0)))
-            .collect(),
-    };
+/// One pass of the unfail task, everything due, over services that read every
+/// coin unspent, hold no proof, know no txid and answer `raw` for a
+/// transaction's bytes.
+async fn review(store: &StorageSqlx, raw: MockResponse<GetRawTxResult>) -> Arc<MockWalletServices> {
     let none = MockResponse::Error(MockErrorKind::ServiceError, "no proof".into());
-    Arc::new(
+    let services = Arc::new(
         MockWalletServices::builder()
             .is_utxo_response(MockResponse::Success(true))
             .get_merkle_path_response(none)
-            .get_status_for_txids_response(MockResponse::Success(statuses))
             .get_raw_tx_response(raw)
             .build(),
-    )
-}
-
-/// One pass of the unfail task, everything due, over services that read every
-/// coin unspent, know no txid and answer `raw` for bytes.
-async fn review(store: &StorageSqlx, raw: MockResponse<GetRawTxResult>) -> Arc<MockWalletServices> {
-    review_over(store, network(raw, &[])).await
-}
-
-async fn review_over(
-    store: &StorageSqlx,
-    services: Arc<MockWalletServices>,
-) -> Arc<MockWalletServices> {
+    );
     sql(
         store,
         "UPDATE locked_input_checks SET next_check_at = datetime('now', ?)",
@@ -116,7 +95,9 @@ async fn held_beside_x(store: &StorageSqlx, w: &W, fund: &str, x: &str, y: &str)
     assert_eq!(coin(store, fund).await, (false, None));
     assert!(!offered(store, w, fund).await);
     let history = history(store, y).await;
-    assert!(history.contains("heldBesideUnreadable") && history.contains(x));
+    for said in ["heldBesideUnreadable", "abortAction", x] {
+        assert!(history.contains(said), "{said}: {history}");
+    }
 }
 
 /// No service answers, or one answers other bytes: the hold stands, whatever
@@ -176,10 +157,12 @@ async fn the_hold_ends_when_a_service_has_the_bytes() {
     assert_eq!(services.call_count("get_raw_tx"), 0, "read once");
 }
 
-/// The second end: no service holds X. It is ended, and what was held for it
-/// is free in the same write; the coins its row still names are asked of.
+/// NO CLOCK ENDS A PAYMENT: no service holds X and no status source knows it,
+/// for a week. It stands, never sent or once seen, its coin and what is held
+/// beside it stay closed; and the copy its caller was given, sent after that,
+/// finds its coin its own.
 #[tokio::test]
-async fn the_hold_ends_with_a_payment_the_network_does_not_have() {
+async fn a_payment_no_service_holds_stands_until_its_caller_sends_it() {
     for sent in [true, false] {
         let root = PrivateKey::random();
         let (store, w) = open(&root, "1").await;
@@ -188,39 +171,30 @@ async fn the_hold_ends_with_a_payment_the_network_does_not_have() {
         if sent {
             seen(&store, &x).await;
         }
+        let stands = word(&store, &x).await;
+        let asks = request(&store, &x).await;
         unreadable(&store, &x).await;
         let other = fund(&root, &w, SUFFIXES[1]).await;
         let y = pay(&w, 100).await;
         held_beside_x(&store, &w, &other, &x, &y).await;
-
-        // Written this minute: the network may not have heard of it yet.
-        review(&store, answers(None, false)).await;
-        assert_ne!(word(&store, &x).await, "failed", "sent {sent}");
-        assert_eq!(coin(&store, &other).await, (false, None));
-
-        pass(&store, 60).await;
-        review(&store, answers(None, false)).await;
-        assert_eq!(word(&store, &x).await, "failed", "sent {sent}");
-        assert_eq!(request(&store, &x).await.as_deref(), Some("invalid"));
-        assert!(history(&store, &x).await.contains("unreadableAndAbsent"));
-        assert_eq!(coin(&store, &other).await, (true, None), "sent {sent}");
-        assert!(!listed(&w).await.contains(&x));
-        // Its own coin was asked of by the same pass: a provider reads it
-        // unspent.
-        assert_eq!(coin(&store, &own).await, (true, None), "sent {sent}");
+        for minutes in [20, 20, 60 * 24, 60 * 24 * 6] {
+            pass(&store, minutes).await;
+            review(&store, answers(None, false)).await;
+            MonitorStorage::review_status(&store).await.unwrap();
+            assert_eq!(word(&store, &x).await, stands);
+            assert_eq!(request(&store, &x).await, asks);
+            assert_eq!(coin(&store, &own).await, (false, Some(x.clone())));
+            assert_eq!(coin(&store, &other).await, (false, None));
+            assert!(!listed(&w).await.contains(&own));
+            assert!(!offered(&store, &w, &own).await && !offered(&store, &w, &other).await);
+        }
+        seen(&store, &x).await;
+        assert_eq!(word(&store, &x).await, "unproven", "sent {sent}");
+        mined(&store, &x).await;
+        assert_eq!(word(&store, &x).await, "completed", "sent {sent}");
+        assert_eq!(coin(&store, &own).await, (false, Some(x.clone())));
+        assert!(!listed(&w).await.contains(&own));
     }
-}
-
-/// A payment of the store's that no service could read, but that a status
-/// source knows, does not end.
-#[tokio::test]
-async fn a_payment_a_status_source_knows_is_not_ended() {
-    let (store, w, fund, [x, y], _) = beside_an_unreadable().await;
-    held_beside_x(&store, &w, &fund, &x, &y).await;
-    pass(&store, 60).await;
-    review_over(&store, network(answers(None, false), &[&x])).await;
-    assert_eq!(word(&store, &x).await, "unproven");
-    assert_eq!(coin(&store, &fund).await, (false, None));
 }
 
 /// However it ends, the hold ends with it: here by the wallet's own abort.
@@ -248,7 +222,7 @@ async fn a_payment_taken_after_its_abort_has_its_held_coin_back() {
     assert_eq!(coin(&store, &fund).await, (false, Some(y.clone())));
     pass(&store, 60).await;
     review(&store, answers(None, false)).await;
-    assert_eq!(word(&store, &x).await, "failed");
+    assert_eq!(word(&store, &x).await, "unproven");
     assert_eq!(coin(&store, &fund).await, (false, Some(y)));
 }
 

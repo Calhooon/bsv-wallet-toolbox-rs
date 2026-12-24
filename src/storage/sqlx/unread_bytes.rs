@@ -15,9 +15,8 @@
 //!    spender on its row, its record in `locked_input_checks` saying why.
 //! 4. THE HOLD ENDS ([`end_holds_on`]) in the write in which the user's last
 //!    such payment is read or ends, however it ends: the coin opens as the
-//!    release would have opened it. The unfail task sees to it that one of
-//!    the two comes (`storage_sqlx/unreadable.rs`): it asks the services for
-//!    the bytes, and ends a payment the network does not have.
+//!    release would have opened it. The unfail task asks the services for the
+//!    bytes (`storage_sqlx/unreadable.rs`); nothing ends the payment for them.
 //!
 //! A row with no bytes at all is none of these: an action not signed, or one
 //! whose bytes a purge left to its proof.
@@ -292,13 +291,14 @@ pub(crate) async fn hold_beside_on(
             ?outputs,
             ?unreadable,
             marker = "held_beside_unreadable",
-            "the stored bytes of a payment that stands cannot be read, so it may spend these coins: they are held until it is read or ends"
+            "the stored bytes of a payment that stands cannot be read, so it may spend these coins: they are held until it is read or ends, as by its abort"
         );
         let note = serde_json::json!({
             "what": "heldBesideUnreadable",
             "when": now.to_rfc3339(),
             "outputs": outputs,
             "unreadable": unreadable,
+            "endsWith": "the bytes of each unreadable payment, or its end, as by its abortAction",
         });
         note_request_on(conn, &txid, note).await?;
     }

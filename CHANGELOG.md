@@ -170,16 +170,15 @@
   - A payment that stands and whose stored bytes cannot be read may spend any
     coin, so what an abort or a release would open for its user stays closed
     while that lasts; the ended payment's request carries a note,
-    `heldBesideUnreadable`, that names the unreadable one. It ends in one of
-    two ways, and the coins then open. The bytes are found: in another copy
-    the store holds, else from the services, which the `Monitor`'s unfail
-    task asks by the txid; bytes that hash to it are stored. Or no service
-    holds them and every status source answers that it does not know the
-    payment: 30 minutes after its last change the payment is ended (its
-    request `invalid`, the note `unreadableAndAbsent`), one kept with
-    `noSend` and never sent included, since nothing can send it without its
-    bytes. A `completed` or proven payment is never ended so. While a service
-    cannot answer, the coins wait. A store with no such payment asks nobody.
+    `heldBesideUnreadable`, that names the unreadable one and says that
+    aborting it ends the hold. The coins open when the bytes are found: in
+    another copy the store holds, else from the services, which the
+    `Monitor`'s unfail task asks by the txid; bytes that hash to it are
+    stored. Or when the payment ends as any other does: by `abortAction`, a
+    competitor's checked proof, or the end of a received payment nobody took.
+    No wait ends it, and no answer that it is not known: a `noSend` payment's
+    caller may hold a good copy and send it later. A store with no such
+    payment asks nobody.
   - Two transactions that stand and spend one coin cannot both be mined. The
     change of the mined one is offered, else of the one the coin's row names,
     else of the oldest; the others', and that of what is built on them, is
