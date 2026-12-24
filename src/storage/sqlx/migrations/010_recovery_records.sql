@@ -8,9 +8,8 @@
 -- this crate that writes to the store leaves none of these rows. So no column
 -- of a fact has a default, and a version writes only what stays true whatever
 -- else writes the store. The reads: recovery_reads.rs. This version feeds
--- tx_inputs and action_records.posted (recovery_records.rs) and one kind of
--- action_relations; spends.rs reads the first and the last, no rule the
--- second yet.
+-- tx_inputs and action_records.posted (recovery_records.rs); no rule reads
+-- them yet.
 --
 -- A txid here is lower case, checked by the table, so a read is a plain "="
 -- on the index whichever way another table spells its own: lower() goes on the
@@ -31,9 +30,7 @@
 -- with no bytes yet has no row: its coins are outputs.spent_by, and nothing is
 -- guessed. A NULL vin is a transaction somebody NAMED as the coin's spender
 -- and whose bytes are not held: a coin holds as many of those as were named,
--- and none is a "yes". A row with an empty source_txid is a note that the
--- bytes of the txid could not be read, or are not read yet (unread_bytes.rs,
--- whole_index.rs).
+-- and none is a "yes".
 --
 -- spenders: a transaction that is not the wallet's own and spends one of its
 -- coins, or is said to. raw_tx is NULL where its bytes are not held here.
@@ -45,8 +42,6 @@
 -- action_relations: what an action was made to do to another transaction, by
 -- kind, with the word the caller gave. holds: 1 it does, 0 it does not. Found
 -- by the action, and by the other txid ("who replaces this").
--- names:<vout> is a coin of the other transaction that an action not signed yet
--- names and the store held no row of (spends.rs).
 --
 -- output_marks: whether a coin is held out of offer, one row a coin. held: 1
 -- it is, 0 it was let go. kind says how the mark was written (by a proof, or
