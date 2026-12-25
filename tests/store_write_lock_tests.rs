@@ -241,6 +241,35 @@ async fn a_host_writes_one_statement_through_write_on_and_reads_it_on_pool() {
     assert_eq!(rows(&path).await, 1);
 }
 
+/// A host closes a store: no call of it answers after, through any handle,
+/// and the file opens again with what was written.
+#[tokio::test]
+async fn a_closed_store_answers_no_call_and_its_file_opens_again() {
+    let (_dir, path) = wal_file().await;
+    let store = StorageSqlx::open(&path).await.unwrap();
+    let other = store.clone();
+    sqlx::query("INSERT INTO t (x) VALUES (1)")
+        .write_on(&store)
+        .await
+        .unwrap();
+
+    store.close().await;
+    assert!(store.pool().is_closed());
+    assert!(other.pool().is_closed());
+    assert!(other.write_tx().await.is_err());
+    let read: Result<i64, sqlx::Error> = sqlx::query_scalar("SELECT COUNT(*) FROM t")
+        .fetch_one(other.pool())
+        .await;
+    assert!(read.is_err());
+
+    let again = StorageSqlx::open(&path).await.unwrap();
+    let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t")
+        .fetch_one(again.pool())
+        .await
+        .unwrap();
+    assert_eq!(seen, 1);
+}
+
 #[tokio::test]
 async fn both_pools_keep_the_pragmas() {
     let (_dir, path) = wal_file().await;
