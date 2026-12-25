@@ -762,7 +762,7 @@ pub async fn internalize_action_internal(
             storage,
             &txid,
             post_with,
-            (&args.tx, &carried_whole),
+            &args.tx,
             &check,
             (user_id, own_request),
         )
@@ -1461,7 +1461,7 @@ async fn broadcast_new_internalized_req(
     storage: &StorageSqlx,
     txid: &str,
     services: Option<std::sync::Arc<dyn crate::services::WalletServices>>,
-    (atomic_beef, carried_whole): (&[u8], &[String]),
+    atomic_beef: &[u8],
     check: &super::competitor_proof::CompetitorCheck,
     (user, own_request): (i64, bool),
 ) -> (DoorAnswer, Result<()>) {
@@ -1520,9 +1520,7 @@ async fn broadcast_new_internalized_req(
     };
 
     // What each broadcaster answered of it (`post_record.rs`).
-    storage
-        .record_post_answers(txid, carried_whole, &results_vec)
-        .await;
+    storage.record_post_answers(txid, &results_vec).await;
 
     // A take is read per txid (`internalize_answer::accepting_instances`):
     // an instance whose success names another txid did not take this one.

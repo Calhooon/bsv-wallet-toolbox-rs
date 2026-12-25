@@ -21,6 +21,9 @@ struct Guards {
     /// What each live guard covers. A handful at a time: every read walks
     /// them all.
     covered: HashMap<u64, Vec<String>>,
+    /// The transactions a post that carried them in the bundle of another
+    /// has reported on while a guard covered them: kept while one does.
+    beside: Vec<String>,
 }
 
 impl Guards {
@@ -59,6 +62,28 @@ impl PostsInFlight {
         PostInFlight {
             of: Some((self.clone(), id)),
         }
+    }
+
+    /// The report of a post that carried `txid` in the bundle of another is
+    /// being written. While any post that covers `txid` is still in flight,
+    /// the words of its report cannot be put in order with these
+    /// ([`Self::reported_beside`]).
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn carried_reported(&self, txid: &str) {
+        let txid = txid.to_ascii_lowercase();
+        let mut guards = self.guards();
+        let covered = guards.covered.values().any(|of| of.contains(&txid));
+        if covered && !guards.beside.contains(&txid) {
+            guards.beside.push(txid);
+        }
+    }
+
+    /// Has a post that carried `txid` in the bundle of another reported
+    /// while a post of it now in flight was out?
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn reported_beside(&self, txid: &str) -> bool {
+        let txid = txid.to_ascii_lowercase();
+        self.guards().beside.contains(&txid)
     }
 
     /// The start of a post for `posted_for` is being written, and it marks
@@ -116,7 +141,12 @@ impl PostInFlight {
     /// its bundle) calls it ahead of that abort.
     pub fn release(&self) {
         if let Some((of, id)) = &self.of {
-            of.guards().covered.remove(id);
+            let mut guards = of.guards();
+            guards.covered.remove(id);
+            let Guards {
+                covered, beside, ..
+            } = &mut *guards;
+            beside.retain(|txid| covered.values().any(|of| of.contains(txid)));
         }
     }
 }

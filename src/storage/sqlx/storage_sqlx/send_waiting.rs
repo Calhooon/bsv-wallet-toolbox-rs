@@ -573,8 +573,7 @@ impl StorageSqlx {
             {
                 Ok(results_vec) => {
                     // What each broadcaster answered of it (`post_record.rs`).
-                    self.record_post_answers(&req.txid, &carried, &results_vec)
-                        .await;
+                    self.record_post_answers(&req.txid, &results_vec).await;
                     let was_answered =
                         super::super::internalize_answer::answered(&results_vec, &req.txid);
                     if was_answered && !heard {

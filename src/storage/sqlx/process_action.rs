@@ -925,7 +925,7 @@ async fn post_stored_actions(
         return Ok(result);
     }
     let posted = services.post_beef(&beef, &txids).await;
-    finish_stored_posts(storage, (&txids, &carried_whole), posted, &mut result).await;
+    finish_stored_posts(storage, &txids, posted, &mut result).await;
     Ok(result)
 }
 
@@ -935,7 +935,7 @@ fn stored_post_outcome(words: &[PostBeefResult], txid: &str) -> BroadcastOutcome
 
 async fn finish_stored_posts(
     storage: &StorageSqlx,
-    (txids, carried): (&[String], &[String]),
+    txids: &[String],
     posted: Result<Vec<PostBeefResult>>,
     result: &mut StorageProcessActionResults,
 ) {
@@ -943,9 +943,7 @@ async fn finish_stored_posts(
         Ok(words) => (words, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
-    if let Err(error) =
-        record_stored_post_words(storage, txids, Some(carried), &words, fault.as_deref()).await
-    {
+    if let Err(error) = record_stored_post_words(storage, txids, &words, fault.as_deref()).await {
         for txid in txids {
             crate::storage::broadcast::post_broadcast_status_write_failed(txid, &error);
         }
@@ -1017,13 +1015,12 @@ fn post_note_counts(words: &[PostBeefResult], txid: &str) -> [(&'static str, u32
 /// door's post path and the one-call composition
 /// (`update_transaction_status_after_post`).
 ///
-/// `carried`: the transactions the post carried whole; `None` for the
-/// wallet's own post, whose bundle is read from each request
-/// ([`stored_bundle_on`]). Each one's post record takes the words.
+/// REPORT (`post_record.rs`) is in the same write of the history: the words
+/// on the post record of each of `txids`, and then on that of each other
+/// transaction the post's start marked.
 pub(crate) async fn record_stored_post_words(
     storage: &StorageSqlx,
     txids: &[String],
-    carried: Option<&[String]>,
     words: &[PostBeefResult],
     fault: Option<&str>,
 ) -> Result<()> {
@@ -1034,11 +1031,7 @@ pub(crate) async fn record_stored_post_words(
                 .bind(txid)
                 .fetch_one(&mut *tx)
                 .await?;
-        let mut history: serde_json::Value = serde_json::from_str(&history)
-            .unwrap_or_else(|_| serde_json::json!({"previous": history}));
-        if !history.is_object() {
-            history = serde_json::json!({"previous": history});
-        }
+        let mut history = super::storage_sqlx::history_object(&history);
         let mut note = serde_json::json!({"what": "processActionPost", "when": Utc::now().to_rfc3339(),
             "reqStatus": req_status, "attempts": attempts, "words": words});
         for (count, value) in post_note_counts(words, txid) {
@@ -1051,24 +1044,20 @@ pub(crate) async fn record_stored_post_words(
             notes.push(note);
             super::storage_sqlx::keep_newest_notes(notes, txid);
         } else {
-            history["notes"] = serde_json::json!([note]);
+            history.insert("notes".to_string(), serde_json::json!([note]));
         }
+        // What each broadcaster answered of it, for the abort's guard.
+        let lower = txid.to_ascii_lowercase();
+        let reported = storage.report_in(&mut history, &lower, words);
         sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
-            .bind(history.to_string())
+            .bind(serde_json::Value::Object(history).to_string())
             .bind(txid)
             .execute(&mut *tx)
             .await?;
-        // What each broadcaster answered of it, for the abort's guard.
-        if !words.is_empty() {
-            let bundle;
-            let carried = match carried {
-                Some(carried) => carried,
-                None => {
-                    bundle = stored_bundle_on(&mut tx, txid, &[]).await?;
-                    &bundle
-                }
-            };
-            super::post_record::answered_on(&mut tx, txid, carried, words).await?;
+        if let Some(reported) = reported {
+            storage
+                .report_carried_on(&mut tx, &lower, reported, words)
+                .await?;
         }
     }
     super::storage_sqlx::commit(tx).await

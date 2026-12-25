@@ -1742,14 +1742,7 @@ async fn the_wallets_post_holds_a_grandparent_from_its_start() {
     );
     // Another post of the grandparent, by the pass, refused by every
     // broadcaster.
-    let then = chrono::Utc::now() - chrono::Duration::seconds(61);
-    sqlx::query("UPDATE proven_tx_reqs SET created_at = ?1, updated_at = ?1 WHERE txid = ?2")
-        .bind(then)
-        .bind(&grandparent)
-        .execute(s.store.writer())
-        .await
-        .unwrap();
-    offer_clock::last_post_at(&s.store, &grandparent, then).await;
+    age_one(&s, &grandparent, 61).await;
     // The pass's post is the one behind the gate: the wallet's comes later.
     gate.add_permits(1);
     let pass = s.store.send_waiting_transactions(Duration::from_secs(30));
@@ -1765,10 +1758,22 @@ async fn the_wallets_post_holds_a_grandparent_from_its_start() {
     );
     println!("ROW (c): the grandparent beside the wallet's post, its bundle not built: {held:?}");
     assert_eq!(held, (true, ("refused", false)));
-    // The wallet's call goes on to its end, refused too: nothing holds the
-    // grandparent then.
+    // The wallet's call goes on to its end, refused too, its answers naming
+    // the child alone: they are silent about the grandparent its bundle
+    // carried, which holds it until its own next post reports.
     let ended = tokio::time::timeout(Duration::from_secs(30), call).await;
     let _ = ended.expect("the call ends");
+    assert_eq!(
+        s.abort_holding(&grandparent, &coins).await,
+        ("refused", false)
+    );
+    // Its second offer waits longer than its first.
+    age_one(&s, &grandparent, 3600).await;
+    let posted = s.calls.load(SeqCst);
+    let pass = s.store.send_waiting_transactions(Duration::from_secs(30));
+    pass.await.unwrap();
+    assert_eq!(s.calls.load(SeqCst), posted + 1, "its own next post");
+    // Nothing is in flight and every broadcaster refused it.
     assert_eq!(
         s.abort_holding(&grandparent, &coins).await,
         ("aborted", true)
@@ -1873,4 +1878,227 @@ async fn services_set_in_the_middle_of_a_receipt_post_only_in_flight() {
     println!("ROW (d): the door ended after {wakes} wakes; it posted where the services were set after {posts:?}; not in flight: {said:?}");
     assert!(posts.contains(&0), "services set before the door: it posts");
     assert!(said.is_empty(), "a post that was not in flight: {said:#?}");
+}
+
+// ---------------------------------------------------------------------------
+// Round 5: a report is complete. A post of a bundle that carries a `sending`
+// payment whole, out together with a post of that payment.
+// ---------------------------------------------------------------------------
+
+/// The bundle that carries the payment whole.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Carrier {
+    /// The wallet's own post of a child of the payment.
+    OwnChild,
+    /// A received payment that spends it, at the receive door.
+    Received,
+}
+
+fn anyone_lock() -> bsv_rs::script::LockingScript {
+    bsv_rs::script::LockingScript::from_hex(&format!("14{}757551", "00".repeat(20))).unwrap()
+}
+
+/// A payment to the wallet that spends output 0 of the wallet's own `t`, its
+/// bundle carrying `t` whole: the arguments of its receipt, and its txid.
+async fn received_on(s: &Scene, t: &str) -> (bsv_rs::wallet::InternalizeActionArgs, String) {
+    use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
+    let (raw, input_beef): (Vec<u8>, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT raw_tx, input_beef FROM proven_tx_reqs WHERE txid = ?")
+            .bind(t)
+            .fetch_one(s.store.pool())
+            .await
+            .unwrap();
+    let mut beef = Beef::from_binary(&input_beef.unwrap()).unwrap();
+    beef.merge_raw_tx(raw, None).unwrap();
+    let sender = PrivateKey::random().public_key();
+    let (prefix, suffix) = ("cHJlZml4", "c3VmZml4");
+    let key = common::derived_key(&s.root, &sender, prefix, suffix);
+    let lock = bsv_rs::script::LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap();
+    let mut c = Transaction::new();
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(t).unwrap(), 0);
+    input.unlocking_script = Some(bsv_rs::script::UnlockingScript::from_hex("00").unwrap());
+    c.inputs_mut().push(input);
+    c.outputs_mut().push(TransactionOutput {
+        satoshis: Some(900),
+        locking_script: lock,
+        change: false,
+    });
+    beef.merge_raw_tx(c.to_binary(), None).unwrap();
+    let atomic = beef.to_binary_atomic(c.txid()).unwrap();
+    (
+        common::args(atomic, common::payment(&sender, prefix, suffix)),
+        c.id(),
+    )
+}
+
+/// Only the request of `txid` is as one last written `secs` ago.
+async fn age_one(s: &Scene, txid: &str, secs: i64) {
+    let then = chrono::Utc::now() - chrono::Duration::seconds(secs);
+    sqlx::query("UPDATE proven_tx_reqs SET created_at = ?1, updated_at = ?1 WHERE txid = ?2")
+        .bind(then)
+        .bind(txid)
+        .execute(s.store.writer())
+        .await
+        .unwrap();
+    offer_clock::last_post_at(&s.store, txid, then).await;
+}
+
+/// The row and the request of `txid`.
+async fn row_and_request(s: &Scene, txid: &str) -> (String, String) {
+    let row = sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?").bind(txid);
+    let request = sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?").bind(txid);
+    (
+        row.fetch_one(s.store.pool()).await.unwrap(),
+        request.fetch_one(s.store.pool()).await.unwrap(),
+    )
+}
+
+/// A REPORT IS COMPLETE. A bundle that carries a `sending` payment whole
+/// (the wallet's own post of its child; a received payment that spends it)
+/// is out together with the send-waiting pass's post of that payment. The
+/// pass is refused by every broadcaster; the bundle is refused (its words
+/// name the child or the receipt alone) or taken. In each order of start
+/// and of report: the payment's abort is refused while either post is out,
+/// and after both have reported. The bundle's report says nothing of the
+/// payment by name, so each broadcaster is silent about it, and a refusal
+/// of the payment's own post that was out with it does not undo that. (The
+/// own child is built on a payment a broadcaster took: the row is turned
+/// `unproven` and back by hand while the child is made, its request left
+/// waiting, as a version from before the held word left one.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundle_out_with_a_post_of_what_it_carries_reports_on_it() {
+    let mut wrong = Vec::new();
+    for carrier in [Carrier::OwnChild, Carrier::Received] {
+        for (answer, taken) in [(REFUSED, false), (TAKEN, true)] {
+            for (bundle_starts_first, bundle_reports_first) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let name = format!(
+                    "{carrier:?}, the bundle {}, it starts {}, it reports {}",
+                    if taken { "taken" } else { "refused" },
+                    if bundle_starts_first {
+                        "first"
+                    } else {
+                        "second"
+                    },
+                    if bundle_reports_first {
+                        "first"
+                    } else {
+                        "second"
+                    },
+                );
+                let s = Arc::new(scene().await);
+                s.answers(REFUSED);
+                let mut queued = pay(QUEUED, &[]);
+                if carrier == Carrier::Received {
+                    queued.outputs.as_mut().unwrap()[0].locking_script = anyone_lock().to_binary();
+                }
+                let _ = s.wallet.create_action(queued, Some(ORIGIN)).await;
+                let t = s.newest().await;
+                let coins = s.coins_of(&t).await;
+                type Task = Box<dyn FnOnce() -> JoinHandle<()> + Send>;
+                let (bundle, receipt): (Task, Option<String>) = match carrier {
+                    Carrier::OwnChild => {
+                        let (args, id) = s.spending_change_of(&t, NOW).await;
+                        let s = s.clone();
+                        let task: Task = Box::new(move || {
+                            tokio::spawn(async move {
+                                let ids = [id];
+                                let made =
+                                    s.wallet
+                                        .create_action_offering(args, Some(ORIGIN), &ids, &ids);
+                                let _ = made.await;
+                            })
+                        });
+                        (task, None)
+                    }
+                    Carrier::Received => {
+                        let (args, id) = received_on(&s, &t).await;
+                        let s = s.clone();
+                        let task: Task = Box::new(move || {
+                            tokio::spawn(async move {
+                                let _ = s.wallet.internalize_action(args, Some(ORIGIN)).await;
+                            })
+                        });
+                        (task, Some(id))
+                    }
+                };
+                let pass = |s: Arc<Scene>| {
+                    tokio::spawn(async move {
+                        let pass = s.store.send_waiting_transactions(Duration::from_secs(30));
+                        let _ = pass.await;
+                    })
+                };
+                let by_hand = carrier == Carrier::OwnChild;
+                let before = s.calls.load(SeqCst);
+                let (bundle_gate, pass_gate, bundle_task, pass_task);
+                if bundle_starts_first {
+                    bundle_gate = s.gate(answer);
+                    pass_gate = s.gate(REFUSED);
+                    if by_hand {
+                        s.reads(&t, "unproven").await;
+                    }
+                    bundle_task = bundle();
+                    assert!(s.until_posts(before + 1).await, "{name}: the bundle is out");
+                    s.reads(&t, "sending").await;
+                    age_one(&s, &t, 61).await;
+                    pass_task = pass(s.clone());
+                } else {
+                    pass_gate = s.gate(REFUSED);
+                    bundle_gate = s.gate(answer);
+                    age_one(&s, &t, 61).await;
+                    pass_task = pass(s.clone());
+                    assert!(s.until_posts(before + 1).await, "{name}: the pass is out");
+                    if by_hand {
+                        s.reads(&t, "unproven").await;
+                    }
+                    bundle_task = bundle();
+                }
+                assert!(s.until_posts(before + 2).await, "{name}: both are out");
+                s.reads(&t, "sending").await;
+                let other = match receipt {
+                    Some(id) => id,
+                    None => s.newest().await,
+                };
+                assert_ne!(other, t, "{name}: the bundle's own payment is stored");
+                let both = s.abort_holding(&t, &coins).await;
+                let ((g1, t1), (g2, t2)) = match bundle_reports_first {
+                    true => ((bundle_gate, bundle_task), (pass_gate, pass_task)),
+                    false => ((pass_gate, pass_task), (bundle_gate, bundle_task)),
+                };
+                reports(&g1, t1).await;
+                s.reads(&t, "sending").await;
+                let one_left = s.abort_holding(&t, &coins).await;
+                reports(&g2, t2).await;
+                let words = s.words(&t).await;
+                let none = (
+                    s.record(&t).await.unanswered,
+                    s.abort_holding(&t, &coins).await,
+                );
+                let stands = (
+                    row_and_request(&s, &t).await,
+                    row_and_request(&s, &other).await,
+                );
+                println!("CARRIED {name}: both out {both:?}; one reported {one_left:?}; both reported {none:?}, {words:?}; the payment and the bundle's {stands:?}");
+                let silent = words.iter().all(|(_, answer, _)| answer.is_none());
+                let kept = match taken {
+                    true => ("unproven".to_string(), "unmined".to_string()),
+                    false => ("sending".to_string(), "unsent".to_string()),
+                };
+                let right = both == ("refused", false)
+                    && one_left == ("refused", false)
+                    && none == (true, ("refused", false))
+                    && words.len() == 2
+                    && silent
+                    && stands == (("sending".to_string(), "unsent".to_string()), kept);
+                if !right {
+                    wrong.push(name);
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "aborted beside a bundle that carried it: {wrong:#?}"
+    );
 }
