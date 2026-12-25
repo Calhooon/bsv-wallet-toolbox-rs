@@ -697,6 +697,18 @@ pub async fn ready(name: &str, coins: &[u64]) -> (World, Host) {
     }
     let net = w.net.clone();
     wait(&net, &h, 12 * MIN).await;
+    // The pass that proves the coins may be seconds from its end: a received
+    // coin is spent only once it is proven.
+    for _ in 0..MIN {
+        if actions(&h)
+            .await
+            .iter()
+            .all(|(_, word, _)| word == "completed")
+        {
+            break;
+        }
+        wait(&net, &h, 1).await;
+    }
     assert_eq!(listed(&h).await, w.truth(), "the start is true");
     println!(
         "START {name} | listed {}",
