@@ -72,13 +72,15 @@ use super::json_rpc::{JsonRpcRequest, JsonRpcResponse, WalletError};
 ///
 /// ## Flag Derivation
 ///
-/// The flags are derived from the `CreateActionArgs.options` field:
-/// - `isNewTx`: True when creating a new transaction (always true for createAction)
-/// - `isNoSend`: True when `options.noSend` is true
-/// - `isDelayed`: True when `options.acceptDelayedBroadcast` is true
-/// - `isSendWith`: True when `options.sendWith` has items
-/// - `isRemixChange`: True for change-only remix transactions (typically false)
-/// - `isSignAction`: True when `options.signAndProcess` is true
+/// The flags are derived from the arguments with their defaults filled:
+/// - `isNewTx`: inputs or outputs are named, or `isRemixChange`
+/// - `isNoSend`: `options.noSend` (default false)
+/// - `isDelayed`: `options.acceptDelayedBroadcast` (default false: a wallet of this crate
+///   posts at once where the caller leaves it out, and `processAction` carries the same)
+/// - `isSendWith`: `options.sendWith` has items
+/// - `isRemixChange`: no inputs, no outputs and no `sendWith`
+/// - `isSignAction`: a new transaction that a `signAction` completes: `options.signAndProcess`
+///   (default true) is false, or an input carries no unlocking script
 /// - `includeAllSourceTransactions`: Whether to include all ancestor transactions in BEEF
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,8 +117,7 @@ pub struct ValidCreateActionArgs {
     pub options: Option<bsv_rs::wallet::CreateActionOptions>,
 
     // === Internal state flags (required by server) ===
-    /// True when creating a new transaction with inputs/outputs.
-    /// For createAction, this is typically always true.
+    /// True when a transaction is built: inputs or outputs are named, or change is remixed.
     pub is_new_tx: bool,
 
     /// True when `options.noSend` is true - creates transaction but doesn't broadcast.
@@ -128,59 +129,77 @@ pub struct ValidCreateActionArgs {
     /// True when `options.sendWith` has items - bundles multiple transactions for broadcast.
     pub is_send_with: bool,
 
-    /// True when creating a change-only remix transaction (no explicit inputs/outputs).
+    /// True when creating a change-only remix transaction (no inputs, outputs or sendWith).
     pub is_remix_change: bool,
 
-    /// True when `options.signAndProcess` is true - signs immediately.
+    /// True when a later `signAction` completes the transaction.
     pub is_sign_action: bool,
 
     /// True to include all ancestor transactions in BEEF.
     pub include_all_source_transactions: bool,
 }
 
+/// The reference's `validateCreateActionArgs`: every default filled, then the
+/// flags derived from the filled arguments. Names (labels, baskets, tags) keep
+/// the caller's spelling, and nothing is refused here.
+///
+/// One default is this crate's own: `acceptDelayedBroadcast` left out goes as
+/// false, with `isDelayed` false, since a wallet of this crate posts at once
+/// there and its `processAction` says so. It differs from the reference
+/// (`packages/sdk/src/wallet/validationHelpers.ts`); docs/STORAGE-WIRE.md.
 impl From<CreateActionArgs> for ValidCreateActionArgs {
     fn from(args: CreateActionArgs) -> Self {
-        // Extract option flags with sensible defaults
-        let options = args.options.as_ref();
+        let given = args.options.unwrap_or_default();
+        let sign_and_process = given.sign_and_process.unwrap_or(true);
+        let is_delayed = given.accept_delayed_broadcast.unwrap_or(false);
+        let is_no_send = given.no_send.unwrap_or(false);
+        let send_with = given.send_with.unwrap_or_default();
 
-        let is_no_send = options.and_then(|o| o.no_send).unwrap_or(false);
+        let mut inputs = args.inputs.unwrap_or_default();
+        for input in &mut inputs {
+            input.sequence_number.get_or_insert(u32::MAX);
+            if let (None, Some(script)) = (input.unlocking_script_length, &input.unlocking_script) {
+                input.unlocking_script_length = u32::try_from(script.len()).ok();
+            }
+        }
+        let mut outputs = args.outputs.unwrap_or_default();
+        for output in &mut outputs {
+            output.tags.get_or_insert_with(Vec::new);
+        }
 
-        let is_delayed = options
-            .and_then(|o| o.accept_delayed_broadcast)
-            .unwrap_or(false);
-
-        let is_send_with = options
-            .and_then(|o| o.send_with.as_ref())
-            .map(|s| !s.is_empty())
-            .unwrap_or(false);
-
-        let is_sign_action = options.and_then(|o| o.sign_and_process).unwrap_or(true); // Default to true per TypeScript SDK
-
-        // isRemixChange is true only when there are no explicit inputs or outputs
-        // and we're just remixing change. For normal createAction, this is false.
-        let is_remix_change = args.inputs.as_ref().map(|i| i.is_empty()).unwrap_or(true)
-            && args.outputs.as_ref().map(|o| o.is_empty()).unwrap_or(true);
-
-        // isNewTx is true when we have inputs or outputs to create
-        // For createAction with outputs, this is always true
-        let is_new_tx = !is_remix_change;
+        let is_send_with = !send_with.is_empty();
+        let builds = !inputs.is_empty() || !outputs.is_empty();
+        let is_remix_change = !is_send_with && !builds;
+        let is_new_tx = is_remix_change || builds;
+        let is_sign_action =
+            is_new_tx && (!sign_and_process || inputs.iter().any(|i| i.unlocking_script.is_none()));
 
         ValidCreateActionArgs {
             description: args.description,
             input_beef: args.input_beef,
-            inputs: args.inputs,
-            outputs: args.outputs,
-            lock_time: args.lock_time,
-            version: args.version,
-            labels: args.labels,
-            options: args.options,
+            inputs: Some(inputs),
+            outputs: Some(outputs),
+            lock_time: Some(args.lock_time.unwrap_or(0)),
+            version: Some(args.version.unwrap_or(1)),
+            labels: Some(args.labels.unwrap_or_default()),
+            options: Some(bsv_rs::wallet::CreateActionOptions {
+                sign_and_process: Some(sign_and_process),
+                accept_delayed_broadcast: Some(is_delayed),
+                trust_self: given.trust_self,
+                known_txids: Some(given.known_txids.unwrap_or_default()),
+                return_txid_only: Some(given.return_txid_only.unwrap_or(false)),
+                no_send: Some(is_no_send),
+                no_send_change: Some(given.no_send_change.unwrap_or_default()),
+                send_with: Some(send_with),
+                randomize_outputs: Some(given.randomize_outputs.unwrap_or(true)),
+            }),
             is_new_tx,
             is_no_send,
             is_delayed,
             is_send_with,
             is_remix_change,
             is_sign_action,
-            include_all_source_transactions: true, // Default to true for complete BEEF
+            include_all_source_transactions: true, // the reference Wallet's default
         }
     }
 }
@@ -800,11 +819,10 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         auth: &AuthId,
         args: ListOutputsArgs,
     ) -> Result<ListOutputsResult> {
-        self.rpc_call(
-            "listOutputs",
-            vec![Self::to_value(auth)?, Self::to_value(&args)?],
-        )
-        .await
+        let params = vec![Self::to_value(auth)?, Self::to_value(&args)?];
+        let answer = self.rpc_call("listOutputs", params).await?;
+        super::wire::require_included(args.include, &answer)?;
+        Ok(answer)
     }
 }
 
@@ -2548,13 +2566,15 @@ mod tests {
 
         // With outputs but no inputs, should be new tx
         assert!(valid_args.is_new_tx);
-        // Default flags should be false
         assert!(!valid_args.is_no_send);
+        // acceptDelayedBroadcast left out: this wallet posts at once
         assert!(!valid_args.is_delayed);
+        let options = valid_args.options.as_ref().unwrap();
+        assert_eq!(options.accept_delayed_broadcast, Some(false));
         assert!(!valid_args.is_send_with);
         assert!(!valid_args.is_remix_change);
-        // Default signAndProcess is true
-        assert!(valid_args.is_sign_action);
+        // Default signAndProcess is true: no signAction follows
+        assert!(!valid_args.is_sign_action);
         assert!(valid_args.include_all_source_transactions);
     }
 
@@ -2596,7 +2616,7 @@ mod tests {
         assert!(valid_args.is_no_send);
         assert!(!valid_args.is_delayed);
         assert!(!valid_args.is_send_with);
-        assert!(!valid_args.is_sign_action);
+        assert!(valid_args.is_sign_action);
     }
 
     #[test]
@@ -2700,8 +2720,8 @@ mod tests {
 
         let valid_args = ValidCreateActionArgs::from(args);
 
-        // With no inputs/outputs, this is a remix change (not new tx)
-        assert!(!valid_args.is_new_tx);
+        // With no inputs/outputs, this is a remix change, a new tx of its own
+        assert!(valid_args.is_new_tx);
         assert!(valid_args.is_remix_change);
     }
 
@@ -2736,7 +2756,7 @@ mod tests {
         assert!(json.contains("\"isDelayed\":false"));
         assert!(json.contains("\"isSendWith\":false"));
         assert!(json.contains("\"isRemixChange\":false"));
-        assert!(json.contains("\"isSignAction\":true"));
+        assert!(json.contains("\"isSignAction\":false"));
         assert!(json.contains("\"includeAllSourceTransactions\":true"));
 
         // Verify base args are present

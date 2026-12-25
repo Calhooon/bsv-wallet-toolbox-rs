@@ -1,0 +1,26 @@
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "listOutputs",
+  "params": [
+    {
+      "identityKey": "021111111111111111111111111111111111111111111111111111111111111111",
+      "isActive": true,
+      "userId": 7
+    },
+    {
+      "basket": "basket",
+      "includeCustomInstructions": false,
+      "includeLabels": false,
+      "includeLockingScripts": true,
+      "includeTags": false,
+      "includeTransactions": false,
+      "knownTxids": [],
+      "limit": 10,
+      "offset": 0,
+      "seekPermission": true,
+      "tagQueryMode": "any",
+      "tags": []
+    }
+  ]
+}
