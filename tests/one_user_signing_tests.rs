@@ -1268,7 +1268,11 @@ fn read(text: &str) -> Outcomes {
 
 /// The rows in which this version differs, each by the act that names it, and
 /// why.
-const NAMED: [(&str, &str); 8] = [
+const NAMED: [(&str, &str); 9] = [
+    (
+        ": sent",
+        "a post whose bundle carries whole a payment that has ended is refused its start",
+    ),
     (
         "signed with its action's coins",
         "an abort is refused once the bytes were written as leaving",

@@ -550,6 +550,13 @@ impl StorageSqlx {
                     marker = "failed_ancestor_not_posted",
                     "send_waiting: the bundle carries a transaction that has ended; not posted"
                 );
+                // Its own row has ended: the caller hears that word.
+                if ended.eq_ignore_ascii_case(&req.txid) {
+                    send_with_results.push(SendWithResult {
+                        txid: req.txid.clone(),
+                        status: "failed".to_string(),
+                    });
+                }
                 continue;
             } else {
                 tracing::debug!(
