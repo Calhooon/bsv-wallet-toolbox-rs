@@ -26,7 +26,14 @@
 //! history, broadcast memory, stored proofs (whatever the request's label,
 //! `failed` included), and the host's tracker word
 //! (`announced`, `seen`, `mined`, `stale`). The check and the abort share the
-//! write lock. The chain is not consulted: no header-service or explorer
+//! write lock: the read of the posts in flight in this process and of the
+//! record on disk (`post_record_on`) is INSIDE the abort's write
+//! transaction. The start of a post is one write on the same writer that
+//! reads the payment's standing and refuses the post of one that has
+//! ended, and its guard is taken before that write (`post_record.rs`, the
+//! rule at its head). So of an abort and a post of one payment one commits
+//! first and the other reads it: no payment is both aborted and sent. The
+//! chain is not consulted: no header-service or explorer
 //! call is made anywhere on the abort path, whether refused or honoured.
 //!
 //! An honoured `sending` abort fails the transaction, releases its inputs,

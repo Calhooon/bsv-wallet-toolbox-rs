@@ -33,6 +33,7 @@ use super::beef_verification::check_received_beef;
 #[cfg(test)]
 use super::beef_verification::{extract_bump_claim, read_incoming_payment};
 use super::internalize_answer::{self, DoorAnswer};
+use super::post_record::PostStart;
 use super::recovery_records;
 use super::storage_sqlx::{
     store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
@@ -707,10 +708,25 @@ pub async fn internalize_action_internal(
     // are services to post with.
     // In flight from before the start is written until the door has
     // written what the post was answered (`post_record.rs`).
+    // ONE READ OF THE SERVICES decides the guard and the post: those this
+    // call read at its start. With none then, or the start refused (the
+    // bundle carries whole a transaction of the wallet's that has ended),
+    // the door posts nothing and the receipt is held.
+    let mut post_with = None;
     let mut _in_flight = None;
-    if door_posts && storage.get_services().is_ok() {
+    if let (true, Some(services)) = (door_posts, &services) {
         _in_flight = Some(storage.in_flight(&carried_whole));
-        recovery_records::record_posted_on(&mut tx, &carried_whole).await?;
+        let posted_for = std::slice::from_ref(&txid);
+        match storage
+            .start_post_on(&mut tx, posted_for, &carried_whole)
+            .await?
+        {
+            PostStart::Started => post_with = Some(services.clone()),
+            PostStart::Refused(ended) => {
+                _in_flight = None;
+                tracing::warn!(txid = %txid, ended = %ended, marker = "ended_ancestor_not_posted", "internalize: the bundle carries a transaction that has ended: nothing posted, the payment is held");
+            }
+        }
     }
 
     // Commit the SQL transaction. All DB operations above are now atomically persisted.
@@ -745,6 +761,7 @@ pub async fn internalize_action_internal(
         let (answer, written) = broadcast_new_internalized_req(
             storage,
             &txid,
+            post_with,
             (&args.tx, &carried_whole),
             &check,
             (user_id, own_request),
@@ -1443,20 +1460,22 @@ async fn restore_inputs_to_spendable(
 async fn broadcast_new_internalized_req(
     storage: &StorageSqlx,
     txid: &str,
+    services: Option<std::sync::Arc<dyn crate::services::WalletServices>>,
     (atomic_beef, carried_whole): (&[u8], &[String]),
     check: &super::competitor_proof::CompetitorCheck,
     (user, own_request): (i64, bool),
 ) -> (DoorAnswer, Result<()>) {
-    let services = match storage.get_services() {
-        Ok(s) => s,
-        Err(_) => {
+    // The services the door decided its guard with, never read again here.
+    let services = match services {
+        Some(s) => s,
+        None => {
             // No instance to ask: held, `serviceError`, and the door's note
             // says why (0.14.0-beta.9 answered accepted here). The
             // send-waiting task posts it once a host gives the store
             // services.
             tracing::warn!(
                 txid = %txid,
-                "internalize: no services configured: nothing posted, the payment is held"
+                "internalize: no services read at the door, or its post refused its start: nothing posted, the payment is held"
             );
             let written = storage
                 .record_door_post_note(

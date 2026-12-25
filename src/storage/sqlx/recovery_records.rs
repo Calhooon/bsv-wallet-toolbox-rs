@@ -133,7 +133,12 @@ pub(crate) async fn record_inputs_on(
 /// With it, on the request of each: the reference's `submissionStarted` note
 /// and the post that is open until its words are recorded (`post_record.rs`,
 /// #945).
-pub(crate) async fn record_posted_on(conn: &mut SqliteConnection, txids: &[String]) -> Result<()> {
+///
+/// A path that posts does not call this: it calls
+/// `StorageSqlx::start_post_on`, the one start of a post, which reads the
+/// standing of what the bundle carries and extends the post's guard in the
+/// same write, then writes this.
+pub(super) async fn record_posted_on(conn: &mut SqliteConnection, txids: &[String]) -> Result<()> {
     write_posted_on(conn, txids, "NOT").await?;
     super::post_record::started_on(conn, txids).await
 }

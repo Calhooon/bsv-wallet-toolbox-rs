@@ -12,7 +12,8 @@ use crate::services::broadcast_memory::{
 use super::super::abort_action::history_has_acceptance;
 use super::super::abort_recovery::records_a_post;
 use super::super::competitor_proof::TakeRows;
-use super::super::recovery_records::{carried_whole, record_posted_on};
+use super::super::post_record::PostStart;
+use super::super::recovery_records::carried_whole;
 use super::offers::{waiting_after_post, whose_on, Met, WaitingAct};
 use super::proof_requests::NOTE_PATH_PROVES_NOTHING;
 
@@ -531,9 +532,25 @@ impl StorageSqlx {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            if waiting > 0 {
-                record_posted_on(&mut tx, &carried).await?;
+            let start = match waiting {
+                0 => None,
+                _ => Some(
+                    self.start_post_on(&mut tx, std::slice::from_ref(&req.txid), &carried)
+                        .await?,
+                ),
+            };
+            if let Some(PostStart::Started) = start {
                 commit(tx).await?;
+            } else if let Some(PostStart::Refused(ended)) = start {
+                // The flip is not kept either: the request is as it was.
+                drop(tx);
+                tracing::warn!(
+                    txid = %req.txid,
+                    ended = %ended,
+                    marker = "failed_ancestor_not_posted",
+                    "send_waiting: the bundle carries a transaction that has ended; not posted"
+                );
+                continue;
             } else {
                 tracing::debug!(
                     txid = %req.txid,

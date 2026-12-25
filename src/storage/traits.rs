@@ -1060,10 +1060,12 @@ pub trait WalletStorageProvider: WalletStorageSync {
 
     /// A post of `txids`, the transactions its bundle carries whole, is
     /// about to be made by the caller and not by this storage (the wallet's
-    /// own post, #945): the guard that says so. The caller takes it before
-    /// the bytes leave, holds it across the post and the report of its
-    /// words, and drops it; [`PostInFlight::cover`] adds what the bundle
-    /// turns out to carry. While it lives a `StorageSqlx` refuses the abort
+    /// own post, #945): the guard that says so. The caller takes it, over
+    /// the payment it posts, before it asks the storage to write that post's
+    /// start (`process_action`, the create door), holds it across the post
+    /// and the report of its words, and drops it. The storage's write of the
+    /// start extends it to every transaction the bundle carries whole;
+    /// [`PostInFlight::cover`] adds any other. While it lives a `StorageSqlx` refuses the abort
     /// of each and reads its post record `unanswered`. It waits for nothing
     /// and writes nothing. The default holds nothing: a storage that knows
     /// nothing of posts in flight, and a remote store (`StorageClient`),

@@ -791,8 +791,15 @@ async fn prepare_stored_posts(
         sqlx::query("UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND user_id = ?")
             .bind(Utc::now()).bind(post.transaction_id).bind(user_id).execute(&mut *tx).await?;
     }
-    if posts.iter().any(|post| post.status == "sending") {
-        recovery_records::record_posted_on(&mut tx, carried_whole).await?;
+    let sent: Vec<String> = posts
+        .iter()
+        .filter(|post| post.status == "sending")
+        .map(|post| post.txid.to_ascii_lowercase())
+        .collect();
+    if !sent.is_empty() {
+        // Refused, the set is as it was: this write is not kept.
+        let start = storage.start_post_on(&mut tx, &sent, carried_whole).await?;
+        start.or_failed_ancestor()?;
     }
     super::storage_sqlx::commit(tx).await?;
     Ok(posts)
@@ -1279,6 +1286,8 @@ async fn queue_sends(
     let mut send_with_results: Vec<SendWithResult> = Vec::new();
     // What the bundle the caller posts once this write commits carries.
     let mut posted: Vec<String> = Vec::new();
+    // The transactions the wallet's post after this write is made for.
+    let mut sent: Vec<String> = Vec::new();
     let batch = if txids_to_broadcast.len() > 1 {
         Some(storage.rng.base64(16))
     } else {
@@ -1370,6 +1379,7 @@ async fn queue_sends(
                     &[]
                 };
                 posted.extend(stored_bundle_on(&mut *tx, txid, trimmed).await?);
+                sent.push(txid.to_ascii_lowercase());
                 send_with_results.push(SendWithResult {
                     txid: txid.clone(),
                     status: "sending".to_string(),
@@ -1383,7 +1393,10 @@ async fn queue_sends(
         }
     }
 
-    recovery_records::record_posted_on(&mut *tx, &posted).await?;
+    // Refused, the call's whole write is not kept: nothing is signed over an
+    // ended ancestor, and the wallet posts nothing.
+    let start = storage.start_post_on(&mut *tx, &sent, &posted).await?;
+    start.or_failed_ancestor()?;
 
     Ok(StorageProcessActionResults {
         send_with_results: Some(send_with_results),

@@ -3,9 +3,29 @@
 //! broadcaster's latest word about them; and, in memory, which posts of it
 //! are in flight in this process. `abortAction` reads both and asks nobody.
 //!
+//! AN ABORT AND A POST OF ONE PAYMENT EXCLUDE EACH OTHER. A post of a
+//! bundle that carries the transactions S whole has three steps:
+//! GUARD, before anything is written: the post is counted in flight for the
+//! payment it is made for, and START extends that guard to all of S inside
+//! its write; the guard lives until REPORT's write has committed, or until
+//! the post's path ends any other way.
+//! START, one write ([`StorageSqlx::start_post_on`], the one function every
+//! path calls): it reads the standing of every transaction of the wallet's
+//! in S and refuses the post where one has ended (nothing marked, nothing
+//! sent); otherwise it marks them as leaving and open. The bytes leave only
+//! after it commits.
+//! REPORT, one write: the words recorded, the mark cleared.
+//! The ABORT is one write that reads, inside it, whether a post of the
+//! payment is in flight and what the record says, and ends the payment only
+//! where neither holds it. START and the abort are each one transaction on
+//! the store's one writer, so one commits first: the abort, and START reads
+//! the payment ended and no bytes leave; START, and its guard was taken
+//! before it, so the abort reads the payment in flight. No clock and no
+//! wait decides it.
+//!
 //! WRITTEN AS LEAVING, ahead of every post and in the write that commits
-//! before it (`recovery_records::record_posted_on`, which every path that
-//! posts calls): `action_records.posted`, and on the request of each
+//! before it (`recovery_records::record_posted_on`, which START alone
+//! calls): `action_records.posted`, and on the request of each
 //! transaction the bundle carries whole and that is not proven, the
 //! reference's own note `submissionStarted` (written once, as the reference
 //! writes it, `StorageReqWrite.markSubmission`) and, under the history's
@@ -22,19 +42,18 @@
 //! how many posts are out.
 //!
 //! IN FLIGHT is what this process knows and the disk does not
-//! (`storage::in_flight`): each post takes a guard, ahead of the write of
-//! its start, for every transaction its bundle carries whole (the set the
-//! start is written for), and holds it until its words are written, or
-//! until its path ends any other way: an error, or a call that is dropped
-//! (the guard's drop ends it). The five paths in the store take theirs
-//! directly ([`StorageSqlx::in_flight`](super::StorageSqlx)); the wallet,
-//! which posts outside the store, takes its own through
-//! `WalletStorageProvider::post_in_flight`: over the payment, the named
-//! transactions sent with it and the transactions it spends before the
-//! store's write of the start commits, over the rest of what its bundle
-//! carries whole (an unproven ancestor further back) once the bundle is
-//! built, before the bytes leave; and it holds it across the post and the
-//! report of its words. So two posts of
+//! (`storage::in_flight`): each post takes a guard ahead of the write of
+//! its start and holds it until its words are written, or until its path
+//! ends any other way: an error, or a call that is dropped (the guard's
+//! drop ends it). The five paths in the store take theirs over all their
+//! bundle carries ([`StorageSqlx::in_flight`](super::StorageSqlx)); the
+//! wallet, which posts outside the store, takes its own through
+//! `WalletStorageProvider::post_in_flight` over the payment, the named
+//! transactions sent with it and the transactions it spends, and the
+//! store's write of the start extends it, in that write, to everything the
+//! start is written for (an unproven ancestor further back): nothing is
+//! covered only once the wallet has built its bundle. The guard is the
+//! call's own: a call that is dropped leaves none. So two posts of
 //! one payment may be out at once, and the first to report settles nothing
 //! while the other is in flight. No post waits for another or is skipped:
 //! only the abort and the read ask. The knowledge is this process's, one
@@ -362,12 +381,88 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
     Ok(record)
 }
 
+/// What the write of a post's start answered ([`StorageSqlx::start_post_on`]).
+#[derive(Debug, PartialEq)]
+#[must_use = "a post that was refused its start sends nothing"]
+pub(crate) enum PostStart {
+    /// Written as leaving and open: the bytes may leave once the write
+    /// commits.
+    Started,
+    /// The bundle carries this transaction of the wallet's whole and it has
+    /// ended (aborted, failed): nothing is marked, and nothing is sent.
+    Refused(String),
+}
+
+impl PostStart {
+    /// The refusal as an error, for a path whose call it ends.
+    pub(crate) fn or_failed_ancestor(self) -> Result<()> {
+        match self {
+            Self::Started => Ok(()),
+            Self::Refused(txid) => Err(crate::Error::FailedAncestor { txid }),
+        }
+    }
+}
+
+/// The first of `carried` the wallet holds only as ended: a row of it reads
+/// `failed` and none reads anything else. One seek a txid on the index by
+/// txid, in the caller's write.
+async fn ended_on(conn: &mut SqliteConnection, carried: &[String]) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT lower(carried.value) FROM json_each(?) carried WHERE \
+         (SELECT min(t.status = 'failed') FROM transactions t \
+          WHERE t.txid IN (carried.value, upper(carried.value))) = 1 LIMIT 1",
+    )
+    .bind(serde_json::to_string(carried)?)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
 impl super::StorageSqlx {
     /// A post of `txids`, the transactions its bundle carries whole, is in
     /// flight in this process until the guard is dropped. Taken ahead of
     /// the write of the post's start, kept past the write of its words.
     pub(crate) fn in_flight(&self, txids: &[String]) -> crate::storage::PostInFlight {
         self.posts_in_flight.guard(txids)
+    }
+
+    /// START (the module's head): the one function that writes the start of
+    /// a post, in the caller's write, which commits before the bytes leave.
+    /// The post is made for `posted_for` and its bundle carries `carried`
+    /// whole (lower case, `posted_for` among them). It reads the standing
+    /// of each of `carried` HERE, in this write, and refuses the post where
+    /// one has ended: nothing is marked and the caller sends nothing.
+    /// Otherwise every live guard of `posted_for` is extended to `carried`
+    /// and each is marked as leaving and open
+    /// (`recovery_records::record_posted_on`).
+    pub(crate) async fn start_post_on(
+        &self,
+        conn: &mut SqliteConnection,
+        posted_for: &[String],
+        carried: &[String],
+    ) -> Result<PostStart> {
+        if carried.is_empty() {
+            return Ok(PostStart::Started);
+        }
+        if let Some(ended) = ended_on(conn, carried).await? {
+            return Ok(PostStart::Refused(ended));
+        }
+        self.posts_in_flight.extend(posted_for, carried);
+        super::recovery_records::record_posted_on(conn, carried).await?;
+        Ok(PostStart::Started)
+    }
+
+    /// [`Self::start_post_on`] in a write of its own, for a path whose
+    /// start has no other write to join: committed before the bytes leave,
+    /// and where it is not, or the post is refused, they do not.
+    pub(super) async fn start_post(&self, txid: &str, carried: &[String]) -> Result<PostStart> {
+        let mut tx = self.write_tx().await?;
+        let start = self
+            .start_post_on(&mut tx, &[txid.to_string()], carried)
+            .await?;
+        if start == PostStart::Started {
+            super::storage_sqlx::commit(tx).await?;
+        }
+        Ok(start)
     }
 
     /// The post record of `txid` as this process knows it: [`read_on`], and

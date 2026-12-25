@@ -33,6 +33,7 @@ use crate::services::broadcast_memory::{
 use crate::services::cadence::{next_act, NextAct, OfferPace, Standing, Whose};
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
 use crate::storage::sqlx::internalize_answer::{accepting_instances, answered, named_competitors};
+use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::process_action::AliveCheck;
 
 /// The key of a request's history that holds its [`Reasks`].
@@ -465,7 +466,14 @@ impl StorageSqlx {
             // tried, and the payment stays due.
             // In flight until this offer's words are written.
             let _in_flight = self.in_flight(&carried);
-            self.record_posted(&carried).await?;
+            if let PostStart::Refused(ended) = self.start_post(txid, &carried).await? {
+                // Ended since this pass read it: nothing is offered, and it
+                // waits again as one that could not be put together.
+                tracing::warn!(txid = %txid, ended = %ended, marker = "ended_payment_not_offered", "a forgotten payment carries a transaction that has ended: not offered");
+                payment.unanswered(now);
+                self.write_offer(txid, payment.state, None).await?;
+                continue;
+            }
             let words = services.post_beef(&beef, &[txid.to_string()]).await;
             let words = words.unwrap_or_else(|e| {
                 tracing::warn!(txid = %txid, error = %e, "the offer of a forgotten payment reached no broadcaster");

@@ -170,9 +170,10 @@ fn the_set(
 /// the monitor re-asks on the cadence.
 ///
 /// `in_flight` is the caller's guard of this post (#945), taken before the
-/// store wrote the post's start: it takes every transaction the bundle
-/// carries whole before the bytes leave, and the caller drops it after
-/// this returns, the words written.
+/// store wrote the post's start, which extended it to everything that
+/// start marked as leaving. What this bundle carries whole is covered here
+/// once more (the same set, unless the bundle was built otherwise), and
+/// the caller drops the guard after this returns, the words written.
 pub(super) async fn post_action_with_named<S, V>(
     storage: &S,
     services: &V,
