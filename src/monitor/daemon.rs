@@ -134,7 +134,7 @@ where
     services: Arc<V>,
     options: MonitorOptions,
     running: Arc<AtomicBool>,
-    task_handles: Arc<RwLock<HashMap<TaskType, JoinHandle<()>>>>,
+    task_handles: RwLock<HashMap<TaskType, JoinHandle<()>>>,
     /// Per-task health tracking, updated after each task run.
     task_health: HealthMap,
     /// Unique identifier for this monitor instance, used for distributed task locking.
@@ -178,7 +178,7 @@ where
             services,
             options,
             running: Arc::new(AtomicBool::new(false)),
-            task_handles: Arc::default(),
+            task_handles: RwLock::new(HashMap::new()),
             task_health: Arc::new(RwLock::new(HashMap::new())),
             instance_id,
             #[cfg(test)]
@@ -194,13 +194,7 @@ where
     /// Start the monitor daemon.
     ///
     /// This spawns background tasks for each enabled monitor task.
-    ///
-    /// A store of several users (`Error::SharedStore`) gets none: the refusal
-    /// is the answer, and no task is set up. A store that comes to hold
-    /// several while the monitor runs stops it: the refusal is logged once and
-    /// every task ends.
     pub async fn start(&self) -> Result<()> {
-        self.refuse_shared_store().await?;
         if self.running.swap(true, Ordering::SeqCst) {
             return Err(Error::StorageError(
                 "Monitor is already running".to_string(),
@@ -456,10 +450,8 @@ where
     /// A task that panics does not stop the ones after it: its entry in the
     /// answer has no items and one error, `panicked: ` and the panic's
     /// message, and [`Monitor::health`] counts it as a failed run. A task
-    /// that answers an error ends the run with that error. Over a store of
-    /// several users no task runs and the answer is `Error::SharedStore`.
+    /// that answers an error ends the run with that error.
     pub async fn run_once(&self) -> Result<HashMap<TaskType, TaskResult>> {
-        self.refuse_shared_store().await?;
         // Same prerequisite `start()` establishes: storage-side operations
         // (synchronize_transaction_statuses, send_waiting_transactions, ...)
         // reach the blockchain through the services handle on storage. Without
@@ -574,23 +566,6 @@ where
         Ok(results)
     }
 
-    /// `Error::SharedStore` where the storage holds several users: asked by
-    /// giving back a lock this monitor never took, which moves nothing. Any
-    /// other error is left to the tasks.
-    async fn refuse_shared_store(&self) -> Result<()> {
-        match self
-            .storage
-            .release_task_lock("monitor", &self.instance_id)
-            .await
-        {
-            Err(refusal @ Error::SharedStore { .. }) => {
-                tracing::error!(error = %refusal, "The monitor runs no task");
-                Err(refusal)
-            }
-            _ => Ok(()),
-        }
-    }
-
     /// One task's run inside `run_once`, recorded in its health.
     async fn run_in_turn(&self, task_type: TaskType, task: &dyn MonitorTask) -> Result<TaskResult> {
         let ran = caught(async {
@@ -636,7 +611,6 @@ where
         let storage = self.storage.clone();
         let instance_id = self.instance_id.clone();
         let health = self.task_health.clone();
-        let handles = self.task_handles.clone();
         #[cfg(test)]
         let panic_next = self.panic_next.clone();
 
@@ -677,17 +651,6 @@ where
                                 task = task_name,
                                 "Task lock held by another instance, skipping"
                             );
-                            return Ok(None);
-                        }
-                        Err(refusal @ Error::SharedStore { .. }) => {
-                            // The store came to hold several users: every
-                            // task ends, this one too, and one says why.
-                            if running.swap(false, Ordering::SeqCst) {
-                                tracing::error!(error = %refusal, "The monitor stops");
-                                for (_, task) in handles.write().await.drain() {
-                                    task.abort();
-                                }
-                            }
                             return Ok(None);
                         }
                         Err(e) => {

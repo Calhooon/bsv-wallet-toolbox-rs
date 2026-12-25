@@ -424,34 +424,6 @@ async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<O
     Ok(shown.then(|| SHOWN_WORD.to_string()))
 }
 
-/// The word by which a store of several refuses to end `txid`, read for the
-/// copy of one of its wallets ([`super::one_wallet::taken_out`]), which holds
-/// neither the others' rows nor the broadcasters' memory: a stored one, or
-/// that a transaction built on it is proven, whoever's. That is read of the
-/// rows and not of the index of inputs, which such a store may lack.
-pub(super) async fn accepting_word_of_source(
-    conn: &mut SqliteConnection,
-    txid: &str,
-) -> Result<Option<String>> {
-    if let Some(word) = stored_accepting_word(conn, txid).await? {
-        return Ok(Some(word));
-    }
-    let shown: bool = sqlx::query_scalar(
-        "WITH RECURSIVE built(txid) AS (SELECT ?1 UNION \
-           SELECT child.txid FROM built \
-             JOIN transactions t ON t.txid IN (built.txid, upper(built.txid)) \
-             JOIN outputs o ON o.transaction_id = t.transaction_id \
-             JOIN transactions child ON child.transaction_id = o.spent_by \
-             WHERE COALESCE(child.txid, '') <> '') \
-         SELECT EXISTS (SELECT 1 FROM built JOIN transactions t \
-           ON t.txid IN (built.txid, upper(built.txid)) WHERE t.status = 'completed')",
-    )
-    .bind(txid)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(shown.then(|| SHOWN_WORD.to_string()))
-}
-
 /// Reads only stored words, including acceptance kept after a later refusal
 /// replaced a provider's memory row. `sending` / `unsent` precede the post.
 /// Each reader below asks one table, in the order written; the earliest

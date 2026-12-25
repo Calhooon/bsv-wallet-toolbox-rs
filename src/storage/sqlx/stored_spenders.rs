@@ -349,8 +349,7 @@ async fn close_spent_on(
 
 /// The `failed` transactions of each user but `?2` whose bytes spend one of
 /// the outputs `?1` still open, ended by a word and not given up: the request
-/// reads `doubleSpend`, or a take came after the wallet's abort, or whether one
-/// came stayed in the store of several it was copied out of.
+/// reads `doubleSpend`, or a take came after the wallet's abort.
 const ENDED_BY_A_WORD_SQL: &str = "\
     SELECT o.output_id, t.transaction_id, t.txid FROM json_each(?1) asked \
       CROSS JOIN outputs o ON o.output_id = asked.value \
@@ -361,7 +360,7 @@ const ENDED_BY_A_WORD_SQL: &str = "\
       CROSS JOIN proven_tx_reqs r ON r.txid = t.txid \
       WHERE o.spendable = 1 AND +t.user_id = o.user_id AND t.status = 'failed' \
         AND t.transaction_id IS NOT ?2 \
-        AND (r.status = 'doubleSpend' OR instr(r.history, ?3) > 0 OR CASE WHEN json_valid(r.history) \
+        AND (r.status = 'doubleSpend' OR CASE WHEN json_valid(r.history) \
              THEN json_extract(r.history, '$.abort.recovered') IS NOT NULL END) \
       ORDER BY o.output_id, t.transaction_id";
 
@@ -379,7 +378,6 @@ async fn close_for_word_on(
     let by_word: Vec<(i64, i64, String)> = sqlx::query_as(ENDED_BY_A_WORD_SQL)
         .bind(serde_json::to_string(outputs)?)
         .bind(ended)
-        .bind(super::one_wallet::COPIED_OUT_NOTE)
         .fetch_all(&mut *conn)
         .await?;
     let mut closed = HashSet::new();

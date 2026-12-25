@@ -1,8 +1,8 @@
-use super::WriteOne;
 use std::fmt::Write as _;
 
 use super::super::contested_change::{ask_for_proof_on, shown_mined_on};
 use super::stale_proofs::may_be_taken;
+use super::WriteOne;
 use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
     WalletStorageReader,

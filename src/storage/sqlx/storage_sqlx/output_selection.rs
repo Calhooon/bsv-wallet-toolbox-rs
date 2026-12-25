@@ -82,7 +82,7 @@ impl StorageSqlx {
                     .bind(ALLOW_RECEIVED)
                     .bind(target_satoshis)
                     .bind(target_satoshis)
-                    .fetch_optional(self.pool())
+                    .fetch_optional(&self.reader)
                     .await?;
 
             let Some((output_id, _satoshis, _vout, _txid, locking_script)) = row else {
@@ -120,7 +120,7 @@ impl StorageSqlx {
                 "#,
             )
             .bind(output_id)
-            .fetch_one(self.pool())
+            .fetch_one(&self.reader)
             .await?;
 
             let now = chrono::Utc::now();
@@ -197,7 +197,6 @@ impl StorageSqlx {
         .fetch_one(self.pool())
         .await?;
 
-        self.refuse_second().await?;
         Ok(count.0)
     }
 }

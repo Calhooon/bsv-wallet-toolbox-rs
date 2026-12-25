@@ -23,17 +23,6 @@ impl StorageSqlx {
         user_id: i64,
         args: &FindCertificatesArgs,
     ) -> Result<Vec<TableCertificate>> {
-        let certificates = self.certificates_of(user_id, args).await?;
-        self.refuse_second().await?;
-        Ok(certificates)
-    }
-
-    /// [`Self::find_certificates_internal`] for a caller `user_id_of` answered: it asked.
-    pub(super) async fn certificates_of(
-        &self,
-        user_id: i64,
-        args: &FindCertificatesArgs,
-    ) -> Result<Vec<TableCertificate>> {
         let mut sql = String::from(
             r#"
             SELECT certificate_id, user_id, type, serial_number, certifier, subject,
@@ -88,7 +77,7 @@ impl StorageSqlx {
         if let Some(ref since) = args.base.since {
             query = query.bind(since);
         }
-        let rows = bind_all(query, page).fetch_all(self.pool()).await?;
+        let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
         let mut certificates = Vec::new();
         for row in rows {
@@ -143,7 +132,6 @@ impl StorageSqlx {
             })
             .collect();
 
-        self.refuse_second().await?;
         Ok(fields)
     }
 }
@@ -209,7 +197,7 @@ impl StorageSqlx {
 
         query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-        let rows = query.fetch_all(self.pool()).await?;
+        let rows = query.fetch_all(&self.reader).await?;
 
         // Get total count
         let mut count_sql = String::from(
@@ -237,7 +225,7 @@ impl StorageSqlx {
             count_query = count_query.bind(cert_type);
         }
 
-        let count_row = count_query.fetch_one(self.pool()).await?;
+        let count_row = count_query.fetch_one(&self.reader).await?;
         let total: i64 = count_row.get("total");
 
         // Build certificate results with fields
@@ -262,7 +250,7 @@ impl StorageSqlx {
             let field_rows = sqlx::query(fields_sql)
                 .bind(certificate_id)
                 .bind(user_id)
-                .fetch_all(self.pool())
+                .fetch_all(&self.reader)
                 .await?;
 
             let mut fields: IndexMap<String, String> = IndexMap::new();

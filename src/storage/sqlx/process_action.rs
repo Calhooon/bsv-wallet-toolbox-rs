@@ -636,10 +636,11 @@ async fn judge_signed_action(
         };
         ActionInputs::of(&mut conn, transaction_id, input_beef).await?
     };
-    // One with no input BEEF may be processed already: a wrong transaction does
-    // not end it, and processAction refuses the call.
-    if inputs.input_beef.as_ref().is_some_and(|b| !b.is_empty()) {
-        inputs.check_bytes(raw_tx)?;
+    if let Err(refusal) = inputs.check_bytes(raw_tx) {
+        // One with no input BEEF may be processed already: a wrong transaction
+        // does not end it, and processAction refuses the call.
+        let unprocessed = inputs.input_beef.as_ref().is_some_and(|b| !b.is_empty());
+        return if unprocessed { Err(refusal) } else { Ok(()) };
     }
     let tracker = storage.get_chain_tracker().await;
     let tip = super::create_action::own_word_tip(tracker.as_deref(), storage.get_services().ok());
@@ -1148,10 +1149,10 @@ pub(super) async fn process_action_writes(
             }
         }
 
-        // Its inputs are its action's, asked of this write too, since a coin
-        // of it may have gone since the judge asked; then each is taken for it, and one that
-        // another action has meanwhile is a refusal by the coin's name
-        // (#968): the transaction is right, so the action stays.
+        // Its inputs are its action's, asked in this write too: a coin of it
+        // may have gone since the judge asked. Then each is taken for it, and
+        // one that another action has meanwhile is a refusal by the coin's
+        // name (#968): the transaction is right, so the action stays.
         let signed = Transaction::from_binary(raw_tx)?;
         let made_before = inputs.made_before;
         inputs.check(&signed)?;

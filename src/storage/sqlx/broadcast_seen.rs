@@ -4,8 +4,6 @@
 //! See [`crate::services::broadcast_memory`] for what the memory is for, the
 //! status ladder and how `Services::post_beef` uses it.
 
-use std::sync::Arc;
-
 use std::collections::HashSet;
 
 use async_trait::async_trait;
@@ -54,69 +52,53 @@ pub(crate) fn parse_db_timestamp(text: &str) -> DateTime<Utc> {
     Utc.timestamp_opt(0, 0).single().unwrap_or_default()
 }
 
-/// Run one migration file on `pool`, a writer pool. Shared by
-/// `StorageSqlx::run_migrations`, the open path (`make_available`) and the
-/// lazy schema check of [`SqlxBroadcastMemory`].
+/// Run every statement of one migration file: comment lines stripped,
+/// statements split on `;`. Shared by `StorageSqlx::run_migrations`, the
+/// open path (`make_available`) and the lazy schema check of
+/// [`SqlxBroadcastMemory`]. `pool` is a writer pool, acquired once for the
+/// whole migration: the store's one writer connection, whose
+/// `busy_timeout` is the store's ceiling ([`STORE_BUSY_CEILING_MS`]), the
+/// equivalent of `write_tx()` for statements that each commit alone (a
+/// `CREATE` cannot share a `BEGIN IMMEDIATE` with nothing to do without
+/// taking the file's write lock).
 ///
-/// Opening a store that needs nothing writes nothing: what the file would
-/// make or change is read first ([`is_needed_on`]). Where anything is needed
-/// the file's statements are one write, begun where every write begins
-/// (`begin_immediate`), so all of them are there or none is; a schema
-/// statement is `IF NOT EXISTS`, a data statement changes only the rows it
-/// names. A busy answer (the writer not acquired, SQLite's busy past the
-/// ceiling) is the store's busy answer, [`Error::StoreBusy`]; any other
-/// failure is [`Error::MigrationError`] naming the migration.
+/// Opening a store that needs nothing writes nothing: a schema statement is
+/// `IF NOT EXISTS` and takes no write lock on a store that has it; a data
+/// statement (`UPDATE` or `DELETE`) runs only after a read built from its
+/// own `WHERE` ([`data_statement_guard`]) finds a row it would change. A
+/// busy answer (the writer not acquired, SQLite's busy past the ceiling) is
+/// the store's busy answer, [`Error::StoreBusy`]; any other failure is
+/// [`Error::MigrationError`] naming the migration.
+///
+/// [`STORE_BUSY_CEILING_MS`]: super::storage_sqlx::STORE_BUSY_CEILING_MS
 pub(crate) async fn apply_migration_sql(pool: &Pool<Sqlite>, name: &str, sql: &str) -> Result<()> {
-    let statements = migration_statements(sql);
-    {
-        let mut conn = super::storage_sqlx::acquire_writer(pool).await?;
-        let mut needed = false;
-        for statement in &statements {
-            needed = needed || is_needed_on(&mut conn, name, statement).await?;
+    let mut conn = super::storage_sqlx::acquire_writer(pool).await?;
+    for statement in migration_statements(sql) {
+        if let Some(guard) = data_statement_guard(&statement) {
+            let pending: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(guard.as_str()))
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| migration_error(name, &e, &guard))?;
+            if pending {
+                // A write of rows: it asks what every one asks.
+                drop(conn);
+                let mut tx = super::storage_sqlx::begin_immediate(pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| migration_error(name, &e, &statement))?;
+                super::storage_sqlx::commit(tx).await?;
+                conn = super::storage_sqlx::acquire_writer(pool).await?;
+            }
+            continue;
         }
-        if !needed {
-            return Ok(());
-        }
-    }
-    let mut tx = super::storage_sqlx::begin_immediate(pool).await?;
-    for statement in &statements {
         sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
-            .map_err(|e| migration_error(name, &e, statement))?;
+            .map_err(|e| migration_error(name, &e, &statement))?;
     }
-    super::storage_sqlx::commit(tx).await
-}
 
-/// Whether `statement` of the migration `name` has anything to do: the table
-/// or the index it makes is not there, or a row it would change is
-/// ([`data_statement_guard`]). Any other statement is needed.
-async fn is_needed_on(conn: &mut SqliteConnection, name: &str, statement: &str) -> Result<bool> {
-    if let Some(guard) = data_statement_guard(statement) {
-        return sqlx::query_scalar(sqlx::AssertSqlSafe(guard.as_str()))
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| migration_error(name, &e, &guard));
-    }
-    let Some(made) = made_if_not_there(statement) else {
-        return Ok(true);
-    };
-    const MISSING: &str = "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = ?)";
-    sqlx::query_scalar(MISSING)
-        .bind(made)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| migration_error(name, &e, MISSING))
-}
-
-/// The name of the table or the index a `CREATE ... IF NOT EXISTS` makes.
-fn made_if_not_there(statement: &str) -> Option<&str> {
-    let mut words = statement.split_whitespace();
-    let mut said = |word: &str| words.any(|w| w.eq_ignore_ascii_case(word));
-    if !(said("CREATE") && said("IF") && said("NOT") && said("EXISTS")) {
-        return None;
-    }
-    words.next()?.split('(').next()
+    Ok(())
 }
 
 /// The statements of one migration file, comment lines out, split on `;`,
@@ -278,8 +260,6 @@ pub struct SqlxBroadcastMemory {
     pool: Pool<Sqlite>,
     /// Writes and write transactions (`BEGIN IMMEDIATE`).
     writer: Pool<Sqlite>,
-    /// The store's, where it is seen to hold several users.
-    several: Option<Arc<super::one_wallet::Several>>,
     schema: OnceCell<()>,
 }
 
@@ -294,28 +274,8 @@ impl SqlxBroadcastMemory {
         Self {
             pool: reader,
             writer,
-            several: None,
             schema: OnceCell::new(),
         }
-    }
-
-    /// The memory of a `StorageSqlx`, over its two pools: a store seen to
-    /// hold several users refuses its reads too.
-    pub(super) fn of_store(
-        reader: Pool<Sqlite>,
-        writer: Pool<Sqlite>,
-        several: Arc<super::one_wallet::Several>,
-    ) -> Self {
-        Self {
-            several: Some(several),
-            ..Self::with_pools(reader, writer)
-        }
-    }
-
-    /// The pool of the reads.
-    fn reads(&self) -> &Pool<Sqlite> {
-        let refused = self.several.as_ref().and_then(|several| several.refused());
-        refused.unwrap_or(&self.pool)
     }
 
     /// Apply migration 002 once per instance (idempotent `IF NOT EXISTS`).
@@ -342,18 +302,9 @@ impl SqlxBroadcastMemory {
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
              AND name IN ('broadcast_seen', 'broadcast_prefs')",
         )
-        .fetch_one(self.reads())
+        .fetch_one(&self.pool)
         .await?;
         Ok(tables == 2)
-    }
-
-    /// Refuses the read just made where the store holds a second user now
-    /// (`StorageSqlx::refuse_second`): a row names no user.
-    async fn refuse_second(&self) -> Result<()> {
-        match &self.several {
-            Some(several) => several.ask(&self.pool).await,
-            None => Ok(()),
-        }
     }
 
     /// Every row of `txids` recorded under `provider` (plus the network
@@ -395,7 +346,7 @@ impl SqlxBroadcastMemory {
             for txid in chunk {
                 query = query.bind(txid);
             }
-            for row in query.fetch_all(self.reads()).await? {
+            for row in query.fetch_all(&self.pool).await? {
                 let seen_at: String = row.get("seen_at");
                 out.push(BroadcastSeenRecord {
                     txid: row.get("txid"),
@@ -442,9 +393,7 @@ impl BroadcastMemory for SqlxBroadcastMemory {
         provider: Option<&str>,
         txids: &[String],
     ) -> Result<Vec<BroadcastSeenRecord>> {
-        let records = self.records_query(provider, txids).await?;
-        self.refuse_second().await?;
-        Ok(records)
+        self.records_query(provider, txids).await
     }
 
     async fn record_broadcast_status(
@@ -480,15 +429,13 @@ impl BroadcastMemory for SqlxBroadcastMemory {
 
     async fn get_broadcast_pref(&self, key: &str) -> Result<Option<String>> {
         if !self.has_schema().await? {
-            self.refuse_second().await?;
             return Ok(None);
         }
         let row: Option<(String,)> =
             sqlx::query_as("SELECT value FROM broadcast_prefs WHERE key = ?")
                 .bind(key)
-                .fetch_optional(self.reads())
+                .fetch_optional(&self.pool)
                 .await?;
-        self.refuse_second().await?;
         Ok(row.map(|(value,)| value))
     }
 

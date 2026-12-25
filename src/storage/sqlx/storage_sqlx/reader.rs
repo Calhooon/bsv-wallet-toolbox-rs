@@ -42,7 +42,7 @@ impl WalletStorageReader for StorageSqlx {
         args: FindCertificatesArgs,
     ) -> Result<Vec<TableCertificate>> {
         let user_id = self.user_id_of(auth).await?;
-        self.certificates_of(user_id, &args).await
+        self.find_certificates_internal(user_id, &args).await
     }
 
     async fn find_output_baskets(
@@ -51,12 +51,12 @@ impl WalletStorageReader for StorageSqlx {
         args: FindOutputBasketsArgs,
     ) -> Result<Vec<TableOutputBasket>> {
         let user_id = self.user_id_of(auth).await?;
-        self.baskets_of(user_id, &args).await
+        self.find_output_baskets_internal(user_id, &args).await
     }
 
     async fn find_outputs(&self, auth: &AuthId, args: FindOutputsArgs) -> Result<Vec<TableOutput>> {
         let user_id = self.user_id_of(auth).await?;
-        self.outputs_of(user_id, &args).await
+        self.find_outputs_internal(user_id, &args).await
     }
 
     async fn find_proven_tx_reqs(
@@ -70,7 +70,6 @@ impl WalletStorageReader for StorageSqlx {
         &self,
         _args: FindTransactionsArgs,
     ) -> Result<Vec<TableTransaction>> {
-        self.refuse_second().await?;
         // TODO: Implement for SQLite storage
         Ok(vec![])
     }

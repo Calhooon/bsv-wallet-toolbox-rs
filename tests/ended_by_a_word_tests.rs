@@ -9,9 +9,11 @@ mod standing;
 
 use std::sync::Arc;
 
-use bsv_rs::primitives::to_base64;
+use bsv_rs::primitives::{to_base64, PrivateKey};
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
-use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, WalletStorageProvider};
+use bsv_wallet_toolbox_rs::{
+    MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter,
+};
 use standing::*;
 
 /// Services by which every coin reads unspent, or none does.
@@ -102,19 +104,48 @@ async fn a_checked_proof_against_the_payment_leaves_its_other_coin_free() {
     }
 }
 
-/// A payment given up in a store of several and copied out of it: whether the
-/// network was seen to have it stayed there, so the coin is asked of first.
+/// A store from before the table of what broadcasters said was in it: its
+/// opening gives it one, and an abort, which reads it, ends the payment.
 #[tokio::test]
-async fn the_coin_of_a_payment_given_up_before_its_copy_is_asked_of_before_it_opens() {
-    let (store, w, funds) = funded(1).await;
-    let a = pay(&w, 1000).await;
-    abort(&w, &a).await;
-    let b = to_base64(&unsigned(&w, 1000).await);
-    let copied = r#"UPDATE proven_tx_reqs SET history = '{"notes":[{"what":"copiedOutOfSeveral"}]}' WHERE txid = ?"#;
-    sql(&store, copied, &a).await;
-    abort(&w, &b).await;
-    assert_eq!(coin(&store, &funds[0]).await, (false, Some(a)));
-    store.set_services(Arc::new(unspent_is(true)));
-    MonitorStorage::un_fail(&store).await.unwrap();
-    assert_eq!(coin(&store, &funds[0]).await, (true, None));
+async fn a_store_that_had_no_broadcast_memory_opens_and_aborts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older.db").to_str().unwrap().to_string();
+    let root = PrivateKey::random();
+    let wallet = |store: StorageSqlx| async {
+        store.make_available().await.unwrap();
+        store.set_chain_tracker(Arc::new(Headers)).await;
+        let w = Wallet::new(Some(root.clone()), store, unspent()).await;
+        w.unwrap()
+    };
+    let store = StorageSqlx::open(&path).await.unwrap();
+    store.migrate("older", &"1".repeat(64)).await.unwrap();
+    let w: W = wallet(store.clone()).await;
+    let mut coins = Vec::new();
+    let mut paid = Vec::new();
+    for suffix in &SUFFIXES[..2] {
+        coins.push(fund(&root, &w, suffix).await);
+        paid.push(pay(&w, 9_000).await);
+    }
+    let waits = &paid[1];
+    let queued = "UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?";
+    sql(&store, queued, waits).await;
+    let row = "UPDATE transactions SET status = 'unprocessed' WHERE txid = ?";
+    sql(&store, row, waits).await;
+    sqlx::raw_sql("DROP TABLE broadcast_seen; DROP TABLE broadcast_prefs")
+        .execute(store.writer())
+        .await
+        .unwrap();
+    store.pool().close().await;
+    store.writer().close().await;
+
+    let store = StorageSqlx::open(&path).await.unwrap();
+    let w: W = wallet(store.clone()).await;
+    for txid in &paid {
+        abort(&w, txid).await;
+        assert_eq!(word(&store, txid).await, "failed");
+        assert_eq!(request(&store, txid).await.unwrap(), "invalid");
+    }
+    for source in &coins {
+        assert_eq!(coin(&store, source).await, (true, None));
+    }
 }

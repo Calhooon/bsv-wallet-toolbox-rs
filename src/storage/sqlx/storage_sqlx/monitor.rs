@@ -13,7 +13,6 @@ use super::{
 #[async_trait]
 impl MonitorStorage for StorageSqlx {
     fn set_offer_pace(&self, pace: crate::services::cadence::OfferPace) -> Result<()> {
-        self.refuse_shared()?;
         self.set_offer_pace_impl(pace)
     }
 
@@ -22,16 +21,12 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn ask_for_proof_next(&self, txid: &str) -> Result<()> {
-        self.refuse_second().await?;
         self.ask_for_proof_next_impl(txid).await
     }
 
     async fn max_acceptable_proof_height(&self) -> Result<u32> {
         let mut conn = self.pool().acquire().await?;
-        let height = super::monitor_state::read_proof_gate_on(&mut conn).await?;
-        drop(conn);
-        self.refuse_second().await?;
-        Ok(height)
+        super::monitor_state::read_proof_gate_on(&mut conn).await
     }
 
     async fn set_max_acceptable_proof_height(&self, height: u32) -> Result<()> {
@@ -42,10 +37,7 @@ impl MonitorStorage for StorageSqlx {
 
     async fn load_header_tracker_state(&self) -> Result<Option<HeaderTrackerState>> {
         let mut conn = self.pool().acquire().await?;
-        let state = super::monitor_state::read_header_tracker_on(&mut conn).await?;
-        drop(conn);
-        self.refuse_second().await?;
-        Ok(state)
+        super::monitor_state::read_header_tracker_on(&mut conn).await
     }
 
     async fn save_header_tracker_state(&self, state: &HeaderTrackerState) -> Result<()> {
@@ -59,15 +51,12 @@ impl MonitorStorage for StorageSqlx {
         txid: &str,
         block_hash: &str,
     ) -> Result<bool> {
-        self.refuse_second().await?;
         self.set_proven_tx_block_hash_if_empty_impl(txid, block_hash)
             .await
     }
 
     async fn find_proven_txs_by_block_hash(&self, block_hash: &str) -> Result<Vec<ProvenTxAnchor>> {
-        let found = self.find_proven_txs_by_block_hash_impl(block_hash).await?;
-        self.refuse_second().await?;
-        Ok(found)
+        self.find_proven_txs_by_block_hash_impl(block_hash).await
     }
 
     async fn find_proven_txs_in_heights(
@@ -75,30 +64,23 @@ impl MonitorStorage for StorageSqlx {
         min_height: u32,
         max_height: u32,
     ) -> Result<Vec<ProvenTxAnchor>> {
-        let found = self
-            .find_proven_txs_in_heights_impl(min_height, max_height)
-            .await?;
-        self.refuse_second().await?;
-        Ok(found)
+        self.find_proven_txs_in_heights_impl(min_height, max_height)
+            .await
     }
 
     async fn demote_stale_proof(&self, txid: &str) -> Result<bool> {
-        self.refuse_second().await?;
         self.demote_stale_proof_impl(txid).await
     }
 
     async fn announce_lost_proof(&self, txid: &str) -> Result<crate::storage::BroadcastOutcome> {
-        self.refuse_second().await?;
         self.announce_lost_proof_impl(txid).await
     }
 
     async fn note_lost_proof_refusal(&self, txid: &str, verdict: &str) -> Result<()> {
-        self.refuse_second().await?;
         self.note_lost_proof_refusal_impl(txid, verdict).await
     }
 
     async fn synchronize_transaction_statuses(&self) -> Result<Vec<TxSynchronizedStatus>> {
-        self.refuse_second().await?;
         if let Err(e) = self.return_change_left_closed().await {
             tracing::warn!(error = %e, "the change an earlier version left closed was not looked at; the next pass does");
         }
@@ -114,33 +96,27 @@ impl MonitorStorage for StorageSqlx {
         &self,
         min_transaction_age: Duration,
     ) -> Result<Option<StorageProcessActionResults>> {
-        self.refuse_second().await?;
         self.send_waiting_transactions_impl(min_transaction_age)
             .await
     }
 
     async fn abort_abandoned(&self, timeout: Duration) -> Result<()> {
-        self.refuse_second().await?;
         self.abort_abandoned_impl(timeout).await
     }
 
     async fn un_fail(&self) -> Result<()> {
-        self.refuse_second().await?;
         self.un_fail_impl().await
     }
 
     async fn review_status(&self) -> Result<ReviewStatusResult> {
-        self.refuse_second().await?;
         self.review_status_impl().await
     }
 
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {
-        self.refuse_second().await?;
         self.purge_data_impl(params).await
     }
 
     async fn compact_input_beefs(&self) -> Result<u32> {
-        self.refuse_second().await?;
         self.compact_input_beefs_impl().await
     }
 
@@ -150,7 +126,6 @@ impl MonitorStorage for StorageSqlx {
         instance_id: &str,
         ttl: Duration,
     ) -> Result<bool> {
-        self.refuse_second().await?;
         let now = std::time::Instant::now();
         let mut locks = self.task_locks.write().await;
 
@@ -175,7 +150,6 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn release_task_lock(&self, task_name: &str, instance_id: &str) -> Result<()> {
-        self.refuse_second().await?;
         let mut locks = self.task_locks.write().await;
         if let Some((holder, _)) = locks.get(task_name) {
             if holder == instance_id {
@@ -190,7 +164,6 @@ impl MonitorStorage for StorageSqlx {
         proven_tx_req_id: i64,
         new_status: ProvenTxReqStatus,
     ) -> Result<()> {
-        self.refuse_second().await?;
         self.update_proven_tx_req_status_impl(proven_tx_req_id, new_status)
             .await
     }
@@ -267,7 +240,6 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn mark_transaction_rejected(&self, txid: &str, double_spend: bool) -> Result<bool> {
-        self.refuse_second().await?;
         self.mark_transaction_rejected_impl(txid, double_spend)
             .await
     }
@@ -278,7 +250,6 @@ impl MonitorStorage for StorageSqlx {
         provider: &str,
         double_spend: bool,
     ) -> Result<bool> {
-        self.refuse_second().await?;
         // A broadcaster's word is a hint (bsv-stack-lean #66; its tracker
         // charter, section 2): `rejected` is the node's rules run locally
         // and `conflicted` a mined competitor's checked proof, neither of
@@ -315,7 +286,6 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn queue_competitor_proof_asks(&self, txid: &str, competitors: &[String]) -> Result<()> {
-        self.refuse_second().await?;
         self.queue_competitors(txid, competitors).await.map(|_| ())
     }
 
@@ -326,7 +296,6 @@ impl MonitorStorage for StorageSqlx {
         block_height: u32,
         block_hash: &str,
     ) -> Result<Option<ProofIngestOutcome>> {
-        self.refuse_second().await?;
         self.ingest_push_proof_impl(txid, merkle_path, block_height, block_hash)
             .await
     }

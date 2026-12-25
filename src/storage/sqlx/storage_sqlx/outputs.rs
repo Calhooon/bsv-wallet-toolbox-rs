@@ -16,17 +16,6 @@ impl StorageSqlx {
         user_id: i64,
         args: &FindOutputsArgs,
     ) -> Result<Vec<TableOutput>> {
-        let outputs = self.outputs_of(user_id, args).await?;
-        self.refuse_second().await?;
-        Ok(outputs)
-    }
-
-    /// [`Self::find_outputs_internal`] for a caller `user_id_of` answered: it asked.
-    pub(super) async fn outputs_of(
-        &self,
-        user_id: i64,
-        args: &FindOutputsArgs,
-    ) -> Result<Vec<TableOutput>> {
         let mut sql = String::from(
             r#"
             SELECT o.output_id, o.user_id, o.transaction_id, o.basket_id, o.txid, o.vout,
@@ -108,7 +97,7 @@ impl StorageSqlx {
         if let Some(ref since) = args.base.since {
             query = query.bind(since);
         }
-        let rows = bind_all(query, page).fetch_all(self.pool()).await?;
+        let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
         let mut scripts = KeptScripts::default();
         let mut outputs = Vec::new();
@@ -138,7 +127,6 @@ impl StorageSqlx {
             .find_output_row_by_outpoint(user_id, txid, vout)
             .await?
         else {
-            self.refuse_second().await?;
             return Ok(None);
         };
         let mut output = output_from_row(&row)?;
@@ -149,7 +137,6 @@ impl StorageSqlx {
                 output.locking_script,
             )
             .await?;
-        self.refuse_second().await?;
         Ok(Some(output))
     }
 
@@ -174,7 +161,7 @@ impl StorageSqlx {
         .bind(user_id)
         .bind(txid)
         .bind(vout as i32)
-        .fetch_optional(self.pool())
+        .fetch_optional(&self.reader)
         .await?;
 
         Ok(row)

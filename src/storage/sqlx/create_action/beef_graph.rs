@@ -182,11 +182,7 @@ pub(in crate::storage::sqlx) fn describe_invalid_beef(beef: &mut Beef, roots: &[
 /// The indices of `beef.txs` the `roots` reach: each root, and the parents of
 /// every unproven transaction reached, stopping at a proven or a txid-only
 /// entry. `txids` is `beef.txs`' txids, in order.
-pub(in crate::storage::sqlx) fn needed_by_roots(
-    beef: &Beef,
-    txids: &[String],
-    roots: &[String],
-) -> HashSet<usize> {
+pub(super) fn needed_by_roots(beef: &Beef, txids: &[String], roots: &[String]) -> HashSet<usize> {
     let mut index: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::with_capacity(txids.len());
     for (i, t) in txids.iter().enumerate() {

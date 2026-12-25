@@ -12,7 +12,6 @@ use crate::services::broadcast_memory::{
 use super::super::abort_action::history_has_acceptance;
 use super::super::abort_recovery::records_a_post;
 use super::super::competitor_proof::TakeRows;
-use super::super::one_wallet::COPIED_OUT_NOTE;
 use super::super::recovery_records::{carried_whole, record_posted_on};
 use super::offers::{waiting_after_post, whose_on, Met, WaitingAct};
 use super::proof_requests::NOTE_PATH_PROVES_NOTHING;
@@ -46,9 +45,7 @@ pub(super) fn post_beef_words(results: &[crate::services::PostBeefResult]) -> se
 
 /// A request's `history` as the JSON object it is. One that is not a JSON
 /// object is kept whole under `previous`.
-pub(in crate::storage::sqlx) fn history_object(
-    history: &str,
-) -> serde_json::Map<String, serde_json::Value> {
+pub(super) fn history_object(history: &str) -> serde_json::Map<String, serde_json::Value> {
     match serde_json::from_str::<serde_json::Value>(history) {
         Ok(serde_json::Value::Object(map)) => map,
         _ if history.trim().is_empty() => serde_json::Map::new(),
@@ -61,15 +58,12 @@ pub(in crate::storage::sqlx) fn history_object(
 }
 
 /// EACH KIND OF NOTE A RULE READS, asked of one note of the request of a txid.
-/// A rule that comes to read another names it here, and in the list of what a
-/// copy says of each (`one_wallet::COPIED_OUT_NOTE`).
-const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 4] = [
+/// A rule that comes to read another names it here.
+const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 3] = [
     // A broadcaster took the payment: the guard of the abort and the retire.
     history_has_acceptance,
     // Its bytes were handed to one: the recovery of what it was built on.
     |note, _| records_a_post(note),
-    // It came out of a store of several.
-    |note, _| note["what"] == COPIED_OUT_NOTE,
     // No path proves it: the proof pass says so once.
     |note, _| note["what"] == NOTE_PATH_PROVES_NOTHING,
 ];
@@ -867,7 +861,6 @@ mod tests {
         let read = [
             took("ours"),
             json!({ "what": "doorPost" }),
-            json!({ "what": "copiedOutOfSeveral" }),
             json!({ "what": "pathProvesNothing" }),
         ];
         for note in read {

@@ -3,7 +3,7 @@ use super::{
     lock_read, lock_write, AuthId, Error, Result, Row, StorageSqlx, TableUser, Utc,
     WalletStorageReader,
 };
-use crate::storage::sqlx::one_wallet::{refusal_on, refuse_another_on};
+use crate::storage::sqlx::one_wallet::{refusal_on, refuse_another_on, the_one_on, Served};
 
 /// The `users` row as the entity.
 fn user_of(row: &sqlx::sqlite::SqliteRow) -> TableUser {
@@ -23,7 +23,7 @@ impl StorageSqlx {
 
     /// Find the store's user by identity key: `None` where it has none yet.
     /// Another identity than the one it serves is refused
-    /// (`Error::SharedStore`); a store of several answers each it holds.
+    /// (`Error::SharedStore`).
     pub async fn find_user(&self, identity_key: &str) -> Result<Option<TableUser>> {
         if !self.serves(identity_key).await? {
             return Ok(None);
@@ -36,13 +36,10 @@ impl StorageSqlx {
             "#,
         )
         .bind(identity_key)
-        .fetch_optional(self.way_out())
+        .fetch_optional(&self.reader)
         .await?;
-        match row {
-            Some(row) => Ok(Some(user_of(&row))),
-            None if self.is_shared() => Err(self.refusal().await?),
-            None => Ok(None),
-        }
+
+        Ok(row.as_ref().map(user_of))
     }
 
     /// Find the store's user by its number.
@@ -55,12 +52,12 @@ impl StorageSqlx {
             "#,
         )
         .bind(user_id)
-        .fetch_optional(self.pool())
+        .fetch_optional(&self.reader)
         .await?;
+
         let Some(user) = row.as_ref().map(user_of) else {
             return Ok(None);
         };
-        self.refuse_second().await?;
         self.serves(&user.identity_key).await?;
         Ok(Some(user))
     }
@@ -124,38 +121,24 @@ impl StorageSqlx {
 
 impl StorageSqlx {
     // WHO THE CALLER IS. A store serves one identity, whatever its rows come
-    // to say: another program may add a user to the file while it is open.
-    // Every call that names its caller is resolved here ([`Self::serves`]).
+    // to say. Every call that names its caller is resolved here.
 
-    /// Reads, as the store is opened, the user it serves.
-    pub(super) async fn serve_the_one_it_holds(&self) -> Result<()> {
-        // A file with no `users` table has not been migrated yet.
-        let made: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')",
-        )
-        .fetch_one(self.way_out())
-        .await?;
-        if made && !self.is_shared() {
-            self.served().await?;
-        }
-        Ok(())
+    /// The store is open: `read` is the user it held as it was read ahead of
+    /// that. Where none was read, it is asked now that it is open.
+    pub(super) async fn serve(&self, read: Option<Served>) -> Result<()> {
+        *lock_write(&self.served)? = read;
+        self.served().await.map(drop)
     }
 
     /// The user this store serves: the one it held when it was opened, or the
-    /// first it took since. `None` while it holds none. A store found to hold
-    /// two before it served either is one of several, refused.
-    async fn served(&self) -> Result<Option<(i64, String)>> {
+    /// first it took since. `None` while it holds none. A store that came to
+    /// hold two before it served either is refused.
+    async fn served(&self) -> Result<Option<Served>> {
         if let Some(served) = lock_read(&self.served)?.clone() {
             return Ok(Some(served));
         }
-        let mut users: Vec<(i64, String)> =
-            sqlx::query_as("SELECT user_id, identity_key FROM users LIMIT 2")
-                .fetch_all(self.pool())
-                .await?;
-        if users.len() > 1 {
-            self.refuse_second().await?;
-        }
-        let Some(user) = users.pop() else {
+        let mut conn = self.pool().acquire().await?;
+        let Some(user) = the_one_on(&mut conn).await? else {
             return Ok(None);
         };
         // The first of two readers decides for both.
@@ -163,12 +146,8 @@ impl StorageSqlx {
     }
 
     /// Whether `identity_key` is the one this store serves: `false` where it
-    /// serves none yet, `Error::SharedStore` where it serves another. A store
-    /// of several serves nobody, and answers here for the way out alone.
+    /// serves none yet, `Error::SharedStore` where it serves another.
     async fn serves(&self, identity_key: &str) -> Result<bool> {
-        if self.holds_several().await? {
-            return Ok(true);
-        }
         match self.served().await? {
             None => Ok(false),
             Some((_, served)) if served == identity_key => Ok(true),
@@ -178,7 +157,7 @@ impl StorageSqlx {
 
     /// `Error::SharedStore`, naming this store.
     async fn refusal(&self) -> Result<Error> {
-        Ok(refusal_on(&mut *self.way_out().acquire().await?).await?)
+        Ok(refusal_on(&mut *self.pool().acquire().await?).await?)
     }
 
     /// The user number `auth` carries, answered only when `auth` is the user
@@ -186,7 +165,6 @@ impl StorageSqlx {
     /// here. Another identity is `SharedStore`; no number, and one that is not
     /// that user's, are one refusal, `AuthenticationRequired`.
     pub(super) async fn user_id_of(&self, auth: &AuthId) -> Result<i64> {
-        self.refuse_second().await?;
         match (auth.user_id, self.served().await?) {
             (_, Some((_, served))) if served != auth.identity_key => Err(self.refusal().await?),
             (Some(user_id), Some((served, _))) if user_id == served => Ok(user_id),

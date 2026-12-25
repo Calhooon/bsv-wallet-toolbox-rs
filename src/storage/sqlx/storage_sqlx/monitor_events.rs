@@ -50,7 +50,7 @@ impl StorageSqlx {
             )
             .bind(event)
             .bind(limit)
-            .fetch_all(self.pool())
+            .fetch_all(&self.reader)
             .await?
         } else {
             sqlx::query(
@@ -62,7 +62,7 @@ impl StorageSqlx {
                 "#,
             )
             .bind(limit)
-            .fetch_all(self.pool())
+            .fetch_all(&self.reader)
             .await?
         };
 
@@ -76,7 +76,6 @@ impl StorageSqlx {
             })
             .collect();
 
-        self.refuse_second().await?;
         Ok(events)
     }
 

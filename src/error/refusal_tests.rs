@@ -213,7 +213,7 @@ fn shared_store() {
     assert_refusal(
         Error::SharedStore { store: "\"backup\" (22)".to_string() },
         WalletRefusalClass::InvalidOperation,
-        "Shared store: \"backup\" (22) holds another wallet, and a store holds one: give each wallet a store of its own, copied with getSyncChunk out of this one and sync_to_writer into a fresh one, and open the copy alone, not beside this one",
+        "Shared store: \"backup\" (22) holds another wallet, and a store holds one: give each wallet a store of its own. A store that holds several is not opened: with the version that wrote it, copy each wallet into a fresh store (getSyncChunk out of the one, sync_to_writer into the other), then open the copies with this version",
     );
 }
 

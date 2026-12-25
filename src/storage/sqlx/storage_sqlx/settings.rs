@@ -19,7 +19,7 @@ impl StorageSqlx {
             LIMIT 1
             "#,
         )
-        .fetch_optional(self.way_out())
+        .fetch_optional(&self.reader)
         .await?;
 
         match row {
@@ -95,8 +95,8 @@ impl StorageSqlx {
         let settings = self.read_settings().await?;
 
         if let Some(settings) = settings {
-            // A store that takes no write is opened as it is.
-            if writer_floor::heed(&self.writer).await?.is_some() {
+            // A store above this build is read as it is.
+            if writer_floor::heed(&self.writer).await? {
                 self.cache_settings(&settings)?;
                 return Ok(settings);
             }
@@ -131,8 +131,8 @@ impl StorageSqlx {
         storage_identity_key: &str,
     ) -> Result<String> {
         // Ahead of every migration, whose words for a refused write differ.
-        if let Some(refusal) = writer_floor::heed(&self.writer).await? {
-            return Err(refusal);
+        if writer_floor::heed(&self.writer).await? {
+            return Err(writer_floor::refusal());
         }
 
         // Run migrations

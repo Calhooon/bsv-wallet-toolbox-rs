@@ -1,6 +1,5 @@
-//! A store file of three wallets with history, as a version before 0.14.0
-//! made one: Alice pays Bob, Bob pays Carol, each payment one txid that two
-//! of them hold.
+//! A store file of two wallets with history, as a version before 0.14.0 made
+//! one: Alice pays Bob, one txid that both of them hold.
 #![allow(dead_code)]
 
 use std::sync::Arc;
@@ -19,7 +18,7 @@ use crate::standing::*;
 pub const SHARED: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 /// The received coins each wallet starts with.
-const COINS: usize = 6;
+const COINS: u32 = 12;
 
 pub struct Owner {
     pub root: PrivateKey,
@@ -34,17 +33,13 @@ impl Owner {
 }
 
 pub struct Several {
-    _dir: tempfile::TempDir,
+    pub dir: tempfile::TempDir,
     pub path: String,
     pub owners: Vec<Owner>,
-    /// Alice's payment to Bob, mined.
+    /// Alice's payment to Bob, mined: both hold it.
     pub mined: String,
-    /// Bob's payment to Carol, seen by the network.
-    pub seen: String,
-    /// Alice's payment that she aborted and Bob then took.
-    pub aborted: String,
-    /// A payment of Bob's that the request of `seen` carries for him alone.
-    pub beside: String,
+    /// A payment of Alice's that waits for its proof.
+    pub waits: String,
 }
 
 pub async fn wallet_of(root: &PrivateKey, store: &StorageSqlx) -> W {
@@ -116,7 +111,8 @@ async fn take(w: &W, from: &PrivateKey, tx: Vec<u8>, suffix: &str) {
     w.internalize_action(args, APP).await.unwrap();
 }
 
-async fn certify(store: &StorageSqlx, owner: &Owner) {
+/// A certificate of the owner's, not stored yet, and its field.
+pub fn certificate_of(owner: &Owner) -> (TableCertificate, TableCertificateField) {
     let now = Utc::now();
     let certificate = TableCertificate {
         certificate_id: 0,
@@ -141,10 +137,7 @@ async fn certify(store: &StorageSqlx, owner: &Owner) {
         created_at: now,
         updated_at: now,
     };
-    store
-        .insert_certificate_with_fields(&owner.auth(), certificate, vec![field])
-        .await
-        .unwrap();
+    (certificate, field)
 }
 
 /// The users of the file, all of them or one: this version serves a store
@@ -194,13 +187,8 @@ pub async fn connect(path: &str) -> SqliteConnection {
 
 impl Several {
     pub async fn new() -> Self {
-        Self::named("several.db").await
-    }
-
-    /// The store in a file of that name.
-    pub async fn named(file: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(file).to_str().unwrap().to_string();
+        let path = dir.path().join("several.db").to_str().unwrap().to_string();
         let store = StorageSqlx::open(&path).await.unwrap();
         store.migrate("several", SHARED).await.unwrap();
         close(store).await;
@@ -208,12 +196,12 @@ impl Several {
 
         let mut owners = Vec::new();
         let mut wallets = Vec::new();
-        for (at, byte) in ["11", "12", "13"].into_iter().enumerate() {
+        for (at, byte) in (0u32..).zip(["11", "12"]) {
             let root = PrivateKey::from_hex(&byte.repeat(32)).unwrap();
             let owner = Owner {
                 identity: root.public_key().to_hex(),
                 root,
-                user_id: i64::try_from(at).unwrap() + 1,
+                user_id: i64::from(at) + 1,
             };
             users.are(std::slice::from_ref(&owner)).await;
             let store = StorageSqlx::open(&path).await.unwrap();
@@ -226,94 +214,40 @@ impl Several {
             for number in 0..COINS {
                 let suffix = to_base64(format!("a coin, number {number}").as_bytes());
                 let coin = fund(&owner.root, &w, &suffix).await;
-                let height = HEIGHT + u32::try_from(COINS * at + number).unwrap();
-                mined_at(&store, &coin, height).await;
+                mined_at(&store, &coin, HEIGHT + COINS * at + number).await;
             }
-            certify(&store, &owner).await;
+            let (certificate, field) = certificate_of(&owner);
+            store
+                .insert_certificate_with_fields(&owner.auth(), certificate, vec![field])
+                .await
+                .unwrap();
             owners.push(owner);
             wallets.push(w);
         }
-        let turn = |at: usize| std::slice::from_ref(&owners[at]);
-        let [alice, bob, carol] = &owners[..] else {
+        let [alice, bob] = &owners[..] else {
             unreachable!()
         };
-        let third = to_base64(b"a third suffix");
 
-        users.are(turn(0)).await;
-        let (tx, proven) = pay_to(&wallets[0], &alice.root, &bob.root, SUFFIXES[0]).await;
-        users.are(turn(1)).await;
+        users.are(&owners[..1]).await;
+        let (tx, mined) = pay_to(&wallets[0], &alice.root, &bob.root, SUFFIXES[0]).await;
+        let waits = pay(&wallets[0], 700).await;
+        unsigned(&wallets[0], 600).await;
+        users.are(&owners[1..]).await;
         take(&wallets[1], &alice.root, tx, SUFFIXES[0]).await;
-        mined_at(wallets[1].storage(), &proven, HEIGHT + 50).await;
+        mined_at(wallets[1].storage(), &mined, HEIGHT + 50).await;
 
-        let beside = pay(&wallets[1], 700).await;
-        let (tx, waits) = pay_to(&wallets[1], &bob.root, &carol.root, SUFFIXES[0]).await;
-        users.are(turn(2)).await;
-        take(&wallets[2], &bob.root, tx, SUFFIXES[0]).await;
-        seen(wallets[2].storage(), &waits).await;
-
-        users.are(turn(0)).await;
-        let (tx, aborted) = pay_to(&wallets[0], &alice.root, &bob.root, &third).await;
-        abort(&wallets[0], &aborted).await;
-        users.are(turn(1)).await;
-        take(&wallets[1], &alice.root, tx, &third).await;
-
-        // A payment nobody here took.
-        users.are(turn(2)).await;
-        pay_to(&wallets[2], &carol.root, &alice.root, &third).await;
-
-        for (at, w) in wallets.iter().enumerate() {
-            users.are(turn(at)).await;
-            unsigned(w, 600).await;
-        }
         users.are(&owners).await;
         for w in wallets {
             close(w.storage().clone()).await;
         }
-
-        let mut file = users.0;
-        // What the payment is not built on, in its request's input BEEF.
-        let bytes: Vec<u8> = ::sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
-            .bind(&beside)
-            .fetch_one(&mut file)
-            .await
-            .unwrap();
-        let held: Vec<u8> =
-            ::sqlx::query_scalar("SELECT input_beef FROM proven_tx_reqs WHERE txid = ?")
-                .bind(&waits)
-                .fetch_one(&mut file)
-                .await
-                .unwrap();
-        let mut beef = Beef::from_binary(&held).unwrap();
-        beef.merge_raw_tx(bytes, None).unwrap();
-        ::sqlx::query("UPDATE proven_tx_reqs SET input_beef = ? WHERE txid = ?")
-            .bind(beef.to_binary().unwrap())
-            .bind(&waits)
-            .execute(&mut file)
-            .await
-            .unwrap();
-        for sql in [
-            "INSERT INTO commissions (user_id, transaction_id, satoshis, key_offset, is_redeemed, locking_script) \
-             SELECT user_id, MIN(transaction_id), 10, 'offset', 0, x'51' FROM transactions GROUP BY user_id",
-            // Every request says whose rows it is about, as 0.13's did.
-            "UPDATE proven_tx_reqs SET notify = json_object('transactionIds', \
-             json((SELECT json_group_array(transaction_id) FROM transactions t WHERE t.txid = proven_tx_reqs.txid)))",
-        ] {
-            ::sqlx::raw_sql(sql).execute(&mut file).await.unwrap();
-        }
-        file.close().await.unwrap();
+        users.0.close().await.unwrap();
         Self {
-            _dir: dir,
+            dir,
             path,
             owners,
-            mined: proven,
-            seen: waits,
-            aborted,
-            beside,
+            mined,
+            waits,
         }
-    }
-
-    pub async fn open(&self) -> StorageSqlx {
-        StorageSqlx::open(&self.path).await.unwrap()
     }
 
     /// A connection of the test's own to the file.

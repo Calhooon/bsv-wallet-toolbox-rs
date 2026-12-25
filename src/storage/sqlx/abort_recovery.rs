@@ -63,7 +63,7 @@ use super::storage_sqlx::StorageSqlx;
 use crate::Result;
 
 /// The request's history key of the abort's mark.
-pub(super) const ABORT_KEY: &str = "abort";
+const ABORT_KEY: &str = "abort";
 
 /// The history with the abort's mark: `transaction_id` failed by the
 /// host's abort, `closed` the outputs of it the abort made unspendable, or
@@ -308,8 +308,7 @@ impl StorageSqlx {
     /// basket that nothing spent, of a payment that stands, is recorded for
     /// the unfail task, which opens it when a provider answers it unspent: a
     /// recovery of that task's own reads the same here, and closed them for
-    /// it to ask. A payment copied out of a store of several may be one: its
-    /// mark stayed there.
+    /// it to ask.
     pub(crate) async fn return_change_left_closed(&self) -> Result<()> {
         const DONE: &str = "SELECT EXISTS (SELECT 1 FROM monitor_state WHERE key = ?)";
         let done = sqlx::query_scalar(DONE).bind(LEFT_CLOSED_DONE);
@@ -320,16 +319,15 @@ impl StorageSqlx {
         let mut write = self.write_tx().await?;
         let payments: Vec<String> = sqlx::query_scalar(
             "SELECT r.txid FROM proven_tx_reqs r \
-             WHERE (instr(r.history, ?) > 0 OR instr(r.history, '\"recovered\"') > 0 \
+             WHERE instr(r.history, '\"recovered\"') > 0 \
                AND CASE WHEN json_valid(r.history) \
                    THEN json_extract(r.history, '$.abort.recovered') IS NOT NULL \
-                    AND COALESCE(json_array_length(r.history, '$.abort.closed'), 0) = 0 END) \
+                    AND COALESCE(json_array_length(r.history, '$.abort.closed'), 0) = 0 END \
                AND EXISTS (SELECT 1 FROM transactions t CROSS JOIN outputs o \
                      ON o.transaction_id = t.transaction_id \
                    WHERE t.txid = r.txid AND t.status <> 'failed' AND +o.spendable = 0 \
                      AND +o.spent_by IS NULL AND +o.basket_id IS NOT NULL)",
         )
-        .bind(super::one_wallet::COPIED_OUT_NOTE)
         .fetch_all(&mut *write)
         .await?;
         for txid in &payments {
@@ -348,9 +346,8 @@ impl StorageSqlx {
 /// instance: the door's post, the wallet's own post (its stored post's
 /// words and its immediate post's hint), send-waiting's post, a refusal
 /// heard from a broadcaster, a lost proof's re-announce, a refused offer of
-/// a payment the network forgot. And the one that stands for the notes a store
-/// of several kept to itself.
-const POST_NOTES: [&str; 8] = [
+/// a payment the network forgot.
+const POST_NOTES: [&str; 7] = [
     "doorPost",
     "processActionPost",
     "immediateBroadcastHint",
@@ -358,7 +355,6 @@ const POST_NOTES: [&str; 8] = [
     "broadcasterRefusalHint",
     "lostProofAnnounce",
     super::storage_sqlx::OFFERED_AGAIN_NOTE,
-    super::one_wallet::COPIED_OUT_NOTE,
 ];
 
 /// Whether `note` is one of [`POST_NOTES`].
@@ -769,18 +765,4 @@ async fn remark_outpoint(
         .await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod copied_out_tests {
-    use super::*;
-
-    /// A payment copied out of a store of several does not read as one that
-    /// was never posted; one whose whole history reads does.
-    #[test]
-    fn a_history_left_behind_is_not_a_payment_never_posted() {
-        let copied = r#"{"notes":[{"what":"copiedOutOfSeveral"}]}"#;
-        assert_eq!(history_record(copied), PostRecord::MayHaveLeft);
-        assert_eq!(history_record("{}"), PostRecord::NeverPosted);
-    }
 }

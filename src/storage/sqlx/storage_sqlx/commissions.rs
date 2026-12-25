@@ -71,7 +71,7 @@ impl StorageSqlx {
             "#,
         )
         .bind(user_id)
-        .fetch_all(self.pool())
+        .fetch_all(&self.reader)
         .await?;
 
         let commissions = rows
@@ -89,7 +89,6 @@ impl StorageSqlx {
             })
             .collect();
 
-        self.refuse_second().await?;
         Ok(commissions)
     }
 }

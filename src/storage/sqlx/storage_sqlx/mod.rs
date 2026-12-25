@@ -137,19 +137,13 @@ pub(crate) async fn begin_immediate(
             if !super::one_wallet::several_on(&mut tx).await? {
                 return Ok(tx);
             }
-            // Another program added a second user since the store was opened.
             drop(tx);
-            Err(super::writer_floor::heed(pool)
-                .await?
-                .unwrap_or(Error::StoreBusy {
-                    reason: StoreBusyReason::MovedUnderUs,
-                }))
+            Err(super::one_wallet::end(pool).await?)
         }
-        // Only a store that takes no write has its writer set `query_only`.
-        Err(e) if is_read_only(&e) => match super::writer_floor::heed(pool).await? {
-            Some(refusal) => Err(refusal),
-            None => Err(write_tx_error(e)),
-        },
+        // Only a store above this build has its writer set `query_only`.
+        Err(e) if is_read_only(&e) && super::writer_floor::heed(pool).await? => {
+            Err(super::writer_floor::refusal())
+        }
         Err(e) => Err(write_tx_error(e)),
     }
 }
@@ -205,17 +199,17 @@ fn write_tx_error(err: sqlx::Error) -> Error {
 }
 
 /// The writer connection of `writer` (a writer pool) for a setting of the
-/// connection or a read on it, acquired at the site so that its
-/// `PoolTimedOut` is `StoreBusy` (`WriterNotAcquired`): the writer not acquired
-/// within the store's ceiling, nothing written. Only the writer's timeout is
-/// busy; a reader-pool timeout converts to the plain SQLx error. Every
-/// statement that writes goes through [`begin_immediate`].
+/// connection, a read on it or a table made where there is none, acquired at
+/// the site so that its `PoolTimedOut` is `StoreBusy` (`WriterNotAcquired`): the
+/// writer not acquired within the store's ceiling, nothing written. Only the
+/// writer's timeout is busy; a reader-pool timeout converts to the plain SQLx
+/// error. Every statement that writes a row goes through [`begin_immediate`].
 pub(crate) async fn acquire_writer(
     writer: &SqlitePool,
 ) -> Result<sqlx::pool::PoolConnection<Sqlite>> {
     let mut conn = writer.acquire().await.map_err(writer_acquire_error)?;
     if super::writer_floor::refuses(&mut conn).await? {
-        return Err(super::writer_floor::refusal_on(&mut conn).await?);
+        return Err(super::writer_floor::refusal());
     }
     Ok(conn)
 }
@@ -270,12 +264,7 @@ pub struct StorageSqlx {
     pub(super) rng: Arc<RandomSource>,
     /// The reader pool: several connections, each `PRAGMA query_only = ON`,
     /// so a write sent here fails loudly instead of racing the writer.
-    /// Asked for by [`pool`](Self::pool) and [`way_out`](Self::way_out) alone.
     reader: Pool<Sqlite>,
-    /// Set once the store is seen to hold several users (`one_wallet`).
-    several: Arc<super::one_wallet::Several>,
-    /// Whether every read of this handle is one of the way out.
-    on_the_way_out: bool,
     /// The writer pool: exactly one connection. Every write, and every
     /// write transaction (`write_tx`, `BEGIN IMMEDIATE`), runs here, so two
     /// writers in this process queue for the connection and never meet in
@@ -287,9 +276,9 @@ pub struct StorageSqlx {
     storage_identity_key: Arc<std::sync::RwLock<String>>,
     /// Storage name (set during migration).
     storage_name: Arc<std::sync::RwLock<String>>,
-    /// The one user this store serves, its number and its identity key: the
-    /// one it held when it was opened, or the first it took (`users.rs`).
-    served: Arc<std::sync::RwLock<Option<(i64, String)>>>,
+    /// The one user this store serves: the one it held when it was opened, or
+    /// the first it took (`users.rs`).
+    served: Arc<std::sync::RwLock<Option<super::one_wallet::Served>>>,
     /// Optional ChainTracker for BEEF and proof verification.
     /// When set, create_action will verify BEEF merkle roots against the chain.
     /// When NOT set, no merkle proof is ever stored as proven (P0-1).
@@ -358,8 +347,6 @@ impl Clone for StorageSqlx {
             options: Arc::clone(&self.options),
             rng: Arc::clone(&self.rng),
             reader: self.reader.clone(),
-            several: Arc::clone(&self.several),
-            on_the_way_out: self.on_the_way_out,
             writer: self.writer.clone(),
             settings: Arc::clone(&self.settings),
             storage_identity_key: Arc::clone(&self.storage_identity_key),
@@ -391,30 +378,6 @@ impl Clone for StorageSqlx {
     }
 }
 
-fn file_of_url(url: &str) -> Result<SqliteConnectOptions> {
-    SqliteConnectOptions::from_str(url).map_err(|e| Error::DatabaseError(e.to_string()))
-}
-
-/// The file `path` names, whatever the name holds, where there is one. A path
-/// was once read as part of a URL, in which `%` and `?` mean something else than
-/// themselves. Where no file has the name as it stands: what follows a `?` is
-/// read as options, and a store made under the name a `%` was read as is found;
-/// else the path is the name of a new file.
-fn file_at(path: &str) -> Result<SqliteConnectOptions> {
-    let read = file_of_url(&format!("sqlite:{path}"));
-    if !path.contains(['%', '?']) {
-        return read;
-    }
-    let as_it_stands = SqliteConnectOptions::new().filename(path);
-    if std::path::Path::new(path).exists() {
-        return Ok(as_it_stands);
-    }
-    match read {
-        Ok(read) if path.contains('?') || read.get_filename().exists() => Ok(read),
-        _ => Ok(as_it_stands),
-    }
-}
-
 impl StorageSqlx {
     pub(super) fn script_verifier(&self) -> Option<&dyn crate::SpendVerifier> {
         self.options.script_verifier.as_deref()
@@ -438,8 +401,7 @@ impl StorageSqlx {
     /// Create a SQLite storage provider with a chain and optional test-harness seed.
     /// Cloned handles share the stream; independently opened stores do not.
     pub async fn new_with_options(database_url: &str, options: StorageSqlxOptions) -> Result<Self> {
-        let file = file_of_url(database_url)?;
-        Self::connect_with_options(file, READER_POOL_SIZE, None, options).await
+        Self::connect_with_options(database_url, READER_POOL_SIZE, None, options).await
     }
 
     /// The store over `database_url` with a reader pool of `reader_size`
@@ -453,7 +415,7 @@ impl StorageSqlx {
         reader_acquire_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
         Self::connect_with_options(
-            file_of_url(database_url)?,
+            database_url,
             reader_size,
             reader_acquire_timeout,
             StorageSqlxOptions::default(),
@@ -462,12 +424,13 @@ impl StorageSqlx {
     }
 
     async fn connect_with_options(
-        file: SqliteConnectOptions,
+        database_url: &str,
         reader_size: u32,
         reader_acquire_timeout: Option<std::time::Duration>,
         storage_options: StorageSqlxOptions,
     ) -> Result<Self> {
-        let options = file
+        let options = SqliteConnectOptions::from_str(database_url)
+            .map_err(|e| Error::DatabaseError(e.to_string()))?
             .pragma("foreign_keys", "ON")
             .pragma("journal_mode", "WAL")
             .pragma("busy_timeout", STORE_BUSY_CEILING_MS.to_string())
@@ -483,8 +446,8 @@ impl StorageSqlx {
             .acquire_timeout(std::time::Duration::from_millis(STORE_BUSY_CEILING_MS));
         let changes = Arc::<std::sync::Mutex<withheld::Changes>>::default();
         let told = Arc::clone(&changes);
-        let several = Arc::new(super::one_wallet::Several::new(options.clone()));
-        let seen = Arc::clone(&several);
+        let readers = super::one_wallet::Readers::default();
+        let ends = readers.clone();
         #[cfg(test)]
         let writer_acquires = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
@@ -493,10 +456,11 @@ impl StorageSqlx {
             writer
                 .after_connect(move |conn, _| {
                     fresh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let (changes, several) = (Arc::clone(&told), Arc::clone(&seen));
+                    let (changes, readers) = (Arc::clone(&told), ends.clone());
                     Box::pin(async move {
                         withheld::tell_changes(conn, changes).await?;
-                        super::writer_floor::connected_on(conn, &several).await
+                        super::writer_floor::heed_on(conn).await?;
+                        readers.end_if_several_on(conn).await
                     })
                 })
                 .before_acquire(move |_, _| {
@@ -504,26 +468,29 @@ impl StorageSqlx {
                     Box::pin(async { Ok(true) })
                 })
         };
-        // Each writer connection reads the store's floor and its users as it
-        // opens, and tells of the rows it writes (`withheld`).
+        // Each writer connection reads the store's floor as it opens, and one
+        // opened again its users (`one_wallet::end`); it tells of the rows it
+        // writes (`withheld`).
         #[cfg(not(test))]
         let writer = writer.after_connect(move |conn, _| {
-            let (changes, several) = (Arc::clone(&told), Arc::clone(&seen));
+            let (changes, readers) = (Arc::clone(&told), ends.clone());
             Box::pin(async move {
                 withheld::tell_changes(conn, changes).await?;
-                super::writer_floor::connected_on(conn, &several).await
+                super::writer_floor::heed_on(conn).await?;
+                readers.end_if_several_on(conn).await
             })
         });
         let writer = writer.connect_with(options.clone()).await?;
-        // No ping ahead of a read: the other end is a thread of this process,
-        // and the round trip cost what asking for a second user does.
-        let mut reader = SqlitePoolOptions::new()
-            .max_connections(reader_size)
-            .test_before_acquire(false);
+        let mut reader = SqlitePoolOptions::new().max_connections(reader_size);
         if let Some(timeout) = reader_acquire_timeout {
             reader = reader.acquire_timeout(timeout);
         }
+        let ended = Arc::clone(&readers.ended);
         let reader = reader
+            .before_acquire(move |_, _| {
+                let open = !ended.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { Ok(open) })
+            })
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
                     sqlx::query("PRAGMA query_only = ON")
@@ -534,18 +501,16 @@ impl StorageSqlx {
             })
             .connect_with(options)
             .await?;
-        let broadcast_memory = Arc::new(super::broadcast_seen::SqlxBroadcastMemory::of_store(
+        readers.are(reader.clone());
+        let broadcast_memory = Arc::new(super::broadcast_seen::SqlxBroadcastMemory::with_pools(
             reader.clone(),
             writer.clone(),
-            Arc::clone(&several),
         ));
 
         let store = Self {
             rng: Arc::new(RandomSource::new(storage_options.rng_seed)),
             options: Arc::new(storage_options),
             reader,
-            several,
-            on_the_way_out: false,
             writer,
             settings: Default::default(),
             storage_identity_key: Default::default(),
@@ -574,7 +539,7 @@ impl StorageSqlx {
             #[cfg(test)]
             writer_acquires,
         };
-        store.serve_the_one_it_holds().await?;
+        store.serve(None).await?;
         Ok(store)
     }
 
@@ -630,74 +595,21 @@ impl StorageSqlx {
     /// Open a file-based SQLite database with the default Main chain.
     ///
     /// Creates the database file if it doesn't exist.
-    /// `path` is the file's name as it stands; where no file has it, what
-    /// follows a `?` is read as options (`wallet.db?mode=ro`).
     pub async fn open(path: &str) -> Result<Self> {
         Self::open_with_options(path, StorageSqlxOptions::default()).await
     }
 
     /// Open a file-based SQLite database with a chain and optional test-harness seed.
     pub async fn open_with_options(path: &str, options: StorageSqlxOptions) -> Result<Self> {
-        let file = file_at(path)?;
-        Self::connect_with_options(file, READER_POOL_SIZE, None, options).await
+        let url = format!("sqlite:{}", path);
+        Self::new_with_options(&url, options).await
     }
 
     /// The reader pool. Every connection is `PRAGMA query_only = ON`: a
     /// write sent here fails (`attempt to write a readonly database`). Writes
     /// go to [`writer`](Self::writer) or [`write_tx`](Self::write_tx).
     pub fn pool(&self) -> &SqlitePool {
-        match self.several.refused() {
-            Some(refused) if !self.on_the_way_out => refused,
-            _ => &self.reader,
-        }
-    }
-
-    /// The reader of what a store of several users still answers: every read
-    /// of the way out names it, and no other read does.
-    pub(super) fn way_out(&self) -> &SqlitePool {
         &self.reader
-    }
-
-    /// Whether the store has been seen to hold several users.
-    pub(super) fn is_shared(&self) -> bool {
-        self.several.refused().is_some()
-    }
-
-    /// Whether the store holds several users now, read of the file. One that
-    /// is found to is a store of several from then, for every handle.
-    pub(super) async fn holds_several(&self) -> Result<bool> {
-        match self.several.ask(self.way_out()).await {
-            Ok(()) => Ok(false),
-            Err(Error::SharedStore { .. }) => Ok(true),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// `Error::SharedStore` where the store holds several users now, read of
-    /// the file. EVERY DOOR AND EVERY PASS ASKS: one that writes, in its write
-    /// (`begin_immediate`); one that names its caller, in `user_id_of`; a pass,
-    /// as it begins; and a read that names no caller, AFTER it has read and
-    /// before it answers, so that no row of a user added meanwhile is in the
-    /// answer. No version takes a user away.
-    pub(super) async fn refuse_second(&self) -> Result<()> {
-        match self.on_the_way_out {
-            true => Ok(()),
-            false => self.several.ask(self.way_out()).await,
-        }
-    }
-
-    /// The refusal of a store seen to hold several users, for the one call
-    /// that cannot ask the file (`set_offer_pace`, not async).
-    pub(super) fn refuse_shared(&self) -> Result<()> {
-        self.several.refusal().map_or(Ok(()), Err)
-    }
-
-    /// A handle whose every read is one of the way out: for `get_sync_chunk`.
-    pub(super) fn on_the_way_out(&self) -> Self {
-        Self {
-            on_the_way_out: true,
-            ..self.clone()
-        }
     }
 
     /// Tests only: the next process step (`process_action`, or the one inside
@@ -928,7 +840,6 @@ impl StorageSqlx {
             .fetch_one(self.pool())
             .await?;
 
-        self.refuse_second().await?;
         Ok(AdminStatsResult {
             users: users.0 as u32,
             transactions: transactions.0 as u32,

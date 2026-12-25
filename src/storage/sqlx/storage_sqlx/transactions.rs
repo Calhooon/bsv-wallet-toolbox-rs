@@ -29,13 +29,6 @@ impl StorageSqlx {
     /// of empty bytes (a sync writes a request that came without its bytes
     /// so) holds none.
     pub async fn get_proven_or_raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>> {
-        let raw_tx = self.proven_or_raw_tx(txid).await?;
-        self.refuse_second().await?;
-        Ok(raw_tx)
-    }
-
-    /// [`Self::get_proven_or_raw_tx`] inside a call that has asked.
-    async fn proven_or_raw_tx(&self, txid: &str) -> Result<Option<Vec<u8>>> {
         let proven: Option<(Vec<u8>,)> =
             sqlx::query_as("SELECT raw_tx FROM proven_txs WHERE txid = ? AND length(raw_tx) > 0")
                 .bind(txid)
@@ -120,7 +113,7 @@ impl StorageSqlx {
                 query = query.bind(label);
             }
 
-            let rows = query.fetch_all(self.pool()).await?;
+            let rows = query.fetch_all(&self.reader).await?;
             label_ids = rows
                 .iter()
                 .map(|r| r.get::<i64, _>("tx_label_id"))
@@ -145,16 +138,11 @@ impl StorageSqlx {
 
         // Build the main query
         let (transactions, total_count): (Vec<_>, u32) = if label_ids.is_empty() {
-            // No label filtering: the page, and with it the count, one read.
+            // No label filtering - simple query
             let status_placeholders: Vec<&str> = valid_statuses.iter().map(|_| "?").collect();
-            let count_sql = format!(
-                "SELECT COUNT(*) FROM transactions WHERE user_id = ? AND status IN ({})",
-                status_placeholders.join(",")
-            );
             let sql = format!(
                 r#"
-                SELECT transaction_id, txid, satoshis, status, is_outgoing, description, version, lock_time,
-                       ({count_sql}) AS total
+                SELECT transaction_id, txid, satoshis, status, is_outgoing, description, version, lock_time
                 FROM transactions
                 WHERE user_id = ? AND status IN ({})
                 ORDER BY transaction_id ASC
@@ -163,28 +151,28 @@ impl StorageSqlx {
                 status_placeholders.join(",")
             );
 
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-            for _ in 0..2 {
-                query = query.bind(user_id);
-                for status in &valid_statuses {
-                    query = query.bind(*status);
-                }
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
+            for status in &valid_statuses {
+                query = query.bind(*status);
             }
             query = query.bind(i64::from(limit)).bind(i64::from(offset));
 
-            let rows = query.fetch_all(self.pool()).await?;
-            let total: i64 = match rows.first() {
-                Some(row) => row.get("total"),
-                // A page past the last action carries no count.
-                None => {
-                    let mut count_query =
-                        sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql)).bind(user_id);
-                    for status in &valid_statuses {
-                        count_query = count_query.bind(*status);
-                    }
-                    count_query.fetch_one(self.pool()).await?
-                }
-            };
+            let rows = query.fetch_all(&self.reader).await?;
+
+            // Get total count
+            let count_sql = format!(
+                r#"
+                SELECT COUNT(*) as total FROM transactions
+                WHERE user_id = ? AND status IN ({})
+                "#,
+                status_placeholders.join(",")
+            );
+            let mut count_query = sqlx::query(sqlx::AssertSqlSafe(count_sql)).bind(user_id);
+            for status in &valid_statuses {
+                count_query = count_query.bind(*status);
+            }
+            let count_row = count_query.fetch_one(&self.reader).await?;
+            let total: i64 = count_row.get("total");
 
             (rows, total as u32)
         } else {
@@ -227,7 +215,7 @@ impl StorageSqlx {
                 .bind(i64::from(limit))
                 .bind(i64::from(offset));
 
-            let rows = query.fetch_all(self.pool()).await?;
+            let rows = query.fetch_all(&self.reader).await?;
 
             // Get total count
             let count_sql = format!(
@@ -248,7 +236,7 @@ impl StorageSqlx {
             let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), label_ids)
                 .bind(user_id)
                 .bind(required_count as i32);
-            let count_row = count_query.fetch_one(self.pool()).await?;
+            let count_row = count_query.fetch_one(&self.reader).await?;
             let total: i64 = count_row.get("total");
 
             (rows, total as u32)
@@ -315,7 +303,7 @@ impl StorageSqlx {
                 "#;
                 let label_rows = sqlx::query(labels_sql)
                     .bind(transaction_id)
-                    .fetch_all(self.pool())
+                    .fetch_all(&self.reader)
                     .await?;
                 let labels: Vec<String> = label_rows.iter().map(|r| r.get("label")).collect();
                 action.labels = Some(labels);
@@ -333,7 +321,7 @@ impl StorageSqlx {
                 "#;
                 let output_rows = sqlx::query(outputs_sql)
                     .bind(transaction_id)
-                    .fetch_all(self.pool())
+                    .fetch_all(&self.reader)
                     .await?;
 
                 let mut wallet_outputs: Vec<WalletActionOutput> = Vec::new();
@@ -360,7 +348,7 @@ impl StorageSqlx {
                     "#;
                     let tag_rows = sqlx::query(tags_sql)
                         .bind(output_id)
-                        .fetch_all(self.pool())
+                        .fetch_all(&self.reader)
                         .await?;
                     let tags: Vec<String> = tag_rows.iter().map(|r| r.get("tag")).collect();
 
@@ -393,7 +381,7 @@ impl StorageSqlx {
                 "#;
                 let input_rows = sqlx::query(inputs_sql)
                     .bind(transaction_id)
-                    .fetch_all(self.pool())
+                    .fetch_all(&self.reader)
                     .await?;
 
                 let mut wallet_inputs: Vec<WalletActionInput> = Vec::new();
@@ -403,7 +391,7 @@ impl StorageSqlx {
                 // sequence and unlocking script come from it.
                 let raw_tx = match txid_str.as_deref() {
                     Some(txid_hex) if !input_rows.is_empty() => {
-                        self.proven_or_raw_tx(txid_hex).await?
+                        self.get_proven_or_raw_tx(txid_hex).await?
                     }
                     _ => None,
                 };

@@ -248,16 +248,17 @@ pub enum Error {
     SyncConflict(String),
 
     /// A store holds one wallet. The wallet asked for is another than the one
-    /// it holds; or it holds several, as versions before 0.14 let it, and every
-    /// call is refused but what copies a wallet out: its settings, finding a
-    /// user it holds, `get_sync_chunk`. Nothing is written. The way out of a
-    /// store of several: each wallet copied into a store of its own,
-    /// `getSyncChunk` out of the one and `sync_to_writer` into the other. A
+    /// it holds; or it holds several, as versions before 0.14 let it, and is
+    /// not opened, nothing of its file changed; or another program added one
+    /// to it while it was open. Nothing is written. A host whose store holds
+    /// several copies each wallet into a store of its own with the version
+    /// that wrote it, `getSyncChunk` out of the one and `sync_to_writer` into
+    /// the other, then opens the copies with this version. A
     /// `StorageClient` answers it for a server whose refusal holds this text,
     /// in a JSON-RPC error, a chunk's result or an HTTP error. The Display
     /// begins exactly `Shared store: `; at the boundary it is
     /// `WalletRefusalClass::InvalidOperation`.
-    #[error("{SHARED_STORE}{store}{SHARED_STORE_WAY_OUT}")]
+    #[error("{SHARED_STORE}{store}{ONE_WALLET_A_STORE}")]
     SharedStore {
         /// The store refused, its name and its storage identity key.
         store: String,
@@ -298,9 +299,10 @@ pub enum Error {
 
 /// The words of [`Error::SharedStore`] about the store it names.
 const SHARED_STORE: &str = "Shared store: ";
-const SHARED_STORE_WAY_OUT: &str = " holds another wallet, and a store holds one: \
-     give each wallet a store of its own, copied with getSyncChunk out of this one and \
-     sync_to_writer into a fresh one, and open the copy alone, not beside this one";
+const ONE_WALLET_A_STORE: &str = " holds another wallet, and a store holds one: \
+     give each wallet a store of its own. A store that holds several is not opened: with the \
+     version that wrote it, copy each wallet into a fresh store (getSyncChunk out of the one, \
+     sync_to_writer into the other), then open the copies with this version";
 
 impl Error {
     /// The refusal of a shared store read back from a text that holds it,
@@ -308,7 +310,7 @@ impl Error {
     #[cfg(any(feature = "sqlite", feature = "remote"))]
     pub(crate) fn shared_store_from(text: &str) -> Option<Self> {
         let (_, refusal) = text.split_once(SHARED_STORE)?;
-        let (store, _) = refusal.split_once(SHARED_STORE_WAY_OUT)?;
+        let (store, _) = refusal.split_once(ONE_WALLET_A_STORE)?;
         Some(Error::SharedStore {
             store: store.to_string(),
         })
