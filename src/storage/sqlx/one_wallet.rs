@@ -8,8 +8,8 @@
 //! took since (`storage_sqlx/users.rs`, the one place a caller is resolved):
 //! another is refused at every door.
 //!
-//! A FILE THAT HOLDS SEVERAL, as an earlier version made it, is not served:
-//! its opening is refused.
+//! A FILE THAT HOLDS SEVERAL, as an earlier version made it, is not opened
+//! ([`read_ahead`]): it is read, and nothing of it is changed.
 //!
 //! WHERE ANOTHER PROGRAM ADDS ONE to the file of an open store, which this
 //! crate's rule forbids, the store's next write ends it. Every write reads the
@@ -19,11 +19,12 @@
 //! until that write, one over a table that names no user may answer a row the
 //! other program wrote.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{ConnectOptions, Connection, SqliteConnection, SqlitePool};
 
 use super::storage_sqlx::writer_acquire_error;
 use crate::error::{Error, Result};
@@ -96,6 +97,47 @@ pub(super) async fn refusal_on(
     Ok(Error::SharedStore {
         store: format!("{name:?} ({key})"),
     })
+}
+
+/// The one user of the file that `options` name, read AHEAD OF ITS OPENING,
+/// which writes to it (the journal's mode, the tables a later version added):
+/// a file that holds several is refused here with not a byte of it changed.
+/// `None` where there is no such file, it has no user yet, or it cannot be read
+/// so: the opening answers for it, and asks again.
+///
+/// The connection is one that cannot write. It is told that nothing moves
+/// (`immutable`), or SQLite would leave a journal and its index beside the file;
+/// but not where a journal with writes in it stands there, which it must read.
+pub(super) async fn read_ahead(options: &SqliteConnectOptions) -> Result<Option<Served>> {
+    let file = options.get_filename();
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let journal = ["-wal", "-journal"]
+        .iter()
+        .any(|end| std::fs::metadata(beside(file, end)).is_ok_and(|journal| journal.len() > 0));
+    let read = options
+        .clone()
+        .create_if_missing(false)
+        .read_only(true)
+        .immutable(!journal);
+    let Ok(mut conn) = read.connect().await else {
+        return Ok(None);
+    };
+    let one = the_one_on(&mut conn).await;
+    // Closed before the opening goes on; it wrote nothing that could fail.
+    let _ = conn.close().await;
+    match one {
+        Err(refusal @ Error::SharedStore { .. }) => Err(refusal),
+        one => Ok(one.unwrap_or_default()),
+    }
+}
+
+/// The file SQLite keeps beside `file` under its name and `suffix`.
+fn beside(file: &Path, suffix: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
 /// The readers of an open store, as its writer holds them: every read of every

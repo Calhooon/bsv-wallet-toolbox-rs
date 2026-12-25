@@ -430,7 +430,11 @@ impl StorageSqlx {
         storage_options: StorageSqlxOptions,
     ) -> Result<Self> {
         let options = SqliteConnectOptions::from_str(database_url)
-            .map_err(|e| Error::DatabaseError(e.to_string()))?
+            .map_err(|e| Error::DatabaseError(e.to_string()))?;
+        // A file that holds several users is refused ahead of the first
+        // statement that could write to it.
+        let served = super::one_wallet::read_ahead(&options).await?;
+        let options = options
             .pragma("foreign_keys", "ON")
             .pragma("journal_mode", "WAL")
             .pragma("busy_timeout", STORE_BUSY_CEILING_MS.to_string())
@@ -539,7 +543,7 @@ impl StorageSqlx {
             #[cfg(test)]
             writer_acquires,
         };
-        store.serve(None).await?;
+        store.serve(served).await?;
         Ok(store)
     }
 

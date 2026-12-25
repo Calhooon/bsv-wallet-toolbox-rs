@@ -18,6 +18,8 @@ mod standing;
 
 mod sync_support;
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -399,6 +401,98 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.record_broadcast_status(txid, "a", "seen"),
     );
     answered
+}
+
+/// Every file of a folder, by name: its bytes and when it was written.
+fn files(folder: &Path) -> BTreeMap<String, (Vec<u8>, std::time::SystemTime)> {
+    let entries = std::fs::read_dir(folder).unwrap().map(Result::unwrap);
+    entries
+        .map(|entry| {
+            let written = entry.metadata().unwrap().modified().unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (name, (std::fs::read(entry.path()).unwrap(), written))
+        })
+        .collect()
+}
+
+/// Every way to open the file at `path` is the refusal.
+async fn refused_by_every_opening(path: &str, case: &str) {
+    let options = bsv_wallet_toolbox_rs::storage::sqlx::StorageSqlxOptions::default;
+    let url = format!("sqlite:{path}");
+    let read_only = format!("{url}?mode=ro");
+    let openings = [
+        StorageSqlx::open(path).await,
+        StorageSqlx::open_with_options(path, options()).await,
+        StorageSqlx::new(&url).await,
+        StorageSqlx::new_with_options(&url, options()).await,
+        StorageSqlx::new(&read_only).await,
+        StorageSqlx::new(&format!("{url}?mode=rwc")).await,
+    ];
+    for (at, opening) in openings.into_iter().enumerate() {
+        assert!(refused(opening.map(drop), SHARED), "{case}, opening {at}");
+    }
+}
+
+/// A FILE THAT HOLDS SEVERAL IS NOT OPENED, by any constructor: the refusal
+/// says what to do, and not one byte changes, no file is left beside it. The
+/// same for a file as 0.13.10 left it, one kept with a rollback journal, and
+/// one no table of which names a store. With one user again it opens.
+#[tokio::test]
+async fn a_file_that_holds_several_is_not_opened_and_not_changed() {
+    let f = Several::new().await;
+    let older = "DROP TABLE tx_inputs; DROP TABLE spenders; DROP TABLE action_relations; \
+        DROP TABLE output_marks; DROP TABLE action_records; DROP TABLE writer_floor; \
+        DROP TABLE broadcast_seen; DROP TABLE broadcast_prefs; DROP TABLE locked_input_checks; \
+        DROP INDEX idx_transactions_updated_at";
+    for (case, sql) in [
+        ("as this version left it", "SELECT 1"),
+        ("as an older one did", older),
+        ("a rollback journal", "PRAGMA journal_mode = DELETE"),
+    ] {
+        let mut file = f.file().await;
+        ::sqlx::raw_sql(sql).execute(&mut file).await.unwrap();
+        ::sqlx::Connection::close(file).await.unwrap();
+        let before = files(f.dir.path());
+        assert_eq!(before.len(), 1, "{case}");
+        refused_by_every_opening(&f.path, case).await;
+        assert!(files(f.dir.path()) == before, "{case}: a file changed");
+    }
+    let mut users = Users::of(&f.path).await;
+    users.are(&f.owners[..1]).await;
+    let store = StorageSqlx::open(&f.path).await.unwrap();
+    store.make_available().await.unwrap();
+    let auth = f.owners[0].auth();
+    assert!(store.find_outputs(&auth, Default::default()).await.is_ok());
+}
+
+/// The second user may be in the journal alone: one a program that stopped
+/// left behind, or one that has the file open. It counts, and neither the
+/// file nor its journal changes.
+#[tokio::test]
+async fn a_second_user_in_the_journal_counts() {
+    let f = Several::new().await;
+    let mut users = Users::of(&f.path).await;
+    users.are(&f.owners[..1]).await;
+    ::sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&mut users.0)
+        .await
+        .unwrap();
+    users.are(&f.owners).await;
+    let left = tempfile::tempdir().unwrap();
+    let path = left.path().join("several.db");
+    let journal = left.path().join("several.db-wal");
+    std::fs::copy(&f.path, &path).unwrap();
+    std::fs::copy(format!("{}-wal", f.path), &journal).unwrap();
+    for (case, folder) in [("open elsewhere", f.dir.path()), ("left", left.path())] {
+        let path = folder.join("several.db");
+        let mut before = files(folder);
+        refused_by_every_opening(path.to_str().unwrap(), case).await;
+        let mut after = files(folder);
+        // SQLite's index of the journal, which holds nothing of the store.
+        before.remove("several.db-shm");
+        after.remove("several.db-shm");
+        assert!(after == before, "{case}: a file changed");
+    }
 }
 
 /// The calls that write nothing where there is nothing to write, or answer
