@@ -755,6 +755,17 @@ impl StorageSqlx {
         &self.writer
     }
 
+    /// Closes the store: the writer's one connection, then the readers, each
+    /// waited for until it is closed. Every handle of this store (its clones)
+    /// is closed with it, and a call after it answers an error. A host that
+    /// opens a file to look and opens it again to serve closes it in between:
+    /// one store per file per process. Call it with no call of this store in
+    /// flight: it waits for a connection in use to come back.
+    pub async fn close(&self) {
+        self.writer.close().await;
+        self.reader.close().await;
+    }
+
     /// Open a write transaction on the writer with `BEGIN IMMEDIATE`: the
     /// write lock is taken before the first read, so a contender (another
     /// process on the same file) waits `busy_timeout` instead of failing
