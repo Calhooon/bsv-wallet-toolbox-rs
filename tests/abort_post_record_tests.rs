@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::transaction::ChainTracker;
+use bsv_rs::transaction::{ChainTracker, ChainTrackerError};
 use bsv_rs::wallet::{
     AbortActionArgs, CreateActionArgs, CreateActionOptions, CreateActionOutput, SignActionArgs,
     WalletInterface,
@@ -444,31 +444,22 @@ impl Scene {
     }
 
     /// A `noSend` payment built on the change of `parent`, itself `noSend`.
-    /// (The offering call builds only on a payment a broadcaster took: the
-    /// parent's row reads `unproven` while the child is made.)
     async fn kept_child_of(&self, parent: &str) -> String {
-        let (id, vout): (i64, u32) = sqlx::query_as(
-            "SELECT output_id, vout FROM outputs WHERE txid = ? AND change = 1 LIMIT 1",
-        )
-        .bind(parent)
-        .fetch_one(self.store.pool())
-        .await
-        .unwrap();
-        let mut args = pay(KEPT, &[]);
-        let change = bsv_rs::wallet::Outpoint::from_string(&format!("{parent}.{vout}")).unwrap();
-        args.options.as_mut().unwrap().no_send_change = Some(vec![change]);
-        let word = |word: &'static str| {
-            sqlx::query("UPDATE transactions SET status = ? WHERE txid = ?")
-                .bind(word)
-                .bind(parent)
-                .execute(self.store.writer())
-        };
-        word("unproven").await.unwrap();
-        self.wallet
+        self.child_of(parent, KEPT, "nosend").await
+    }
+
+    /// A payment asked as `ask`, built on the change of `parent`, whose row
+    /// reads `word` once the child is made. (The offering call builds only
+    /// on a payment a broadcaster took: the parent's row reads `unproven`
+    /// while the child is made.)
+    async fn child_of(&self, parent: &str, ask: Ask, word: &'static str) -> String {
+        let (args, id) = self.spending_change_of(parent, ask).await;
+        self.reads(parent, "unproven").await;
+        let _ = self
+            .wallet
             .create_action_offering(args, Some(ORIGIN), &[id], &[id])
-            .await
-            .unwrap();
-        word("nosend").await.unwrap();
+            .await;
+        self.reads(parent, word).await;
         let child = self.newest().await;
         assert_ne!(child, parent);
         let spends: bool = sqlx::query_scalar(
@@ -482,6 +473,45 @@ impl Scene {
         .unwrap();
         assert!(spends, "the child spends its parent's change");
         child
+    }
+
+    /// The arguments of a payment asked as `ask` that spends the change of
+    /// `parent`, and that change's id.
+    async fn spending_change_of(&self, parent: &str, ask: Ask) -> (CreateActionArgs, i64) {
+        let (id, vout): (i64, u32) = sqlx::query_as(
+            "SELECT output_id, vout FROM outputs WHERE txid = ? AND change = 1 LIMIT 1",
+        )
+        .bind(parent)
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        let mut args = pay(ask, &[]);
+        if ask.no_send {
+            let change =
+                bsv_rs::wallet::Outpoint::from_string(&format!("{parent}.{vout}")).unwrap();
+            args.options.as_mut().unwrap().no_send_change = Some(vec![change]);
+        }
+        (args, id)
+    }
+
+    /// The row of `txid` reads `word`.
+    async fn reads(&self, txid: &str, word: &str) {
+        sqlx::query("UPDATE transactions SET status = ? WHERE txid = ?")
+            .bind(word)
+            .bind(txid)
+            .execute(self.store.writer())
+            .await
+            .unwrap();
+    }
+
+    /// What the row of `txid` reads.
+    async fn status(&self, txid: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ? OR reference = ?")
+            .bind(txid)
+            .bind(txid)
+            .fetch_one(self.store.pool())
+            .await
+            .unwrap()
     }
 
     /// The coins `txid` spends.
@@ -1407,4 +1437,340 @@ async fn an_abort_ahead_of_the_words_write_is_refused() {
             "{second:?}: the words written"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 4: an abort and a post of one payment exclude each other. The start
+// of a post reads, in its own write, the standing of what its bundle carries
+// whole, and the post's guard covers all of that before the write commits.
+// ---------------------------------------------------------------------------
+
+/// What lands in the middle of a path.
+type Landing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// The store's header source: every root checks. The first question asked
+/// of it once something is armed runs that first: a path asks it between
+/// the read of its request and the write of its post's start.
+struct Lands {
+    inner: MockWalletServices,
+    armed: tokio::sync::Mutex<Option<Landing>>,
+    landed: AtomicUsize,
+}
+
+impl Lands {
+    async fn land(&self) {
+        let armed = self.armed.lock().await.take();
+        if let Some(landing) = armed {
+            landing.await;
+            self.landed.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl ChainTracker for Lands {
+    async fn is_valid_root_for_height(
+        &self,
+        _root: &str,
+        _height: u32,
+    ) -> std::result::Result<bool, ChainTrackerError> {
+        self.land().await;
+        Ok(true)
+    }
+
+    async fn current_height(&self) -> std::result::Result<u32, ChainTrackerError> {
+        self.land().await;
+        let tracker = self.inner.get_chain_tracker().await.unwrap();
+        tracker.current_height().await
+    }
+}
+
+/// A scene whose store asks [`Lands`] for its headers.
+async fn landing_scene() -> (Arc<Scene>, Arc<Lands>) {
+    let s = Arc::new(scene().await);
+    let lands = Arc::new(Lands {
+        inner: MockWalletServices::builder().build(),
+        armed: tokio::sync::Mutex::new(None),
+        landed: AtomicUsize::new(0),
+    });
+    s.store.set_chain_tracker(lands.clone()).await;
+    (s, lands)
+}
+
+/// `landing` runs at the next header question. The store's proofs read as
+/// not checked yet, so the next bundle built over them asks one.
+async fn arm(s: &Scene, lands: &Lands, landing: Landing) {
+    sqlx::query("DELETE FROM proof_root_checks")
+        .execute(s.store.writer())
+        .await
+        .unwrap();
+    *lands.armed.lock().await = Some(landing);
+}
+
+/// The abort of `of` (a txid or a reference) at the store, as a landing,
+/// and where its answer is kept. `retired`: the abort is whole. Otherwise
+/// it has COMMITTED and its descendants are not retired yet: the abort
+/// retires them after its commit, in writes of their own, which here find
+/// the store busy (the writer is taken as the abort's write lets it go).
+fn abort_lands(
+    s: &Arc<Scene>,
+    of: &str,
+    retired: bool,
+) -> (Landing, Arc<Mutex<Option<&'static str>>>) {
+    let answer = Arc::new(Mutex::new(None));
+    let (s, of, kept) = (s.clone(), of.to_string(), answer.clone());
+    let landing = async move {
+        let abort = |s: Arc<Scene>, of: String| async move { s.abort_holding(&of, &[]).await.0 };
+        let said = if retired {
+            abort(s, of).await
+        } else {
+            let held = s.store.writer().acquire().await.unwrap();
+            let call = tokio::spawn(abort(s.clone(), of));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let writer = s.store.writer().clone();
+            let holder = tokio::spawn(async move {
+                let conn = writer.acquire().await.unwrap();
+                let _ = released.await;
+                drop(conn);
+            });
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(held);
+            let said = call.await.unwrap();
+            let _ = release.send(());
+            holder.await.unwrap();
+            said
+        };
+        *kept.lock().unwrap() = Some(said);
+    };
+    (Box::pin(landing), answer)
+}
+
+/// The path of `door` over `txid` runs to its end.
+async fn runs(s: &Arc<Scene>, door: Door, txid: &str) {
+    let path = start(s, door, Some(txid.to_string()));
+    let ended = tokio::time::timeout(Duration::from_secs(60), path).await;
+    ended.expect("the path ends").unwrap();
+}
+
+/// (a) THE PATH HAS READ ITS REQUEST, AN ABORT OF THAT PAYMENT COMMITS, THE
+/// PATH GOES ON: nothing is posted and the payment stays aborted. Each path
+/// that posts a payment an abort can end: `signAction`, a stored `sendWith`,
+/// the send-waiting pass, the lost-proof announce. (`createAction` makes
+/// its payment in the write of its start; a forgotten payment and a
+/// received one are refused their abort by what they are: their rows are
+/// under (b).)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_that_commits_after_a_path_read_its_request_ends_the_post() {
+    let mut wrong = Vec::new();
+    for door in [Door::Sign, Door::SendWith, Door::Pass, Door::Announce] {
+        let (s, lands) = landing_scene().await;
+        s.answers(TAKEN);
+        let made = match door {
+            Door::Sign => {
+                let ask = Ask {
+                    deferred: true,
+                    ..NOW
+                };
+                let made = s.wallet.create_action(pay(ask, &[]), Some(ORIGIN)).await;
+                bsv_rs::primitives::to_base64(
+                    &made.unwrap().signable_transaction.unwrap().reference,
+                )
+            }
+            Door::SendWith => s.create(KEPT, &[]).await,
+            _ => s.create(QUEUED, &[]).await,
+        };
+        s.aged(61).await;
+        let before = s.calls.load(SeqCst);
+        let (landing, answer) = abort_lands(&s, &made, true);
+        if door == Door::Sign {
+            // `signAction` asks no header of the store between its read of
+            // the action and its write: the abort waits for the writer
+            // first, the signed action behind it.
+            let held = s.store.writer().acquire().await.unwrap();
+            let abort = tokio::spawn(landing);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let (s2, reference) = (s.clone(), made.clone());
+            let sign = tokio::spawn(async move {
+                let args = SignActionArgs {
+                    spends: std::collections::HashMap::default(),
+                    reference,
+                    options: None,
+                };
+                let _ = s2.wallet.sign_action(args, Some(ORIGIN)).await;
+            });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+            abort.await.unwrap();
+            sign.await.unwrap();
+        } else {
+            arm(&s, &lands, landing).await;
+            runs(&s, door, &made).await;
+        }
+        let said = *answer.lock().unwrap();
+        let row = (said, s.calls.load(SeqCst) - before, s.status(&made).await);
+        println!(
+            "ROW (a) {door:?}: the abort {:?}; posts made {}; the payment reads {}",
+            row.0, row.1, row.2
+        );
+        if row != (Some("aborted"), 0, "failed".to_string()) {
+            wrong.push(format!("{door:?}: {row:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "posted after its abort: {wrong:#?}");
+}
+
+/// (b) THE SAME FOR AN UNPROVEN ANCESTOR CARRIED WHOLE: the ancestor's abort
+/// commits after the path read its request (and before the abort has
+/// retired what is built on it): the bundle that carries it is not posted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ancestors_abort_that_commits_after_a_path_read_its_request_ends_the_post() {
+    let mut wrong = Vec::new();
+    for door in [Door::SendWith, Door::Pass, Door::Announce, Door::Create] {
+        let (s, lands) = landing_scene().await;
+        s.answers(TAKEN);
+        let ancestor = s.create(QUEUED, &[]).await;
+        let child = match door {
+            Door::SendWith => Some(s.child_of(&ancestor, KEPT, "sending").await),
+            Door::Create => None,
+            _ => Some(s.child_of(&ancestor, QUEUED, "sending").await),
+        };
+        // Only the child's request is old enough for the pass.
+        if let Some(child) = &child {
+            let then = chrono::Utc::now() - chrono::Duration::seconds(61);
+            sqlx::query(
+                "UPDATE proven_tx_reqs SET created_at = ?1, updated_at = ?1 WHERE txid = ?2",
+            )
+            .bind(then)
+            .bind(child)
+            .execute(s.store.writer())
+            .await
+            .unwrap();
+            offer_clock::last_post_at(&s.store, child, then).await;
+        }
+        let before = s.calls.load(SeqCst);
+        let (landing, answer) = abort_lands(&s, &ancestor, false);
+        match &child {
+            Some(child) => {
+                arm(&s, &lands, landing).await;
+                runs(&s, door, child).await;
+            }
+            None => {
+                // The wallet's own post of a payment made on the ancestor's
+                // change, which reads as taken while the child is made.
+                let (args, id) = s.spending_change_of(&ancestor, NOW).await;
+                s.reads(&ancestor, "unproven").await;
+                let (s2, lands2, ancestor2) = (s.clone(), lands.clone(), ancestor.clone());
+                let landing: Landing = Box::pin(async move {
+                    s2.reads(&ancestor2, "sending").await;
+                    landing.await;
+                });
+                arm(&s, &lands2, landing).await;
+                let _ = s
+                    .wallet
+                    .create_action_offering(args, Some(ORIGIN), &[id], &[id])
+                    .await;
+            }
+        }
+        let said = *answer.lock().unwrap();
+        let row = (
+            said,
+            s.calls.load(SeqCst) - before,
+            s.status(&ancestor).await,
+        );
+        println!(
+            "ROW (b) {door:?}: the ancestor's abort {:?}; posts made {}; the ancestor reads {}",
+            row.0, row.1, row.2
+        );
+        if row != (Some("aborted"), 0, "failed".to_string()) {
+            wrong.push(format!("{door:?}: {row:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "posted with an aborted ancestor: {wrong:#?}"
+    );
+}
+
+/// (c) THE GUARD COVERS ALL THE BUNDLE CARRIES FROM THE START'S WRITE. The
+/// wallet posts a child of an unproven grandparent; the store has written
+/// the start and the wallet has not built its bundle yet. Another post of
+/// the grandparent reports every broadcaster refusing: an abort of the
+/// grandparent then is refused, the wallet's post of it being in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wallets_post_holds_a_grandparent_from_its_start() {
+    let s = Arc::new(scene().await);
+    s.answers(REFUSED);
+    let grandparent = s.create(QUEUED, &[]).await;
+    let parent = s.child_of(&grandparent, QUEUED, "sending").await;
+    let coins = s.coins_of(&grandparent).await;
+    // The wallet's own post of the child, its call stopped where the store
+    // has committed and the wallet reads its request back (`returnTXIDOnly`).
+    let (mut args, id) = s.spending_change_of(&parent, NOW).await;
+    args.options.as_mut().unwrap().return_txid_only = Some(true);
+    s.reads(&parent, "unproven").await;
+    let before = s.calls.load(SeqCst);
+    let gate = s.gate(REFUSED);
+    let ids = [id];
+    let mut call = Box::pin(
+        s.wallet
+            .create_action_offering(args, Some(ORIGIN), &ids, &ids),
+    );
+    // The call is polled here and nowhere else. Each time it gives the
+    // writer back, the store is read: the child written, the call is past
+    // the store's commit and is polled no further.
+    let (mut committed, mut wrote) = (false, false);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !committed && std::time::Instant::now() < until {
+        assert!(
+            futures::poll!(&mut call).is_pending(),
+            "the call is in flight"
+        );
+        let writing = s.store.writer().num_idle() == 0;
+        if wrote && !writing {
+            let child = s.newest().await;
+            committed = child != parent && s.status(&child).await == "sending";
+        }
+        wrote = writing;
+        tokio::task::yield_now().await;
+    }
+    assert!(committed, "the store wrote the child");
+    assert_eq!(
+        s.calls.load(SeqCst),
+        before,
+        "the wallet has not posted yet"
+    );
+    // Another post of the grandparent, by the pass, refused by every
+    // broadcaster.
+    let then = chrono::Utc::now() - chrono::Duration::seconds(61);
+    sqlx::query("UPDATE proven_tx_reqs SET created_at = ?1, updated_at = ?1 WHERE txid = ?2")
+        .bind(then)
+        .bind(&grandparent)
+        .execute(s.store.writer())
+        .await
+        .unwrap();
+    offer_clock::last_post_at(&s.store, &grandparent, then).await;
+    // The pass's post is the one behind the gate: the wallet's comes later.
+    gate.add_permits(1);
+    let pass = s.store.send_waiting_transactions(Duration::from_secs(30));
+    pass.await.unwrap();
+    assert_eq!(
+        s.calls.load(SeqCst),
+        before + 1,
+        "the pass posted the grandparent"
+    );
+    let held = (
+        s.record(&grandparent).await.unanswered,
+        s.abort_holding(&grandparent, &coins).await,
+    );
+    println!("ROW (c): the grandparent beside the wallet's post, its bundle not built: {held:?}");
+    assert_eq!(held, (true, ("refused", false)));
+    // The wallet's call goes on to its end, refused too: nothing holds the
+    // grandparent then.
+    let ended = tokio::time::timeout(Duration::from_secs(30), call).await;
+    let _ = ended.expect("the call ends");
+    assert_eq!(
+        s.abort_holding(&grandparent, &coins).await,
+        ("aborted", true)
+    );
 }
