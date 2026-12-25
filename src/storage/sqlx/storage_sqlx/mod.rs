@@ -617,8 +617,9 @@ impl StorageSqlx {
     }
 
     /// The reader pool. Every connection is `PRAGMA query_only = ON`: a
-    /// write sent here fails (`attempt to write a readonly database`). Writes
-    /// go to [`writer`](Self::writer) or [`write_tx`](Self::write_tx).
+    /// write sent here fails (`attempt to write a readonly database`). A write
+    /// goes through [`write_tx`](Self::write_tx), or [`WriteOne::write_on`]
+    /// for one statement. A read here sees every committed write.
     pub fn pool(&self) -> &SqlitePool {
         &self.reader
     }
@@ -748,22 +749,27 @@ impl StorageSqlx {
         &self.proof_asks
     }
 
-    /// The writer pool, exactly one connection: for single-statement writes.
-    /// Never hold it (or a [`write_tx`](Self::write_tx)) across a service or
-    /// chain-tracker await.
+    /// The writer pool, exactly one connection. A statement run on it asks
+    /// nothing of what a write of this store asks as it begins: one statement
+    /// goes through [`WriteOne::write_on`], several through
+    /// [`write_tx`](Self::write_tx). Never hold it (or a `write_tx`) across a
+    /// service or chain-tracker await.
     pub fn writer(&self) -> &SqlitePool {
         &self.writer
     }
 
-    /// Closes the store: the writer's one connection, then the readers, each
-    /// waited for until it is closed. Every handle of this store (its clones)
-    /// is closed with it, and a call after it answers an error. A host that
-    /// opens a file to look and opens it again to serve closes it in between:
-    /// one store per file per process. Call it with no call of this store in
-    /// flight: it waits for a connection in use to come back.
+    /// Closes the store: the readers, then the writer's one connection, each
+    /// waited for until it is closed. The writer goes last so that the last
+    /// connection to leave the file is one that can fold the write-ahead log
+    /// back into it: the file alone then holds everything written. Every
+    /// handle of this store (its clones) is closed with it, and a call after
+    /// it answers an error. A host that opens a file to look and opens it
+    /// again to serve closes it in between: one store per file per process.
+    /// Call it with no call of this store in flight: it waits for a connection
+    /// in use to come back.
     pub async fn close(&self) {
-        self.writer.close().await;
         self.reader.close().await;
+        self.writer.close().await;
     }
 
     /// Open a write transaction on the writer with `BEGIN IMMEDIATE`: the
