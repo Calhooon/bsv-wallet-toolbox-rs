@@ -769,6 +769,11 @@ impl StorageSqlx {
     /// in use to come back.
     pub async fn close(&self) {
         self.reader.close().await;
+        // The writer's connection leaves last whatever the pool held: opened
+        // again here where the pool had let an idle one go, and closed by name.
+        if let Ok(writer) = self.writer_conn().await {
+            let _ = writer.close().await;
+        }
         self.writer.close().await;
     }
 
