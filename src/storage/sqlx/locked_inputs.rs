@@ -324,6 +324,7 @@ impl StorageSqlx {
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
         .fetch_one(self.pool())
         .await?;
+        self.refuse_second().await?;
         Ok(count.max(0) as u32)
     }
 
@@ -336,6 +337,7 @@ impl StorageSqlx {
         limit: usize,
         execute: bool,
     ) -> Result<LockedInputReport> {
+        self.refuse_second().await?;
         let mut report = LockedInputReport {
             adopted: self.adopt_locked_inputs().await?,
             ..Default::default()
@@ -524,6 +526,7 @@ impl StorageSqlx {
         .bind(output_id)
         .fetch_optional(self.pool())
         .await?;
+        self.refuse_second().await?;
         Ok(row.map(|(text,)| super::broadcast_seen::parse_db_timestamp(&text)))
     }
 }

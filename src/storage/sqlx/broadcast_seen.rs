@@ -331,6 +331,15 @@ impl SqlxBroadcastMemory {
         Ok(tables == 2)
     }
 
+    /// Refuses the read just made where the store holds a second user now
+    /// (`StorageSqlx::refuse_second`): a row names no user.
+    async fn refuse_second(&self) -> Result<()> {
+        match &self.several {
+            Some(several) => several.ask(&self.pool).await,
+            None => Ok(()),
+        }
+    }
+
     /// Every row of `txids` recorded under `provider` (plus the network
     /// rows), or under anyone when `provider` is `None`.
     async fn records_query(
@@ -417,7 +426,9 @@ impl BroadcastMemory for SqlxBroadcastMemory {
         provider: Option<&str>,
         txids: &[String],
     ) -> Result<Vec<BroadcastSeenRecord>> {
-        self.records_query(provider, txids).await
+        let records = self.records_query(provider, txids).await?;
+        self.refuse_second().await?;
+        Ok(records)
     }
 
     async fn record_broadcast_status(
@@ -453,6 +464,7 @@ impl BroadcastMemory for SqlxBroadcastMemory {
 
     async fn get_broadcast_pref(&self, key: &str) -> Result<Option<String>> {
         if !self.has_schema().await? {
+            self.refuse_second().await?;
             return Ok(None);
         }
         let row: Option<(String,)> =
@@ -460,6 +472,7 @@ impl BroadcastMemory for SqlxBroadcastMemory {
                 .bind(key)
                 .fetch_optional(self.reads())
                 .await?;
+        self.refuse_second().await?;
         Ok(row.map(|(value,)| value))
     }
 

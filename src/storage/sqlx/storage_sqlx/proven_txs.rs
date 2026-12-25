@@ -397,6 +397,7 @@ impl StorageSqlx {
         block_hash: &str,
         header_merkle_root: Option<&str>,
     ) -> Result<ProofIngestOutcome> {
+        self.refuse_second().await?;
         let bump = match MerklePath::from_binary(merkle_path_bytes) {
             Ok(b) => b,
             Err(e) => {

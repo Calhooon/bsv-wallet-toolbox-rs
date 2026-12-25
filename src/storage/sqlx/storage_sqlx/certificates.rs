@@ -23,6 +23,17 @@ impl StorageSqlx {
         user_id: i64,
         args: &FindCertificatesArgs,
     ) -> Result<Vec<TableCertificate>> {
+        let certificates = self.certificates_of(user_id, args).await?;
+        self.refuse_second().await?;
+        Ok(certificates)
+    }
+
+    /// [`Self::find_certificates_internal`] for a caller `user_id_of` answered: it asked.
+    pub(super) async fn certificates_of(
+        &self,
+        user_id: i64,
+        args: &FindCertificatesArgs,
+    ) -> Result<Vec<TableCertificate>> {
         let mut sql = String::from(
             r#"
             SELECT certificate_id, user_id, type, serial_number, certifier, subject,
@@ -132,6 +143,7 @@ impl StorageSqlx {
             })
             .collect();
 
+        self.refuse_second().await?;
         Ok(fields)
     }
 }

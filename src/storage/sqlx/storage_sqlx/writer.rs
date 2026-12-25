@@ -89,6 +89,7 @@ impl WalletStorageWriter for StorageSqlx {
     }
 
     async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
+        self.refuse_second().await?;
         super::internalize_action::mark_internalized_tx_failed(self, txid).await
     }
 
@@ -138,6 +139,7 @@ impl WalletStorageWriter for StorageSqlx {
         #[cfg(test)]
         self.busy_status_write()?;
 
+        self.refuse_second().await?;
         super::process_action::update_transaction_status_after_broadcast_internal(
             self, txid, outcome,
         )
@@ -151,6 +153,7 @@ impl WalletStorageWriter for StorageSqlx {
         words: &[crate::services::PostBeefResult],
         service_error: Option<&str>,
     ) -> Result<()> {
+        self.refuse_second().await?;
         super::process_action::refuse_unheld(self, txid).await?;
         // The note goes ahead of the statuses, as on the door's post path: a fault writing
         // it is logged and the statuses still move.
@@ -184,7 +187,7 @@ impl WalletStorageWriter for StorageSqlx {
     }
 
     async fn begin_transaction(&self) -> Result<TrxToken> {
-        self.refuse_shared()?;
+        self.refuse_second().await?;
         let token = TrxToken::new();
         let mut active = self.active_transactions.write().await;
         active.insert(token.id(), ());
@@ -192,7 +195,7 @@ impl WalletStorageWriter for StorageSqlx {
     }
 
     async fn commit_transaction(&self, trx: TrxToken) -> Result<()> {
-        self.refuse_shared()?;
+        self.refuse_second().await?;
         let mut active = self.active_transactions.write().await;
         if active.remove(&trx.id()).is_some() {
             Ok(())
@@ -205,7 +208,7 @@ impl WalletStorageWriter for StorageSqlx {
     }
 
     async fn rollback_transaction(&self, trx: TrxToken) -> Result<()> {
-        self.refuse_shared()?;
+        self.refuse_second().await?;
         let mut active = self.active_transactions.write().await;
         if active.remove(&trx.id()).is_some() {
             Ok(())

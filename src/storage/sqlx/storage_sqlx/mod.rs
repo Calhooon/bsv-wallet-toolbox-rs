@@ -514,7 +514,11 @@ impl StorageSqlx {
             })
         });
         let writer = writer.connect_with(options.clone()).await?;
-        let mut reader = SqlitePoolOptions::new().max_connections(reader_size);
+        // No ping ahead of a read: the other end is a thread of this process,
+        // and the round trip cost what asking for a second user does.
+        let mut reader = SqlitePoolOptions::new()
+            .max_connections(reader_size)
+            .test_before_acquire(false);
         if let Some(timeout) = reader_acquire_timeout {
             reader = reader.acquire_timeout(timeout);
         }
@@ -659,20 +663,28 @@ impl StorageSqlx {
     /// Whether the store holds several users now, read of the file. One that
     /// is found to is a store of several from then, for every handle.
     pub(super) async fn holds_several(&self) -> Result<bool> {
-        if self.is_shared() {
-            return Ok(true);
+        match self.several.ask(self.way_out()).await {
+            Ok(()) => Ok(false),
+            Err(Error::SharedStore { .. }) => Ok(true),
+            Err(e) => Err(e),
         }
-        let mut conn = self.way_out().acquire().await?;
-        if !super::one_wallet::several_on(&mut conn).await? {
-            return Ok(false);
-        }
-        drop(conn);
-        super::writer_floor::heed(&self.writer).await?;
-        Ok(true)
     }
 
-    /// The refusal of a store of several users, for a call that answers from
-    /// memory: one that asks the store meets it there.
+    /// `Error::SharedStore` where the store holds several users now, read of
+    /// the file. EVERY DOOR AND EVERY PASS ASKS: one that writes, in its write
+    /// (`begin_immediate`); one that names its caller, in `user_id_of`; a pass,
+    /// as it begins; and a read that names no caller, AFTER it has read and
+    /// before it answers, so that no row of a user added meanwhile is in the
+    /// answer. No version takes a user away.
+    pub(super) async fn refuse_second(&self) -> Result<()> {
+        match self.on_the_way_out {
+            true => Ok(()),
+            false => self.several.ask(self.way_out()).await,
+        }
+    }
+
+    /// The refusal of a store seen to hold several users, for the one call
+    /// that cannot ask the file (`set_offer_pace`, not async).
     pub(super) fn refuse_shared(&self) -> Result<()> {
         self.several.refusal().map_or(Ok(()), Err)
     }
@@ -913,6 +925,7 @@ impl StorageSqlx {
             .fetch_one(self.pool())
             .await?;
 
+        self.refuse_second().await?;
         Ok(AdminStatsResult {
             users: users.0 as u32,
             transactions: transactions.0 as u32,

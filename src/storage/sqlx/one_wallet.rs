@@ -13,14 +13,24 @@
 //! `find_or_insert_user` of a user it holds, and `get_sync_chunk`, which reads
 //! that user's rows alone. Every other call that reaches the store answers
 //! `Error::SharedStore`, and no row of it changes:
-//! - every write asks for a second user as it begins, inside its transaction
-//!   (`begin_immediate`, [`several_on`]). Where there is one the writer is
-//!   opened again (`writer_floor::heed`), which is how a store already shared
-//!   is opened too: `query_only`, every handle of the store told ([`Several`]);
-//! - from then `pool()` is a reader that opens no connection
-//!   ([`refused_reader`]), so every read, a pass of the monitor's first one
-//!   too, is the refusal. A read of the way out names `way_out()`, and a call
-//!   that would answer from memory asks `refuse_shared()` first.
+//! - EVERY CALL ASKS THE FILE, since another program may add a user at any
+//!   moment. A write asks as it begins, inside its transaction
+//!   (`begin_immediate`, [`several_on`]). A door that names its caller asks as
+//!   it resolves the caller (`user_id_of`), a pass as it begins, and a read
+//!   that names no caller after it has read and before it answers
+//!   (`StorageSqlx::refuse_second`, [`Several::ask`]): one step of the table;
+//! - from the call that finds one, every handle is told ([`Several`]), and
+//!   `pool()` is a reader that opens no connection ([`refused_reader`]). A read
+//!   of the way out names `way_out()`. The writer is opened again at its next
+//!   write (`writer_floor::heed`), which is how a store already shared is opened
+//!   too: `query_only`.
+//!
+//! The reads over a table that names no user: `find_proven_tx_reqs`,
+//! `find_transactions`, `get_proven_or_raw_tx`, the proofs by height and by
+//! block, the broadcast memory's reads, `admin_stats`, the monitor's events, its
+//! proof gate and its header state, labels by transaction, tags by output,
+//! fields by certificate, `poisoned_descendants` and the two of the locked
+//! inputs.
 //!
 //! A request several users share is not copied but built for the one who takes
 //! it out ([`taken_out`]).
@@ -42,8 +52,8 @@ use crate::storage::entities::{ProvenTxReqStatus as Status, TableProvenTxReq};
 const SEVERAL: &str = "SELECT EXISTS (SELECT 1 FROM users LIMIT 1 OFFSET 1)";
 
 /// What a store seen to hold several users answers its reads with: shared by
-/// every handle of it, set once, by its writer as it connects
-/// (`writer_floor::connected_on`).
+/// every handle of it, set once: by its writer as it connects
+/// (`writer_floor::connected_on`), or by the read that finds it ([`Several::ask`]).
 pub(super) struct Several {
     options: SqliteConnectOptions,
     /// The store as the refusal names it, and the reader that answers it.
@@ -70,7 +80,23 @@ impl Several {
         });
     }
 
-    /// The refusal, for a call that asks the store nothing.
+    /// The refusal where the file of `reader` holds a second user now, and
+    /// from then the store's: one step of the table, asked of the file every
+    /// time, since another program may add one at any moment.
+    pub(super) async fn ask(&self, reader: &Pool<Sqlite>) -> Result<()> {
+        if self.refused.get().is_none() {
+            let mut conn = reader.acquire().await?;
+            if !several_on(&mut conn).await? {
+                return Ok(());
+            }
+            if let Error::SharedStore { store } = refusal_on(&mut conn).await? {
+                self.seen(store);
+            }
+        }
+        self.refusal().map_or(Ok(()), Err)
+    }
+
+    /// The refusal, where one was seen already: for a call that cannot ask.
     pub(super) fn refusal(&self) -> Option<Error> {
         let store = self.refused.get()?.0.clone();
         Some(Error::SharedStore { store })

@@ -76,6 +76,7 @@ impl StorageSqlx {
             })
             .collect();
 
+        self.refuse_second().await?;
         Ok(events)
     }
 

@@ -389,6 +389,7 @@ impl StorageSqlx {
         txid: &str,
         req_status: &str,
     ) -> Result<Option<RetireOutcome>> {
+        self.refuse_second().await?;
         // Read here so an accepted transaction asks no service; read again
         // under the retire's write lock, where it decides.
         {

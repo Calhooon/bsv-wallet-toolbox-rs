@@ -197,6 +197,7 @@ impl StorageSqlx {
         .fetch_one(self.pool())
         .await?;
 
+        self.refuse_second().await?;
         Ok(count.0)
     }
 }

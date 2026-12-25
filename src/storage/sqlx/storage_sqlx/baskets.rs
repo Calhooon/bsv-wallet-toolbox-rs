@@ -32,6 +32,17 @@ impl StorageSqlx {
         user_id: i64,
         args: &FindOutputBasketsArgs,
     ) -> Result<Vec<TableOutputBasket>> {
+        let baskets = self.baskets_of(user_id, args).await?;
+        self.refuse_second().await?;
+        Ok(baskets)
+    }
+
+    /// [`Self::find_output_baskets_internal`] for a caller `user_id_of` answered: it asked.
+    pub(super) async fn baskets_of(
+        &self,
+        user_id: i64,
+        args: &FindOutputBasketsArgs,
+    ) -> Result<Vec<TableOutputBasket>> {
         let mut sql = String::from(
             r#"
             SELECT basket_id, user_id, name, number_of_desired_utxos, minimum_desired_utxo_value,

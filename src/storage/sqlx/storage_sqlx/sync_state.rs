@@ -101,6 +101,7 @@ impl StorageSqlx {
         storage_identity_key: &str,
         storage_name: &str,
     ) -> Result<(TableSyncState, bool)> {
+        self.refuse_second().await?;
         // One the store holds is answered from a reader.
         if let Some(held) = find_sync_state(self.pool(), user_id, storage_identity_key).await? {
             return Ok((held, false));

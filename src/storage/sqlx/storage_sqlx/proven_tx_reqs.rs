@@ -121,6 +121,7 @@ impl StorageSqlx {
             });
         }
 
+        self.refuse_second().await?;
         Ok(reqs)
     }
     /// Bring every proof-less spendable transaction back into the
@@ -182,6 +183,7 @@ impl StorageSqlx {
     /// tx↔req status-mismatch repair; this pass only covers the case it
     /// cannot see (no req to mismatch against).
     pub async fn adopt_unproven_transactions(&self) -> Result<UnprovenAdoption> {
+        self.refuse_second().await?;
         let now = chrono::Utc::now();
         let mut out = UnprovenAdoption::default();
 

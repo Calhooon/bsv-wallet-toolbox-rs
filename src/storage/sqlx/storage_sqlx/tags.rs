@@ -20,6 +20,7 @@ impl StorageSqlx {
         .fetch_all(self.pool())
         .await?;
 
+        self.refuse_second().await?;
         Ok(tags.into_iter().map(|(t,)| t).collect())
     }
 }

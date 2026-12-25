@@ -60,6 +60,7 @@ impl StorageSqlx {
         let Some(user) = row.as_ref().map(user_of) else {
             return Ok(None);
         };
+        self.refuse_second().await?;
         self.serves(&user.identity_key).await?;
         Ok(Some(user))
     }
@@ -151,8 +152,8 @@ impl StorageSqlx {
             sqlx::query_as("SELECT user_id, identity_key FROM users LIMIT 2")
                 .fetch_all(self.pool())
                 .await?;
-        if users.len() > 1 && self.holds_several().await? {
-            return Err(self.refusal().await?);
+        if users.len() > 1 {
+            self.refuse_second().await?;
         }
         let Some(user) = users.pop() else {
             return Ok(None);
@@ -165,7 +166,7 @@ impl StorageSqlx {
     /// serves none yet, `Error::SharedStore` where it serves another. A store
     /// of several serves nobody, and answers here for the way out alone.
     async fn serves(&self, identity_key: &str) -> Result<bool> {
-        if self.is_shared() {
+        if self.holds_several().await? {
             return Ok(true);
         }
         match self.served().await? {
@@ -185,9 +186,9 @@ impl StorageSqlx {
     /// here. Another identity is `SharedStore`; no number, and one that is not
     /// that user's, are one refusal, `AuthenticationRequired`.
     pub(super) async fn user_id_of(&self, auth: &AuthId) -> Result<i64> {
-        self.refuse_shared()?;
-        self.serves(&auth.identity_key).await?;
+        self.refuse_second().await?;
         match (auth.user_id, self.served().await?) {
+            (_, Some((_, served))) if served != auth.identity_key => Err(self.refusal().await?),
             (Some(user_id), Some((served, _))) if user_id == served => Ok(user_id),
             _ => Err(Error::AuthenticationRequired),
         }

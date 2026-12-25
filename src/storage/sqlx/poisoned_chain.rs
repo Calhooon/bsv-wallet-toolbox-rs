@@ -277,7 +277,9 @@ impl StorageSqlx {
     /// `completed` one, in walk order (depth 1 first). The root itself is not
     /// included. Read-only.
     pub async fn poisoned_descendants(&self, root_txid: &str) -> Result<Vec<PoisonedTx>> {
-        self.poisoned_descendants_with(root_txid, &[]).await
+        let found = self.poisoned_descendants_with(root_txid, &[]).await?;
+        self.refuse_second().await?;
+        Ok(found)
     }
 
     /// [`StorageSqlx::poisoned_descendants`], walked also from each of
@@ -407,6 +409,7 @@ impl StorageSqlx {
         txid: &str,
         absence_minutes: i64,
     ) -> Result<(String, Vec<String>)> {
+        self.refuse_second().await?;
         let mut current = txid.to_string();
         let mut climbed: Vec<String> = Vec::new();
         for _ in 0..CLIMB_LIMIT {
@@ -514,6 +517,7 @@ impl StorageSqlx {
         req_status: &str,
         execute: bool,
     ) -> Result<PoisonReport> {
+        self.refuse_second().await?;
         let now = Utc::now();
         let root_row = sqlx::query(
             "SELECT transaction_id, status, is_outgoing FROM transactions WHERE txid = ?",
