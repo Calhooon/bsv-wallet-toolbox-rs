@@ -74,7 +74,7 @@ pub(super) use reasks::{history_off_schedule, history_when_taken, record_last_ta
 pub(crate) use retirement::RetireBasis;
 pub use retirement::RetireOutcome;
 pub(super) use send_waiting::append_req_history_note;
-pub(in crate::storage::sqlx) use send_waiting::REQ_HISTORY_NOTES_KEPT;
+pub(in crate::storage::sqlx) use send_waiting::{keep_newest_notes, REQ_HISTORY_NOTES_KEPT};
 use stale_proofs::demote_linked_proof_on;
 pub(super) use stale_proofs::{demote_stale_proof_on, live_rows_on};
 pub(super) use sync_state::find_or_insert_sync_state_on;
@@ -124,6 +124,8 @@ pub const STORE_BUSY_CEILING_MS: u64 = 5000;
 
 /// `BEGIN IMMEDIATE` on `pool`: the one sanctioned way to open a transaction
 /// (`clippy.toml` disallows `Pool::begin` and `Pool::begin_with` elsewhere).
+/// With the write lock held it reads whether the store holds a second user:
+/// one that does is written by nobody (`one_wallet`).
 /// `pool` is a writer pool: a `PoolTimedOut` here is the writer not acquired
 /// within the store's ceiling, `StoreBusy` (`WriterNotAcquired`).
 #[allow(clippy::disallowed_methods)]
@@ -131,12 +133,34 @@ pub(crate) async fn begin_immediate(
     pool: &SqlitePool,
 ) -> Result<sqlx::Transaction<'static, Sqlite>> {
     match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => Ok(tx),
+        Ok(mut tx) => {
+            if !super::one_wallet::several_on(&mut tx).await? {
+                return Ok(tx);
+            }
+            drop(tx);
+            Err(super::one_wallet::end(pool).await?)
+        }
         // Only a store above this build has its writer set `query_only`.
         Err(e) if is_read_only(&e) && super::writer_floor::heed(pool).await? => {
             Err(super::writer_floor::refusal())
         }
         Err(e) => Err(write_tx_error(e)),
+    }
+}
+
+/// A write of one statement: in a transaction of its own ([`begin_immediate`]),
+/// so it asks what every write asks as it begins.
+pub(crate) trait WriteOne {
+    /// The statement run and committed.
+    async fn write_on(self, store: &StorageSqlx) -> Result<sqlx::sqlite::SqliteQueryResult>;
+}
+
+impl<'q> WriteOne for sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments> {
+    async fn write_on(self, store: &StorageSqlx) -> Result<sqlx::sqlite::SqliteQueryResult> {
+        let mut tx = store.write_tx().await?;
+        let done = self.execute(&mut *tx).await?;
+        commit(tx).await?;
+        Ok(done)
     }
 }
 
@@ -174,11 +198,12 @@ fn write_tx_error(err: sqlx::Error) -> Error {
     }
 }
 
-/// The writer connection of `writer` (a writer pool) for single-statement
-/// writes, acquired at the site so that its `PoolTimedOut` is
-/// `StoreBusy` (`WriterNotAcquired`): the writer not acquired within the store's
-/// ceiling, nothing written. Only the writer's timeout is busy; a reader-pool
-/// timeout converts to the plain SQLx error.
+/// The writer connection of `writer` (a writer pool) for a setting of the
+/// connection, a read on it or a table made where there is none, acquired at
+/// the site so that its `PoolTimedOut` is `StoreBusy` (`WriterNotAcquired`): the
+/// writer not acquired within the store's ceiling, nothing written. Only the
+/// writer's timeout is busy; a reader-pool timeout converts to the plain SQLx
+/// error. Every statement that writes a row goes through [`begin_immediate`].
 pub(crate) async fn acquire_writer(
     writer: &SqlitePool,
 ) -> Result<sqlx::pool::PoolConnection<Sqlite>> {
@@ -251,8 +276,9 @@ pub struct StorageSqlx {
     storage_identity_key: Arc<std::sync::RwLock<String>>,
     /// Storage name (set during migration).
     storage_name: Arc<std::sync::RwLock<String>>,
-    /// The identity key of each user number read so far (`user_id_of`).
-    known_users: Arc<std::sync::RwLock<HashMap<i64, String>>>,
+    /// The one user this store serves: the one it held when it was opened, or
+    /// the first it took (`users.rs`).
+    served: Arc<std::sync::RwLock<Option<super::one_wallet::Served>>>,
     /// Optional ChainTracker for BEEF and proof verification.
     /// When set, create_action will verify BEEF merkle roots against the chain.
     /// When NOT set, no merkle proof is ever stored as proven (P0-1).
@@ -325,7 +351,7 @@ impl Clone for StorageSqlx {
             settings: Arc::clone(&self.settings),
             storage_identity_key: Arc::clone(&self.storage_identity_key),
             storage_name: Arc::clone(&self.storage_name),
-            known_users: Arc::clone(&self.known_users),
+            served: Arc::clone(&self.served),
             chain_tracker: Arc::clone(&self.chain_tracker),
             services: Arc::clone(&self.services),
             active_transactions: Arc::clone(&self.active_transactions),
@@ -404,7 +430,11 @@ impl StorageSqlx {
         storage_options: StorageSqlxOptions,
     ) -> Result<Self> {
         let options = SqliteConnectOptions::from_str(database_url)
-            .map_err(|e| Error::DatabaseError(e.to_string()))?
+            .map_err(|e| Error::DatabaseError(e.to_string()))?;
+        // A file that holds several users is refused ahead of the first
+        // statement that could write to it.
+        let served = super::one_wallet::read_ahead(&options).await?;
+        let options = options
             .pragma("foreign_keys", "ON")
             .pragma("journal_mode", "WAL")
             .pragma("busy_timeout", STORE_BUSY_CEILING_MS.to_string())
@@ -420,6 +450,8 @@ impl StorageSqlx {
             .acquire_timeout(std::time::Duration::from_millis(STORE_BUSY_CEILING_MS));
         let changes = Arc::<std::sync::Mutex<withheld::Changes>>::default();
         let told = Arc::clone(&changes);
+        let readers = super::one_wallet::Readers::default();
+        let ends = readers.clone();
         #[cfg(test)]
         let writer_acquires = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
@@ -428,10 +460,11 @@ impl StorageSqlx {
             writer
                 .after_connect(move |conn, _| {
                     fresh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let changes = Arc::clone(&told);
+                    let (changes, readers) = (Arc::clone(&told), ends.clone());
                     Box::pin(async move {
                         withheld::tell_changes(conn, changes).await?;
-                        super::writer_floor::heed_on(conn).await.map(drop)
+                        super::writer_floor::heed_on(conn).await?;
+                        readers.end_if_several_on(conn).await
                     })
                 })
                 .before_acquire(move |_, _| {
@@ -439,14 +472,16 @@ impl StorageSqlx {
                     Box::pin(async { Ok(true) })
                 })
         };
-        // Each writer connection reads the store's floor as it opens, and
-        // tells of the rows it writes (`withheld`).
+        // Each writer connection reads the store's floor as it opens, and one
+        // opened again its users (`one_wallet::end`); it tells of the rows it
+        // writes (`withheld`).
         #[cfg(not(test))]
         let writer = writer.after_connect(move |conn, _| {
-            let changes = Arc::clone(&told);
+            let (changes, readers) = (Arc::clone(&told), ends.clone());
             Box::pin(async move {
                 withheld::tell_changes(conn, changes).await?;
-                super::writer_floor::heed_on(conn).await.map(drop)
+                super::writer_floor::heed_on(conn).await?;
+                readers.end_if_several_on(conn).await
             })
         });
         let writer = writer.connect_with(options.clone()).await?;
@@ -454,7 +489,12 @@ impl StorageSqlx {
         if let Some(timeout) = reader_acquire_timeout {
             reader = reader.acquire_timeout(timeout);
         }
+        let ended = Arc::clone(&readers.ended);
         let reader = reader
+            .before_acquire(move |_, _| {
+                let open = !ended.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { Ok(open) })
+            })
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
                     sqlx::query("PRAGMA query_only = ON")
@@ -465,12 +505,13 @@ impl StorageSqlx {
             })
             .connect_with(options)
             .await?;
+        readers.are(reader.clone());
         let broadcast_memory = Arc::new(super::broadcast_seen::SqlxBroadcastMemory::with_pools(
             reader.clone(),
             writer.clone(),
         ));
 
-        Ok(Self {
+        let store = Self {
             rng: Arc::new(RandomSource::new(storage_options.rng_seed)),
             options: Arc::new(storage_options),
             reader,
@@ -478,7 +519,7 @@ impl StorageSqlx {
             settings: Default::default(),
             storage_identity_key: Default::default(),
             storage_name: Default::default(),
-            known_users: Default::default(),
+            served: Default::default(),
             chain_tracker: Default::default(),
             services: Default::default(),
             active_transactions: Default::default(),
@@ -501,7 +542,9 @@ impl StorageSqlx {
             cut_next_retirement: Default::default(),
             #[cfg(test)]
             writer_acquires,
-        })
+        };
+        store.serve(served).await?;
+        Ok(store)
     }
 
     /// Cache `settings`, shared by every handle of this store. Readers get
@@ -751,7 +794,7 @@ impl StorageSqlx {
         .map_err(crate::storage::DoorRefusal::into_error)
     }
 
-    /// The writer connection for a single-statement write: see
+    /// The writer connection for what is no write of rows: see
     /// [`acquire_writer`]. Hold it for the one statement only.
     pub(crate) async fn writer_conn(&self) -> Result<sqlx::pool::PoolConnection<Sqlite>> {
         acquire_writer(&self.writer).await

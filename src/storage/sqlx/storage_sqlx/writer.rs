@@ -151,6 +151,7 @@ impl WalletStorageWriter for StorageSqlx {
         words: &[crate::services::PostBeefResult],
         service_error: Option<&str>,
     ) -> Result<()> {
+        super::process_action::refuse_unheld(self, txid).await?;
         // The note goes ahead of the statuses, as on the door's post path: a fault writing
         // it is logged and the statuses still move.
         let txids = [txid.to_string()];

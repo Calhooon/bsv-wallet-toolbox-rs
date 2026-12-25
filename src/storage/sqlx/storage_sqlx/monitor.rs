@@ -30,8 +30,9 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn set_max_acceptable_proof_height(&self, height: u32) -> Result<()> {
-        let mut conn = self.writer_conn().await?;
-        super::monitor_state::write_proof_gate_on(&mut conn, height).await
+        let mut tx = self.write_tx().await?;
+        super::monitor_state::write_proof_gate_on(&mut tx, height).await?;
+        super::commit(tx).await
     }
 
     async fn load_header_tracker_state(&self) -> Result<Option<HeaderTrackerState>> {
@@ -40,8 +41,9 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn save_header_tracker_state(&self, state: &HeaderTrackerState) -> Result<()> {
-        let mut conn = self.writer_conn().await?;
-        super::monitor_state::write_header_tracker_on(&mut conn, state).await
+        let mut tx = self.write_tx().await?;
+        super::monitor_state::write_header_tracker_on(&mut tx, state).await?;
+        super::commit(tx).await
     }
 
     async fn set_proven_tx_block_hash_if_empty(

@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::{LockingScript, ProtocolEra};
 use bsv_rs::transaction::{ChainTracker, ChainTrackerError, MerklePath};
-use bsv_rs::wallet::{AbortActionArgs, ListActionsArgs, WalletInterface};
+use bsv_rs::wallet::{AbortActionArgs, ListActionsArgs};
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{
     BlockHeader, FiatCurrency, GetBeefResult, GetMerklePathResult, GetRawTxResult,
@@ -57,20 +57,13 @@ impl ChainTracker for Headers {
 /// The take's writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    Door,
     SendWaiting,
     Retire,
     Unfail,
     OwnPost,
 }
 
-pub const ACTS: [Act; 5] = [
-    Act::Door,
-    Act::SendWaiting,
-    Act::Retire,
-    Act::Unfail,
-    Act::OwnPost,
-];
+pub const ACTS: [Act; 4] = [Act::SendWaiting, Act::Retire, Act::Unfail, Act::OwnPost];
 
 /// The row's cause, and for the abort what its input 0 reads by the take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +78,7 @@ pub enum Cause {
     Competitor,
     /// The retire path's `failed` (request `invalid`, its inputs locked, no mark).
     Refusal,
-    /// A received transaction of another user, `failed`.
+    /// A received transaction, `failed`.
     Received,
     /// The host's abort with no mark on the request (an abort of a
     /// released version, an end by count, a fail on a broadcaster's word):
@@ -146,6 +139,17 @@ pub async fn insert_tx(
     raw: &[u8],
     outgoing: bool,
 ) -> i64 {
+    // A second row of one txid and word takes a reference of its own.
+    let reference = format!("{}-{user}-{status}", &txid[..16]);
+    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE reference = ?")
+        .bind(&reference)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let reference = match held {
+        0 => reference,
+        _ => format!("{reference}-again"),
+    };
     let now = chrono::Utc::now();
     sqlx::query(
         "INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, \
@@ -155,7 +159,7 @@ pub async fn insert_tx(
     .bind(user)
     .bind(txid)
     .bind(status)
-    .bind(format!("{}-{user}-{status}", &txid[..16]))
+    .bind(reference)
     .bind(raw)
     .bind(outgoing)
     .bind(now)
@@ -440,7 +444,7 @@ pub struct Reading {
     pub recovered_note: bool,
     /// The take held as a hint beside a row it does not recover.
     pub held_as_hint: bool,
-    /// Another user's live row of the txid, when the cell seeds one.
+    /// A second, live row of the txid, when the cell seeds one.
     pub other_row: Option<String>,
     /// That row after a status review pass, when the cell runs one.
     pub other_after_review: Option<String>,
@@ -466,7 +470,11 @@ pub async fn seed(store: &StorageSqlx, parts: &common::SpendParts, cause: Cause)
     let txid = parts.txid.clone();
     // X: the parent, its outputs 0 and 1 locked by the action, the action
     // `sending` with its change, its request `sending` two hours old.
-    let x_key = PrivateKey::random().public_key().to_hex();
+    let held: Option<String> = sqlx::query_scalar("SELECT identity_key FROM users")
+        .fetch_optional(store.pool())
+        .await
+        .unwrap();
+    let x_key = held.unwrap_or_else(|| PrivateKey::random().public_key().to_hex());
     let (x_user, _) = store.find_or_insert_user(&x_key).await.unwrap();
     let x = AuthId::with_user_id(&x_key, x_user.user_id);
     let xid = x_user.user_id;
@@ -513,9 +521,7 @@ pub async fn seed(store: &StorageSqlx, parts: &common::SpendParts, cause: Cause)
             .unwrap();
     }
     if received {
-        let y_key = PrivateKey::random().public_key().to_hex();
-        let (y, _) = store.find_or_insert_user(&y_key).await.unwrap();
-        insert_tx(&store, y.user_id, &txid, "failed", &parts.raw, false).await;
+        insert_tx(&store, xid, &txid, "failed", &parts.raw, false).await;
     }
     sqlx::query(
         "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, \
@@ -533,21 +539,11 @@ pub async fn seed(store: &StorageSqlx, parts: &common::SpendParts, cause: Cause)
     let competitor = common::competitor_of(&parts.parent_txid, 0).to_binary();
     if cause == Cause::Competitor {
         // The payer's own row of the coin, spent by the proven competitor.
-        let p_key = PrivateKey::random().public_key().to_hex();
-        let (p, _) = store.find_or_insert_user(&p_key).await.unwrap();
-        let p_parent = insert_tx(
-            &store,
-            p.user_id,
-            &parts.parent_txid,
-            "completed",
-            &[1],
-            false,
-        )
-        .await;
-        let c_row = prove(&store, p.user_id, &competitor).await;
+        let p_parent = insert_tx(&store, xid, &parts.parent_txid, "completed", &[1], false).await;
+        let c_row = prove(&store, xid, &competitor).await;
         insert_output(
             &store,
-            p.user_id,
+            xid,
             p_parent,
             &parts.parent_txid,
             0,
@@ -573,20 +569,11 @@ pub async fn act_on(
     wallet: &AbortWallet,
     act: Act,
     parts: &common::SpendParts,
-    sender: &bsv_rs::primitives::PublicKey,
     taken: PostBeefResult,
 ) {
     let store = wallet.storage();
     let txid = parts.txid.clone();
     match act {
-        Act::Door => {
-            let _ = wallet
-                .internalize_action(
-                    common::args(parts.beef.clone(), common::payment(sender, PREFIX, SUFFIX)),
-                    Some(ORIGIN),
-                )
-                .await;
-        }
         Act::SendWaiting => {
             store
                 .send_waiting_transactions(std::time::Duration::ZERO)
@@ -616,14 +603,14 @@ pub async fn cell(act: Act, cause: Cause) -> Reading {
     cell_with(act, cause, false).await
 }
 
-/// One cell, with another user's live row of the txid (a held receipt,
+/// One cell, with a second, live row of the txid (a held receipt,
 /// `sending`) beside X's when `other_live`.
 pub async fn cell_with(act: Act, cause: Cause, other_live: bool) -> Reading {
     cell_full(act, cause, other_live, false).await
 }
 
 /// [`cell_with`], and with `review` the monitor's status review run after
-/// the take, the other user's row read again after it.
+/// the take, the second row read again after it.
 pub async fn cell_full(act: Act, cause: Cause, other_live: bool, review: bool) -> Reading {
     let root = PrivateKey::random();
     let sender = PrivateKey::random().public_key();
@@ -661,12 +648,10 @@ pub async fn cell_full(act: Act, cause: Cause, other_live: bool, review: bool) -
 
     let fixture = Arc::new(seed(&store, &parts, cause).await);
     let other = if other_live {
-        let y_key = PrivateKey::random().public_key().to_hex();
-        let (y, _) = store.find_or_insert_user(&y_key).await.unwrap();
         Some(
             insert_tx(
                 &store,
-                y.user_id,
+                fixture.x.user_id.unwrap(),
                 &fixture.txid,
                 "sending",
                 &parts.raw,
@@ -704,7 +689,7 @@ pub async fn cell_full(act: Act, cause: Cause, other_live: bool, review: bool) -
             .unwrap();
     }
 
-    act_on(&wallet, act, &parts, &sender, taken).await;
+    act_on(&wallet, act, &parts, taken).await;
     let mut got = read(&fixture, cause == Cause::Received).await;
     if let Some(other) = other {
         got.other_row =

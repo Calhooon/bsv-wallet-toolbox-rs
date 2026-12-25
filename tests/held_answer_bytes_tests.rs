@@ -239,28 +239,9 @@ async fn a_stored_competitor_whose_bytes_do_not_hash_is_no_competitor() {
     // transaction whose stored bytes (a spend of that outpoint) hash to
     // another txid than its own.
     let fake_txid = "fa".repeat(32);
-    let (p, _) = store
-        .find_or_insert_user(&PrivateKey::random().public_key().to_hex())
-        .await
-        .unwrap();
-    let p_parent = insert_tx(
-        &store,
-        p.user_id,
-        &parts.parent_txid,
-        "completed",
-        &[1],
-        false,
-    )
-    .await;
-    let fake_row = insert_tx(
-        &store,
-        p.user_id,
-        &fake_txid,
-        "completed",
-        &f.competitor,
-        true,
-    )
-    .await;
+    let xid = f.x.user_id.unwrap();
+    let p_parent = insert_tx(&store, xid, &parts.parent_txid, "completed", &[1], false).await;
+    let fake_row = insert_tx(&store, xid, &fake_txid, "completed", &f.competitor, true).await;
     let path =
         MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&fake_txid).unwrap(), PROVEN_HEIGHT);
     sqlx::query(
@@ -282,7 +263,7 @@ async fn a_stored_competitor_whose_bytes_do_not_hash_is_no_competitor() {
     .unwrap();
     insert_output(
         &store,
-        p.user_id,
+        xid,
         p_parent,
         &parts.parent_txid,
         0,

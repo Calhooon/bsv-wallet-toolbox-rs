@@ -1,3 +1,4 @@
+use super::WriteOne;
 use super::{parse_input_txids, prune_beef_to_roots, Result, StorageSqlx};
 
 impl StorageSqlx {
@@ -154,7 +155,7 @@ impl StorageSqlx {
                 .bind(&new_bytes)
                 .bind(now)
                 .bind(req_id)
-                .execute(&mut *self.writer_conn().await?)
+                .write_on(self)
                 .await?;
 
                 compacted += 1;

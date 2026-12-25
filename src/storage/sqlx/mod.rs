@@ -75,6 +75,7 @@ mod locked_inputs;
 mod memory_decline;
 mod migration_list;
 mod monitor_state;
+mod one_wallet;
 mod poisoned_chain;
 mod process_action;
 #[cfg(test)]

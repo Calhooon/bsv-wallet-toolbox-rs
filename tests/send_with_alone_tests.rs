@@ -392,13 +392,9 @@ async fn the_empty_call_with_no_send_with_stays_a_new_transaction() {
     assert_eq!(after.0, before.0 + 1, "one transaction row added");
 }
 
-/// Two wallets on one store: `a` the caller, `b` another user.
-async fn two_users(a_services: MockWalletServices) -> (W, W) {
-    let store = store().await;
-    // The store posts through the services of the wallet made last: `a`'s.
-    let b = wallet_on(&store, &PrivateKey::random(), 3, accepting()).await;
-    let a = wallet_on(&store, &PrivateKey::random(), 3, a_services).await;
-    (a, b)
+/// A txid the store holds nothing of.
+fn unheld() -> bsv_rs::Txid {
+    bsv_rs::Txid::from_display_bytes([0x5a; 32])
 }
 
 async fn abort<S>(wallet: &W<S>, txid: &bsv_rs::Txid)
@@ -416,19 +412,18 @@ where
         .expect("the abort");
 }
 
-/// The named txid of each cell of the rule, on a fresh pair of users:
+/// The named txid of each cell of the rule, on a fresh store:
 /// the cell's name, the caller's wallet, the txid and the store's words
 /// for it before the call.
 async fn named_cell(name: &str) -> (W, bsv_rs::Txid) {
-    let (a, b) = two_users(accepting()).await;
+    let a = payer(3).await;
     let txid = match name {
-        "another user's" => prepared(&b).await,
         "aborted" => {
             let txid = prepared(&a).await;
             abort(&a, &txid).await;
             txid
         }
-        "unknown" => bsv_rs::Txid::from_display_bytes([0x5a; 32]),
+        "unknown" => unheld(),
         "already unproven" => {
             let txid = prepared(&a).await;
             a.create_action(submit(txid), Some(ORIGIN)).await.unwrap();
@@ -451,7 +446,6 @@ async fn named_cell(name: &str) -> (W, bsv_rs::Txid) {
 #[tokio::test]
 async fn a_named_txid_alone_is_sent_only_when_it_is_the_callers_no_send_action() {
     for (name, answer, after, posted) in [
-        ("another user's", "Failed", word("nosend", "nosend"), 0),
         ("aborted", "Failed", word("failed", "invalid"), 0),
         ("unknown", "Failed", (vec![], vec![]), 0),
         (
@@ -481,7 +475,6 @@ async fn a_named_txid_alone_is_sent_only_when_it_is_the_callers_no_send_action()
 #[tokio::test]
 async fn a_named_txid_beside_a_new_action_is_sent_only_when_it_is_the_callers_no_send_action() {
     for (name, answer, after) in [
-        ("another user's", "Failed", word("nosend", "nosend")),
         ("aborted", "Failed", word("failed", "invalid")),
         ("unknown", "Failed", (vec![], vec![])),
         ("already unproven", "Unproven", word("unproven", "unmined")),
@@ -516,9 +509,9 @@ async fn a_named_txid_beside_a_new_action_is_sent_only_when_it_is_the_callers_no
 /// other is answered not sent and nothing of it is written.
 #[tokio::test]
 async fn of_two_named_txids_beside_a_new_action_the_one_not_the_callers_is_not_sent() {
-    let (a, b) = two_users(accepting()).await;
+    let a = payer(3).await;
     let mine = prepared(&a).await;
-    let theirs = prepared(&b).await;
+    let theirs = unheld();
     let got = a
         .create_action(
             action(Some(vec![payment_output()]), naming(&[mine, theirs], false)),
@@ -535,14 +528,14 @@ async fn of_two_named_txids_beside_a_new_action_the_one_not_the_callers_is_not_s
             entry(&own, "Unproven")
         ]
     );
-    assert_eq!(words(a.storage(), &theirs).await, word("nosend", "nosend"));
+    assert_eq!(words(a.storage(), &theirs).await, (vec![], vec![]));
     assert_eq!(words(a.storage(), &mine).await, word("unproven", "unmined"));
     let last = posts(&a).pop().expect("the one post");
     let both = format!("txids={:?}", [mine.to_string(), own.to_string()]);
     assert!(last.contains(&both), "mine with the action: {last}");
     assert!(
         posts(&a).iter().all(|p| !p.contains(&theirs.to_string())),
-        "nothing of the other user's is posted"
+        "the other is not posted"
     );
 }
 
@@ -551,9 +544,9 @@ async fn of_two_named_txids_beside_a_new_action_the_one_not_the_callers_is_not_s
 /// nothing is written.
 #[tokio::test]
 async fn of_two_named_txids_alone_the_one_not_the_callers_is_not_sent() {
-    let (a, b) = two_users(accepting()).await;
+    let a = payer(3).await;
     let mine = prepared(&a).await;
-    let theirs = prepared(&b).await;
+    let theirs = unheld();
     let got = a
         .create_action(action(None, naming(&[mine, theirs], false)), Some(ORIGIN))
         .await
@@ -562,7 +555,7 @@ async fn of_two_named_txids_alone_the_one_not_the_callers_is_not_sent() {
         entries(&got),
         vec![entry(&mine, "Failed"), entry(&theirs, "Failed")]
     );
-    assert_eq!(words(a.storage(), &theirs).await, word("nosend", "nosend"));
+    assert_eq!(words(a.storage(), &theirs).await, (vec![], vec![]));
     assert_eq!(words(a.storage(), &mine).await, word("nosend", "nosend"));
     assert!(posts(&a).is_empty(), "nothing posted");
 }
@@ -735,7 +728,7 @@ fn posted_alone(wallet: &W, txid: &bsv_rs::Txid, count: usize) {
 /// payment are queued together and nothing is posted by the call.
 #[tokio::test]
 async fn a_deferred_action_signed_delayed_with_a_named_payment_queues_both() {
-    let (a, _b) = two_users(accepting()).await;
+    let a = payer(3).await;
     let payment = prepared(&a).await;
     let (own, got) = signed_deferred(&a, vec![payment], true).await;
     assert_eq!(
@@ -754,7 +747,7 @@ async fn a_deferred_action_signed_delayed_with_a_named_payment_queues_both() {
 /// payment stays `nosend`.
 #[tokio::test]
 async fn a_deferred_action_signed_with_an_empty_send_with_posts_the_action_alone() {
-    let (a, _b) = two_users(accepting()).await;
+    let a = payer(3).await;
     let payment = prepared(&a).await;
     let (own, got) = signed_deferred(&a, vec![], false).await;
     assert_eq!(got, vec![entry(&own, "Unproven")]);
@@ -763,20 +756,13 @@ async fn a_deferred_action_signed_with_an_empty_send_with_posts_the_action_alone
     posted_alone(&a, &own, 1);
 }
 
-/// A txid named at the sign that is unknown to the store or is not a
-/// transaction of the caller's: its entry reads failed, nothing is written
+/// A txid named at the sign that is unknown to the store: its entry reads failed, nothing is written
 /// for it, and the action alone is posted.
 #[tokio::test]
 async fn a_txid_named_at_the_sign_that_is_not_the_callers_reads_failed_and_is_not_sent() {
-    for name in ["unknown", "another user's"] {
-        let (a, b) = two_users(accepting()).await;
-        let (named, before) = match name {
-            "unknown" => (
-                bsv_rs::Txid::from_display_bytes([0x5a; 32]),
-                (vec![], vec![]),
-            ),
-            _ => (prepared(&b).await, word("nosend", "nosend")),
-        };
+    for name in ["unknown"] {
+        let a = payer(3).await;
+        let (named, before) = (unheld(), (vec![], vec![]));
         let (own, got) = signed_deferred(&a, vec![named], false).await;
         assert_eq!(
             got,

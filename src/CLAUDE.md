@@ -243,7 +243,7 @@ The `Error` enum in `error.rs` organizes errors by category:
 | Service | `ServiceError`, `NetworkError`, `BroadcastFailed`, `NoServicesAvailable` | External service calls |
 | Transaction | `TransactionError`, `InvalidTransactionStatus`, `InsufficientFunds` | Transaction processing |
 | Validation | `ValidationError`, `TransactionRefused`, `InvalidArgument`, `InvalidOperation` | Input validation and operation errors |
-| Sync | `SyncError`, `SyncConflict`, `LockTimeout` | Multi-storage synchronization and lock acquisition |
+| Sync | `SyncError`, `SyncConflict`, `SharedStore` (a store holds one wallet), `LockTimeout` | Multi-storage synchronization and lock acquisition |
 | Wrapped | `SdkError`, `JsonError`, `IoError`, `SqlxError` (sqlite feature), `HttpError`, `Internal` | Errors from dependencies and internal failures (a monitor task's panic, etc.) |
 
 ## Usage
@@ -332,7 +332,7 @@ Entity structures in `storage/entities/` are designed for cross-SDK compatibilit
 
 ### Authentication Model
 
-All storage operations require an `AuthId` containing the user's identity public key (hex string). The storage layer looks up or creates the user and validates access permissions.
+All storage operations require an `AuthId` containing the user's identity public key (hex string). A `StorageSqlx` holds one wallet: `find_or_insert_user` makes its user once and refuses any other identity (`Error::SharedStore`).
 
 ### Async Runtime
 

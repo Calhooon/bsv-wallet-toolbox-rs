@@ -1,0 +1,22 @@
+{"cells":{
+"spends a free coin beside":[[0,1],[0,1],[0,1]],
+"spends a stranger's coin beside":[[2,1],[2,1],[2,1]],
+"spends another action's coin beside":[[0,1],[0,1],[0,1]],
+"spends another coin than the one held":[[3,1],[3,1],[3,1]]
+},"acts":[
+[0,1,2,3,4],
+[5,1,2,3,6,7,4],
+[8,1,2,3,4],
+[9,1,2,3,4]
+],"lines":[
+"answer: Err(TransactionRefused(\"The rawTx parameter must be the transaction of its action: it spends named.1, which the action does not\"))",
+"request parent: unmined, raw_tx parent, input_beef beef[coin2^], batch none, notify {\"transactionIds\":[4]}, attempts 1, notified false, history {}",
+"request elsewhere: unmined, raw_tx elsewhere, input_beef beef[coin1^], batch none, notify {\"transactionIds\":[5]}, attempts 1, notified false, history {}",
+"request named: nosend, raw_tx named, input_beef beef[coin0^], batch none, notify {\"transactionIds\":[6]}, attempts 0, notified false, history {}",
+"calls: {}",
+"answer: Ok(AbortActionResult { aborted: true })",
+"outputs 5: spendable 1, spent_by NULL",
+"transactions 7: status 'failed'",
+"answer: Err(TransactionRefused(\"The rawTx parameter must be the transaction of its action: it spends 5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e.0, which the action does not\"))",
+"answer: Err(TransactionRefused(\"The rawTx parameter must be the transaction of its action: it does not spend parent.1, which the action holds\"))"
+]}

@@ -1,6 +1,7 @@
 use super::list_outputs::{bind_all, push_page, short_page_total};
 #[cfg(test)]
 use super::StoreBusyReason;
+use super::WriteOne;
 
 use super::{
     commit, AuthId, Error, FindCertificatesArgs, ListCertificatesArgs, ListCertificatesResult,
@@ -339,7 +340,7 @@ impl StorageSqlx {
         .bind(&certificate.signature)
         .bind(now)
         .bind(now)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.last_insert_rowid())
@@ -374,7 +375,7 @@ impl StorageSqlx {
         .bind(&field.master_key)
         .bind(now)
         .bind(now)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.last_insert_rowid())

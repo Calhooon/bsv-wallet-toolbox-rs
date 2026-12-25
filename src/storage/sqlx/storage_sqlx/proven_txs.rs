@@ -1,4 +1,5 @@
 use super::same_proof_anchor;
+use super::WriteOne;
 use super::{
     commit, MerklePath, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor, ProvenTxReqStatus,
     Result, StorageSqlx, TxSynchronizedStatus,
@@ -601,7 +602,7 @@ impl StorageSqlx {
         .bind(block_hash)
         .bind(chrono::Utc::now())
         .bind(txid)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         Ok(done.rows_affected() > 0)
     }

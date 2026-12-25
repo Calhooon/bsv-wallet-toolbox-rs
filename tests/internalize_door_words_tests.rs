@@ -117,7 +117,7 @@ async fn a_success_for_another_txid_is_no_take_at_send_waiting() {
     let parts = common::beef_paying_parts(common::other_lock());
     let txid = parts.txid.clone();
     let (user, _) = store
-        .find_or_insert_user(&PrivateKey::random().public_key().to_hex())
+        .find_or_insert_user(&root.public_key().to_hex())
         .await
         .unwrap();
     let then = chrono::Utc::now() - chrono::Duration::hours(1);
@@ -175,119 +175,6 @@ async fn a_success_for_another_txid_is_no_take_at_send_waiting() {
         (request.as_deref(), row.as_deref(), take),
         (Some("unsent"), Some("sending"), None)
     );
-}
-
-/// Every instance refuses `txid`.
-fn refusals(txid: &str) -> MockResponse<Vec<PostBeefResult>> {
-    MockResponse::Success(vec![
-        answer("arcade", "error", txid, "rejected", "arcade says no"),
-        answer("bitails", "error", txid, "rejected", "bitails says no"),
-    ])
-}
-
-/// ITEM 6: N users presenting one transaction nobody takes, beside another
-/// user's `sending` request with a note of its own and two attempts. The
-/// door keeps one note per instance, naming the latest presenter; the
-/// request's own note stays; its attempts and its clock do not move.
-#[tokio::test]
-async fn presentations_keep_one_door_note_per_instance_and_leave_the_clock() {
-    const USERS: usize = 40;
-    let sender_key = PrivateKey::random().public_key();
-    let roots: Vec<PrivateKey> = (0..USERS).map(|_| PrivateKey::random()).collect();
-    // One transaction paying user 0; the others present it too
-    // (their payment checks fail before the door, so each presents a
-    // basket insertion of the same output).
-    let key = common::derived_key(&roots[0], &sender_key, PREFIX, SUFFIX);
-    let (beef, txid) =
-        common::beef_paying(LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap());
-    let payee = common::wallet_posting("door-notes", &roots[0], refusals(&txid)).await;
-    let store = payee.storage().clone();
-    let then = chrono::Utc::now() - chrono::Duration::hours(3);
-    sqlx::query(
-        "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, \
-         created_at, updated_at) VALUES (?, 'sending', 2, ?, 0, '{}', X'01', ?, ?)",
-    )
-    .bind(&txid)
-    .bind(r#"{"notes":[{"what":"processActionPost","reqStatus":"unsent"}]}"#)
-    .bind(then)
-    .bind(then)
-    .execute(store.writer())
-    .await
-    .unwrap();
-    let mut last_user = 0i64;
-    for (i, root) in roots.iter().enumerate() {
-        let wallet = if i == 0 {
-            None
-        } else {
-            let services = MockWalletServices::builder()
-                .post_beef_response(refusals(&txid))
-                .build();
-            Some(
-                Wallet::new(Some(root.clone()), store.clone(), services)
-                    .await
-                    .unwrap(),
-            )
-        };
-        let wallet = wallet.as_ref().unwrap_or(&payee);
-        let args = if i == 0 {
-            common::args(beef.clone(), common::payment(&sender_key, PREFIX, SUFFIX))
-        } else {
-            common::args(beef.clone(), insertion())
-        };
-        let got = common::answer_word(wallet.internalize_action(args, Some(ORIGIN)).await, "user");
-        assert_eq!(got, "held");
-        last_user = store
-            .find_or_insert_user(&root.public_key().to_hex())
-            .await
-            .unwrap()
-            .0
-            .user_id;
-    }
-    let (status, attempts, history, updated): (String, i64, String, chrono::DateTime<chrono::Utc>) =
-        sqlx::query_as(
-            "SELECT status, attempts, history, updated_at FROM proven_tx_reqs WHERE txid = ?",
-        )
-        .bind(&txid)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    let value: serde_json::Value = serde_json::from_str(&history).unwrap();
-    let notes = value["notes"].as_array().unwrap();
-    let door: Vec<_> = notes.iter().filter(|n| n["what"] == "doorPost").collect();
-    println!(
-        "ITEM6 users {USERS} status {status} attempts {attempts} notes {} door {} own {} last user {last_user} door users {:?}",
-        notes.len(),
-        door.len(),
-        notes.iter().filter(|n| n["what"] == "processActionPost").count(),
-        door.iter().map(|n| n["user"].clone()).collect::<Vec<_>>()
-    );
-    assert_eq!(door.len(), 2);
-    assert!(door
-        .iter()
-        .all(|n| n["user"] == last_user && n["door"] == "internalize"));
-    assert_eq!(
-        notes
-            .iter()
-            .filter(|n| n["what"] == "processActionPost")
-            .count(),
-        1
-    );
-    assert_eq!(attempts, 2);
-    assert!((updated - then).num_seconds().abs() < 2, "{updated} {then}");
-}
-
-/// A basket insertion of output 0.
-fn insertion() -> bsv_rs::wallet::InternalizeOutput {
-    bsv_rs::wallet::InternalizeOutput {
-        output_index: 0,
-        protocol: "basket insertion".to_string(),
-        payment_remittance: None,
-        insertion_remittance: Some(bsv_rs::wallet::BasketInsertion {
-            basket: "presented".to_string(),
-            custom_instructions: None,
-            tags: None,
-        }),
-    }
 }
 
 /// The review-actions refusal of a held answer, or a panic.
@@ -374,59 +261,6 @@ async fn an_instances_words_are_cleaned_and_bounded_at_both_ends() {
     assert!(r.message.contains(
         "arcade: \"rejected [nobitails: success [taken]; bitails: \\\"success [taken]\\\"]\""
     ));
-}
-
-/// ITEM 3: the message carries this call's words alone. Two users present
-/// one transaction on one store, their instances answering differently:
-/// the second user's message names its own instance's words and none of
-/// the earlier user's, which still stand on the request's history.
-#[tokio::test]
-async fn the_message_carries_this_calls_words_alone() {
-    let sender_key = PrivateKey::random().public_key();
-    let payee = PrivateKey::random();
-    let key = common::derived_key(&payee, &sender_key, PREFIX, SUFFIX);
-    let (beef, txid) =
-        common::beef_paying(LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap());
-    let one = common::wallet_posting("door-words", &payee, refusals(&txid)).await;
-    let r1 = refusal(
-        one.internalize_action(
-            common::args(beef.clone(), common::payment(&sender_key, PREFIX, SUFFIX)),
-            Some(ORIGIN),
-        )
-        .await,
-    );
-    let services = MockWalletServices::builder()
-        .post_beef_response(MockResponse::Success(vec![answer(
-            "taal",
-            "error",
-            &txid,
-            "rejected",
-            "taal says no to the second",
-        )]))
-        .build();
-    let two = Wallet::new(Some(PrivateKey::random()), one.storage().clone(), services)
-        .await
-        .unwrap();
-    let r2 = refusal(
-        two.internalize_action(common::args(beef, insertion()), Some(ORIGIN))
-            .await,
-    );
-    let notes = door_notes(&two, &txid).await;
-    println!("ITEM3 one {:?}", r1.message);
-    println!("ITEM3 two {:?}", r2.message);
-    println!("ITEM3 notes {notes:?}");
-    assert!(r1.message.contains("arcade says no") && r1.message.contains("bitails says no"));
-    assert!(
-        r2.message.contains("taal says no to the second"),
-        "{}",
-        r2.message
-    );
-    assert!(
-        !r2.message.contains("arcade") && !r2.message.contains("bitails"),
-        "{}",
-        r2.message
-    );
-    assert_eq!(notes.len(), 3);
 }
 
 /// Headers that carry every root.

@@ -18,15 +18,11 @@ use sync_support::*;
 #[tokio::test]
 async fn a_failing_chunk_leaves_none_of_its_rows() {
     let s = store(DST).await;
-    let (bob, _) = s.find_or_insert_user(BOB).await.unwrap();
     s.find_or_insert_user(ALICE).await.unwrap();
     exec(
         &s,
-        &format!(
-            "INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,description,created_at,updated_at) \
-             VALUES ({},'unproven','clash',0,0,'bob''s',datetime('now'),datetime('now'))",
-            bob.user_id
-        ),
+        "CREATE TRIGGER refuse BEFORE INSERT ON transactions \
+         BEGIN SELECT RAISE(ABORT, 'a row refused'); END",
     )
     .await;
     let mut chunk = chunk_for(ALICE);
@@ -35,10 +31,7 @@ async fn a_failing_chunk_leaves_none_of_its_rows() {
     let r = s.process_sync_chunk(args_for(ALICE), chunk).await;
     println!("WITNESS B20 refusal: {}", refusal(&r));
     // The chunk fails on its transaction row, after its basket row.
-    assert!(
-        refusal(&r).ends_with("UNIQUE constraint failed: transactions.reference"),
-        "{r:?}"
-    );
+    assert!(refusal(&r).ends_with("a row refused"), "{r:?}");
     let left = count(
         &s,
         "SELECT COUNT(*) FROM output_baskets WHERE name = 'left-behind'",
@@ -75,43 +68,24 @@ async fn a_chunk_mapping_one_source_id_twice_is_refused() {
 }
 
 /// The chunk's user row is merged for the chunk's user alone: a row naming
-/// another user of the store, or an identity the store does not hold,
-/// refuses the chunk, and no user row is written or made.
+/// another identity refuses the chunk, and no user row is written or made.
 #[tokio::test]
-async fn a_chunk_user_row_naming_another_user_is_refused() {
+async fn a_chunk_user_row_naming_another_identity_is_refused() {
     let s = store(DST).await;
     s.find_or_insert_user(ALICE).await.unwrap();
-    s.find_or_insert_user(BOB).await.unwrap();
-    let mut alice_row = s.find_user(ALICE).await.unwrap().unwrap();
-    alice_row.active_storage = Some("f".repeat(64));
-    alice_row.updated_at = Utc::now() + Duration::days(1);
-    let mut chunk = chunk_for(BOB);
-    chunk.user = Some(alice_row.clone());
-    let named = s.process_sync_chunk(args_for(BOB), chunk).await;
-    let mut stranger = alice_row;
-    stranger.identity_key = format!("03{}", "c".repeat(64));
-    let mut chunk = chunk_for(BOB);
-    chunk.user = Some(stranger);
-    let unknown = s.process_sync_chunk(args_for(BOB), chunk).await;
-    let actives = (
-        active_storage_of(&s, ALICE).await,
-        active_storage_of(&s, BOB).await,
+    let mut row = s.find_user(ALICE).await.unwrap().unwrap();
+    row.identity_key = BOB.to_string();
+    row.active_storage = Some("f".repeat(64));
+    row.updated_at = Utc::now() + Duration::days(1);
+    let mut chunk = chunk_for(ALICE);
+    chunk.user = Some(row);
+    let named = s.process_sync_chunk(args_for(ALICE), chunk).await;
+    assert_eq!(
+        refusal(&named),
+        "Sync error: sync chunk user row names an identity other than the chunk's"
     );
-    let users = count(&s, "SELECT COUNT(*) FROM users").await;
-    let text = |r: &bsv_wallet_toolbox_rs::Result<ProcessSyncChunkResult>| match r {
-        Ok(r) => format!("Ok({}, {})", r.inserts, r.updates),
-        Err(e) => e.to_string(),
-    };
-    println!(
-        "WITNESS B1 chunk for bob naming alice: {}; naming an unknown identity: {}; active storage (alice, bob) = {actives:?}; users {users}",
-        text(&named),
-        text(&unknown)
-    );
-    let refusal = "Sync error: sync chunk user row names an identity other than the chunk's";
-    assert_eq!(text(&named), refusal);
-    assert_eq!(text(&unknown), refusal);
-    assert_eq!(actives, (Some(DST.to_string()), Some(DST.to_string())));
-    assert_eq!(users, 2);
+    assert_eq!(active_storage_of(&s, ALICE).await.as_deref(), Some(DST));
+    assert_eq!(count(&s, "SELECT COUNT(*) FROM users").await, 1);
 }
 
 /// A chunk never creates its user: a chunk for a user the store does not

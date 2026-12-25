@@ -1,4 +1,5 @@
 use super::list_outputs::{bind_all, push_page};
+use super::WriteOne;
 use super::{
     AuthId, FindOutputsArgs, RelinquishOutputArgs, Result, Row, StorageSqlx, TableOutput, Utc,
 };
@@ -193,7 +194,7 @@ impl StorageSqlx {
         .bind(user_id)
         .bind(&txid)
         .bind(vout)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.rows_affected() as i64)

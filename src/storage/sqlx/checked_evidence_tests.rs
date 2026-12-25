@@ -126,9 +126,7 @@ async fn the_ask_keeps_the_competitors_checked_proof() {
 /// headers do not carry, with no root-check record.
 async fn synced_r(c: &Cell) {
     let other = storage().await;
-    // Z is the third user of either store (the rows' references name it).
-    user(&other, &"a".repeat(66)).await;
-    user(&other, &"b".repeat(66)).await;
+    user(&other).await;
     z_spends_c(&other, "completed").await;
     let r = txid_of(&r_raw());
     super::reorg_tests::insert_proven(
@@ -149,10 +147,7 @@ async fn synced_r(c: &Cell) {
     .execute(other.writer())
     .await
     .unwrap();
-    let identity = "c".repeat(66);
-    crate::storage::WalletStorageWriter::find_or_insert_user(&c.s, &identity)
-        .await
-        .unwrap();
+    let identity = "a".repeat(66);
     let args = RequestSyncChunkArgs {
         from_storage_identity_key: "0".repeat(64),
         to_storage_identity_key: "0".repeat(64),

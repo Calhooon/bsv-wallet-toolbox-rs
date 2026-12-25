@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 
 use super::super::contested_change::{ask_for_proof_on, shown_mined_on};
 use super::stale_proofs::may_be_taken;
+use super::WriteOne;
 use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
     WalletStorageReader,
@@ -288,7 +289,7 @@ impl StorageSqlx {
             .bind(chrono::Utc::now())
             .bind(user_id)
             .bind(cutoff)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
             let rows = result.rows_affected() as u32;
             if rows > 0 {
@@ -310,7 +311,7 @@ impl StorageSqlx {
                 "#,
             )
             .bind(cutoff)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
             let rows = result.rows_affected() as u32;
             if rows > 0 {
@@ -326,7 +327,7 @@ impl StorageSqlx {
                 .bind(cutoff)
                 .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
                 .bind(crate::storage::sqlx::contested_change::CONTESTED_INPUT_EVENT)
-                .execute(&mut *self.writer_conn().await?)
+                .write_on(self)
                 .await?;
         let rows = result.rows_affected() as u32;
         if rows > 0 {
@@ -564,7 +565,7 @@ impl StorageSqlx {
                 "#,
             )
             .bind(cutoff)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
 
             let deleted = result.rows_affected() as u32;
@@ -588,7 +589,7 @@ impl StorageSqlx {
                 "#,
             )
             .bind(cutoff)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
 
             let deleted = result.rows_affected() as u32;
@@ -611,7 +612,7 @@ impl StorageSqlx {
             )
             .bind(now)
             .bind(cutoff)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
 
             let cleaned = result.rows_affected() as u32;

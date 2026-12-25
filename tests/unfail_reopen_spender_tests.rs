@@ -378,22 +378,23 @@ async fn withheld(s: &StorageSqlx) -> Vec<String> {
         .unwrap()
 }
 
-/// One store, two users: X's action created and not signed (an `unsigned`
-/// row with no bytes, named as the spender of X's coin) is held while Y's
-/// transaction is unfailed. Y's output nothing spends is reopened.
+/// An action created and not signed (an `unsigned` row with no bytes, named
+/// as the spender of its coin) is held while another transaction is
+/// unfailed. That one's output, which nothing spends, is reopened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_output_is_reopened_while_an_unsigned_action_is_held() {
-    let y_root = PrivateKey::random();
-    let s = store(A, &y_root.public_key().to_hex()).await;
-    let y = wallet_on(&y_root, &s).await;
-    let (one_txid, change) = change_held_not_spendable(&y, &y_root, &s).await;
+    let root = PrivateKey::random();
+    let s = store(A, &root.public_key().to_hex()).await;
+    let wallet = wallet_on(&root, &s).await;
+    let (one_txid, change) = change_held_not_spendable(&wallet, &root, &s).await;
 
-    let x_root = PrivateKey::random();
-    let x = wallet_on(&x_root, &s).await;
-    receive(&x, &x_root).await;
+    receive(&wallet, &root).await;
     let mut unsigned = pay(1_000, &[RULE]);
     unsigned.options.as_mut().unwrap().sign_and_process = Some(false);
-    let held = x.create_action(unsigned, Some("test.local")).await.unwrap();
+    let held = wallet
+        .create_action(unsigned, Some("test.local"))
+        .await
+        .unwrap();
     assert!(held.signable_transaction.is_some());
     let unsigned_rows: Vec<(String, Option<Vec<u8>>)> =
         ::sqlx::query_as("SELECT status, raw_tx FROM transactions WHERE status = 'unsigned'")

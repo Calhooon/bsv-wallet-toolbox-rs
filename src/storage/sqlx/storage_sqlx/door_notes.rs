@@ -14,8 +14,8 @@
 //! `sending`, `unprocessed`) is left `unsent`; any other word stays.
 
 use super::offers::{waiting_after_post, whose_on, Met};
-use super::send_waiting::history_object;
-use super::{commit, Result, StorageSqlx, REQ_HISTORY_NOTES_KEPT};
+use super::send_waiting::{history_object, keep_newest_notes};
+use super::{commit, Result, StorageSqlx};
 
 /// The `what` of the door's note.
 pub(crate) const DOOR_POST_NOTE: &str = "doorPost";
@@ -30,8 +30,8 @@ pub(crate) struct InstanceNote {
 }
 
 /// `history` with the door's `notes` in place of the door's older note for
-/// each of their instances, the newest kept within the history's bound.
-fn replace_door_notes(history: &str, notes: Vec<serde_json::Value>) -> String {
+/// each of their instances, the newest kept (`txid`'s request) within the history's bound.
+fn replace_door_notes(history: &str, txid: &str, notes: Vec<serde_json::Value>) -> String {
     let mut object = history_object(history);
     let mut kept = match object.remove("notes") {
         Some(serde_json::Value::Array(kept)) => kept,
@@ -49,8 +49,7 @@ fn replace_door_notes(history: &str, notes: Vec<serde_json::Value>) -> String {
     let replaced: Vec<String> = notes.iter().filter_map(instance_of).collect();
     kept.retain(|n| instance_of(n).is_none_or(|i| !replaced.contains(&i)));
     kept.extend(notes);
-    let excess = kept.len().saturating_sub(REQ_HISTORY_NOTES_KEPT);
-    kept.drain(..excess);
+    keep_newest_notes(&mut kept, txid);
     object.insert("notes".to_string(), serde_json::Value::Array(kept));
     serde_json::Value::Object(object).to_string()
 }
@@ -102,7 +101,7 @@ impl StorageSqlx {
                 })
             })
             .collect();
-        let mut history = replace_door_notes(&history, notes);
+        let mut history = replace_door_notes(&history, txid, notes);
         if clock && answered {
             let whose = whose_on(&mut tx, txid).await?;
             history =
@@ -139,6 +138,7 @@ mod tests {
         for user in 0..100 {
             history = replace_door_notes(
                 &history,
+                "",
                 vec![note(user, "arcade", "no"), note(user, "bitails", "no")],
             );
         }

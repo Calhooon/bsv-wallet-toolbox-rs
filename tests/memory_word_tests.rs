@@ -5,8 +5,7 @@
 //! server) and the store's own memory attached. Arcade's `/txs` answer
 //! accepts the batch and names no transaction: the memory records A and T
 //! `handed`, neither `accepted`, and no reader of a take reads one from
-//! those rows: the door presented again (the same user, another user of
-//! the store) and the per-user `review_status`. An entry that names T with
+//! those rows: the door presented again and the per-user `review_status`. An entry that names T with
 //! an accepting word records `accepted` for T, and a `seen` row still
 //! leaves A's bytes out of the next post.
 
@@ -22,7 +21,7 @@ use std::sync::Arc;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::LockingScript;
 use bsv_rs::transaction::{Beef, MockChainTracker};
-use bsv_rs::wallet::{BasketInsertion, InternalizeActionArgs, InternalizeOutput, WalletInterface};
+use bsv_rs::wallet::{InternalizeActionArgs, WalletInterface};
 use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
 use bsv_wallet_toolbox_rs::services::*;
 use bsv_wallet_toolbox_rs::{AuthId, StorageSqlx, Wallet, WalletStorageWriter};
@@ -38,7 +37,6 @@ struct Scene {
     server: mockito::ServerGuard,
     wallet: RealWallet,
     root: PrivateKey,
-    beef: Vec<u8>,
     a: String,
     t: String,
     args: InternalizeActionArgs,
@@ -107,12 +105,11 @@ async fn scene(build: fn(&mockito::ServerGuard) -> Services) -> Scene {
     let wallet = Wallet::new(Some(root.clone()), store, build(&server))
         .await
         .unwrap();
-    let args = common::args(beef.clone(), common::payment(&sender, PREFIX, SUFFIX));
+    let args = common::args(beef, common::payment(&sender, PREFIX, SUFFIX));
     Scene {
         server,
         wallet,
         root,
-        beef,
         a,
         t,
         args,
@@ -197,50 +194,6 @@ async fn presented_again_by_the_same_user_the_child_is_not_read_as_taken() {
     assert_eq!(memory_rows(store, &s.t).await, handed());
 }
 
-/// Another user of the scene's store presents the bundle as a basket
-/// insertion of T's output, through real services of its own at the same
-/// server.
-async fn another_user_presents(s: &Scene) {
-    let other = Wallet::new(
-        Some(PrivateKey::random()),
-        s.wallet.storage().clone(),
-        services(&s.server),
-    )
-    .await
-    .unwrap();
-    let insertion = InternalizeOutput {
-        output_index: 0,
-        protocol: "basket insertion".to_string(),
-        payment_remittance: None,
-        insertion_remittance: Some(BasketInsertion {
-            basket: "tokens".to_string(),
-            custom_instructions: None,
-            tags: None,
-        }),
-    };
-    let _ = other
-        .internalize_action(common::args(s.beef.clone(), insertion), Some(ORIGIN))
-        .await;
-}
-
-/// Presented by another user of the store, T is not read as taken: that
-/// user's door posts it (the whole batch: a handed row leaves no bytes
-/// out) and its row is held beside the presenter's.
-#[tokio::test]
-async fn presented_by_another_user_the_child_is_not_read_as_taken() {
-    let mut s = presented().await;
-    s.server.reset();
-    let posted = batch_accepted(&mut s.server).await.expect(1);
-    let _read = status_absent(&mut s.server, &s.t).await;
-    another_user_presents(&s).await;
-    posted.assert_async().await;
-    let store = s.wallet.storage();
-    assert_eq!(
-        row_words(store, &s.t).await,
-        vec!["sending".to_string(), "sending".to_string()]
-    );
-}
-
 /// The per-user review heals a held receipt whose request reads `unmined`
 /// on a record of a take: a handed row is none, so T stays held.
 #[tokio::test]
@@ -263,7 +216,7 @@ async fn the_per_user_review_does_not_heal_a_held_receipt_on_a_handed_row() {
 }
 
 /// A seen report for A replaces its handed row, and the next post to that
-/// provider (another user's presentation) leaves A's bytes out: T alone
+/// provider (the send-waiting pass) leaves A's bytes out: T alone
 /// goes to `/tx`. The answer names
 /// T with an accepting word, so T is recorded `accepted` and lifted.
 #[tokio::test]
@@ -289,7 +242,18 @@ async fn an_entry_naming_the_child_records_accepted_and_a_seen_ancestor_is_left_
         .expect(1)
         .create_async()
         .await;
-    another_user_presents(&s).await;
+    sqlx::query("UPDATE proven_tx_reqs SET history = '{}', updated_at = ? WHERE txid = ?")
+        .bind(chrono::Utc::now() - chrono::Duration::hours(2))
+        .bind(&s.t)
+        .execute(store.writer())
+        .await
+        .unwrap();
+    bsv_wallet_toolbox_rs::MonitorStorage::send_waiting_transactions(
+        &store,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
     batch.assert_async().await;
     single.assert_async().await;
     assert_eq!(
@@ -300,8 +264,5 @@ async fn an_entry_naming_the_child_records_accepted_and_a_seen_ancestor_is_left_
         memory_rows(&store, &s.a).await,
         vec![(ARCADE.to_string(), "seen".to_string())]
     );
-    assert_eq!(
-        row_words(&store, &s.t).await,
-        vec!["unproven".to_string(), "unproven".to_string()]
-    );
+    assert_eq!(row_words(&store, &s.t).await, vec!["unproven".to_string()]);
 }
