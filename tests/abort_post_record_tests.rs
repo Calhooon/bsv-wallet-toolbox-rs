@@ -12,6 +12,8 @@ mod offer_clock;
 #[path = "common/sendwith_seed.rs"]
 mod seed;
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +33,9 @@ use bsv_wallet_toolbox_rs::services::{
 use bsv_wallet_toolbox_rs::storage::{
     AuthId, MonitorStorage, PostRecord, StorageProcessActionArgs, WalletStorageReader,
 };
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+
 use bsv_wallet_toolbox_rs::{
     GetStatusForTxidsResult, Result, StorageSqlx, TxStatusDetail, Wallet, WalletStorageWriter,
 };
@@ -137,12 +142,31 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
 struct Net {
     inner: MockWalletServices,
     answer: Arc<Mutex<Answer>>,
+    script: Script,
+    calls: Arc<AtomicUsize>,
 }
+
+/// One scripted post: it is answered `answer` once `gate` is opened.
+struct Step {
+    gate: Arc<Semaphore>,
+    answer: Answer,
+}
+
+/// The posts scripted ahead, taken in the order the posts are made.
+type Script = Arc<Mutex<VecDeque<Step>>>;
 
 #[async_trait]
 impl WalletServices for Net {
     async fn post_beef(&self, _beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
-        let answer = *self.answer.lock().unwrap();
+        self.calls.fetch_add(1, SeqCst);
+        let step = self.script.lock().unwrap().pop_front();
+        let answer = match step {
+            Some(step) => {
+                step.gate.acquire().await.unwrap().forget();
+                step.answer
+            }
+            None => *self.answer.lock().unwrap(),
+        };
         match answer {
             Answer::CallErrs => Err(bsv_wallet_toolbox_rs::Error::NetworkError(
                 "connection reset".to_string(),
@@ -234,6 +258,8 @@ struct Scene {
     store: StorageSqlx,
     wallet: Wallet<StorageSqlx, Net>,
     answer: Arc<Mutex<Answer>>,
+    script: Script,
+    calls: Arc<AtomicUsize>,
 }
 
 /// A wallet with three proven coins of its own, one an action.
@@ -244,11 +270,15 @@ async fn scene() -> Scene {
     store.migrate("abort", &identity).await.unwrap();
     store.make_available().await.unwrap();
     let answer = Arc::new(Mutex::new(Answer::Each(Word::Takes, Word::Takes)));
+    let script = Script::default();
+    let calls = Arc::new(AtomicUsize::new(0));
     let services = Net {
         inner: MockWalletServices::builder()
             .broadcaster_statuses(vec![("arc".to_string(), BroadcastStatus::Unknown)])
             .build(),
         answer: answer.clone(),
+        script: script.clone(),
+        calls: calls.clone(),
     };
     let wallet = Wallet::new(Some(root.clone()), store.clone(), services)
         .await
@@ -267,6 +297,8 @@ async fn scene() -> Scene {
         store,
         wallet,
         answer,
+        script,
+        calls,
     }
 }
 
@@ -477,6 +509,36 @@ impl Scene {
             Err(bsv_rs::Error::AbortAccepted(_)) => "refused",
             Err(other) => panic!("not the typed refusal: {other}"),
         };
+        (answer, self.free(&coins).await)
+    }
+
+    /// The store's own `abortAction` of `txid`, which waits for no call of
+    /// the wallet's (the wallet's holds its spend lock while `signAction`
+    /// posts): its answer, and whether its coins are offered.
+    async fn abort_at_the_store(&self, txid: &str) -> (&'static str, bool) {
+        let coins = self.coins_of(txid).await;
+        assert!(!coins.is_empty(), "it holds a coin");
+        self.abort_holding(txid, &coins).await
+    }
+
+    /// The same of a payment that held `coins` when it was made; `ended`
+    /// for one an earlier abort ended.
+    async fn abort_holding(&self, txid: &str, coins: &[i64]) -> (&'static str, bool) {
+        use bsv_wallet_toolbox_rs::Error::SdkError;
+        let args = AbortActionArgs {
+            reference: txid.to_string(),
+        };
+        let answer = match self.store.abort_action(&self.auth, args).await {
+            Ok(done) if done.aborted => "aborted",
+            Ok(_) => "left",
+            Err(SdkError(bsv_rs::Error::AbortAccepted(_))) => "refused",
+            Err(_) => "ended",
+        };
+        (answer, self.free(coins).await)
+    }
+
+    /// Whether every one of `coins` is offered.
+    async fn free(&self, coins: &[i64]) -> bool {
         let mut free = true;
         for coin in coins {
             let open: bool = sqlx::query_scalar(
@@ -488,7 +550,7 @@ impl Scene {
             .unwrap();
             free &= open;
         }
-        (answer, free)
+        free
     }
 
     /// What a version from before the record leaves of a post: no record.
@@ -1001,4 +1063,348 @@ async fn the_post_record_read() {
         unknown,
         Err(bsv_wallet_toolbox_rs::Error::NotFound { .. })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// POSTS IN FLIGHT: two posts of one payment at once, a post dropped, and the
+// moment between a post's answer and the write of its words.
+// ---------------------------------------------------------------------------
+
+impl Scene {
+    /// The next post made is answered `answer` once the gate is opened.
+    fn gate(&self, answer: Answer) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        self.script.lock().unwrap().push_back(Step {
+            gate: gate.clone(),
+            answer,
+        });
+        gate
+    }
+
+    /// Whether `n` posts have reached the broadcasters.
+    async fn until_posts(&self, n: usize) -> bool {
+        for _ in 0..250 {
+            if self.calls.load(SeqCst) >= n {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// Every request is as one whose last write was `secs` ago: the
+    /// send-waiting pass posts one whose post has lasted a minute.
+    async fn aged(&self, secs: i64) {
+        let then = chrono::Utc::now() - chrono::Duration::seconds(secs);
+        sqlx::query("UPDATE proven_tx_reqs SET created_at = ?1, updated_at = ?1")
+            .bind(then)
+            .execute(self.store.writer())
+            .await
+            .unwrap();
+        let waiting: Vec<String> = sqlx::query_scalar("SELECT txid FROM proven_tx_reqs")
+            .fetch_all(self.store.pool())
+            .await
+            .unwrap();
+        for txid in &waiting {
+            offer_clock::last_post_at(&self.store, txid, then).await;
+        }
+    }
+}
+
+/// A door that posts a payment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Door {
+    /// `createAction`, the wallet's own post.
+    Create,
+    /// `signAction`, the wallet's own post.
+    Sign,
+    /// A stored `sendWith` naming the payment.
+    SendWith,
+    /// The send-waiting pass.
+    Pass,
+    /// The lost-proof announce.
+    Announce,
+}
+
+/// `door` posts in a task of its own: a payment it makes, or `txid`.
+fn start(s: &Arc<Scene>, door: Door, txid: Option<String>) -> JoinHandle<()> {
+    let s = s.clone();
+    tokio::spawn(async move {
+        match door {
+            Door::Create => {
+                let _ = s.wallet.create_action(pay(NOW, &[]), Some(ORIGIN)).await;
+            }
+            Door::Sign => {
+                s.sign().await;
+            }
+            Door::SendWith => {
+                let named = send_alone(&txid.unwrap());
+                let _ = s.wallet.process_action(named, Some(ORIGIN)).await;
+            }
+            Door::Pass => {
+                let pass = s.store.send_waiting_transactions(Duration::from_secs(30));
+                let _ = pass.await;
+            }
+            Door::Announce => {
+                let _ = s.store.announce_lost_proof(&txid.unwrap()).await;
+            }
+        }
+    })
+}
+
+/// Two posts of one payment in flight: `first` then `second`, each waiting
+/// at the broadcasters. The payment, and each post's gate and task.
+struct InFlight {
+    txid: String,
+    posts: [(Arc<Semaphore>, JoinHandle<()>); 2],
+}
+
+async fn two_in_flight(
+    s: &Arc<Scene>,
+    first: Door,
+    second: Door,
+    answers: [Answer; 2],
+) -> InFlight {
+    let name = format!("{first:?} then {second:?}");
+    // What stands before the first post.
+    let made = match first {
+        Door::SendWith => Some(s.create(KEPT, &[]).await),
+        Door::Pass | Door::Announce => Some(s.create(QUEUED, &[]).await),
+        Door::Create | Door::Sign => None,
+    };
+    let gates = answers.map(|answer| s.gate(answer));
+    s.aged(61).await;
+    let before = s.calls.load(SeqCst);
+    let one = start(s, first, made.clone());
+    assert!(s.until_posts(before + 1).await, "{name}: the first posts");
+    let txid = match made {
+        Some(txid) => txid,
+        None => s.newest().await,
+    };
+    s.aged(61).await;
+    let two = start(s, second, Some(txid.clone()));
+    assert!(s.until_posts(before + 2).await, "{name}: both in flight");
+    let [g1, g2] = gates;
+    InFlight {
+        txid,
+        posts: [(g1, one), (g2, two)],
+    }
+}
+
+/// The post behind `gate` is answered and its path ends.
+async fn reports(gate: &Semaphore, task: JoinHandle<()>) {
+    gate.add_permits(1);
+    let ended = tokio::time::timeout(Duration::from_secs(20), task).await;
+    ended.expect("the post's path ends").unwrap();
+}
+
+/// TWO POSTS OF ONE PAYMENT IN FLIGHT. The first to report is refused by
+/// every broadcaster while the other has not reported: the abort is refused
+/// and the read says `unanswered`. Once the other reports the same, the
+/// abort is granted and the coins are free. In both orders of report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_with_a_post_in_flight_is_not_aborted() {
+    use Door::*;
+    let pairs = [
+        (Create, Pass),
+        (Sign, Pass),
+        (SendWith, Pass),
+        (Pass, SendWith),
+        (Create, SendWith),
+        (Sign, SendWith),
+        (SendWith, SendWith),
+        (Pass, Pass),
+        (Announce, Pass),
+        (Pass, Announce),
+        (Create, Announce),
+        (SendWith, Announce),
+        (Announce, Announce),
+    ];
+    let mut wrong = Vec::new();
+    for (first, second) in pairs {
+        for older_first in [true, false] {
+            let s = Arc::new(scene().await);
+            let flight = two_in_flight(&s, first, second, [REFUSED, REFUSED]).await;
+            let txid = flight.txid;
+            let name = format!(
+                "{first:?} then {second:?}, the {} reports first",
+                if older_first { "older" } else { "newer" }
+            );
+            let [older, newer] = flight.posts;
+            let (one, other) = if older_first {
+                (older, newer)
+            } else {
+                (newer, older)
+            };
+            let coins = s.coins_of(&txid).await;
+            assert!(!coins.is_empty(), "{name}: it holds a coin");
+            let both = (
+                s.record(&txid).await.unanswered,
+                s.abort_holding(&txid, &coins).await,
+            );
+            reports(&one.0, one.1).await;
+            let one_left = (
+                s.record(&txid).await.unanswered,
+                s.abort_holding(&txid, &coins).await,
+            );
+            reports(&other.0, other.1).await;
+            let none = (
+                s.record(&txid).await.unanswered,
+                s.abort_holding(&txid, &coins).await,
+            );
+            println!("PAIR {name}: both in flight {both:?}; one reported {one_left:?}; both reported {none:?}");
+            let right = both == (true, ("refused", false))
+                && one_left == (true, ("refused", false))
+                && none == (false, ("aborted", true));
+            if !right {
+                wrong.push(name);
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "aborted with a post in flight, or held after: {wrong:#?}"
+    );
+}
+
+/// The other post is TAKEN after the first was refused by all: the payment
+/// was never on offer in between, and it stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_in_flight_that_is_then_taken_finds_its_payment_standing() {
+    for (first, second) in [(Door::Create, Door::Pass), (Door::Pass, Door::SendWith)] {
+        let s = Arc::new(scene().await);
+        let flight = two_in_flight(&s, first, second, [REFUSED, TAKEN]).await;
+        let txid = flight.txid;
+        let [older, newer] = flight.posts;
+        reports(&older.0, older.1).await;
+        assert_eq!(
+            s.abort_at_the_store(&txid).await,
+            ("refused", false),
+            "{first:?}, {second:?}"
+        );
+        reports(&newer.0, newer.1).await;
+        assert_eq!(
+            s.abort_at_the_store(&txid).await,
+            ("refused", false),
+            "{first:?}, {second:?}"
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+            .bind(&txid)
+            .fetch_one(s.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "unproven", "{first:?}, {second:?}");
+    }
+}
+
+/// A DROPPED POST IS NOT IN FLIGHT. A post whose call is dropped while the
+/// broadcasters have not answered (a host's timeout round `createAction`, a
+/// task ended), and one whose call erred: the payment is held by the mark on
+/// disk, as before, and the next post that reports settles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_post_does_not_hold_its_payment() {
+    // The wallet's own post, dropped by its caller's timeout.
+    let s = Arc::new(scene().await);
+    let _never = s.gate(REFUSED);
+    let call = s.wallet.create_action(pay(NOW, &[]), Some(ORIGIN));
+    assert!(tokio::time::timeout(Duration::from_millis(600), call)
+        .await
+        .is_err());
+    let txid = s.newest().await;
+    assert_eq!(
+        s.abort_at_the_store(&txid).await,
+        ("refused", false),
+        "cut off: the mark on disk"
+    );
+    s.answers(REFUSED);
+    s.send_waiting().await;
+    assert_eq!(
+        s.abort_at_the_store(&txid).await,
+        ("aborted", true),
+        "createAction dropped"
+    );
+
+    // A path inside the store, its task ended in the post; and with it a
+    // second post dropped the same way.
+    for door in [Door::Pass, Door::SendWith, Door::Announce] {
+        let s = Arc::new(scene().await);
+        let flight = two_in_flight(&s, door, Door::Pass, [REFUSED, REFUSED]).await;
+        let txid = flight.txid;
+        for (_gate, task) in flight.posts {
+            task.abort();
+            let _ = task.await;
+        }
+        assert_eq!(
+            s.abort_at_the_store(&txid).await,
+            ("refused", false),
+            "{door:?} cut off"
+        );
+        s.answers(REFUSED);
+        s.send_waiting().await;
+        assert_eq!(
+            s.abort_at_the_store(&txid).await,
+            ("aborted", true),
+            "{door:?} dropped"
+        );
+    }
+
+    // A post whose call erred beside one in flight: the one in flight
+    // holds it, and its words settle it.
+    let s = Arc::new(scene().await);
+    let flight = two_in_flight(&s, Door::Create, Door::Pass, [Answer::CallErrs, REFUSED]).await;
+    let txid = flight.txid;
+    let [erred, waits] = flight.posts;
+    reports(&erred.0, erred.1).await;
+    assert_eq!(
+        s.abort_at_the_store(&txid).await,
+        ("refused", false),
+        "the other is in flight"
+    );
+    reports(&waits.0, waits.1).await;
+    assert_eq!(
+        s.abort_at_the_store(&txid).await,
+        ("aborted", true),
+        "the erred post holds nothing"
+    );
+}
+
+/// NO WINDOW AT THE REPORT. The last post in flight has its answer, every
+/// broadcaster refusing, and its words are not written yet (the writer is
+/// held): an abort that reaches the writer ahead of them is refused. Once
+/// they are written it is granted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_ahead_of_the_words_write_is_refused() {
+    for second in [Door::Pass, Door::SendWith, Door::Announce] {
+        let s = Arc::new(scene().await);
+        let flight = two_in_flight(&s, Door::Create, second, [REFUSED, REFUSED]).await;
+        let txid = flight.txid;
+        let [older, newer] = flight.posts;
+        reports(&older.0, older.1).await;
+        // The writer is held; the abort waits for it first, then the words.
+        let held = s.store.writer().acquire().await.unwrap();
+        let abort = {
+            let (s, txid) = (s.clone(), txid.clone());
+            tokio::spawn(async move { s.abort_at_the_store(&txid).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        newer.0.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !newer.1.is_finished(),
+            "{second:?}: its words wait for the writer"
+        );
+        drop(held);
+        assert_eq!(
+            abort.await.unwrap(),
+            ("refused", false),
+            "{second:?}: ahead of the words"
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(20), newer.1).await;
+        ended.expect("the post's path ends").unwrap();
+        assert_eq!(
+            s.abort_at_the_store(&txid).await,
+            ("aborted", true),
+            "{second:?}: the words written"
+        );
+    }
 }

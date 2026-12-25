@@ -168,18 +168,29 @@ fn the_set(
 /// broadcaster's word is never an error to the caller (bsv-stack-lean
 /// #66): every outcome but a success leaves the transaction `sending` and
 /// the monitor re-asks on the cadence.
+///
+/// `in_flight` is the caller's guard of this post (#945), taken before the
+/// store wrote the post's start: it takes every transaction the bundle
+/// carries whole before the bytes leave, and the caller drops it after
+/// this returns, the words written.
 pub(super) async fn post_action_with_named<S, V>(
     storage: &S,
     services: &V,
     txid: &str,
     beef_bytes: &[u8],
     send_with_results: &mut Option<Vec<SendWithResult>>,
+    in_flight: &crate::storage::PostInFlight,
 ) where
     S: WalletStorageProvider,
     V: WalletServices,
 {
     let named = moved_in_this_call(storage, txid, send_with_results.as_deref()).await;
     let (beef, txids) = the_set(txid, beef_bytes, named);
+    in_flight.cover(&txids);
+    if let Ok(bundle) = Beef::from_binary(&beef) {
+        let whole = bundle.txs().iter().filter(|tx| !tx.is_txid_only());
+        in_flight.cover(&whole.map(|tx| tx.txid().to_string()).collect::<Vec<_>>());
+    }
     tracing::debug!(txid = %txid, txids = ?txids, beef_len = beef.len(), "Posting the action and its named transactions");
     let (words, fault): (Vec<PostBeefResult>, Option<String>) =
         match services.post_beef(&beef, &txids).await {

@@ -2136,6 +2136,16 @@ impl WalletStorageProvider for WalletStorageManager {
         }
     }
 
+    /// The active store's guard, taken under no lock of the manager's: it
+    /// waits for no call in progress. One that holds nothing with no active
+    /// store.
+    async fn post_in_flight(&self, txids: &[String]) -> crate::storage::PostInFlight {
+        match self.get_active().await {
+            Ok(active) => active.post_in_flight(txids).await,
+            Err(_) => crate::storage::PostInFlight::inert(),
+        }
+    }
+
     /// The active store's; before the first open, the store ahead in the
     /// order. Empty with no store, as a store answers before `migrate`.
     fn storage_identity_key(&self) -> String {

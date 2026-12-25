@@ -1,7 +1,7 @@
 //! What the store knows of a payment's posts (#945): that its bytes were
 //! written as leaving, whether a post of them has not reported, and each
-//! broadcaster's latest word about them. `abortAction` reads it and asks
-//! nobody.
+//! broadcaster's latest word about them; and, in memory, which posts of it
+//! are in flight in this process. `abortAction` reads both and asks nobody.
 //!
 //! WRITTEN AS LEAVING, ahead of every post and in the write that commits
 //! before it (`recovery_records::record_posted_on`, which every path that
@@ -13,10 +13,34 @@
 //! travels with a sync, so a store that later holds the payment reads the
 //! same.
 //!
-//! OPEN is a flag, not a count: a post's start sets it and that post's words
-//! clear it ([`answered_on`]). It holds the name of the post (its bundle),
-//! so the words of one post close it on every transaction that post carried
-//! whole and on no other.
+//! OPEN is a flag, not a count: one name, that of the post that started
+//! last (its bundle). The words of a post about the transaction it was
+//! posted for clear the flag there, whichever post set it ([`answered_on`]);
+//! on each other transaction that post carried whole they clear it only
+//! where it still holds that post's own name. The flag is what a kill
+//! leaves: it cannot tell a slow post from a dead one, and it does not say
+//! how many posts are out.
+//!
+//! IN FLIGHT is what this process knows and the disk does not
+//! (`storage::in_flight`): each post takes a guard, ahead of the write of
+//! its start, for every transaction its bundle carries whole (the set the
+//! start is written for), and holds it until its words are written, or
+//! until its path ends any other way: an error, or a call that is dropped
+//! (the guard's drop ends it). The five paths in the store take theirs
+//! directly ([`StorageSqlx::in_flight`](super::StorageSqlx)); the wallet,
+//! which posts outside the store, takes its own through
+//! `WalletStorageProvider::post_in_flight`: over the payment, the named
+//! transactions sent with it and the transactions it spends before the
+//! store's write of the start commits, over the rest of what its bundle
+//! carries whole (an unproven ancestor further back) once the bundle is
+//! built, before the bytes leave; and it holds it across the post and the
+//! report of its words. So two posts of
+//! one payment may be out at once, and the first to report settles nothing
+//! while the other is in flight. No post waits for another or is skipped:
+//! only the abort and the read ask. The knowledge is this process's, one
+//! store a file a process: a second process on the file, or a second open
+//! of it, knows nothing of this one's posts, and after a kill only the mark
+//! on disk is left, which the next post that reports settles.
 //!
 //! THE WORDS, in the write that records what a post was answered: for every
 //! transaction the post carried whole, each broadcaster the words name is
@@ -34,15 +58,18 @@
 //! double-spend word (the broadcaster holds both spends), the bare `error`,
 //! and silence.
 //!
-//! THE RULE ([`PostRecord::left`]): a payment written as leaving may have
-//! left where a post of it is open, or no broadcaster is on record, or any
-//! broadcaster's latest word is not "keeps nothing". One with no such record
+//! THE RULE ([`PostRecord::left`], on the record
+//! [`StorageSqlx::post_record_on`](super::StorageSqlx) reads): a payment may
+//! have left while a post of it is in flight in this process, whatever the
+//! disk says. With none in flight, one written as leaving may have left
+//! where a post of it is open, or no broadcaster is on record, or any
+//! broadcaster's latest word is not "keeps nothing"; one with no such record
 //! is answered by its status, as before this record was kept. No clock ends
-//! it. A post that ended with no words at all (the call's error, the process
-//! killed, the words' write failed) leaves the payment unabortable until the
-//! next post of it reports its words, and then the broadcasters those words
-//! name decide: who received the bytes of a post that never reported is not
-//! known to the store.
+//! it. A post that ended with no words at all (the call's error, the call
+//! dropped, the process killed, the words' write failed) is not in flight,
+//! and leaves the payment unabortable until the next post of it reports its
+//! words; then the broadcasters those words name decide: who received the
+//! bytes of a post that never reported is not known to the store.
 
 use sqlx::sqlite::SqliteConnection;
 
@@ -276,7 +303,7 @@ pub(super) async fn answered_on(
 }
 
 /// The post record of `txid`, as the store holds it now.
-pub(super) async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> {
+async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> {
     let mut record = PostRecord {
         txid: txid.to_string(),
         written_as_leaving: false,
@@ -336,6 +363,25 @@ pub(super) async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<P
 }
 
 impl super::StorageSqlx {
+    /// A post of `txids`, the transactions its bundle carries whole, is in
+    /// flight in this process until the guard is dropped. Taken ahead of
+    /// the write of the post's start, kept past the write of its words.
+    pub(crate) fn in_flight(&self, txids: &[String]) -> crate::storage::PostInFlight {
+        self.posts_in_flight.guard(txids)
+    }
+
+    /// The post record of `txid` as this process knows it: [`read_on`], and
+    /// `unanswered` while a post of it is in flight here.
+    pub(super) async fn post_record_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+    ) -> Result<PostRecord> {
+        let mut record = read_on(conn, txid).await?;
+        record.unanswered |= self.posts_in_flight.holds(txid);
+        Ok(record)
+    }
+
     /// [`answered_on`] for the post of `txid` that carried `carried` whole,
     /// in a write of its own, for a path whose answer has no write of its
     /// own to join. A failure is logged and leaves the post open: the
@@ -368,7 +414,8 @@ impl super::StorageSqlx {
             entity: "transaction".to_string(),
             id: format!("reference or txid '{of}'"),
         })?;
-        read_on(&mut conn, found.txid.as_deref().unwrap_or_default()).await
+        self.post_record_on(&mut conn, found.txid.as_deref().unwrap_or_default())
+            .await
     }
 }
 

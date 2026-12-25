@@ -534,10 +534,11 @@ pub struct PostRecord {
     /// is "no record", not "never posted": a version from before the record
     /// posts and writes none.
     pub written_as_leaving: bool,
-    /// What a broadcaster holds of it is not known: a post written as
-    /// leaving has not reported its words (the call failed, the process
-    /// ended first, or it is in flight), no broadcaster is on record, or one
-    /// on record was silent at its latest word.
+    /// What a broadcaster holds of it is not known: a post of it is in
+    /// flight in this process, a post written as leaving has not reported
+    /// its words (the call failed, or the process ended first), no
+    /// broadcaster is on record, or one on record was silent at its latest
+    /// word.
     pub unanswered: bool,
     /// Each broadcaster on record, once, with its latest word, by its name.
     pub answers: Vec<PostAnswer>,
@@ -561,16 +562,17 @@ pub struct PostAnswer {
 }
 
 impl PostRecord {
-    /// Why the bytes may still be with a broadcaster, or `None`: nothing was
-    /// written as leaving, or no post is open and every broadcaster on
-    /// record (there is one) answered last that it keeps nothing.
-    /// `abortAction` refuses on a `Some`.
+    /// Why the bytes may still be with a broadcaster, or `None`: no post is
+    /// in flight and nothing was written as leaving, or no post is in
+    /// flight or open and every broadcaster on record (there is one)
+    /// answered last that it keeps nothing. `abortAction` refuses on a
+    /// `Some`.
     pub fn left(&self) -> Option<String> {
-        if !self.written_as_leaving {
-            return None;
-        }
         if self.unanswered {
             return Some("handed to a broadcaster, with no answer on record".to_string());
+        }
+        if !self.written_as_leaving {
+            return None;
         }
         let held = self.answers.iter().find(|answer| !answer.keeps_nothing)?;
         Some(format!(
@@ -1054,6 +1056,22 @@ pub trait WalletStorageProvider: WalletStorageSync {
     /// that check, as a `StorageSqlx` it forwards to does.
     async fn checks_received_beef_in_process(&self) -> bool {
         false
+    }
+
+    /// A post of `txids`, the transactions its bundle carries whole, is
+    /// about to be made by the caller and not by this storage (the wallet's
+    /// own post, #945): the guard that says so. The caller takes it before
+    /// the bytes leave, holds it across the post and the report of its
+    /// words, and drops it; [`PostInFlight::cover`] adds what the bundle
+    /// turns out to carry. While it lives a `StorageSqlx` refuses the abort
+    /// of each and reads its post record `unanswered`. It waits for nothing
+    /// and writes nothing. The default holds nothing: a storage that knows
+    /// nothing of posts in flight, and a remote store (`StorageClient`),
+    /// which keeps its own record; `WalletStorageManager` asks its active
+    /// store.
+    async fn post_in_flight(&self, txids: &[String]) -> crate::storage::PostInFlight {
+        let _ = txids;
+        crate::storage::PostInFlight::inert()
     }
 
     /// Get the storage identity key (owned, as `get_settings`).

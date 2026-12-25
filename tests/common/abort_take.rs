@@ -293,24 +293,45 @@ pub async fn without_post_record(store: &StorageSqlx, txid: &str) {
 ///
 /// A post this store made is on its record by then, and the abort is refused
 /// (#945); the release these tests start from is then the one a version that
-/// kept no such record made on the same file.
+/// kept no such record made on the same file. While the post is in flight
+/// in this process the store refuses the abort whatever the file says: that
+/// version is then another program on the file, a second opening of it,
+/// which knows nothing of this one's posts.
 pub async fn abort_now(f: &Fixture, cause: Cause) {
-    let abort = || {
-        f.store.abort_action(
-            &f.x,
-            AbortActionArgs {
-                reference: f.reference.clone(),
-            },
-        )
+    let args = || AbortActionArgs {
+        reference: f.reference.clone(),
     };
     let record = f.store.post_record(&f.x, &f.txid).await.unwrap();
     if record.written_as_leaving {
-        assert!(abort().await.is_err(), "a payment being posted is refused");
+        let refused = f.store.abort_action(&f.x, args()).await;
+        assert!(refused.is_err(), "a payment being posted is refused");
         without_post_record(&f.store, &f.txid).await;
     }
-    abort()
-        .await
-        .expect("the abort lands while the post is in flight");
+    let in_flight = f.store.post_record(&f.x, &f.txid).await.unwrap().unanswered;
+    if in_flight {
+        let refused = f.store.abort_action(&f.x, args()).await;
+        assert!(refused.is_err(), "a post in flight here holds the payment");
+        let (_, _, file): (i64, String, String) = sqlx::query_as("PRAGMA database_list")
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+        assert!(
+            !file.is_empty(),
+            "the store is a file another program can open"
+        );
+        // Opened and not made available: an opening's own passes (the index
+        // of inputs read again) are no part of that program's abort.
+        let other = StorageSqlx::open(&file).await.unwrap();
+        other
+            .abort_action(&f.x, args())
+            .await
+            .expect("another program's abort lands while the post is in flight");
+    } else {
+        f.store
+            .abort_action(&f.x, args())
+            .await
+            .expect("the abort lands, the store holding no record of a post");
+    }
     let x = f.x.user_id.unwrap();
     let spender = match cause {
         Cause::AbortSpentByOther => {
@@ -677,7 +698,16 @@ pub async fn cell_full(act: Act, cause: Cause, other_live: bool, review: bool) -
         }))
         .build();
     let services = AbortsInFlight::new(inner);
-    let storage = StorageSqlx::in_memory().await.unwrap();
+    // Send-waiting's cells are over a file: the release that lands during
+    // its post is another program's (`abort_now`), which opens the file.
+    let dir = tempfile::tempdir().unwrap();
+    let storage = match act {
+        Act::SendWaiting => {
+            let file = dir.path().join("store.sqlite");
+            StorageSqlx::open(file.to_str().unwrap()).await.unwrap()
+        }
+        _ => StorageSqlx::in_memory().await.unwrap(),
+    };
     storage
         .migrate("abort-take", &root.public_key().to_hex())
         .await

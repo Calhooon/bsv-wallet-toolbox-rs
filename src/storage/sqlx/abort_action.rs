@@ -200,12 +200,14 @@ pub(crate) async fn abort_on(
                 Some(&word),
             ));
         }
-        // THE RULE OF A POST (#945, `post_record.rs`): bytes written as
+        // THE RULE OF A POST (#945, `post_record.rs`): a payment with a post
+        // in flight in this process is not aborted, and bytes written as
         // leaving may still be with a broadcaster unless no post of them is
         // open and every broadcaster on record last kept nothing. Read
-        // from the store alone, under this write; nobody is asked. A payment
-        // with no such record is answered by its status, below.
-        let record = super::post_record::read_on(&mut db_tx, txid).await?;
+        // from this store and its memory alone, under this write; nobody is
+        // asked. A payment with no post in flight and no such record is
+        // answered by its status, below.
+        let record = storage.post_record_on(&mut db_tx, txid).await?;
         if let Some(word) = record.left() {
             return Err(Error::InvalidTransactionStatus(format!(
                 "cannot abort action: transaction {txid} was {word}; only a transaction every broadcaster keeps nothing of can be aborted"

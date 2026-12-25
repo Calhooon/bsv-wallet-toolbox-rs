@@ -705,7 +705,11 @@ pub async fn internalize_action_internal(
     super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
     // The door's post, the BEEF as it came, follows the commit, where there
     // are services to post with.
+    // In flight from before the start is written until the door has
+    // written what the post was answered (`post_record.rs`).
+    let mut _in_flight = None;
     if door_posts && storage.get_services().is_ok() {
+        _in_flight = Some(storage.in_flight(&carried_whole));
         recovery_records::record_posted_on(&mut tx, &carried_whole).await?;
     }
 

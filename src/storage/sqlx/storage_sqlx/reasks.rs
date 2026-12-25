@@ -463,6 +463,8 @@ impl StorageSqlx {
             };
             // A store that cannot take the record ends the pass: nothing was
             // tried, and the payment stays due.
+            // In flight until this offer's words are written.
+            let _in_flight = self.in_flight(&carried);
             self.record_posted(&carried).await?;
             let words = services.post_beef(&beef, &[txid.to_string()]).await;
             let words = words.unwrap_or_else(|e| {

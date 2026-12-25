@@ -305,6 +305,8 @@ pub struct StorageSqlx {
     /// The transactions a BEEF walk asked the providers a proof of a moment
     /// ago: no walk asks again until the interval has passed.
     proof_asks: Arc<super::create_action::ProofAsks>,
+    /// The posts in flight in this process (`post_record.rs`, #945).
+    pub(in crate::storage::sqlx) posts_in_flight: Arc<crate::storage::PostsInFlight>,
     /// The host's pace for offering a payment again, and when the next
     /// re-ask is due.
     offer_clock: Arc<reasks::OfferClock>,
@@ -361,6 +363,7 @@ impl Clone for StorageSqlx {
             broadcast_memory: Arc::clone(&self.broadcast_memory),
             in_flight_picks: Arc::clone(&self.in_flight_picks),
             proof_asks: Arc::clone(&self.proof_asks),
+            posts_in_flight: Arc::clone(&self.posts_in_flight),
             offer_clock: Arc::clone(&self.offer_clock),
             withheld: Arc::clone(&self.withheld),
             changes: Arc::clone(&self.changes),
@@ -529,6 +532,7 @@ impl StorageSqlx {
             broadcast_memory,
             in_flight_picks: Default::default(),
             proof_asks: Default::default(),
+            posts_in_flight: Default::default(),
             offer_clock: Default::default(),
             withheld: Default::default(),
             changes,

@@ -521,6 +521,9 @@ impl StorageSqlx {
             // Update status to sending: only a request still waiting. One
             // another write moved since this pass picked it (a retire, a
             // take, a proof) keeps its word and is not posted.
+            // In flight from before the start is written until this
+            // request's words and statuses are (`post_record.rs`).
+            let _in_flight = self.in_flight(&carried);
             let mut tx = self.write_tx().await?;
             let waiting = sqlx::query("UPDATE proven_tx_reqs SET status = 'sending', updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
                 .bind(now)

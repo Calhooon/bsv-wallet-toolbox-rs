@@ -350,6 +350,8 @@ impl StorageSqlx {
             )));
         }
         let (beef, carried) = self.beef_to_announce(txid).await?;
+        // In flight until the announce's words are written.
+        let _in_flight = self.in_flight(&carried);
         self.record_posted(&carried).await?;
         let results = services.post_beef(&beef, &[txid.to_string()]).await?;
         self.record_post_answers(txid, &carried, &results).await;

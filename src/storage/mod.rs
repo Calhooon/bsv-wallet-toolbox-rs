@@ -23,6 +23,7 @@
 //! - `WalletStorageManager` - Orchestrates multiple providers with active/backup
 
 pub mod entities;
+mod in_flight;
 mod traits;
 
 // Broadcast classification + BEEF validation (feature-independent)
@@ -53,6 +54,9 @@ pub mod client;
 // Future implementations
 // pub mod manager;
 
+pub use in_flight::PostInFlight;
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
+pub(crate) use in_flight::PostsInFlight;
 pub use traits::*;
 
 // Re-export storage implementations

@@ -902,6 +902,8 @@ async fn post_stored_actions(
     }
     let services = storage.get_services()?;
     let (beef, carried_whole) = stored_post_beef(storage, &posts).await?;
+    // In flight from before the start is written until the words are.
+    let _in_flight = storage.in_flight(&carried_whole);
     let posts = prepare_stored_posts(storage, user_id, &handles, &carried_whole).await?;
     if posts.iter().any(|post| post.status == "failed") {
         return Ok(stored_post_result(&posts));
