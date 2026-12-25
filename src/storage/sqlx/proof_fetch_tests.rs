@@ -20,7 +20,7 @@ use super::reorg_tests::{
 use super::StorageSqlx;
 use crate::services::mock::{MockResponse, MockWalletServices};
 use crate::services::{BlockHeader, GetMerklePathResult, WalletServices};
-use crate::storage::traits::{WalletStorageProvider, WalletStorageWriter};
+use crate::storage::traits::WalletStorageProvider;
 
 const HEIGHT: u32 = 100;
 
@@ -46,7 +46,7 @@ async fn aborted_with_a_fetchable_proof() -> (StorageSqlx, String, i64, i64) {
             )
             .bind(user)
             .bind(status)
-            .bind(format!("ref-{}-{user}", &txid[..8]))
+            .bind(format!("ref-{}-{status}", &txid[..8]))
             .bind(&txid)
             .bind(raw)
             .bind(now)
@@ -84,9 +84,8 @@ async fn aborted_with_a_fetchable_proof() -> (StorageSqlx, String, i64, i64) {
     let coin = output(parent, COINBASE_TXID, true).await;
     let action = row(user, &a, "failed", Some(raw.clone())).await;
     let own = output(action, &a, false).await;
-    let (other, _) = s.find_or_insert_user(&"b".repeat(66)).await.unwrap();
     sqlx::query("UPDATE transactions SET is_outgoing = 0 WHERE transaction_id = ?")
-        .bind(row(other.user_id, &a, "sending", Some(raw.clone())).await)
+        .bind(row(user, &a, "sending", Some(raw.clone())).await)
         .execute(s.writer())
         .await
         .unwrap();

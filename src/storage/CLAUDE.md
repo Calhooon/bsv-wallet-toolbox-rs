@@ -63,7 +63,7 @@ Write operations (extends `WalletStorageReader`):
 | `make_available()` | Initialize storage, return settings |
 | `migrate()` | Run database migrations |
 | `destroy()` | Delete all storage data |
-| `find_or_insert_user()` | Get or create user by identity key |
+| `find_or_insert_user()` | Get the store's user, or make it; a store holds one wallet, and another identity is refused (`SharedStore`) |
 | `abort_action()` | Cancel an in-progress action |
 | `create_action()` | Create a new transaction action |
 | `process_action()` | Process action after signing |
@@ -72,7 +72,7 @@ Write operations (extends `WalletStorageReader`):
 | `insert_certificate_field()` | Add a certificate field value |
 | `relinquish_certificate()` | Verify one match by user, type, certifier and serial, then soft-delete it in one write transaction; zero or multiple matches refuse with `BadRequest` and `Result must exist and be unique.` (#430) |
 | `relinquish_output()` | Release an output |
-| `update_transaction_status_after_broadcast()` | Update tx/proven_tx_req status after broadcast attempt |
+| `update_transaction_status_after_broadcast()` | Update tx/proven_tx_req status after broadcast attempt; `NotFound` for a txid the store holds no transaction of |
 | `review_status()` | Review storage status, clean up aged items |
 | `purge_data()` | Remove old completed/failed records |
 | `begin_transaction()` | Start a new transaction scope, returns `TrxToken` |
@@ -112,8 +112,8 @@ Background monitoring operations (extends `WalletStorageProvider`). Used by the 
 | `send_waiting_transactions()` | Broadcast transactions in unsent/sending status |
 | `abort_abandoned()` | Cancel stale unsigned/unprocessed transactions |
 | `un_fail()` | Attempt recovery of incorrectly failed transactions |
-| `review_status()` | Monitor-level status review across all users (no AuthId required); an invalid request fails its transaction, unless it was never broadcast, and voids its created outputs atomically, leaving consumed inputs unchanged; every terminal failed creator's outputs still `spendable = 1` are voided each pass, so a store from 0.13.0 heals on the pass after upgrade (#175) |
-| `purge_data()` | Monitor-level purge across all users (no AuthId required) |
+| `review_status()` | Monitor-level status review (no AuthId required); an invalid request fails its transaction, unless it was never broadcast, and voids its created outputs atomically, leaving consumed inputs unchanged; every terminal failed creator's outputs still `spendable = 1` are voided each pass, so a store from 0.13.0 heals on the pass after upgrade (#175) |
+| `purge_data()` | Monitor-level purge (no AuthId required) |
 | `try_acquire_task_lock()` | Acquire distributed lock for multi-instance support (default: always acquires) |
 | `release_task_lock()` | Release a previously acquired task lock (default: no-op) |
 | `update_proven_tx_req_status()` | Update proven_tx_req status (used by reorg task; default: logs warning) |
@@ -150,7 +150,7 @@ impl AuthId {
 }
 ```
 
-Every storage operation requires an `AuthId` to identify the authenticated user. It is the pair one store gave (`find_or_insert_user`, or the manager's `get_auth`); `StorageSqlx` refuses any other pair with `AuthenticationRequired`.
+Every storage operation requires an `AuthId` to identify the authenticated user. It is the pair one store gave (`find_or_insert_user`, or the manager's `get_auth`); `StorageSqlx` serves one identity: another is refused with `SharedStore`, and a number that is not its user's, or none, with `AuthenticationRequired`.
 
 ### Storage Info
 

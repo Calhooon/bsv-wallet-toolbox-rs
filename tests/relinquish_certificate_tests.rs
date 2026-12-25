@@ -112,27 +112,17 @@ async fn relinquish_certificate_known_serial_only_deletes_the_matching_tuple() {
         .insert_certificate(&fixture.auth, fixture.certificate())
         .await
         .unwrap();
-    for field in ["type", "certifier", "serial", "user"] {
+    for field in ["type", "certifier", "serial"] {
         let mut certificate = fixture.certificate();
-        let mut auth = fixture.auth.clone();
         match field {
             "type" => certificate.cert_type = "b3RoZXI=".into(),
             "certifier" => certificate.certifier = "other-certifier".into(),
             "serial" => certificate.serial_number = "b3RoZXI=".into(),
-            "user" => {
-                let (user, _) = fixture
-                    .storage
-                    .find_or_insert_user("other-user")
-                    .await
-                    .unwrap();
-                auth = AuthId::with_user_id("other-user", user.user_id);
-                certificate.user_id = user.user_id;
-            }
             _ => unreachable!(),
         }
         fixture
             .storage
-            .insert_certificate(&auth, certificate)
+            .insert_certificate(&fixture.auth, certificate)
             .await
             .unwrap();
     }

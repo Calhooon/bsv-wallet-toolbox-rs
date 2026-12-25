@@ -530,6 +530,9 @@ pub(crate) async fn apply_take_on(
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
     }
     record_last_take_on(conn, txid, takers).await?;
+    if !failed.is_empty() || rows == TakeRows::LiftFailed {
+        super::contested_change::record_standing_on(conn, txid, now).await?;
+    }
     Ok(TakeApplied::Applied)
 }
 
@@ -574,7 +577,7 @@ async fn standing_refusal_on(
     if let Some(root) = &standing.unrecorded_root {
         // A stored proof the tracker confirmed now: recorded in this write,
         // so the next read is a record's.
-        super::proof_root_checks::record_root_checked_on(conn, &competitor, standing.height, root)
+        super::proof_root_checks::confirm_held_root_on(conn, &competitor, standing.height, root)
             .await?;
     }
     note_take_refused(conn, txid, Some(&competitor), &[], takers, now).await?;

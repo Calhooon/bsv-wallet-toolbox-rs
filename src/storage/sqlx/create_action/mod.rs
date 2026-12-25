@@ -452,6 +452,13 @@ impl Door<'_> {
         // existing spend, then reserve it (ts-stack@edf6e03 createAction.ts:399-436).
         for input in &extended_inputs {
             update_output_spent(&mut tx, input, transaction_id).await?;
+            // A coin from outside has no row to mark: where the action is not
+            // signed in this write, whose bytes would say it, the action is
+            // recorded as naming it.
+            if input.output.is_none() && self.then.is_none() {
+                super::spends::record_named_on(&mut tx, transaction_id, &input.txid, input.vout)
+                    .await?;
+            }
         }
 
         // Step 10: Calculate net satoshis (change received - change spent)
@@ -723,12 +730,14 @@ impl Door<'_> {
                     hash.reverse();
                     hex::encode(hash)
                 };
+                let inputs = super::process_action::ActionInputs::made(&created.inputs);
                 // The signed transaction under the node's word before
                 // processAction's writes and the post (#450): local CPU and
                 // reads on this connection, no provider awaited. Its sources
                 // are untrimmed: the assembly (every option, #463), then the
-                // store.
+                // store. That its inputs are the action's is asked first.
                 if let Some(tip) = self.own_tip {
+                    inputs.check_bytes(&raw_tx).map_err(DoorRefusal::Process)?;
                     judge_own_tx(
                         &mut tx,
                         assembled.as_deref(),
@@ -759,6 +768,7 @@ impl Door<'_> {
                     &mut tx,
                     user_id,
                     &process,
+                    inputs,
                     &trimmed,
                 )
                 .await

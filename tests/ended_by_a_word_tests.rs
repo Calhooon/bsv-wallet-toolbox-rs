@@ -1,0 +1,151 @@
+//! A PAYMENT ENDED BY A WORD THAT THE NETWORK MAY HOLD (#967): the coin of one
+//! the network was seen to have is not opened by another action's abort.
+#![cfg(feature = "sqlite")]
+
+#[path = "common/received_spend.rs"]
+mod common;
+#[path = "common/standing.rs"]
+mod standing;
+
+use std::sync::Arc;
+
+use bsv_rs::primitives::{to_base64, PrivateKey};
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::{
+    MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter,
+};
+use standing::*;
+
+/// Services by which every coin reads unspent, or none does.
+fn unspent_is(answer: bool) -> MockWalletServices {
+    MockWalletServices::builder()
+        .is_utxo_response(MockResponse::Success(answer))
+        .build()
+}
+
+/// A is aborted, B takes its coin, the network is seen to hold A, then
+/// `doubled` or not a word ends A. The store, the wallet, the coin, A, B.
+async fn seen_then_ended(doubled: bool) -> (StorageSqlx, W, String, String, String) {
+    let (store, w, funds) = funded(1).await;
+    let a = pay(&w, 1000).await;
+    abort(&w, &a).await;
+    let b = to_base64(&unsigned(&w, 1000).await);
+    seen(&store, &a).await;
+    MonitorStorage::mark_transaction_rejected(&store, &a, doubled)
+        .await
+        .unwrap();
+    assert_eq!(word(&store, &a).await, "failed");
+    (store, w, funds[0].clone(), a, b)
+}
+
+/// B's abort leaves the coin to A, and the review opens it once a provider
+/// answers it unspent.
+#[tokio::test]
+async fn the_coin_of_a_payment_seen_and_then_refused_is_asked_of_before_it_opens() {
+    for doubled in [true, false] {
+        let (store, w, fund, a, b) = seen_then_ended(doubled).await;
+        abort(&w, &b).await;
+        assert_eq!(coin(&store, &fund).await, (false, Some(a.clone())));
+        assert!(!listed(&w).await.contains(&fund));
+        assert!(!offered(&store, &w, &fund).await);
+
+        // The network took the coin: the review leaves it.
+        store.set_services(Arc::new(unspent_is(false)));
+        MonitorStorage::un_fail(&store).await.unwrap();
+        assert_eq!(coin(&store, &fund).await, (false, Some(a)));
+
+        sql(
+            &store,
+            "UPDATE locked_input_checks SET next_check_at = datetime('now', ?)",
+            "-1 minutes",
+        )
+        .await;
+        store.set_services(Arc::new(unspent_is(true)));
+        MonitorStorage::un_fail(&store).await.unwrap();
+        assert_eq!(coin(&store, &fund).await, (true, None), "{doubled}");
+    }
+}
+
+/// A given up and never seen holds nothing: the coin is free at once.
+#[tokio::test]
+async fn the_coin_of_a_payment_given_up_opens_at_once() {
+    let (store, w, funds) = funded(1).await;
+    let a = pay(&w, 1000).await;
+    abort(&w, &a).await;
+    let b = to_base64(&unsigned(&w, 1000).await);
+    abort(&w, &b).await;
+    assert_eq!(coin(&store, &funds[0]).await, (true, None));
+}
+
+/// A spent two coins; C, which took one of them, is proven: A cannot be
+/// mined, whatever a word said, and the coin B gives back is free at once.
+#[tokio::test]
+async fn a_checked_proof_against_the_payment_leaves_its_other_coin_free() {
+    for proven in [false, true] {
+        let (store, w, funds) = funded(2).await;
+        let a = pay(&w, 12000).await;
+        abort(&w, &a).await;
+        // A payment takes every coin it finds: the first is set aside.
+        let set = "UPDATE outputs SET spendable = 0 WHERE txid = ?";
+        sql(&store, set, &funds[0]).await;
+        let c = pay(&w, 100).await;
+        let back = "UPDATE outputs SET spendable = 1 WHERE txid = ?";
+        sql(&store, back, &funds[0]).await;
+        let b = to_base64(&unsigned(&w, 100).await);
+        seen(&store, &a).await;
+        MonitorStorage::mark_transaction_rejected(&store, &a, true)
+            .await
+            .unwrap();
+        if proven {
+            mined(&store, &c).await;
+        }
+        abort(&w, &b).await;
+        assert_eq!(coin(&store, &funds[0]).await.0, proven);
+    }
+}
+
+/// A store from before the table of what broadcasters said was in it: its
+/// opening gives it one, and an abort, which reads it, ends the payment.
+#[tokio::test]
+async fn a_store_that_had_no_broadcast_memory_opens_and_aborts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older.db").to_str().unwrap().to_string();
+    let root = PrivateKey::random();
+    let wallet = |store: StorageSqlx| async {
+        store.make_available().await.unwrap();
+        store.set_chain_tracker(Arc::new(Headers)).await;
+        let w = Wallet::new(Some(root.clone()), store, unspent()).await;
+        w.unwrap()
+    };
+    let store = StorageSqlx::open(&path).await.unwrap();
+    store.migrate("older", &"1".repeat(64)).await.unwrap();
+    let w: W = wallet(store.clone()).await;
+    let mut coins = Vec::new();
+    let mut paid = Vec::new();
+    for suffix in &SUFFIXES[..2] {
+        coins.push(fund(&root, &w, suffix).await);
+        paid.push(pay(&w, 9_000).await);
+    }
+    let waits = &paid[1];
+    let queued = "UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?";
+    sql(&store, queued, waits).await;
+    let row = "UPDATE transactions SET status = 'unprocessed' WHERE txid = ?";
+    sql(&store, row, waits).await;
+    sqlx::raw_sql("DROP TABLE broadcast_seen; DROP TABLE broadcast_prefs")
+        .execute(store.writer())
+        .await
+        .unwrap();
+    store.pool().close().await;
+    store.writer().close().await;
+
+    let store = StorageSqlx::open(&path).await.unwrap();
+    let w: W = wallet(store.clone()).await;
+    for txid in &paid {
+        abort(&w, txid).await;
+        assert_eq!(word(&store, txid).await, "failed");
+        assert_eq!(request(&store, txid).await.unwrap(), "invalid");
+    }
+    for source in &coins {
+        assert_eq!(coin(&store, source).await, (true, None));
+    }
+}

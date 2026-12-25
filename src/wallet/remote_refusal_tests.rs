@@ -63,6 +63,9 @@ enum Meets {
 pub(super) struct Server {
     store: StorageSqlx,
     meets: Mutex<Meets>,
+    /// Ahead of the next `processAction`: the word of a request made for its
+    /// transaction, and what is changed of the action first.
+    ahead: Mutex<Option<(&'static str, &'static str)>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -157,6 +160,38 @@ impl Server {
         }
     }
 
+    /// The action as a sync can leave it: `unprocessed`
+    /// with its request. Then `change`, its `?` the action.
+    async fn request_ahead(&self, args: &StorageProcessActionArgs, word: &str, change: &str) {
+        let action: i64 =
+            sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE reference = ?")
+                .bind(args.reference.as_ref().unwrap())
+                .fetch_one(self.store.writer())
+                .await
+                .unwrap();
+        let mut tx = self.store.write_tx().await.unwrap();
+        sqlx::query("UPDATE transactions SET status = 'unprocessed', txid = ?, raw_tx = ? WHERE transaction_id = ?")
+            .bind(&args.txid)
+            .bind(&args.raw_tx)
+            .bind(action)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO proven_tx_reqs (txid, status, raw_tx, input_beef, notify, created_at, updated_at) \
+             SELECT txid, ?, raw_tx, input_beef, json_object('transactionIds', json_array(transaction_id)), \
+             created_at, updated_at FROM transactions WHERE transaction_id = ?",
+        )
+        .bind(word)
+        .bind(action)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let change = sqlx::query(sqlx::AssertSqlSafe(change)).bind(action);
+        change.execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
     async fn serve(self: Arc<Self>, mut stream: TcpStream) {
         let Some(request) = read_request(&mut stream).await else {
             return;
@@ -167,6 +202,14 @@ impl Server {
             "processAction" => *self.meets.lock().unwrap(),
             _ => Meets::Store(Form::Reference),
         };
+        let ahead = match method {
+            "processAction" => self.ahead.lock().unwrap().take(),
+            _ => None,
+        };
+        if let Some((word, change)) = ahead {
+            let args = serde_json::from_value(request["params"][1].clone()).unwrap();
+            self.request_ahead(&args, word, change).await;
+        }
         let (status, body) = match meets {
             Meets::Unavailable => ("503 Service Unavailable", b"try later".to_vec()),
             Meets::Store(form) => {
@@ -202,6 +245,7 @@ pub(super) async fn served(
     let server = Arc::new(Server {
         store,
         meets: Mutex::new(Meets::Store(Form::Reference)),
+        ahead: Mutex::default(),
         calls: Mutex::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -223,6 +267,14 @@ struct Remote {
     server: Arc<Server>,
     wallet: Wallet<StorageClient<ProtoWallet>, MockWalletServices>,
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Door {
+    Sign,
+    Create,
+}
+
+const DOORS: [Door; 2] = [Door::Sign, Door::Create];
 
 /// What the store holds of an action: its status and the coins it holds.
 #[derive(Debug, PartialEq, Eq)]
@@ -306,6 +358,65 @@ impl Remote {
         .fetch_one(self.server.store.pool())
         .await
         .unwrap()
+    }
+
+    /// The word of the newest action's request.
+    async fn request(&self) -> String {
+        sqlx::query_scalar(
+            "SELECT status FROM proven_tx_reqs WHERE txid = \
+             (SELECT txid FROM transactions ORDER BY transaction_id DESC LIMIT 1)",
+        )
+        .fetch_one(self.server.store.pool())
+        .await
+        .unwrap()
+    }
+
+    /// The monitor's passes that send or raise a payment, two days on.
+    async fn passes(&self) {
+        let store = &self.server.store;
+        for _ in 0..2 {
+            for table in ["transactions", "proven_tx_reqs"] {
+                let old = chrono::Utc::now() - chrono::Duration::days(2);
+                let sql = format!("UPDATE {table} SET created_at = ?1, updated_at = ?1");
+                let aged = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(old);
+                aged.execute(store.writer()).await.unwrap();
+            }
+            store.synchronize_transaction_statuses().await.unwrap();
+            store
+                .send_waiting_transactions(Duration::ZERO)
+                .await
+                .unwrap();
+            MonitorStorage::review_status(store).await.unwrap();
+        }
+    }
+
+    /// The posts of the server's store and of the wallet.
+    fn posts(&self) -> usize {
+        self.scene.wallet.services().call_count("post_beef")
+            + self.wallet.services().call_count("post_beef")
+    }
+
+    /// The door's call, whose spend passes the memory budget where `long`.
+    async fn through(&self, door: Door, long: bool) -> SdkError {
+        let coin = "caller unlocks an owned output";
+        let long_or = |script: Vec<u8>| match long {
+            true => past_the_memory_budget(&script),
+            false => script,
+        };
+        match door {
+            Door::Sign => {
+                let signable = self.deferred_named(1_600_110).await;
+                let script = long_or(caller_script(&self.scene, &signable));
+                self.sign(&signable, script).await.unwrap_err()
+            }
+            Door::Create => {
+                let mut args = payment(150_000);
+                let script = long_or(script_for_create_action(&self.scene));
+                args.inputs = Some(vec![self.scene.caller_input(Some(script), None, coin)]);
+                let made = self.wallet.create_action(args, Some(ORIGINATOR)).await;
+                made.unwrap_err()
+            }
+        }
     }
 
     fn calls(&self, method: &str) -> usize {
@@ -640,5 +751,94 @@ async fn create_action_ends_nothing_the_server_did_not_refuse() {
         assert_eq!(held.status, status, "{meets:?}");
         assert!(held.coins > 0, "{meets:?}");
         assert_eq!(remote.calls("abortAction"), 0, "{meets:?}");
+    }
+}
+
+/// The signed transaction is not the action's: an output's script, or a coin
+/// the action holds that it does not spend.
+const NOT_THE_ACTIONS: [(&str, &str); 2] = [
+    (
+        "Locking script mismatch at vout 0",
+        "UPDATE outputs SET locking_script = x'52' WHERE change = 0 AND transaction_id = ?",
+    ),
+    (
+        "The rawTx parameter must be the transaction of its action: it does not spend ",
+        "UPDATE outputs SET spent_by = ?1, spendable = 0 WHERE output_id = (SELECT MIN(output_id) \
+         FROM outputs WHERE spent_by IS NULL AND spendable = 1 AND transaction_id <> ?1)",
+    ),
+];
+
+/// A refusal of the signed transaction ends the action at both doors, and
+/// its request with it, whatever word that read: nothing is posted after.
+#[tokio::test]
+async fn a_refused_transaction_ends_the_action_and_its_request() {
+    for door in DOORS {
+        for (at, word) in [
+            "unsent",
+            "sending",
+            "unprocessed",
+            "nosend",
+            "nonfinal",
+            "pending",
+            "inProgress",
+            "unknown",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (says, change) = NOT_THE_ACTIONS[at % 2];
+            let case = format!("{door:?}, {word}, {says}");
+            let remote = Remote::new().await;
+            remote.meets(Meets::Store(FORMS[at % 4]));
+            *remote.server.ahead.lock().unwrap() = Some((word, change));
+            let error = remote.through(door, false).await.to_string();
+            assert!(error.contains(says), "{case}: {error}");
+            assert!(
+                error.ends_with("Transaction aborted and UTXOs released."),
+                "{case}: {error}"
+            );
+            assert_eq!(remote.calls("abortAction"), 1, "{case}");
+            let ended = Held {
+                status: "failed".to_string(),
+                coins: 0,
+            };
+            let reference = remote.newest().await;
+            assert_eq!(remote.held(&reference).await, ended, "{case}");
+            assert_eq!(remote.request().await, "invalid", "{case}");
+            remote.passes().await;
+            assert_eq!(remote.held(&reference).await, ended, "{case}");
+            assert_eq!(remote.posts(), 0, "{case}");
+        }
+    }
+}
+
+/// Every other error leaves the action and its request as they were: the
+/// monitor still sends what was to be sent.
+#[tokio::test]
+async fn an_error_that_refuses_no_transaction_leaves_the_request() {
+    for door in DOORS {
+        for (meets, busy, long) in [
+            (Meets::Unavailable, false, false),
+            (Meets::Store(Form::Masked), true, false),
+            (Meets::Store(Form::Plain), false, true),
+        ] {
+            let case = format!("{door:?}, {meets:?}, busy {busy}, long {long}");
+            let remote = Remote::new().await;
+            remote.meets(meets);
+            *remote.server.ahead.lock().unwrap() = Some(("unsent", "SELECT ?"));
+            if busy {
+                remote.server.store.busy_next_process_action();
+            }
+            let error = remote.through(door, long).await.to_string();
+            assert!(!error.contains("released"), "{case}: {error}");
+            assert_eq!(remote.calls("abortAction"), 0, "{case}");
+            let held = remote.held(&remote.newest().await).await;
+            assert_eq!(held.status, "unprocessed", "{case}");
+            assert!(held.coins > 0, "{case}");
+            assert_eq!(remote.request().await, "unsent", "{case}");
+            assert_eq!(remote.posts(), 0, "{case}");
+            remote.passes().await;
+            assert!(remote.posts() > 0, "{case}: still to be sent");
+        }
     }
 }

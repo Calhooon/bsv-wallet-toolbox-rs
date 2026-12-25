@@ -743,6 +743,7 @@ async fn queueing_a_competitor_keeps_a_note_written_behind_the_hint() {
                 )
                 .bind(super::storage_sqlx::append_req_history_note(
                     &history,
+                    &ours.txid,
                     serde_json::json!({"what": "another"}),
                 ))
                 .bind(&ours.txid)

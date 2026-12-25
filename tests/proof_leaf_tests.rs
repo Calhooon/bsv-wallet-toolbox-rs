@@ -30,7 +30,7 @@ fn chain_holds(txid: &str) -> MockWalletServices {
             results: vec![TxStatusDetail {
                 txid: txid.to_string(),
                 status: "mined".to_string(),
-                depth: Some(2),
+                depth: Some(1),
                 ..Default::default()
             }],
         }))
@@ -328,7 +328,7 @@ async fn row_holding(s: &StorageSqlx, raw: &[u8], user: Option<i64>, bytes: &[u8
     let sql = match user {
         Some(user) => format!(
             "INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) \
-             VALUES ({user},'unproven','ref-{user}-{txid}',1,-1000,1,0,'a witness','{txid}',X'{held}',datetime('now'),datetime('now'))"
+             VALUES ({user},'unproven','ref-' || hex(randomblob(8)),1,-1000,1,0,'a witness','{txid}',X'{held}',datetime('now'),datetime('now'))"
         ),
         None => format!(
             "INSERT INTO proven_tx_reqs (txid,status,attempts,history,notified,notify,raw_tx,created_at,updated_at) \
@@ -341,8 +341,8 @@ async fn row_holding(s: &StorageSqlx, raw: &[u8], user: Option<i64>, bytes: &[u8
 /// The funnel reached with no bytes in hand (`ingest_merkle_proof`: an
 /// inline path, the walk's fetch) for a transaction of `len` bytes, under
 /// a confirming tracker, in a store whose rows of that txid are, in the
-/// order written: `empty_beside_another_users` a transaction row with an
-/// empty blob then another user's with the bytes; `empty_request` a
+/// order written: `empty_beside_another` a transaction row with an
+/// empty blob then a second with the bytes; `empty_request` a
 /// request with empty bytes then a transaction row with the bytes;
 /// `empty_row_beside_request` a transaction row with an empty blob then
 /// the request with the bytes. What the answer says and the proof rows.
@@ -350,13 +350,10 @@ async fn ingested_beside_an_empty_row(len: usize, cell: &str) -> (String, i64) {
     let raw = tx_of_len(len, 0x36);
     let txid = txid_of(&raw);
     let s = store(std::sync::Arc::new(MockWalletServices::new())).await;
-    bsv_wallet_toolbox_rs::WalletStorageWriter::find_or_insert_user(&*s, &"03".repeat(33))
-        .await
-        .unwrap();
     match cell {
-        "empty_beside_another_users" => {
+        "empty_beside_another" => {
             row_holding(&s, &raw, Some(1), &[]).await;
-            row_holding(&s, &raw, Some(2), &raw).await;
+            row_holding(&s, &raw, Some(1), &raw).await;
         }
         "empty_request" => {
             row_holding(&s, &raw, None, &[]).await;
@@ -406,7 +403,7 @@ async fn ingested_beside_an_empty_row(len: usize, cell: &str) -> (String, i64) {
 async fn the_funnel_stores_no_proof_row_for_a_64_byte_transaction_beside_a_row_with_no_bytes() {
     let mut cells = Vec::new();
     for cell in [
-        "empty_beside_another_users",
+        "empty_beside_another",
         "empty_request",
         "empty_row_beside_request",
     ] {
@@ -421,7 +418,7 @@ async fn the_funnel_stores_no_proof_row_for_a_64_byte_transaction_beside_a_row_w
 #[tokio::test]
 async fn the_funnel_stores_the_65_byte_twin_beside_a_row_with_no_bytes_as_today() {
     for cell in [
-        "empty_beside_another_users",
+        "empty_beside_another",
         "empty_request",
         "empty_row_beside_request",
     ] {
@@ -434,14 +431,14 @@ async fn the_funnel_stores_the_65_byte_twin_beside_a_row_with_no_bytes_as_today(
 /// tracker, in a store that holds its bytes in one row and, under the same
 /// txid, a second row whose bytes are another transaction's (they do not
 /// hash to the txid), 64 long beside a transaction of another length and 65
-/// beside one of 64. The rows, in the order written: `beside_another_users`
-/// a transaction row with the bytes then another user's with the other
-/// bytes; `beside_request` a transaction row with the bytes then the
+/// beside one of 64. The rows, in the order written: `beside_another` a
+/// transaction row with the bytes then a second with the other bytes; `beside_request` a transaction row with the bytes then the
 /// request with the other bytes; `request_beside_row` a transaction row
 /// with the other bytes then the request with the bytes. Reached with no
 /// bytes in hand (`ingest_merkle_proof`) or, `in_hand`, with the
-/// transaction's own (`internalize_action` of a third user, the bundle's
-/// path carrying the txid). What the answer says, the proof rows and the
+/// transaction's own (`internalize_action`, the bundle's path carrying the
+/// txid; beside `request_alone`, the request with the other bytes, since
+/// beside a row of its own the call is a repeat). What the answer says, the proof rows and the
 /// length of the bytes the proof row holds.
 async fn reached_beside_bytes_of_another(
     len: usize,
@@ -453,15 +450,10 @@ async fn reached_beside_bytes_of_another(
     let other = tx_of_len(if len == 64 { 65 } else { 64 }, 0x38);
     assert_ne!(txid_of(&other), txid);
     let s = store(std::sync::Arc::new(MockWalletServices::new())).await;
-    for key in ["03", "04"] {
-        bsv_wallet_toolbox_rs::WalletStorageWriter::find_or_insert_user(&*s, &key.repeat(33))
-            .await
-            .unwrap();
-    }
     match cell {
-        "beside_another_users" => {
+        "beside_another" => {
             row_holding(&s, &raw, Some(1), &raw).await;
-            row_holding(&s, &raw, Some(2), &other).await;
+            row_holding(&s, &raw, Some(1), &other).await;
         }
         "beside_request" => {
             row_holding(&s, &raw, Some(1), &raw).await;
@@ -471,6 +463,7 @@ async fn reached_beside_bytes_of_another(
             row_holding(&s, &raw, Some(1), &other).await;
             row_holding(&s, &raw, None, &raw).await;
         }
+        "request_alone" => row_holding(&s, &raw, None, &other).await,
         other => panic!("no such cell: {other}"),
     }
     let (path, _) = path_of(&txid);
@@ -499,7 +492,7 @@ async fn reached_beside_bytes_of_another(
             labels: None,
             seek_permission: None,
         };
-        let auth = bsv_wallet_toolbox_rs::AuthId::with_user_id("04".repeat(33), 3);
+        let auth = bsv_wallet_toolbox_rs::AuthId::with_user_id("02".repeat(33), 1);
         let answer =
             bsv_wallet_toolbox_rs::WalletStorageWriter::internalize_action(&*s, &auth, args).await;
         match answer {
@@ -538,11 +531,7 @@ async fn reached_beside_bytes_of_another(
     (answer, proofs, row_len)
 }
 
-const CELLS_BESIDE_ANOTHER: [&str; 3] = [
-    "beside_another_users",
-    "beside_request",
-    "request_beside_row",
-];
+const CELLS_BESIDE_ANOTHER: [&str; 3] = ["beside_another", "beside_request", "request_beside_row"];
 
 /// The funnel judges a transaction to be exactly 64 bytes long only by a
 /// copy whose bytes hash to its txid: 64 bytes of another transaction held
@@ -551,11 +540,10 @@ const CELLS_BESIDE_ANOTHER: [&str; 3] = [
 #[tokio::test]
 async fn the_funnel_stores_the_65_byte_twin_beside_64_bytes_of_another_transaction() {
     let mut cells = Vec::new();
-    for in_hand in [false, true] {
-        for cell in CELLS_BESIDE_ANOTHER {
-            let seen = reached_beside_bytes_of_another(65, cell, in_hand).await;
-            cells.push((cell, in_hand, seen));
-        }
+    let not_in_hand = CELLS_BESIDE_ANOTHER.map(|cell| (cell, false));
+    for (cell, in_hand) in not_in_hand.into_iter().chain([("request_alone", true)]) {
+        let seen = reached_beside_bytes_of_another(65, cell, in_hand).await;
+        cells.push((cell, in_hand, seen));
     }
     for (cell, in_hand, (answer, proofs, row_len)) in cells {
         assert_eq!(proofs, 1, "{cell}, bytes in hand {in_hand}: {answer}");

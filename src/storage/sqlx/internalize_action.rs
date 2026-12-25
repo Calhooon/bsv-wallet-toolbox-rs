@@ -502,6 +502,7 @@ pub async fn internalize_action_internal(
 
     // Step 9: Process each output
     let mut baskets_cache: HashMap<String, i64> = HashMap::new();
+    let mut inserted: Vec<i64> = Vec::new();
 
     for od in &outputs_data {
         match od.protocol.as_str() {
@@ -546,7 +547,7 @@ pub async fn internalize_action_internal(
                 } else {
                     // Create new output
                     let now = Utc::now();
-                    sqlx::query(
+                    let result = sqlx::query(
                         r#"
                         INSERT INTO outputs (
                             user_id, transaction_id, basket_id, txid, vout, satoshis,
@@ -572,6 +573,7 @@ pub async fn internalize_action_internal(
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
+                    inserted.push(result.last_insert_rowid());
                 }
             }
             BASKET_INSERTION_PROTOCOL => {
@@ -641,6 +643,7 @@ pub async fn internalize_action_internal(
                     .await?;
 
                     let output_id = result.last_insert_rowid();
+                    inserted.push(output_id);
 
                     // Add tags
                     if let Some(ref tags) = insertion.tags {
@@ -697,6 +700,9 @@ pub async fn internalize_action_internal(
     }
 
     recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
+    // A payment that stands may have spent one of them before it came here.
+    super::stored_spenders::close_inserted_if_spent(&mut tx, &inserted).await?;
+    super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
     // The door's post, the BEEF as it came, follows the commit, where there
     // are services to post with.
     if door_posts && storage.get_services().is_ok() {
@@ -1660,13 +1666,20 @@ async fn record_door_take(
 /// this via the storage trait (txid only) cannot restore inputs.
 pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> Result<()> {
     let now = Utc::now();
+    let mut tx = storage.write_tx().await?;
 
     // 1. Mark transaction as failed
-    sqlx::query("UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ?")
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *storage.writer_conn().await?)
-        .await?;
+    let ended: Vec<i64> = sqlx::query_scalar(
+        "UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ? \
+         RETURNING transaction_id",
+    )
+    .bind(now)
+    .bind(txid)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in ended {
+        super::contested_change::record_ended_on(&mut tx, id, now).await?;
+    }
 
     // 2. Mark created outputs as unspendable
     // Use a subquery to find the transaction_id, then update outputs for that tx.
@@ -1678,15 +1691,16 @@ pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> R
     )
     .bind(now)
     .bind(txid)
-    .execute(&mut *storage.writer_conn().await?)
+    .execute(&mut *tx)
     .await?;
 
     // 3. Mark proven_tx_req as invalid
     sqlx::query("UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE txid = ?")
         .bind(now)
         .bind(txid)
-        .execute(&mut *storage.writer_conn().await?)
+        .execute(&mut *tx)
         .await?;
+    super::storage_sqlx::commit(tx).await?;
 
     tracing::info!(
         txid = %txid,
@@ -3376,17 +3390,6 @@ mod tests {
     // test/storage/internalizeActionMarkInputsSpent.test.ts)
     // =========================================================================
 
-    /// Creates a second test user (cross-user outpoint tests).
-    async fn create_second_user(storage: &StorageSqlx) -> i64 {
-        let (user, _) = storage
-            .find_or_insert_user(
-                "03b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2",
-            )
-            .await
-            .unwrap();
-        user.user_id
-    }
-
     /// Seeds a confirmed wallet coin: a 'completed' transactions row plus a
     /// default-basket change output (spendable = 1, spent_by NULL) at
     /// (txid, vout). Returns (transaction_id, output_id).
@@ -3554,61 +3557,14 @@ mod tests {
         assert_eq!(spent_by, Some(competing_tx_id), "no overwrite");
     }
 
-    /// ts case 4: the outpoint lookup is cross-user (TS :39-56). Both users'
-    /// rows at the outpoint flip spendable = 0, but ONLY the internalizing
-    /// user's row gets spent_by — the other user's spent_by FK-references
-    /// THEIR transactions and stays untouched.
-    #[tokio::test]
-    async fn test_mark_inputs_spent_cross_user_rows() {
-        let storage = create_test_storage().await;
-        let user_a = create_test_user(&storage).await;
-        let user_b = create_second_user(&storage).await;
-        let coin_txid = "11".repeat(32);
-        let (_ta, out_a) = seed_change_coin(&storage, user_a, &coin_txid, 0, 5000).await;
-        let (_tb, out_b) = seed_change_coin(&storage, user_b, &coin_txid, 0, 5000).await;
-        let spender_tx_id =
-            insert_existing_tx(&storage, user_a, &"22".repeat(32), "unproven").await;
-
-        let mut conn = storage.writer().acquire().await.unwrap();
-        let transitions =
-            mark_user_inputs_spent(&mut conn, user_a, spender_tx_id, &[(coin_txid.clone(), 0)])
-                .await
-                .unwrap();
-        drop(conn);
-
-        assert_eq!(transitions.len(), 2);
-        assert!(
-            transitions
-                .iter()
-                .any(|t| t.output_id == out_a && t.set_spent_by),
-            "owner row records set_spent_by = true"
-        );
-        assert!(
-            transitions
-                .iter()
-                .any(|t| t.output_id == out_b && !t.set_spent_by),
-            "other-user row records set_spent_by = false"
-        );
-
-        let (spendable, spent_by, _) = output_state(&storage, out_a).await;
-        assert!(!spendable);
-        assert_eq!(spent_by, Some(spender_tx_id));
-        let (spendable, spent_by, _) = output_state(&storage, out_b).await;
-        assert!(!spendable);
-        assert_eq!(spent_by, None, "cross-user spent_by must stay untouched");
-    }
-
-    /// ts case 5: restore reverses both transition shapes — set_spent_by
-    /// rows get spendable = 1 + spent_by = NULL; spendable-only rows get
-    /// spendable = 1 with spent_by untouched.
+    /// ts case 5: restore reverses a transition: spendable = 1 and
+    /// spent_by = NULL.
     #[tokio::test]
     async fn test_restore_reverses_transitions() {
         let storage = create_test_storage().await;
         let user_a = create_test_user(&storage).await;
-        let user_b = create_second_user(&storage).await;
         let coin_txid = "11".repeat(32);
         let (_ta, out_a) = seed_change_coin(&storage, user_a, &coin_txid, 0, 5000).await;
-        let (_tb, out_b) = seed_change_coin(&storage, user_b, &coin_txid, 0, 5000).await;
         let spender_tx_id =
             insert_existing_tx(&storage, user_a, &"22".repeat(32), "unproven").await;
 
@@ -3618,16 +3574,13 @@ mod tests {
                 .await
                 .unwrap();
         drop(conn);
-        assert_eq!(transitions.len(), 2);
+        assert_eq!(transitions.len(), 1);
 
         restore_inputs_to_spendable(storage.writer(), &transitions)
             .await
             .unwrap();
 
         let (spendable, spent_by, _) = output_state(&storage, out_a).await;
-        assert!(spendable);
-        assert_eq!(spent_by, None);
-        let (spendable, spent_by, _) = output_state(&storage, out_b).await;
         assert!(spendable);
         assert_eq!(spent_by, None);
     }

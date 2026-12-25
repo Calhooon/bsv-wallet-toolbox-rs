@@ -9,7 +9,7 @@
 //!
 //! - released (with the abort's mark or with none): every input where it
 //!   was, the request `unfail`, the unfail task's to ask a provider about,
-//!   the cause on its history; beside another user's live row the request
+//!   the cause on its history; beside a second, live row the request
 //!   stays that row's, `unmined`;
 //! - an input still locked by it (all of them, or some), or spent
 //!   meanwhile by another action that is not `failed`: it stays ended,
@@ -20,7 +20,7 @@
 //!   recovered, a `refutedProofNotRecovered` note, the request `invalid`
 //!   under the same condition.
 //!
-//! The matrix: the row's six states by another user's live row of the txid
+//! The matrix: the row's six states by a second, live row of the txid
 //! (a held receipt, `sending`) present or not, through the status review's
 //! check 3; and the demotion's other door (`demote_stale_proof`) over the
 //! released state.
@@ -80,7 +80,7 @@ enum Door {
 
 struct Cell {
     f: Fixture,
-    /// Another user's row of the txid, when the cell seeds one.
+    /// A second row of the txid, when the cell seeds one.
     other: Option<i64>,
 }
 
@@ -105,9 +105,17 @@ async fn pair(cause: Cause, other_live: bool, linked: bool) -> Cell {
         abort_now(&f, cause).await;
     }
     let other = if other_live {
-        let y_key = PrivateKey::random().public_key().to_hex();
-        let (y, _) = store.find_or_insert_user(&y_key).await.unwrap();
-        Some(insert_tx(&store, y.user_id, &f.txid, "sending", &parts.raw, false).await)
+        Some(
+            insert_tx(
+                &store,
+                f.x.user_id.unwrap(),
+                &f.txid,
+                "sending",
+                &parts.raw,
+                false,
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -246,7 +254,9 @@ fn judge(cause: Cause, other_live: bool, got: &Reading, history: &str) -> Option
 #[tokio::test]
 async fn a_refuted_proof_beside_a_failed_row_leaves_it_failed() {
     let mut wrong = Vec::new();
-    println!("| state | other user's live row | row | request | inputs | own output | balance | other row |");
+    println!(
+        "| state | second live row | row | request | inputs | own output | balance | other row |"
+    );
     println!("|---|---|---|---|---|---|---|---|");
     for cause in STATES {
         for other_live in [false, true] {
@@ -262,10 +272,10 @@ async fn a_refuted_proof_beside_a_failed_row_leaves_it_failed() {
             if let Some(w) = judge(cause, other_live, &got, &history) {
                 wrong.push(w);
             }
-            // The other user's row was linked to no proof: the demotion
+            // The second row was linked to no proof: the demotion
             // leaves it as it read.
             if other_live && other.as_deref() != Some("sending") {
-                wrong.push(format!("{cause:?}: the other user's row reads {other:?}"));
+                wrong.push(format!("{cause:?}: the second row reads {other:?}"));
             }
             // The next pass moves nothing of the sender's.
             MonitorStorage::review_status(&cell.f.store).await.unwrap();
@@ -298,7 +308,7 @@ async fn the_demotion_by_txid_writes_the_same() {
     }
 }
 
-/// A HELD RECEIPT STAYS HELD: another user's received row of the txid that
+/// A HELD RECEIPT STAYS HELD: a received row of the txid that
 /// reads `sending` (no instance has taken it) and is linked to the refuted
 /// proof keeps `sending` through the demotion, with its link gone; it is
 /// not counted on a proof that was just refuted.

@@ -1,3 +1,4 @@
+use super::WriteOne;
 use super::{Error, Result, Row, StorageSqlx, TableMonitorEvent};
 
 impl StorageSqlx {
@@ -21,7 +22,7 @@ impl StorageSqlx {
         .bind(details)
         .bind(now)
         .bind(now)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         Ok(result.last_insert_rowid())
@@ -90,12 +91,13 @@ impl StorageSqlx {
         let result = sqlx::query(
             r#"
             DELETE FROM monitor_events
-            WHERE created_at < ? AND event != ?
+            WHERE created_at < ? AND event NOT IN (?, ?)
             "#,
         )
         .bind(cutoff)
         .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
-        .execute(&mut *self.writer_conn().await?)
+        .bind(crate::storage::sqlx::contested_change::CONTESTED_INPUT_EVENT)
+        .write_on(self)
         .await?;
 
         Ok(result.rows_affected())

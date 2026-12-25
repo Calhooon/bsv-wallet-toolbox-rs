@@ -1,0 +1,380 @@
+//! WHO SPENDS A COIN, and WHAT IS BUILT ON A TRANSACTION, read from what the
+//! transactions' bytes say.
+//!
+//! `outputs.spent_by` is a coin row's own word of who holds it: one pointer,
+//! where the bytes of several transactions of the wallet can name one coin.
+//! It is asked here only beside the bytes.
+//!
+//! AN ACTION NOT SIGNED YET has no bytes: a coin of the store it names has it
+//! on its row, and one the store held no row of when the action was made is a
+//! row of `action_relations` ([`record_named_on`]) until it is signed.
+//!
+//! BOTH ARE ANSWERED FROM THE INDEX of inputs alone, `tx_inputs` (migration
+//! 010): what each transaction spends, written with its bytes by every door
+//! that stores them (`recovery_records::record_inputs_on`), and whole before
+//! the store is used (`whole_index`). Bytes that could not be read are noted
+//! there (`unread_bytes`).
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+use sqlx::{Row, SqliteConnection};
+
+use crate::error::Result;
+
+/// A coin: its transaction's txid in lower case, and its output's number.
+pub(crate) type Outpoint = (String, u32);
+
+/// A transaction of a [`Line`].
+#[derive(Debug, Clone)]
+pub(crate) struct Member {
+    pub txid: Option<String>,
+    pub status: String,
+    /// `completed` on a proof this store checked.
+    pub proven: bool,
+}
+
+/// Some transactions and what is built on them.
+#[derive(Debug, Default)]
+pub(crate) struct Line {
+    pub members: HashMap<i64, Member>,
+    /// `(maker, vout, spender)`, in order.
+    pub spends: BTreeSet<(i64, u32, i64)>,
+}
+
+impl Line {
+    /// The transactions built on `id` itself.
+    pub fn children(&self, id: i64) -> impl Iterator<Item = (u32, i64)> + '_ {
+        self.spends
+            .range((id, 0, i64::MIN)..=(id, u32::MAX, i64::MAX))
+            .map(|(_, vout, spender)| (*vout, *spender))
+    }
+
+    /// Those of the line that are in the chain: proven, or with one built on
+    /// it that is.
+    pub fn shown(&self) -> HashSet<i64> {
+        let makers = self.spends.iter().map(|(maker, _, by)| (*by, *maker));
+        let proven = self.members.iter().filter(|(_, m)| m.proven);
+        reach(proven.map(|(id, _)| *id), makers, |_| true)
+    }
+
+    /// Whether a transaction built on `id` shows it in the chain: its own
+    /// proof is no such thing. `shown` is [`Self::shown`].
+    pub fn shown_by_another(&self, id: i64, shown: &HashSet<i64>) -> bool {
+        self.children(id).any(|(_, by)| shown.contains(&by))
+    }
+
+    /// Whether `id` spends what its bytes name: it is not `failed`, or the
+    /// chain shows it (`mined`).
+    pub fn stands(&self, id: i64, mined: &HashSet<i64>) -> bool {
+        let word = self.members.get(&id).map(|m| m.status.as_str());
+        mined.contains(&id) || word.is_some_and(|word| word != "failed")
+    }
+
+    /// Those in the chain or `completed`.
+    pub fn mined(&self) -> HashSet<i64> {
+        let mut mined = self.shown();
+        let completed = self.members.iter().filter(|(_, m)| m.status == "completed");
+        mined.extend(completed.map(|(id, _)| *id));
+        mined
+    }
+
+    /// `from` and what is built on it, but nothing past one `within` refuses.
+    pub fn built_on(
+        &self,
+        from: impl Iterator<Item = i64>,
+        within: impl Fn(i64) -> bool,
+    ) -> HashSet<i64> {
+        let spenders = self.spends.iter().map(|(maker, _, by)| (*maker, *by));
+        reach(from, spenders, within)
+    }
+
+    /// What is built on `roots`, each with how far, the nearest first.
+    pub fn walk(&self, roots: &[i64]) -> Vec<(i64, u32)> {
+        let mut seen: HashSet<i64> = roots.iter().copied().collect();
+        let mut next: VecDeque<(i64, u32)> = roots.iter().map(|id| (*id, 0)).collect();
+        let mut walked = Vec::new();
+        while let Some((id, depth)) = next.pop_front() {
+            let children: BTreeSet<i64> = self.children(id).map(|(_, by)| by).collect();
+            for child in children {
+                if seen.insert(child) {
+                    walked.push((child, depth + 1));
+                    next.push_back((child, depth + 1));
+                }
+            }
+        }
+        walked
+    }
+}
+
+/// `from` and all that `steps` lead to, through what `within` accepts.
+fn reach(
+    from: impl Iterator<Item = i64>,
+    steps: impl Iterator<Item = (i64, i64)>,
+    within: impl Fn(i64) -> bool,
+) -> HashSet<i64> {
+    let mut to: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (a, b) in steps {
+        to.entry(a).or_default().push(b);
+    }
+    let mut reached: HashSet<i64> = from.collect();
+    let mut next: Vec<i64> = reached.iter().copied().collect();
+    while let Some(id) = next.pop() {
+        for step in to.get(&id).into_iter().flatten() {
+            if within(*step) && reached.insert(*step) {
+                next.push(*step);
+            }
+        }
+    }
+    reached
+}
+
+/// A transaction that stands and spends a coin asked of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Spender {
+    pub transaction_id: i64,
+    /// In the chain: `completed`, or shown by one built on it.
+    pub mined: bool,
+    /// Its bytes name the coin; otherwise it is an action not signed yet.
+    pub signed: bool,
+}
+
+/// `action_relations.kind` of a coin an action names from outside the store,
+/// followed by the output's number; the other txid is the coin's.
+const NAMES: &str = "names:";
+
+/// The transactions of the user `?1` the index names at the coins `?2`
+/// (`[txid, vout]` each), by the coin's place, then the actions not signed
+/// that name one: but for one that is `failed` and that nothing was built on,
+/// by the index or a coin's row, which spends nothing.
+const AT_COINS_SQL: &str = "\
+    SELECT c.key, t.transaction_id, 1 AS signed FROM json_each(?2) c \
+      CROSS JOIN tx_inputs i ON i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
+      CROSS JOIN transactions t ON t.txid IN (i.txid, upper(i.txid)) \
+      WHERE i.vin IS NOT NULL AND +t.user_id = ?1 \
+        AND (t.status <> 'failed' \
+             OR EXISTS (SELECT 1 FROM tx_inputs i WHERE i.source_txid = lower(t.txid)) \
+             OR EXISTS (SELECT 1 FROM outputs o \
+                        WHERE o.transaction_id = t.transaction_id AND +o.spent_by IS NOT NULL)) \
+    UNION ALL SELECT c.key, t.transaction_id, 0 FROM json_each(?2) c \
+      CROSS JOIN action_relations r \
+        ON r.other_txid = c.value ->> 0 AND r.kind = 'names:' || (c.value ->> 1) AND r.holds = 1 \
+      CROSS JOIN transactions t ON t.transaction_id = r.transaction_id \
+      WHERE t.user_id = ?1 AND t.status <> 'failed' AND COALESCE(length(t.raw_tx), 0) = 0 \
+    ORDER BY 1, 3 DESC, 2";
+
+/// Records that the action `transaction_id` names the output `vout` of
+/// `txid`, a coin the store holds no row of: if it arrives while the action
+/// stands, it arrives spent.
+pub(crate) async fn record_named_on(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+    txid: &str,
+    vout: u32,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO action_relations (transaction_id, other_txid, kind, holds) \
+         VALUES (?, lower(?), ?, 1)",
+    )
+    .bind(transaction_id)
+    .bind(txid)
+    .bind(format!("{NAMES}{vout}"))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The transactions `?1`, every row of the txid `?3` where one is given, and
+/// all that is built on them, by the index and by the coins' own rows:
+/// `(maker, vout, transaction)`, the first two NULL for one asked of. No
+/// further than a `completed` one, but from one asked of where `?2`. The `+`
+/// at a parameter keeps the planner from looking at its value: one it looks
+/// at has the statement prepared again at every call.
+fn line_sql() -> String {
+    let proven = super::held_receipts::checked_proof_condition("t.txid");
+    let opened = "JOIN transactions m ON m.transaction_id = line.id \
+                  AND (+m.status <> 'completed' OR (?2 AND line.maker IS NULL))";
+    format!(
+        "WITH RECURSIVE line(maker, vout, id) AS ( \
+           SELECT NULL, NULL, value FROM json_each(?1) \
+           UNION SELECT NULL, NULL, transaction_id FROM transactions WHERE txid = +?3 \
+           UNION SELECT m.transaction_id, i.source_vout, by.transaction_id FROM line \
+             CROSS {opened} \
+             CROSS JOIN tx_inputs i ON i.source_txid = lower(m.txid) AND i.vin IS NOT NULL \
+             CROSS JOIN transactions by ON by.txid IN (i.txid, upper(i.txid)) \
+             WHERE +by.user_id = m.user_id \
+           UNION SELECT m.transaction_id, o.vout, o.spent_by FROM line \
+             CROSS {opened} \
+             CROSS JOIN outputs o ON o.transaction_id = m.transaction_id \
+             WHERE +o.spent_by IS NOT NULL) \
+         SELECT line.maker, line.vout, t.transaction_id AS id, t.txid, t.status, \
+                t.status = 'completed' AND {proven} AS proven \
+         FROM line CROSS JOIN transactions t ON t.transaction_id = line.id"
+    )
+}
+
+/// The transactions the index or a coin's row names at the outputs of the
+/// transaction `?1`. `outputs` has no index of its txid, so the last read
+/// passes over every spent coin: asked only of a root the store holds no row
+/// of.
+const SPENDERS_OF_SQL: &str = "\
+    SELECT t.transaction_id FROM tx_inputs i \
+      CROSS JOIN transactions t ON t.txid IN (i.txid, upper(i.txid)) \
+      WHERE i.source_txid = ?1 AND i.vin IS NOT NULL \
+    UNION SELECT spent_by FROM outputs WHERE txid IN (?1, upper(?1)) AND spent_by IS NOT NULL";
+
+/// Whether anything is to be looked into at the coins `?1` ([`coins_of`])
+/// that the transaction `?2` (lower case) spends: another transaction the
+/// index names at one, a maker not `completed`, or a row that names another
+/// spender. An expression of SQL. A yes may be more than there is; a no is
+/// the whole truth of these coins. The `+`: see [`line_sql`].
+pub(crate) const TOUCHED: &str = "\
+    (EXISTS (SELECT 1 FROM json_each(?1) c \
+       CROSS JOIN transactions maker \
+         ON maker.txid IN (c.value ->> 0, upper(c.value ->> 0)) \
+       CROSS JOIN outputs o \
+         ON o.transaction_id = maker.transaction_id AND o.vout = c.value ->> 1 \
+       LEFT JOIN transactions by ON by.transaction_id = o.spent_by \
+       WHERE +maker.status <> 'completed' \
+          OR (o.spent_by IS NOT NULL AND lower(by.txid) IS NOT +?2)) \
+     OR EXISTS (SELECT 1 FROM json_each(?1) c \
+       CROSS JOIN tx_inputs i \
+         ON i.source_txid = c.value ->> 0 AND i.source_vout = c.value ->> 1 \
+       CROSS JOIN transactions t ON t.txid IN (i.txid, upper(i.txid)) \
+       WHERE i.vin IS NOT NULL AND i.txid <> +?2))";
+
+/// The coins `tx` spends, for [`TOUCHED`]: `[txid, vout]` each. `None` where
+/// one names no source.
+pub(crate) fn coins_of(tx: &bsv_rs::transaction::Transaction) -> Result<Option<String>> {
+    let coins = super::competitor_proof::inputs_of(tx);
+    Ok((coins.len() == tx.inputs().len())
+        .then(|| serde_json::to_string(&coins))
+        .transpose()?)
+}
+
+/// Every transaction of `user_id` whose bytes name each of `coins`, by the
+/// coin's place in `coins`: those that stand, and of the ended ones those
+/// something was built on, which the chain may show. After them the actions
+/// not signed that name it. Each with whether it is signed.
+pub(crate) async fn named_at(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    coins: &[Outpoint],
+) -> Result<Vec<Vec<(i64, bool)>>> {
+    let mut found = vec![Vec::new(); coins.len()];
+    if coins.is_empty() {
+        return Ok(found);
+    }
+    let rows: Vec<(i64, i64, bool)> = sqlx::query_as(AT_COINS_SQL)
+        .bind(user_id)
+        .bind(serde_json::to_string(coins)?)
+        .fetch_all(&mut *conn)
+        .await?;
+    for (at, id, signed) in rows {
+        found[at as usize].push((id, signed));
+    }
+    Ok(found)
+}
+
+/// Every transaction, of any user, whose bytes spend an output of `txid`, a
+/// transaction the store may hold no row of, or that a row of such an output
+/// names.
+pub(crate) async fn spenders_of(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(SPENDERS_OF_SQL)
+        .bind(txid.to_ascii_lowercase())
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
+/// WHO SPENDS EACH OF THESE COINS: every transaction of `user_id`, but
+/// `except`, that stands and whose bytes name it, a mined one first, and last
+/// each action not signed that names it from outside the store. One the
+/// wallet ended stands where the chain shows it.
+pub(crate) async fn who_spends(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    coins: &[Outpoint],
+    except: Option<i64>,
+) -> Result<Vec<Vec<Spender>>> {
+    let mut named = named_at(conn, user_id, coins).await?;
+    for at in &mut named {
+        at.retain(|(id, _)| Some(*id) != except);
+    }
+    let ids: BTreeSet<i64> = named.iter().flatten().map(|(id, _)| *id).collect();
+    if ids.is_empty() {
+        return Ok(vec![Vec::new(); coins.len()]);
+    }
+    let line = line_from(conn, &ids).await?;
+    let mined = line.mined();
+    let spenders = named.into_iter().map(|at| {
+        let standing = at.into_iter().filter(|(id, _)| line.stands(*id, &mined));
+        let mut at: Vec<Spender> = standing
+            .map(|(transaction_id, signed)| Spender {
+                transaction_id,
+                mined: mined.contains(&transaction_id),
+                signed,
+            })
+            .collect();
+        at.sort_by_key(|s| !s.mined);
+        at
+    });
+    Ok(spenders.collect())
+}
+
+/// WHAT IS BUILT ON THESE TRANSACTIONS: every transaction of the same user
+/// that spends an output of one, to any depth, no further than a `completed`
+/// one.
+pub(crate) async fn built_on(conn: &mut SqliteConnection, ids: &[i64]) -> Result<Line> {
+    line_of(conn, &ids.iter().copied().collect(), None, true).await
+}
+
+/// [`built_on`] of the transaction `id` and of every other row of its txid,
+/// any user's.
+pub(crate) async fn built_on_rows_of(
+    conn: &mut SqliteConnection,
+    id: i64,
+    txid: Option<&str>,
+) -> Result<Line> {
+    let txid = txid.filter(|txid| !txid.is_empty());
+    line_of(conn, &BTreeSet::from([id]), txid, true).await
+}
+
+/// `ids` and what is built on them, on none that is `completed`.
+pub(crate) async fn line_from(conn: &mut SqliteConnection, ids: &BTreeSet<i64>) -> Result<Line> {
+    line_of(conn, ids, None, false).await
+}
+
+/// `ids`, every row of `txid`, and what is built on them; on a `completed`
+/// one of them too where `past_completed`.
+async fn line_of(
+    conn: &mut SqliteConnection,
+    ids: &BTreeSet<i64>,
+    txid: Option<&str>,
+    past_completed: bool,
+) -> Result<Line> {
+    let mut line = Line::default();
+    if ids.is_empty() && txid.is_none() {
+        return Ok(line);
+    }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(line_sql()))
+        .bind(serde_json::to_string(ids)?)
+        .bind(past_completed)
+        .bind(txid)
+        .fetch_all(&mut *conn)
+        .await?;
+    for row in &rows {
+        let id: i64 = row.get("id");
+        if let Some(maker) = row.get("maker") {
+            line.spends.insert((maker, row.get("vout"), id));
+        }
+        line.members.entry(id).or_insert_with(|| Member {
+            txid: row.get("txid"),
+            status: row.get("status"),
+            proven: row.get("proven"),
+        });
+    }
+    Ok(line)
+}
+
+#[cfg(test)]
+#[path = "spends_tests.rs"]
+pub(super) mod tests;

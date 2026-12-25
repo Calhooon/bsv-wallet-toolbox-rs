@@ -4,9 +4,8 @@
 //! The state: X's action reads `failed` (the host's abort with its mark; a
 //! release with no mark; the retire path's `failed`, its inputs locked; a
 //! release with a competitor's checked proof on record; the abort with an
-//! input spent meanwhile by another action of X), or another user's
-//! received row of the txid reads `failed`; its request was raised
-//! `unmined` (another user's presentation), so the proof path asks; a
+//! input spent meanwhile by another action of X), or a received row of
+//! the txid reads `failed`; its request was raised `unmined`, so the proof path asks; a
 //! checked proof arrives (`ingest_merkle_proof`).
 //!
 //! The rule: every row of the txid `completed` with its proof, its inputs
@@ -76,16 +75,17 @@ async fn proved(cause: Cause) -> Proved {
         // queue writes to.
         sqlx::query(
             "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, \
-             raw_tx, created_at, updated_at) VALUES (?, 'sending', 0, '{}', 0, '{}', X'01', ?, ?)",
+             raw_tx, created_at, updated_at) VALUES (?, 'sending', 0, '{}', 0, '{}', ?, ?, ?)",
         )
-        .bind("0d".repeat(32))
+        .bind(id_of(&fixture.competitor))
+        .bind(&fixture.competitor)
         .bind(chrono::Utc::now())
         .bind(chrono::Utc::now())
         .execute(store.writer())
         .await
         .unwrap();
     }
-    // Raised by another user's presentation: the proof path asks for it.
+    // Raised: the proof path asks for it.
     sqlx::query("UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?")
         .bind(&fixture.txid)
         .execute(store.writer())
@@ -115,7 +115,7 @@ async fn proved(cause: Cause) -> Proved {
     let reading = read(&fixture, cause == Cause::Received).await;
     let other: Option<String> =
         sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
-            .bind("0d".repeat(32))
+            .bind(id_of(&fixture.competitor))
             .fetch_optional(store.pool())
             .await
             .unwrap();

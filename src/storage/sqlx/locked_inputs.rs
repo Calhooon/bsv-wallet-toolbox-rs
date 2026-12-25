@@ -26,6 +26,7 @@
 //! not unspent is a hint (`spent-hint`): never terminal, asked again.
 //! Every verdict is logged.
 
+use super::storage_sqlx::WriteOne;
 use chrono::{DateTime, Utc};
 use sqlx::Row;
 
@@ -57,6 +58,11 @@ pub const LOCKED_VERDICT_SPENT_HINT: &str = "spent-hint";
 
 /// `last_verdict` of "could not look".
 pub const LOCKED_VERDICT_UNKNOWN: &str = "unknown";
+
+/// `last_verdict` of a coin held because its user has a payment whose bytes
+/// cannot be read (`unread_bytes`): no provider is asked of it, the hold ends
+/// with that payment's reading or its end.
+pub(crate) const LOCKED_VERDICT_BESIDE_UNREADABLE: &str = "beside-unreadable";
 
 /// The `last_verdict` a kept-locked input is scheduled with.
 pub(crate) fn locked_verdict_label(verdict: UtxoVerdict) -> &'static str {
@@ -216,7 +222,7 @@ impl StorageSqlx {
         .bind(verdict)
         .bind(format!("+{} minutes", minutes))
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         if verdict != LOCKED_VERDICT_SPENT_PROVEN
             && existing.is_some()
@@ -265,7 +271,7 @@ impl StorageSqlx {
              JOIN transactions src ON src.transaction_id = o.transaction_id \
              WHERE o.spendable = 0 AND t.status = 'failed' AND src.status <> 'failed'",
         )
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         Ok(result.rows_affected() as u32)
     }
@@ -281,11 +287,12 @@ impl StorageSqlx {
              JOIN outputs o ON o.output_id = c.output_id \
              JOIN transactions src ON src.transaction_id = o.transaction_id \
              LEFT JOIN transactions spender ON spender.transaction_id = o.spent_by \
-             WHERE (c.last_verdict IS NULL OR c.last_verdict <> ?) \
+             WHERE (c.last_verdict IS NULL OR c.last_verdict NOT IN (?, ?)) \
                AND datetime(c.next_check_at) <= datetime('now') \
              ORDER BY datetime(c.next_check_at) ASC, c.output_id ASC LIMIT ?",
         )
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
+        .bind(LOCKED_VERDICT_BESIDE_UNREADABLE)
         .bind(limit as i64)
         .fetch_all(self.pool())
         .await?;
@@ -434,7 +441,7 @@ impl StorageSqlx {
                         .bind(check.attempts as i64)
                         .bind(LOCKED_VERDICT_SPENT_PROVEN)
                         .bind(row.output_id)
-                        .execute(&mut *self.writer_conn().await?)
+                        .write_on(self)
                         .await?;
                     }
                     tracing::warn!(
@@ -475,7 +482,7 @@ impl StorageSqlx {
                         .bind(format!("+{} minutes", minutes))
                         .bind(row.output_id)
                         .bind(LOCKED_VERDICT_SPENT_PROVEN)
-                        .execute(&mut *self.writer_conn().await?)
+                        .write_on(self)
                         .await?;
                     }
                     tracing::info!(
@@ -503,7 +510,7 @@ impl StorageSqlx {
         )
         .bind(output_id)
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         Ok(())
     }

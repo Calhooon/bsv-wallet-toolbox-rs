@@ -181,26 +181,7 @@ async fn test_raw_tx_stored_at_create_time() {
         .await
         .unwrap();
 
-    // Build a raw tx with proper script length varint encoding.
-    // Must match the number and locking scripts of outputs from create_action.
-    let total_outputs = create_result.outputs.len();
-    let mut raw_tx = vec![];
-    raw_tx.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // version
-    raw_tx.push(0x01); // 1 input (dummy coinbase)
-    raw_tx.extend_from_slice(&[0u8; 32]); // txid
-    raw_tx.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]); // vout
-    raw_tx.push(0x00); // empty unlocking script
-    raw_tx.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]); // sequence
-    raw_tx.push(total_outputs as u8); // output count
-    for output in &create_result.outputs {
-        // satoshis (8 bytes LE)
-        raw_tx.extend_from_slice(&output.satoshis.to_le_bytes());
-        // locking script with varint length prefix
-        let script_bytes = hex::decode(&output.locking_script).unwrap_or_default();
-        raw_tx.push(script_bytes.len() as u8);
-        raw_tx.extend_from_slice(&script_bytes);
-    }
-    raw_tx.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // locktime
+    let raw_tx = door_steps::template_bytes(&create_result);
 
     // Compute txid from the raw_tx
     let mut txid_bytes = sha256d(&raw_tx).to_vec();

@@ -513,9 +513,11 @@ impl StorageSqlx {
                 reference: reference.clone(),
             };
 
-            match super::abort_action::abort_action_internal(self, *user_id, args).await {
-                Ok(_) => {
-                    tracing::debug!("abort_abandoned: aborted transaction {}", tx_id);
+            let by = super::abort_action::AbortedBy::TheMonitor;
+            match super::abort_action::abort_on(self, *user_id, args, by).await {
+                Ok(done) => {
+                    let done = done.aborted;
+                    tracing::debug!("abort_abandoned: transaction {} aborted: {}", tx_id, done);
                 }
                 Err(e) => {
                     tracing::warn!(

@@ -66,7 +66,7 @@ pub(super) async fn request(c: &Cell, raw: &[u8], word: &str) {
 }
 
 /// P retired on R's checked proof; the purge deletes P's request past its
-/// age; another user W presents P again (a held received row and a fresh
+/// age; P is presented again (a held received row and a fresh
 /// request, as the door writes them): a take of P is refused on R's
 /// checked proof, read by the outpoint.
 #[tokio::test]
@@ -92,7 +92,7 @@ async fn a_purged_request_leaves_the_checked_spender_on_record() {
         .unwrap();
     assert_eq!(left, 0, "the purge deleted P's request");
 
-    let (w, wb) = user(&c.s, &"d".repeat(66)).await;
+    let (w, wb) = user(&c.s).await;
     let w_row = row(&c.s, &w, &c.p, "sending", &p_raw(), false).await;
     receipt(&c, &w, wb, w_row, (&c.p, 1, PAYMENT)).await;
     request(&c, &p_raw(), "unsent").await;
@@ -112,7 +112,7 @@ async fn a_second_spender_of_a_marked_outpoint_ends_on_the_evidence() {
     write_word(&c, Writer::Competitor).await;
     let q = txid_of(&q_raw());
     let q_row = row(&c.s, &c.y, &q, "unproven", &q_raw(), false).await;
-    let (_, basket) = user(&c.s, &"b".repeat(66)).await;
+    let (_, basket) = user(&c.s).await;
     receipt(&c, &c.y, basket, q_row, (&q, 0, 333)).await;
     request(&c, &q_raw(), "unmined").await;
 

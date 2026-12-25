@@ -460,6 +460,26 @@ async fn process_new_tx_refuses_its_own_input_without_forkid() {
     }
 }
 
+/// A signed transaction that is not its action's is refused as that, whatever
+/// its scripts say: the word that ends the action, where a script's leaves it.
+#[tokio::test]
+async fn process_new_tx_asks_whose_inputs_they_are_before_it_judges_their_scripts() {
+    let (storage, user_id) = store().await;
+    let (_, mut beef, tracker, mut child) = posted(Bad::Own);
+    let mut another = TransactionInput::new(crate::tid(&"5e".repeat(32)), 0);
+    another.unlocking_script = Some(UnlockingScript::from_hex("51").unwrap());
+    child.add_input(another).unwrap();
+    storage.set_services(Arc::new(MockWalletServices::new()));
+    storage.set_chain_tracker(Arc::new(tracker)).await;
+    let processed = sign_on(&storage, user_id, &mut beef, &child, false).await;
+    let refused = processed.unwrap_err();
+    assert!(
+        matches!(&refused, Error::TransactionRefused(why) if why.contains("5e5e.0")),
+        "{refused:?}"
+    );
+    assert_eq!(signed_rows(&storage).await, ("unsigned".into(), 0));
+}
+
 /// #972: the wallet's own signed input whose signature check would pass the
 /// memory budget was not judged: the call is refused naming the limit, and
 /// the action stays `unsigned` with no request, neither ended nor failed.

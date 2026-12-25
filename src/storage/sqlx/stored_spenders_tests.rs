@@ -7,8 +7,7 @@ use sqlx::Row;
 
 use super::super::reorg_tests::{seed_user, storage};
 use super::super::StorageSqlx;
-use super::{stored_spenders_of_output, StoredSpenders};
-use crate::storage::traits::WalletStorageWriter;
+use super::{close_if_spent_here, stored_spenders_of_output, StoredSpenders};
 
 const SOURCE: &str = "0102030405060708091011121314151617181920212223242526272829303132";
 
@@ -338,24 +337,23 @@ async fn an_unread_row_whose_input_beef_carries_other_transactions_is_not_counte
     assert!(a.none_held(), "{a:?}");
 }
 
-/// Two users of one store. X holds `source`.0. Y's unsigned action is
-/// named as the spender of a coin of Y's, so it names itself on what it
-/// takes from the store; it may also spend `source`.0 as an input from
+/// The wallet holds `source`.0. Its unsigned action is named as the spender
+/// of another coin, so it names itself on what it takes from the store; it
+/// may also spend `source`.0 as an input from
 /// outside the store. Its stored `input_beef` carries `source` by txid only
 /// (a `knownTxids` entry), or there is none (`returnTXIDOnly`): counted.
 #[tokio::test]
-async fn another_users_unread_row_naming_the_outpoints_txid_or_with_no_input_beef_is_counted() {
+async fn an_unread_row_naming_the_outpoints_txid_or_with_no_input_beef_is_counted() {
     for case in ["txid-only", "no-input-beef"] {
         let s = storage().await;
         let (x, _) = seed_user(&s).await;
-        let (y, _) = s.find_or_insert_user(&"b".repeat(66)).await.unwrap();
         let (raw, source) = tx_of(&[(&"cd".repeat(32), 0)], P2PKH);
         let owner = insert_tx(&s, x, &source, "unproven", Some(&raw), None).await;
         insert_output(&s, x, owner, &source, 0, None).await;
         let (y_raw, y_source) = tx_of(&[(&"99".repeat(32), 0)], P2PKH);
-        let y_owner = insert_tx(&s, y.user_id, &y_source, "unproven", Some(&y_raw), None).await;
-        let unsigned = insert_tx(&s, y.user_id, &"ef".repeat(32), "unsigned", None, None).await;
-        insert_output(&s, y.user_id, y_owner, &y_source, 0, Some(unsigned)).await;
+        let y_owner = insert_tx(&s, x, &y_source, "unproven", Some(&y_raw), None).await;
+        let unsigned = insert_tx(&s, x, &"ef".repeat(32), "unsigned", None, None).await;
+        insert_output(&s, x, y_owner, &y_source, 0, Some(unsigned)).await;
         if case == "txid-only" {
             let mut beef = beef_of(&y_raw);
             beef.push(0x02);
@@ -390,7 +388,7 @@ async fn own_action(s: &StorageSqlx, who: i64, c_owner: i64, coin: &str, case: &
 /// was written before it was made (its own output rows come later), or the
 /// output's transaction is an outgoing action written after it and not
 /// stamped older. Counted: the same row named on no output (a row a sync
-/// brought), another user's row, a row made before the output's row was
+/// brought), a row made before the output's row was
 /// written when the output's transaction is not an outgoing action of the
 /// store's (the late row), and an outgoing action written after it but
 /// stamped older.
@@ -399,7 +397,6 @@ async fn an_own_users_unread_row_named_as_a_spender_elsewhere_is_not_counted_for
     for (case, counted) in [
         ("own-named", 0),
         ("own-not-named", 1),
-        ("other-named", 1),
         ("own-no-output-of-its-own", 1),
         ("late-row", 1),
         ("outgoing-after", 0),
@@ -407,18 +404,16 @@ async fn an_own_users_unread_row_named_as_a_spender_elsewhere_is_not_counted_for
     ] {
         let s = storage().await;
         let (x, _) = seed_user(&s).await;
-        let (y, _) = s.find_or_insert_user(&"b".repeat(66)).await.unwrap();
-        let who = if case == "other-named" { y.user_id } else { x };
         let action_first = matches!(
             case,
             "late-row" | "outgoing-after" | "outgoing-after-stamped-older"
         );
         let (raw, source) = tx_of(&[(&"cd".repeat(32), 0)], P2PKH);
         let (c_raw, coin) = tx_of(&[(&"99".repeat(32), 0)], P2PKH);
-        let c_owner = insert_tx(&s, who, &coin, "unproven", Some(&c_raw), None).await;
+        let c_owner = insert_tx(&s, x, &coin, "unproven", Some(&c_raw), None).await;
         let mut unsigned = None;
         if action_first {
-            unsigned = Some(own_action(&s, who, c_owner, &coin, case).await);
+            unsigned = Some(own_action(&s, x, c_owner, &coin, case).await);
         }
         let owner = insert_tx(&s, x, &source, "unproven", Some(&raw), None).await;
         if case == "late-row" {
@@ -445,7 +440,7 @@ async fn an_own_users_unread_row_named_as_a_spender_elsewhere_is_not_counted_for
                 .await
                 .unwrap();
         if !action_first {
-            unsigned = Some(own_action(&s, who, c_owner, &coin, case).await);
+            unsigned = Some(own_action(&s, x, c_owner, &coin, case).await);
         }
         assert!(unsigned.is_some());
 
@@ -456,26 +451,66 @@ async fn an_own_users_unread_row_named_as_a_spender_elsewhere_is_not_counted_for
         drop(reader);
         assert!(a.spenders.is_empty(), "{case}: {a:?}");
         assert_eq!(a.unreadable, counted, "{case}: {a:?}");
-        // Asked with no output row, the row is counted whoever it is.
+        // Asked with no output row, the row is counted.
         assert_eq!(spenders(&s, &source, 0).await.unreadable, 1, "{case}");
     }
 }
 
 #[tokio::test]
-async fn a_spender_recorded_on_another_users_row_of_the_outpoint_is_read() {
+async fn a_spender_recorded_on_a_second_row_of_the_outpoint_is_read() {
     let s = storage().await;
     let (user_id, _) = seed_user(&s).await;
-    let (other, _) = s.find_or_insert_user(&"b".repeat(66)).await.unwrap();
     let (raw, source) = tx_of(&[(&"cd".repeat(32), 0)], P2PKH);
     let owner = insert_tx(&s, user_id, &source, "unproven", Some(&raw), None).await;
-    // The other user's row of the transaction (its own reference; the
+    // A second row of the transaction (its own reference; the
     // output row carries the outpoint).
-    let theirs = insert_tx(&s, other.user_id, &"dd".repeat(32), "unproven", None, None).await;
-    let spender = insert_tx(&s, other.user_id, &"ef".repeat(32), "unsigned", None, None).await;
+    let theirs = insert_tx(&s, user_id, &"dd".repeat(32), "unproven", None, None).await;
+    let spender = insert_tx(&s, user_id, &"ef".repeat(32), "unsigned", None, None).await;
     insert_output(&s, user_id, owner, &source, 0, None).await;
-    insert_output(&s, other.user_id, theirs, &source, 0, Some(spender)).await;
+    insert_output(&s, user_id, theirs, &source, 0, Some(spender)).await;
 
     let a = spenders(&s, &source, 0).await;
     assert_eq!(ids(&a), vec![spender]);
     assert!(!a.none_held());
+}
+
+/// No date decides whether a coin is spent: a `completed` transaction of the
+/// user's stamped long before the one that ends, and written before it, is
+/// read, and the coin it spends is closed again as spent by it.
+#[tokio::test]
+async fn a_completed_spender_of_any_date_closes_the_coin() {
+    let s = storage().await;
+    let (user_id, _) = seed_user(&s).await;
+    let (raw, source) = tx_of(&[(&"cd".repeat(32), 0)], P2PKH);
+    let owner = insert_tx(&s, user_id, &source, "completed", Some(&raw), None).await;
+    let (x_raw, x) = tx_of(&[(&source, 0)], P2PKH);
+    let x = insert_tx(&s, user_id, &x, "completed", Some(&x_raw), None).await;
+    let ending = insert_tx(&s, user_id, &"ef".repeat(32), "failed", None, None).await;
+    insert_output(&s, user_id, owner, &source, 0, None).await;
+    // Rows written by hand, as an earlier version's are read at the opening.
+    crate::storage::sqlx::whole_index::tests::index_again(&s).await;
+    let long_ago = chrono::Utc::now() - chrono::Duration::days(3650);
+    let mut w = s.write_tx().await.unwrap();
+    sqlx::query("UPDATE transactions SET created_at = ?, updated_at = ? WHERE transaction_id = ?")
+        .bind(long_ago)
+        .bind(long_ago)
+        .bind(x)
+        .execute(&mut *w)
+        .await
+        .unwrap();
+    let coin: i64 = sqlx::query_scalar("UPDATE outputs SET spendable = 1 RETURNING output_id")
+        .fetch_one(&mut *w)
+        .await
+        .unwrap();
+    let closed = close_if_spent_here(&mut w, &[coin], Some(ending))
+        .await
+        .unwrap();
+    assert!(closed.contains(&coin));
+    let row: (bool, Option<i64>) =
+        sqlx::query_as("SELECT spendable, spent_by FROM outputs WHERE output_id = ?")
+            .bind(coin)
+            .fetch_one(&mut *w)
+            .await
+            .unwrap();
+    assert_eq!(row, (false, Some(x)));
 }

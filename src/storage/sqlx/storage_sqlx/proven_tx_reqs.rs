@@ -2,6 +2,7 @@ use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
 use super::history_off_schedule;
 use super::list_outputs::{bind_all, push_page};
+use super::WriteOne;
 use super::{
     commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, Row, StorageSqlx,
     TableProvenTxReq,
@@ -227,7 +228,7 @@ impl StorageSqlx {
                 {
                     continue;
                 }
-                out.linked_from_proven_txs += sqlx::query(
+                let linked = sqlx::query(
                     r#"
                     UPDATE transactions
                     SET proven_tx_id = ?, status = 'completed', updated_at = ?
@@ -243,6 +244,11 @@ impl StorageSqlx {
                 .execute(&mut *wtx)
                 .await?
                 .rows_affected();
+                out.linked_from_proven_txs += linked;
+                if linked > 0 {
+                    crate::storage::sqlx::contested_change::record_standing_on(&mut wtx, txid, now)
+                        .await?;
+                }
                 // Retire the proof-eligible req (if any) with the same link so
                 // the next triage does not re-fetch a proof we already hold.
                 sqlx::query(
@@ -291,7 +297,7 @@ impl StorageSqlx {
             .bind(now)
             .bind(&txid)
             .bind(checkable)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
         }
 
@@ -330,7 +336,7 @@ impl StorageSqlx {
             .bind(&input_beef)
             .bind(now)
             .bind(now)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?
             .rows_affected();
             if created > 0 {
@@ -361,7 +367,7 @@ impl StorageSqlx {
         .bind(status_str)
         .bind(now)
         .bind(proven_tx_req_id)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         tracing::debug!(

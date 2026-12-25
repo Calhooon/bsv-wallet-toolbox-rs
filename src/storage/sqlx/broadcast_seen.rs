@@ -79,9 +79,18 @@ pub(crate) async fn apply_migration_sql(pool: &Pool<Sqlite>, name: &str, sql: &s
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| migration_error(name, &e, &guard))?;
-            if !pending {
-                continue;
+            if pending {
+                // A write of rows: it asks what every one asks.
+                drop(conn);
+                let mut tx = super::storage_sqlx::begin_immediate(pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| migration_error(name, &e, &statement))?;
+                super::storage_sqlx::commit(tx).await?;
+                conn = super::storage_sqlx::acquire_writer(pool).await?;
             }
+            continue;
         }
         sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
             .execute(&mut *conn)
@@ -432,15 +441,16 @@ impl BroadcastMemory for SqlxBroadcastMemory {
 
     async fn set_broadcast_pref(&self, key: &str, value: &str) -> Result<()> {
         self.ensure_schema().await?;
+        let mut tx = super::storage_sqlx::begin_immediate(&self.writer).await?;
         sqlx::query(
             "INSERT INTO broadcast_prefs (key, value) VALUES (?, ?) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )
         .bind(key)
         .bind(value)
-        .execute(&mut *super::storage_sqlx::acquire_writer(&self.writer).await?)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        super::storage_sqlx::commit(tx).await
     }
 }
 

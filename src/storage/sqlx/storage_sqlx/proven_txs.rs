@@ -1,4 +1,5 @@
 use super::same_proof_anchor;
+use super::WriteOne;
 use super::{
     commit, MerklePath, MonitorStorage, ProofIngestOutcome, ProvenTxAnchor, ProvenTxReqStatus,
     Result, StorageSqlx, TxSynchronizedStatus,
@@ -276,7 +277,8 @@ pub(crate) async fn store_validated_proof_on(
             }
         }
         None => {
-            sqlx::query(
+            // No row: `OR IGNORE` passes over a NULL in place of the bytes too.
+            let inserted: Option<(i64,)> = sqlx::query_as(
                 r#"
                 INSERT OR IGNORE INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?,
@@ -286,6 +288,7 @@ pub(crate) async fn store_validated_proof_on(
                         (SELECT raw_tx FROM proven_tx_reqs WHERE txid = ? AND raw_tx IS NOT NULL LIMIT 1)
                     ),
                     ?, ?)
+                RETURNING proven_tx_id
                 "#,
             )
             .bind(p.txid)
@@ -299,13 +302,8 @@ pub(crate) async fn store_validated_proof_on(
             .bind(p.txid)
             .bind(now)
             .bind(now)
-            .execute(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-            let inserted: Option<(i64,)> =
-                sqlx::query_as("SELECT proven_tx_id FROM proven_txs WHERE txid = ?")
-                    .bind(p.txid)
-                    .fetch_optional(&mut *conn)
-                    .await?;
             match inserted {
                 Some((proven_tx_id,)) => StoreProofOutcome::Stored {
                     proven_tx_id,
@@ -326,7 +324,8 @@ pub(crate) async fn store_validated_proof_on(
                 }
             )
     }) {
-        recovery_records::record_inputs_on(&mut *conn, p.txid, &copy.raw_tx).await?;
+        crate::storage::sqlx::recovery_records::record_inputs_on(&mut *conn, p.txid, &copy.raw_tx)
+            .await?;
     }
     // The row now holds (or already held) a proof whose root the caller's
     // tracker confirmed. An Unchanged row keeps its stored path: when that
@@ -603,7 +602,7 @@ impl StorageSqlx {
         .bind(block_hash)
         .bind(chrono::Utc::now())
         .bind(txid)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         Ok(done.rows_affected() > 0)
     }

@@ -37,11 +37,11 @@ Each folder has its own `CLAUDE.md` with the detail; read it before changing the
 
 - The reference decides a wire form and an answer. Where this crate differs, the CHANGELOG says so.
 - A method added to a storage trait is added in all three implementors: `StorageSqlx`, `WalletStorageManager` and `StorageClient`.
-- `StorageSqlx::pool()` only reads. Writes go through `writer()` or `write_tx()`; never await a service or a tracker while holding either.
+- `StorageSqlx::pool()` only reads. Writes go through `write_tx()`, or `.write_on(self)` for one statement; never await a service or a tracker while holding either.
 - One store per file per process: give a `Wallet` and a `Monitor` clones of one `StorageSqlx`, and never open the same file twice.
 - A transaction is `nosend`, `unsigned`, `unprocessed`, `sending`, `unproven`, `completed`, `failed`, `nonfinal` or `unfail`. An immediate broadcast writes the transaction `sending` (not `unproven`) and its request `unsent` (not `unprocessed`, which the resend task does not read).
 - A security defect is never an issue, a commit message or a public note before its fix is released. It goes in a private draft advisory on this repository, never to RustSec.
 - A limit on the size of a bundle or a request is never the fix: find the cause.
-- `bsv-rs` is asked as `"0.11.1"`, and sqlx as the manifest says. For versions read `Cargo.toml`, not this page.
+- `bsv-rs` is asked as `"0.11.2"`, and sqlx as the manifest says. For versions read `Cargo.toml`, not this page.
 
 History is in `CHANGELOG.md`, `docs/` and git.

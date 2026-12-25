@@ -121,7 +121,7 @@ impl StorageSqlx {
         txid: &str,
         note: serde_json::Value,
     ) -> Result<()> {
-        self.rewrite_req_history(txid, |history| append_req_history_note(history, note))
+        self.rewrite_req_history(txid, |history| append_req_history_note(history, txid, note))
             .await?;
         Ok(())
     }

@@ -1,3 +1,4 @@
+use super::WriteOne;
 use super::{
     async_trait, lock_read, lock_write, Arc, Error, Result, Row, StorageSqlx, TableSettings, Utc,
     WalletServices, WalletStorageProvider, DEFAULT_MAX_OUTPUT_SCRIPT,
@@ -62,7 +63,7 @@ impl StorageSqlx {
             .bind(&settings.chain)
             .bind(settings.max_output_script)
             .bind(now)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
         } else {
             // Insert new
@@ -78,7 +79,7 @@ impl StorageSqlx {
             .bind(settings.max_output_script)
             .bind(now)
             .bind(now)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
         }
 
@@ -115,6 +116,8 @@ impl StorageSqlx {
             crate::storage::sqlx::held_receipts::move_held_receipts(self.writer()).await?;
             // 010's tables and the writer floor.
             crate::storage::sqlx::recovery_records::run(self.writer()).await?;
+            // What every stored transaction spends, before a call is served.
+            self.make_index_whole().await?;
             self.cache_settings(&settings)?;
             Ok(settings)
         } else {
@@ -134,6 +137,7 @@ impl StorageSqlx {
 
         // Run migrations
         self.run_migrations().await?;
+        self.make_index_whole().await?;
 
         // A fresh row takes the configured chain. Existing rows keep their
         // network, with read_settings mapping legacy words before save_settings
@@ -192,16 +196,14 @@ impl StorageSqlx {
             .chain(tables)
         {
             let sql = format!("DROP TABLE IF EXISTS {}", table);
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .execute(&mut *self.writer_conn().await?)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(sql)).write_on(self).await?;
         }
 
         // Clear cached settings
         let mut cached = lock_write(&self.settings)?;
         *cached = None;
-        // The next store in this file numbers its users afresh.
-        lock_write(&self.known_users)?.clear();
+        // The next store in this file takes a user of its own.
+        *lock_write(&self.served)? = None;
 
         Ok(())
     }
@@ -301,7 +303,7 @@ mod tests {
         panics_while_held(&storage.settings);
         panics_while_held(&storage.storage_identity_key);
         panics_while_held(&storage.storage_name);
-        panics_while_held(&storage.known_users);
+        panics_while_held(&storage.served);
         panics_while_held(&storage.services);
 
         assert!(storage.is_available());

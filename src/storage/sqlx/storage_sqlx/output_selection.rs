@@ -1,4 +1,6 @@
+use super::WriteOne;
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
+use crate::storage::sqlx::contested_change::leaving_out;
 use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE};
 use crate::storage::sqlx::kept_script::KeptScripts;
 
@@ -47,6 +49,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
+        let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
         let base_query = format!(
             r#"
             SELECT o.output_id, o.satoshis, o.vout, o.txid, o.locking_script
@@ -61,6 +64,7 @@ impl StorageSqlx {
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
+              {not_withheld}
             ORDER BY
               CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
               CASE WHEN o.satoshis >= ? THEN o.satoshis ELSE -o.satoshis END
@@ -97,7 +101,7 @@ impl StorageSqlx {
             )
             .bind(transaction_id)
             .bind(output_id)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?
             .rows_affected();
             if claimed == 0 {
@@ -170,6 +174,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
+        let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
         let count: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*)
@@ -183,6 +188,7 @@ impl StorageSqlx {
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
+              {not_withheld}
             "#
         )))
         .bind(user_id)

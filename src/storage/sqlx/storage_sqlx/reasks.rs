@@ -539,7 +539,7 @@ impl StorageSqlx {
             let history = serde_json::Value::Object(object).to_string();
             match note {
                 None => history,
-                Some(note) => append_req_history_note(&without_offer_note(&history), note),
+                Some(note) => append_req_history_note(&without_offer_note(&history), txid, note),
             }
         })
         .await?;
@@ -561,8 +561,9 @@ impl StorageSqlx {
         if history.is_none_or(|history| Kept::read(&history).reasks.in_block) {
             return Ok(());
         }
-        let mut conn = self.writer_conn().await?;
-        patch_reasks_on(&mut conn, txid, &serde_json::json!({ "inBlock": true })).await
+        let mut tx = self.write_tx().await?;
+        patch_reasks_on(&mut tx, txid, &serde_json::json!({ "inBlock": true })).await?;
+        super::commit(tx).await
     }
 }
 

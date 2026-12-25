@@ -3,8 +3,9 @@
 //! feeding of the two this version writes: what a transaction spends
 //! (`tx_inputs`), in the write that stores its bytes, and that its bytes were
 //! given to a broadcaster (`action_records.posted`), in the last write ahead
-//! of the post. No rule of this version reads them; the reads are
-//! `recovery_reads.rs`.
+//! of the post. `spends.rs` reads `tx_inputs`, and writes and reads the coins an
+//! action not signed names in `action_relations`; no rule reads the others,
+//! whose reads are `recovery_reads.rs`.
 //!
 //! ONLY WHAT STAYS TRUE WHATEVER ELSE WRITES THE STORE is written. That bytes
 //! did not leave is not: an earlier version posts and hands them out and
@@ -57,11 +58,52 @@ pub(crate) async fn run(pool: &Pool<Sqlite>) -> Result<()> {
     super::storage_sqlx::commit(tx).await
 }
 
-/// Inputs one statement of [`record_inputs_on`] writes.
+/// Inputs one statement of [`write_inputs_on`] writes.
 const INPUTS_A_STATEMENT: usize = 200;
 
-/// Record what `txid` spends, read from `raw_tx`; nothing where the bytes are
-/// not that transaction's. A row somebody's word made (no `vin`) gets its place.
+/// A row of `tx_inputs`: the coin, the spender's txid in lower case, and the
+/// input's place in its bytes.
+pub(crate) type InputRow = (String, u32, String, i64);
+
+/// The rows of what `txid` (lower case) spends, read from `raw_tx`: `None`
+/// where the bytes are not that transaction's, or where an input names no
+/// source, since the rest would read as the whole.
+pub(crate) fn input_rows(txid: &str, raw_tx: &[u8]) -> Option<Vec<InputRow>> {
+    let tx = super::abort_recovery::transaction_of(txid, raw_tx)?;
+    let inputs = super::competitor_proof::inputs_of(&tx);
+    if inputs.len() != tx.inputs().len() {
+        return None;
+    }
+    let rows = inputs.into_iter().zip(0..);
+    Some(
+        rows.map(|((source, vout), vin)| (source, vout, txid.to_string(), vin))
+            .collect(),
+    )
+}
+
+/// Writes `rows`. One somebody's word made (no `vin`) gets its place.
+pub(crate) async fn write_inputs_on(conn: &mut SqliteConnection, rows: &[InputRow]) -> Result<()> {
+    for rows in rows.chunks(INPUTS_A_STATEMENT) {
+        let mut insert = sqlx::QueryBuilder::<Sqlite>::new(
+            "INSERT INTO tx_inputs (source_txid, source_vout, txid, vin) ",
+        );
+        insert.push_values(rows, |mut row, (source, vout, txid, vin)| {
+            row.push_bind(source)
+                .push_bind(i64::from(*vout))
+                .push_bind(txid)
+                .push_bind(vin);
+        });
+        insert.push(
+            " ON CONFLICT(source_txid, source_vout, txid) DO UPDATE SET vin = excluded.vin \
+             WHERE vin IS NULL",
+        );
+        insert.build().execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// Record what `txid` spends, read from `raw_tx`; that they could not be
+/// read, where the bytes are not that transaction's (`unread_bytes`).
 ///
 /// WHOLE OR NOT AT ALL. It is called in the write that stores the bytes, and
 /// its error ends that write: a part of the inputs is never committed, and nor
@@ -71,33 +113,14 @@ pub(crate) async fn record_inputs_on(
     txid: &str,
     raw_tx: &[u8],
 ) -> Result<()> {
-    let Some(tx) = super::abort_recovery::transaction_of(txid, raw_tx) else {
+    if raw_tx.is_empty() || txid.is_empty() {
         return Ok(());
-    };
+    }
     let txid = txid.to_ascii_lowercase();
-    let inputs = super::competitor_proof::inputs_of(&tx);
-    // An input that names no source is none this can record, and the rest
-    // would read as the whole.
-    if inputs.len() != tx.inputs().len() {
-        return Ok(());
+    match input_rows(&txid, raw_tx) {
+        Some(rows) => write_inputs_on(conn, &rows).await,
+        None => super::unread_bytes::note_on(conn, &txid).await,
     }
-    for (chunk, rows) in inputs.chunks(INPUTS_A_STATEMENT).enumerate() {
-        let mut insert = sqlx::QueryBuilder::<Sqlite>::new(
-            "INSERT INTO tx_inputs (source_txid, source_vout, txid, vin) ",
-        );
-        insert.push_values(rows.iter().enumerate(), |mut row, (at, (source, vout))| {
-            row.push_bind(source)
-                .push_bind(i64::from(*vout))
-                .push_bind(&txid)
-                .push_bind((chunk * INPUTS_A_STATEMENT + at) as i64);
-        });
-        insert.push(
-            " ON CONFLICT(source_txid, source_vout, txid) DO UPDATE SET vin = excluded.vin \
-             WHERE vin IS NULL",
-        );
-        insert.build().execute(&mut *conn).await?;
-    }
-    Ok(())
 }
 
 /// Record that the bytes of `txids`, the transactions a BEEF carries whole,

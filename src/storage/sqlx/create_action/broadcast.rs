@@ -1,4 +1,3 @@
-use super::super::recovery_records::record_inputs_on;
 use super::super::storage_sqlx::{
     bump_leaf_index, commit, store_validated_proof_on, StoreProofOutcome, ValidatedProofRow,
 };
@@ -374,7 +373,7 @@ async fn store_fetched_bytes(
     .bind(now)
     .execute(&mut *write)
     .await?;
-    record_inputs_on(&mut write, txid, raw_tx).await?;
+    super::super::recovery_records::record_inputs_on(&mut write, txid, raw_tx).await?;
     commit(write).await
 }
 

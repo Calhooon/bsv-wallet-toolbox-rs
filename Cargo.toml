@@ -53,7 +53,7 @@ a8-beef-bytes = []
 
 [dependencies]
 # BSV SDK - provides primitives, transactions, wallet traits
-bsv-rs = { version = "0.11.1", features = ["full", "http"] }
+bsv-rs = { version = "0.11.2", features = ["full", "http"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

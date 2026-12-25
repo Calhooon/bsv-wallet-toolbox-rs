@@ -1,22 +1,20 @@
-//! The internalize door's post for each user's presentation (the owner's
-//! ruling of 2026-11-17, DECISIONS 29.1, and the keeper's reading 11 of
-//! section 30): a new received row of this user with no checked proof and
-//! no recorded take is posted once to each named instance, whatever request
-//! the store already holds for the txid. Another user's `nosend`, `unsent`,
-//! `sending` or `unmined` request, or an `invalid` or `doubleSpend` word,
-//! is no verdict for this user.
+//! The internalize door's post for a presentation (the owner's ruling of
+//! 2026-11-17, DECISIONS 29.1, and the keeper's reading 11 of section 30): a
+//! new received row with no checked proof and no recorded take is posted once
+//! to each named instance, whatever request the store already holds for the
+//! txid: a `nosend`, `unsent`, `sending` or `unmined` one, or an `invalid` or
+//! `doubleSpend` word, is no verdict for it.
 //!
 //! What a take moves (one rule, `process_action`'s success arm's for the
 //! rows): every transaction row of the txid that is neither `failed` nor
 //! `completed` to `unproven`, the request to `unmined` from every word but
 //! `completed`, the take recorded in the same write. What a post nobody
-//! took leaves: this user's row `sending`, each instance's words on the
+//! took leaves: the row `sending`, each instance's words on the
 //! request's history; a request `unsent` or `sending` is left `unsent`
 //! (the door's to send), any other word (`nosend`, `unmined`, `invalid`,
 //! `doubleSpend`) keeps its status and attempts.
 //!
-//! Real SQLite storage shared by two users, a mock broadcaster with two
-//! named instances and a mock tracker; nothing is sent.
+//! Real SQLite storage, a mock broadcaster with two named instances and a mock tracker; nothing is sent.
 
 #![cfg(feature = "sqlite")]
 
@@ -84,15 +82,15 @@ fn answer_to(outcome: Outcome, txid: &str) -> MockResponse<Vec<PostBeefResult>> 
     }
 }
 
-/// The other user's request word and the row its act wrote beside it.
-const CELLS: [(Option<&str>, &str); 7] = [
-    (Some("nosend"), "nosend"),
-    (Some("unsent"), "sending"),
-    (Some("sending"), "sending"),
-    (Some("unmined"), "unproven"),
-    (Some("invalid"), "failed"),
-    (Some("doubleSpend"), "sending"),
-    (None, ""),
+/// The word of the request that stands.
+const CELLS: [Option<&str>; 7] = [
+    Some("nosend"),
+    Some("unsent"),
+    Some("sending"),
+    Some("unmined"),
+    Some("invalid"),
+    Some("doubleSpend"),
+    None,
 ];
 
 /// One cell's reading after the call.
@@ -101,7 +99,6 @@ struct Reading {
     posts: usize,
     answer: String,
     mine: String,
-    other: Option<String>,
     request: String,
     notes: usize,
     taken: bool,
@@ -115,9 +112,9 @@ async fn scalar(wallet: &TestWallet, sql: &str, txid: &str) -> Option<String> {
         .unwrap()
 }
 
-/// User B presents a payment whose txid the store already holds under user
-/// A's `request` (and A's row), the door's post answered by `outcome`.
-async fn cell(request: Option<&str>, other_row: &str, outcome: Outcome) -> Reading {
+/// The user presents a payment whose txid the store already holds a
+/// `request` for and no row, the door's post answered by `outcome`.
+async fn cell(request: Option<&str>, outcome: Outcome) -> Reading {
     let root = PrivateKey::random();
     let sender = PrivateKey::random().public_key();
     let key = common::derived_key(&root, &sender, PREFIX, "c2VsbA==");
@@ -126,22 +123,7 @@ async fn cell(request: Option<&str>, other_row: &str, outcome: Outcome) -> Readi
     let wallet = common::wallet_posting("door-post", &root, answer_to(outcome, &txid)).await;
     let store = wallet.storage();
     if let Some(word) = request {
-        let other = PrivateKey::random().public_key().to_hex();
-        let (user, _) = store.find_or_insert_user(&other).await.unwrap();
         let now = chrono::Utc::now();
-        sqlx::query(
-            "INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, \
-             version, lock_time, raw_tx, is_outgoing, created_at, updated_at) \
-             VALUES (?, ?, ?, 'other-ref', 'the other user', 0, 1, 0, X'01', 1, ?, ?)",
-        )
-        .bind(user.user_id)
-        .bind(&txid)
-        .bind(other_row)
-        .bind(now)
-        .bind(now)
-        .execute(store.writer())
-        .await
-        .unwrap();
         sqlx::query(
             "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, \
              raw_tx, created_at, updated_at) VALUES (?, ?, 0, '{}', 0, '{}', X'01', ?, ?)",
@@ -172,13 +154,6 @@ async fn cell(request: Option<&str>, other_row: &str, outcome: Outcome) -> Readi
             .fetch_one(wallet.storage().pool())
             .await
             .unwrap();
-    let other =
-        sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ? AND user_id <> ?")
-            .bind(&txid)
-            .bind(me)
-            .fetch_optional(wallet.storage().pool())
-            .await
-            .unwrap();
     let history = scalar(
         &wallet,
         "SELECT history FROM proven_tx_reqs WHERE txid = ?",
@@ -190,7 +165,6 @@ async fn cell(request: Option<&str>, other_row: &str, outcome: Outcome) -> Readi
         posts: wallet.services().call_count("post_beef"),
         answer: common::read_answer(answer),
         mine,
-        other,
         request: scalar(
             &wallet,
             "SELECT status FROM proven_tx_reqs WHERE txid = ?",
@@ -206,17 +180,6 @@ async fn cell(request: Option<&str>, other_row: &str, outcome: Outcome) -> Readi
         )
         .await
         .is_some(),
-    }
-}
-
-/// What a take moves of a row the other user's act wrote. The other
-/// user's `failed` row is outgoing, no input of it locked and no evidence
-/// on record against it: a release made on no evidence, recovered by the
-/// take (`abort_recovery`).
-fn moved_by_a_take(row: &str) -> String {
-    match row {
-        "completed" => row.to_string(),
-        _ => "unproven".to_string(),
     }
 }
 
@@ -241,20 +204,13 @@ fn answer_for(outcome: Outcome) -> &'static str {
 
 async fn matrix(outcome: Outcome) {
     let mut wrong = Vec::new();
-    for (request, other_row) in CELLS {
-        let got = cell(request, other_row, outcome).await;
+    for request in CELLS {
+        let got = cell(request, outcome).await;
         let taken = matches!(outcome, Outcome::Taken);
         let want = Reading {
             posts: 1,
             answer: answer_for(outcome).to_string(),
             mine: if taken { "unproven" } else { "sending" }.to_string(),
-            other: request.map(|_| {
-                if taken {
-                    moved_by_a_take(other_row)
-                } else {
-                    other_row.to_string()
-                }
-            }),
             request: if taken {
                 "unmined".to_string()
             } else {
@@ -270,13 +226,11 @@ async fn matrix(outcome: Outcome) {
             taken,
         };
         println!(
-            "MATRIX {outcome:?} request {:<11} other {:<8} -> posts {} answer {} mine {} other {:?} request {} notes {} take recorded {}",
+            "MATRIX {outcome:?} request {:<11} -> posts {} answer {} mine {} request {} notes {} take recorded {}",
             request.unwrap_or("none"),
-            if other_row.is_empty() { "none" } else { other_row },
             got.posts,
             got.answer,
             got.mine,
-            got.other,
             got.request,
             got.notes,
             got.taken
