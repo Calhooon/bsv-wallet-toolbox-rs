@@ -50,7 +50,7 @@ share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
 Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
-differs and fixed 20; differs 1; moves with bsv-rs #105 6; owner's word 6;
+differs and fixed 20; differs 2; moves with bsv-rs #105 6; owner's word 6;
 reference-only 13; toolbox-only 20. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
@@ -185,6 +185,7 @@ hold, or a validation/encoding decision beyond renaming this storage wire.
 | C names | labels, baskets and tags in the caller's spelling | trimmed and lowercased V409-419 | as sent | differs; #995; the list, internalize and relinquish calls send the caller's spelling too, so one call alone cannot move, and rows already stored keep theirs |
 | Create extra | absent | `isTestWerrReviewActions:F,randomVals:N[]?,logger:O?` V710,728,565 | optional behavior/test hooks | reference-only |
 | Process | `isNewTx:F,isSendWith:F,isNoSend:F,isDelayed:F,reference:B?,txid:H?,rawTx:A?,sendWith:H[]` | same I352-361 | same | same |
+| Process sendWith alone | `isDelayed:false`, sent for a `createAction` that carries only `sendWith` and leaves `acceptDelayedBroadcast` out | another `isDelayed`, WT `signer/methods/createAction.ts` | as sent | differs; #318; when a wallet of this crate posts is not changed; `tests/send_with_alone_tests.rs` |
 | Process extra | absent | `logger:O?` I361 | remote logging object | reference-only |
 | ProcessResult | `sendWithResults:{txid:H,status:S}[]?,notDelayedResults:{txid:H,status:S,competingTxs:H[]?,competingBeef:A?}[]?,log:S?` | same I384-406 | same; statuses `success,doubleSpend,serviceError,invalidTx` | same |
 | Process logger | `log:S?` | configured remote logger may return `{logs:O[]}` StorageClient.ts25-72 | S1110-1119 can replace log with object | owner's word; String slot cannot preserve structured logs |

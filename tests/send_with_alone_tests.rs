@@ -622,17 +622,16 @@ async fn a_permissions_manager_is_asked_nothing_for_a_send_with_alone() {
     assert!(asked.lock().unwrap().is_empty(), "nothing asked: {asked:?}");
 }
 
-/// Call 2 through a `StorageClient`: the wallet sends the remote store one
-/// `processAction` naming the txid, not a new transaction, and no
-/// `createAction`.
+/// `args`, a `sendWith` of `txid` alone, through a `StorageClient`: the wallet
+/// sends the remote store one `processAction` naming the txid, not a new
+/// transaction, and no `createAction`, which the server does not answer. The
+/// `isDelayed` that went on the wire.
 #[cfg(feature = "remote")]
-#[tokio::test]
-async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
+async fn delayed_on_the_wire(args: CreateActionArgs, txid: bsv_rs::Txid) -> serde_json::Value {
     use bsv_wallet_toolbox_rs::StorageClient;
     use serde_json::{json, Value};
 
     let root = PrivateKey::random();
-    let txid = bsv_rs::Txid::from_display_bytes([0x7c; 32]);
     let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
     let mut server = mockito::Server::new_async().await;
     let mut mocks = Vec::new();
@@ -651,7 +650,7 @@ async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
                 } else {
                     seen.lock().unwrap().push(body["params"][1].clone());
                     json!({"sendWithResults": [
-                        {"txid": hex::encode([0x7c; 32]), "status": "unproven"}
+                        {"txid": txid.to_string(), "status": "unproven"}
                     ]})
                 };
                 serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
@@ -668,9 +667,9 @@ async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
         .unwrap();
 
     let answer = wallet
-        .create_action(submit(txid), Some(ORIGIN))
+        .create_action(args, Some(ORIGIN))
         .await
-        .expect("call 2 over the wire");
+        .expect("a sendWith alone over the wire");
 
     assert_eq!(entries(&answer), vec![entry(&txid, "Unproven")]);
     assert_nothing_made(&answer);
@@ -679,8 +678,23 @@ async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
     assert_eq!(sent[0]["isNewTx"], json!(false));
     assert_eq!(sent[0]["isSendWith"], json!(true));
     assert_eq!(sent[0]["isNoSend"], json!(false));
-    assert_eq!(sent[0]["isDelayed"], json!(false));
     assert_eq!(sent[0]["sendWith"], json!([txid.to_string()]));
+    sent[0]["isDelayed"].clone()
+}
+
+/// Call 2 over the wire, and the same call with `acceptDelayedBroadcast` true
+/// and left out. Left out it goes as `isDelayed: false`, which differs from the
+/// reference (docs/STORAGE-WIRE.md, `Process sendWith alone`).
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
+    let txid = bsv_rs::Txid::from_display_bytes([0x7c; 32]);
+    for (asked, sent) in [(Some(false), false), (Some(true), true), (None, false)] {
+        let mut args = submit(txid);
+        args.options.as_mut().unwrap().accept_delayed_broadcast = asked;
+        let delayed = delayed_on_the_wire(args, txid).await;
+        assert_eq!(delayed, serde_json::json!(sent), "asked {asked:?}");
+    }
 }
 
 /// A deferred action with nothing of the caller's (`signAndProcess: false`,
