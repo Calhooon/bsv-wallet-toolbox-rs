@@ -649,3 +649,206 @@ fn args_out(identity: &str) -> RequestSyncChunkArgs {
         ..sync_support::args_for(identity)
     }
 }
+
+/// A copy of the file of `f` in a folder of its own, kept with a rollback
+/// journal.
+async fn with_a_rollback_journal(f: &Several, users: &[several::Owner]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("several.db");
+    std::fs::copy(&f.path, &path).unwrap();
+    let mut file = Users::of(path.to_str().unwrap()).await;
+    file.are(users).await;
+    ::sqlx::raw_sql("PRAGMA journal_mode = DELETE")
+        .execute(&mut file.0)
+        .await
+        .unwrap();
+    ::sqlx::Connection::close(file.0).await.unwrap();
+    dir
+}
+
+/// Another program inside a write to the file at `path`: some of it is in the
+/// file already, and what it replaced is in the journal beside it.
+async fn in_a_write(path: &Path) -> ::sqlx::SqliteConnection {
+    let mut other = connect(path.to_str().unwrap()).await;
+    ::sqlx::raw_sql(
+        "PRAGMA cache_size = 2; BEGIN IMMEDIATE; \
+         UPDATE transactions SET description = hex(randomblob(4000)); \
+         UPDATE proven_tx_reqs SET history = hex(randomblob(9000))",
+    )
+    .execute(&mut other)
+    .await
+    .unwrap();
+    let journal = std::fs::metadata(path.with_extension("db-journal")).unwrap();
+    assert!(journal.len() > 0);
+    other
+}
+
+fn bytes(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let files = files(folder).into_iter();
+    files.map(|(name, (bytes, _))| (name, bytes)).collect()
+}
+
+/// The files of `from` in a folder of their own, as a crash leaves them.
+fn left(from: &Path) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in bytes(from) {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    dir
+}
+
+/// A store of several whose last write a crash cut short is refused by every
+/// opening, and its file is what SQLite's own recovery leaves: no journal mode
+/// set, no table made. A read-only opening, which cannot undo that write, is
+/// the refusal too and changes nothing. A store of one opens.
+#[tokio::test]
+async fn a_write_cut_short_is_undone_and_nothing_else_is_done() {
+    let f = Several::new().await;
+    let whole = with_a_rollback_journal(&f, &f.owners).await;
+    let before = bytes(whole.path());
+    let other = in_a_write(&whole.path().join("several.db")).await;
+    let cut = left(whole.path());
+    drop(other);
+    let found = bytes(cut.path());
+    assert_eq!(found.len(), 2);
+
+    let recovered = left(cut.path());
+    let path = |dir: &tempfile::TempDir| dir.path().join("several.db").display().to_string();
+    let mut sqlite = connect(&path(&recovered)).await;
+    let users: i64 = ::sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&mut sqlite)
+        .await
+        .unwrap();
+    assert_eq!(users, 2);
+    ::sqlx::Connection::close(sqlite).await.unwrap();
+    let recovered = bytes(recovered.path());
+    assert!(recovered == before);
+
+    let read_only = StorageSqlx::new(&format!("sqlite:{}?mode=ro", path(&cut))).await;
+    assert!(refused(read_only.map(drop), SHARED));
+    assert!(bytes(cut.path()) == found);
+
+    for url in ["sqlite:", "sqlite:file:"] {
+        let dir = left(cut.path());
+        let opened = StorageSqlx::new(&format!("{url}{}", path(&dir))).await;
+        assert!(refused(opened.map(drop), SHARED), "{url}");
+        assert!(bytes(dir.path()) == recovered, "{url}: a file changed");
+        refused_by_every_opening(&path(&dir), url).await;
+        assert!(bytes(dir.path()) == recovered, "{url}: a file changed");
+    }
+
+    let one = with_a_rollback_journal(&f, &f.owners[..1]).await;
+    let other = in_a_write(&one.path().join("several.db")).await;
+    let cut = left(one.path());
+    drop(other);
+    let store = StorageSqlx::open(&path(&cut)).await.unwrap();
+    store.make_available().await.unwrap();
+    assert!(store
+        .find_user(&f.owners[0].identity)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// A store of several that another program holds is not opened, whenever that
+/// program lets go of it, and only that program changes its file.
+#[tokio::test]
+async fn a_busy_store_is_not_changed_before_its_users_are_counted() {
+    let f = Several::new().await;
+    // Let go while the users are waited for, and after an opening has given up.
+    for (held, counted) in [(1_000, true), (6_500, false)] {
+        let dir = with_a_rollback_journal(&f, &f.owners).await;
+        let before = bytes(dir.path());
+        let path = dir.path().join("several.db");
+        let mut other = in_a_write(&path).await;
+        let (opened, ()) = tokio::join!(StorageSqlx::open(path.to_str().unwrap()), async {
+            tokio::time::sleep(Duration::from_millis(held)).await;
+            ::sqlx::raw_sql("ROLLBACK")
+                .execute(&mut other)
+                .await
+                .unwrap();
+        });
+        ::sqlx::Connection::close(other).await.unwrap();
+        match counted {
+            true => assert!(refused(opened.map(drop), SHARED)),
+            false => assert!(matches!(opened.map(drop), Err(Error::StoreBusy { .. }))),
+        }
+        assert!(
+            bytes(dir.path()) == before,
+            "held {held} ms: a file changed"
+        );
+    }
+    let dir = with_a_rollback_journal(&f, &f.owners[..1]).await;
+    let path = dir.path().join("several.db");
+    let mut other = in_a_write(&path).await;
+    let (opened, ()) = tokio::join!(StorageSqlx::open(path.to_str().unwrap()), async {
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        ::sqlx::raw_sql("ROLLBACK")
+            .execute(&mut other)
+            .await
+            .unwrap();
+    });
+    opened.unwrap();
+}
+
+/// A second user in the journal counts where the store is opened by a link to
+/// its file: the journal stands beside the file, not beside the link.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_store_opened_by_a_link_is_counted_with_its_journal() {
+    let f = Several::new().await;
+    let mut users = Users::of(&f.path).await;
+    users.are(&f.owners[..1]).await;
+    ::sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&mut users.0)
+        .await
+        .unwrap();
+    users.are(&f.owners).await;
+    let dir = left(f.dir.path());
+    std::fs::remove_file(dir.path().join("several.db-shm")).unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("link.db");
+    std::os::unix::fs::symlink(dir.path().join("several.db"), &link).unwrap();
+    let mut before = bytes(dir.path());
+    refused_by_every_opening(link.to_str().unwrap(), "a link").await;
+    let mut after = bytes(dir.path());
+    before.remove("several.db-shm");
+    after.remove("several.db-shm");
+    assert!(after == before);
+}
+
+/// However long the store's name is, the refusal of an ended store is the
+/// typed one, with the whole of the name.
+#[tokio::test]
+async fn a_long_name_is_told_whole() {
+    let words = "a \"name\" + 100% & é? ";
+    let name: String = words.chars().cycle().take(4_096).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.db").to_str().unwrap().to_string();
+    let store = StorageSqlx::open(&path).await.unwrap();
+    store.migrate(&name, SHARED).await.unwrap();
+    let (a, b) = (one_wallet::key("aa"), one_wallet::key("bb"));
+    let (user, _) = store.find_or_insert_user(&a).await.unwrap();
+    let mut file = connect(&path).await;
+    add_user(&mut file, 2, &b).await;
+    let auth = AuthId::with_user_id(&a, user.user_id);
+    let told = |answer: Result<(), Error>| match answer {
+        Err(Error::SharedStore { store }) => assert_eq!(store, format!("{name:?} ({SHARED})")),
+        other => panic!("{other:?}"),
+    };
+    told(MonitorStorage::set_max_acceptable_proof_height(&store, 1).await);
+    told(
+        store
+            .find_outputs(&auth, Default::default())
+            .await
+            .map(drop),
+    );
+    told(
+        store
+            .clone()
+            .list_outputs(&auth, json(r#"{"basket":"default"}"#))
+            .await
+            .map(drop),
+    );
+    told(StorageSqlx::open(&path).await.map(drop));
+}

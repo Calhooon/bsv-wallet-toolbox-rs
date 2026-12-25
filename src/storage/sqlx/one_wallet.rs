@@ -9,7 +9,8 @@
 //! another is refused at every door.
 //!
 //! A FILE THAT HOLDS SEVERAL, as an earlier version made it, is not opened
-//! ([`read_ahead`]): it is read, and nothing of it is changed.
+//! ([`read_ahead`]): its users are counted before any statement that could
+//! change it.
 //!
 //! WHERE ANOTHER PROGRAM ADDS ONE to the file of an open store, which this
 //! crate's rule forbids, the store's next write ends it. Every write reads the
@@ -31,6 +32,9 @@ use crate::error::{Error, Result};
 
 /// The user a store serves: its number and its identity key.
 pub(super) type Served = (i64, String);
+
+/// How sqlx names a store of `sqlite::memory:`, which has no file.
+const IN_MEMORY: &str = "file:sqlx-in-memory-";
 
 /// Whether there is a second user.
 const SEVERAL: &str = "SELECT EXISTS (SELECT 1 FROM users LIMIT 1 OFFSET 1)";
@@ -100,37 +104,66 @@ pub(super) async fn refusal_on(
 }
 
 /// The one user of the file that `options` name, read AHEAD OF ITS OPENING,
-/// which writes to it (the journal's mode, the tables a later version added):
-/// a file that holds several is refused here with not a byte of it changed.
-/// `None` where there is no such file, it has no user yet, or it cannot be read
-/// so: the opening answers for it, and asks again.
+/// which writes to it (the journal's mode, the tables a later version added).
+/// On every path the count comes before any statement of this crate that could
+/// change the file: a file that holds several is refused here, and one whose
+/// users cannot be read is answered with that error, not opened. `None` where
+/// there is no such file or it has no user yet.
 ///
-/// The connection is one that cannot write. It is told that nothing moves
-/// (`immutable`), or SQLite would leave a journal and its index beside the file;
-/// but not where a journal with writes in it stands there, which it must read.
+/// It is read through a connection that cannot write, told that nothing moves
+/// (`immutable`), or SQLite would leave a journal and its index beside the
+/// file; but not where a journal with writes in it stands there, which it must
+/// read, nor where SQLite reads the name as a URI, whose file it alone knows.
+///
+/// A rollback journal that a crash left is one such a connection cannot read
+/// past. Then a connection of the caller's own mode asks, and the count is its
+/// first statement: SQLite itself undoes the cut transaction, as for any
+/// reader, and nothing else is written. Where that mode is read-only too the
+/// file is read as it stands, without the journal, only to say which refusal
+/// it is: it does not open either way.
 pub(super) async fn read_ahead(options: &SqliteConnectOptions) -> Result<Option<Served>> {
-    let file = options.get_filename();
-    if !file.is_file() {
+    let name = options.get_filename();
+    let named = |start| name.to_str().is_some_and(|name| name.starts_with(start));
+    let uri = named("file:");
+    if named(IN_MEMORY) || !(uri || name.is_file()) {
         return Ok(None);
     }
+    // SQLite keeps a journal beside the file itself, not beside a link to it.
+    let file = std::fs::canonicalize(name).unwrap_or_else(|_| name.to_owned());
     let journal = ["-wal", "-journal"]
         .iter()
-        .any(|end| std::fs::metadata(beside(file, end)).is_ok_and(|journal| journal.len() > 0));
-    let read = options
-        .clone()
-        .create_if_missing(false)
-        .read_only(true)
-        .immutable(!journal);
-    let Ok(mut conn) = read.connect().await else {
+        .any(|end| std::fs::metadata(beside(&file, end)).is_ok_and(|journal| journal.len() > 0));
+    let own = options.clone().create_if_missing(false);
+    let look = own.clone().read_only(true);
+    // A busy file is an answer: it has been waited for as an opening waits.
+    let answers = |read: &Result<Option<Served>>| {
+        use Error::{SharedStore, StoreBusy};
+        matches!(read, Ok(_) | Err(SharedStore { .. } | StoreBusy { .. }))
+    };
+    let read = the_one_of(&look.clone().immutable(!uri && !journal)).await;
+    if answers(&read) {
+        return read;
+    }
+    let read = the_one_of(&own).await;
+    if answers(&read) {
+        return read;
+    }
+    match the_one_of(&look.immutable(true)).await {
+        Err(refusal @ Error::SharedStore { .. }) => Err(refusal),
+        _ => read,
+    }
+}
+
+/// [`the_one_on`] as the first statement of a connection of its own; `None`
+/// where none opens, as where there is no file.
+async fn the_one_of(options: &SqliteConnectOptions) -> Result<Option<Served>> {
+    let Ok(mut conn) = options.connect().await else {
         return Ok(None);
     };
     let one = the_one_on(&mut conn).await;
-    // Closed before the opening goes on; it wrote nothing that could fail.
+    // It wrote nothing that could fail.
     let _ = conn.close().await;
-    match one {
-        Err(refusal @ Error::SharedStore { .. }) => Err(refusal),
-        one => Ok(one.unwrap_or_default()),
-    }
+    one
 }
 
 /// The file SQLite keeps beside `file` under its name and `suffix`.

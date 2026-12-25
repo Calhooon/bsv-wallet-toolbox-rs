@@ -249,7 +249,7 @@ pub enum Error {
 
     /// A store holds one wallet. The wallet asked for is another than the one
     /// it holds; or it holds several, as versions before 0.14 let it, and is
-    /// not opened, nothing of its file changed; or another program added one
+    /// not opened, its file as SQLite reads it; or another program added one
     /// to it while it was open. Nothing is written. A host whose store holds
     /// several copies each wallet into a store of its own with the version
     /// that wrote it, `getSyncChunk` out of the one and `sync_to_writer` into
