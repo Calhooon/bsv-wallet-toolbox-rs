@@ -220,7 +220,6 @@ async fn a_write_on_pool_fails_under_query_only() {
     assert_eq!(rows(&path).await, 1);
 }
 
-/// Both pools keep the store's pragmas.
 /// A host's write of one statement: `write_on` runs it in a transaction of
 /// its own and commits it, and a read on `pool()` then sees it.
 #[tokio::test]
@@ -241,8 +240,9 @@ async fn a_host_writes_one_statement_through_write_on_and_reads_it_on_pool() {
     assert_eq!(rows(&path).await, 1);
 }
 
-/// A host closes a store: no call of it answers after, through any handle,
-/// and the file opens again with what was written.
+/// A host closes a store: no call of it answers after, through any handle;
+/// the file alone holds what was written (a copy of it, without the
+/// write-ahead log beside it, reads the row); and the file opens again.
 #[tokio::test]
 async fn a_closed_store_answers_no_call_and_its_file_opens_again() {
     let (_dir, path) = wal_file().await;
@@ -262,6 +262,11 @@ async fn a_closed_store_answers_no_call_and_its_file_opens_again() {
         .await;
     assert!(read.is_err());
 
+    let copy_dir = tempfile::tempdir().unwrap();
+    let copy = copy_dir.path().join("copy.db");
+    std::fs::copy(&path, &copy).unwrap();
+    assert_eq!(rows(&copy.to_string_lossy()).await, 1);
+
     let again = StorageSqlx::open(&path).await.unwrap();
     let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t")
         .fetch_one(again.pool())
@@ -270,6 +275,7 @@ async fn a_closed_store_answers_no_call_and_its_file_opens_again() {
     assert_eq!(seen, 1);
 }
 
+/// Both pools keep the store's pragmas.
 #[tokio::test]
 async fn both_pools_keep_the_pragmas() {
     let (_dir, path) = wal_file().await;
