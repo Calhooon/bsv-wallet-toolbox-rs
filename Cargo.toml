@@ -53,7 +53,7 @@ a8-beef-bytes = []
 
 [dependencies]
 # BSV SDK - provides primitives, transactions, wallet traits
-bsv-rs = { version = "0.11.2", features = ["full", "http"] }
+bsv-rs = { version = "0.11.3", features = ["full", "http"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -66,7 +66,7 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 indexmap = { version = "2", features = ["serde"] }
 
 # Error handling
