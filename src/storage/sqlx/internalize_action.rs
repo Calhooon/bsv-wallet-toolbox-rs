@@ -412,7 +412,8 @@ pub async fn internalize_action_internal(
                     // status its current owner keeps it (create is a no-op);
                     // if none exists, create one as 'unmined' so
                     // CheckForProofs tracks this now-broadcast txid.
-                    create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, "unmined").await?;
+                    create_proven_tx_req(&mut tx, &txid, (&raw_tx, &args.tx, None), "unmined")
+                        .await?;
                 }
             }
         }
@@ -671,6 +672,35 @@ pub async fn internalize_action_internal(
     // provably-spent coin — the live incident Calgooon/btc-relay-rs#16.
     mark_user_inputs_spent(&mut tx, user_id, transaction_id, &input_outpoints).await?;
 
+    // The door's post, the BEEF as it came, follows the commit, where there
+    // are services to post with.
+    // In flight from before the start is written until the door has
+    // written what the post was answered (`post_record.rs`).
+    // ONE READ OF THE SERVICES decides the guard and the post: those this
+    // call read at its start. With none then, or the start refused (the
+    // bundle carries whole a transaction of the wallet's that has ended),
+    // the door posts nothing and the receipt is held.
+    let mut post_with = None;
+    let mut mark = None;
+    let mut _in_flight = None;
+    if let (true, Some(services)) = (door_posts, &services) {
+        _in_flight = Some(storage.in_flight(&carried_whole));
+        let posted_for = std::slice::from_ref(&txid);
+        match storage
+            .start_post_on(&mut tx, posted_for, &carried_whole)
+            .await?
+        {
+            PostStart::Started(started) => {
+                post_with = Some(services.clone());
+                mark = Some(started);
+            }
+            PostStart::Refused(ended) => {
+                _in_flight = None;
+                tracing::warn!(txid = %txid, ended = %ended, marker = "ended_ancestor_not_posted", "internalize: the bundle carries a transaction that has ended: nothing posted, the payment is held");
+            }
+        }
+    }
+
     // Step 10: Create a proven_tx_req unless the tx is already PROVEN.
     // Store the complete BEEF in proven_tx_reqs so it can be used when building
     // output BEEFs for spending. This is especially important for unconfirmed
@@ -697,37 +727,20 @@ pub async fn internalize_action_internal(
         let req_status = if has_proof { "unmined" } else { "unsent" };
         // A request another user's act wrote for this txid keeps its word;
         // it is no verdict for this user's presentation (reading 11).
-        own_request = create_proven_tx_req(&mut tx, &txid, &raw_tx, &args.tx, req_status).await?;
+        // The post's mark goes in with a request this call writes, and on
+        // one that stands.
+        let marked = mark.as_ref().and_then(|mark| mark.on(&txid, "{}"));
+        let request = (&raw_tx[..], &args.tx[..], marked.as_deref());
+        own_request = create_proven_tx_req(&mut tx, &txid, request, req_status).await?;
+        if let (false, Some(mark)) = (own_request, &mark) {
+            storage.mark_on(&mut tx, mark).await?;
+        }
     }
 
     recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
     // A payment that stands may have spent one of them before it came here.
     super::stored_spenders::close_inserted_if_spent(&mut tx, &inserted).await?;
     super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
-    // The door's post, the BEEF as it came, follows the commit, where there
-    // are services to post with.
-    // In flight from before the start is written until the door has
-    // written what the post was answered (`post_record.rs`).
-    // ONE READ OF THE SERVICES decides the guard and the post: those this
-    // call read at its start. With none then, or the start refused (the
-    // bundle carries whole a transaction of the wallet's that has ended),
-    // the door posts nothing and the receipt is held.
-    let mut post_with = None;
-    let mut _in_flight = None;
-    if let (true, Some(services)) = (door_posts, &services) {
-        _in_flight = Some(storage.in_flight(&carried_whole));
-        let posted_for = std::slice::from_ref(&txid);
-        match storage
-            .start_post_on(&mut tx, posted_for, &carried_whole)
-            .await?
-        {
-            PostStart::Started => post_with = Some(services.clone()),
-            PostStart::Refused(ended) => {
-                _in_flight = None;
-                tracing::warn!(txid = %txid, ended = %ended, marker = "ended_ancestor_not_posted", "internalize: the bundle carries a transaction that has ended: nothing posted, the payment is held");
-            }
-        }
-    }
 
     // Commit the SQL transaction. All DB operations above are now atomically persisted.
     super::storage_sqlx::commit(tx).await?;
@@ -1233,7 +1246,8 @@ async fn insert_proven_tx_from_bump(
 /// The nosend merge path creates it `'unmined'` (already broadcast externally)
 /// so CheckForProofs owns it.
 ///
-/// Stores both the raw transaction and the complete incoming BEEF.
+/// Stores both the raw transaction and the complete incoming BEEF, and
+/// `history` where the caller has one to begin it with.
 /// The input_beef is crucial for spending — it contains ancestor transactions
 /// that are needed to construct valid BEEFs for outputs of this transaction.
 ///
@@ -1243,8 +1257,7 @@ async fn insert_proven_tx_from_bump(
 async fn create_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
-    raw_tx: &[u8],
-    input_beef: &[u8],
+    (raw_tx, input_beef, history): (&[u8], &[u8], Option<&str>),
     status: &str,
 ) -> Result<bool> {
     let now = Utc::now();
@@ -1264,11 +1277,12 @@ async fn create_proven_tx_req(
         INSERT INTO proven_tx_reqs (
             txid, status, attempts, history, notify, notified, raw_tx, input_beef, created_at, updated_at
         )
-        VALUES (?, ?, 0, '{}', '{}', 0, ?, ?, ?, ?)
+        VALUES (?, ?, 0, coalesce(?, '{}'), '{}', 0, ?, ?, ?, ?)
         "#,
     )
     .bind(txid)
     .bind(status)
+    .bind(history)
     .bind(raw_tx)
     .bind(input_beef)
     .bind(now)

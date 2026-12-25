@@ -1776,6 +1776,7 @@ where
                     // Validate BEEF structure and log its shape
                     match bsv_rs::transaction::Beef::from_binary(beef_bytes) {
                         Ok(parsed) => {
+                            in_flight.cover(&super::send_set::carried_whole(&parsed));
                             // Structural validation: check leaf count and input coverage
                             if let Err(validation_err) =
                                 crate::storage::broadcast::validate_beef_for_broadcast(
@@ -2523,6 +2524,7 @@ where
                             ));
                         }
 
+                        in_flight.cover(&super::send_set::carried_whole(&broadcast_beef));
                         // Structural validation (diagnostic only — does not block broadcast)
                         if let Err(validation_err) =
                             crate::storage::broadcast::validate_beef_for_broadcast(

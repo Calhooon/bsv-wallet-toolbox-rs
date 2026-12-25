@@ -164,11 +164,8 @@ impl WalletStorageWriter for StorageSqlx {
         #[cfg(test)]
         self.busy_status_write()?;
         // The statuses move with the take recorded in the same write, each
-        // accepting instance's name (`update_transaction_status_after_post_words`).
-        super::process_action::update_transaction_status_after_post_words(
-            self, txid, outcome, words,
-        )
-        .await
+        // accepting instance's name (`status_after_post_words`).
+        super::process_action::status_after_post_words(self, txid, outcome, words).await
     }
 
     async fn review_status(

@@ -2102,3 +2102,41 @@ async fn a_bundle_out_with_a_post_of_what_it_carries_reports_on_it() {
         "aborted beside a bundle that carried it: {wrong:#?}"
     );
 }
+
+/// A CARRIED PAYMENT AN ABORT COULD NOT END ANYWAY GETS NO RECORD WRITE.
+/// Three payments, each on the change of the last, each taken: the posts of
+/// the later ones carry the earlier ones whole and leave their requests as
+/// they were. The abort of each is refused by what its row reads.
+#[tokio::test]
+async fn a_carried_payment_that_was_taken_gets_no_record_write() {
+    let s = scene().await;
+    s.answers(TAKEN);
+    let history = |txid: String| {
+        let store = s.store.clone();
+        async move {
+            let row: (String, String) =
+                sqlx::query_as("SELECT status, history FROM proven_tx_reqs WHERE txid = ?")
+                    .bind(txid)
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+            row
+        }
+    };
+    let mut made: Vec<(String, (String, String), Vec<i64>)> = Vec::new();
+    for _ in 0..3 {
+        let txid = match made.last() {
+            None => s.create(NOW, &[]).await,
+            Some((parent, ..)) => s.child_of(parent, NOW, "unproven").await,
+        };
+        assert_eq!(s.status(&txid).await, "unproven");
+        let own = history(txid.clone()).await;
+        assert!(own.1.contains("submissionStarted"), "its own post: {own:?}");
+        let coins = s.coins_of(&txid).await;
+        made.push((txid, own, coins));
+    }
+    for (txid, own, coins) in &made {
+        assert_eq!(&history(txid.clone()).await, own, "{txid}: written again");
+        assert_eq!(s.abort_holding(txid, coins).await, ("refused", false));
+    }
+}

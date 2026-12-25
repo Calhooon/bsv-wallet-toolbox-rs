@@ -26,13 +26,17 @@
 //! wait decides it.
 //!
 //! WRITTEN AS LEAVING, ahead of every post and in the write that commits
-//! before it (`recovery_records::record_posted_on`, which START alone
-//! calls): `action_records.posted`, and on the request of each
-//! transaction the bundle carries whole and that is not proven, the
-//! reference's own note `submissionStarted` (written once, as the reference
-//! writes it, `StorageReqWrite.markSubmission`) and, under the history's
-//! `posts` key, that a post is OPEN ([`started_on`]). The request's history
-//! travels with a sync, so a store that later holds the payment reads the
+//! before it: `action_records.posted` of every transaction the bundle
+//! carries whole (`recovery_records::record_posted_on`, which START alone
+//! calls), and the mark, on the request of the payment the post is made for
+//! and of each other carried one an abort could still end
+//! (`Standing::marked`; one a broadcaster has taken is refused by what its
+//! row reads, and neither START nor REPORT writes its request). A door that
+//! writes the payment's request in that write puts the mark into it
+//! ([`PostMark::on`]). The mark is the reference's own note
+//! `submissionStarted` (written once, as the reference writes it,
+//! `StorageReqWrite.markSubmission`) and, under the history's `posts` key,
+//! that a post is OPEN. The request's history travels with a sync, so a store that later holds the payment reads the
 //! same.
 //!
 //! OPEN is a flag, not a count: one name, that of the post that started
@@ -284,11 +288,25 @@ fn marked(
 }
 
 /// The mark of one post's start ([`StorageSqlx::start_post_on`]): its name,
-/// and the transactions it marks beside those it is made for.
-#[derive(Debug, PartialEq)]
+/// the transactions it is made for, and the others it marks beside them.
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct PostMark {
     name: String,
+    of: Vec<String>,
     carried: Vec<String>,
+}
+
+impl PostMark {
+    /// `history`, that of the request of `txid`, with the mark on it, for
+    /// the caller to write; none where the post does not carry `txid`.
+    pub(crate) fn on(&self, txid: &str, history: &str) -> Option<String> {
+        let txid = txid.to_ascii_lowercase();
+        let marks = self.of.contains(&txid);
+        marks.then(|| {
+            let history = history_object(history);
+            marked(history, &txid, &self.name, Some(&self.carried))
+        })
+    }
 }
 
 /// The name of the post that carries `txids` whole: the same for the same
@@ -324,22 +342,18 @@ async fn write_history_on(
     Ok(())
 }
 
-/// The start of a post named by `mark`: the mark and the note on the request
-/// of each of `posted_for` (lower case; none where the caller writes those
-/// rows) and of each other transaction the mark names, in the caller's
-/// write, which commits before the post.
+/// The post named `name` marked open, with the note, on the request of each
+/// of `txids` (lower case), in the caller's write, which commits before the
+/// post. `carried` as [`Posts::start`] takes it.
 async fn started_on(
     conn: &mut SqliteConnection,
-    mark: &PostMark,
-    posted_for: &[String],
+    name: &str,
+    txids: &[String],
+    carried: Option<&[String]>,
 ) -> Result<()> {
-    let of = posted_for
-        .iter()
-        .map(|txid| (txid, Some(&mark.carried[..])));
-    let others = mark.carried.iter().map(|txid| (txid, None));
-    for (txid, carried) in of.chain(others) {
+    for txid in txids {
         for (id, history) in histories_on(conn, txid).await? {
-            let history = marked(history_object(&history), txid, &mark.name, carried);
+            let history = marked(history_object(&history), txid, name, carried);
             sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
                 .bind(history)
                 .bind(id)
@@ -504,8 +518,8 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
 #[must_use = "a post that was refused its start sends nothing"]
 pub(crate) enum PostStart {
     /// Written as leaving and open: the bytes may leave once the write
-    /// commits.
-    Started,
+    /// commits, with this mark on the requests of what it is made for.
+    Started(PostMark),
     /// The bundle carries this transaction of the wallet's whole and it has
     /// ended (aborted, failed): nothing is marked, and nothing is sent.
     Refused(String),
@@ -513,9 +527,9 @@ pub(crate) enum PostStart {
 
 impl PostStart {
     /// The refusal as an error, for a path whose call it ends.
-    pub(crate) fn or_failed_ancestor(self) -> Result<()> {
+    pub(crate) fn or_failed_ancestor(self) -> Result<PostMark> {
         match self {
-            Self::Started => Ok(()),
+            Self::Started(mark) => Ok(mark),
             Self::Refused(txid) => Err(crate::Error::FailedAncestor { txid }),
         }
     }
@@ -523,37 +537,81 @@ impl PostStart {
 
 /// The standing of one transaction a bundle carries whole, as the write of
 /// a post's start reads it.
+#[derive(Debug, Default)]
 struct Standing {
-    /// Its txid, lower case.
-    txid: String,
-    /// The wallet holds it only as ended: a row of it reads `failed` and
-    /// none reads anything else.
-    ended: bool,
-    /// It has a request a post is marked on: one that is not `completed`.
-    marked: bool,
+    /// Rows of it the wallet holds, and how many of them read `failed`, and
+    /// `unproven` or `completed`.
+    rows: usize,
+    failed: usize,
+    taken: usize,
+    /// It has a request that is not `completed`, and one that still waits to
+    /// be sent.
+    request: bool,
+    waits: bool,
 }
 
-/// The [`Standing`] of each of `carried`, by one seek a txid on the index by
-/// txid of each table, in the caller's write.
-async fn standings_on(conn: &mut SqliteConnection, carried: &[String]) -> Result<Vec<Standing>> {
-    let rows: Vec<(String, bool, bool)> = sqlx::query_as(
-        "SELECT DISTINCT lower(carried.value) AS txid, \
-         coalesce((SELECT min(t.status = 'failed') FROM transactions t \
-          WHERE t.txid IN (carried.value, upper(carried.value))), 0) AS ended, \
-         EXISTS (SELECT 1 FROM proven_tx_reqs r \
-          WHERE r.txid IN (carried.value, upper(carried.value)) \
-          AND r.status != 'completed') AS marked \
-         FROM json_each(?) carried",
-    )
+impl Standing {
+    /// The wallet holds it only as ended.
+    fn ended(&self) -> bool {
+        self.rows > 0 && self.failed == self.rows
+    }
+
+    /// A post that carries it is marked on its request: it has one that is
+    /// not `completed`, and an abort could still end it. It could not where
+    /// every row of it reads `unproven` or `completed` (it has been taken:
+    /// `abortAction` refuses it by that alone), unless a request of it still
+    /// waits to be sent, which the send-waiting pass posts as its own.
+    fn marked(&self) -> bool {
+        let taken = self.rows > 0 && self.taken == self.rows;
+        self.waits || (self.request && !taken)
+    }
+}
+
+/// What the write of a post's start reads of `carried`: the [`Standing`] of
+/// each by its txid, and the rows of them not yet written as leaving.
+#[derive(Debug, Default)]
+pub(super) struct Standings {
+    of: std::collections::BTreeMap<String, Standing>,
+    pub(super) unwritten: Vec<(i64, String)>,
+}
+
+/// The [`Standings`] of `carried`: one read, a seek a txid on the index by
+/// txid of each table, in the caller's write. A row is written as leaving
+/// already where its `action_records` says so, or where the store holds a
+/// checked proof of it, which says it (`recovery_reads::action_fact`).
+pub(super) async fn standings_on(
+    conn: &mut SqliteConnection,
+    carried: &[String],
+) -> Result<Standings> {
+    type Row = (String, Option<i64>, Option<String>, bool, Option<i64>);
+    let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT lower(c.value), t.transaction_id, t.status, \
+         (a.posted IS NOT 1 OR a.txid IS NOT lower(t.txid)) AND NOT {proven}, \
+         (SELECT max(r.status IN ('unsent', 'sending')) FROM proven_tx_reqs r \
+          WHERE r.txid IN (c.value, upper(c.value)) AND r.status != 'completed') \
+         FROM json_each(?) c \
+         LEFT JOIN transactions t ON t.txid IN (c.value, upper(c.value)) \
+         LEFT JOIN action_records a ON a.transaction_id = t.transaction_id"
+    )))
     .bind(serde_json::to_string(carried)?)
     .fetch_all(&mut *conn)
     .await?;
-    let standing = |(txid, ended, marked)| Standing {
-        txid,
-        ended,
-        marked,
-    };
-    Ok(rows.into_iter().map(standing).collect())
+    let mut standings = Standings::default();
+    for (txid, id, status, unwritten, request) in rows {
+        let standing = standings.of.entry(txid.clone()).or_default();
+        standing.request = request.is_some();
+        standing.waits = request == Some(1);
+        if let (Some(id), Some(status)) = (id, status) {
+            standing.rows += 1;
+            standing.failed += usize::from(status == "failed");
+            standing.taken += usize::from(matches!(&status[..], "unproven" | "completed"));
+            if unwritten {
+                standings.unwritten.push((id, txid));
+            }
+        }
+    }
+    Ok(standings)
 }
 
 impl super::StorageSqlx {
@@ -572,9 +630,12 @@ impl super::StorageSqlx {
     /// one has ended: nothing is marked and the caller sends nothing.
     /// Otherwise every live guard of `posted_for` is extended to `carried`,
     /// each is written as leaving (`recovery_records::record_posted_on`),
-    /// and the post is marked open on the request of each that has one not
-    /// `completed`. The others beside `posted_for` it marked are kept on the
-    /// request of each of `posted_for`, for the report.
+    /// and the post is marked open on the request of each other one an abort
+    /// could still end (`Standing::marked`): one a broadcaster has taken
+    /// gets no mark and no word. The mark on the request of each of
+    /// `posted_for`, which keeps those others for the report, is the
+    /// caller's to write: it writes that row in this write anyway
+    /// ([`PostMark::on`]).
     pub(crate) async fn start_post_on(
         &self,
         conn: &mut SqliteConnection,
@@ -582,25 +643,34 @@ impl super::StorageSqlx {
         carried: &[String],
     ) -> Result<PostStart> {
         if carried.is_empty() {
-            return Ok(PostStart::Started);
+            return Ok(PostStart::Started(PostMark::default()));
         }
-        let standings = standings_on(conn, carried).await?;
-        if let Some(standing) = standings.iter().find(|standing| standing.ended) {
-            return Ok(PostStart::Refused(standing.txid.clone()));
+        let Standings { of, unwritten } = standings_on(conn, carried).await?;
+        if let Some((ended, _)) = of.iter().find(|(_, standing)| standing.ended()) {
+            return Ok(PostStart::Refused(ended.clone()));
         }
         self.posts_in_flight.extend(posted_for, carried);
-        super::recovery_records::record_posted_on(conn, carried).await?;
-        let (of, others): (Vec<String>, Vec<String>) = standings
-            .into_iter()
-            .filter(|standing| standing.marked)
-            .map(|standing| standing.txid)
-            .partition(|txid| posted_for.contains(txid));
-        let mark = PostMark {
+        super::recovery_records::record_posted_on(conn, &unwritten).await?;
+        let own = |txid: &String| posted_for.iter().any(|of| of.eq_ignore_ascii_case(txid));
+        let mut mark = PostMark {
             name: post_name(carried),
-            carried: others,
+            ..PostMark::default()
         };
-        started_on(conn, &mark, &of).await?;
-        Ok(PostStart::Started)
+        for (txid, standing) in of {
+            if own(&txid) {
+                mark.of.push(txid);
+            } else if standing.marked() {
+                mark.carried.push(txid);
+            }
+        }
+        started_on(conn, &mark.name, &mark.carried, None).await?;
+        Ok(PostStart::Started(mark))
+    }
+
+    /// The mark of a start on the requests of what its post is made for, for
+    /// a path that writes none of them itself in that write.
+    pub(crate) async fn mark_on(&self, conn: &mut SqliteConnection, mark: &PostMark) -> Result<()> {
+        started_on(conn, &mark.name, &mark.of, Some(&mark.carried)).await
     }
 
     /// [`Self::start_post_on`] in a write of its own, for a path whose
@@ -611,7 +681,8 @@ impl super::StorageSqlx {
         let start = self
             .start_post_on(&mut tx, &[txid.to_string()], carried)
             .await?;
-        if start == PostStart::Started {
+        if let PostStart::Started(mark) = &start {
+            self.mark_on(&mut tx, mark).await?;
             super::storage_sqlx::commit(tx).await?;
         }
         Ok(start)

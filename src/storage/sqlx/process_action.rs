@@ -371,37 +371,48 @@ async fn create_or_update_proven_tx_req(
     }
 }
 
+/// A request as a send reads it: its id, its status, its history, its
+/// transaction's bytes and its input BEEF.
+type SendRequest = (i64, String, String, Vec<u8>, Option<Vec<u8>>);
+
+/// The request of `txid`, its input BEEF only where the send posts it.
 async fn find_proven_tx_req_by_txid(
     conn: &mut SqliteConnection,
     txid: &str,
-) -> Result<Option<(i64, String)>> {
-    let row = sqlx::query("SELECT proven_tx_req_id, status FROM proven_tx_reqs WHERE txid = ?")
-        .bind(txid)
-        .fetch_optional(&mut *conn)
-        .await?;
-
-    match row {
-        Some(row) => Ok(Some((row.get("proven_tx_req_id"), row.get("status")))),
-        None => Ok(None),
-    }
+    posts: bool,
+) -> Result<Option<SendRequest>> {
+    Ok(sqlx::query_as(
+        "SELECT proven_tx_req_id, status, history, raw_tx, \
+         CASE WHEN ? THEN input_beef END FROM proven_tx_reqs WHERE txid = ?",
+    )
+    .bind(posts)
+    .bind(txid)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
+/// The one write of a request as it is queued or sent: its status, and with
+/// `history` that too (the mark of the post that follows this write,
+/// `PostMark::on`).
 async fn update_proven_tx_req_status(
     conn: &mut SqliteConnection,
     proven_tx_req_id: i64,
     status: &str,
     batch: Option<&str>,
+    history: Option<&str>,
 ) -> Result<()> {
-    let now = Utc::now();
-    if let Some(batch) = batch {
-        sqlx::query("UPDATE proven_tx_reqs SET status = ?, batch = ?, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?")
-            .bind(status).bind(batch).bind(now).bind(proven_tx_req_id)
-            .execute(&mut *conn).await?;
-    } else {
-        sqlx::query("UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?")
-            .bind(status).bind(now).bind(proven_tx_req_id)
-            .execute(&mut *conn).await?;
-    }
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET status = ?1, batch = coalesce(?2, batch), \
+         history = coalesce(?3, history), attempts = attempts + 1, updated_at = ?4 \
+         WHERE proven_tx_req_id = ?5",
+    )
+    .bind(status)
+    .bind(batch)
+    .bind(history)
+    .bind(Utc::now())
+    .bind(proven_tx_req_id)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -665,6 +676,7 @@ struct StoredPost {
     txid: String,
     transaction_id: Option<i64>,
     request_id: Option<i64>,
+    history: String,
     status: &'static str,
     raw_tx: Option<Vec<u8>>,
     input_beef: Option<Vec<u8>>,
@@ -677,7 +689,7 @@ async fn find_stored_post(
 ) -> Result<StoredPost> {
     let row = sqlx::query(
         "SELECT t.transaction_id, t.txid, t.status, r.proven_tx_req_id, \
-         r.status AS request_status, r.raw_tx, r.input_beef \
+         r.status AS request_status, r.history, r.raw_tx, r.input_beef \
          FROM transactions t LEFT JOIN proven_tx_reqs r ON r.txid = t.txid \
          WHERE t.user_id = ? AND (t.reference = ? OR t.txid = ?)",
     )
@@ -691,6 +703,7 @@ async fn find_stored_post(
             txid: handle.to_string(),
             transaction_id: None,
             request_id: None,
+            history: String::new(),
             status: "failed",
             raw_tx: None,
             input_beef: None,
@@ -722,6 +735,9 @@ async fn find_stored_post(
             .unwrap_or_else(|| handle.to_string()),
         transaction_id: row.try_get("transaction_id")?,
         request_id: row.try_get("proven_tx_req_id")?,
+        history: row
+            .try_get::<Option<String>, _>("history")?
+            .unwrap_or_default(),
         status,
         raw_tx,
         input_beef,
@@ -782,24 +798,24 @@ async fn prepare_stored_posts(
     if posts.iter().any(|post| post.status == "failed") {
         return Ok(posts);
     }
-    let batch = (posts.len() > 1).then(|| storage.rng.base64(16));
-    for post in posts.iter().filter(|post| post.status == "sending") {
-        let request_id = post
-            .request_id
-            .ok_or_else(|| Error::Internal("missing post request".into()))?;
-        update_proven_tx_req_status(&mut tx, request_id, "unsent", batch.as_deref()).await?;
-        sqlx::query("UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND user_id = ?")
-            .bind(Utc::now()).bind(post.transaction_id).bind(user_id).execute(&mut *tx).await?;
-    }
     let sent: Vec<String> = posts
         .iter()
         .filter(|post| post.status == "sending")
         .map(|post| post.txid.to_ascii_lowercase())
         .collect();
-    if !sent.is_empty() {
-        // Refused, the set is as it was: this write is not kept.
-        let start = storage.start_post_on(&mut tx, &sent, carried_whole).await?;
-        start.or_failed_ancestor()?;
+    // Refused, the set is as it was: nothing of this write is kept.
+    let start = storage.start_post_on(&mut tx, &sent, carried_whole).await?;
+    let mark = start.or_failed_ancestor()?;
+    let batch = (posts.len() > 1).then(|| storage.rng.base64(16));
+    for post in posts.iter().filter(|post| post.status == "sending") {
+        let request_id = post
+            .request_id
+            .ok_or_else(|| Error::Internal("missing post request".into()))?;
+        let marked = mark.on(&post.txid, &post.history);
+        let (batch, marked) = (batch.as_deref(), marked.as_deref());
+        update_proven_tx_req_status(&mut tx, request_id, "unsent", batch, marked).await?;
+        sqlx::query("UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND user_id = ?")
+            .bind(Utc::now()).bind(post.transaction_id).bind(user_id).execute(&mut *tx).await?;
     }
     super::storage_sqlx::commit(tx).await?;
     Ok(posts)
@@ -1275,8 +1291,11 @@ async fn queue_sends(
     let mut send_with_results: Vec<SendWithResult> = Vec::new();
     // What the bundle the caller posts once this write commits carries.
     let mut posted: Vec<String> = Vec::new();
-    // The transactions the wallet's post after this write is made for.
+    // The transactions the wallet's post after this write is made for, and
+    // the request of each, written once the post's start has read what the
+    // bundle carries: one write of the row, the start's mark in it.
     let mut sent: Vec<String> = Vec::new();
+    let mut requests: Vec<(i64, String)> = Vec::new();
     let batch = if txids_to_broadcast.len() > 1 {
         Some(storage.rng.base64(16))
     } else {
@@ -1306,9 +1325,9 @@ async fn queue_sends(
                 continue;
             }
         }
-        let req = find_proven_tx_req_by_txid(&mut *tx, txid).await?;
+        let req = find_proven_tx_req_by_txid(&mut *tx, txid, !args.is_delayed).await?;
 
-        if let Some((req_id, current_status)) = req {
+        if let Some((req_id, current_status, history, raw_tx, input_beef)) = req {
             let already_sent = current_status == proven_tx_req_status::UNMINED
                 || current_status == "completed"
                 || current_status == "unproven";
@@ -1324,6 +1343,7 @@ async fn queue_sends(
                     req_id,
                     proven_tx_req_status::UNSENT,
                     batch.as_deref(),
+                    None,
                 )
                 .await?;
                 update_transaction_status_by_txid(
@@ -1348,13 +1368,7 @@ async fn queue_sends(
                 // With 'unprocessed', the proven_tx_req was invisible to the retry
                 // loop, leaving inputs permanently locked on broadcast failure.
                 // Matches Go reference: proven_tx_reqs start as 'unsent'.
-                update_proven_tx_req_status(
-                    &mut *tx,
-                    req_id,
-                    proven_tx_req_status::UNSENT,
-                    batch.as_deref(),
-                )
-                .await?;
+                requests.push((req_id, history));
                 update_transaction_status_by_txid(
                     &mut *tx,
                     txid,
@@ -1367,7 +1381,7 @@ async fn queue_sends(
                 } else {
                     &[]
                 };
-                posted.extend(stored_bundle_on(&mut *tx, txid, trimmed).await?);
+                posted.extend(stored_bundle(txid, raw_tx, input_beef, trimmed));
                 sent.push(txid.to_ascii_lowercase());
                 send_with_results.push(SendWithResult {
                     txid: txid.clone(),
@@ -1385,7 +1399,18 @@ async fn queue_sends(
     // Refused, the call's whole write is not kept: nothing is signed over an
     // ended ancestor, and the wallet posts nothing.
     let start = storage.start_post_on(&mut *tx, &sent, &posted).await?;
-    start.or_failed_ancestor()?;
+    let mark = start.or_failed_ancestor()?;
+    for ((req_id, history), txid) in requests.iter().zip(&sent) {
+        let marked = mark.on(txid, history);
+        update_proven_tx_req_status(
+            &mut *tx,
+            *req_id,
+            proven_tx_req_status::UNSENT,
+            batch.as_deref(),
+            marked.as_deref(),
+        )
+        .await?;
+    }
 
     Ok(StorageProcessActionResults {
         send_with_results: Some(send_with_results),
@@ -1399,30 +1424,24 @@ async fn queue_sends(
 /// assembly pruned to its ancestors; past an ancestor of `trimmed` the post
 /// carries nothing. None where the request holds no BEEF: the wallet does
 /// not post it.
-async fn stored_bundle_on(
-    conn: &mut SqliteConnection,
+fn stored_bundle(
     txid: &str,
+    raw_tx: Vec<u8>,
+    input_beef: Option<Vec<u8>>,
     trimmed: &[String],
-) -> Result<Vec<String>> {
-    let stored: Option<(Vec<u8>, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT raw_tx, input_beef FROM proven_tx_reqs WHERE txid = ?")
-            .bind(txid)
-            .fetch_optional(conn)
-            .await?;
-    let Some((raw_tx, Some(input_beef))) = stored else {
-        return Ok(Vec::new());
-    };
-    let Ok(mut beef) = Beef::from_binary(&input_beef) else {
-        return Ok(Vec::new());
+) -> Vec<String> {
+    let input_beef = input_beef.as_deref().unwrap_or_default();
+    let Ok(mut beef) = Beef::from_binary(input_beef) else {
+        return Vec::new();
     };
     if beef.merge_raw_tx(raw_tx, None).is_err() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     if !trimmed.is_empty() {
         crate::txid_text::BeefText::make_txids_only(&mut beef, trimmed);
         crate::wallet::keep_ancestor_closure(&mut beef, &[txid.to_string()]);
     }
-    Ok(recovery_records::carried_whole(&beef))
+    recovery_records::carried_whole(&beef)
 }
 
 /// The answer for a txid named to be sent whose caller's row does not read
@@ -1660,6 +1679,17 @@ pub(crate) async fn update_transaction_status_after_post_words(
     words: &[PostBeefResult],
 ) -> Result<()> {
     refuse_unheld(storage, txid).await?;
+    status_after_post_words(storage, txid, outcome, words).await
+}
+
+/// [`update_transaction_status_after_post_words`] for a caller that has
+/// read that the store holds `txid` ([`refuse_unheld`]).
+pub(super) async fn status_after_post_words(
+    storage: &StorageSqlx,
+    txid: &str,
+    outcome: &BroadcastOutcome,
+    words: &[PostBeefResult],
+) -> Result<()> {
     // A take is lifted only on an entry naming `txid` with an accepting
     // word: with the per-instance words in hand, a success none of whose
     // entries names `txid` (a bundle accepted with no word about it) is no

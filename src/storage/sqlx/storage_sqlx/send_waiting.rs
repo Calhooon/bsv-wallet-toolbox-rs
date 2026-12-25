@@ -526,23 +526,35 @@ impl StorageSqlx {
             // request's words and statuses are (`post_record.rs`).
             let _in_flight = self.in_flight(&carried);
             let mut tx = self.write_tx().await?;
-            let waiting = sqlx::query("UPDATE proven_tx_reqs SET status = 'sending', updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
+            let waiting: Option<String> = sqlx::query_scalar(
+                "SELECT history FROM proven_tx_reqs \
+                 WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')",
+            )
+            .bind(req.proven_tx_req_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let start = match &waiting {
+                None => None,
+                Some(history) => {
+                    let of = std::slice::from_ref(&req.txid);
+                    let start = self.start_post_on(&mut tx, of, &carried).await?;
+                    Some((start, history))
+                }
+            };
+            if let Some((PostStart::Started(mark), history)) = start {
+                // One write of the row: its status and the start's mark.
+                sqlx::query(
+                    "UPDATE proven_tx_reqs SET status = 'sending', updated_at = ?, \
+                     history = coalesce(?, history) WHERE proven_tx_req_id = ?",
+                )
                 .bind(now)
+                .bind(mark.on(&req.txid, history))
                 .bind(req.proven_tx_req_id)
                 .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            let start = match waiting {
-                0 => None,
-                _ => Some(
-                    self.start_post_on(&mut tx, std::slice::from_ref(&req.txid), &carried)
-                        .await?,
-                ),
-            };
-            if let Some(PostStart::Started) = start {
+                .await?;
                 commit(tx).await?;
-            } else if let Some(PostStart::Refused(ended)) = start {
-                // The flip is not kept either: the request is as it was.
+            } else if let Some((PostStart::Refused(ended), _)) = start {
+                // Nothing is written: the request is as it was.
                 drop(tx);
                 tracing::warn!(
                     txid = %req.txid,
