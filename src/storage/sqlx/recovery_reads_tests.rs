@@ -329,20 +329,20 @@ async fn a_row_made_again_with_the_same_txid_still_reads_yes() {
 #[tokio::test]
 async fn a_post_is_recorded_on_every_row_of_its_txid() {
     let storage = store().await;
-    storage
-        .find_or_insert_user(&format!("03{}", "bb".repeat(32)))
-        .await
-        .unwrap();
     let mut c = storage.writer().acquire().await.unwrap();
     let (_, txid) = spending(&"ab".repeat(32));
     let mut rows = Vec::new();
-    for (reference, user, named) in [
-        ("one", 1, txid.clone()),
-        ("two", 2, txid.to_uppercase()),
-        ("other", 1, "cd".repeat(32)),
+    for (reference, named) in [
+        ("one", txid.clone()),
+        ("two", txid.to_uppercase()),
+        ("other", "cd".repeat(32)),
     ] {
         let id = action(&mut c, reference).await;
-        run(&mut c, &format!("UPDATE transactions SET txid = '{named}', user_id = {user} WHERE transaction_id = {id}")).await;
+        run(
+            &mut c,
+            &format!("UPDATE transactions SET txid = '{named}' WHERE transaction_id = {id}"),
+        )
+        .await;
         rows.push(id);
     }
     for _ in 0..2 {

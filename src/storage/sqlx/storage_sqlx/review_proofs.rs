@@ -315,8 +315,9 @@ impl StorageSqlx {
                 let last_page = page.len() < PAGE;
                 for proven_tx_id in page {
                     if headers == HEADERS_PER_PASS || looked == ROWS_PER_PASS {
-                        let mut conn = self.writer_conn().await?;
-                        write_review_cursor_on(&mut conn, after).await?;
+                        let mut tx = self.write_tx().await?;
+                        write_review_cursor_on(&mut tx, after).await?;
+                        super::commit(tx).await?;
                         return Ok(done);
                     }
                     after = proven_tx_id;

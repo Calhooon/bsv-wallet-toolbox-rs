@@ -167,14 +167,18 @@ async fn without_a_caller_tracker_the_step_reads_stored_proofs_against_the_stora
     );
 }
 
-/// A raw transaction in the template's shape: a placeholder input, the
-/// template's outputs. Local CPU; nothing is signed or broadcast.
-fn template_bytes(created: &StorageCreateActionResult) -> Vec<u8> {
-    let mut raw = vec![1, 0, 0, 0, 1];
-    raw.extend_from_slice(&[0u8; 32]);
-    raw.extend_from_slice(&[0xff; 4]);
-    raw.push(0);
-    raw.extend_from_slice(&[0xff; 4]);
+/// A raw transaction in the template's shape: its inputs with an empty
+/// unlocking script, its outputs. Local CPU; nothing is signed or broadcast.
+pub(super) fn template_bytes(created: &StorageCreateActionResult) -> Vec<u8> {
+    let mut raw = vec![1, 0, 0, 0, u8::try_from(created.inputs.len()).unwrap()];
+    for input in &created.inputs {
+        let mut source = hex::decode(&input.source_txid).unwrap();
+        source.reverse();
+        raw.extend_from_slice(&source);
+        raw.extend_from_slice(&input.source_vout.to_le_bytes());
+        raw.push(0);
+        raw.extend_from_slice(&[0xff; 4]);
+    }
     raw.push(u8::try_from(created.outputs.len()).unwrap());
     for output in &created.outputs {
         raw.extend_from_slice(&output.satoshis.to_le_bytes());

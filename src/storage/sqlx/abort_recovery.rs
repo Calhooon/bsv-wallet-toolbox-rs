@@ -239,7 +239,7 @@ pub(crate) async fn note_request_on(
     let Some((id, history)) = row else {
         return Ok(());
     };
-    let history = super::storage_sqlx::append_req_history_note(&history, note);
+    let history = super::storage_sqlx::append_req_history_note(&history, txid, note);
     sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
         .bind(history)
         .bind(id)
@@ -357,6 +357,12 @@ const POST_NOTES: [&str; 7] = [
     super::storage_sqlx::OFFERED_AGAIN_NOTE,
 ];
 
+/// Whether `note` is one of [`POST_NOTES`].
+pub(super) fn records_a_post(note: &serde_json::Value) -> bool {
+    let what = note.get("what").and_then(serde_json::Value::as_str);
+    what.is_some_and(|what| POST_NOTES.contains(&what))
+}
+
 /// What the store's own records say of a `failed` descendant's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostRecord {
@@ -387,12 +393,7 @@ fn history_record(history: &str) -> PostRecord {
     if notes.len() >= super::storage_sqlx::REQ_HISTORY_NOTES_KEPT {
         return PostRecord::MayHaveLeft;
     }
-    let posted = notes.iter().any(|n| {
-        n.get("what")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|w| POST_NOTES.contains(&w))
-    });
-    if posted {
+    if notes.iter().any(records_a_post) {
         PostRecord::MayHaveLeft
     } else {
         PostRecord::NeverPosted

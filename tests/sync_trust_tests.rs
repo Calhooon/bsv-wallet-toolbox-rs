@@ -490,8 +490,8 @@ async fn every_manager_sync_entry_refuses_another_identity() {
     let text = "Access denied: Identity key mismatch";
     let act = store(SRC).await;
     act.find_or_insert_user(ALICE).await.unwrap();
-    let (bob, _) = act.find_or_insert_user(BOB).await.unwrap();
-    seed_all(&act, bob.user_id, 'b', true, true).await;
+    let alice = act.find_user(ALICE).await.unwrap().unwrap();
+    seed_all(&act, alice.user_id, 'a', true, true).await;
     let other = store(DST).await;
     let mgr = WalletStorageManager::new(
         ALICE.to_string(),
@@ -506,13 +506,13 @@ async fn every_manager_sync_entry_refuses_another_identity() {
         count(&other, "SELECT COUNT(*) FROM transactions").await,
     );
     let from_reader = mgr.sync_from_reader(BOB, other.clone()).await;
-    let bob_auth = AuthId::with_user_id(BOB, bob.user_id);
+    let bob_auth = AuthId::with_user_id(BOB, alice.user_id);
     let state = mgr.find_or_insert_sync_state(&bob_auth, DST, "other").await;
     let states = count(&act, "SELECT COUNT(*) FROM sync_states").await;
     let set_active = WalletStorageSync::set_active(&mgr, &bob_auth, DST).await;
-    let bob_active = active_storage_of(&act, BOB).await;
+    let active = active_storage_of(&act, ALICE).await;
     println!(
-        "WITNESS M1 manager for alice, bob named: sync_to_writer {} (other store users, transactions {other_rows:?}); sync_from_reader {}; find_or_insert_sync_state {} (sync states {states}); set_active {} (bob's active {bob_active:?})",
+        "WITNESS M1 manager for alice, bob named: sync_to_writer {} (other store users, transactions {other_rows:?}); sync_from_reader {}; find_or_insert_sync_state {} (sync states {states}); set_active {} (the store's active {active:?})",
         refusal(&to_writer),
         refusal(&from_reader),
         refusal(&state),
@@ -524,5 +524,5 @@ async fn every_manager_sync_entry_refuses_another_identity() {
     assert_eq!(refusal(&state), text);
     assert_eq!(states, 0);
     assert_eq!(refusal(&set_active), text);
-    assert_ne!(bob_active.as_deref(), Some(DST));
+    assert_ne!(active.as_deref(), Some(DST));
 }

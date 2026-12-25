@@ -120,6 +120,24 @@ pub async fn abort_action_internal(
     user_id: i64,
     args: AbortActionArgs,
 ) -> Result<AbortActionResult> {
+    abort_on(storage, user_id, args, AbortedBy::ItsUser).await
+}
+
+/// Who gives an action up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AbortedBy {
+    /// Its user, by a call.
+    ItsUser,
+    /// The monitor's pass that ages out old actions.
+    TheMonitor,
+}
+
+pub(crate) async fn abort_on(
+    storage: &StorageSqlx,
+    user_id: i64,
+    args: AbortActionArgs,
+    by: AbortedBy,
+) -> Result<AbortActionResult> {
     let reference = &args.reference;
 
     // Read and decide under the same lock as the abort, so a concurrent
@@ -131,6 +149,22 @@ pub async fn abort_action_internal(
         entity: "transaction".to_string(),
         id: format!("reference or txid '{}'", reference),
     })?;
+
+    // NAMED: the pass that ages out old actions leaves a transaction whose
+    // request waits to be sent (#975), and its coins. A payment queued to be
+    // sent is not abandoned: ended here, it would go out with its coins free.
+    if by == AbortedBy::TheMonitor {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM proven_tx_reqs \
+             WHERE txid = ? AND status IN ('unsent', 'sending'))",
+        )
+        .bind(tx.txid.as_deref())
+        .fetch_one(&mut *db_tx)
+        .await?;
+        if waits {
+            return Ok(AbortActionResult { aborted: false });
+        }
+    }
 
     // Step 2: Validate the transaction can be aborted
     let kind = validate_transaction_for_abort(&tx, reference)?;
@@ -164,7 +198,7 @@ pub async fn abort_action_internal(
     }
 
     match kind {
-        AbortKind::Pending => abort_pending(db_tx, &tx, &line).await,
+        AbortKind::Pending => abort_pending(db_tx, &tx, &line, by).await,
         AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx, &line).await,
     }
 }
@@ -174,6 +208,7 @@ async fn abort_pending(
     mut db_tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     tx: &TransactionRecord,
     line: &Line,
+    by: AbortedBy,
 ) -> Result<AbortActionResult> {
     // Step 3: Check that transaction outputs haven't been spent
     check_outputs_not_spent(&mut db_tx, tx.transaction_id).await?;
@@ -203,15 +238,22 @@ async fn abort_pending(
     // a broadcast abort's does: `invalid`, so no reader of the request alone
     // takes it for a transaction still to send. Left as it is while another
     // row of the txid that is not failed stands beside it.
+    //
+    // NAMED: an abort ends the request (#975). On its user's call a request
+    // of any other word that is not over ends so too (`unsent` beside an
+    // `unprocessed` row is a delayed broadcast a sync brought): nothing sends
+    // what the call has given up.
     if let Some(txid) = tx.txid.as_deref().filter(|t| !t.is_empty()) {
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
-             WHERE txid = ? AND status = 'nosend' AND NOT EXISTS \
+             WHERE txid = ? AND (status = 'nosend' OR (? AND status NOT IN \
+             ('completed', 'invalid', 'doubleSpend', 'failed'))) AND NOT EXISTS \
              (SELECT 1 FROM transactions WHERE txid = ? AND transaction_id != ? \
               AND status != 'failed')",
         )
         .bind(Utc::now())
         .bind(txid)
+        .bind(by == AbortedBy::ItsUser)
         .bind(txid)
         .bind(tx.transaction_id)
         .execute(&mut *db_tx)
@@ -492,7 +534,7 @@ async fn tracker_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
 }
 
 /// Read structured post results, never words quoted in a refusal's text.
-fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> bool {
+pub(super) fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> bool {
     match value {
         serde_json::Value::Array(values) => values.iter().any(|v| history_has_acceptance(v, txid)),
         serde_json::Value::Object(fields) => {
@@ -1131,11 +1173,11 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Test 4: Abort another user's transaction - should fail
+    // Test 4: Abort under a user number the action does not carry - should fail
     // -------------------------------------------------------------------------
 
     #[tokio::test]
-    async fn test_abort_other_users_transaction_fails() {
+    async fn test_abort_under_another_number_fails() {
         let (storage, user_id, _auth) = setup_test_storage().await;
 
         // Create an unsigned outgoing transaction for user 1
@@ -1143,21 +1185,17 @@ mod tests {
         let _tx_id =
             insert_test_transaction(&storage, user_id, reference, "unsigned", true, None).await;
 
-        // Create a second user
-        let identity_key_2 = "b".repeat(66);
-        let (user2, _) = storage.find_or_insert_user(&identity_key_2).await.unwrap();
-
-        // Try to abort the transaction as user 2
+        // Try to abort the transaction under another number
         let result = abort_action_internal(
             &storage,
-            user2.user_id,
+            user_id + 1,
             AbortActionArgs {
                 reference: reference.to_string(),
             },
         )
         .await;
 
-        // Should fail with NotFound (user 2 can't see user 1's transaction)
+        // Should fail with NotFound (the action is not that number's)
         assert!(result.is_err());
         let err = result.unwrap_err();
         match err {
@@ -1871,11 +1909,11 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Test 15: Abort another user's transaction by txid - should fail
+    // Test 15: The same by txid - should fail
     // -------------------------------------------------------------------------
 
     #[tokio::test]
-    async fn test_abort_other_users_transaction_by_txid_fails() {
+    async fn test_abort_by_txid_under_another_number_fails() {
         let (storage, user_id, _auth) = setup_test_storage().await;
 
         // Create an unsigned outgoing transaction for user 1 with a txid
@@ -1885,21 +1923,17 @@ mod tests {
             insert_test_transaction(&storage, user_id, reference, "unsigned", true, Some(&txid))
                 .await;
 
-        // Create a second user
-        let identity_key_2 = "c".repeat(66);
-        let (user2, _) = storage.find_or_insert_user(&identity_key_2).await.unwrap();
-
-        // Try to abort the transaction as user 2 using txid
+        // Try to abort the transaction under another number using txid
         let result = abort_action_internal(
             &storage,
-            user2.user_id,
+            user_id + 1,
             AbortActionArgs {
                 reference: txid.clone(),
             },
         )
         .await;
 
-        // Should fail with NotFound (user 2 can't see user 1's transaction)
+        // Should fail with NotFound (the action is not that number's)
         assert!(result.is_err());
         let err = result.unwrap_err();
         match err {

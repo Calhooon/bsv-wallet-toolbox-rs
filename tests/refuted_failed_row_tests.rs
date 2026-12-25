@@ -9,7 +9,7 @@
 //! `doubleSpend`, an input is still spent by the row, or an input is spent by
 //! another action the store holds that is not `failed`. Then nothing is
 //! asked here: `invalid` beside a `completed` request, else its own word, or
-//! none; a received row's the same. Another user's coin at the same outpoint
+//! none; a received row's the same. A second output row at the same outpoint
 //! is left in every cell.
 //!
 //! 0.13.10 recovers the row on the refuted proof itself, where this line
@@ -72,11 +72,11 @@ enum Row {
     /// An outgoing row with a released input whose bytes are another
     /// transaction's.
     OtherBytes,
-    /// An outgoing row with a released input; another user of the store
-    /// holds a free output row at the same outpoint.
-    TwoUsers,
+    /// An outgoing row with a released input; a second, free
+    /// output row stands at the same outpoint.
+    SecondCoin,
     /// The same, the outgoing row's input still spent by it.
-    TwoUsersLocked,
+    SecondCoinLocked,
 }
 
 const ROWS: [Row; 13] = [
@@ -91,8 +91,8 @@ const ROWS: [Row; 13] = [
     Row::Received,
     Row::NoBytes,
     Row::OtherBytes,
-    Row::TwoUsers,
-    Row::TwoUsersLocked,
+    Row::SecondCoin,
+    Row::SecondCoinLocked,
 ];
 
 /// The outpoint `n`'s bytes spend.
@@ -127,7 +127,7 @@ async fn taker(w: &StorageSqlx, row: Row, n: u8) -> i64 {
 
 /// W, with a refuting tracker, holding `n` `failed` as `row`, beside its
 /// proof row (no record) as `kind`. Returns W, the headers, the failed
-/// row's id, the input coin's id and the other user's coin's id.
+/// row's id, the input coin's id and the second coin's id.
 async fn shape(
     kind: Kind,
     row: Row,
@@ -151,15 +151,15 @@ async fn shape(
     let t = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES (1,'failed','wf',{outgoing},-1000,1,0,'pay','{txid}',X'{}',{NOW},{NOW})", hex::encode(&stored))).await;
     // Its own output, as the failure left it.
     exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES (1,{t},0,1,0,1000,'storage','change','P2PKH','{txid}',1,0,X'51',{NOW},{NOW})")).await;
-    let mut other_user_coin = None;
+    let mut other_coin = None;
     let coin = {
         let (src, vout) = input_of(n);
         let s = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES (1,'completed','src',0,2000,1,0,'in','{src}',{NOW},{NOW})")).await;
         let (spendable, spent_by) = match row {
-            Row::Released | Row::Received | Row::NoBytes | Row::OtherBytes | Row::TwoUsers => {
+            Row::Released | Row::Received | Row::NoBytes | Row::OtherBytes | Row::SecondCoin => {
                 ("1", "NULL".to_string())
             }
-            Row::Locked | Row::TwoUsersLocked => ("0", t.to_string()),
+            Row::Locked | Row::SecondCoinLocked => ("0", t.to_string()),
             Row::Taken
             | Row::TakenNoTxid
             | Row::TakenProven
@@ -167,11 +167,10 @@ async fn shape(
             | Row::TakenCoinUpperCase
             | Row::TakenFailed => ("0", taker(&w, row, n + 100).await.to_string()),
         };
-        if matches!(row, Row::TwoUsers | Row::TwoUsersLocked) {
-            let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
-            let b = bob.user_id;
+        if matches!(row, Row::SecondCoin | Row::SecondCoinLocked) {
+            let b = w.find_user(ALICE).await.unwrap().unwrap().user_id;
             let bs = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,created_at,updated_at) VALUES ({b},'completed','bsrc',0,2000,1,0,'in','{src}',{NOW},{NOW})")).await;
-            other_user_coin = Some(exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{bs},1,1,{vout},2000,'storage','change','P2PKH','{src}',1,0,X'51',{NOW},{NOW})")).await);
+            other_coin = Some(exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{bs},1,1,{vout},2000,'storage','change','P2PKH','{src}',1,0,X'51',{NOW},{NOW})")).await);
         }
         let named = match row {
             Row::TakenCoinWithoutTxid => "NULL".to_string(),
@@ -192,7 +191,7 @@ async fn shape(
         &format!("UPDATE transactions SET proven_tx_id = {p} WHERE transaction_id = {t}"),
     )
     .await;
-    (w, headers, t, coin, other_user_coin)
+    (w, headers, t, coin, other_coin)
 }
 
 /// An output row as `spendable <0|1> spent_by <none|it|other>`.
@@ -253,7 +252,7 @@ fn expected(kind: Kind, row: Row) -> String {
             | Row::TakenCoinWithoutTxid
             | Row::TakenCoinUpperCase
     );
-    let locked = matches!(row, Row::Locked | Row::TwoUsersLocked);
+    let locked = matches!(row, Row::Locked | Row::SecondCoinLocked);
     let input = if locked {
         "spendable 0 spent_by it"
     } else if taken || row == Row::TakenFailed {
@@ -283,7 +282,7 @@ async fn a_refuted_proof_leaves_the_row_failed_and_asks_of_a_released_one() {
     ] {
         for row in ROWS {
             n += 1;
-            let (w, headers, t, coin, other_user_coin) = shape(kind, row, n).await;
+            let (w, headers, t, coin, other_coin) = shape(kind, row, n).await;
             let start = state(&w, t, coin).await;
             // A second pass reads no header and moves nothing.
             for pass in 1..=2 {
@@ -295,12 +294,10 @@ async fn a_refuted_proof_leaves_the_row_failed_and_asks_of_a_released_one() {
                     wrong.push(format!("{kind:?} {row:?}: got {after}, want {want}"));
                 }
             }
-            if let Some(c) = other_user_coin {
+            if let Some(c) = other_coin {
                 let other = coin_state(&w, c, t).await;
                 if other != "spendable 1 spent_by none" {
-                    wrong.push(format!(
-                        "{kind:?} {row:?}: the other user's coin reads {other}"
-                    ));
+                    wrong.push(format!("{kind:?} {row:?}: the second coin reads {other}"));
                 }
             }
             if headers.reads() != 1 || proof_state(&w, n).await != "proof rows 0 record none" {
@@ -329,8 +326,7 @@ async fn a_live_row_is_asked_for(kind: Kind, row_kind: Row, word: &str, outgoing
     let (txid, raw, _, _) = mined(n);
     let hashes = row_kind != Row::OtherBytes;
     let bytes = hex::encode(if hashes { raw } else { mined(n + 100).1 });
-    let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
-    let b = bob.user_id;
+    let b = w.find_user(ALICE).await.unwrap().unwrap().user_id;
     let live = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({b},'{word}','live',{outgoing},1000,1,0,'live','{txid}',X'{bytes}',{NOW},{NOW})")).await;
     exec(&w, &format!("INSERT INTO outputs (user_id,transaction_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({b},{live},1,1,0,1000,'storage','change','P2PKH','{txid}',1,0,X'51',{NOW},{NOW})")).await;
     for table in ["proven_txs", "proven_tx_reqs"] {
@@ -372,7 +368,7 @@ async fn a_live_row_is_asked_for(kind: Kind, row_kind: Row, word: &str, outgoing
     assert_eq!(open, 1, "{cell}");
 }
 
-/// Another user's live row of the txid keeps the request that asks for its
+/// A second, live row of the txid keeps the request that asks for its
 /// proof when no copy the store holds hashes to the txid: received or
 /// outgoing, linked by a `completed` request, beside an `invalid` one or
 /// beside none.
@@ -441,8 +437,8 @@ struct Never {
     failed: Option<Row>,
     /// The action links the refuted proof itself.
     links: bool,
-    /// The action is of the user whose row is `failed`, else another's.
-    one_user: bool,
+    /// The action holds the `failed` row's coin, else one of its own row.
+    own_coin: bool,
     word: &'static str,
 }
 
@@ -456,13 +452,13 @@ async fn never_broadcast(
     let (txid, raw, _, _) = mined(n);
     let (src, vout) = input_of(n);
     let raw = hex::encode(raw);
-    let identity = if c.one_user { ALICE } else { BOB };
+    let identity = ALICE;
     let (user, _) = w.find_or_insert_user(identity).await.unwrap();
     let u = user.user_id;
     let basket = w.find_or_create_default_basket(u).await.unwrap().basket_id;
     let word = c.word;
     let action = exec(&w, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({u},'{word}','action',1,-1000,1,0,'pay','{txid}',X'{raw}',{NOW},{NOW})")).await;
-    let coin = if c.one_user {
+    let coin = if c.own_coin {
         let own = own.unwrap();
         exec(&w, &format!("UPDATE outputs SET basket_id = {basket}, spendable = 0, spent_by = {action} WHERE output_id = {own}")).await;
         own
@@ -594,12 +590,12 @@ async fn listed(w: &StorageSqlx, auth: &AuthId) -> Vec<u64> {
 }
 
 /// `kind` by the `failed` row (released, still holding its input, none), by
-/// one user or two, by the four words no broadcaster was given. One user has
-/// no cell where the `failed` row holds the coin the action holds.
+/// the coin the action holds, by the four words no broadcaster was given. There
+/// is no cell where the `failed` row holds the coin the action holds.
 async fn never_broadcast_rows_are_let_go(kind: Kind, links: bool, mut n: u8) {
     let mut wrong = Vec::new();
     let mut cells = 0;
-    for (failed, one_user) in [
+    for (failed, own_coin) in [
         (Some(Row::Released), false),
         (Some(Row::Locked), false),
         (None, false),
@@ -614,7 +610,7 @@ async fn never_broadcast_rows_are_let_go(kind: Kind, links: bool, mut n: u8) {
                 // With no request and no `failed` row a proof is a candidate
                 // by the action's link alone.
                 links: links || (failed.is_none() && kind == Kind::LinkedNoRequest),
-                one_user,
+                own_coin,
                 word,
             };
             let off = a_never_broadcast_row_is_let_go(c, n).await;
@@ -690,7 +686,7 @@ async fn proven_parent(w: &StorageSqlx, headers: &Headers) {
 }
 
 /// The posts of `n`, whose row at `word` links a proof the headers do not
-/// carry, once that proof is lost: `beside_failed`, another user's row of the
+/// carry, once that proof is lost: `beside_failed`, a second row of the
 /// txid is `failed`. No broadcaster knows the transaction and each takes it.
 /// Returns the posts and what the re-proof answered.
 async fn posts_of_a_lost_proof(word: &str, beside_failed: bool, n: u8) -> (usize, ReproveOutcome) {
@@ -698,18 +694,7 @@ async fn posts_of_a_lost_proof(word: &str, beside_failed: bool, n: u8) -> (usize
     let w = w_store(Tracker::Refutes, &headers).await;
     proven_parent(&w, &headers).await;
     if beside_failed {
-        let failed = held_at(&w, n, "failed", "failed", NOW).await;
-        let (bob, _) = w.find_or_insert_user(BOB).await.unwrap();
-        for table in ["transactions", "outputs"] {
-            exec(
-                &w,
-                &format!(
-                    "UPDATE {table} SET user_id = {} WHERE transaction_id = {failed}",
-                    bob.user_id
-                ),
-            )
-            .await;
-        }
+        held_at(&w, n, "failed", "failed", NOW).await;
     }
     held_at(&w, n, word, "action", NOW).await;
     let p = proof_row(&w, n, OLD).await;
@@ -750,7 +735,7 @@ async fn posts_of_a_lost_proof(word: &str, beside_failed: bool, n: u8) -> (usize
 }
 
 /// A transaction whose proof is lost is posted once where a row of it is one
-/// a broadcaster may have taken, whatever another user's row reads, and never
+/// a broadcaster may have taken, whatever a second row reads, and never
 /// where its rows are `failed` or were never broadcast.
 #[tokio::test]
 async fn a_lost_proof_posts_only_what_a_broadcaster_may_have_taken() {

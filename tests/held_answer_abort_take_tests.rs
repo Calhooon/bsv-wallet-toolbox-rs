@@ -15,14 +15,12 @@
 //! `failed` with its inputs locked, a received transaction) is not
 //! recovered by a take.
 //!
-//! The matrix: the take's writer (the door for another user's
-//! presentation, send-waiting with the abort landing during its post, the
+//! The matrix: the take's writer (send-waiting with the abort landing during its post, the
 //! retire path's status source, the unfail task, the wallet's own post) by
 //! the row's cause and its inputs (the abort with every input free, with
 //! one spent meanwhile by another action, with one spent by an action
 //! that is itself proven; a `failed` on a competitor's checked proof; the
-//! retire path's `failed`, its inputs locked; a received transaction of
-//! another user). The fixture is `common/abort_take.rs`.
+//! retire path's `failed`, its inputs locked; a received transaction). The fixture is `common/abort_take.rs`.
 
 #![cfg(feature = "sqlite")]
 
@@ -85,13 +83,12 @@ fn judge(act: Act, cause: Cause, got: &Reading) -> Option<String> {
                 && !got.taken_after_abort
         }
         // Its inputs still locked (the retire path's `failed`): a take does
-        // not lift the row and the request keeps its word, raised only for
-        // a live row of another user (the door's presenter); the unfail
+        // not lift the row and the request keeps its word; the unfail
         // task's recovery on chain evidence lifts it, as it did.
         Cause::Refusal => {
             let lifted = act == Act::Unfail;
             let request = match act {
-                Act::Door | Act::Unfail => "unmined",
+                Act::Unfail => "unmined",
                 _ => "invalid",
             };
             got.row.as_deref() == Some(if lifted { "unproven" } else { "failed" })
@@ -107,7 +104,9 @@ fn judge(act: Act, cause: Cause, got: &Reading) -> Option<String> {
             };
             got.row.as_deref() == Some(if lifted { "unproven" } else { "failed" })
                 && got.request.as_deref() == Some(request)
-                && got.inputs.iter().all(|(s, w)| !*s && w == "none")
+                // Recovered, it is the spender of the coins it consumed.
+                && got.inputs
+                    == vec![(false, if lifted { "own" } else { "none" }.to_string()); 2]
                 && !got.taken_after_abort
         }
         // The rule by state: `held_answer_release_take_tests.rs`.
@@ -136,11 +135,6 @@ async fn matrix(act: Act) {
         }
     }
     assert!(wrong.is_empty(), "{act:?}:\n{}", wrong.join("\n"));
-}
-
-#[tokio::test]
-async fn a_take_at_the_door_after_the_hosts_abort_recovers_it() {
-    matrix(Act::Door).await;
 }
 
 #[tokio::test]
@@ -174,5 +168,5 @@ async fn the_host_reads_its_abort_undone_and_why() {
 
 #[test]
 fn the_matrix_names_every_act_and_cause() {
-    assert_eq!(ACTS.len() * CAUSES.len(), 30);
+    assert_eq!(ACTS.len() * CAUSES.len(), 24);
 }

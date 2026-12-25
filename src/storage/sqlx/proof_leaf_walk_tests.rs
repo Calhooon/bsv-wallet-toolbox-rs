@@ -243,7 +243,10 @@ async fn a_64_byte_proof_row_does_not_hide_a_failed_row() {
     ] {
         let (s, child, _, raw) = store(len).await;
         for (i, word) in words.iter().enumerate() {
-            let (user, _) = s.find_or_insert_user(&format!("02{i:064}")).await.unwrap();
+            let (user, _) = s
+                .find_or_insert_user(&format!("02{:064}", 0))
+                .await
+                .unwrap();
             sqlx::query(
                 "INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) \
                  VALUES (?,?,?,1,0,1,0,'a witness',?,?,datetime('now'),datetime('now'))",

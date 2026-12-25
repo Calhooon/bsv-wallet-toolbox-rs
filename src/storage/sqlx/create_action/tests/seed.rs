@@ -80,6 +80,17 @@ async fn process_batch(seed: Option<[u8; 32]>, new_transaction: bool) -> Vec<Str
         sqlx::query("INSERT INTO transactions (user_id, status, reference, is_outgoing, input_beef, description) VALUES (?, 'unsigned', 'new-action', 1, ?, 'new seeded request')")
             .bind(auth.user_id).bind(Beef::new().to_binary().unwrap())
             .execute(storage.writer()).await.unwrap();
+        // The coin the action holds: the one its raw transaction spends.
+        seed_change_output(&storage, auth.user_id.unwrap(), 1_000).await;
+        sqlx::query(
+            "UPDATE outputs SET txid = ?, vout = ?, spendable = 0, spent_by = \
+             (SELECT transaction_id FROM transactions WHERE reference = 'new-action')",
+        )
+        .bind("0".repeat(64))
+        .bind(i64::from(u32::MAX))
+        .execute(storage.writer())
+        .await
+        .unwrap();
     }
     let result = storage
         .process_action(

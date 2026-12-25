@@ -1,3 +1,4 @@
+use super::WriteOne;
 use super::{
     FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, UtxoVerdict, WalletServices,
     WalletStorageReader,
@@ -195,7 +196,7 @@ impl StorageSqlx {
         let mut scripts = KeptScripts::default();
         for (event_id, details) in records {
             let Some(output_id) = parse_withheld(details) else {
-                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
+                self.drop_withheld(*event_id).await?;
                 continue;
             };
             let row = sqlx::query(
@@ -207,7 +208,7 @@ impl StorageSqlx {
             .fetch_optional(self.pool())
             .await?;
             let Some(row) = row else {
-                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
+                self.drop_withheld(*event_id).await?;
                 continue;
             };
             let txid: Option<String> = row.get("txid");
@@ -216,11 +217,11 @@ impl StorageSqlx {
             let spent_by: Option<i64> = row.get("spent_by");
             let status: String = row.get("status");
             let Some(txid) = txid.filter(|t| !t.is_empty()) else {
-                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
+                self.drop_withheld(*event_id).await?;
                 continue;
             };
             if spendable || spent_by.is_some() || status == "failed" {
-                drop_withheld(&mut *self.writer_conn().await?, *event_id).await?;
+                self.drop_withheld(*event_id).await?;
                 continue;
             }
             let output = ClosedOutput {
@@ -238,7 +239,7 @@ impl StorageSqlx {
                 .script_to_ask_with(&mut scripts, output_id, row.get("locking_script"))
                 .await?;
             let Some(script) = script else {
-                renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?;
+                self.renew_withheld(*event_id, now).await?;
                 continue;
             };
             if asked {
@@ -258,11 +259,9 @@ impl StorageSqlx {
                 // Only a proven spend ends the record. A hint (a transaction
                 // the explorers have not indexed yet answers so) is never
                 // written as a spend and is asked again, as no answer is.
-                UtxoVerdict::Spent => {
-                    drop_withheld(&mut *self.writer_conn().await?, *event_id).await?
-                }
+                UtxoVerdict::Spent => self.drop_withheld(*event_id).await?,
                 UtxoVerdict::SpentHint | UtxoVerdict::Unknown => {
-                    renew_withheld(&mut *self.writer_conn().await?, *event_id, now).await?
+                    self.renew_withheld(*event_id, now).await?
                 }
             }
         }
@@ -285,9 +284,27 @@ impl StorageSqlx {
         if held.spenders.iter().any(|s| s.status == "completed") {
             self.record_completed_spender(output, &held.spenders, now)
                 .await?;
-            return drop_withheld(&mut *self.writer_conn().await?, event_id).await;
+            return self.drop_withheld(event_id).await;
         }
-        renew_withheld(&mut *self.writer_conn().await?, event_id, now).await
+        self.renew_withheld(event_id, now).await
+    }
+
+    /// `drop_withheld` in a write of its own.
+    async fn drop_withheld(&self, event_id: i64) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        drop_withheld(&mut tx, event_id).await?;
+        super::commit(tx).await
+    }
+
+    /// `renew_withheld` in a write of its own.
+    async fn renew_withheld(
+        &self,
+        event_id: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        renew_withheld(&mut tx, event_id, now).await?;
+        super::commit(tx).await
     }
 
     /// Backoff re-stamp for a canary candidate with no chain evidence:
@@ -302,7 +319,7 @@ impl StorageSqlx {
         )
         .bind(now)
         .bind(req_id)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
         Ok(())
     }
@@ -482,7 +499,7 @@ impl StorageSqlx {
                     )
                     .bind(now)
                     .bind(req.proven_tx_req_id)
-                    .execute(&mut *self.writer_conn().await?)
+                    .write_on(self)
                     .await?
                     .rows_affected()
                         == 1;

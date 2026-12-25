@@ -256,11 +256,11 @@ async fn a_seen_frame_beside_an_unchecked_competitor_proof_waits_for_the_pass() 
     }
 }
 
-/// Beside no competitor, with two users' rows of the txid (X's action
-/// failed by the undelivered retire, its inputs locked; Y's receipt held):
+/// Beside no competitor, with two rows of the txid (the wallet's action
+/// failed by the undelivered retire, its inputs locked; a receipt held):
 /// the frame does what the door's take does, row by row and word by word.
 #[tokio::test]
-async fn a_seen_frame_with_no_competitor_is_the_doors_take_for_each_user() {
+async fn a_seen_frame_with_no_competitor_is_the_doors_take_for_each_row() {
     let framed = seed("sending").await;
     assert!(write_word(&framed, Writer::Retire).await);
     assert!(seen_frame(&framed).await);

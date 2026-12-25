@@ -2,15 +2,15 @@
 //! request's word alone (the keeper's reading 27, section 30's reading 11;
 //! `word_scope.rs`).
 //!
-//! Two users of one store hold a row of one txid P: the sender X its own
-//! action (`is_outgoing = 1`, `sending`, spending X's coin C), the receiver
-//! Y a received row (`is_outgoing = 0`, held `sending`, or `unproven` where
-//! an instance took it) with a 600-satoshi payment output. The table: the
+//! The store's one wallet holds two rows of one txid P: X, its own action
+//! (`is_outgoing = 1`, `sending`, spending its coin C), and Y, a received
+//! row (`is_outgoing = 0`, held `sending`, or `unproven` where an instance
+//! took it) with a 600-satoshi payment output. The table: the
 //! request's writer (X's abort; a broadcaster's fatal word on X's post; the
 //! host's retire; a competitor's checked proof through the proof task) by
 //! the writer that acts next (the status review; the retire path) by Y's
-//! word before. Each cell reads Y's row, Y's output and Y's balance
-//! (`listOutputs`), and X's row. A word ends X's rows alone; the
+//! word before. Each cell reads Y's row, Y's output and what `listOutputs`
+//! counts of the payment, and X's row. A word ends X's rows alone; the
 //! competitor's checked proof ends both. Then, for each word cell, the
 //! receipt's own ends: its proof arrives (every row `completed`, Y counted)
 //! or a competitor's checked proof is stored (the next review fails Y's row
@@ -100,8 +100,9 @@ pub(super) struct Cell {
     pub(super) y_out: i64,
 }
 
-pub(super) async fn user(s: &StorageSqlx, key: &str) -> (AuthId, i64) {
-    let (u, _) = s.find_or_insert_user(key).await.unwrap();
+pub(super) async fn user(s: &StorageSqlx) -> (AuthId, i64) {
+    let key = "a".repeat(66);
+    let (u, _) = s.find_or_insert_user(&key).await.unwrap();
     let basket = {
         let mut conn = s.writer().acquire().await.unwrap();
         find_or_insert_output_basket(&mut conn, u.user_id, "default")
@@ -109,7 +110,7 @@ pub(super) async fn user(s: &StorageSqlx, key: &str) -> (AuthId, i64) {
             .unwrap()
             .basket_id
     };
-    (AuthId::with_user_id(key, u.user_id), basket)
+    (AuthId::with_user_id(&key, u.user_id), basket)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,7 +130,7 @@ pub(super) async fn row(
     .bind(user.user_id.unwrap())
     .bind(txid)
     .bind(status)
-    .bind(format!("ref-{}-{}", &txid[..8], user.user_id.unwrap()))
+    .bind(format!("ref-{}-{}", &txid[..8], uuid::Uuid::new_v4()))
     .bind(raw)
     .bind(outgoing)
     .bind(old)
@@ -203,8 +204,8 @@ pub(super) async fn seed(word: &str) -> Cell {
     tracker.add_root(P_HEIGHT, p_txid.clone());
     store.set_chain_tracker(Arc::new(tracker)).await;
     open_gate(&store, 1000).await;
-    let (sender, sender_basket) = user(&store, &"a".repeat(66)).await;
-    let (receiver, receiver_basket) = user(&store, &"b".repeat(66)).await;
+    let (sender, sender_basket) = user(&store).await;
+    let (receiver, receiver_basket) = user(&store).await;
     let coinbase = hex::decode(COINBASE_HEX).unwrap();
     let cb = row(
         &store,
@@ -354,12 +355,18 @@ pub(super) async fn read(c: &Cell) -> Reading {
             .fetch_one(s.pool())
             .await
             .unwrap();
+    let payment = format!("{}.1", c.p);
     let listed = s.list_outputs(&c.y, list_outputs_args()).await.unwrap();
     Reading {
         x_row: status(c.x_row).await,
         y_row: status(c.y_row).await,
         y_out_spendable,
-        y_balance: listed.outputs.iter().map(|o| o.satoshis as i64).sum(),
+        y_balance: listed
+            .outputs
+            .iter()
+            .filter(|o| o.outpoint.to_string() == payment)
+            .map(|o| o.satoshis as i64)
+            .sum(),
     }
 }
 
@@ -421,7 +428,7 @@ async fn a_word_ends_only_the_senders_rows_and_evidence_ends_every_row() {
 
 /// The receipt's own ends beside a word: its proof completes every row of
 /// the txid and counts Y's payment; a competitor's checked proof stored
-/// (a third user's spend of C, proven) is evidence, and the next review
+/// (R, another spend of C, proven) is evidence, and the next review
 /// fails Y's row and voids its output.
 #[tokio::test]
 async fn a_held_receipt_beside_a_word_ends_on_its_proof_or_a_competitors() {
@@ -467,9 +474,9 @@ async fn a_held_receipt_beside_a_word_ends_on_its_proof_or_a_competitors() {
     assert!(wrong.is_empty(), "ends off the rule:\n{}", wrong.join("\n"));
 }
 
-/// A third user Z's R, spending C beside P: its rows and output.
+/// Z, a row of R, spending C beside P: its rows and output.
 pub(super) async fn z_spends_c(s: &StorageSqlx, status: &str) -> i64 {
-    let (z, zb) = user(s, &"c".repeat(66)).await;
+    let (z, zb) = user(s).await;
     let coinbase = hex::decode(COINBASE_HEX).unwrap();
     let z_cb = row(s, &z, COINBASE_TXID, "completed", &coinbase, false).await;
     let z_r = row(s, &z, &txid_of(&r_raw()), status, &r_raw(), true).await;

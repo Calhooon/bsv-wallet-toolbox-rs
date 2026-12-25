@@ -13,21 +13,20 @@
 //! - its inputs still locked (the retire path's `failed`), all of them or
 //!   some, the locked-input re-check having given the others back: it stays
 //!   ended, every free input of it is marked spent by it again, the take is
-//!   a hint, and the request keeps its word unless a live row of another
-//!   user needs it raised;
+//!   a hint, and the request keeps its word unless another, live row of
+//!   the txid needs it raised;
 //! - evidence on record (a `spent-proven` check on one of its inputs): the
 //!   take is refused as a standing competitor's checked proof refuses it:
-//!   nothing is recovered, no row of the txid lifted (another user's held
-//!   receipt keeps `sending`), no take recorded, the request keeps its word
+//!   nothing is recovered, no row of the txid lifted (a held
+//!   receipt of it keeps `sending`), no take recorded, the request keeps its word
 //!   and the note is `takeNotCounted`.
 //!
 //! Never the half state: a request `unmined` beside a `failed` row whose
 //! inputs are released.
 //!
-//! The matrix: the five writers of a take by the row's five states by
-//! another user's live row of the same txid (a held receipt, `sending`)
-//! present or not. The door's presenter is itself a live row of another
-//! user, so the door's cells read a live row in both columns.
+//! The matrix: the four writers of a take by the row's five states by a
+//! second, live row of the same txid (a held receipt, `sending`) present or
+//! not.
 
 #![cfg(feature = "sqlite")]
 
@@ -59,7 +58,7 @@ fn judge(act: Act, cause: Cause, other_live: bool, got: &Reading) -> Option<Stri
     // request `unsent` or `sending`, and the retire path's `invalid` is
     // not one.
     let heard = !(act == Act::SendWaiting && matches!(cause, Cause::Refusal | Cause::Mixed));
-    // Evidence on record refuses the take: another user's row is not
+    // Evidence on record refuses the take: the other row is not
     // lifted (the retire path's own write after its refused promotion
     // fails every row of the txid, as it does for a standing competitor).
     let other_want = match cause {
@@ -86,7 +85,7 @@ fn judge(act: Act, cause: Cause, other_live: bool, got: &Reading) -> Option<Stri
         }
         Cause::Refusal | Cause::Mixed => {
             let lifted = act == Act::Unfail;
-            let raised = lifted || (heard && (other_live || act == Act::Door));
+            let raised = lifted || (heard && other_live);
             // Every free input of the row is marked spent by it again on a
             // take; unheard, the re-check's restored input stays free.
             let inputs = if heard || cause == Cause::Refusal {
@@ -103,9 +102,8 @@ fn judge(act: Act, cause: Cause, other_live: bool, got: &Reading) -> Option<Stri
         Cause::Evidence => {
             got.row.as_deref() == Some("failed")
                 && got.request.as_deref() == Some("invalid")
-                // As the release left them; the door consumes the
-                // outpoints its presentation spends (no spender recorded).
-                && got.inputs.iter().all(|(s, w)| *s != (act == Act::Door) && w == "none")
+                // As the release left them.
+                && got.inputs.iter().all(|(s, w)| *s && w == "none")
                 && got.own_output_spendable == Some(false)
                 && !got.recovered_note
                 && !got.held_as_hint
@@ -143,11 +141,6 @@ async fn matrix(act: Act) {
 }
 
 #[tokio::test]
-async fn a_take_at_the_door_reads_the_failed_row_by_its_state() {
-    matrix(Act::Door).await;
-}
-
-#[tokio::test]
 async fn a_take_heard_by_send_waiting_reads_the_failed_row_by_its_state() {
     matrix(Act::SendWaiting).await;
 }
@@ -167,7 +160,7 @@ async fn a_take_of_the_wallets_own_post_reads_the_failed_row_by_its_state() {
     matrix(Act::OwnPost).await;
 }
 
-/// Evidence on record beside another user's live row: the take lifts
+/// Evidence on record beside a second, live row: the take lifts
 /// nothing, so that row reads its held word after the take (the retire
 /// path's own write fails it); the status review's check 1 then fails it on
 /// the request's `invalid` word, at every writer.
@@ -198,5 +191,5 @@ async fn evidence_on_record_lifts_no_row_through_a_review_pass() {
 
 #[test]
 fn the_matrix_names_every_writer_state_and_column() {
-    assert_eq!(ACTS.len() * STATES.len() * 2, 50);
+    assert_eq!(ACTS.len() * STATES.len() * 2, 40);
 }

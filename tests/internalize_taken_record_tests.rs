@@ -12,8 +12,7 @@
 //! 006 keeps the request's word for rows written before and reads the same
 //! checked proof.
 //!
-//! Two or three users on one real SQLite store, mock broadcasters and
-//! trackers; nothing is sent.
+//! Real SQLite storage, mock broadcasters and trackers; nothing is sent.
 
 #![cfg(feature = "sqlite")]
 
@@ -46,20 +45,6 @@ const PAID: u64 = 4500;
 
 fn no_answer() -> MockResponse<Vec<PostBeefResult>> {
     MockResponse::Error(MockErrorKind::NetworkError, "no instance answered".into())
-}
-
-/// A second wallet of `root` over the same store as `on`.
-async fn beside(
-    on: &TestWallet,
-    root: &PrivateKey,
-    post: MockResponse<Vec<PostBeefResult>>,
-) -> TestWallet {
-    let services = MockWalletServices::builder()
-        .post_beef_response(post)
-        .build();
-    Wallet::new(Some(root.clone()), on.storage().clone(), services)
-        .await
-        .expect("wallet")
 }
 
 /// A paying BEEF to `root`'s BRC-29 key from `sender`: the BEEF, the
@@ -192,17 +177,9 @@ async fn assert_held(wallet: &TestWallet, root: &PrivateKey, txid: &str, case: &
     assert!(label.unwrap_err().contains("Insufficient funds"), "{case}");
 }
 
-/// User A's `noSend` action T paying B, merged by A's own internalize with no
-/// BUMP: the request goes `unmined`. Returns A's wallet, B's
-/// wallet and root, T's atomic BEEF, B's payment output and T's txid.
-async fn nosend_merged_by_its_owner() -> (
-    TestWallet,
-    TestWallet,
-    PrivateKey,
-    Vec<u8>,
-    InternalizeOutput,
-    String,
-) {
+/// The wallet's own `noSend` action T, merged by its own internalize with no
+/// BUMP: the request goes `unmined`. Returns the wallet and T's txid.
+async fn nosend_merged_by_its_owner() -> (TestWallet, String) {
     let root_a = PrivateKey::random();
     let (fund, fund_output, fund_txid) =
         paying(&root_a, &PrivateKey::random().public_key(), "ZnVuZA==");
@@ -235,72 +212,10 @@ async fn nosend_merged_by_its_owner() -> (
         .to_binary_atomic(bsv_rs::Txid::from_hex(&t).unwrap())
         .unwrap();
 
-    internalize(
-        &wallet_a,
-        args(beef_t.clone(), insertion(paid_vout)),
-        "accepted",
-    )
-    .await;
+    internalize(&wallet_a, args(beef_t, insertion(paid_vout)), "accepted").await;
     assert_eq!(request_word(&wallet_a, &t).await, "unmined");
     assert!(records(&wallet_a, &t).await.is_empty(), "nobody posted T");
-
-    let wallet_b = beside(&wallet_a, &root_b, no_answer()).await;
-    let mut payment = common::payment(&sender, PREFIX, suffix);
-    payment.output_index = paid_vout;
-    (wallet_a, wallet_b, root_b, beef_t, payment, t)
-}
-
-/// Witness 1. RED at the base (the door read the request's `unmined`).
-#[tokio::test]
-async fn a_request_merged_unmined_by_its_owner_does_not_make_another_users_receipt_taken() {
-    let (_a, wallet_b, root_b, beef_t, payment, t) = nosend_merged_by_its_owner().await;
-    internalize(&wallet_b, args(beef_t, payment), "held").await;
-    assert_held(
-        &wallet_b,
-        &root_b,
-        &t,
-        "B beside A's merged unmined request",
-    )
-    .await;
-}
-
-/// Witness 3. RED at the base (the per-user heal moved `sending` with an
-/// `unmined` request to `unproven`).
-#[tokio::test]
-async fn the_per_user_review_status_does_not_heal_a_receipt_on_a_request_word() {
-    let (_a, wallet_b, root_b, beef_t, payment, t) = nosend_merged_by_its_owner().await;
-    internalize(&wallet_b, args(beef_t, payment), "held").await;
-    sql(
-        &wallet_b,
-        "UPDATE transactions SET status = 'sending' WHERE txid = ?",
-        &t,
-    )
-    .await;
-    let auth = AuthId::with_user_id(
-        root_b.public_key().to_hex(),
-        user_id(&wallet_b, &root_b).await,
-    );
-    let review = wallet_b
-        .storage()
-        .review_status(&auth, chrono::Utc::now())
-        .await
-        .expect("review_status");
-    println!("review: {}", review.log.trim());
-    assert_held(&wallet_b, &root_b, &t, "B after its own review_status").await;
-
-    // With a recorded take the heal moves it.
-    sql(
-        &wallet_b,
-        "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arc', 'accepted')",
-        &t,
-    )
-    .await;
-    wallet_b
-        .storage()
-        .review_status(&auth, chrono::Utc::now())
-        .await
-        .unwrap();
-    assert_eq!(status_of(&wallet_b, &root_b, &t).await, "unproven");
+    (wallet_a, t)
 }
 
 /// Witness 2. A request for T written by a sync chunk, `unmined`, or
@@ -312,8 +227,7 @@ async fn a_request_word_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
         let root = PrivateKey::random();
         let (beef, output, txid) = paying(&root, &PrivateKey::random().public_key(), "c3luYw==");
         let wallet = common::wallet_posting("taken-record", &root, no_answer()).await;
-        let other = PrivateKey::random().public_key().to_hex();
-        wallet.storage().find_or_insert_user(&other).await.unwrap();
+        let other = root.public_key().to_hex();
         let sync_args = RequestSyncChunkArgs {
             from_storage_identity_key: "elsewhere".into(),
             to_storage_identity_key: "here".into(),
@@ -383,15 +297,14 @@ async fn a_recorded_take_makes_a_receipt_taken() {
 }
 
 /// Witness 5. With services that record nothing (the mock), the door's own
-/// accepted post: the row `unproven` and a record written by the door; a
-/// second user's internalize of the same txid reads it taken. RED at the
-/// base (no record).
+/// accepted post: the row `unproven` and a record written by the door. RED at
+/// the base (no record).
 #[tokio::test]
 async fn the_door_records_its_own_take() {
     let root = PrivateKey::random();
     let (beef, output, txid) = paying(&root, &PrivateKey::random().public_key(), "ZG9vcg==");
     let wallet = common::wallet("taken-record", &root, &txid).await;
-    internalize(&wallet, args(beef.clone(), output), "accepted").await;
+    internalize(&wallet, args(beef, output), "accepted").await;
     let written = records(&wallet, &txid).await;
     println!(
         "the door's post accepted: status {} records {written:?}",
@@ -399,11 +312,6 @@ async fn the_door_records_its_own_take() {
     );
     assert_eq!(status_of(&wallet, &root, &txid).await, "unproven");
     assert_eq!(written, vec![("arc".to_string(), "accepted".to_string())]);
-
-    let second = PrivateKey::random();
-    let wallet_c = beside(&wallet, &second, no_answer()).await;
-    internalize(&wallet_c, args(beef, insertion(0)), "accepted").await;
-    assert_eq!(status_of(&wallet_c, &second, &txid).await, "unproven");
 }
 
 /// Witness 6. Migration 006's own rule on legacy rows (written `unproven`,
@@ -488,12 +396,7 @@ async fn a_proof_row_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
     let root_b = PrivateKey::random();
     let (beef, output, txid) = paying(&root_b, &PrivateKey::random().public_key(), "cHJvb2Y=");
     let wallet_b = common::wallet_posting("taken-record", &root_b, no_answer()).await;
-    let user_a = PrivateKey::random().public_key().to_hex();
-    wallet_b
-        .storage()
-        .find_or_insert_user(&user_a)
-        .await
-        .unwrap();
+    let user_a = root_b.public_key().to_hex();
     let (sync_args, mut chunk) = chunk_for(&user_a);
     let now = chrono::Utc::now();
     // A row the sync door stores: its path proves its own bytes with its
@@ -562,7 +465,7 @@ async fn a_proof_row_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
 /// ruling: the evidence condition is for received rows alone.
 #[tokio::test]
 async fn the_per_user_review_status_heals_the_wallets_own_outgoing_row_on_its_request() {
-    let (wallet_a, _b, _root_b, _beef, _payment, t) = nosend_merged_by_its_owner().await;
+    let (wallet_a, t) = nosend_merged_by_its_owner().await;
     sql(
         &wallet_a,
         "UPDATE transactions SET status = 'sending' WHERE txid = ? AND is_outgoing = 1",
@@ -597,12 +500,12 @@ async fn the_per_user_review_status_heals_the_wallets_own_outgoing_row_on_its_re
     assert_eq!(status, "unproven");
 }
 
-/// Witness 8. A checked stored proof for T (user A's internalize of T with
+/// Witness 8. A checked stored proof for T (an internalize of T with
 /// a BUMP the mock tracker confirms, through the store funnel); the
 /// funnel's `mined` record taken out (its write is logged, never returned),
-/// so the proof alone is the evidence. B's internalize of T with no proof
-/// reads it taken (green at the base, which read any proof row); then the
-/// store is opened again and migration 006 leaves B's row as the door
+/// and its transaction's rows with it, so the proof alone is the evidence.
+/// The next internalize of T, with no proof, reads it taken (green at the base, which read any proof row); then the
+/// store is opened again and migration 006 leaves the row as the door
 /// wrote it (RED at the base: the statement read no stored proof).
 #[tokio::test]
 async fn a_checked_stored_proof_makes_a_receipt_taken_and_migration_006_agrees() {
@@ -650,8 +553,14 @@ async fn a_checked_stored_proof_makes_a_receipt_taken_and_migration_006_agrees()
     )
     .await;
 
-    let root_b = PrivateKey::random();
-    let wallet_b = beside(&wallet_a, &root_b, no_answer()).await;
+    for table in ["tx_labels_map", "outputs", "transactions"] {
+        let of_t = format!(
+            "DELETE FROM {table} WHERE transaction_id IN \
+             (SELECT transaction_id FROM transactions WHERE txid = ?)"
+        );
+        sql(&wallet_a, &of_t, &txid).await;
+    }
+    let (wallet_b, root_b) = (wallet_a, root_a);
     internalize(&wallet_b, args(beef, insertion(0)), "accepted").await;
     let door = status_of(&wallet_b, &root_b, &txid).await;
     let request = request_word(&wallet_b, &txid).await;

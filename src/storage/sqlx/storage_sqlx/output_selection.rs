@@ -1,3 +1,4 @@
+use super::WriteOne;
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
 use crate::storage::sqlx::contested_change::leaving_out;
 use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE};
@@ -100,7 +101,7 @@ impl StorageSqlx {
             )
             .bind(transaction_id)
             .bind(output_id)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?
             .rows_affected();
             if claimed == 0 {

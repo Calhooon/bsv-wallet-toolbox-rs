@@ -8,8 +8,8 @@
 //! proof is demoted and asked again (a `failed` row beside it:
 //! `held_answer_refuted_proof_tests.rs`); with no tracker or no answer nothing is written.
 //!
-//! The state: one shared store, Alice's payment `completed` with its request
-//! and a proof row no record stands for, then Bob's own row of the same txid,
+//! The state: one store, a payment `completed` with its request and a proof
+//! row no record stands for, then a second row of the same txid,
 //! `unproven` or `failed`.
 #![cfg(feature = "sqlite")]
 
@@ -19,15 +19,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bsv_rs::transaction::{ChainTracker, ChainTrackerError};
-use bsv_rs::wallet::ListOutputsArgs;
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::StorageSqlx;
 
 mod proof_fixture;
-use proof_fixture::{
-    count, exec, mined, mined_at, proof_row, ALICE, BOB, DST, HEIGHT, NOW, OLD, SRC,
-};
+use proof_fixture::{count, exec, mined, mined_at, proof_row, ALICE, DST, HEIGHT, NOW, OLD, SRC};
 
 /// A store's headers: the roots it carries by height, whether it answers,
 /// how many root reads it was asked, and one write another path makes on a
@@ -118,11 +115,10 @@ async fn seed(
     req: &str,
 ) -> String {
     let uid = user_id(s, identity).await;
-    let who = &identity[2..6];
     let (txid, raw, _, _) = mined(n);
     let raw_hex = hex::encode(&raw);
     let now = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
-    let tx = exec(s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({uid},'{status}','ref{n}{who}',1,-1000,1,0,'pay','{txid}',X'{raw_hex}',{now},{now})")).await;
+    let tx = exec(s, &format!("INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) VALUES ({uid},'{status}','ref{n}' || hex(randomblob(4)),1,-1000,1,0,'pay','{txid}',X'{raw_hex}',{now},{now})")).await;
     exec(s, &format!("INSERT INTO outputs (user_id,transaction_id,basket_id,spendable,change,vout,satoshis,provided_by,purpose,type,txid,script_length,script_offset,locking_script,created_at,updated_at) VALUES ({uid},{tx},(SELECT basket_id FROM output_baskets WHERE user_id = {uid} AND name = 'default'),{spendable},1,0,5000,'storage','change','P2PKH','{txid}',1,0,X'51',{now},{now})")).await;
     let held = count(
         s,
@@ -135,33 +131,18 @@ async fn seed(
     txid
 }
 
-fn default_basket() -> ListOutputsArgs {
-    ListOutputsArgs {
-        basket: "default".to_string(),
-        tags: None,
-        tag_query_mode: None,
-        include: None,
-        include_custom_instructions: None,
-        include_tags: None,
-        include_labels: None,
-        limit: Some(100),
-        offset: Some(0),
-        seek_permission: None,
-    }
-}
-
-/// What `s` holds of `txid`: each user's transaction status (Alice's then
-/// Bob's), whether the proof row is there and recorded as checked, the
-/// request's status and whether its link names that row, Bob's spendable
-/// outputs, and Bob's `listOutputs` count and sum.
+/// What `s` holds of `txid`: the status of each transaction row (the first
+/// made, then the second), whether the proof row is there and recorded as checked, the
+/// request's status and whether its link names that row, and the
+/// second row's spendable outputs.
 async fn view(s: &StorageSqlx, txid: &str) -> String {
     let mut parts = Vec::new();
-    for (who, identity) in [("alice", ALICE), ("bob", BOB)] {
+    for (who, nth) in [("first", 0), ("second", 1)] {
         let st: Option<String> = ::sqlx::query_scalar(
-            "SELECT t.status FROM transactions t JOIN users u ON u.user_id = t.user_id WHERE u.identity_key = ? AND t.txid = ?",
+            "SELECT status FROM transactions WHERE txid = ? ORDER BY transaction_id LIMIT 1 OFFSET ?",
         )
-        .bind(identity)
         .bind(txid)
+        .bind(nth)
         .fetch_optional(s.pool())
         .await
         .unwrap();
@@ -185,22 +166,13 @@ async fn view(s: &StorageSqlx, txid: &str) -> String {
             .await
             .unwrap();
     let (req_status, req_link) = req.unwrap_or(("none".into(), None));
-    let bob_spendable = count(
+    let second_spendable = count(
         s,
-        &format!("SELECT COUNT(*) FROM outputs o JOIN users u ON u.user_id = o.user_id WHERE u.identity_key = '{BOB}' AND o.txid = '{txid}' AND o.spendable = 1"),
+        &format!("SELECT COUNT(*) FROM outputs WHERE transaction_id = (SELECT transaction_id FROM transactions WHERE txid = '{txid}' ORDER BY transaction_id LIMIT 1 OFFSET 1) AND spendable = 1"),
     )
     .await;
-    let listed = match s.find_user(BOB).await.unwrap() {
-        Some(u) => {
-            let auth = AuthId::with_user_id(BOB, u.user_id);
-            let r = s.list_outputs(&auth, default_basket()).await.unwrap();
-            let sum: u64 = r.outputs.iter().map(|o| o.satoshis).sum();
-            format!("{} sum {sum}", r.total_outputs)
-        }
-        None => "no user".into(),
-    };
     format!(
-        "{} | proof {} checked {checked} | req {req_status} link {} | bob spendable {bob_spendable} listOutputs {listed}",
+        "{} | proof {} checked {checked} | req {req_status} link {} | second spendable {second_spendable}",
         parts.join(" "),
         proof.is_some(),
         req_link.is_some() && req_link == proof,
@@ -219,16 +191,16 @@ async fn snapshot(s: &StorageSqlx) -> String {
     ::sqlx::query_scalar(q).fetch_one(s.pool()).await.unwrap()
 }
 
-/// The state of a shared store: Alice's payment `n` `completed` on a proof
+/// The state of the store: payment `n` `completed` on a proof
 /// row with no root-check record, the request `completed` and linking it;
-/// then Bob's row of the same txid (`status`, its output `spendable`).
+/// then a second row of the same txid (`status`, its output `spendable`).
 async fn bring(
     n: u8,
     status: &str,
     spendable: i64,
     headers: Option<Arc<Headers>>,
 ) -> (Arc<StorageSqlx>, String) {
-    let s = store_of(DST, "B", &[(ALICE, SRC), (BOB, DST)], headers).await;
+    let s = store_of(DST, "B", &[(ALICE, DST)], headers).await;
     let txid = seed(&s, ALICE, n, "completed", 1, "completed").await;
     let p = proof_row(&s, n, OLD).await;
     for table in ["transactions", "proven_tx_reqs"] {
@@ -238,20 +210,20 @@ async fn bring(
         )
         .await;
     }
-    seed(&s, BOB, n, status, spendable, "completed").await;
+    seed(&s, ALICE, n, status, spendable, "completed").await;
     (s, txid)
 }
 
 /// Item 0's cells: B's review over each, its header reads, and what B then
 /// holds. Printed for the run on any tree; the asserts are the rule.
-async fn cell(n: u8, bob: (&str, i64), confirms: bool) -> (String, String, usize) {
+async fn cell(n: u8, second: (&str, i64), confirms: bool) -> (String, String, usize) {
     let (_, _, _, root) = mined(n);
     let headers = if confirms {
         Headers::carrying(HEIGHT, &root)
     } else {
         Arc::new(Headers::default())
     };
-    let (b, txid) = bring(n, bob.0, bob.1, Some(headers.clone())).await;
+    let (b, txid) = bring(n, second.0, second.1, Some(headers.clone())).await;
     let before = view(&b, &txid).await;
     MonitorStorage::review_status(&*b).await.unwrap();
     let after = view(&b, &txid).await;
@@ -262,13 +234,13 @@ async fn cell(n: u8, bob: (&str, i64), confirms: bool) -> (String, String, usize
 #[tokio::test]
 async fn an_unchecked_proof_the_tracker_confirms_completes_an_unproven_row_at_that_pass() {
     let (before, after, reads) = cell(1, ("unproven", 1), true).await;
-    assert!(before.contains("bob unproven"), "{before}");
+    assert!(before.contains("second unproven"), "{before}");
     assert!(
         before.contains("checked 0 | req completed link true"),
         "{before}"
     );
     assert_eq!(reads, 1);
-    assert!(after.contains("bob completed"), "{after}");
+    assert!(after.contains("second completed"), "{after}");
     assert!(
         after.contains("checked 1 | req completed link true"),
         "{after}"
@@ -279,7 +251,7 @@ async fn an_unchecked_proof_the_tracker_confirms_completes_an_unproven_row_at_th
 async fn an_unchecked_proof_the_tracker_confirms_completes_a_failed_row_as_before() {
     let (_, after, reads) = cell(2, ("failed", 0), true).await;
     assert_eq!(reads, 1);
-    assert!(after.contains("bob completed"), "{after}");
+    assert!(after.contains("second completed"), "{after}");
     assert!(
         after.contains("checked 1 | req completed link true"),
         "{after}"
@@ -290,12 +262,15 @@ async fn an_unchecked_proof_the_tracker_confirms_completes_a_failed_row_as_befor
 async fn an_unchecked_proof_the_tracker_refutes_completes_no_unproven_row() {
     let (_, after, reads) = cell(3, ("unproven", 1), false).await;
     assert_eq!(reads, 1);
-    assert!(after.starts_with("alice unproven bob unproven"), "{after}");
+    assert!(
+        after.starts_with("first unproven second unproven"),
+        "{after}"
+    );
     assert!(
         after.contains("proof false checked 0 | req unmined link false"),
         "{after}"
     );
-    assert!(after.contains("bob spendable 1"), "{after}");
+    assert!(after.contains("second spendable 1"), "{after}");
 }
 
 /// No tracker on B, then a tracker that does not answer: nothing written,
@@ -313,14 +288,14 @@ async fn with_no_tracker_or_no_answer_nothing_is_written_twice() {
             let now = snapshot(&b).await;
             assert_eq!(now, start, "pass {pass} wrote");
         }
-        assert!(view(&b, &txid).await.contains("bob unproven"));
+        assert!(view(&b, &txid).await.contains("second unproven"));
     }
 }
 
-/// The store that checked the proof (A) gets Bob's row after the request
+/// The store that checked the proof (A) gets a second row after the request
 /// completed: check 3 completes it at once with no header read.
 #[tokio::test]
-async fn a_checked_proof_completes_a_second_users_row_with_no_header_read() {
+async fn a_checked_proof_completes_a_second_row_with_no_header_read() {
     let headers = Arc::new(Headers::default());
     let (a, txid) = bring(7, "unproven", 1, Some(headers.clone())).await;
     let root = mined(7).3;
@@ -329,9 +304,12 @@ async fn a_checked_proof_completes_a_second_users_row_with_no_header_read() {
     let before = view(&a, &txid).await;
     MonitorStorage::review_status(&*a).await.unwrap();
     let after = view(&a, &txid).await;
-    assert!(before.contains("bob unproven"), "{before}");
+    assert!(before.contains("second unproven"), "{before}");
     assert_eq!(headers.reads() - reads, 0);
-    assert!(after.contains("alice completed bob completed"), "{after}");
+    assert!(
+        after.contains("first completed second completed"),
+        "{after}"
+    );
 }
 
 /// The request moves while the tracker answers (another path demotes it):
@@ -348,7 +326,7 @@ async fn a_row_that_changed_while_the_tracker_answered_is_not_written() {
     MonitorStorage::review_status(&*b).await.unwrap();
     let after = view(&b, &txid).await;
     assert_eq!(headers.reads(), 1);
-    assert!(after.contains("bob unproven"), "{after}");
+    assert!(after.contains("second unproven"), "{after}");
     assert!(after.contains("checked 0 | req unmined"), "{after}");
 }
 
@@ -413,7 +391,7 @@ async fn one_candidate_behind_150_of_the_other_kind_is_reached_within_two_passes
         let last = view(&s, &behind).await;
         assert_eq!(reached, Some(2), "{last}");
         assert!(per_pass.iter().all(|r| *r <= 100), "{per_pass:?}");
-        assert!(last.starts_with("alice completed"), "{last}");
+        assert!(last.starts_with("first completed"), "{last}");
         assert!(last.contains("req completed link true"), "{last}");
     }
 }

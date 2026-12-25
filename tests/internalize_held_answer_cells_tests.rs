@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::LockingScript;
-use bsv_rs::wallet::{BasketInsertion, InternalizeActionArgs, InternalizeOutput, WalletInterface};
+use bsv_rs::wallet::{InternalizeActionArgs, WalletInterface};
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::{
     PostBeefResult, PostTxResultForTxid, StorageSqlx, Wallet, WalletStorageManager,
@@ -64,25 +64,10 @@ fn pay(root: &PrivateKey, suffix: &str) -> (InternalizeActionArgs, InternalizeAc
     (args, with_proof, txid)
 }
 
-/// Another user's request `req` and row `row` for `txid`.
-async fn other_user_rows(wallet: &TestWallet, txid: &str, req: &str, row: &str) {
+/// A request `req` for `txid` standing with no row of the user's.
+async fn standing_request(wallet: &TestWallet, txid: &str, req: &str) {
     let store = wallet.storage();
-    let other = PrivateKey::random().public_key().to_hex();
-    let (user, _) = store.find_or_insert_user(&other).await.unwrap();
     let now = chrono::Utc::now();
-    sqlx::query(
-        "INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, \
-         version, lock_time, raw_tx, is_outgoing, created_at, updated_at) \
-         VALUES (?, ?, ?, 'other', 'the other user', 0, 1, 0, X'01', 1, ?, ?)",
-    )
-    .bind(user.user_id)
-    .bind(txid)
-    .bind(row)
-    .bind(now)
-    .bind(now)
-    .execute(store.writer())
-    .await
-    .unwrap();
     sqlx::query(
         "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, \
          created_at, updated_at) VALUES (?, ?, 0, '{}', 0, '{}', X'01', ?, ?)",
@@ -104,7 +89,7 @@ async fn a_stored_root_checked_proof_is_accepted_with_no_post() {
     let root = PrivateKey::random();
     let (args, _, txid) = pay(&root, "YQ==");
     let wallet = common::wallet_posting("cells", &root, no_answer()).await;
-    other_user_rows(&wallet, &txid, "completed", "completed").await;
+    standing_request(&wallet, &txid, "completed").await;
     let store = wallet.storage();
     let proof: i64 = sqlx::query_scalar(
         "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
@@ -137,14 +122,13 @@ async fn a_stored_root_checked_proof_is_accepted_with_no_post() {
     );
 }
 
-/// Another user's `unmined` request with a recorded take: accepted, no
-/// post, this user's row `unproven`.
+/// An `unmined` request with a recorded take: accepted, no post, the row `unproven`.
 #[tokio::test]
 async fn a_recorded_take_beside_an_unmined_request_is_accepted_with_no_post() {
     let root = PrivateKey::random();
     let (args, _, txid) = pay(&root, "Yg==");
     let wallet = common::wallet_posting("cells", &root, no_answer()).await;
-    other_user_rows(&wallet, &txid, "unmined", "unproven").await;
+    standing_request(&wallet, &txid, "unmined").await;
     sqlx::query(
         "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arcade', 'accepted')",
     )
@@ -160,82 +144,6 @@ async fn a_recorded_take_beside_an_unmined_request_is_accepted_with_no_post() {
         (answer.as_str(), posts, row.as_deref()),
         ("accepted", 0, Some("unproven"))
     );
-}
-
-/// Two users present one transaction nobody takes: one post each, both
-/// held; the door keeps one note for the instance (`*`, none answered).
-/// The same user repeating is a merge: `accepted: true` today, no post (the
-/// repeat piece changes that answer; it does not mean taken).
-#[tokio::test]
-async fn two_users_present_nobody_takes_then_a_repeat() {
-    let root_a = PrivateKey::random();
-    let root_b = PrivateKey::random();
-    let (args_a, _, txid) = pay(&root_a, "Yw==");
-    let store = StorageSqlx::in_memory().await.unwrap();
-    store
-        .migrate("cells", &root_a.public_key().to_hex())
-        .await
-        .unwrap();
-    store.make_available().await.unwrap();
-    let services = || {
-        MockWalletServices::builder()
-            .post_beef_response(no_answer())
-            .build()
-    };
-    let wallet_a = Wallet::new(Some(root_a), store.clone(), services())
-        .await
-        .unwrap();
-    let a = common::read_answer(
-        wallet_a
-            .internalize_action(args_a.clone(), Some(ORIGIN))
-            .await,
-    );
-    let wallet_b = Wallet::new(Some(root_b), store.clone(), services())
-        .await
-        .unwrap();
-    let mut args_b = args_a;
-    args_b.outputs = vec![InternalizeOutput {
-        output_index: 0,
-        protocol: "basket insertion".to_string(),
-        payment_remittance: None,
-        insertion_remittance: Some(BasketInsertion {
-            basket: "theirs".to_string(),
-            custom_instructions: None,
-            tags: None,
-        }),
-    }];
-    let b = common::read_answer(
-        wallet_b
-            .internalize_action(args_b.clone(), Some(ORIGIN))
-            .await,
-    );
-    let posts = || {
-        wallet_a.services().call_count("post_beef") + wallet_b.services().call_count("post_beef")
-    };
-    let after_two = posts();
-    let repeat = common::read_answer(wallet_b.internalize_action(args_b, Some(ORIGIN)).await);
-    let after_repeat = posts();
-    let rows: Vec<String> =
-        sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ? ORDER BY user_id")
-            .bind(&txid)
-            .fetch_all(store.pool())
-            .await
-            .unwrap();
-    let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
-        .bind(&txid)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    let notes = history.matches("\"doorPost\"").count();
-    println!(
-        "CELL two users: a {a} b {b} repeat {repeat} posts {after_two} then {after_repeat} rows {rows:?} door notes {notes}"
-    );
-    let held = "review [ServiceError] [Sending]";
-    assert_eq!((a.as_str(), b.as_str()), (held, held));
-    assert_eq!((after_two, after_repeat), (2, 2));
-    assert_eq!(repeat, "accepted");
-    assert_eq!(rows, vec!["sending".to_string(), "sending".to_string()]);
-    assert_eq!(notes, 1);
 }
 
 /// A BUMP the proof gate defers: accepted, no post, `unproven`.

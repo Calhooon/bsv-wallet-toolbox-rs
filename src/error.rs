@@ -247,6 +247,23 @@ pub enum Error {
     #[error("Sync conflict: {0}")]
     SyncConflict(String),
 
+    /// A store holds one wallet. The wallet asked for is another than the one
+    /// it holds; or it holds several, as versions before 0.14 let it, and is
+    /// not opened, its file as SQLite reads it; or another program added one
+    /// to it while it was open. Nothing is written. A host whose store holds
+    /// several copies each wallet into a store of its own with the version
+    /// that wrote it, `getSyncChunk` out of the one and `sync_to_writer` into
+    /// the other, then opens the copies with this version. A
+    /// `StorageClient` answers it for a server whose refusal holds this text,
+    /// in a JSON-RPC error, a chunk's result or an HTTP error. The Display
+    /// begins exactly `Shared store: `; at the boundary it is
+    /// `WalletRefusalClass::InvalidOperation`.
+    #[error("{SHARED_STORE}{store}{ONE_WALLET_A_STORE}")]
+    SharedStore {
+        /// The store refused, its name and its storage identity key.
+        store: String,
+    },
+
     /// A lock could not be acquired within the timeout period.
     #[error("Lock acquisition timed out: {0}")]
     LockTimeout(String),
@@ -278,6 +295,26 @@ pub enum Error {
     /// An unexpected internal error that does not fit other categories.
     #[error("Internal error: {0}")]
     Internal(String),
+}
+
+/// The words of [`Error::SharedStore`] about the store it names.
+const SHARED_STORE: &str = "Shared store: ";
+const ONE_WALLET_A_STORE: &str = " holds another wallet, and a store holds one: \
+     give each wallet a store of its own. A store that holds several is not opened: with the \
+     version that wrote it, copy each wallet into a fresh store (getSyncChunk out of the one, \
+     sync_to_writer into the other), then open the copies with this version";
+
+impl Error {
+    /// The refusal of a shared store read back from a text that holds it,
+    /// whatever was put around it.
+    #[cfg(any(feature = "sqlite", feature = "remote"))]
+    pub(crate) fn shared_store_from(text: &str) -> Option<Self> {
+        let (_, refusal) = text.split_once(SHARED_STORE)?;
+        let (store, _) = refusal.split_once(ONE_WALLET_A_STORE)?;
+        Some(Error::SharedStore {
+            store: store.to_string(),
+        })
+    }
 }
 
 fn sdk_error_display(error: &bsv_rs::Error) -> String {
@@ -383,12 +420,14 @@ pub(crate) fn sqlite_busy_code(err: &sqlx::Error) -> Option<i32> {
 #[cfg(feature = "sqlite")]
 impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
-        match sqlite_busy_code(&err) {
-            Some(code) => Error::StoreBusy {
+        if let Some(code) = sqlite_busy_code(&err) {
+            return Error::StoreBusy {
                 reason: StoreBusyReason::SqliteBusy { code },
-            },
-            None => Error::SqlxError(err.to_string()),
+            };
         }
+        // A read of a store of several users (`storage::sqlx::one_wallet`).
+        let text = err.to_string();
+        Error::shared_store_from(&text.replace('\u{a0}', " ")).unwrap_or(Error::SqlxError(text))
     }
 }
 
@@ -418,6 +457,7 @@ impl From<Error> for bsv_rs::Error {
             | Error::InvalidTransactionStatus(_)
             | Error::UnspendableCoin { .. }
             | Error::FailedAncestor { .. }
+            | Error::SharedStore { .. }
             | Error::Duplicate { .. } => WalletRefusalClass::InvalidOperation,
             Error::AccessDenied(_) | Error::AuthenticationRequired => {
                 WalletRefusalClass::Unauthorized

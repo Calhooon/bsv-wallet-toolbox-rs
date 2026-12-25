@@ -9,9 +9,11 @@ mod standing;
 
 use std::sync::Arc;
 
-use bsv_rs::primitives::to_base64;
+use bsv_rs::primitives::{to_base64, PrivateKey};
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
-use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, WalletStorageProvider};
+use bsv_wallet_toolbox_rs::{
+    MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter,
+};
 use standing::*;
 
 /// Services by which every coin reads unspent, or none does.
@@ -99,5 +101,51 @@ async fn a_checked_proof_against_the_payment_leaves_its_other_coin_free() {
         }
         abort(&w, &b).await;
         assert_eq!(coin(&store, &funds[0]).await.0, proven);
+    }
+}
+
+/// A store from before the table of what broadcasters said was in it: its
+/// opening gives it one, and an abort, which reads it, ends the payment.
+#[tokio::test]
+async fn a_store_that_had_no_broadcast_memory_opens_and_aborts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older.db").to_str().unwrap().to_string();
+    let root = PrivateKey::random();
+    let wallet = |store: StorageSqlx| async {
+        store.make_available().await.unwrap();
+        store.set_chain_tracker(Arc::new(Headers)).await;
+        let w = Wallet::new(Some(root.clone()), store, unspent()).await;
+        w.unwrap()
+    };
+    let store = StorageSqlx::open(&path).await.unwrap();
+    store.migrate("older", &"1".repeat(64)).await.unwrap();
+    let w: W = wallet(store.clone()).await;
+    let mut coins = Vec::new();
+    let mut paid = Vec::new();
+    for suffix in &SUFFIXES[..2] {
+        coins.push(fund(&root, &w, suffix).await);
+        paid.push(pay(&w, 9_000).await);
+    }
+    let waits = &paid[1];
+    let queued = "UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?";
+    sql(&store, queued, waits).await;
+    let row = "UPDATE transactions SET status = 'unprocessed' WHERE txid = ?";
+    sql(&store, row, waits).await;
+    sqlx::raw_sql("DROP TABLE broadcast_seen; DROP TABLE broadcast_prefs")
+        .execute(store.writer())
+        .await
+        .unwrap();
+    store.pool().close().await;
+    store.writer().close().await;
+
+    let store = StorageSqlx::open(&path).await.unwrap();
+    let w: W = wallet(store.clone()).await;
+    for txid in &paid {
+        abort(&w, txid).await;
+        assert_eq!(word(&store, txid).await, "failed");
+        assert_eq!(request(&store, txid).await.unwrap(), "invalid");
+    }
+    for source in &coins {
+        assert_eq!(coin(&store, source).await, (true, None));
     }
 }

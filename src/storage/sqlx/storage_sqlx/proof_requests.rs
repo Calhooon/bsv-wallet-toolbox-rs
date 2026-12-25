@@ -1,3 +1,4 @@
+use super::WriteOne;
 use super::{
     commit, FindProvenTxReqsArgs, MonitorStorage, ProofIngestOutcome, ProvenTxReqStatus, Result,
     StorageSqlx, TxSynchronizedStatus, WalletStorageReader,
@@ -374,7 +375,7 @@ impl StorageSqlx {
             )
             .bind(chrono::Utc::now())
             .bind(serde_json::to_string(&attempted)?)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
         }
 
@@ -546,7 +547,7 @@ impl StorageSqlx {
                                 .bind(attempts)
                                 .bind(now)
                                 .bind(req.proven_tx_req_id)
-                                .execute(&mut *self.writer_conn().await?)
+                                .write_on(self)
                                 .await?;
                                 continue;
                             }
@@ -560,7 +561,7 @@ impl StorageSqlx {
                         .bind(req.attempts + 1)
                         .bind(chrono::Utc::now())
                         .bind(req.proven_tx_req_id)
-                        .execute(&mut *self.writer_conn().await?)
+                        .write_on(self)
                         .await?;
                     }
                 }
@@ -573,7 +574,7 @@ impl StorageSqlx {
                     )
                     .bind(now)
                     .bind(req.proven_tx_req_id)
-                    .execute(&mut *self.writer_conn().await?)
+                    .write_on(self)
                     .await?;
                 }
             }
@@ -622,7 +623,7 @@ impl StorageSqlx {
                                     .bind(&header.merkle_root)
                                     .bind(now)
                                     .bind(proven_tx_id)
-                                    .execute(&mut *self.writer_conn().await?)
+                                    .write_on(self)
                                     .await?;
                                 header.height
                             }
@@ -646,7 +647,7 @@ impl StorageSqlx {
                         .bind(&bump_bytes)
                         .bind(now)
                         .bind(proven_tx_id)
-                        .execute(&mut *self.writer_conn().await?)
+                        .write_on(self)
                         .await?;
                     repaired_count += 1;
                 }

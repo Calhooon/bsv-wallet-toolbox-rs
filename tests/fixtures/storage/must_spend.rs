@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use bsv_rs::transaction::Transaction;
 use bsv_rs::wallet::CreateActionArgs;
-use bsv_wallet_toolbox_rs::storage::{StorageCreateActionResult, WalletStorageWriter};
+use bsv_wallet_toolbox_rs::storage::StorageCreateActionResult;
 use serde_json::json;
 
 use super::{model::Fixture, rows, seed, Replay};
@@ -186,24 +186,6 @@ async fn a_named_spent_or_reserved_coin_is_refused_by_name() -> Result<()> {
     assert_eq!(
         error,
         format!("Validation error: mustSpend[0]: output {txid}.1 is spent or reserved")
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_named_coin_of_another_user_is_refused_by_name() -> Result<()> {
-    let replay = seeded().await?;
-    let coin = id(&replay, "funding.1").await?;
-    let (other, _) = replay.storage.find_or_insert_user("02another_user").await?;
-    sqlx::query("UPDATE outputs SET user_id = ? WHERE output_id = ?")
-        .bind(other.user_id)
-        .bind(coin)
-        .execute(replay.storage.writer())
-        .await?;
-    let error = refusal(&replay, 1000, false, &["funding.1"], &["funding.1"]).await?;
-    assert_eq!(
-        error,
-        format!("Validation error: mustSpend[0]: output {coin} is not this user's")
     );
     Ok(())
 }

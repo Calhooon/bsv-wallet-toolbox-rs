@@ -102,8 +102,8 @@ async fn sql(wallet: &TestWallet, statement: &str, txid: &str) {
         .unwrap();
 }
 
-/// The request another user's row on the same store holds for `txid`.
-async fn foreign_request(wallet: &TestWallet, txid: &str, word: &str) {
+/// A request standing for `txid` with no row of the user's.
+async fn standing_request(wallet: &TestWallet, txid: &str, word: &str) {
     sqlx::query(
         "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, \
          created_at, updated_at) VALUES (?, ?, 0, '{}', 0, '{}', X'01', ?, ?)",
@@ -214,14 +214,14 @@ fn spend(lock: Option<Vec<u8>>, no_send: bool) -> CreateActionArgs {
     }
 }
 
-/// A receipt whose txid already holds another user's request in `word`,
+/// A receipt whose txid already holds a request in `word`,
 /// internalized with no proof: held. RED at the base for `nosend` and
 /// `invalid` (the door read every word but `unsent`/`sending` as a take).
-async fn receipt_beside_a_foreign_request(word: &str) {
+async fn receipt_beside_a_standing_request(word: &str) {
     let root = PrivateKey::random();
     let (beef, _, output, txid) = paying(&root, "Zm9yZWlnbg==");
     let wallet = common::wallet_posting("held-word", &root, no_answer()).await;
-    foreign_request(&wallet, &txid, word).await;
+    standing_request(&wallet, &txid, word).await;
     internalize(&wallet, args(beef, output), "held").await;
     let balance = wallet.balance().await.unwrap().total;
     let label = offered_under_label(&wallet).await;
@@ -243,20 +243,20 @@ async fn receipt_beside_a_foreign_request(word: &str) {
         .fetch_one(wallet.storage().pool())
         .await
         .unwrap();
-    assert_eq!(req, word, "the other user's request keeps its word");
+    assert_eq!(req, word, "the standing request keeps its word");
 }
 
 #[tokio::test]
-async fn receipt_beside_another_users_nosend_request_is_held() {
-    receipt_beside_a_foreign_request("nosend").await;
+async fn receipt_beside_a_nosend_request_is_held() {
+    receipt_beside_a_standing_request("nosend").await;
 }
 
 #[tokio::test]
-async fn receipt_beside_another_users_invalid_request_is_held() {
-    receipt_beside_a_foreign_request("invalid").await;
+async fn receipt_beside_an_invalid_request_is_held() {
+    receipt_beside_a_standing_request("invalid").await;
 }
 
-/// A foreign request `unmined` with no record of a take leaves the new row
+/// A standing request `unmined` with no record of a take leaves the new row
 /// held (a request's word is not evidence); no request and
 /// `broadcast_seen` `accepted` makes it `unproven`.
 #[tokio::test]
@@ -264,7 +264,7 @@ async fn receipt_beside_an_unmined_request_is_held_a_recorded_take_is_unproven()
     let root = PrivateKey::random();
     let (beef, _, output, txid) = paying(&root, "dGFrZW4=");
     let wallet = common::wallet_posting("held-word", &root, no_answer()).await;
-    foreign_request(&wallet, &txid, "unmined").await;
+    standing_request(&wallet, &txid, "unmined").await;
     internalize(&wallet, args(beef, output), "held").await;
     assert_eq!(tx_status(&wallet, &txid).await, "sending");
     assert_eq!(wallet.balance().await.unwrap().total, 0);
@@ -281,10 +281,10 @@ async fn receipt_beside_an_unmined_request_is_held_a_recorded_take_is_unproven()
 }
 
 /// Migration 006 reads the same fact: a row a store wrote `unproven` beside
-/// another user's `nosend` request moves to `sending` on open. RED at the
+/// a `nosend` request moves to `sending` on open. RED at the
 /// base (the statement moved only `unsent`/`sending`).
 #[tokio::test]
-async fn migration_moves_a_receipt_beside_another_users_nosend_request() {
+async fn migration_moves_a_receipt_beside_a_nosend_request() {
     let root = PrivateKey::random();
     let (beef, _, output, txid) = paying(&root, "bWlncmF0ZQ==");
     let wallet = common::wallet_posting("held-word", &root, no_answer()).await;

@@ -11,13 +11,14 @@ use bsv_rs::transaction::beef_stream::SpendRefusal;
 /// How a refusal of the signed transaction itself begins: this crate's store
 /// (`sqlx/process_action.rs`), then the reference's `processAction`
 /// (`processAction.ts:444,447,495` at ts-stack 4d0ea63c8).
-const TRANSACTION_REFUSALS: [&str; 9] = [
+const TRANSACTION_REFUSALS: [&str; 10] = [
     "txid mismatch: provided ",
     "raw_tx is not one whole transaction: ",
     "a script is not inside raw_tx",
     "a transaction of exactly 64 bytes cannot be created",
     "Output vout ",
     "Locking script mismatch at vout ",
+    "The rawTx parameter must be the transaction of its action: ",
     "Parsing serialized transaction failed.",
     "Hash of serialized transaction doesn't match expected txid",
     "Transaction did not include an output to cover service fee.",

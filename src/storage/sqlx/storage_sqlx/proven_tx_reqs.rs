@@ -2,6 +2,7 @@ use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
 use super::history_off_schedule;
 use super::list_outputs::{bind_all, push_page};
+use super::WriteOne;
 use super::{
     commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, Row, StorageSqlx,
     TableProvenTxReq,
@@ -296,7 +297,7 @@ impl StorageSqlx {
             .bind(now)
             .bind(&txid)
             .bind(checkable)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?;
         }
 
@@ -335,7 +336,7 @@ impl StorageSqlx {
             .bind(&input_beef)
             .bind(now)
             .bind(now)
-            .execute(&mut *self.writer_conn().await?)
+            .write_on(self)
             .await?
             .rows_affected();
             if created > 0 {
@@ -366,7 +367,7 @@ impl StorageSqlx {
         .bind(status_str)
         .bind(now)
         .bind(proven_tx_req_id)
-        .execute(&mut *self.writer_conn().await?)
+        .write_on(self)
         .await?;
 
         tracing::debug!(
