@@ -150,7 +150,7 @@ impl AuthId {
 }
 ```
 
-Every storage operation requires an `AuthId` to identify the authenticated user. It is the pair one store gave (`find_or_insert_user`, or the manager's `get_auth`); `StorageSqlx` refuses any other pair with `AuthenticationRequired`.
+Every storage operation requires an `AuthId` to identify the authenticated user. It is the pair one store gave (`find_or_insert_user`, or the manager's `get_auth`); `StorageSqlx` serves one identity: another is refused with `SharedStore`, and a number that is not its user's, or none, with `AuthenticationRequired`.
 
 ### Storage Info
 

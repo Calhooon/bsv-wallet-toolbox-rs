@@ -91,10 +91,10 @@ where
 - `new(storage, services)` - Create with default options
 - `with_options(storage, services, options)` - Create with custom configuration
 - `with_offer_pace(storage, services, options, pace)` - The same with the host's threshold, cap and count for offering a payment again (`offer_pace.rs`, #943); refuses a wait below one second
-- `start()` - Spawn all 12 enabled tasks as background tokio tasks
+- `start()` - Spawn all 12 enabled tasks as background tokio tasks; over a store of several wallets none is set up and the answer is `SharedStore` (`refuse_shared_store`), and a running monitor whose store comes to hold several logs it once and ends every task
 - `stop()` - Cancel all running tasks
 - `is_running()` - Check daemon status
-- `run_once()` - Execute all enabled tasks once (useful for testing)
+- `run_once()` - Execute all enabled tasks once (useful for testing); `SharedStore` and no task over a store of several wallets
 - `health()` - Returns `MonitorHealth` snapshot with per-task health info
 - `instance_id()` - Get the unique instance identifier
 
