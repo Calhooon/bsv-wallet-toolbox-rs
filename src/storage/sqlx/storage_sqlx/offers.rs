@@ -442,11 +442,6 @@ impl StorageSqlx {
     }
 }
 
-/// Whether `history` says that a broadcaster answered a post and none took it.
-pub(in crate::storage::sqlx) fn answered_a_post(history: &str) -> bool {
-    Offers::read(history).posts > 0
-}
-
 /// `history` without the note of the last refused offer.
 pub(super) fn without_offer_note(history: &str) -> String {
     let mut object = history_object(history);

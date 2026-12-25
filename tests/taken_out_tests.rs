@@ -1,8 +1,8 @@
 //! WHAT A WALLET TAKES OUT OF A STORE OF SEVERAL (#981). A request two users
 //! share is built for the one who copies it out, from what is the chain's and
 //! what is that user's: every value of the others carries a mark here, and no
-//! mark is in the copy. A rule that reads a request's notes finds in the copy
-//! that they are not there, and frees and sends nothing for it.
+//! mark is in the copy. What a rule reads of a request's notes is in the one note
+//! of the copy, which names nobody: the copy is never freer than its source.
 #![cfg(all(feature = "sqlite", feature = "remote"))]
 
 #[path = "common/received_spend.rs"]
@@ -403,60 +403,110 @@ async fn a_payment_taken_out_does_not_name_the_other_users_that_spends_its_coin(
     }
 }
 
-/// Whether a broadcaster took a payment stays in the store it was copied out
-/// of: its coin is not freed until one has answered the copy's own post.
+/// A COPY IS NEVER FREER THAN ITS SOURCE. A payment a broadcaster took, by any
+/// of the records the store holds of it, is given up in the copy by no abort
+/// and no retire, whatever word its request reads, whatever is written on the
+/// request since and whatever a broadcaster answers the copy's own post. One
+/// nobody took is given up there as in the store it came from.
 #[tokio::test]
-async fn a_payment_taken_out_is_not_given_up_before_a_broadcaster_answers() {
+async fn a_payment_a_broadcaster_took_is_not_given_up_by_the_copy() {
     let f = Several::new().await;
-    let mut file = f.file().await;
-    let (carol, waits) = (&f.owners[2], "SELECT txid FROM transactions t WHERE user_id = 3 \
-        AND is_outgoing = 1 AND status = 'nosend' AND (SELECT COUNT(*) FROM transactions o WHERE o.txid = t.txid) = 1 LIMIT 1");
-    let paid: String = ::sqlx::query_scalar(waits)
-        .fetch_one(&mut file)
-        .await
-        .unwrap();
-    // Queued to be sent, and taken by a post that was cut off after its note.
-    let taken = json!({"notes": [{"what": "processActionPost", "words": [
-        {"name": "arcade", "status": "success", "txid_results": [{"txid": paid, "status": "success"}]}]}]});
-    for sql in [
-        "UPDATE transactions SET status = 'sending' WHERE txid = ?2 AND ?1 <> ''",
-        "UPDATE proven_tx_reqs SET status = 'unsent', history = ?1 WHERE txid = ?2",
-    ] {
-        let write = ::sqlx::query(sql).bind(taken.to_string()).bind(&paid);
-        write.execute(&mut file).await.unwrap();
+    let carol = &f.owners[2];
+    let paid: String = ::sqlx::query_scalar(
+        "SELECT txid FROM transactions t WHERE user_id = 3 AND is_outgoing = 1 AND status = 'nosend' \
+         AND (SELECT COUNT(*) FROM transactions o WHERE o.txid = t.txid) = 1 LIMIT 1",
+    )
+    .fetch_one(&mut f.file().await)
+    .await
+    .unwrap();
+    // The word of the post's answer that another broadcaster refused.
+    let note = json!({"notes": [{"what": "processActionPost", "words": [
+        {"name": "one", "status": "success", "txid_results": [{"txid": paid, "status": "success"}]},
+        {"name": "two", "status": "error", "txid_results": [{"txid": paid, "status": "error"}]}]}]});
+    let note = format!("UPDATE proven_tx_reqs SET history = '{note}' WHERE txid = ?1");
+    let taken = [
+        ("a note", vec![note.as_str()]),
+        (
+            "the broadcasters' memory",
+            vec!["INSERT INTO broadcast_seen (txid, provider, status) VALUES (?1, 'one', 'accepted')"],
+        ),
+        (
+            "another user's row",
+            vec!["INSERT INTO transactions (user_id, txid, status, reference, description, satoshis, version, lock_time, is_outgoing) \
+                  VALUES (1, ?1, 'unproven', 'theirs', 'theirs', 0, 1, 0, 0)"],
+        ),
+        (
+            "a mined payment of another's built on it",
+            vec![
+                "INSERT INTO transactions (transaction_id, user_id, txid, status, reference, description, satoshis, version, lock_time, is_outgoing) \
+                 VALUES (9001, 1, ?1, 'sending', 'theirs', 'theirs', 0, 1, 0, 0), \
+                        (9002, 1, 'c1' || substr(?1, 3), 'completed', 'built', 'theirs', 0, 1, 0, 1)",
+                "INSERT INTO outputs (user_id, transaction_id, vout, satoshis, txid, spendable, spent_by, change, type, provided_by, purpose, output_description) \
+                 VALUES (1, 9001, 77, 1, ?1, 0, 9002, 0, 'custom', 'you', '', '')",
+            ],
+        ),
+        ("nothing", vec![]),
+    ];
+    for (record, writes) in taken {
+        for (own_word, request) in [
+            ("nosend", "nosend"),
+            ("sending", "unsent"),
+            ("sending", "sending"),
+            ("unprocessed", "unsent"),
+        ] {
+            let case = format!("{record}, {own_word}/{request}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("several.db").to_str().unwrap().to_string();
+            let mut file = f.file().await;
+            ::sqlx::query("VACUUM INTO ?")
+                .bind(&path)
+                .execute(&mut file)
+                .await
+                .unwrap();
+            let mut file = several::connect(&path).await;
+            let words = [
+                format!("UPDATE transactions SET status = '{own_word}' WHERE txid = ?1"),
+                format!("UPDATE proven_tx_reqs SET status = '{request}' WHERE txid = ?1"),
+            ];
+            for sql in words
+                .iter()
+                .map(String::as_str)
+                .chain(writes.iter().copied())
+            {
+                ::sqlx::query(::sqlx::AssertSqlSafe(sql))
+                    .bind(&paid)
+                    .execute(&mut file)
+                    .await
+                    .unwrap();
+            }
+            let own = copied_out(&path, carol).await;
+            let w = wallet_of(&carol.root, &own).await;
+            if record == "nothing" {
+                abort(&w, &paid).await;
+                assert_eq!(word(&own, &paid).await, "failed", "{case}");
+                continue;
+            }
+            for since in ["nothing", "forty notes", "a refusal"] {
+                let refused = try_abort(&w, &paid).await.unwrap_err();
+                assert!(refused.contains("recorded acceptance"), "{case}: {refused}");
+                let services = unspent();
+                let retired = own.retire_undeliverable_txid(&services, &paid, "invalid");
+                let refused = retired.await.unwrap_err().to_string();
+                assert!(refused.contains("recorded acceptance"), "{case}: {refused}");
+                assert_eq!(word(&own, &paid).await, own_word, "{case}");
+                match since {
+                    "nothing" => {
+                        for _ in 0..40 {
+                            MonitorStorage::note_lost_proof_refusal(&own, &paid, "no answer")
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    _ => sql(&own, "UPDATE proven_tx_reqs SET history = json_set(history, '$.offers.posts', 1) WHERE txid = ?", &paid).await,
+                }
+            }
+        }
     }
-    let own = copied_out(&f.path, carol).await;
-    let w = wallet_of(&carol.root, &own).await;
-    let refused = try_abort(&w, &paid).await.unwrap_err();
-    assert!(
-        refused.contains("copied out of a store of several"),
-        "{refused}"
-    );
-    let retire = own
-        .retire_undeliverable_txid(&unspent(), &paid, "invalid")
-        .await;
-    assert!(retire.unwrap_err().to_string().contains("copied out"));
-    assert_eq!(word(&own, &paid).await, "sending");
-
-    // Nor for the notes written since, more than a history keeps: each post
-    // was met with silence.
-    for _ in 0..40 {
-        MonitorStorage::note_lost_proof_refusal(&own, &paid, "no answer")
-            .await
-            .unwrap();
-    }
-    let refused = try_abort(&w, &paid).await.unwrap_err();
-    assert!(
-        refused.contains("copied out of a store of several"),
-        "{refused}"
-    );
-
-    // A broadcaster answers the copy's own post and does not take it.
-    let answered =
-        "UPDATE proven_tx_reqs SET history = json_set(history, '$.offers.posts', 1) WHERE txid = ?";
-    sql(&own, answered, &paid).await;
-    abort(&w, &paid).await;
-    assert_eq!(word(&own, &paid).await, "failed");
 }
 
 /// A payment its user gave up and another user's row kept waiting to be sent
@@ -503,7 +553,11 @@ async fn a_shared_request_without_its_bytes_is_taken_out() {
             assert_eq!(shared.raw_tx, None);
             assert_eq!(shared.input_beef, None);
             let said: Value = serde_json::from_str(&shared.history).unwrap();
-            assert_eq!(said, json!({"notes": [{"what": TAKEN_OUT}]}));
+            // The payment is on record as taken, and that is all it says.
+            assert_eq!(
+                said,
+                json!({"notes": [{"what": TAKEN_OUT, "status": "accepted"}]})
+            );
         }
         close(store).await;
         let own = copied_out(&f.path, &f.owners[2]).await;

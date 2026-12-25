@@ -63,7 +63,6 @@ mod validation_tests;
 mod withheld;
 mod writer;
 pub(crate) use door_notes::InstanceNote;
-pub(in crate::storage::sqlx) use offers::answered_a_post;
 pub(crate) use offers::OFFERED_AGAIN_NOTE;
 pub(crate) use outputs::{output_from_row, sequence_number_from_row};
 pub use proven_tx_reqs::{UnprovenAdoption, ADOPT_UNPROVEN_TX_LIMIT};

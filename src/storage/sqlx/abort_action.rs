@@ -195,7 +195,6 @@ pub(crate) async fn abort_on(
                 Some(&word),
             ));
         }
-        refuse_if_not_known(&mut db_tx, txid, "abort action").await?;
     }
 
     match kind {
@@ -401,22 +400,6 @@ pub(crate) async fn refuse_if_accepted(
     if let Some(word) = accepting_word_for(conn, txid).await? {
         return Err(accepted(operation, txid, &word));
     }
-    refuse_if_not_known(conn, txid, operation).await
-}
-
-/// Refuses `operation` on a payment copied out of a store of several that
-/// waits to be sent: whether a broadcaster took it stayed there, and its coins
-/// are not freed until one has answered a post of this store's.
-async fn refuse_if_not_known(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    operation: &str,
-) -> Result<()> {
-    if super::one_wallet::post_not_known(conn, txid).await? {
-        return Err(Error::InvalidTransactionStatus(format!(
-            "cannot {operation}: transaction {txid} was copied out of a store of several wallets, which does not say whether a broadcaster took it; it can be ended once a broadcaster has answered this store's own post of it"
-        )));
-    }
     Ok(())
 }
 
@@ -438,6 +421,34 @@ async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<O
         return Ok(Some(word));
     }
     let shown = super::contested_change::shown_mined_txid_on(conn, txid).await?;
+    Ok(shown.then(|| SHOWN_WORD.to_string()))
+}
+
+/// The word by which a store of several refuses to end `txid`, read for the
+/// copy of one of its wallets ([`super::one_wallet::taken_out`]), which holds
+/// neither the others' rows nor the broadcasters' memory: a stored one, or
+/// that a transaction built on it is proven, whoever's. That is read of the
+/// rows and not of the index of inputs, which such a store may lack.
+pub(super) async fn accepting_word_of_source(
+    conn: &mut SqliteConnection,
+    txid: &str,
+) -> Result<Option<String>> {
+    if let Some(word) = stored_accepting_word(conn, txid).await? {
+        return Ok(Some(word));
+    }
+    let shown: bool = sqlx::query_scalar(
+        "WITH RECURSIVE built(txid) AS (SELECT ?1 UNION \
+           SELECT child.txid FROM built \
+             JOIN transactions t ON t.txid IN (built.txid, upper(built.txid)) \
+             JOIN outputs o ON o.transaction_id = t.transaction_id \
+             JOIN transactions child ON child.transaction_id = o.spent_by \
+             WHERE COALESCE(child.txid, '') <> '') \
+         SELECT EXISTS (SELECT 1 FROM built JOIN transactions t \
+           ON t.txid IN (built.txid, upper(built.txid)) WHERE t.status = 'completed')",
+    )
+    .bind(txid)
+    .fetch_one(&mut *conn)
+    .await?;
     Ok(shown.then(|| SHOWN_WORD.to_string()))
 }
 

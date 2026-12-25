@@ -32,8 +32,8 @@ use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
+use super::abort_action::accepting_word_of_source;
 use super::create_action::{needed_by_roots, parse_input_txids};
-use super::storage_sqlx::answered_a_post;
 use crate::error::{Error, Result};
 use crate::proof_leaf::hashes_to;
 use crate::storage::entities::{ProvenTxReqStatus as Status, TableProvenTxReq};
@@ -156,43 +156,48 @@ fn refused_reader(options: SqliteConnectOptions, refusal: &Error) -> Pool<Sqlite
 }
 
 /// The one note a request carries out of a store of several, and all its
-/// history says: what the store's notes held is not said. THE RULES THAT READ
-/// A NOTE take it for "this store cannot tell", never for "it did not happen":
-/// - the abort and the retire refuse while the request waits to be sent and
-///   this store has had no answer to a post of its own ([`post_not_known`]);
-/// - a coin a `failed` transaction spent is not given back as never posted
-///   (`abort_recovery`, `POST_NOTES`), nor opened at another's abort
-///   (`stored_spenders`, `ENDED_BY_A_WORD_SQL`): it is asked of first;
-/// - change that a recovery may have left closed is asked of
-///   (`return_change_left_closed`).
+/// history says ([`copied_note`]). A COPY IS NEVER FREER THAN ITS SOURCE: what
+/// a rule reads of a history is in the note, naming nobody, or the rule takes
+/// the note itself for the stricter answer. Each reader of a history, the fact
+/// it asks for, and the copy's answer:
+/// - the guard of the abort and of the retire (`abort_action`,
+///   `history_has_acceptance`), whether a broadcaster took the payment: the
+///   note's `status`, there where the source's own guard names any word that
+///   stands ([`accepting_word_of_source`]). The guard asks at every status of
+///   a request, so what the source refuses for good the copy does;
+/// - `abort_recovery`, `POST_NOTES`, whether a post is on record: the note is
+///   one, so a coin a `failed` transaction spent is never given back as never
+///   posted;
+/// - `stored_spenders`, `ENDED_BY_A_WORD_SQL`, and `return_change_left_closed`,
+///   whether a take undid an abort: the note stands for "yes", so the coin and
+///   the change are asked of before they open;
+/// - `abort_recovery`, `abort_mark_for`, which outputs an abort closed: read
+///   from the rows, as wherever the mark names rows of another store, and one
+///   that a standing transaction spends is closed again in the same write;
+/// - `offers`, how many posts nobody took, by which a hold ends, and `reasks`,
+///   how often a taken payment was asked after: from nothing, so later and
+///   never sooner. A request's own `attempts` is carried;
+/// - `competitors`, which competitors to ask a proof of, by which a payment
+///   ends: none, until a broadcaster names one again;
+/// - `proof_requests` and the wallet's `door_words_for`: words to a reader,
+///   which decide nothing.
 ///
 /// It stays however many notes come after it (`keep_newest_notes`).
-///
-/// The others start as for a new payment: the schedule of offers and re-asks
-/// counts from nothing, so a hold ends later and never sooner; a competitor
-/// is queued again when a broadcaster names it; a take reads the coins an
-/// abort closed from the rows, as where an earlier version wrote no mark.
 pub(super) const COPIED_OUT_NOTE: &str = "copiedOutOfSeveral";
 
-/// Whether `txid`'s request came out of a store of several, waits to be sent,
-/// and no broadcaster has answered a post of this store's: whether one took
-/// it before is not known here.
-pub(super) async fn post_not_known(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
-    let history: Option<String> = sqlx::query_scalar(
-        "SELECT history FROM proven_tx_reqs WHERE txid = ? \
-         AND status IN ('unsent', 'sending') AND instr(history, ?) > 0",
-    )
-    .bind(txid)
-    .bind(COPIED_OUT_NOTE)
-    .fetch_optional(conn)
-    .await?;
-    Ok(history.is_some_and(|history| !answered_a_post(&history)))
+/// [`COPIED_OUT_NOTE`] of a request whose payment was `taken`, or not.
+fn copied_note(taken: bool) -> serde_json::Value {
+    match taken {
+        true => json!({ "what": COPIED_OUT_NOTE, "status": "accepted" }),
+        false => json!({ "what": COPIED_OUT_NOTE }),
+    }
 }
 
 /// `held`, a request of a store of several, as `user_id` takes it out: BUILT
 /// from what is the chain's (the txid, the bytes that hash to it, what those
-/// are built on, how far the network took it) and what is the caller's (its
-/// own rows of it), and from nothing else the store holds.
+/// are built on, how far the network took it, whether a broadcaster took it)
+/// and what is the caller's (its own rows of it), and from nothing else the
+/// store holds.
 pub(super) async fn taken_out(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -204,7 +209,7 @@ pub(super) async fn taken_out(
     )
     .bind(user_id)
     .bind(&held.txid)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
     // A payment its user gave up waits here for another's row of it alone.
     let given_up = own.iter().all(|(_, status)| status == "failed");
@@ -215,6 +220,7 @@ pub(super) async fn taken_out(
         status => status,
     };
     let ids: Vec<i64> = own.into_iter().map(|(id, _)| id).collect();
+    let taken = accepting_word_of_source(conn, &held.txid).await?.is_some();
     let raw_tx = held.raw_tx.filter(|raw| hashes_to(raw, &held.txid));
     let input_beef = match (&raw_tx, &held.input_beef) {
         (Some(raw), Some(beef)) => ancestry_of(raw, beef),
@@ -230,7 +236,7 @@ pub(super) async fn taken_out(
         created_at: held.created_at,
         updated_at: held.updated_at,
         notify: json!({ "transactionIds": ids }).to_string(),
-        history: json!({ "notes": [{ "what": COPIED_OUT_NOTE }] }).to_string(),
+        history: json!({ "notes": [copied_note(taken)] }).to_string(),
         raw_tx,
         input_beef,
         batch: None,
