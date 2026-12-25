@@ -587,7 +587,7 @@ pub(super) async fn standings_on(
     let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT lower(c.value), t.transaction_id, t.status, \
-         (a.posted IS NOT 1 OR a.txid IS NOT lower(t.txid)) AND NOT {proven}, \
+         CASE WHEN a.posted IS 1 AND a.txid IS lower(t.txid) THEN 0 ELSE NOT {proven} END, \
          (SELECT max(r.status IN ('unsent', 'sending')) FROM proven_tx_reqs r \
           WHERE r.txid IN (c.value, upper(c.value)) AND r.status != 'completed') \
          FROM json_each(?) c \

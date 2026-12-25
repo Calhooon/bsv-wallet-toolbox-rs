@@ -337,6 +337,8 @@ async fn update_change_output_with_locking_script(
     Ok(())
 }
 
+/// The request of a signed transaction, written: its id where it is a new
+/// one, its history empty.
 async fn create_or_update_proven_tx_req(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -344,7 +346,7 @@ async fn create_or_update_proven_tx_req(
     input_beef: Option<&[u8]>,
     status: &str,
     transaction_id: i64,
-) -> Result<i64> {
+) -> Result<Option<i64>> {
     let now = Utc::now();
     let notify = format!(r#"{{"transactionIds":[{}]}}"#, transaction_id);
 
@@ -360,14 +362,14 @@ async fn create_or_update_proven_tx_req(
         )
         .bind(status).bind(raw_tx).bind(input_beef).bind(&notify).bind(now).bind(id)
         .execute(&mut *conn).await?;
-        Ok(id)
+        Ok(None)
     } else {
         let result = sqlx::query(
             "INSERT INTO proven_tx_reqs (txid, status, raw_tx, input_beef, history, notify, created_at, updated_at) VALUES (?, ?, ?, ?, '{}', ?, ?, ?)",
         )
         .bind(txid).bind(status).bind(raw_tx).bind(input_beef).bind(&notify).bind(now).bind(now)
         .execute(&mut *conn).await?;
-        Ok(result.last_insert_rowid())
+        Ok(Some(result.last_insert_rowid()))
     }
 }
 
@@ -1110,6 +1112,8 @@ pub(super) async fn process_action_writes(
 
     let tx = conn;
     let txids_to_broadcast: Vec<String>;
+    // The request this write makes, as the send below would read it.
+    let mut made: Option<SendRequest> = None;
 
     if args.is_new_tx {
         let reference = args.reference.as_ref().unwrap();
@@ -1242,7 +1246,7 @@ pub(super) async fn process_action_writes(
             }
         }
 
-        create_or_update_proven_tx_req(
+        let request = create_or_update_proven_tx_req(
             &mut *tx,
             txid,
             raw_tx,
@@ -1256,6 +1260,17 @@ pub(super) async fn process_action_writes(
         if args.is_no_send && !args.is_send_with {
             txids_to_broadcast = Vec::new();
         } else {
+            made = request.map(|id| {
+                let history = "{}".to_string();
+                let input_beef = found_tx.input_beef;
+                (
+                    id,
+                    req_status.to_string(),
+                    history,
+                    raw_tx.clone(),
+                    input_beef,
+                )
+            });
             let mut txids = args.send_with.clone();
             txids.push(txid.clone());
             txids_to_broadcast = txids;
@@ -1273,19 +1288,21 @@ pub(super) async fn process_action_writes(
         });
     }
 
-    queue_sends(storage, tx, user_id, args, &txids_to_broadcast, trimmed).await
+    let set = (&txids_to_broadcast[..], made);
+    queue_sends(storage, tx, user_id, args, set, trimmed).await
 }
 
 /// The send of each txid of a processed action's set, in call order: its
 /// request and transaction rows moved toward the post and its
 /// `sendWithResults` entry. Called by [`process_action_writes`] on its
-/// connection, in its write.
+/// connection, in its write. `made`: the request that write made for the
+/// action's own transaction, which is not read back.
 async fn queue_sends(
     storage: &StorageSqlx,
     tx: &mut SqliteConnection,
     user_id: i64,
     args: &StorageProcessActionArgs,
-    txids_to_broadcast: &[String],
+    (txids_to_broadcast, mut made): (&[String], Option<SendRequest>),
     trimmed: &[String],
 ) -> Result<StorageProcessActionResults> {
     let mut send_with_results: Vec<SendWithResult> = Vec::new();
@@ -1325,7 +1342,10 @@ async fn queue_sends(
                 continue;
             }
         }
-        let req = find_proven_tx_req_by_txid(&mut *tx, txid, !args.is_delayed).await?;
+        let req = match made.take_if(|_| own == Some(txid.as_str())) {
+            Some(made) => Some(made),
+            None => find_proven_tx_req_by_txid(&mut *tx, txid, !args.is_delayed).await?,
+        };
 
         if let Some((req_id, current_status, history, raw_tx, input_beef)) = req {
             let already_sent = current_status == proven_tx_req_status::UNMINED
