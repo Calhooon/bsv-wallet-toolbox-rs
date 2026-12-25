@@ -490,9 +490,9 @@ pub async fn process_action_internal(
 pub(super) struct ActionInputs {
     /// The coins the action holds: the signed transaction spends every one.
     held: HashSet<(String, u32)>,
-    /// The transactions its input BEEF carries, whose outputs it may spend
-    /// beside them: a coin the caller named and the store held no row of.
-    carried: HashSet<String>,
+    /// Its input BEEF: the outputs of the transactions it carries it may spend
+    /// beside them, a coin the caller named and the store held no row of.
+    input_beef: Option<Vec<u8>>,
     /// The action was made in an earlier write: another may have taken a coin
     /// of it since.
     made_before: bool,
@@ -524,31 +524,37 @@ impl ActionInputs {
         else {
             return Ok(Self::default());
         };
+        Self::of(conn, action.transaction_id, action.input_beef).await
+    }
+
+    /// Of the action `transaction_id`, made before with `input_beef`.
+    async fn of(
+        conn: &mut SqliteConnection,
+        transaction_id: i64,
+        input_beef: Option<Vec<u8>>,
+    ) -> Result<Self> {
         let held: Vec<(String, u32)> = sqlx::query_as(
             "SELECT lower(COALESCE(NULLIF(o.txid, ''), t.txid)), o.vout \
              FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
              WHERE o.spent_by = ? AND COALESCE(NULLIF(o.txid, ''), t.txid) IS NOT NULL",
         )
-        .bind(action.transaction_id)
+        .bind(transaction_id)
         .fetch_all(&mut *conn)
         .await?;
-        let beef = action.input_beef.as_deref().map(Beef::from_binary);
-        let carried = match beef {
-            Some(Ok(beef)) => beef.txs().iter().map(BeefTx::id).collect(),
-            _ => HashSet::new(),
-        };
         Ok(ActionInputs {
             held: held.into_iter().collect(),
-            carried,
+            input_beef,
             made_before: true,
         })
     }
 
     /// ONE RULE FOR A WRONG SIGNED TRANSACTION, asked before any other of its
-    /// coins: `TransactionRefused`, which ends the action, where `tx` leaves
-    /// out a coin the action holds, spends one twice, or spends one that is
-    /// not the action's.
-    fn check(mut self, tx: &Transaction) -> Result<()> {
+    /// coins and before its scripts are judged, on every path that takes one:
+    /// `TransactionRefused`, which ends the action, where `tx` leaves out a
+    /// coin the action holds, spends one twice, or spends one that is not the
+    /// action's.
+    fn check(&self, tx: &Transaction) -> Result<()> {
+        let mut left = self.held.clone();
         let mut others = Vec::new();
         let mut spent = HashSet::new();
         for input in tx.inputs() {
@@ -562,19 +568,32 @@ impl ActionInputs {
                     "The rawTx parameter must be the transaction of its action: it spends {txid}.{vout} twice"
                 )));
             }
-            if !self.held.remove(&spend) {
+            if !left.remove(&spend) {
                 others.push(spend);
             }
         }
-        if let Some((txid, vout)) = self.held.into_iter().min() {
+        if let Some((txid, vout)) = left.into_iter().min() {
             return Err(Error::TransactionRefused(format!(
                 "The rawTx parameter must be the transaction of its action: it does not spend {txid}.{vout}, which the action holds"
             )));
         }
-        match others.iter().find(|(txid, _)| !self.carried.contains(txid)) {
+        if others.is_empty() {
+            return Ok(());
+        }
+        let carried: HashSet<String> = match self.input_beef.as_deref().map(Beef::from_binary) {
+            Some(Ok(beef)) => beef.txs().iter().map(BeefTx::id).collect(),
+            _ => HashSet::new(),
+        };
+        match others.iter().find(|(txid, _)| !carried.contains(txid)) {
             Some((txid, vout)) => Err(not_its_actions(txid, *vout)),
             None => Ok(()),
         }
+    }
+
+    /// [`Self::check`] of signed bytes ahead of the judge of their scripts.
+    /// Bytes that do not parse are left to processAction's own refusal.
+    pub(super) fn check_bytes(&self, raw_tx: &[u8]) -> Result<()> {
+        Transaction::from_binary(raw_tx).map_or(Ok(()), |tx| self.check(&tx))
     }
 }
 
@@ -584,8 +603,9 @@ fn not_its_actions(txid: &str, vout: u32) -> Error {
     ))
 }
 
-/// `signAction`'s signed transaction under the node's word (#450), before
-/// the writer: the tip from the storage's tracker, else its header
+/// `signAction`'s signed transaction, its inputs its action's
+/// ([`ActionInputs::check`]), then under the node's word (#450), before the
+/// writer: the tip from the storage's tracker, else its header
 /// service, the sources from the action's stored input BEEF (the untrimmed
 /// assembly: `knownTxids` trims only create's response), else the store.
 /// The reference judges after `processAction` (`signAction.ts:76`,
@@ -602,19 +622,25 @@ async fn judge_signed_action(
     else {
         return Ok(());
     };
-    let input_beef: Option<Option<Vec<u8>>> = {
+    let inputs = {
         let mut conn = storage.pool().acquire().await?;
-        sqlx::query_scalar(
-            "SELECT input_beef FROM transactions WHERE user_id = ? AND reference = ? AND status IN ('unsigned', 'unprocessed')",
+        let action: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT transaction_id, input_beef FROM transactions WHERE user_id = ? AND reference = ? AND status IN ('unsigned', 'unprocessed')",
         )
         .bind(user_id)
         .bind(reference)
         .fetch_optional(&mut *conn)
-        .await?
+        .await?;
+        let Some((transaction_id, input_beef)) = action else {
+            return Ok(());
+        };
+        ActionInputs::of(&mut conn, transaction_id, input_beef).await?
     };
-    let Some(input_beef) = input_beef else {
-        return Ok(());
-    };
+    // One with no input BEEF may be processed already: a wrong transaction does
+    // not end it, and processAction refuses the call.
+    if inputs.input_beef.as_ref().is_some_and(|b| !b.is_empty()) {
+        inputs.check_bytes(raw_tx)?;
+    }
     let tracker = storage.get_chain_tracker().await;
     let tip = super::create_action::own_word_tip(tracker.as_deref(), storage.get_services().ok());
     let Some(tip) = tip.await? else {
@@ -623,7 +649,7 @@ async fn judge_signed_action(
     let mut conn = storage.pool().acquire().await?;
     super::create_action::judge_own_tx(
         &mut conn,
-        input_beef.as_deref(),
+        inputs.input_beef.as_deref(),
         raw_tx,
         tip,
         &storage.get_settings().chain,
@@ -1122,7 +1148,8 @@ pub(super) async fn process_action_writes(
             }
         }
 
-        // Its inputs are its action's; then each is taken for it, and one that
+        // Its inputs are its action's, asked of this write too, since a coin
+        // of it may have gone since the judge asked; then each is taken for it, and one that
         // another action has meanwhile is a refusal by the coin's name
         // (#968): the transaction is right, so the action stays.
         let signed = Transaction::from_binary(raw_tx)?;
