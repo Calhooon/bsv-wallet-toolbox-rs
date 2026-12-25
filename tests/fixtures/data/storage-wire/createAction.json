@@ -19,7 +19,10 @@
       "inputs": [
         {
           "inputDescription": "wire input",
-          "outpoint": "2222222222222222222222222222222222222222222222222222222222222222.1",
+          "outpoint": {
+            "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+            "vout": 1
+          },
           "sequenceNumber": 42,
           "unlockingScript": "51",
           "unlockingScriptLength": 1
@@ -30,7 +33,7 @@
       "isNoSend": true,
       "isRemixChange": false,
       "isSendWith": true,
-      "isSignAction": true,
+      "isSignAction": false,
       "labels": [
         "  LaBeL "
       ],
@@ -42,7 +45,10 @@
         ],
         "noSend": true,
         "noSendChange": [
-          "2222222222222222222222222222222222222222222222222222222222222222.1"
+          {
+            "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+            "vout": 1
+          }
         ],
         "randomizeOutputs": false,
         "returnTXIDOnly": true,

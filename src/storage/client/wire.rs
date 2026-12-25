@@ -1,8 +1,13 @@
 //! Storage-only wire names. Local entities and embedded bsv-rs types keep
 //! their own serde contracts. See docs/STORAGE-WIRE.md at the repository root.
 
-use serde::de::DeserializeOwned;
-use serde_json::Value;
+use bsv_rs::wallet::{
+    CreateActionArgs, ListOutputsArgs, ListOutputsResult, Outpoint, OutputInclude,
+};
+use serde::de::{Deserialize, DeserializeOwned};
+use serde_json::{json, Value};
+
+use crate::error::{Error, Result};
 
 const ENTITY_GROUPS: &[&str] = &[
     "provenTxs",
@@ -146,6 +151,55 @@ fn find_params(method: &str, params: &mut [Value]) {
     }
 }
 
+/// An outpoint as storage names it, `{txid, vout}`. bsv-rs writes BRC-100's
+/// text, `txid.vout`, which stays the wallet's own form.
+fn outpoint_to_wire(value: &mut Value) {
+    if let Ok(outpoint) = Outpoint::deserialize(&*value) {
+        *value = json!({"txid": outpoint.txid.to_string(), "vout": outpoint.vout});
+    }
+}
+
+fn create_action_to_wire(args: &mut Value) {
+    if let Some(inputs) = args.get_mut("inputs").and_then(Value::as_array_mut) {
+        for input in inputs {
+            if let Some(outpoint) = input.get_mut("outpoint") {
+                outpoint_to_wire(outpoint);
+            }
+        }
+    }
+    let kept = args.pointer_mut("/options/noSendChange");
+    if let Some(kept) = kept.and_then(Value::as_array_mut) {
+        kept.iter_mut().for_each(outpoint_to_wire);
+    }
+}
+
+/// The reference's `validateListOutputsArgs`: `include` becomes two flags, and
+/// every default is filled. The basket and the tags keep the caller's spelling.
+fn list_outputs_to_wire(args: &mut Value) {
+    let Some(args) = args.as_object_mut() else {
+        return;
+    };
+    let include = args.remove("include");
+    let asks = |what: OutputInclude| include.as_ref().is_some_and(|i| i == what.as_str());
+    let scripts = asks(OutputInclude::LockingScripts);
+    let transactions = asks(OutputInclude::EntireTransactions);
+    args.insert("includeLockingScripts".into(), scripts.into());
+    args.insert("includeTransactions".into(), transactions.into());
+    for (field, default) in [
+        ("tags", json!([])),
+        ("tagQueryMode", json!("any")),
+        ("includeCustomInstructions", json!(false)),
+        ("includeTags", json!(false)),
+        ("includeLabels", json!(false)),
+        ("limit", json!(10)),
+        ("offset", json!(0)),
+        ("seekPermission", json!(true)),
+        ("knownTxids", json!([])),
+    ] {
+        args.entry(field).or_insert(default);
+    }
+}
+
 pub(super) fn request_params(method: &str, params: &mut [Value]) {
     match method {
         "findCertificatesAuth"
@@ -153,6 +207,16 @@ pub(super) fn request_params(method: &str, params: &mut [Value]) {
         | "findOutputsAuth"
         | "findProvenTxReqs"
         | "findTransactions" => find_params(method, params),
+        "createAction" => {
+            if let Some(args) = params.get_mut(1) {
+                create_action_to_wire(args);
+            }
+        }
+        "listOutputs" => {
+            if let Some(args) = params.get_mut(1) {
+                list_outputs_to_wire(args);
+            }
+        }
         "insertCertificateAuth" => {
             if let Some(certificate) = params.get_mut(1) {
                 entity_to_wire(certificate, "certificates");
@@ -202,4 +266,246 @@ pub(super) fn result<T: DeserializeOwned>(method: &str, mut value: Value) -> ser
         _ => {}
     }
     serde_json::from_value(value)
+}
+
+/// Refuses a `listOutputs` answer that lacks what `include` asked for: an
+/// output without a locking script (one of no bytes is an answer), or outputs
+/// without a BEEF. An answer of no outputs lacks nothing.
+pub(super) fn require_included(
+    include: Option<OutputInclude>,
+    answer: &ListOutputsResult,
+) -> Result<()> {
+    let outputs = &answer.outputs;
+    let lacks = match include {
+        Some(OutputInclude::LockingScripts) => outputs
+            .iter()
+            .find(|output| output.locking_script.is_none())
+            .map(|output| format!("locking script asked for of output {}", output.outpoint)),
+        Some(OutputInclude::EntireTransactions) if answer.beef.is_none() && !outputs.is_empty() => {
+            Some(format!(
+                "transactions asked for of {} outputs",
+                outputs.len()
+            ))
+        }
+        _ => None,
+    };
+    match lacks {
+        None => Ok(()),
+        Some(lacks) => Err(Error::StorageError(format!(
+            "the store did not answer the {lacks}: it may read an older storage wire and need an upgrade"
+        ))),
+    }
+}
+
+// =============================================================================
+// The server's reading
+// =============================================================================
+
+fn refused(name: &str, must_be: &str) -> Error {
+    Error::ValidationError(format!("The {name} parameter must be {must_be}"))
+}
+
+fn read<T: DeserializeOwned>(method: &str, args: Value) -> Result<T> {
+    serde_json::from_value(args)
+        .map_err(|error| Error::ValidationError(format!("{method} arguments: {error}")))
+}
+
+fn require_outpoint(value: Option<&Value>, name: &str) -> Result<()> {
+    let txid = value.and_then(|v| v.get("txid")).and_then(Value::as_str);
+    let vout = value.and_then(|v| v.get("vout")).and_then(Value::as_u64);
+    let is_txid = |txid: &str| txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit());
+    if txid.is_some_and(is_txid) && vout.is_some_and(|vout| u32::try_from(vout).is_ok()) {
+        return Ok(());
+    }
+    Err(refused(
+        name,
+        "an object {txid, vout}; a client before 0.14.0 sends another form and must be upgraded",
+    ))
+}
+
+type Is = fn(&Value) -> bool;
+
+/// Refuses `args` by the name of the first field in `fields` that is not
+/// there in the kind the reference's client always sends.
+fn require(args: &Value, within: &str, fields: &[(&str, Is, &str)]) -> Result<()> {
+    for (field, is, kind) in fields {
+        if !args.get(field).is_some_and(is) {
+            let must_be =
+                format!("{kind}; a client before 0.14.0 may leave it out and must be upgraded");
+            return Err(refused(&format!("{within}{field}"), &must_be));
+        }
+    }
+    Ok(())
+}
+
+const ARRAY: (Is, &str) = (Value::is_array, "an array");
+const BOOLEAN: (Is, &str) = (Value::is_boolean, "a boolean");
+const INTEGER: (Is, &str) = (Value::is_i64, "an integer");
+const OBJECT: (Is, &str) = (Value::is_object, "an object");
+const TEXT: (Is, &str) = (Value::is_string, "a string");
+
+const fn field(name: &'static str, kind: (Is, &'static str)) -> (&'static str, Is, &'static str) {
+    (name, kind.0, kind.1)
+}
+
+/// Each flag says what the arguments say. None is handed on: a store of this
+/// crate acts on the arguments alone.
+///
+/// `isSignAction` cannot be told where a new action signs at once and no input
+/// carries an unlocking script: a client may keep the scripts it holds and send
+/// their lengths alone, so either value is taken there.
+fn require_flags(args: &Value) -> Result<()> {
+    let options = &args["options"];
+    let inputs = args["inputs"].as_array().map_or(&[][..], Vec::as_slice);
+    let has = |list: &Value| list.as_array().is_some_and(|list| !list.is_empty());
+    let sends_with = has(&options["sendWith"]);
+    let builds = !inputs.is_empty() || has(&args["outputs"]);
+    let remixes = !builds && !sends_with;
+    let is_new = builds || remixes;
+    let unlocked = inputs.iter().filter(|i| i["unlockingScript"].is_string());
+    let signs_later = match unlocked.count() {
+        _ if !is_new => Some(false),
+        _ if options["signAndProcess"] == false => Some(true),
+        count if count == inputs.len() => Some(false),
+        0 => None,
+        _ => Some(true),
+    };
+    let lists = "inputs, outputs and options.sendWith say";
+    for (flag, says, by) in [
+        (
+            "isNoSend",
+            Some(options["noSend"] == true),
+            "options.noSend says",
+        ),
+        (
+            "isDelayed",
+            Some(options["acceptDelayedBroadcast"] == true),
+            "options.acceptDelayedBroadcast says",
+        ),
+        ("isSendWith", Some(sends_with), "options.sendWith says"),
+        ("isNewTx", Some(is_new), lists),
+        ("isRemixChange", Some(remixes), lists),
+        (
+            "isSignAction",
+            signs_later,
+            "options.signAndProcess and the inputs' unlocking scripts say",
+        ),
+    ] {
+        if says.is_some_and(|says| args[flag] != says) {
+            return Err(refused(flag, &format!("what {by}")));
+        }
+    }
+    Ok(())
+}
+
+/// Reads the arguments of a `createAction` request, `params[1]`, as a server
+/// over a store of this crate must: in the shape the reference's client sends.
+///
+/// The shape an earlier client of this crate sends is refused with
+/// [`Error::ValidationError`] naming the field, and so is a flag (`isNewTx` and
+/// the five beside it) that contradicts the arguments. Reading the request as a
+/// [`CreateActionArgs`] directly tells neither shape from the other.
+pub fn read_create_action_args(args: Value) -> Result<CreateActionArgs> {
+    require(
+        &args,
+        "",
+        &[
+            field("inputs", ARRAY),
+            field("outputs", ARRAY),
+            field("lockTime", INTEGER),
+            field("version", INTEGER),
+            field("labels", ARRAY),
+            field("options", OBJECT),
+            field("isNewTx", BOOLEAN),
+            field("isNoSend", BOOLEAN),
+            field("isDelayed", BOOLEAN),
+            field("isSendWith", BOOLEAN),
+            field("isRemixChange", BOOLEAN),
+            field("isSignAction", BOOLEAN),
+            field("includeAllSourceTransactions", BOOLEAN),
+        ],
+    )?;
+    let options = &args["options"];
+    require(
+        options,
+        "options.",
+        &[
+            field("signAndProcess", BOOLEAN),
+            field("acceptDelayedBroadcast", BOOLEAN),
+            field("knownTxids", ARRAY),
+            field("returnTXIDOnly", BOOLEAN),
+            field("noSend", BOOLEAN),
+            field("noSendChange", ARRAY),
+            field("sendWith", ARRAY),
+            field("randomizeOutputs", BOOLEAN),
+        ],
+    )?;
+    for (i, input) in args["inputs"].as_array().into_iter().flatten().enumerate() {
+        require_outpoint(input.get("outpoint"), &format!("inputs[{i}].outpoint"))?;
+        let within = format!("inputs[{i}].");
+        let numbers = [
+            field("unlockingScriptLength", INTEGER),
+            field("sequenceNumber", INTEGER),
+        ];
+        require(input, &within, &numbers)?;
+    }
+    for (i, output) in args["outputs"].as_array().into_iter().flatten().enumerate() {
+        require(output, &format!("outputs[{i}]."), &[field("tags", ARRAY)])?;
+    }
+    let kept = options["noSendChange"].as_array();
+    for (i, outpoint) in kept.into_iter().flatten().enumerate() {
+        require_outpoint(Some(outpoint), &format!("options.noSendChange[{i}]"))?;
+    }
+    require_flags(&args)?;
+    read("createAction", args)
+}
+
+/// Reads the arguments of a `listOutputs` request, `params[1]`, as a server
+/// over a store of this crate must: in the shape the reference's client sends.
+///
+/// The shape an earlier client of this crate sends (`include`) is refused with
+/// [`Error::ValidationError`] naming the field. Reading the reference's request
+/// as a [`ListOutputsArgs`] directly drops its two flags, and the answer then
+/// lacks the scripts or the transactions asked for. A store of this crate
+/// trims nothing by `knownTxids`: it answers every transaction whole.
+pub fn read_list_outputs_args(mut args: Value) -> Result<ListOutputsArgs> {
+    if args.get("include").is_some() {
+        return Err(refused(
+            "include",
+            "left out: includeLockingScripts and includeTransactions say it; a client before 0.14.0 sends it and must be upgraded",
+        ));
+    }
+    require(
+        &args,
+        "",
+        &[
+            field("includeLockingScripts", BOOLEAN),
+            field("includeTransactions", BOOLEAN),
+            field("knownTxids", ARRAY),
+            field("tags", ARRAY),
+            field("tagQueryMode", TEXT),
+            field("includeCustomInstructions", BOOLEAN),
+            field("includeTags", BOOLEAN),
+            field("includeLabels", BOOLEAN),
+            field("limit", INTEGER),
+            field("offset", INTEGER),
+            field("seekPermission", BOOLEAN),
+        ],
+    )?;
+    let asks = |flag: &str| args[flag] == true;
+    let include = match (asks("includeLockingScripts"), asks("includeTransactions")) {
+        (false, false) => None,
+        (true, false) => Some(OutputInclude::LockingScripts),
+        (false, true) => Some(OutputInclude::EntireTransactions),
+        (true, true) => {
+            return Err(refused(
+                "includeTransactions",
+                "false beside includeLockingScripts",
+            ))
+        }
+    };
+    if let Some(include) = include {
+        args["include"] = include.as_str().into();
+    }
+    read("listOutputs", args)
 }

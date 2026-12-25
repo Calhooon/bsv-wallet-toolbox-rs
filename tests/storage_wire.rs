@@ -363,6 +363,14 @@ wire!(list_outputs, "listOutputs", |c: StorageClient<
     )
     .await
 });
+wire!(
+    list_outputs_defaults,
+    "listOutputs_defaults",
+    |c: StorageClient<ProtoWallet>| async move {
+        let args = json!({"basket": "basket", "include": "locking scripts"});
+        c.list_outputs(&auth(), sample(args)).await
+    }
+);
 wire!(list_certificates, "listCertificates", |c: StorageClient<
     ProtoWallet,
 >| async move {
@@ -389,6 +397,21 @@ wire!(create_action, "createAction", |c: StorageClient<
 >| async move {
     c.create_action(&auth(), create_args()).await
 });
+wire!(
+    create_action_defaults,
+    "createAction_defaults",
+    |c: StorageClient<ProtoWallet>| async move {
+        let mut args = create_args();
+        args.input_beef = None;
+        args.inputs.as_mut().unwrap()[0].unlocking_script_length = None;
+        args.inputs.as_mut().unwrap()[0].sequence_number = None;
+        let output = &mut args.outputs.as_mut().unwrap()[0];
+        (output.basket, output.custom_instructions, output.tags) = (None, None, None);
+        (args.lock_time, args.version) = (None, None);
+        (args.labels, args.options) = (None, None);
+        c.create_action(&auth(), args).await
+    }
+);
 wire!(process_action, "processAction", |c: StorageClient<
     ProtoWallet,
 >| async move {

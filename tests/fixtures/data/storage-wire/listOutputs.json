@@ -10,10 +10,12 @@
     },
     {
       "basket": "basket",
-      "include": "entire transactions",
       "includeCustomInstructions": true,
       "includeLabels": true,
+      "includeLockingScripts": false,
       "includeTags": true,
+      "includeTransactions": true,
+      "knownTxids": [],
       "limit": 3,
       "offset": -2,
       "seekPermission": false,

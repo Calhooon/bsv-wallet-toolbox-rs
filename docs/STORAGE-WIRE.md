@@ -4,10 +4,15 @@ This audits every literal `rpc_call` in `src/storage/client/storage_client.rs`
 against `ts-stack@edf6e03dad39bd7bc4fc6e73e64de3a2b6f805c9`. There are 41 call
 sites and 40 distinct method names. `insertCertificateAuth` has two callers.
 The request witnesses are `tests/fixtures/data/storage-wire/<method>.json`,
-plus `insertCertificateAuth_with_fields.json`, read by `tests/storage_wire.rs`.
+plus `insertCertificateAuth_with_fields.json`, and `createAction_defaults.json` and
+`listOutputs_defaults.json` (calls that leave the options out), read by `tests/storage_wire.rs`.
 They exercise the real client against loopback mockito without authentication,
 signing, payment, broadcasting, or explorer calls. A null mock response is only
 a terminator for request capture; it makes no claim about result compatibility.
+
+The rows marked `differs and fixed (#318)` were read again at
+`ts-stack@7adb874651059388195df550611fa05f13d1a674` (2026-12-19), and their `V`
+lines are of that commit; every other line number is of the older pin above.
 
 The table was drawn at the beta.1 dependency (`bsv-rs =0.9.0-beta.1`). Fields
 owned by bsv-rs are not rewritten here. Its #105 / PR #271 reached this wire at
@@ -45,7 +50,7 @@ share its verdict. Counts count these auditable field groups once, not once per
 reuse. Method-only differences are counted as one group per method.
 
 Counts for the two field tables plus the 17 toolbox-only method rows: same 42;
-differs and fixed 16; moves with bsv-rs #105 6; owner's word 10;
+differs and fixed 20; differs 2; moves with bsv-rs #105 6; owner's word 6;
 reference-only 13; toolbox-only 20. The 16 reference-only allowlist names below
 are a separate capability inventory, not additional field groups.
 
@@ -54,6 +59,39 @@ The reference also negotiates optional binary JSON: C `:888-890`,
 encodes binary as A. Opted-in binary JSON uses `{$bsvBinary:"base64",data:B}`.
 The toolbox does not request that protocol. Plain A remains accepted, so this
 is a reference-only capability, not a reason to convert the toolbox to base64.
+
+## A server over a store of this crate
+
+This crate has no server; a host writes one over `StorageSqlx`. It reads
+`params[1]` of `createAction` with `storage::client::read_create_action_args` and of
+`listOutputs` with `read_list_outputs_args` (feature `remote`). Each takes the reference's shape and refuses the one an
+earlier client of this crate sends, naming the field. Reading the request as
+bsv-rs's own type does not refuse the older shape and drops the two `listOutputs`
+flags unread. `tests/storage_wire_coin_tests.rs` is such a server over a real store.
+
+A `createAction` flag that contradicts the arguments is refused by its name, and
+none is handed to the store, which acts on the arguments alone: `isNoSend` is
+`options.noSend`; `isDelayed` is `options.acceptDelayedBroadcast`; `isSendWith` is
+that `options.sendWith` has items; `isRemixChange` is no inputs, no outputs and no
+`sendWith`; `isNewTx` is inputs, outputs or a remix; `isSignAction` is a new
+transaction whose `signAndProcess` is false or that has inputs with an unlocking
+script beside inputs without. Where a new transaction signs at once and no input
+of it carries a script, `isSignAction` is read as either value: a client may send
+the lengths alone of scripts it holds.
+
+## An answer that lacks what was asked
+
+`StorageClient::list_outputs` returns `Error::StorageError` and no list where it
+asked for locking scripts and an output of the answer has none, absent or null, or
+where it asked for transactions and an answer with outputs has no `BEEF`: `the store
+did not answer the locking script asked for of output <outpoint>: it may read an
+older storage wire and need an upgrade`. These are whole answers: one without
+outputs (no such basket, no such tag, a balance or another sum), and a
+locking script of no bytes.
+A store of this crate answers a locking script whole, whatever its length: one
+longer than its `max_output_script` (10,000 bytes by default) is not kept in the
+output's row and is read back from the transaction's bytes. Where those bytes do
+not give it, the answer is the store's own error, which names the output.
 
 ## Method inventory
 
@@ -77,7 +115,7 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `listCertificates` | `[Auth,ListCertificates]` | same fields C714-717 | V1166-1180 | bsv-rs `ListCertificatesResult`; L3, D6 |
 | `abortAction` | `[Auth,{reference:B}]` | same C622-623 | same | `{aborted:F}`; same |
 | `createAction` | `[Auth,Create]` | `[Auth,ValidCreateActionArgs]` C478-508 | I190, V714-733 | `CreateResult`; C1-C6, D1-D4, R1 |
-| `processAction` | `[Auth,Process]` | same C521-522 | I352-362 | `ProcessResult`; same |
+| `processAction` | `[Auth,Process]` | same C521-522 | I352-362 | `ProcessResult`; same names; `isDelayed` differs where `acceptDelayedBroadcast` is left out (the row of that name) |
 | `internalizeAction` | `[Auth,Internalize]` | same names C467-468 | W601-607, I364-377 | `InternalizeResult`; D5 |
 | `markInternalizedTxFailed` | `[txid:H]` | absent | absent | null; toolbox-only; method-not-found ignored |
 | `insertCertificateAuth` | `[Auth,Certificate]`; second caller adds `fields:CertificateField[]`, removes `certificateFieldId` | `[Auth,CertificateX]` C678-680 | I217, T/Certificate | `N`; E1-E3 and reference-only deletion field |
@@ -116,7 +154,8 @@ are reference-only capabilities, not calls missing a toolbox witness.
 ## Shared arguments and results, field by field
 
 Status `differs and fixed` marks a toolbox-owned wire correction committed
-with its changed witness. `moves with bsv-rs #105` was left at beta.1; the rows
+with its changed witness. `differs` is a difference this crate keeps for now,
+beside the issue that tracks it. `moves with bsv-rs #105` was left at beta.1; the rows
 marked `moved with bsv-rs #105 at beta.2` carry the reference's form since the pin.
 `owner's word` requires information or a shape the current public type does not
 hold, or a validation/encoding decision beyond renaming this storage wire.
@@ -135,16 +174,18 @@ hold, or a validation/encoding decision beyond renaming this storage wire.
 | C2 | `description:S,lockTime:N?,version:N?,labels:S[]?` | same names, validated values populated V714-725 | same | same |
 | C3 | `isNewTx:F,isNoSend:F,isDelayed:F,isSendWith:F,isRemixChange:F,isSignAction:F,includeAllSourceTransactions:F` | same names V699-733 | same | same |
 | C4 | `inputs[].inputDescription:S,unlockingScript:H?,unlockingScriptLength:N?,sequenceNumber:N?` | same names V569-576 | same | same |
-| C4 outpoint | `inputs[].outpoint:S (H.N)` | `{txid:H,vout:N}` V570,606 | validated OutPoint object | owner's word; bsv-rs public Outpoint encoding is not changed |
+| C4 outpoint | `inputs[].outpoint:{txid:H,vout:N}` | same V583,621 | validated OutPoint object | differs and fixed (#318); was `S (H.N)`, bsv-rs's public form, which is not changed |
 | C5 | `outputs[].lockingScript:H,satoshis:N,outputDescription:S,basket:S?,customInstructions:S?,tags:S[]?` | same names V615-622 | same | same |
 | C6 | `options.signAndProcess:F?,acceptDelayedBroadcast:F?,trustSelf:"known"?,noSend:F?,randomizeOutputs:F?` | same names V658-688 | same | same |
 | D1 | `options.knownTxids:A[]?` | `H[]` V662-664 | H[] | moved with bsv-rs #105 at beta.2 |
 | D2 | `options.sendWith:A[]?` | `H[]` V670 | H[] | moved with bsv-rs #105 at beta.2 |
 | D3 | `options.returnTxidOnly:F?` | `returnTXIDOnly:F` V665 | same | moved with bsv-rs #105 at beta.2 |
-| D4 | `options.noSendChange:S[]? (H.N)` | `{txid:H,vout:N}[]` V667-669 | validated OutPoint objects | owner's word; distinct from #105's public BRC form |
-| C missing defaults | optional arrays, options and numbers may be absent; own derived defaults | fully validated V751-806, default delayed true, flags derived from validated inputs | uses validated values | owner's word; validation/default behavior is not a wire rename |
+| D4 | `options.noSendChange:{txid:H,vout:N}[]` | same V682-684,702 | validated OutPoint objects | differs and fixed (#318); was `S[] (H.N)`, #105's public BRC form, which is not changed |
+| C missing defaults | every array, option and number, defaults filled: `inputs,outputs,labels,tags,knownTxids,noSendChange,sendWith` `[]`, `lockTime` 0, `version` 1, `sequenceNumber` 0xffffffff, `unlockingScriptLength` the script's, `signAndProcess,randomizeOutputs` true, `returnTXIDOnly,noSend` false, `acceptDelayedBroadcast` false (the row `acceptDelayedBroadcast left out`); flags derived from the filled arguments | same V602-829 but `acceptDelayedBroadcast` | uses validated values | differs and fixed (#318), `acceptDelayedBroadcast` apart; an absent option was left out, `isNewTx` false for a remix of change, and `isSignAction` was `signAndProcess` |
+| C names | labels, baskets and tags in the caller's spelling | trimmed and lowercased V409-419 | as sent | differs; #995; the list, internalize and relinquish calls send the caller's spelling too, so one call alone cannot move, and rows already stored keep theirs |
 | Create extra | absent | `isTestWerrReviewActions:F,randomVals:N[]?,logger:O?` V710,728,565 | optional behavior/test hooks | reference-only |
-| Process | `isNewTx:F,isSendWith:F,isNoSend:F,isDelayed:F,reference:B?,txid:H?,rawTx:A?,sendWith:H[]` | same I352-361 | same | same |
+| Process | `isNewTx:F,isSendWith:F,isNoSend:F,isDelayed:F,reference:B?,txid:H?,rawTx:A?,sendWith:H[]` | same names I352-361 | same | same names; `isDelayed` differs where `acceptDelayedBroadcast` is left out, the next row |
+| `acceptDelayedBroadcast` left out | every call of the action says false, as a wallet of this crate posts at once: `createAction` carries `options.acceptDelayedBroadcast:false` and `isDelayed:false`; `processAction` carries `isDelayed:false`, for a new action signed at once, one signed through `signAction`, and a `sendWith` alone (which sends no `createAction`). Given by the caller, every call carries what the caller gave | another `acceptDelayedBroadcast` and `isDelayed`, V `validationHelpers.ts`, WT `signer/methods/createAction.ts` | as sent | differs; #318; when a wallet of this crate posts is not changed; `tests/send_with_alone_tests.rs` |
 | Process extra | absent | `logger:O?` I361 | remote logging object | reference-only |
 | ProcessResult | `sendWithResults:{txid:H,status:S}[]?,notDelayedResults:{txid:H,status:S,competingTxs:H[]?,competingBeef:A?}[]?,log:S?` | same I384-406 | same; statuses `success,doubleSpend,serviceError,invalidTx` | same |
 | Process logger | `log:S?` | configured remote logger may return `{logs:O[]}` StorageClient.ts25-72 | S1110-1119 can replace log with object | owner's word; String slot cannot preserve structured logs |
@@ -153,7 +194,7 @@ hold, or a validation/encoding decision beyond renaming this storage wire.
 | InternalizeResult | `accepted:F,isMerge:F,txid:H,satoshis:N,sendWithResults:[]?,notDelayedResults:[]?` | same I364-377 | same | same |
 | L1 | `labels:S[],labelQueryMode:S?,includeLabels:F?,includeInputs:F?,includeInputSourceLockingScripts:F?,includeInputUnlockingScripts:F?,includeOutputs:F?,includeOutputLockingScripts:F?,limit:N?,offset:N?,seekPermission:F?` | same names, defaults populated V1656-1670 | same | same |
 | L2 common | `basket:S,tags:S[]?,tagQueryMode:S?,includeCustomInstructions:F?,includeTags:F?,includeLabels:F?,limit:N?,offset:N?,seekPermission:F?` | same names V1589-1603 | same | same |
-| L2 include | `include:S?` | `includeLockingScripts:F,includeTransactions:F,knownTxids:H[]` V1640-1650 | those validated flags | owner's word; bsv-rs public args are not validated storage args |
+| L2 include | `includeLockingScripts:F,includeTransactions:F,knownTxids:H[]` (always `[]`), and every L2 common field with its default: `tags` `[]`, `tagQueryMode` `any`, `limit` 10, `offset` 0, `seekPermission` true, the rest false | same V1652-1669 | those validated flags | differs and fixed (#318); was `include:S?`; an answer that lacks what was asked is an error (above) |
 | L3 | `certifiers:H[],types:B[],limit:N?,offset:N?,privileged:F?,privilegedReason:S?` | same names V1166-1180 | same | same |
 | L3 partial | absent | `partial:{type:B?,serialNumber:B?,certifier:H?,subject:H?,revocationOutpoint:S?,signature:H?}?` V1167-1174 | same | reference-only |
 | D6 | `relinquishCertificate.certificateType:B`; `listCertificates.certificates[].certificate:O` with `certificateType:B` | `type:B`; flat certificate entries | W936-940, W905-908 | moved with bsv-rs #105 at beta.2 |
@@ -301,13 +342,11 @@ embedded SDK types remain material interoperability limits. No public type,
 schema, pin, SQL implementation, or local storage fixture is changed.
 
 The captain should file separate findings for the owner groups: validated
-storage args and default semantics (including parsed outpoints and listOutputs
-flags); proof-update request/result shape; sync deletion/proof/expiry metadata;
+storage names (the spelling of labels, baskets and tags); proof-update request/result shape; sync deletion/proof/expiry metadata;
 structured sync errors and logs; lifecycle and unsupported remote methods.
 The CLI uses a toolbox wallet against toolbox storage, so these wire renames
 are invisible unless it points at a reference server. Tell the bsv-rs captain
-that D1-D3, D5-D6 and D8 move with #105; D4 and the storage outpoint row remain a
-separate validated-storage question. Re-run and review the witnesses when
+that D1-D3, D5-D6 and D8 move with #105. Re-run and review the witnesses when
 the dependency pin changes; do not auto-bless a mismatch.
 
 T1: work is limited to a request/result's fields, without a chain query.

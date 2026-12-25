@@ -23,8 +23,15 @@ change brought by a bsv-rs pin. Local storage fixtures are a separate format.
 
 `wire.rs` adapts toolbox-owned entity and filter names only at the RPC boundary
 and accepts reference result aliases. `ValidCreateActionArgs` explicitly sends
-`inputBEEF`. Embedded bsv-rs types retain their own serialization; the audit
-marks their #105 changes and the remaining decisions that need the owner.
+`inputBEEF`. Embedded bsv-rs types retain their own serialization, but for what
+`wire.rs` rewrites (#318); the audit marks their #105 changes and the remaining
+decisions that need the owner.
+
+`wire.rs` also holds the server's side: a host over a store of this crate reads
+`createAction` with `read_create_action_args` and `listOutputs` with
+`read_list_outputs_args`, which take the reference's shape alone and refuse an
+earlier client's, or a flag that contradicts the arguments, by the field's name.
+`list_outputs` fails with `StorageError` where the answer lacks what `include` asked for.
 
 ## Files
 
@@ -34,8 +41,8 @@ marks their #105 changes and the remaining decisions that need the owner.
 | `auth.rs` | 969 | BRC-31 authentication: nonce creation, request signing, response verification |
 | `json_rpc.rs` | 520 | JSON-RPC 2.0 protocol types (`JsonRpcRequest`, `JsonRpcResponse`, `JsonRpcError`) and the server's WalletError reader (#436) |
 | `storage_client.rs` | 2713 | `StorageClient` implementation of `WalletStorageProvider` + `MonitorStorage` |
-| `wire.rs` | 205 | Request field names and reference result aliases |
-| `wire_tests.rs` | 361 | Reference responses and outgoing-name regressions |
+| `wire.rs` | 511 | Request shapes, reference result aliases, and a server's reading of a request |
+| `wire_tests.rs` | 777 | Reference responses and outgoing-name regressions |
 | `brc104_bounds_tests.rs` | 161 | beta.3's BRC-104 response bounds through the authenticated client (#423) |
 | `volunteered_certificate_tests.rs` | 178 | A certificateResponse volunteered to the policyless client, refused in bsv-rs's words (#488) |
 | `refusal_class_tests.rs` | 352 | A server refusal per class through loopback mockito, and through a `Wallet` (#436) |
@@ -67,13 +74,18 @@ required by the storage server. This mirrors TypeScript's `ValidCreateActionArgs
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `is_new_tx` | `bool` | True when creating a new transaction (typically true for createAction) |
-| `is_no_send` | `bool` | True when `options.noSend` is true - creates tx but doesn't broadcast |
-| `is_delayed` | `bool` | True when `options.acceptDelayedBroadcast` is true |
-| `is_send_with` | `bool` | True when `options.sendWith` has items |
-| `is_remix_change` | `bool` | True for change-only remix transactions (no explicit inputs/outputs) |
-| `is_sign_action` | `bool` | True when `options.signAndProcess` is true |
+| `is_new_tx` | `bool` | Inputs or outputs are named, or `is_remix_change` |
+| `is_no_send` | `bool` | `options.noSend` (default false) |
+| `is_delayed` | `bool` | `options.acceptDelayedBroadcast` (default false, this crate's own) |
+| `is_send_with` | `bool` | `options.sendWith` has items |
+| `is_remix_change` | `bool` | No inputs, no outputs and no `sendWith` |
+| `is_sign_action` | `bool` | A new transaction a `signAction` completes: `signAndProcess` false, or an input with no unlocking script |
 | `include_all_source_transactions` | `bool` | True to include all ancestor transactions in BEEF |
+
+The conversion also fills every default the reference's `validateCreateActionArgs`
+fills, but one: an absent `acceptDelayedBroadcast` goes as false, with `isDelayed`
+false, since a wallet of this crate posts at once there and its `processAction`
+says the same. It differs from the reference (docs/STORAGE-WIRE.md).
 
 **Usage**: The `create_action` method automatically converts `CreateActionArgs` to `ValidCreateActionArgs`:
 

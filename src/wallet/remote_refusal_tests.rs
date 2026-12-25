@@ -13,7 +13,7 @@ use super::named_input_tests::{
 };
 use super::own_word_tests::past_the_memory_budget;
 use crate::services::mock::MockWalletServices;
-use crate::storage::client::StorageClient;
+use crate::storage::client::{read_create_action_args, read_list_outputs_args, StorageClient};
 use crate::storage::{
     AuthId, MonitorStorage, StorageProcessActionArgs, WalletStorageReader, WalletStorageSync,
     WalletStorageWriter,
@@ -121,10 +121,10 @@ impl Server {
                 let user = user.map(|(user, new)| json!({"user": user, "isNew": new}));
                 answered(user, form)
             }
-            "createAction" => answered(
-                store.create_action(&auth(), read(&params[1])).await,
-                Form::Reference,
-            ),
+            "createAction" => {
+                let args = read_create_action_args(params[1].clone()).unwrap();
+                answered(store.create_action(&auth(), args).await, Form::Reference)
+            }
             "processAction" => {
                 let args: StorageProcessActionArgs = read(&params[1]);
                 answered(store.process_action(&auth(), args).await, form)
@@ -133,7 +133,10 @@ impl Server {
                 store.abort_action(&auth(), read(&params[1])).await,
                 Form::Reference,
             ),
-            "listOutputs" => answered(store.list_outputs(&auth(), read(&params[1])).await, form),
+            "listOutputs" => {
+                let args = read_list_outputs_args(params[1].clone()).unwrap();
+                answered(store.list_outputs(&auth(), args).await, form)
+            }
             "listActions" => answered(store.list_actions(&auth(), read(&params[1])).await, form),
             "findOutputsAuth" => {
                 // The wire's `partial` holds the filter's fields.
