@@ -23,7 +23,7 @@
           "unlockingScriptLength": 1
         }
       ],
-      "isDelayed": true,
+      "isDelayed": false,
       "isNewTx": true,
       "isNoSend": false,
       "isRemixChange": false,
@@ -32,7 +32,7 @@
       "labels": [],
       "lockTime": 0,
       "options": {
-        "acceptDelayedBroadcast": true,
+        "acceptDelayedBroadcast": false,
         "knownTxids": [],
         "noSend": false,
         "noSendChange": [],

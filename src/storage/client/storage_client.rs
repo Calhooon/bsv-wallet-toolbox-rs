@@ -75,7 +75,8 @@ use super::json_rpc::{JsonRpcRequest, JsonRpcResponse, WalletError};
 /// The flags are derived from the arguments with their defaults filled:
 /// - `isNewTx`: inputs or outputs are named, or `isRemixChange`
 /// - `isNoSend`: `options.noSend` (default false)
-/// - `isDelayed`: `options.acceptDelayedBroadcast` (default true)
+/// - `isDelayed`: `options.acceptDelayedBroadcast` (default false: a wallet of this crate
+///   posts at once where the caller leaves it out, and `processAction` carries the same)
 /// - `isSendWith`: `options.sendWith` has items
 /// - `isRemixChange`: no inputs, no outputs and no `sendWith`
 /// - `isSignAction`: a new transaction that a `signAction` completes: `options.signAndProcess`
@@ -141,11 +142,16 @@ pub struct ValidCreateActionArgs {
 /// The reference's `validateCreateActionArgs`: every default filled, then the
 /// flags derived from the filled arguments. Names (labels, baskets, tags) keep
 /// the caller's spelling, and nothing is refused here.
+///
+/// One default is this crate's own: `acceptDelayedBroadcast` left out goes as
+/// false, with `isDelayed` false, since a wallet of this crate posts at once
+/// there and its `processAction` says so. It differs from the reference
+/// (`packages/sdk/src/wallet/validationHelpers.ts`); docs/STORAGE-WIRE.md.
 impl From<CreateActionArgs> for ValidCreateActionArgs {
     fn from(args: CreateActionArgs) -> Self {
         let given = args.options.unwrap_or_default();
         let sign_and_process = given.sign_and_process.unwrap_or(true);
-        let is_delayed = given.accept_delayed_broadcast.unwrap_or(true);
+        let is_delayed = given.accept_delayed_broadcast.unwrap_or(false);
         let is_no_send = given.no_send.unwrap_or(false);
         let send_with = given.send_with.unwrap_or_default();
 
@@ -2561,8 +2567,10 @@ mod tests {
         // With outputs but no inputs, should be new tx
         assert!(valid_args.is_new_tx);
         assert!(!valid_args.is_no_send);
-        // Default acceptDelayedBroadcast is true
-        assert!(valid_args.is_delayed);
+        // acceptDelayedBroadcast left out: this wallet posts at once
+        assert!(!valid_args.is_delayed);
+        let options = valid_args.options.as_ref().unwrap();
+        assert_eq!(options.accept_delayed_broadcast, Some(false));
         assert!(!valid_args.is_send_with);
         assert!(!valid_args.is_remix_change);
         // Default signAndProcess is true: no signAction follows
@@ -2606,7 +2614,7 @@ mod tests {
 
         assert!(valid_args.is_new_tx);
         assert!(valid_args.is_no_send);
-        assert!(valid_args.is_delayed);
+        assert!(!valid_args.is_delayed);
         assert!(!valid_args.is_send_with);
         assert!(valid_args.is_sign_action);
     }
@@ -2690,7 +2698,7 @@ mod tests {
 
         assert!(valid_args.is_new_tx);
         assert!(!valid_args.is_no_send);
-        assert!(valid_args.is_delayed);
+        assert!(!valid_args.is_delayed);
         assert!(valid_args.is_send_with);
     }
 
@@ -2745,7 +2753,7 @@ mod tests {
         // Verify the JSON contains the internal flags
         assert!(json.contains("\"isNewTx\":true"));
         assert!(json.contains("\"isNoSend\":false"));
-        assert!(json.contains("\"isDelayed\":true"));
+        assert!(json.contains("\"isDelayed\":false"));
         assert!(json.contains("\"isSendWith\":false"));
         assert!(json.contains("\"isRemixChange\":false"));
         assert!(json.contains("\"isSignAction\":false"));

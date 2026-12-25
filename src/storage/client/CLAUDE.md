@@ -76,15 +76,16 @@ required by the storage server. This mirrors TypeScript's `ValidCreateActionArgs
 |-------|------|-------------|
 | `is_new_tx` | `bool` | Inputs or outputs are named, or `is_remix_change` |
 | `is_no_send` | `bool` | `options.noSend` (default false) |
-| `is_delayed` | `bool` | `options.acceptDelayedBroadcast` (default true) |
+| `is_delayed` | `bool` | `options.acceptDelayedBroadcast` (default false, this crate's own) |
 | `is_send_with` | `bool` | `options.sendWith` has items |
 | `is_remix_change` | `bool` | No inputs, no outputs and no `sendWith` |
 | `is_sign_action` | `bool` | A new transaction a `signAction` completes: `signAndProcess` false, or an input with no unlocking script |
 | `include_all_source_transactions` | `bool` | True to include all ancestor transactions in BEEF |
 
 The conversion also fills every default the reference's `validateCreateActionArgs`
-fills. A wallet of this crate still reads an absent `acceptDelayedBroadcast` as
-false: its post follows `processAction`'s `isDelayed`, which it sends itself.
+fills, but one: an absent `acceptDelayedBroadcast` goes as false, with `isDelayed`
+false, since a wallet of this crate posts at once there and its `processAction`
+says the same. It differs from the reference (docs/STORAGE-WIRE.md).
 
 **Usage**: The `create_action` method automatically converts `CreateActionArgs` to `ValidCreateActionArgs`:
 

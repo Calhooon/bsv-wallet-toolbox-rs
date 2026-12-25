@@ -684,7 +684,7 @@ async fn delayed_on_the_wire(args: CreateActionArgs, txid: bsv_rs::Txid) -> serd
 
 /// Call 2 over the wire, and the same call with `acceptDelayedBroadcast` true
 /// and left out. Left out it goes as `isDelayed: false`, which differs from the
-/// reference (docs/STORAGE-WIRE.md, `Process sendWith alone`).
+/// reference (docs/STORAGE-WIRE.md, `acceptDelayedBroadcast left out`).
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
@@ -694,6 +694,169 @@ async fn a_send_with_alone_through_a_storage_client_is_one_process_action() {
         args.options.as_mut().unwrap().accept_delayed_broadcast = asked;
         let delayed = delayed_on_the_wire(args, txid).await;
         assert_eq!(delayed, serde_json::json!(sent), "asked {asked:?}");
+    }
+}
+
+/// One new action paying one output, `acceptDelayedBroadcast` as `asked`,
+/// signed at once or through `signAction`: its txid.
+#[cfg(feature = "remote")]
+async fn new_action<S>(wallet: &W<S>, asked: Option<bool>, through_sign: bool) -> bsv_rs::Txid
+where
+    S: WalletStorageProvider + Send + Sync + 'static,
+{
+    use base64::Engine;
+    let options = CreateActionOptions {
+        accept_delayed_broadcast: asked,
+        sign_and_process: through_sign.then_some(false),
+        randomize_outputs: Some(false),
+        ..Default::default()
+    };
+    let args = action(Some(vec![payment_output()]), options);
+    let made = wallet.create_action(args, Some(ORIGIN)).await.unwrap();
+    let Some(signable) = made.signable_transaction else {
+        return made.txid.expect("signed at once");
+    };
+    let args = SignActionArgs {
+        spends: std::collections::HashMap::new(),
+        reference: base64::engine::general_purpose::STANDARD.encode(signable.reference),
+        options: None,
+    };
+    let signed = wallet.sign_action(args, Some(ORIGIN)).await.unwrap();
+    signed.txid.expect("signed through signAction")
+}
+
+/// A storage server over `store`, as a host of this crate serves it; `seen`
+/// takes the arguments of each `createAction` and `processAction`.
+#[cfg(feature = "remote")]
+async fn served(
+    store: StorageSqlx,
+    seen: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+) -> mockito::ServerGuard {
+    use bsv_wallet_toolbox_rs::storage::client::read_create_action_args;
+    use bsv_wallet_toolbox_rs::BroadcastOutcome;
+    use serde_json::{json, Value};
+
+    async fn answer(store: StorageSqlx, body: Value) -> Result<Value, (i64, String)> {
+        let failed = |e: Error| (-32000, e.to_string());
+        let read = |at: usize| body["params"][at].clone();
+        let auth = || serde_json::from_value(read(0)).unwrap();
+        Ok(match body["method"].as_str().unwrap() {
+            "findOrInsertUser" => {
+                let key = read(0);
+                let found = store.find_or_insert_user(key.as_str().unwrap()).await;
+                let (user, is_new) = found.map_err(failed)?;
+                json!({"user": user, "isNew": is_new})
+            }
+            "createAction" => {
+                let args = read_create_action_args(read(1)).map_err(failed)?;
+                let made = store.create_action(&auth(), args).await.map_err(failed)?;
+                serde_json::to_value(made).unwrap()
+            }
+            "processAction" => {
+                let args = serde_json::from_value(read(1)).unwrap();
+                let done = store.process_action(&auth(), args).await;
+                serde_json::to_value(done.map_err(failed)?).unwrap()
+            }
+            "updateTransactionStatusAfterBroadcast" => {
+                assert_eq!(read(1), json!(true), "the mock broadcaster takes the post");
+                let (txid, taken) = (read(0), BroadcastOutcome::Success);
+                let txid = txid.as_str().unwrap();
+                let written = store.update_transaction_status_after_broadcast(txid, &taken);
+                written.await.map_err(failed)?;
+                Value::Null
+            }
+            other => return Err((-32601, format!("Method not found: {other}"))),
+        })
+    }
+
+    let runtime = tokio::runtime::Handle::current();
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("POST", "/")
+        .with_body_from_request(move |request| {
+            let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            let method = body["method"].as_str().unwrap().to_string();
+            if method == "createAction" || method == "processAction" {
+                seen.lock()
+                    .unwrap()
+                    .push((method, body["params"][1].clone()));
+            }
+            // On the test's runtime: an in-memory store's connection ends
+            // with the runtime that opened it.
+            let (store, runtime, id) = (store.clone(), runtime.clone(), body["id"].clone());
+            let call = std::thread::spawn(move || runtime.block_on(answer(store, body)));
+            let mut body = json!({"jsonrpc": "2.0", "id": id});
+            match call.join().unwrap() {
+                Ok(result) => body["result"] = result,
+                Err((code, message)) => body["error"] = json!({"code": code, "message": message}),
+            }
+            serde_json::to_vec(&body).unwrap()
+        })
+        .expect_at_least(0)
+        .create_async()
+        .await;
+    server
+}
+
+/// One new action through a `StorageClient`, of a server over a real store:
+/// its `createAction` and its `processAction` carry one `isDelayed`, and
+/// `createAction`'s option says the same. With `acceptDelayedBroadcast` left
+/// out both say false, as this wallet posts at once, which differs from the
+/// reference (docs/STORAGE-WIRE.md, `acceptDelayedBroadcast left out`). The
+/// store's rows and the posts are those of the same action made locally.
+#[cfg(feature = "remote")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_action_through_a_storage_client_says_one_thing_about_a_delayed_broadcast() {
+    use bsv_wallet_toolbox_rs::StorageClient;
+    use serde_json::json;
+
+    for through_sign in [false, true] {
+        for (asked, sent) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let case = format!("asked {asked:?}, through signAction {through_sign}");
+            let local = payer(1).await;
+            let own = new_action(&local, asked, through_sign).await;
+
+            let (remote, root) = (store().await, PrivateKey::random());
+            let identity = root.public_key().to_hex();
+            let (user, _) = remote.find_or_insert_user(&identity).await.unwrap();
+            seed::seed_coins(&remote, &root, user.user_id, 1, 100_000).await;
+            let seen: Arc<Mutex<Vec<_>>> = Arc::default();
+            let server = served(remote.clone(), Arc::clone(&seen)).await;
+            let client = StorageClient::new_unauthenticated(
+                ProtoWallet::new(Some(root.clone())),
+                server.url(),
+            );
+            let wallet = Wallet::new(Some(root), client, accepting()).await.unwrap();
+            let txid = new_action(&wallet, asked, through_sign).await;
+
+            let sent_calls = seen.lock().unwrap().clone();
+            let [(create, created), (process, processed)] = &sent_calls[..] else {
+                panic!("one createAction and one processAction, {case}: {sent_calls:?}");
+            };
+            assert_eq!(
+                (create.as_str(), process.as_str()),
+                ("createAction", "processAction")
+            );
+            assert_eq!(
+                created["options"]["acceptDelayedBroadcast"],
+                json!(sent),
+                "{case}"
+            );
+            assert_eq!(created["isDelayed"], json!(sent), "createAction, {case}");
+            assert_eq!(processed["isDelayed"], json!(sent), "processAction, {case}");
+            assert_eq!(processed["isNewTx"], json!(true), "{case}");
+
+            let rows = words(&remote, &txid).await;
+            let (word_tx, word_req) = if sent {
+                ("sending", "unsent")
+            } else {
+                ("unproven", "unmined")
+            };
+            assert_eq!(rows, word(word_tx, word_req), "{case}");
+            assert_eq!(rows, words(local.storage(), &own).await, "{case}");
+            assert_eq!(posts(&wallet).len(), usize::from(!sent), "{case}");
+            assert_eq!(posts(&wallet).len(), posts(&local).len(), "{case}");
+        }
     }
 }
 
