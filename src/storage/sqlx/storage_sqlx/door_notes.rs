@@ -14,8 +14,8 @@
 //! `sending`, `unprocessed`) is left `unsent`; any other word stays.
 
 use super::offers::{waiting_after_post, whose_on, Met};
-use super::send_waiting::history_object;
-use super::{commit, Result, StorageSqlx, REQ_HISTORY_NOTES_KEPT};
+use super::send_waiting::{history_object, keep_newest_notes};
+use super::{commit, Result, StorageSqlx};
 
 /// The `what` of the door's note.
 pub(crate) const DOOR_POST_NOTE: &str = "doorPost";
@@ -49,8 +49,7 @@ fn replace_door_notes(history: &str, notes: Vec<serde_json::Value>) -> String {
     let replaced: Vec<String> = notes.iter().filter_map(instance_of).collect();
     kept.retain(|n| instance_of(n).is_none_or(|i| !replaced.contains(&i)));
     kept.extend(notes);
-    let excess = kept.len().saturating_sub(REQ_HISTORY_NOTES_KEPT);
-    kept.drain(..excess);
+    keep_newest_notes(&mut kept);
     object.insert("notes".to_string(), serde_json::Value::Array(kept));
     serde_json::Value::Object(object).to_string()
 }

@@ -10,6 +10,7 @@ use crate::services::broadcast_memory::{
 };
 
 use super::super::competitor_proof::TakeRows;
+use super::super::one_wallet::COPIED_OUT_NOTE;
 use super::super::recovery_records::{carried_whole, record_posted_on};
 use super::offers::{waiting_after_post, whose_on, Met, WaitingAct};
 
@@ -56,8 +57,21 @@ pub(in crate::storage::sqlx) fn history_object(
     }
 }
 
-/// `history` (a request's `{"notes": [...]}`) with `note` appended and only
-/// the newest [`REQ_HISTORY_NOTES_KEPT`] notes kept.
+/// Leaves the newest [`REQ_HISTORY_NOTES_KEPT`] of `notes`. The one that says
+/// the request came out of a store of several stays however old it is: rules
+/// read it, and it is written once (`one_wallet::COPIED_OUT_NOTE`).
+pub(in crate::storage::sqlx) fn keep_newest_notes(notes: &mut Vec<serde_json::Value>) {
+    let mut excess = notes.len().saturating_sub(REQ_HISTORY_NOTES_KEPT);
+    notes.retain(|note| {
+        let stays = excess == 0
+            || note.get("what").and_then(serde_json::Value::as_str) == Some(COPIED_OUT_NOTE);
+        excess -= usize::from(!stays);
+        stays
+    });
+}
+
+/// `history` (a request's `{"notes": [...]}`) with `note` appended, within
+/// its bound ([`keep_newest_notes`]).
 pub(in crate::storage::sqlx) fn append_req_history_note(
     history: &str,
     note: serde_json::Value,
@@ -68,8 +82,7 @@ pub(in crate::storage::sqlx) fn append_req_history_note(
         _ => Vec::new(),
     };
     notes.push(note);
-    let excess = notes.len().saturating_sub(REQ_HISTORY_NOTES_KEPT);
-    notes.drain(..excess);
+    keep_newest_notes(&mut notes);
     object.insert("notes".to_string(), serde_json::Value::Array(notes));
     serde_json::Value::Object(object).to_string()
 }

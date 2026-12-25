@@ -438,6 +438,19 @@ async fn a_payment_taken_out_is_not_given_up_before_a_broadcaster_answers() {
     assert!(retire.unwrap_err().to_string().contains("copied out"));
     assert_eq!(word(&own, &paid).await, "sending");
 
+    // Nor for the notes written since, more than a history keeps: each post
+    // was met with silence.
+    for _ in 0..40 {
+        MonitorStorage::note_lost_proof_refusal(&own, &paid, "no answer")
+            .await
+            .unwrap();
+    }
+    let refused = try_abort(&w, &paid).await.unwrap_err();
+    assert!(
+        refused.contains("copied out of a store of several"),
+        "{refused}"
+    );
+
     // A broadcaster answers the copy's own post and does not take it.
     let answered =
         "UPDATE proven_tx_reqs SET history = json_set(history, '$.offers.posts', 1) WHERE txid = ?";

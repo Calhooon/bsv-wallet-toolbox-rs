@@ -166,6 +166,8 @@ fn refused_reader(options: SqliteConnectOptions, refusal: &Error) -> Pool<Sqlite
 /// - change that a recovery may have left closed is asked of
 ///   (`return_change_left_closed`).
 ///
+/// It stays however many notes come after it (`keep_newest_notes`).
+///
 /// The others start as for a new payment: the schedule of offers and re-asks
 /// counts from nothing, so a hold ends later and never sooner; a competitor
 /// is queued again when a broadcaster names it; a take reads the coins an
@@ -307,6 +309,26 @@ mod tests {
 
     fn txid(byte: u8) -> Txid {
         Txid::from_wire_bytes([byte; 32])
+    }
+
+    /// A history's bound takes the oldest notes, and never the one that says
+    /// where the request came from.
+    #[test]
+    fn the_note_of_a_request_taken_out_is_not_aged_out() {
+        use crate::storage::sqlx::storage_sqlx::keep_newest_notes;
+        let numbers = |notes: &[serde_json::Value]| -> Vec<i64> {
+            notes.iter().filter_map(|note| note["n"].as_i64()).collect()
+        };
+        let others = (0..40).map(|n| json!({ "what": "sendWaitingHint", "n": n }));
+        let mut notes = Vec::from_iter(others);
+        let mut copied = vec![json!({ "what": COPIED_OUT_NOTE })];
+        copied.extend(notes.clone());
+        keep_newest_notes(&mut notes);
+        assert_eq!(numbers(&notes), Vec::from_iter(8..40));
+        keep_newest_notes(&mut copied);
+        assert_eq!(copied.len(), 32);
+        assert_eq!(copied[0]["what"], COPIED_OUT_NOTE);
+        assert_eq!(numbers(&copied), Vec::from_iter(9..40));
     }
 
     /// Of a path that proves three transactions of a block of eight, one's own
