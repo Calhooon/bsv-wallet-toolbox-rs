@@ -562,7 +562,7 @@ async fn tracker_accepting_word(conn: &mut SqliteConnection, txid: &str) -> Resu
 }
 
 /// Read structured post results, never words quoted in a refusal's text.
-fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> bool {
+pub(super) fn history_has_acceptance(value: &serde_json::Value, txid: &str) -> bool {
     match value {
         serde_json::Value::Array(values) => values.iter().any(|v| history_has_acceptance(v, txid)),
         serde_json::Value::Object(fields) => {

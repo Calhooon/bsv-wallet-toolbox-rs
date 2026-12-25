@@ -9,10 +9,13 @@ use crate::services::broadcast_memory::{
     BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
 };
 
+use super::super::abort_action::history_has_acceptance;
+use super::super::abort_recovery::records_a_post;
 use super::super::competitor_proof::TakeRows;
 use super::super::one_wallet::COPIED_OUT_NOTE;
 use super::super::recovery_records::{carried_whole, record_posted_on};
 use super::offers::{waiting_after_post, whose_on, Met, WaitingAct};
+use super::proof_requests::NOTE_PATH_PROVES_NOTHING;
 
 /// How many notes a request's history keeps, the newest.
 pub(in crate::storage::sqlx) const REQ_HISTORY_NOTES_KEPT: usize = 32;
@@ -57,23 +60,46 @@ pub(in crate::storage::sqlx) fn history_object(
     }
 }
 
-/// Leaves the newest [`REQ_HISTORY_NOTES_KEPT`] of `notes`. The one that says
-/// the request came out of a store of several stays however old it is: rules
-/// read it, and it is written once (`one_wallet::COPIED_OUT_NOTE`).
-pub(in crate::storage::sqlx) fn keep_newest_notes(notes: &mut Vec<serde_json::Value>) {
+/// EACH KIND OF NOTE A RULE READS, asked of one note of the request of a txid.
+/// A rule that comes to read another names it here, and in the list of what a
+/// copy says of each (`one_wallet::COPIED_OUT_NOTE`).
+const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 4] = [
+    // A broadcaster took the payment: the guard of the abort and the retire.
+    history_has_acceptance,
+    // Its bytes were handed to one: the recovery of what it was built on.
+    |note, _| records_a_post(note),
+    // It came out of a store of several.
+    |note, _| note["what"] == COPIED_OUT_NOTE,
+    // No path proves it: the proof pass says so once.
+    |note, _| note["what"] == NOTE_PATH_PROVES_NOTHING,
+];
+
+/// Cuts `notes`, of the request of `txid`, to [`REQ_HISTORY_NOTES_KEPT`]: the
+/// newest, and however old it is the newest of each kind a rule reads
+/// ([`READ_BY_A_RULE`]).
+pub(in crate::storage::sqlx) fn keep_newest_notes(notes: &mut Vec<serde_json::Value>, txid: &str) {
     let mut excess = notes.len().saturating_sub(REQ_HISTORY_NOTES_KEPT);
-    notes.retain(|note| {
-        let stays = excess == 0
-            || note.get("what").and_then(serde_json::Value::as_str) == Some(COPIED_OUT_NOTE);
+    if excess == 0 {
+        return;
+    }
+    let newest = |reads: &fn(&serde_json::Value, &str) -> bool| {
+        notes.iter().rposition(|note| reads(note, txid))
+    };
+    let read = READ_BY_A_RULE.each_ref().map(newest);
+    let mut at = 0;
+    notes.retain(|_| {
+        let stays = excess == 0 || read.contains(&Some(at));
         excess -= usize::from(!stays);
+        at += 1;
         stays
     });
 }
 
-/// `history` (a request's `{"notes": [...]}`) with `note` appended, within
+/// `history` (of `txid`'s request, `{"notes": [...]}`) with `note` appended, within
 /// its bound ([`keep_newest_notes`]).
 pub(in crate::storage::sqlx) fn append_req_history_note(
     history: &str,
+    txid: &str,
     note: serde_json::Value,
 ) -> String {
     let mut object = history_object(history);
@@ -82,7 +108,7 @@ pub(in crate::storage::sqlx) fn append_req_history_note(
         _ => Vec::new(),
     };
     notes.push(note);
-    keep_newest_notes(&mut notes);
+    keep_newest_notes(&mut notes, txid);
     object.insert("notes".to_string(), serde_json::Value::Array(notes));
     serde_json::Value::Object(object).to_string()
 }
@@ -120,6 +146,7 @@ impl StorageSqlx {
         let after = waiting_after_post(&current, &self.offer_pace()?, whose, met, now);
         let history = append_req_history_note(
             &after.history,
+            &req.txid,
             serde_json::json!({
                 "when": now.to_rfc3339(),
                 "what": "sendWaitingHint",
@@ -246,6 +273,7 @@ impl StorageSqlx {
         };
         let history = append_req_history_note(
             &history,
+            txid,
             serde_json::json!({
                 "when": now.to_rfc3339(),
                 "what": "immediateBroadcastHint",
@@ -827,6 +855,49 @@ impl StorageSqlx {
 #[cfg(test)]
 mod tests {
     use super::super::{Duration, MonitorStorage, StorageSqlx, WalletStorageWriter};
+
+    /// A history's bound takes the oldest notes, and never the newest of a
+    /// kind that a rule reads.
+    #[test]
+    fn a_note_a_rule_reads_is_kept_however_many_follow() {
+        use super::{history_has_acceptance, keep_newest_notes, records_a_post};
+        use serde_json::json;
+        let plain = |n: i64| json!({ "what": "competitorsQueued", "n": n });
+        let took = |txid: &str| json!({ "what": "processActionPost", "words": [{ "txid_results": [{ "txid": txid, "status": "success" }] }] });
+        let read = [
+            took("ours"),
+            json!({ "what": "doorPost" }),
+            json!({ "what": "copiedOutOfSeveral" }),
+            json!({ "what": "pathProvesNothing" }),
+        ];
+        for note in read {
+            let mut notes = vec![
+                note.clone(),
+                took("another"),
+                json!({ "what": "doorPost", "user": 2 }),
+            ];
+            if note["what"] == "doorPost" {
+                notes.truncate(1);
+            }
+            for n in 0..100 {
+                notes.push(plain(n));
+                keep_newest_notes(&mut notes, "ours");
+                assert!(notes.len() <= 32);
+            }
+            assert!(notes.contains(&note), "{note} went");
+            assert!(notes.iter().any(records_a_post) || note["what"] != "doorPost");
+            assert_eq!(notes[31], plain(99));
+        }
+        // Another's take is no take, and is cut as any note is.
+        let mut notes = vec![took("another")];
+        notes.extend((0..40).map(plain));
+        notes.push(json!({ "what": "doorPost" }));
+        keep_newest_notes(&mut notes, "ours");
+        assert!(!notes
+            .iter()
+            .any(|note| history_has_acceptance(note, "another")));
+        assert_eq!(notes.len(), 32);
+    }
 
     #[tokio::test]
     async fn test_send_waiting_transactions_empty() {

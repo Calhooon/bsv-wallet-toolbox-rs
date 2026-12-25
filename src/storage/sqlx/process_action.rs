@@ -1006,7 +1006,7 @@ pub(crate) async fn record_stored_post_words(
         }
         if let Some(serde_json::Value::Array(notes)) = history.get_mut("notes") {
             notes.push(note);
-            super::storage_sqlx::keep_newest_notes(notes);
+            super::storage_sqlx::keep_newest_notes(notes, txid);
         } else {
             history["notes"] = serde_json::json!([note]);
         }

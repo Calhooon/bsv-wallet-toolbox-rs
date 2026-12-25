@@ -539,7 +539,7 @@ impl StorageSqlx {
             let history = serde_json::Value::Object(object).to_string();
             match note {
                 None => history,
-                Some(note) => append_req_history_note(&without_offer_note(&history), note),
+                Some(note) => append_req_history_note(&without_offer_note(&history), txid, note),
             }
         })
         .await?;

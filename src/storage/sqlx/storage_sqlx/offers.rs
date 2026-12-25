@@ -386,6 +386,7 @@ impl StorageSqlx {
         fail_rows_on(&mut tx, &ids, "AND spent_by IS NULL", now).await?;
         let history = append_req_history_note(
             &history,
+            txid,
             serde_json::json!({
                 "when": now.to_rfc3339(),
                 "what": HOLD_ENDED_NOTE,

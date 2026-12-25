@@ -343,26 +343,6 @@ mod tests {
         Txid::from_wire_bytes([byte; 32])
     }
 
-    /// A history's bound takes the oldest notes, and never the one that says
-    /// where the request came from.
-    #[test]
-    fn the_note_of_a_request_taken_out_is_not_aged_out() {
-        use crate::storage::sqlx::storage_sqlx::keep_newest_notes;
-        let numbers = |notes: &[serde_json::Value]| -> Vec<i64> {
-            notes.iter().filter_map(|note| note["n"].as_i64()).collect()
-        };
-        let others = (0..40).map(|n| json!({ "what": "sendWaitingHint", "n": n }));
-        let mut notes = Vec::from_iter(others);
-        let mut copied = vec![json!({ "what": COPIED_OUT_NOTE })];
-        copied.extend(notes.clone());
-        keep_newest_notes(&mut notes);
-        assert_eq!(numbers(&notes), Vec::from_iter(8..40));
-        keep_newest_notes(&mut copied);
-        assert_eq!(copied.len(), 32);
-        assert_eq!(copied[0]["what"], COPIED_OUT_NOTE);
-        assert_eq!(numbers(&copied), Vec::from_iter(9..40));
-    }
-
     /// Of a path that proves three transactions of a block of eight, one's own
     /// proof: the same root, and of the others only the hashes beside its way
     /// up.
