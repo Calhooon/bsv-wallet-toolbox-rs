@@ -14,7 +14,7 @@
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use bsv_wallet_toolbox_rs::{Error, StorageSqlx, StoreBusyReason};
+use bsv_wallet_toolbox_rs::{Error, StorageSqlx, StoreBusyReason, WriteOne};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, SqliteConnection};
 
@@ -221,6 +221,26 @@ async fn a_write_on_pool_fails_under_query_only() {
 }
 
 /// Both pools keep the store's pragmas.
+/// A host's write of one statement: `write_on` runs it in a transaction of
+/// its own and commits it, and a read on `pool()` then sees it.
+#[tokio::test]
+async fn a_host_writes_one_statement_through_write_on_and_reads_it_on_pool() {
+    let (_dir, path) = wal_file().await;
+    let store = StorageSqlx::open(&path).await.unwrap();
+    let done = sqlx::query("INSERT INTO t (x) VALUES (?)")
+        .bind(7_i64)
+        .write_on(&store)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let seen: i64 = sqlx::query_scalar("SELECT x FROM t")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(seen, 7);
+    assert_eq!(rows(&path).await, 1);
+}
+
 #[tokio::test]
 async fn both_pools_keep_the_pragmas() {
     let (_dir, path) = wal_file().await;

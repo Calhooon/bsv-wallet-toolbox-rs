@@ -148,11 +148,18 @@ pub(crate) async fn begin_immediate(
     }
 }
 
-/// A write of one statement: in a transaction of its own ([`begin_immediate`]),
-/// so it asks what every write asks as it begins.
-pub(crate) trait WriteOne {
+/// A write of one statement: in a transaction of its own
+/// ([`StorageSqlx::write_tx`]), so it asks what every write asks as it begins.
+/// A host's single statement goes the same way:
+/// `sqlx::query(..).bind(..).write_on(&store).await`. A read is on
+/// [`StorageSqlx::pool`], which sees every committed write; a read that a
+/// write depends on goes inside one `write_tx` with that write.
+pub trait WriteOne {
     /// The statement run and committed.
-    async fn write_on(self, store: &StorageSqlx) -> Result<sqlx::sqlite::SqliteQueryResult>;
+    fn write_on(
+        self,
+        store: &StorageSqlx,
+    ) -> impl std::future::Future<Output = Result<sqlx::sqlite::SqliteQueryResult>> + Send;
 }
 
 impl<'q> WriteOne for sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments> {
