@@ -1,5 +1,5 @@
 //! A store's answers, held to those of the version this one started from
-//! (`1b46fc5d`).
+//! (`24991002`).
 //!
 //! THE DOORS a signed transaction goes through: `createAction` that signs,
 //! `createAction` then `signAction`, `internalizeAction` of the wallet's own
