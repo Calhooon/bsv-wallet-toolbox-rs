@@ -587,6 +587,34 @@ async fn a_store_of_any_file_name_is_opened_and_copied_out_of() {
     }
 }
 
+/// A file that has the name is the file opened; where there is none, what
+/// follows a `?` is read as options.
+#[tokio::test]
+async fn a_path_is_a_files_name_before_it_is_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.db").to_str().unwrap().to_string();
+    let asked = format!("{path}?mode=ro");
+    let named = |store: StorageSqlx| async move {
+        let name = store.make_available().await.unwrap().storage_name;
+        let written = store.log_monitor_event("e", None).await.is_ok();
+        close(store).await;
+        (name, written)
+    };
+    let store = StorageSqlx::open(&path).await.unwrap();
+    store.migrate("w.db", SHARED).await.unwrap();
+    close(store).await;
+    let answered = named(StorageSqlx::open(&asked).await.unwrap()).await;
+    assert_eq!(answered, ("w.db".to_string(), false));
+    // A file of that very name comes to be.
+    let other = dir.path().join("other.db").to_str().unwrap().to_string();
+    let store = StorageSqlx::open(&other).await.unwrap();
+    store.migrate("the name", SHARED).await.unwrap();
+    close(store).await;
+    std::fs::rename(&other, &asked).unwrap();
+    let answered = named(StorageSqlx::open(&asked).await.unwrap()).await;
+    assert_eq!(answered, ("the name".to_string(), true));
+}
+
 trait ListNothing {
     async fn list_nothing(&self) -> bool;
 }

@@ -395,10 +395,11 @@ fn file_of_url(url: &str) -> Result<SqliteConnectOptions> {
     SqliteConnectOptions::from_str(url).map_err(|e| Error::DatabaseError(e.to_string()))
 }
 
-/// The file at `path`, whatever its name holds. A path was once read as part
-/// of a URL, in which `%` and `?` mean something else than themselves: a store
-/// made so is found under the name that reading gave it, where no file has
-/// the name as it stands.
+/// The file `path` names, whatever the name holds, where there is one. A path
+/// was once read as part of a URL, in which `%` and `?` mean something else than
+/// themselves. Where no file has the name as it stands: what follows a `?` is
+/// read as options, and a store made under the name a `%` was read as is found;
+/// else the path is the name of a new file.
 fn file_at(path: &str) -> Result<SqliteConnectOptions> {
     let read = file_of_url(&format!("sqlite:{path}"));
     if !path.contains(['%', '?']) {
@@ -629,6 +630,8 @@ impl StorageSqlx {
     /// Open a file-based SQLite database with the default Main chain.
     ///
     /// Creates the database file if it doesn't exist.
+    /// `path` is the file's name as it stands; where no file has it, what
+    /// follows a `?` is read as options (`wallet.db?mode=ro`).
     pub async fn open(path: &str) -> Result<Self> {
         Self::open_with_options(path, StorageSqlxOptions::default()).await
     }
