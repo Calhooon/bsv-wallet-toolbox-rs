@@ -54,53 +54,69 @@ pub(crate) fn parse_db_timestamp(text: &str) -> DateTime<Utc> {
     Utc.timestamp_opt(0, 0).single().unwrap_or_default()
 }
 
-/// Run every statement of one migration file: comment lines stripped,
-/// statements split on `;`. Shared by `StorageSqlx::run_migrations`, the
-/// open path (`make_available`) and the lazy schema check of
-/// [`SqlxBroadcastMemory`]. `pool` is a writer pool, acquired once for the
-/// whole migration: the store's one writer connection, whose
-/// `busy_timeout` is the store's ceiling ([`STORE_BUSY_CEILING_MS`]), the
-/// equivalent of `write_tx()` for statements that each commit alone (a
-/// `CREATE` cannot share a `BEGIN IMMEDIATE` with nothing to do without
-/// taking the file's write lock).
+/// Run one migration file on `pool`, a writer pool. Shared by
+/// `StorageSqlx::run_migrations`, the open path (`make_available`) and the
+/// lazy schema check of [`SqlxBroadcastMemory`].
 ///
-/// Opening a store that needs nothing writes nothing: a schema statement is
-/// `IF NOT EXISTS` and takes no write lock on a store that has it; a data
-/// statement (`UPDATE` or `DELETE`) runs only after a read built from its
-/// own `WHERE` ([`data_statement_guard`]) finds a row it would change. A
-/// busy answer (the writer not acquired, SQLite's busy past the ceiling) is
-/// the store's busy answer, [`Error::StoreBusy`]; any other failure is
-/// [`Error::MigrationError`] naming the migration.
-///
-/// [`STORE_BUSY_CEILING_MS`]: super::storage_sqlx::STORE_BUSY_CEILING_MS
+/// Opening a store that needs nothing writes nothing: what the file would
+/// make or change is read first ([`is_needed_on`]). Where anything is needed
+/// the file's statements are one write, begun where every write begins
+/// (`begin_immediate`), so all of them are there or none is; a schema
+/// statement is `IF NOT EXISTS`, a data statement changes only the rows it
+/// names. A busy answer (the writer not acquired, SQLite's busy past the
+/// ceiling) is the store's busy answer, [`Error::StoreBusy`]; any other
+/// failure is [`Error::MigrationError`] naming the migration.
 pub(crate) async fn apply_migration_sql(pool: &Pool<Sqlite>, name: &str, sql: &str) -> Result<()> {
-    let mut conn = super::storage_sqlx::acquire_writer(pool).await?;
-    for statement in migration_statements(sql) {
-        if let Some(guard) = data_statement_guard(&statement) {
-            let pending: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(guard.as_str()))
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(|e| migration_error(name, &e, &guard))?;
-            if pending {
-                // A write of rows: it asks what every one asks.
-                drop(conn);
-                let mut tx = super::storage_sqlx::begin_immediate(pool).await?;
-                sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| migration_error(name, &e, &statement))?;
-                super::storage_sqlx::commit(tx).await?;
-                conn = super::storage_sqlx::acquire_writer(pool).await?;
-            }
-            continue;
+    let statements = migration_statements(sql);
+    {
+        let mut conn = super::storage_sqlx::acquire_writer(pool).await?;
+        let mut needed = false;
+        for statement in &statements {
+            needed = needed || is_needed_on(&mut conn, name, statement).await?;
         }
-        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| migration_error(name, &e, &statement))?;
+        if !needed {
+            return Ok(());
+        }
     }
+    let mut tx = super::storage_sqlx::begin_immediate(pool).await?;
+    for statement in &statements {
+        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| migration_error(name, &e, statement))?;
+    }
+    super::storage_sqlx::commit(tx).await
+}
 
-    Ok(())
+/// Whether `statement` of the migration `name` has anything to do: the table
+/// or the index it makes is not there, or a row it would change is
+/// ([`data_statement_guard`]). Any other statement is needed.
+async fn is_needed_on(conn: &mut SqliteConnection, name: &str, statement: &str) -> Result<bool> {
+    if let Some(guard) = data_statement_guard(statement) {
+        return sqlx::query_scalar(sqlx::AssertSqlSafe(guard.as_str()))
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| migration_error(name, &e, &guard));
+    }
+    let Some(made) = made_if_not_there(statement) else {
+        return Ok(true);
+    };
+    const MISSING: &str = "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = ?)";
+    sqlx::query_scalar(MISSING)
+        .bind(made)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| migration_error(name, &e, MISSING))
+}
+
+/// The name of the table or the index a `CREATE ... IF NOT EXISTS` makes.
+fn made_if_not_there(statement: &str) -> Option<&str> {
+    let mut words = statement.split_whitespace();
+    let mut said = |word: &str| words.any(|w| w.eq_ignore_ascii_case(word));
+    if !(said("CREATE") && said("IF") && said("NOT") && said("EXISTS")) {
+        return None;
+    }
+    words.next()?.split('(').next()
 }
 
 /// The statements of one migration file, comment lines out, split on `;`,

@@ -858,3 +858,68 @@ async fn each_wallet_of_a_store_of_several_comes_out_whole_and_works() {
     }
     assert!(dump(&mut file).await == before, "the old store moved");
 }
+
+/// A TABLE OR AN INDEX IS MADE AS ANY WRITE IS. Into a file that lacks what
+/// later versions added, a store that holds several, when it was opened or
+/// since, puts nothing, by any call that makes what it lacks. A store of one
+/// is given all of it.
+#[tokio::test]
+async fn a_store_of_several_is_given_no_table_and_no_index() {
+    const LATER: &str =
+        "DROP TABLE IF EXISTS broadcast_seen; DROP TABLE IF EXISTS broadcast_prefs; \
+        DROP TABLE IF EXISTS locked_input_checks; DROP INDEX IF EXISTS idx_transactions_updated_at";
+    async fn schema(f: &Several) -> Vec<String> {
+        ::sqlx::query_scalar("SELECT name FROM sqlite_master ORDER BY name")
+            .fetch_all(&mut f.file().await)
+            .await
+            .unwrap()
+    }
+    let f = Several::new().await;
+    let whole = schema(&f).await;
+    ::sqlx::raw_sql(LATER)
+        .execute(&mut f.file().await)
+        .await
+        .unwrap();
+    let lacking = schema(&f).await;
+    assert!(lacking.len() < whole.len());
+    let mut users = Users::of(&f.path).await;
+    let mut wrong = Vec::new();
+    for added in [false, true] {
+        for call in 0..8 {
+            if added {
+                users.are(&f.owners[..1]).await;
+            }
+            let s = f.open().await;
+            users.are(&f.owners).await;
+            let services = unspent();
+            let (name, answer) = match call {
+                0 => ("seen", s.record_broadcast_seen("ab", "a", "seen").await),
+                1 => ("preference", s.set_broadcast_pref("k", "v").await),
+                2 => ("adopt", s.adopt_locked_inputs().await.map(drop)),
+                3 => ("pending", s.locked_inputs_pending().await.map(drop)),
+                4 => ("next", s.locked_input_next_check(1).await.map(drop)),
+                5 => {
+                    let asked = s.recheck_locked_inputs(&services, 1, true).await;
+                    ("recheck", asked.map(drop))
+                }
+                6 => ("migrate", s.migrate("again", SHARED).await.map(drop)),
+                // Its settings are the way out's.
+                _ => ("open", s.make_available().await.map(drop)),
+            };
+            if name != "open" && !refused(answer, SHARED) {
+                wrong.push(format!("added {added}: {name} is no refusal"));
+            }
+            if schema(&f).await != lacking {
+                wrong.push(format!("added {added}: {name} made something"));
+                let mut file = f.file().await;
+                ::sqlx::raw_sql(LATER).execute(&mut file).await.unwrap();
+            }
+            close(s).await;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    users.are(&f.owners[..1]).await;
+    let s = f.open().await;
+    s.make_available().await.unwrap();
+    assert_eq!(schema(&f).await, whole);
+}

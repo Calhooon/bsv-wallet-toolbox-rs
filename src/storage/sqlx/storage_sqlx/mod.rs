@@ -204,12 +204,12 @@ fn write_tx_error(err: sqlx::Error) -> Error {
     }
 }
 
-/// The writer connection of `writer` (a writer pool) for a schema statement, a
-/// setting of the connection or a read on it, acquired at the site so that its
+/// The writer connection of `writer` (a writer pool) for a setting of the
+/// connection or a read on it, acquired at the site so that its
 /// `PoolTimedOut` is `StoreBusy` (`WriterNotAcquired`): the writer not acquired
 /// within the store's ceiling, nothing written. Only the writer's timeout is
-/// busy; a reader-pool timeout converts to the plain SQLx error. A write of
-/// rows goes through [`begin_immediate`].
+/// busy; a reader-pool timeout converts to the plain SQLx error. Every
+/// statement that writes goes through [`begin_immediate`].
 pub(crate) async fn acquire_writer(
     writer: &SqlitePool,
 ) -> Result<sqlx::pool::PoolConnection<Sqlite>> {

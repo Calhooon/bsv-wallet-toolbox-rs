@@ -304,8 +304,8 @@ impl StorageSqlx {
     /// is refused.
     async fn is_read_only(&self) -> Result<bool> {
         const SQLITE_READONLY: &str = "8";
-        let mut conn = self.writer_conn().await?;
-        let asked = sqlx::query("DELETE FROM tx_inputs WHERE 0").execute(&mut *conn);
+        let mut write = self.write_tx().await?;
+        let asked = sqlx::query("DELETE FROM tx_inputs WHERE 0").execute(&mut *write);
         match asked.await {
             Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some(SQLITE_READONLY) => {
                 Ok(true)
