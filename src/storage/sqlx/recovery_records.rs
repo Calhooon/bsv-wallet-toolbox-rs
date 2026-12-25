@@ -131,7 +131,8 @@ pub(crate) async fn record_inputs_on(
 /// says it (`recovery_reads::action_fact`).
 ///
 /// With it, on the request of each: the reference's `submissionStarted` note
-/// and one more post that waits for its answer (`post_record.rs`, #945).
+/// and the post that is open until its words are recorded (`post_record.rs`,
+/// #945).
 pub(crate) async fn record_posted_on(conn: &mut SqliteConnection, txids: &[String]) -> Result<()> {
     write_posted_on(conn, txids, "NOT").await?;
     super::post_record::started_on(conn, txids).await

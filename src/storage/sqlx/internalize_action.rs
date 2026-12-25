@@ -741,7 +741,7 @@ pub async fn internalize_action_internal(
         let (answer, written) = broadcast_new_internalized_req(
             storage,
             &txid,
-            &args.tx,
+            (&args.tx, &carried_whole),
             &check,
             (user_id, own_request),
         )
@@ -1439,7 +1439,7 @@ async fn restore_inputs_to_spendable(
 async fn broadcast_new_internalized_req(
     storage: &StorageSqlx,
     txid: &str,
-    atomic_beef: &[u8],
+    (atomic_beef, carried_whole): (&[u8], &[String]),
     check: &super::competitor_proof::CompetitorCheck,
     (user, own_request): (i64, bool),
 ) -> (DoorAnswer, Result<()>) {
@@ -1497,7 +1497,9 @@ async fn broadcast_new_internalized_req(
     };
 
     // What each broadcaster answered of it (`post_record.rs`).
-    storage.record_post_answers(&txids, &results_vec).await;
+    storage
+        .record_post_answers(txid, carried_whole, &results_vec)
+        .await;
 
     // A take is read per txid (`internalize_answer::accepting_instances`):
     // an instance whose success names another txid did not take this one.

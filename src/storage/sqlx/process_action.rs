@@ -916,7 +916,7 @@ async fn post_stored_actions(
         return Ok(result);
     }
     let posted = services.post_beef(&beef, &txids).await;
-    finish_stored_posts(storage, &txids, posted, &mut result).await;
+    finish_stored_posts(storage, (&txids, &carried_whole), posted, &mut result).await;
     Ok(result)
 }
 
@@ -926,7 +926,7 @@ fn stored_post_outcome(words: &[PostBeefResult], txid: &str) -> BroadcastOutcome
 
 async fn finish_stored_posts(
     storage: &StorageSqlx,
-    txids: &[String],
+    (txids, carried): (&[String], &[String]),
     posted: Result<Vec<PostBeefResult>>,
     result: &mut StorageProcessActionResults,
 ) {
@@ -934,7 +934,9 @@ async fn finish_stored_posts(
         Ok(words) => (words, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
-    if let Err(error) = record_stored_post_words(storage, txids, &words, fault.as_deref()).await {
+    if let Err(error) =
+        record_stored_post_words(storage, txids, Some(carried), &words, fault.as_deref()).await
+    {
         for txid in txids {
             crate::storage::broadcast::post_broadcast_status_write_failed(txid, &error);
         }
@@ -1005,9 +1007,14 @@ fn post_note_counts(words: &[PostBeefResult], txid: &str) -> [(&'static str, u32
 /// and `serviceError` when no broadcaster answered. Both posts write it: the
 /// door's post path and the one-call composition
 /// (`update_transaction_status_after_post`).
+///
+/// `carried`: the transactions the post carried whole; `None` for the
+/// wallet's own post, whose bundle is read from each request
+/// ([`stored_bundle_on`]). Each one's post record takes the words.
 pub(crate) async fn record_stored_post_words(
     storage: &StorageSqlx,
     txids: &[String],
+    carried: Option<&[String]>,
     words: &[PostBeefResult],
     fault: Option<&str>,
 ) -> Result<()> {
@@ -1043,7 +1050,17 @@ pub(crate) async fn record_stored_post_words(
             .execute(&mut *tx)
             .await?;
         // What each broadcaster answered of it, for the abort's guard.
-        super::post_record::answered_on(&mut tx, txid, words).await?;
+        if !words.is_empty() {
+            let bundle;
+            let carried = match carried {
+                Some(carried) => carried,
+                None => {
+                    bundle = stored_bundle_on(&mut tx, txid, &[]).await?;
+                    &bundle
+                }
+            };
+            super::post_record::answered_on(&mut tx, txid, carried, words).await?;
+        }
     }
     super::storage_sqlx::commit(tx).await
 }

@@ -155,9 +155,14 @@ impl WalletStorageWriter for StorageSqlx {
         // The note goes ahead of the statuses, as on the door's post path: a fault writing
         // it is logged and the statuses still move.
         let txids = [txid.to_string()];
-        if let Err(error) =
-            super::process_action::record_stored_post_words(self, &txids, words, service_error)
-                .await
+        if let Err(error) = super::process_action::record_stored_post_words(
+            self,
+            &txids,
+            None,
+            words,
+            service_error,
+        )
+        .await
         {
             crate::storage::broadcast::post_broadcast_status_write_failed(txid, &error);
         }

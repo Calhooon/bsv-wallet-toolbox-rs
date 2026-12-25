@@ -66,7 +66,11 @@ enum Word {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Answer {
     Each(Word, Word),
+    /// The first broadcaster alone is tried.
+    Only(Word),
     CallErrs,
+    /// The post never returns: the caller is cut off in it, as by a kill.
+    Never,
 }
 
 fn entry(txid: &str, status: &str, data: &str) -> PostTxResultForTxid {
@@ -138,11 +142,14 @@ struct Net {
 #[async_trait]
 impl WalletServices for Net {
     async fn post_beef(&self, _beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
-        match *self.answer.lock().unwrap() {
+        let answer = *self.answer.lock().unwrap();
+        match answer {
             Answer::CallErrs => Err(bsv_wallet_toolbox_rs::Error::NetworkError(
                 "connection reset".to_string(),
             )),
             Answer::Each(a, b) => Ok(vec![word(ARCADE, a, txids), word(TAAL, b, txids)]),
+            Answer::Only(a) => Ok(vec![word(ARCADE, a, txids)]),
+            Answer::Never => std::future::pending().await,
         }
     }
     async fn get_broadcaster_statuses(&self, txid: &str) -> Vec<(String, BroadcastStatus)> {
@@ -222,6 +229,7 @@ impl WalletServices for Net {
 }
 
 struct Scene {
+    root: PrivateKey,
     auth: AuthId,
     store: StorageSqlx,
     wallet: Wallet<StorageSqlx, Net>,
@@ -254,6 +262,7 @@ async fn scene() -> Scene {
     .await
     .unwrap();
     Scene {
+        root,
         auth: AuthId::with_user_id(&identity, user.user_id),
         store,
         wallet,
@@ -386,10 +395,61 @@ impl Scene {
         for txid in &waiting {
             offer_clock::last_post_at(&self.store, txid, then).await;
         }
-        self.store
-            .send_waiting_transactions(Duration::from_secs(1))
+        let pass = self.store.send_waiting_transactions(Duration::from_secs(1));
+        // A post that never returns is cut off, as a kill cuts it.
+        if let Ok(passed) = tokio::time::timeout(Duration::from_secs(3), pass).await {
+            passed.unwrap();
+        }
+    }
+
+    /// Each broadcaster on record for `txid`: its name, its answer (none,
+    /// silent) and whether that keeps nothing.
+    async fn words(&self, txid: &str) -> Vec<(String, Option<String>, bool)> {
+        let answers = self.record(txid).await.answers.into_iter();
+        answers
+            .map(|a| (a.broadcaster, a.answer, a.keeps_nothing))
+            .collect()
+    }
+
+    /// A `noSend` payment built on the change of `parent`, itself `noSend`.
+    /// (The offering call builds only on a payment a broadcaster took: the
+    /// parent's row reads `unproven` while the child is made.)
+    async fn kept_child_of(&self, parent: &str) -> String {
+        let (id, vout): (i64, u32) = sqlx::query_as(
+            "SELECT output_id, vout FROM outputs WHERE txid = ? AND change = 1 LIMIT 1",
+        )
+        .bind(parent)
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        let mut args = pay(KEPT, &[]);
+        let change = bsv_rs::wallet::Outpoint::from_string(&format!("{parent}.{vout}")).unwrap();
+        args.options.as_mut().unwrap().no_send_change = Some(vec![change]);
+        let word = |word: &'static str| {
+            sqlx::query("UPDATE transactions SET status = ? WHERE txid = ?")
+                .bind(word)
+                .bind(parent)
+                .execute(self.store.writer())
+        };
+        word("unproven").await.unwrap();
+        self.wallet
+            .create_action_offering(args, Some(ORIGIN), &[id], &[id])
             .await
             .unwrap();
+        word("nosend").await.unwrap();
+        let child = self.newest().await;
+        assert_ne!(child, parent);
+        let spends: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM outputs o JOIN transactions t \
+             ON t.transaction_id = o.spent_by WHERE o.txid = ? AND t.txid = ?)",
+        )
+        .bind(parent)
+        .bind(&child)
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        assert!(spends, "the child spends its parent's change");
+        child
     }
 
     /// The coins `txid` spends.
@@ -660,30 +720,71 @@ async fn only_a_definitive_refusal_keeps_nothing() {
     }
 }
 
-/// A broadcaster that was silent and refuses the next post keeps nothing; one
-/// post with no answer is never settled by another's.
+/// A broadcaster that was silent and refuses the next post keeps nothing.
 #[tokio::test]
-async fn a_later_refusal_settles_its_own_broadcaster_and_no_lost_post() {
+async fn a_later_refusal_replaces_a_broadcasters_silence() {
     let s = scene().await;
     let txid = payment(&s, State::ByTheMonitor(ONE_SILENT)).await;
+    assert_eq!(s.abort(&txid).await, ("refused", false));
     s.answers(REFUSED);
     s.send_waiting().await;
     assert_eq!(s.abort(&txid).await, ("aborted", true));
+}
 
+/// RED (a): a post that ended with an error and no words, by each door,
+/// then an offer every broadcaster refuses: the abort is granted and the
+/// coins are free.
+#[tokio::test]
+async fn a_post_with_no_words_is_settled_by_the_next_posts_words() {
+    for state in [
+        State::Posted(Answer::CallErrs),
+        State::Signed(Answer::CallErrs),
+        State::SentWith(Answer::CallErrs),
+        State::ByTheMonitor(Answer::CallErrs),
+    ] {
+        let s = scene().await;
+        let txid = payment(&s, state).await;
+        assert_eq!(s.abort(&txid).await, ("refused", false), "{state:?}");
+        s.answers(REFUSED);
+        s.send_waiting().await;
+        assert_eq!(s.abort(&txid).await, ("aborted", true), "{state:?}");
+    }
+}
+
+/// RED (b): a parent and its child sent together beside a new action, all
+/// refused by every broadcaster: the child's abort, then the parent's, are
+/// granted.
+#[tokio::test]
+async fn a_parent_and_child_sent_together_and_refused_are_aborted() {
     let s = scene().await;
-    let txid = payment(&s, State::ByTheMonitor(Answer::CallErrs)).await;
+    let parent = s.create(KEPT, &[]).await;
+    let child = s.kept_child_of(&parent).await;
     s.answers(REFUSED);
-    s.send_waiting().await;
-    assert_eq!(s.abort(&txid).await, ("refused", false));
+    let action = s.create(NOW, &[parent.clone(), child.clone()]).await;
+    for txid in [&parent, &child, &action] {
+        let refused = (Some("465".to_string()), true);
+        assert_eq!(
+            s.words(txid).await,
+            [
+                (ARCADE.to_string(), refused.0.clone(), refused.1),
+                (TAAL.to_string(), refused.0, refused.1)
+            ],
+            "each broadcaster's word, for every transaction of the post"
+        );
+        assert!(!s.record(txid).await.unanswered);
+    }
+    assert_eq!(s.abort(&child).await, ("aborted", true));
+    assert_eq!(s.abort(&parent).await, ("aborted", true));
 }
 
 /// A payment whose bytes left again inside the bundle of one built on it is
-/// refused though both broadcasters refused its own post: no answer of the
-/// later post names it. (The door builds only on a payment a broadcaster
-/// took; the row is turned `unproven` and back by hand, as a version from
-/// before the held word left one.)
+/// refused though both broadcasters refused its own post: the words of the
+/// later post have no entry for it, so both are silent about it. RED (c):
+/// its own next offer, refused by both, settles it. (The door builds only on
+/// a payment a broadcaster took; the row is turned `unproven` and back by
+/// hand, as a version from before the held word left one.)
 #[tokio::test]
-async fn a_payment_carried_by_anothers_post_is_refused() {
+async fn a_payment_carried_by_anothers_post_waits_for_its_own_offer() {
     let s = scene().await;
     let parent = payment(&s, State::Posted(REFUSED)).await;
     assert!(!s.record(&parent).await.may_have_left());
@@ -704,15 +805,132 @@ async fn a_payment_carried_by_anothers_post_is_refused() {
         .wallet
         .create_action_offering(pay(NOW, &[]), Some(ORIGIN), &[change], &[change])
         .await;
-    assert_ne!(s.newest().await, parent, "the payment built on it");
+    let child = s.newest().await;
+    assert_ne!(child, parent, "the payment built on it");
     word("sending").await.unwrap();
-    let record = s.record(&parent).await;
-    assert!(record.unanswered && record.answers.iter().all(|a| a.keeps_nothing));
+    let silent = [
+        (ARCADE.to_string(), None, false),
+        (TAAL.to_string(), None, false),
+    ];
+    assert_eq!(s.words(&parent).await, silent);
+    assert!(s.record(&parent).await.unanswered);
     let args = AbortActionArgs {
         reference: parent.clone(),
     };
     let refused = s.wallet.abort_action(args, Some(ORIGIN)).await;
     assert!(matches!(refused, Err(bsv_rs::Error::AbortAccepted(_))));
+
+    // The child, refused by both, is aborted; the parent is then offered
+    // alone and both refuse it.
+    assert_eq!(s.abort(&child).await, ("aborted", true));
+    s.send_waiting().await;
+    assert_eq!(s.abort(&parent).await, ("aborted", true));
+}
+
+/// RED (d): a post's start is written and its words never are (the process
+/// is cut off in the post). Refused while it is so; granted once the next
+/// offer is refused by every broadcaster.
+#[tokio::test]
+async fn a_post_cut_off_is_open_until_the_next_posts_words() {
+    let s = scene().await;
+    let txid = payment(&s, State::ByTheMonitor(Answer::Never)).await;
+    let record = s.record(&txid).await;
+    assert!(record.written_as_leaving && record.unanswered && record.answers.is_empty());
+    assert_eq!(s.abort(&txid).await, ("refused", false));
+    s.answers(REFUSED);
+    s.send_waiting().await;
+    assert_eq!(s.abort(&txid).await, ("aborted", true));
+}
+
+/// STAYS REFUSED: a post in flight over a record on which every broadcaster
+/// had refused; a broadcaster silent at an earlier post that later posts do
+/// not name; a broadcaster whose latest word keeps something, after it
+/// refused.
+#[tokio::test]
+async fn what_keeps_a_refused_payment_from_its_abort() {
+    let s = scene().await;
+    let txid = payment(&s, State::ByTheMonitor(REFUSED)).await;
+    assert!(!s.record(&txid).await.may_have_left());
+    s.answers(Answer::Never);
+    s.send_waiting().await;
+    assert!(s.record(&txid).await.unanswered, "a post is open");
+    assert_eq!(s.abort(&txid).await, ("refused", false));
+
+    let s = scene().await;
+    let txid = payment(&s, State::ByTheMonitor(ONE_SILENT)).await;
+    s.answers(Answer::Only(Word::Refuses));
+    s.send_waiting().await;
+    let kept = [
+        (ARCADE.to_string(), Some("465".to_string()), true),
+        (TAAL.to_string(), None, false),
+    ];
+    assert_eq!(s.words(&txid).await, kept, "the silent one keeps its word");
+    assert_eq!(s.abort(&txid).await, ("refused", false));
+
+    for later in [Word::Orphan, Word::DoubleSpend, Word::BareError] {
+        let s = scene().await;
+        let txid = payment(&s, State::ByTheMonitor(REFUSED)).await;
+        s.answers(Answer::Each(Word::Refuses, later));
+        s.send_waiting().await;
+        assert_eq!(s.abort(&txid).await, ("refused", false), "{later:?}");
+    }
+}
+
+/// EVERY BROADCASTER A POST TRIED IS IN ITS WORDS, by each of the six paths
+/// that post: one answers, the other's call errs, and the record holds both
+/// by name, the erred one silent.
+#[tokio::test]
+async fn every_path_records_each_broadcaster_it_tried() {
+    let both = [
+        (ARCADE.to_string(), Some("465".to_string()), true),
+        (TAAL.to_string(), None, false),
+    ];
+    // The wallet's own post (both doors), the stored post, the send-waiting
+    // pass.
+    for state in [
+        State::Posted(ONE_SILENT),
+        State::Signed(ONE_SILENT),
+        State::SentWith(ONE_SILENT),
+        State::SentWithBesideAnAction(ONE_SILENT),
+        State::ByTheMonitor(ONE_SILENT),
+    ] {
+        let s = scene().await;
+        let txid = payment(&s, state).await;
+        assert_eq!(s.words(&txid).await, both, "{state:?}");
+        assert!(s.record(&txid).await.unanswered, "{state:?}");
+    }
+
+    // The lost-proof announce.
+    let s = scene().await;
+    let txid = payment(&s, State::Posted(TAKEN)).await;
+    s.answers(ONE_SILENT);
+    let _ = s.store.announce_lost_proof(&txid).await;
+    assert_eq!(s.words(&txid).await, both, "the lost-proof announce");
+
+    // The offer of a forgotten payment, at the proof pass.
+    let s = scene().await;
+    let txid = payment(&s, State::Posted(TAKEN)).await;
+    s.answers(ONE_SILENT);
+    let then = chrono::Utc::now() - chrono::Duration::days(2);
+    offer_clock::last_post_at(&s.store, &txid, then).await;
+    s.store
+        .set_max_acceptable_proof_height(900_000)
+        .await
+        .unwrap();
+    s.store.synchronize_transaction_statuses().await.unwrap();
+    assert_eq!(s.words(&txid).await, both, "the offer of a forgotten one");
+
+    // The receive door.
+    let s = scene().await;
+    s.answers(ONE_SILENT);
+    let sender = PrivateKey::random().public_key();
+    let (prefix, suffix) = ("cHJlZml4", "c3VmZml4");
+    let key = common::derived_key(&s.root, &sender, prefix, suffix);
+    let lock = bsv_rs::script::LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap();
+    let (beef, txid) = common::beef_paying(lock);
+    let args = common::args(beef, common::payment(&sender, prefix, suffix));
+    let _ = s.wallet.internalize_action(args, Some(ORIGIN)).await;
+    assert_eq!(s.words(&txid).await, both, "the receive door");
 }
 
 /// THE READ a host asks: whether the bytes were written as leaving, each
@@ -729,16 +947,17 @@ async fn the_post_record_read() {
     let txid = payment(&s, State::Posted(ONE_SILENT)).await;
     let record = s.record(&txid).await;
     assert_eq!(record.txid, txid);
-    assert!(record.written_as_leaving && !record.unanswered && record.may_have_left());
+    // Posted and not known: one broadcaster was silent.
+    assert!(record.written_as_leaving && record.unanswered && record.may_have_left());
     let read: Vec<_> = record
         .answers
         .iter()
-        .map(|a| (a.broadcaster.as_str(), a.answer.as_str(), a.keeps_nothing))
+        .map(|a| (a.broadcaster.as_str(), a.answer.as_deref(), a.keeps_nothing))
         .collect();
     assert_eq!(
         read,
-        [(ARCADE, "465", true), (TAAL, "timed out", false)],
-        "each broadcaster's newest answer"
+        [(ARCADE, Some("465"), true), (TAAL, None, false)],
+        "each broadcaster once, with its latest word; a silent one with none"
     );
     let reference: String = sqlx::query_scalar("SELECT reference FROM transactions WHERE txid = ?")
         .bind(&txid)
@@ -763,10 +982,19 @@ async fn the_post_record_read() {
         .collect();
     assert_eq!(started.len(), 1, "{history}");
     assert!(started[0]["when"].is_string());
+    // That later post's words replaced each broadcaster's: once each.
+    assert_eq!(s.record(&txid).await.answers.len(), 2);
 
     let lost = payment(&s, State::Posted(Answer::CallErrs)).await;
     let record = s.record(&lost).await;
     assert!(record.written_as_leaving && record.unanswered && record.answers.is_empty());
+
+    // Posted and answered: no post open, every broadcaster with an answer.
+    let s = scene().await;
+    let answered = payment(&s, State::Posted(Answer::Each(Word::Refuses, Word::Orphan))).await;
+    let record = s.record(&answered).await;
+    assert!(record.written_as_leaving && !record.unanswered && record.may_have_left());
+    assert!(record.answers.iter().all(|a| a.answer.is_some()));
 
     let unknown = s.store.post_record(&s.auth, &"cd".repeat(32)).await;
     assert!(matches!(

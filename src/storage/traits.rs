@@ -521,8 +521,10 @@ pub struct PurgeResults {
 }
 
 /// What a store knows of the posts of one transaction of its wallet (#945):
-/// whether its bytes were ever written as leaving for a broadcaster, and what
-/// each broadcaster that received them answered last.
+/// whether its bytes were ever written as leaving for a broadcaster, and each
+/// broadcaster's latest word about them. Three states: never posted
+/// (`written_as_leaving` false), posted and not known (`unanswered`), posted
+/// and answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostRecord {
@@ -532,35 +534,37 @@ pub struct PostRecord {
     /// is "no record", not "never posted": a version from before the record
     /// posts and writes none.
     pub written_as_leaving: bool,
-    /// A post written as leaving has no answer on record: the call failed,
-    /// the process ended before the answer was written, or the bytes rode in
-    /// the bundle of another transaction and no answer names them.
+    /// What a broadcaster holds of it is not known: a post written as
+    /// leaving has not reported its words (the call failed, the process
+    /// ended first, or it is in flight), no broadcaster is on record, or one
+    /// on record was silent at its latest word.
     pub unanswered: bool,
-    /// Each broadcaster's newest recorded answer, by its name.
+    /// Each broadcaster on record, once, with its latest word, by its name.
     pub answers: Vec<PostAnswer>,
 }
 
-/// One broadcaster's newest recorded answer to a post of a transaction.
+/// One broadcaster's latest recorded word about a transaction it was posted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostAnswer {
     /// The broadcaster's name, as its answer gave it.
     pub broadcaster: String,
     /// What it said of the transaction: its status for it (`success`, a
-    /// rejection code, `rejected`), `doubleSpend`, `orphanMempool`,
-    /// `serviceError`, or the error of an answer that did not name it.
-    pub answer: String,
+    /// rejection code, `rejected`), `doubleSpend`, `orphanMempool` or
+    /// `serviceError`. `None` where it was silent: its call erred, or its
+    /// answer had no entry for the transaction.
+    pub answer: Option<String>,
     /// The answer says the broadcaster did not take the transaction and
     /// holds none of it: a definitive refusal that names it. A take, "already
-    /// known", an orphan hold, a double-spend word, a timeout, a rate limit
-    /// and any fault of the call are not.
+    /// known", an orphan hold, a double-spend word and silence are not.
     pub keeps_nothing: bool,
 }
 
 impl PostRecord {
     /// Why the bytes may still be with a broadcaster, or `None`: nothing was
-    /// written as leaving, or every post was answered and every broadcaster
-    /// on record keeps nothing. `abortAction` refuses on a `Some`.
+    /// written as leaving, or no post is open and every broadcaster on
+    /// record (there is one) answered last that it keeps nothing.
+    /// `abortAction` refuses on a `Some`.
     pub fn left(&self) -> Option<String> {
         if !self.written_as_leaving {
             return None;
@@ -571,7 +575,8 @@ impl PostRecord {
         let held = self.answers.iter().find(|answer| !answer.keeps_nothing)?;
         Some(format!(
             "handed to {}, which answered '{}'",
-            held.broadcaster, held.answer
+            held.broadcaster,
+            held.answer.as_deref().unwrap_or_default()
         ))
     }
 
