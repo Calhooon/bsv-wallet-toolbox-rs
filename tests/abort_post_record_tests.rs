@@ -1774,3 +1774,103 @@ async fn the_wallets_post_holds_a_grandparent_from_its_start() {
         ("aborted", true)
     );
 }
+
+/// One wake of `door`: `Some` once it has ended.
+async fn wake<T>(
+    door: &mut std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
+) -> Option<T> {
+    let mut polled = false;
+    std::future::poll_fn(|cx| {
+        if polled {
+            return std::task::Poll::Ready(None);
+        }
+        polled = true;
+        door.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// THE RECEIVE DOOR READS THE SERVICES ONCE (row (d)): a store with none
+/// is given them in the middle of a receipt, after each wake of the door
+/// in turn. Whatever the door then does it does whole: either it posts
+/// nothing (the receipt is held, the send-waiting pass offers it), or its
+/// post was written as leaving and is in flight while it is out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn services_set_in_the_middle_of_a_receipt_post_only_in_flight() {
+    let mut said = Vec::new();
+    let mut posts = Vec::new();
+    let mut wakes = 0;
+    loop {
+        let store = StorageSqlx::in_memory().await.unwrap();
+        let root = PrivateKey::random();
+        let identity = root.public_key().to_hex();
+        store.migrate("abort", &identity).await.unwrap();
+        store.make_available().await.unwrap();
+        let (user, _) = store.find_or_insert_user(&identity).await.unwrap();
+        let auth = AuthId::with_user_id(&identity, user.user_id);
+        let headers = Arc::new(Lands {
+            inner: MockWalletServices::builder().build(),
+            armed: tokio::sync::Mutex::new(None),
+            landed: AtomicUsize::new(0),
+        });
+        store.set_chain_tracker(headers).await;
+        let gate = Arc::new(Semaphore::new(0));
+        let script = Script::default();
+        script.lock().unwrap().push_back(Step {
+            gate: gate.clone(),
+            answer: REFUSED,
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let net = Net {
+            inner: MockWalletServices::builder()
+                .broadcaster_statuses(vec![("arc".to_string(), BroadcastStatus::Unknown)])
+                .build(),
+            answer: Arc::new(Mutex::new(REFUSED)),
+            script,
+            calls: calls.clone(),
+        };
+        let sender = PrivateKey::random().public_key();
+        let (prefix, suffix) = ("cHJlZml4", "c3VmZml4");
+        let key = common::derived_key(&root, &sender, prefix, suffix);
+        let lock = bsv_rs::script::LockingScript::from_binary(&common::p2pkh_bytes(&key)).unwrap();
+        let (beef, txid) = common::beef_paying(lock);
+        let args = common::args(beef, common::payment(&sender, prefix, suffix));
+        let (at_door, as_user) = (store.clone(), auth.clone());
+        let mut door: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> =
+            Box::pin(async move { at_door.internalize_action(&as_user, args).await.is_ok() });
+        let mut ended = None;
+        for _ in 0..wakes {
+            ended = wake(&mut door).await;
+            if ended.is_some() {
+                break;
+            }
+        }
+        if let Some(stored) = ended {
+            // With no services to its end the door holds the receipt.
+            assert!(stored, "the receipt is stored with no services");
+            assert_eq!(calls.load(SeqCst), 0);
+            break;
+        }
+        bsv_wallet_toolbox_rs::storage::WalletStorageProvider::set_services(&store, Arc::new(net));
+        let rest = tokio::spawn(door);
+        while !rest.is_finished() && calls.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if calls.load(SeqCst) > 0 {
+            let record = store.post_record(&auth, &txid).await.unwrap();
+            posts.push(wakes);
+            if !(record.written_as_leaving && record.unanswered) {
+                said.push(format!(
+                    "services set after {wakes} wakes: posted, written as leaving {}, in flight {}",
+                    record.written_as_leaving, record.unanswered
+                ));
+            }
+        }
+        gate.add_permits(1);
+        assert!(rest.await.unwrap(), "the receipt is stored");
+        wakes += 1;
+    }
+    println!("ROW (d): the door ended after {wakes} wakes; it posted where the services were set after {posts:?}; not in flight: {said:?}");
+    assert!(posts.contains(&0), "services set before the door: it posts");
+    assert!(said.is_empty(), "a post that was not in flight: {said:#?}");
+}
