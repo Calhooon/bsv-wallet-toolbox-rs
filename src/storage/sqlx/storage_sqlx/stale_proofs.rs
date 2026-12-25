@@ -352,6 +352,8 @@ impl StorageSqlx {
         let (beef, carried) = self.beef_to_announce(txid).await?;
         self.record_posted(&carried).await?;
         let results = services.post_beef(&beef, &[txid.to_string()]).await?;
+        self.record_post_answers(&[txid.to_string()], &results)
+            .await;
         let outcome = classify_broadcast_results(&results);
         let word = match &outcome {
             BroadcastOutcome::Success => "accepted",

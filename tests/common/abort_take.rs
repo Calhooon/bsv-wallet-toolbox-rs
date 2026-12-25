@@ -256,16 +256,59 @@ pub async fn store_checked_proof(store: &StorageSqlx, competitor: &[u8]) {
     .unwrap();
 }
 
+/// The store with no record that `txid` was posted, as a version from before
+/// that record (#945) leaves it: no `posted` row, no `submissionStarted`
+/// note, no `posts` key.
+pub async fn without_post_record(store: &StorageSqlx, txid: &str) {
+    sqlx::query("DELETE FROM action_records WHERE txid = ?")
+        .bind(txid)
+        .execute(store.writer())
+        .await
+        .unwrap();
+    let history: Option<String> =
+        sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+            .bind(txid)
+            .fetch_optional(store.pool())
+            .await
+            .unwrap();
+    let Some(Ok(serde_json::Value::Object(mut history))) =
+        history.map(|h| serde_json::from_str::<serde_json::Value>(&h))
+    else {
+        return;
+    };
+    history.remove("posts");
+    if let Some(serde_json::Value::Array(notes)) = history.get_mut("notes") {
+        notes.retain(|note| note["what"] != "submissionStarted");
+    }
+    sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+        .bind(serde_json::Value::Object(history).to_string())
+        .bind(txid)
+        .execute(store.writer())
+        .await
+        .unwrap();
+}
+
 /// What lands while the post is in flight: the host's abort, then the
 /// meanwhile spend of input 0.
+///
+/// A post this store made is on its record by then, and the abort is refused
+/// (#945); the release these tests start from is then the one a version that
+/// kept no such record made on the same file.
 pub async fn abort_now(f: &Fixture, cause: Cause) {
-    f.store
-        .abort_action(
+    let abort = || {
+        f.store.abort_action(
             &f.x,
             AbortActionArgs {
                 reference: f.reference.clone(),
             },
         )
+    };
+    let record = f.store.post_record(&f.x, &f.txid).await.unwrap();
+    if record.written_as_leaving {
+        assert!(abort().await.is_err(), "a payment being posted is refused");
+        without_post_record(&f.store, &f.txid).await;
+    }
+    abort()
         .await
         .expect("the abort lands while the post is in flight");
     let x = f.x.user_id.unwrap();

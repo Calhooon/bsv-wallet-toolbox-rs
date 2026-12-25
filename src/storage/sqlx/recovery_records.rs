@@ -129,8 +129,12 @@ pub(crate) async fn record_inputs_on(
 /// leaves a "yes" whose post did not happen. A txid the wallet has no row of
 /// is left out, and so is one the store holds a checked proof of: the proof
 /// says it (`recovery_reads::action_fact`).
+///
+/// With it, on the request of each: the reference's `submissionStarted` note
+/// and one more post that waits for its answer (`post_record.rs`, #945).
 pub(crate) async fn record_posted_on(conn: &mut SqliteConnection, txids: &[String]) -> Result<()> {
-    write_posted_on(conn, txids, "NOT").await
+    write_posted_on(conn, txids, "NOT").await?;
+    super::post_record::started_on(conn, txids).await
 }
 
 /// The checked proof of `txid` is about to be taken away, or changed for one

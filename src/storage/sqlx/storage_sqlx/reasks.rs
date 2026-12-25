@@ -469,6 +469,7 @@ impl StorageSqlx {
                 tracing::warn!(txid = %txid, error = %e, "the offer of a forgotten payment reached no broadcaster");
                 Vec::new()
             });
+            self.record_post_answers(&[txid.to_string()], &words).await;
             let was_answered = answered(&words, txid);
             if was_answered && !heard {
                 self.broadcasters_answered().await?;

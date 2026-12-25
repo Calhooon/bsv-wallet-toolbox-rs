@@ -80,14 +80,30 @@ async fn a_payment_a_broadcaster_took_is_not_given_up_however_many_refusals_foll
     }
 }
 
-/// The other side: refusals alone leave the payment its user's to give up.
+/// The other side: a payment both broadcasters refused definitively, any
+/// number of times, is its user's to give up; one a broadcaster only failed
+/// to answer, or called a double spend, is not (#945).
 #[tokio::test]
 async fn a_payment_nobody_took_is_given_up_after_any_number_of_refusals() {
+    let definitive = |txid: &str| {
+        let mut words = refused(txid);
+        for (word, code) in words.iter_mut().zip(["465", "461"]) {
+            *word = double_spend_post_beef_result(&word.name, txid, RIVAL);
+            word.txid_results[0].status = code.to_string();
+            word.txid_results[0].double_spend = false;
+        }
+        words
+    };
     for refusals in [1, 40] {
         let (store, w, funds) = funded(1).await;
         let paid = pay(&w, 1000).await;
         for _ in 0..refusals {
             post(&store, &paid, refused(&paid)).await;
+        }
+        assert!(try_abort(&w, &paid).await.is_err(), "one did not answer");
+        assert_eq!(coin(&store, &funds[0]).await, (false, Some(paid.clone())));
+        for _ in 0..refusals {
+            post(&store, &paid, definitive(&paid)).await;
         }
         try_abort(&w, &paid).await.unwrap();
         assert_eq!(coin(&store, &funds[0]).await, (true, None));

@@ -520,6 +520,67 @@ pub struct PurgeResults {
     pub log: String,
 }
 
+/// What a store knows of the posts of one transaction of its wallet (#945):
+/// whether its bytes were ever written as leaving for a broadcaster, and what
+/// each broadcaster that received them answered last.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostRecord {
+    /// The transaction's txid; empty for an action that has none yet.
+    pub txid: String,
+    /// The store wrote, ahead of a post, that the bytes were leaving. `false`
+    /// is "no record", not "never posted": a version from before the record
+    /// posts and writes none.
+    pub written_as_leaving: bool,
+    /// A post written as leaving has no answer on record: the call failed,
+    /// the process ended before the answer was written, or the bytes rode in
+    /// the bundle of another transaction and no answer names them.
+    pub unanswered: bool,
+    /// Each broadcaster's newest recorded answer, by its name.
+    pub answers: Vec<PostAnswer>,
+}
+
+/// One broadcaster's newest recorded answer to a post of a transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostAnswer {
+    /// The broadcaster's name, as its answer gave it.
+    pub broadcaster: String,
+    /// What it said of the transaction: its status for it (`success`, a
+    /// rejection code, `rejected`), `doubleSpend`, `orphanMempool`,
+    /// `serviceError`, or the error of an answer that did not name it.
+    pub answer: String,
+    /// The answer says the broadcaster did not take the transaction and
+    /// holds none of it: a definitive refusal that names it. A take, "already
+    /// known", an orphan hold, a double-spend word, a timeout, a rate limit
+    /// and any fault of the call are not.
+    pub keeps_nothing: bool,
+}
+
+impl PostRecord {
+    /// Why the bytes may still be with a broadcaster, or `None`: nothing was
+    /// written as leaving, or every post was answered and every broadcaster
+    /// on record keeps nothing. `abortAction` refuses on a `Some`.
+    pub fn left(&self) -> Option<String> {
+        if !self.written_as_leaving {
+            return None;
+        }
+        if self.unanswered {
+            return Some("handed to a broadcaster, with no answer on record".to_string());
+        }
+        let held = self.answers.iter().find(|answer| !answer.keeps_nothing)?;
+        Some(format!(
+            "handed to {}, which answered '{}'",
+            held.broadcaster, held.answer
+        ))
+    }
+
+    /// Whether [`Self::left`] names a reason.
+    pub fn may_have_left(&self) -> bool {
+        self.left().is_some()
+    }
+}
+
 /// Result from reviewing storage status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -588,6 +649,19 @@ pub trait WalletStorageReader: Send + Sync {
         &self,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>>;
+
+    /// The post record of one transaction of the wallet's, named by its txid
+    /// or its reference (#945): whether its bytes were written as leaving and
+    /// what each broadcaster answered. It reads only and asks no service. A
+    /// storage that keeps no such record answers `InvalidOperation`, and so
+    /// does a remote store (`StorageClient`): the storage wire has no method
+    /// for it, and none is sent.
+    async fn post_record(&self, auth: &AuthId, of: &str) -> Result<PostRecord> {
+        let _ = (auth, of);
+        Err(crate::Error::InvalidOperation(
+            "this storage does not answer the post record of a transaction".to_string(),
+        ))
+    }
 
     /// Find transactions matching criteria.
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>>;

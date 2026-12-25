@@ -1042,6 +1042,8 @@ pub(crate) async fn record_stored_post_words(
             .bind(txid)
             .execute(&mut *tx)
             .await?;
+        // What each broadcaster answered of it, for the abort's guard.
+        super::post_record::answered_on(&mut tx, txid, words).await?;
     }
     super::storage_sqlx::commit(tx).await
 }

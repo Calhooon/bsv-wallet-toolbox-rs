@@ -12,9 +12,13 @@
 //! `built`, and refused once any acceptance wrote `announced`. This follows
 //! the stack's wallet charter section 5 (`wallet.md:97-98`), `tracker.md:25`,
 //! and broadcaster B4 (d) and section 6 item 2. An `unproven` transaction
-//! always records acceptance. A `sending` transaction is still abortable
-//! when no instance accepted, including when every named instance refused.
-//! Its label alone does not say whether the post was accepted.
+//! always records acceptance. A `sending` transaction is abortable only
+//! where its bytes cannot be with a broadcaster (#945, `post_record.rs`): it
+//! was never written as leaving, or every post of it was answered and every
+//! broadcaster on record keeps nothing of it. A post with no answer on
+//! record counts as left; nobody is asked, and no clock ends the refusal.
+//! One with no such record (an earlier version's) is answered by the words
+//! below alone. Its label alone does not say whether the post was accepted.
 //!
 //! Acceptance is read from the transaction, its proof request (`unmined`,
 //! `callback`, `unconfirmed`, `completed`, `unfail`, a proof link) and post
@@ -76,11 +80,11 @@ const NON_ABORTABLE_STATUSES: &[TransactionStatus] =
 
 /// Transaction entity from database.
 #[derive(Debug)]
-struct TransactionRecord {
+pub(super) struct TransactionRecord {
     transaction_id: i64,
     status: String,
     is_outgoing: bool,
-    txid: Option<String>,
+    pub(super) txid: Option<String>,
 }
 
 /// Which abort a transaction's status calls for.
@@ -188,6 +192,24 @@ pub(crate) async fn abort_on(
         };
         if let Some(word) = word {
             return Err(accepted("abort action", txid, &word).abort_accepted(
+                reference,
+                bsv_rs::WalletRefusalClass::InvalidOperation,
+                Some(txid),
+                Some(&tx.status),
+                Some(&word),
+            ));
+        }
+        // THE RULE OF A POST (#945, `post_record.rs`): bytes written as
+        // leaving may still be with a broadcaster unless every post of them
+        // was answered and every broadcaster on record keeps nothing. Read
+        // from the store alone, under this write; nobody is asked. A payment
+        // with no such record is answered by its status, below.
+        let record = super::post_record::read_on(&mut db_tx, txid).await?;
+        if let Some(word) = record.left() {
+            return Err(Error::InvalidTransactionStatus(format!(
+                "cannot abort action: transaction {txid} was {word}; only a transaction every broadcaster keeps nothing of can be aborted"
+            ))
+            .abort_accepted(
                 reference,
                 bsv_rs::WalletRefusalClass::InvalidOperation,
                 Some(txid),
@@ -627,7 +649,7 @@ pub(crate) async fn chain_evidence_for(
 ///
 /// First searches by reference. If not found and the reference looks like
 /// a txid (64 hex characters), also searches by txid.
-async fn find_transaction(
+pub(super) async fn find_transaction(
     conn: &mut SqliteConnection,
     user_id: i64,
     reference: &str,

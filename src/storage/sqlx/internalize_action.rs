@@ -1496,6 +1496,9 @@ async fn broadcast_new_internalized_req(
         }
     };
 
+    // What each broadcaster answered of it (`post_record.rs`).
+    storage.record_post_answers(&txids, &results_vec).await;
+
     // A take is read per txid (`internalize_answer::accepting_instances`):
     // an instance whose success names another txid did not take this one.
     let accepting = internalize_answer::accepting_instances(&results_vec, txid);

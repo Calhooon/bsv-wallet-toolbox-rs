@@ -1761,6 +1761,14 @@ impl WalletStorageReader for WalletStorageManager {
         .await
     }
 
+    async fn post_record(&self, auth: &AuthId, of: &str) -> Result<crate::storage::PostRecord> {
+        self.run_as_reader(|active| async move {
+            let on_active = self.auth_on(&active, auth).await?;
+            active.post_record(&on_active, of).await
+        })
+        .await
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,

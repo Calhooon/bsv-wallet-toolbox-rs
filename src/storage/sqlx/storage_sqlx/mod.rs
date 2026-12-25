@@ -74,7 +74,9 @@ pub(super) use reasks::{history_off_schedule, history_when_taken, record_last_ta
 pub(crate) use retirement::RetireBasis;
 pub use retirement::RetireOutcome;
 pub(super) use send_waiting::append_req_history_note;
-pub(in crate::storage::sqlx) use send_waiting::{keep_newest_notes, REQ_HISTORY_NOTES_KEPT};
+pub(in crate::storage::sqlx) use send_waiting::{
+    history_object, keep_newest_notes, REQ_HISTORY_NOTES_KEPT,
+};
 use stale_proofs::demote_linked_proof_on;
 pub(super) use stale_proofs::{demote_stale_proof_on, live_rows_on};
 pub(super) use sync_state::find_or_insert_sync_state_on;
