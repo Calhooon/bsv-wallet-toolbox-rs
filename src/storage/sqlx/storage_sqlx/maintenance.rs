@@ -106,7 +106,7 @@ impl StorageSqlx {
         auth: &AuthId,
         aged_limit: chrono::DateTime<chrono::Utc>,
     ) -> Result<ReviewStatusResult> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
         let mut log = String::new();
 
         // 1. Find aged proven_tx_reqs that may need attention
@@ -161,7 +161,7 @@ impl StorageSqlx {
         // status it was read in.
         let mut fixed = 0usize;
         for (tx_id, txid, tx_status, req_status, proven_tx_id) in &mismatches {
-            if let Some(line) = self
+            if let Some(line) = store
                 .fix_mismatch(*tx_id, txid, tx_status, req_status, *proven_tx_id)
                 .await?
             {
@@ -252,7 +252,7 @@ impl StorageSqlx {
         auth: &AuthId,
         params: PurgeParams,
     ) -> Result<PurgeResults> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
         let mut count = 0u32;
         let mut log = String::new();
 
@@ -289,7 +289,7 @@ impl StorageSqlx {
             .bind(chrono::Utc::now())
             .bind(user_id)
             .bind(cutoff)
-            .write_on(self)
+            .write_on(&store)
             .await?;
             let rows = result.rows_affected() as u32;
             if rows > 0 {
@@ -311,7 +311,7 @@ impl StorageSqlx {
                 "#,
             )
             .bind(cutoff)
-            .write_on(self)
+            .write_on(&store)
             .await?;
             let rows = result.rows_affected() as u32;
             if rows > 0 {
@@ -327,7 +327,7 @@ impl StorageSqlx {
                 .bind(cutoff)
                 .bind(crate::storage::sqlx::stored_spenders::WITHHELD_EVENT)
                 .bind(crate::storage::sqlx::contested_change::CONTESTED_INPUT_EVENT)
-                .write_on(self)
+                .write_on(&store)
                 .await?;
         let rows = result.rows_affected() as u32;
         if rows > 0 {

@@ -62,8 +62,9 @@ Write operations (extends `WalletStorageReader`):
 |--------|-------------|
 | `make_available()` | Initialize storage, return settings |
 | `migrate()` | Run database migrations |
-| `destroy()` | Delete all storage data |
-| `find_or_insert_user()` | Get the store's user, or make it; a store holds one wallet, and another identity is refused (`SharedStore`) |
+| `destroy()` | Delete all storage data, whoever's: for the one who owns the store |
+| `destroy_for()` | The same for an identity: refused (`SharedStore`), nothing deleted, where another user holds the store's wallet. What `Wallet::destroy` and the manager's call |
+| `find_or_insert_user()` | Get a user, or make it; a store holds one wallet, and where another user holds it the identity is refused (`SharedStore`) |
 | `abort_action()` | Cancel an in-progress action |
 | `create_action()` | Create a new transaction action |
 | `process_action()` | Process action after signing |
@@ -150,7 +151,7 @@ impl AuthId {
 }
 ```
 
-Every storage operation requires an `AuthId` to identify the authenticated user. It is the pair one store gave (`find_or_insert_user`, or the manager's `get_auth`); `StorageSqlx` serves one identity: another is refused with `SharedStore`, and a number that is not its user's, or none, with `AuthenticationRequired`.
+Every storage operation requires an `AuthId` to identify the authenticated user. It is the pair one store gave (`find_or_insert_user`, or the manager's `get_auth`); `StorageSqlx` serves one identity once it holds something: another is refused with `SharedStore`, and a number that is not its user's, or none, with `AuthenticationRequired`.
 
 ### Storage Info
 

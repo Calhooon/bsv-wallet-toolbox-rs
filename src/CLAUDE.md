@@ -332,7 +332,7 @@ Entity structures in `storage/entities/` are designed for cross-SDK compatibilit
 
 ### Authentication Model
 
-All storage operations require an `AuthId` containing the user's identity public key (hex string). A `StorageSqlx` holds one wallet: `find_or_insert_user` makes its user once and refuses any other identity (`Error::SharedStore`).
+All storage operations require an `AuthId` containing the user's identity public key (hex string). A `StorageSqlx` holds one wallet: once a user holds something in it, any other identity is refused (`Error::SharedStore`).
 
 ### Async Runtime
 
