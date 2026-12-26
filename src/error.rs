@@ -247,8 +247,8 @@ pub enum Error {
     #[error("Sync conflict: {0}")]
     SyncConflict(String),
 
-    /// A store holds one wallet. The wallet asked for is another than the one
-    /// it holds; or several of its users hold one, as versions before 0.14 let
+    /// A store holds one wallet. The identity asked for is another than the
+    /// one that holds it; or several of its users hold one, as versions before 0.14 let
     /// them, and it is not opened, its file as SQLite reads it; or another
     /// program wrote a second into it while it was open. A user that holds
     /// nothing is no wallet. Nothing is written. A host whose store holds

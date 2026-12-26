@@ -25,8 +25,8 @@ impl StorageSqlx {
     /// row. It answers through the judgment every other call does, so a host
     /// may ask it straight after the opening: where another user holds a
     /// wallet it is refused (`Error::SharedStore`); while no user holds
-    /// anything nobody is, whatever rows `users` has, and the call takes the
-    /// store for nobody.
+    /// anything nobody is, whatever rows `users` has, and asking gives the store
+    /// to nobody.
     pub async fn find_user(&self, identity_key: &str) -> Result<Option<TableUser>> {
         if !self.serves(identity_key).await?
             && !has_users_on(&mut *self.pool().acquire().await?).await?
