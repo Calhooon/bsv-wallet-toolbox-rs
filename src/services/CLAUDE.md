@@ -710,6 +710,18 @@ server, a bundle of an unproven ancestor and its child),
 Arcade mode) and `tests/batch_member_read_tests.rs` (Arcade's member reads
 through the provider and the create door).
 
+## Whether the broadcaster holds it
+
+Every entry also says whether its broadcaster holds the transaction after the
+answer: `PostTxResultForTxid::holding` (`Holds`, `DoesNotHold`, `NotKnown`, the
+default; #1021). It is the one thing the post record reads
+(`storage/sqlx/post_record.rs`), apart from `status`, which decides the
+outcome. A provider sets `DoesNotHold` only from its service's own refusal of
+the transaction, and leaves what it cannot place `NotKnown`. The table by
+provider: `docs/ARCHITECTURE.md`. The explorers' two readers share
+`providers/node_word.rs`, the node's `sendrawtransaction` texts; no answer of
+Bitails with `-26` is recorded. Witnesses: `holding_tests.rs`.
+
 ## The already-known answers
 
 A broadcaster's own answer that it already holds the transaction (in its
