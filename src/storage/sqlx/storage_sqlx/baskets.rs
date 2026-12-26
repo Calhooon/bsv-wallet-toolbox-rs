@@ -104,7 +104,7 @@ impl StorageSqlx {
         // Create new default basket
         let now = Utc::now();
 
-        let mut tx = self.write_tx().await?;
+        let mut tx = self.of_user(user_id).write_tx().await?;
         let basket_id = insert_default_basket_on(&mut tx, user_id, now).await?;
         super::commit(tx).await?;
 
