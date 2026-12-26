@@ -178,6 +178,7 @@ fn word(status: &str, double_spend: bool, competitor: Option<&str>) -> PostBeefR
             competing_txs: competitor.map(|c| vec![c.to_string()]),
             data: Some(format!("ARC answered {status}")),
             service_error: false,
+            holding: bsv_wallet_toolbox_rs::Holding::NotKnown,
             block_hash: None,
             block_height: None,
             notes: vec![],

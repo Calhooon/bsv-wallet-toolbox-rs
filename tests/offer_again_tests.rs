@@ -22,9 +22,9 @@ use bsv_wallet_toolbox_rs::services::cadence::OfferPace;
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
 use bsv_wallet_toolbox_rs::{
-    Chain, GetStatusForTxidsResult, Monitor, MonitorOptions, MonitorStorage, PostBeefResult,
-    PostTxResultForTxid, Services, ServicesOptions, StorageSqlx, TxStatusDetail, Wallet,
-    WalletServices, WalletStorageProvider, WalletStorageWriter,
+    Chain, GetStatusForTxidsResult, Holding, Monitor, MonitorOptions, MonitorStorage,
+    PostBeefResult, PostTxResultForTxid, Services, ServicesOptions, StorageSqlx, TxStatusDetail,
+    Wallet, WalletServices, WalletStorageProvider, WalletStorageWriter,
 };
 use offer_clock::last_post_at;
 
@@ -92,6 +92,11 @@ fn post_answer(post: Post, txid: &str) -> MockResponse<Vec<PostBeefResult>> {
             competing_txs: (post == Post::NamesRival).then(|| vec![RIVAL.repeat(32)]),
             data: Some(format!("{post:?}")),
             service_error: post == Post::Unavailable,
+            holding: match post {
+                Post::Takes | Post::NamesRival | Post::Orphan => Holding::Holds,
+                Post::Refuses => Holding::DoesNotHold,
+                _ => Holding::NotKnown,
+            },
             block_hash: None,
             block_height: None,
             notes: vec![],

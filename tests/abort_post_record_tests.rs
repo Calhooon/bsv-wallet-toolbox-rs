@@ -27,7 +27,7 @@ use bsv_rs::wallet::{
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::services::{
     BlockHeader, BroadcastStatus, FiatCurrency, GetBeefResult, GetMerklePathResult, GetRawTxResult,
-    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult,
+    GetUtxoStatusOutputFormat, GetUtxoStatusResult, Holding, NLockTimeInput, PostBeefResult,
     PostTxResultForTxid, UtxoVerdict, WalletServices,
 };
 use bsv_wallet_toolbox_rs::storage::{
@@ -89,6 +89,11 @@ fn entry(txid: &str, status: &str, data: &str) -> PostTxResultForTxid {
         data: Some(data.to_string()),
         orphan_mempool: false,
         service_error: false,
+        holding: match status {
+            "success" => Holding::Holds,
+            "465" => Holding::DoesNotHold,
+            _ => Holding::NotKnown,
+        },
         block_hash: None,
         block_height: None,
         notes: vec![],
@@ -111,6 +116,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
             None,
             each(&|t| PostTxResultForTxid {
                 double_spend: true,
+                holding: Holding::Holds,
                 ..entry(t, "error", "DOUBLE_SPEND_ATTEMPTED")
             }),
         ),
@@ -119,6 +125,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
             None,
             each(&|t| PostTxResultForTxid {
                 orphan_mempool: true,
+                holding: Holding::Holds,
                 ..entry(t, "error", "SEEN_IN_ORPHAN_MEMPOOL")
             }),
         ),
@@ -129,6 +136,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
             None,
             each(&|t| PostTxResultForTxid {
                 service_error: true,
+                holding: Holding::NotKnown,
                 ..entry(t, "error", "the service failed")
             }),
         ),
@@ -952,6 +960,30 @@ async fn a_post_cut_off_is_open_until_the_next_posts_words() {
     s.answers(REFUSED);
     s.send_waiting().await;
     assert_eq!(s.abort(&txid).await, ("aborted", true));
+}
+
+/// `in_flight` is a post out NOW (#1021), apart from `unanswered`: true from
+/// the first post's start until the last one's words, and false after a post
+/// that was cut off, which only a later post settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_in_flight_now_reads_apart_from_one_not_answered() {
+    let s = Arc::new(scene().await);
+    let flight = two_in_flight(&s, Door::Create, Door::Pass, [REFUSED, REFUSED]).await;
+    let txid = flight.txid;
+    let state = |record: PostRecord| (record.in_flight, record.unanswered);
+    let [older, newer] = flight.posts;
+    assert_eq!(state(s.record(&txid).await), (true, true), "both out");
+    reports(&older.0, older.1).await;
+    assert_eq!(state(s.record(&txid).await), (true, true), "one out");
+    reports(&newer.0, newer.1).await;
+    // Neither was alone: nothing is out, and what they left is not known.
+    assert_eq!(state(s.record(&txid).await), (false, true), "none out");
+    passes_over(&s, &txid, REFUSED).await;
+    assert_eq!(state(s.record(&txid).await), (false, false), "settled");
+
+    let s = scene().await;
+    let cut_off = payment(&s, State::ByTheMonitor(Answer::Never)).await;
+    assert_eq!(state(s.record(&cut_off).await), (false, true), "cut off");
 }
 
 /// STAYS REFUSED: a post in flight over a record on which every broadcaster

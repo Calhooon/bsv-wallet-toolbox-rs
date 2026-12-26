@@ -50,8 +50,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::services::traits::{
-    BlockHeader, GetMerklePathResult, GetStatusForTxidsResult, PostBeefDelivery, PostBeefResult,
-    PostTxResultForTxid, TxStatusDetail, POST_BEEF_NOTHING_SENT, TX_STATUS_ORPHAN,
+    BlockHeader, GetMerklePathResult, GetStatusForTxidsResult, Holding, PostBeefDelivery,
+    PostBeefResult, PostTxResultForTxid, TxStatusDetail, POST_BEEF_NOTHING_SENT, TX_STATUS_ORPHAN,
 };
 use crate::{Error, Result};
 
@@ -451,6 +451,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(format!("EF conversion failed: {}", e)),
                     service_error: true,
+                    holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note(&self.name, "postBeefEfConversionError")],
@@ -527,6 +528,7 @@ impl Arcade {
                         competing_txs: None,
                         data: Some(note.clone()),
                         service_error: false,
+                        holding: Holding::Holds,
                         block_hash: None,
                         block_height: None,
                         notes: vec![make_note(&self.name, &note)],
@@ -573,6 +575,13 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(tx_status),
                     service_error: unnamed,
+                    holding: if unnamed {
+                        Holding::NotKnown
+                    } else if double_spend {
+                        Holding::Holds
+                    } else {
+                        Holding::DoesNotHold
+                    },
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note(&self.name, "postBeefFatalStatus")],
@@ -592,6 +601,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(tx_status),
                     service_error: false,
+                    holding: Holding::Holds,
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note(&self.name, "postBeefOrphan")],
@@ -621,6 +631,11 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(detail),
                     service_error: unnamed,
+                    holding: if unnamed {
+                        Holding::NotKnown
+                    } else {
+                        Holding::DoesNotHold
+                    },
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note(&self.name, "postBeefRejected")],
@@ -639,6 +654,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(detail),
                     service_error: true,
+                    holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note(&self.name, "postBeefServiceError")],
@@ -655,6 +671,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(format!("Request failed: {}", e)),
                     service_error: true,
+                    holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note(&self.name, "postBeefCatch")],
@@ -719,6 +736,17 @@ impl Arcade {
             }
         };
         let entry = |status: &str, what: &str, double_spend, orphan_mempool, service_error| {
+            // As the submit answer: it keeps a double spend contending and
+            // an orphan waiting.
+            let holding = if service_error {
+                Holding::NotKnown
+            } else if double_spend || orphan_mempool || status == "success" {
+                Holding::Holds
+            } else if status == crate::storage::broadcast::STATUS_REJECTED {
+                Holding::DoesNotHold
+            } else {
+                Holding::NotKnown
+            };
             PostTxResultForTxid {
                 txid: txid.to_string(),
                 status: status.to_string(),
@@ -727,6 +755,7 @@ impl Arcade {
                 competing_txs: None,
                 data: Some(info.tx_status.clone()),
                 service_error,
+                holding,
                 block_hash: None,
                 block_height: None,
                 notes: vec![make_note(&self.name, what)],

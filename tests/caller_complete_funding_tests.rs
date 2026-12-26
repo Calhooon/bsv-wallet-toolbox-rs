@@ -473,6 +473,7 @@ async fn definitive_rejection_is_a_hint_that_keeps_the_action_sending() {
                 competing_txs: None,
                 data: Some("ARC rejected transaction: fee too low (HTTP 465)".to_string()),
                 service_error: false,
+                holding: bsv_wallet_toolbox_rs::Holding::DoesNotHold,
                 block_hash: None,
                 block_height: None,
                 notes: vec![],
