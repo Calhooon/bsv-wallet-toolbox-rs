@@ -558,9 +558,12 @@ pub struct PostAnswer {
     /// `serviceError`. `None` where it was silent: its call erred, or its
     /// answer had no entry for the transaction.
     pub answer: Option<String>,
-    /// The answer says the broadcaster did not take the transaction and
-    /// holds none of it: a definitive refusal that names it. A take, "already
-    /// known", an orphan hold, a double-spend word and silence are not.
+    /// The broadcaster holds none of the transaction after its answer, as
+    /// its provider says (`PostTxResultForTxid::holding`, #1021), apart from
+    /// the word in `answer`: an explorer's node that refuses a
+    /// `doubleSpend` keeps nothing of it, where ARC and Arcade keep one
+    /// contending. A take, "already known", an answer that is no word about
+    /// the transaction and silence are not.
     pub keeps_nothing: bool,
 }
 

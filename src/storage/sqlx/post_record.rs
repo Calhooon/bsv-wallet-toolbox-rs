@@ -86,19 +86,20 @@
 //! (`PostBeefResult::sent_nothing`) names no broadcaster.
 //!
 //! KEEPS NOTHING ([`keeps_nothing`]) is one broadcaster's answer where every
-//! entry naming the transaction is a definitive refusal
-//! (`broadcast::is_definitive_rejection`: a rejection code, `rejected` or
-//! `invalid`, no service fault, no orphan hold) and none is flagged a double
-//! spend. Everything else is not: a take, "already known", an orphan hold, a
-//! double-spend word (the broadcaster holds both spends), the bare `error`,
-//! and silence.
+//! entry naming the transaction says it does not hold it
+//! (`PostTxResultForTxid::holding`, #1021). The provider alone knows what
+//! its service's answer means and sets that; no status word is read here.
+//! ARC and Arcade keep a double spend contending and an orphan waiting, so
+//! such a word of theirs holds; the explorers' node keeps neither, so a
+//! refusal they relay keeps nothing whatever its reason. An answer whose
+//! provider does not know, and silence, are not "keeps nothing".
 //!
 //! THE RULE ([`PostRecord::left`], on the record
 //! [`StorageSqlx::post_record_on`](super::StorageSqlx) reads): a payment may
 //! have left while a post of it is in flight in this process, and where it
 //! is written as leaving and is dirty, or no broadcaster is on its record,
-//! or any broadcaster is holding. So only a post of it, alone, that every
-//! broadcaster it reached refused definitively makes it abortable; one with
+//! or any broadcaster is holding. So only a post of it, alone, after which
+//! no broadcaster it reached holds it makes it abortable; one with
 //! no such record is answered by its status, as before this record was
 //! kept. No clock ends it. Who received the bytes of a post that ended with
 //! no words at all is not known to the store: the next solo post settles
@@ -108,8 +109,7 @@ use sqlx::sqlite::SqliteConnection;
 
 use super::storage_sqlx::history_object;
 use crate::error::Result;
-use crate::services::PostBeefResult;
-use crate::storage::broadcast::is_definitive_rejection;
+use crate::services::{Holding, PostBeefResult, PostTxResultForTxid};
 use crate::storage::{Own, PostAnswer, PostRecord};
 
 /// The reference's note that a request was handed to a broadcaster.
@@ -129,25 +129,24 @@ pub(crate) fn is_submission_started(note: &serde_json::Value) -> bool {
 /// Does `word`, one broadcaster's answer to a post, say that it holds nothing
 /// of `txid` (the module's head)?
 pub(crate) fn keeps_nothing(word: &PostBeefResult, txid: &str) -> bool {
-    let mut entries = word.txid_results.iter().filter(|r| r.txid == txid);
-    let refuses =
-        |r: &crate::services::PostTxResultForTxid| is_definitive_rejection(r) && !r.double_spend;
-    entries.clone().next().is_some() && entries.all(refuses)
+    let mut entries = entries_of(word, txid).peekable();
+    entries.peek().is_some() && entries.all(|r| r.holding == Holding::DoesNotHold)
+}
+
+/// `word`'s entries that name `txid`.
+fn entries_of<'a>(
+    word: &'a PostBeefResult,
+    txid: &'a str,
+) -> impl Iterator<Item = &'a PostTxResultForTxid> {
+    word.txid_results.iter().filter(move |r| r.txid == txid)
 }
 
 /// `word`'s answer about `txid` as it is kept: the status of its entry for
 /// the transaction; none (silent) where it has no entry for it.
 fn answer_of(word: &PostBeefResult, txid: &str) -> Option<String> {
-    let entries: Vec<_> = word
-        .txid_results
-        .iter()
-        .filter(|r| r.txid == txid)
-        .collect();
     // The entry that says the most against "keeps nothing".
-    let held = entries
-        .iter()
-        .find(|r| !is_definitive_rejection(r) || r.double_spend);
-    let entry = held.or(entries.first())?;
+    let held = entries_of(word, txid).find(|r| r.holding != Holding::DoesNotHold);
+    let entry = held.or_else(|| entries_of(word, txid).next())?;
     let answer = match entry {
         entry if entry.double_spend => "doubleSpend",
         entry if entry.orphan_mempool => "orphanMempool",
@@ -649,8 +648,8 @@ impl super::StorageSqlx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::PostTxResultForTxid;
 
+    /// An entry as a broadcaster's own provider writes it for `status`.
     fn entry(txid: &str, status: &str) -> PostTxResultForTxid {
         PostTxResultForTxid {
             txid: txid.to_string(),
@@ -660,7 +659,11 @@ mod tests {
             data: None,
             orphan_mempool: false,
             service_error: false,
-            holding: crate::services::Holding::NotKnown,
+            holding: match status {
+                "success" => Holding::Holds,
+                "465" | "rejected" | "invalid" => Holding::DoesNotHold,
+                _ => Holding::NotKnown,
+            },
             block_hash: None,
             block_height: None,
             notes: vec![],
@@ -699,18 +702,59 @@ mod tests {
             (vec![entry(&other, "465")], None, false),
             (vec![], None, false),
             (
-                vec![flagged("rejected", |e| e.double_spend = true)],
+                vec![flagged("rejected", |e| {
+                    e.double_spend = true;
+                    e.holding = Holding::Holds;
+                })],
                 Some("doubleSpend"),
                 false,
             ),
             (
-                vec![flagged("465", |e| e.orphan_mempool = true)],
+                vec![flagged("465", |e| {
+                    e.orphan_mempool = true;
+                    e.holding = Holding::Holds;
+                })],
                 Some("orphanMempool"),
                 false,
             ),
             (
-                vec![flagged("465", |e| e.service_error = true)],
+                vec![flagged("465", |e| {
+                    e.service_error = true;
+                    e.holding = Holding::NotKnown;
+                })],
                 Some("serviceError"),
+                false,
+            ),
+            // The fact decides, not the word: an explorer's node refuses a
+            // conflict, an orphan and a script and keeps none of them, and
+            // a refusal whose provider does not know is no refusal.
+            (
+                vec![flagged("error", |e| {
+                    e.double_spend = true;
+                    e.holding = Holding::DoesNotHold;
+                })],
+                Some("doubleSpend"),
+                true,
+            ),
+            (
+                vec![flagged("error", |e| {
+                    e.orphan_mempool = true;
+                    e.holding = Holding::DoesNotHold;
+                })],
+                Some("orphanMempool"),
+                true,
+            ),
+            (
+                vec![flagged("error", |e| {
+                    e.service_error = true;
+                    e.holding = Holding::DoesNotHold;
+                })],
+                Some("serviceError"),
+                true,
+            ),
+            (
+                vec![flagged("465", |e| e.holding = Holding::NotKnown)],
+                Some("465"),
                 false,
             ),
             // One entry of two that names it is not a refusal.
