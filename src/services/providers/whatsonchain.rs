@@ -99,13 +99,25 @@ const ALREADY_KNOWN_BODIES: [(&str, &str); 3] = [
 /// answers every error of a call under HTTP 500.
 const NODE_ANSWERED: &str = "unexpected response code 500: ";
 
+/// The text of a refused broadcast's body. `WhatsOnChain` answers it as a
+/// JSON string, in quotes with a newline after it
+/// (`"unexpected response code 500: Missing inputs"`); a body that is no JSON
+/// string is read as it is.
+fn refused_text(body: &str) -> std::borrow::Cow<'_, str> {
+    let body = body.trim();
+    serde_json::from_str::<String>(body)
+        .map_or(std::borrow::Cow::Borrowed(body), std::borrow::Cow::Owned)
+}
+
 /// Whether `WhatsOnChain`'s node holds a transaction it did not take, by the
 /// answer's `status` and `body`. The node's word is what follows
-/// [`NODE_ANSWERED`], read by [`node_word`]; a body without it, one whose
-/// word is not about the transaction, and a refusal under a 5xx of
-/// `WhatsOnChain`'s own are faults of the call.
+/// [`NODE_ANSWERED`] in the body's text ([`refused_text`]), read by
+/// [`node_word`]; a body without it, one whose word is not about the
+/// transaction, and a refusal under a 5xx of `WhatsOnChain`'s own are faults
+/// of the call.
 fn relayed_holding(status: StatusCode, body: &str) -> Holding {
-    let Some(word) = body.trim().strip_prefix(NODE_ANSWERED) else {
+    let text = refused_text(body);
+    let Some(word) = text.strip_prefix(NODE_ANSWERED) else {
         return Holding::NotKnown;
     };
     if node_word::has_it(word) {
@@ -1286,6 +1298,51 @@ fn make_note(what: &str) -> HashMap<String, serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The body `WhatsOnChain` answered on 2026-12-26 for a transaction whose
+    /// input does not exist, byte for byte: a JSON string in quotes, a newline
+    /// after it, under HTTP 400. Its node refuses the transaction and holds
+    /// nothing of it; the same words without the quotes read the same.
+    #[test]
+    fn a_relayed_refusal_is_read_in_quotes_and_without() {
+        let refused = StatusCode::BAD_REQUEST;
+        for body in [
+            "\"unexpected response code 500: Missing inputs\"\n",
+            "unexpected response code 500: Missing inputs",
+            "\"unexpected response code 500: 16: mandatory-script-verify-flag-failed\"\n",
+        ] {
+            assert_eq!(
+                relayed_holding(refused, body),
+                Holding::DoesNotHold,
+                "{body:?}"
+            );
+        }
+        for body in [
+            "\"unexpected response code 500: Transaction already in the mempool\"\n",
+            "\"unexpected response code 500: 257: txn-already-known\"\n",
+        ] {
+            assert_eq!(relayed_holding(refused, body), Holding::Holds, "{body:?}");
+        }
+        for body in [
+            "\"Work queue depth exceeded\"\n",
+            "",
+            "\"",
+            "<html>502</html>",
+        ] {
+            assert_eq!(
+                relayed_holding(refused, body),
+                Holding::NotKnown,
+                "{body:?}"
+            );
+        }
+        assert_eq!(
+            relayed_holding(
+                StatusCode::BAD_GATEWAY,
+                "\"unexpected response code 500: Missing inputs\"\n"
+            ),
+            Holding::NotKnown
+        );
+    }
 
     #[test]
     fn test_woc_url_construction() {

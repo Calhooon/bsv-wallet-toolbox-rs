@@ -99,7 +99,8 @@ fn recorded(host: &str, says: Says, txid: &str) -> LoopbackAnswer {
     let text = |status, body: &str| {
         LoopbackAnswer::status(status, body).with_header("content-type", "application/json")
     };
-    let relayed = |said: &str| text(400, &format!("unexpected response code 500: {said}"));
+    // As the service answers it: a JSON string in quotes, a newline after.
+    let relayed = |said: &str| text(400, &format!("\"unexpected response code 500: {said}\"\n"));
     match (host, says) {
         (_, Says::Silent) => LoopbackAnswer::SendFault,
         (BITAILS, Says::Refuses) => text(
