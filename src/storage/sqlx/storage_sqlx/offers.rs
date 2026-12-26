@@ -339,8 +339,8 @@ impl StorageSqlx {
                 return Ok("unproven");
             }
         }
-        let now = Utc::now();
         let mut tx = self.write_tx().await?;
+        let now = Utc::now();
         // Read again in this write: a take or an own row written meanwhile
         // keeps the payment.
         let current: Option<String> = sqlx::query_scalar(

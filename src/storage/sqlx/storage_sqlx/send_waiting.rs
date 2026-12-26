@@ -158,7 +158,9 @@ impl StorageSqlx {
         sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
             .bind(i64::from(attempts))
             .bind(history)
-            .bind(now)
+            // The time of this write, not of the pass: a stamp set back
+            // would hide the post's words from a sync made in between.
+            .bind(chrono::Utc::now())
             .bind(req.proven_tx_req_id)
             .execute(&mut *tx)
             .await?;
@@ -548,7 +550,7 @@ impl StorageSqlx {
                     "UPDATE proven_tx_reqs SET status = 'sending', updated_at = ?, \
                      history = coalesce(?, history) WHERE proven_tx_req_id = ?",
                 )
-                .bind(now)
+                .bind(chrono::Utc::now())
                 .bind(mark.on(&req.txid, history))
                 .bind(req.proven_tx_req_id)
                 .execute(&mut *tx)

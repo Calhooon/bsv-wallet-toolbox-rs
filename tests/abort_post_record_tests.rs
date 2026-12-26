@@ -2602,3 +2602,82 @@ async fn a_report_with_no_guard_is_never_solo() {
     }
     assert!(wrong.is_empty(), "freed by a host's report: {wrong:#?}");
 }
+
+/// (6) THE RECORD GOES TO A BACKUP. A payment the backup holds is written as
+/// leaving after the last sync, carried by a receipt or by a post of its
+/// own, and its answer is lost. The write of the start moves the stamp of
+/// its request, and so does the write of the words; after `set_active` the
+/// backup refuses the abort as the store did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_to_a_backup_carries_the_record() {
+    use bsv_wallet_toolbox_rs::managers::WalletStorageManager;
+    let mut wrong = Vec::new();
+    for by in ["a receipt that carries it", "the pass", "a stored sendWith"] {
+        let s = Arc::new(scene().await);
+        let (t, coins, args, _) = match by {
+            "a stored sendWith" => {
+                let t = s.create(KEPT, &[]).await;
+                let coins = s.coins_of(&t).await;
+                let (args, receipt) = received_on(&s, &t).await;
+                (t, coins, args, receipt)
+            }
+            _ => queued_with_a_receipt_on_it(&s).await,
+        };
+        s.aged(61).await;
+        let backup = StorageSqlx::in_memory().await.unwrap();
+        let key = PrivateKey::random().public_key().to_hex();
+        backup.migrate("backup", &key).await.unwrap();
+        backup.make_available().await.unwrap();
+        let identity = s.auth.identity_key.clone();
+        for store in [&s.store, &backup] {
+            let (user, _) = store.find_or_insert_user(&identity).await.unwrap();
+            let active = store.update_user_active_storage(user.user_id, &identity);
+            active.await.unwrap();
+        }
+        let manager = WalletStorageManager::new(
+            identity.clone(),
+            Some(Arc::new(s.store.clone())),
+            Some(vec![Arc::new(backup.clone())]),
+        );
+        manager.make_available().await.unwrap();
+        manager.update_backups().await.unwrap();
+        let stamp = || async {
+            let read = sqlx::query_scalar("SELECT updated_at FROM proven_tx_reqs WHERE txid = ?");
+            let stamp: chrono::DateTime<chrono::Utc> =
+                read.bind(&t).fetch_one(s.store.pool()).await.unwrap();
+            stamp
+        };
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (synced, before) = (stamp().await, s.calls.load(SeqCst));
+        let gate = s.gate(LOST);
+        let task = match by {
+            "a receipt that carries it" => {
+                let s = s.clone();
+                tokio::spawn(async move {
+                    let _ = s.wallet.internalize_action(args, Some(ORIGIN)).await;
+                })
+            }
+            "the pass" => start(&s, Door::Pass, None),
+            _ => start(&s, Door::SendWith, Some(t.clone())),
+        };
+        assert!(s.until_posts(before + 1).await, "{by}: posts");
+        let started = stamp().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        reports(&gate, task).await;
+        let told = stamp().await;
+        let here = s.abort_holding(&t, &coins).await.0;
+        manager.set_active(&key).await.unwrap();
+        let auth = manager.get_auth(false).await.unwrap();
+        let there = manager.post_record(&auth, &t).await.unwrap();
+        let ask = AbortActionArgs {
+            reference: t.clone(),
+        };
+        let aborted = manager.abort_action(&auth, ask).await.is_ok();
+        println!("R7 (6) {by}: moved by the start {}, by the words {}; here {here}; there {there:?}, aborted {aborted}", started > synced, told > started);
+        let moved = started > synced && told > started;
+        if !moved || here != "refused" || aborted || there != s.record(&t).await {
+            wrong.push(by);
+        }
+    }
+    assert!(wrong.is_empty(), "not carried to the backup: {wrong:#?}");
+}

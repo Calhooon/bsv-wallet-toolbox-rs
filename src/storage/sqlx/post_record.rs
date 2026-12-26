@@ -35,8 +35,9 @@
 //! ([`PostMark::on`]). The mark is the reference's own note
 //! `submissionStarted` (written once, as the reference writes it,
 //! `StorageReqWrite.markSubmission`) and, under the history's `posts` key,
-//! DIRTY. The request's history travels with a sync, so a store that later
-//! holds the payment reads the same.
+//! DIRTY. The request's history travels with a sync, and every write of a
+//! mark or of words moves the row's `updated_at`, by which the sync finds it:
+//! a store that later holds the payment reads the same.
 //!
 //! THE TWO RULES of what is kept of a payment T written as leaving. Each
 //! moves one way, whatever the order of posts and reports, and one thing
@@ -277,9 +278,13 @@ async fn histories_on(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<(i6
     .await?)
 }
 
+/// The record's own write of a request's row. The row's stamp moves with it,
+/// as in every write of a mark or of words: a sync carries the rows whose
+/// stamp moved, and the record with them.
 async fn write_history_on(conn: &mut SqliteConnection, id: i64, history: String) -> Result<()> {
-    sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE proven_tx_req_id = ?")
+    sqlx::query("UPDATE proven_tx_reqs SET history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
         .bind(history)
+        .bind(chrono::Utc::now())
         .bind(id)
         .execute(&mut *conn)
         .await?;

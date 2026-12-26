@@ -1081,8 +1081,9 @@ pub(crate) async fn record_stored_post_words(
         // What each broadcaster answered of it, for the abort's guard.
         let lower = txid.to_ascii_lowercase();
         storage.report_in(own, &mut history, &lower, words);
-        sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+        sqlx::query("UPDATE proven_tx_reqs SET history = ?, updated_at = ? WHERE txid = ?")
             .bind(serde_json::Value::Object(history).to_string())
+            .bind(Utc::now())
             .bind(txid)
             .execute(&mut *tx)
             .await?;
