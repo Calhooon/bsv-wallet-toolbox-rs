@@ -228,6 +228,14 @@ async fn each_table_says_whether_its_user_is_a_wallet() {
         file.run(row).await;
         let store = file.open().await.expect(row);
         refuses(&file, &store, OTHER, 2).await;
+        let named: Vec<String> = ::sqlx::query_scalar(
+            "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c \
+             WHERE m.type = 'table' AND c.name = 'user_id' AND m.name <> 'users'",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(named.len(), holds.len() + names.len(), "{named:?}");
     }
 }
 

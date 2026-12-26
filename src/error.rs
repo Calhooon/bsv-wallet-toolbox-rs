@@ -248,9 +248,10 @@ pub enum Error {
     SyncConflict(String),
 
     /// A store holds one wallet. The wallet asked for is another than the one
-    /// it holds; or it holds several, as versions before 0.14 let it, and is
-    /// not opened, its file as SQLite reads it; or another program added one
-    /// to it while it was open. Nothing is written. A host whose store holds
+    /// it holds; or several of its users hold one, as versions before 0.14 let
+    /// them, and it is not opened, its file as SQLite reads it; or another
+    /// program wrote a second into it while it was open. A user that holds
+    /// nothing is no wallet. Nothing is written. A host whose store holds
     /// several copies each wallet into a store of its own with the version
     /// that wrote it, `getSyncChunk` out of the one and `sync_to_writer` into
     /// the other, then opens the copies with this version. A
@@ -260,7 +261,9 @@ pub enum Error {
     /// `WalletRefusalClass::InvalidOperation`.
     #[error("{SHARED_STORE}{store}{ONE_WALLET_A_STORE}")]
     SharedStore {
-        /// The store refused, its name and its storage identity key.
+        /// The store refused: its name and its storage identity key, and for
+        /// one not opened how many of its users hold a wallet, `"name" (key;
+        /// 2 of its 3 users hold a wallet)`.
         store: String,
     },
 
@@ -425,7 +428,7 @@ impl From<sqlx::Error> for Error {
                 reason: StoreBusyReason::SqliteBusy { code },
             };
         }
-        // A read of a store of several users (`storage::sqlx::one_wallet`).
+        // A read of a store of several wallets (`storage::sqlx::one_wallet`).
         let text = err.to_string();
         Error::shared_store_from(&text.replace('\u{a0}', " ")).unwrap_or(Error::SqlxError(text))
     }
