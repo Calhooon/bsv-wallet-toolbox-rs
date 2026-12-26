@@ -26,6 +26,7 @@ const FOLDERS: &str = "0247ff63637ff0d37e437108e0dbe52f2cca65bfa13c265801593617f
 const STRANGERS: &str = "034ddce357c66dc84fda1d81a55a6752ce8a440da08ad8a863b501f12292b68178";
 
 const ONCE: &str = include_str!("fixtures/data/older_version/second_key_once.sql");
+const ONLY: &str = include_str!("fixtures/data/older_version/other_only.sql");
 const AFTER: &str = include_str!("fixtures/data/older_version/other_after.sql");
 const FIRST: &str = include_str!("fixtures/data/older_version/other_first.sql");
 const TWO: &str = include_str!("fixtures/data/older_version/two_wallets.sql");
@@ -112,7 +113,7 @@ async fn a_store_another_key_read_once_is_its_owners() {
             refuses(&file, &store, OTHER, other).await;
             let (user, new) = store.find_or_insert_user(OWNER).await.unwrap();
             assert_eq!((user.user_id, new), (owner, false));
-            let root = PrivateKey::from_hex(&"11".repeat(32)).unwrap();
+            let root = root_of("11");
             let w = wallet_of(&root, &store).await;
             let before = w.balance().await.unwrap().total;
             let paid = pay(&w, sats).await;
@@ -126,32 +127,67 @@ async fn a_store_another_key_read_once_is_its_owners() {
     }
 }
 
-/// Neither key holds anything: the store serves the one that asks, whichever
-/// its number, and refuses the other while it is open.
+fn root_of(byte: &str) -> PrivateKey {
+    PrivateKey::from_hex(&byte.repeat(32)).unwrap()
+}
+
+/// Made for the owner and read once with another key, before the owner's first
+/// call: that key's is its one user, and holds nothing. No door refuses either
+/// key, a host's guard (`find_user`, straight after the opening) among them.
+/// The owner receives and pays; from then on the other key is refused.
 #[tokio::test]
-async fn a_store_nobody_holds_anything_in_serves_the_key_that_asks() {
+async fn a_store_only_another_key_read_is_the_one_that_first_holds() {
+    let file = File::of(ONLY).await;
+    let left = file.left_of(OTHER).await;
+    assert_eq!(left.len(), 1);
+    let store = StorageSqlx::open(&file.path).await.unwrap();
+    assert!(store.find_user(OWNER).await.unwrap().is_none());
+    let other = store.find_user(OTHER).await.unwrap().unwrap();
+    assert_eq!(other.user_id, 1);
+    let auth = AuthId::with_user_id(OTHER, 1);
+    let read = store.find_outputs(&auth, Default::default()).await;
+    assert!(read.unwrap().is_empty());
+    assert!(store.find_user(OWNER).await.unwrap().is_none());
+
+    store.make_available().await.unwrap();
+    let w = wallet_of(&root_of("11"), &store).await;
+    let owner = store.find_user(OWNER).await.unwrap().unwrap();
+    assert_eq!(owner.user_id, 2);
+    assert!(store.find_user(OTHER).await.unwrap().is_some());
+    fund(&root_of("11"), &w, SUFFIXES[0]).await;
+    refuses(&file, &store, OTHER, 1).await;
+    pay(&w, 700).await;
+    refuses(&file, &store, OTHER, 1).await;
+    close(store).await;
+
+    let store = file.open().await.unwrap();
+    refuses(&file, &store, OTHER, 1).await;
+    let w = wallet_of(&root_of("11"), &store).await;
+    assert!(w.balance().await.unwrap().total > 0);
+    assert_eq!(file.left_of(OTHER).await, left);
+}
+
+/// Neither key holds anything: the store serves both, by every road, and
+/// answers each its own.
+#[tokio::test]
+async fn a_store_nobody_holds_anything_in_serves_every_key_that_asks() {
     let file = File::of(ONCE).await;
-    for (asks, number, not, others) in [(FOLDERS, 2, STRANGERS, 1), (STRANGERS, 1, FOLDERS, 2)] {
-        for road in ["insert", "find", "auth"] {
-            let store = file.open().await.unwrap();
+    let store = file.open().await.unwrap();
+    for _ in 0..2 {
+        for (asks, number) in [(FOLDERS, 2), (STRANGERS, 1)] {
             let auth = AuthId::with_user_id(asks, number);
-            match road {
-                "insert" => {
-                    let (user, new) = store.find_or_insert_user(asks).await.unwrap();
-                    assert_eq!((user.user_id, new), (number, false));
-                }
-                "find" => {
-                    let user = store.find_user(asks).await.unwrap().unwrap();
-                    assert_eq!(user.user_id, number);
-                }
-                _ => {
-                    let read = store.find_outputs(&auth, Default::default()).await;
-                    assert!(read.unwrap().is_empty());
-                }
-            }
-            refuses(&file, &store, not, others).await;
+            let (user, new) = store.find_or_insert_user(asks).await.unwrap();
+            assert_eq!((user.user_id, new), (number, false));
+            let user = store.find_user(asks).await.unwrap().unwrap();
+            assert_eq!(user.user_id, number);
+            let user = store.find_user_by_id(number).await.unwrap().unwrap();
+            assert_eq!(user.identity_key, asks);
+            let read = store.find_outputs(&auth, Default::default()).await;
+            assert!(read.unwrap().is_empty());
             store.set_active(&auth, OWNER).await.unwrap();
-            close(store).await;
+            let not_its = AuthId::with_user_id(asks, 3 - number);
+            let read = store.find_outputs(&not_its, Default::default()).await;
+            assert!(matches!(read, Err(Error::AuthenticationRequired)));
         }
     }
 }
@@ -162,18 +198,104 @@ async fn a_store_nobody_holds_anything_in_serves_the_key_that_asks() {
 async fn a_store_nobody_held_is_the_one_that_first_holds() {
     let file = File::of(ONCE).await;
     let store = file.open().await.unwrap();
-    let root = PrivateKey::from_hex(&"11".repeat(32)).unwrap();
-    let w = wallet_of(&root, &store).await;
-    for who in [FOLDERS, STRANGERS] {
-        assert!(shared(store.find_or_insert_user(who).await));
+    let w = wallet_of(&root_of("11"), &store).await;
+    for (who, number) in [(FOLDERS, 2), (STRANGERS, 1)] {
+        let (user, new) = store.find_or_insert_user(who).await.unwrap();
+        assert_eq!((user.user_id, new), (number, false));
     }
-    fund(&root, &w, SUFFIXES[0]).await;
+    fund(&root_of("11"), &w, SUFFIXES[0]).await;
+    for (who, number) in [(FOLDERS, 2), (STRANGERS, 1)] {
+        refuses(&file, &store, who, number).await;
+    }
     close(store).await;
     let store = file.open().await.unwrap();
     for (who, number) in [(FOLDERS, 2), (STRANGERS, 1)] {
         refuses(&file, &store, who, number).await;
     }
     assert!(!store.find_or_insert_user(OWNER).await.unwrap().1);
+}
+
+/// A new store of this version and two handles of it, one for each identity:
+/// two clones, or the file opened twice.
+async fn fresh(opened_twice: bool) -> (File, StorageSqlx, StorageSqlx) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet.db").to_str().unwrap().to_string();
+    let file = File { dir, path };
+    let store = StorageSqlx::open(&file.path).await.unwrap();
+    store.migrate("wallet", OWNER).await.unwrap();
+    store.make_available().await.unwrap();
+    let other = match opened_twice {
+        true => file.open().await.unwrap(),
+        false => store.clone(),
+    };
+    (file, store, other)
+}
+
+/// A store of this version: both identities are served and have a row, and
+/// whichever first receives owns it. The other's calls are then refused at its
+/// own handle, and the owner goes on paying.
+#[tokio::test]
+async fn of_two_identities_the_first_to_hold_owns_the_store() {
+    for opened_twice in [false, true] {
+        for first in [0, 1] {
+            let (file, one, two) = fresh(opened_twice).await;
+            let made = [
+                (OWNER, 1, wallet_of(&root_of("11"), &one).await),
+                (OTHER, 2, wallet_of(&root_of("12"), &two).await),
+            ];
+            for (who, number, w) in &made {
+                let user = w.storage().find_user(who).await.unwrap().unwrap();
+                assert_eq!(user.user_id, *number);
+                assert_eq!(w.balance().await.unwrap().total, 0);
+            }
+            let (_, _, owner) = &made[first];
+            let (identity, number, other) = &made[1 - first];
+            fund(&root_of(["11", "12"][first]), owner, SUFFIXES[0]).await;
+            refuses(&file, other.storage(), identity, *number).await;
+            let before = file.dump().await;
+            let auth = AuthId::with_user_id(*identity, *number);
+            assert!(shared(other.storage().set_active(&auth, OWNER).await));
+            let paid = other.create_action(payment_of(600, true, true), APP).await;
+            assert!(paid.unwrap_err().to_string().contains("Shared store: "));
+            assert!(file.dump().await == before, "a refused call wrote");
+            pay(owner, 700).await;
+        }
+    }
+}
+
+/// The other identity's write had begun, past its door, when the first came to
+/// hold: it is refused by what it reads inside itself, and writes nothing.
+#[tokio::test]
+async fn a_write_that_waited_reads_that_another_has_come_to_hold() {
+    for opened_twice in [false, true] {
+        let (file, one, two) = fresh(opened_twice).await;
+        one.find_or_insert_user(OWNER).await.unwrap();
+        two.find_or_insert_user(OTHER).await.unwrap();
+        let mut first = one.write_tx().await.unwrap();
+        ::sqlx::query(
+            "INSERT INTO transactions (user_id, status, reference, is_outgoing, description) \
+             VALUES (1, 'unsigned', 'r', 1, 'd')",
+        )
+        .execute(&mut *first)
+        .await
+        .unwrap();
+        let auth = AuthId::with_user_id(OTHER, 2);
+        let now = std::time::Duration::from_millis;
+        let (waited, held) = tokio::join!(two.set_active(&auth, "elsewhere"), async {
+            tokio::time::sleep(now(300)).await;
+            first.commit().await.unwrap();
+            file.dump().await
+        });
+        assert!(shared(waited), "opened twice: {opened_twice}");
+        assert!(file.dump().await == held, "a refused write wrote");
+        // The store is not ended: it goes on serving the one that holds.
+        for store in [&one, &two] {
+            assert!(store.find_user(OWNER).await.unwrap().is_some());
+            refuses(&file, store, OTHER, 2).await;
+            let auth = AuthId::with_user_id(OWNER, 1);
+            store.set_active(&auth, OWNER).await.unwrap();
+        }
+    }
 }
 
 /// Two wallets, each with coins: not opened, no byte of it changed, and the
@@ -252,7 +374,7 @@ async fn a_write_is_refused_once_another_user_holds_something() {
     for row in [transaction, output] {
         let file = File::of(AFTER).await;
         let store = file.open().await.unwrap();
-        let root = PrivateKey::from_hex(&"11".repeat(32)).unwrap();
+        let root = root_of("11");
         let w = wallet_of(&root, &store).await;
         file.run("INSERT INTO users (identity_key) VALUES ('a third')")
             .await;
@@ -285,19 +407,31 @@ async fn a_write_reads_all_of_a_table_made_anew() {
     assert!(shared(store.set_active(&auth, OTHER).await));
 }
 
-/// Both keys at once where neither holds anything: one is served.
+/// Both keys at once where neither holds anything, each with a first row that
+/// makes it a wallet: one holds, the other is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn of_two_keys_at_once_one_is_served() {
-    let file = File::of(ONCE).await;
-    for _ in 0..8 {
+async fn of_two_keys_at_once_one_holds() {
+    for turn in 0..16 {
+        let file = File::of(ONCE).await;
         let store = file.open().await.unwrap();
+        let other = match turn % 2 {
+            0 => store.clone(),
+            _ => file.open().await.unwrap(),
+        };
+        let folders = AuthId::with_user_id(FOLDERS, 2);
+        let strangers = AuthId::with_user_id(STRANGERS, 1);
         let (one, two) = tokio::join!(
-            store.find_or_insert_user(FOLDERS),
-            store.find_or_insert_user(STRANGERS)
+            store.find_or_insert_sync_state(&folders, OWNER, "s"),
+            other.find_or_insert_sync_state(&strangers, OWNER, "s")
         );
         assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
         assert!(shared(one.and(two)));
-        close(store).await;
+        let mut conn = connect(&file.path).await;
+        let held: i64 = ::sqlx::query_scalar("SELECT COUNT(*) FROM sync_states")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(held, 1);
     }
 }
 
@@ -325,8 +459,8 @@ async fn a_read_with_another_key_leaves_no_row() {
     let file = File { dir, path };
     let store = StorageSqlx::open(&file.path).await.unwrap();
     store.migrate("wallet", OWNER).await.unwrap();
-    let owner = PrivateKey::from_hex(&"11".repeat(32)).unwrap();
-    let other = PrivateKey::from_hex(&"12".repeat(32)).unwrap();
+    let owner = root_of("11");
+    let other = root_of("12");
     let w = wallet_of(&owner, &store).await;
     fund(&owner, &w, SUFFIXES[0]).await;
     close(store).await;

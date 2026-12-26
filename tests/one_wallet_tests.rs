@@ -102,7 +102,8 @@ async fn a_second_identity_is_refused_and_nothing_is_written() {
 }
 
 /// Two identities at once in an empty store, by one handle or by two of the
-/// file: one of them is the store's, the other is refused.
+/// file: each has its row, and the first to hold something is the store's,
+/// the other is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_identities_at_once_one_is_the_stores() {
     for handles in [1, 2] {
@@ -118,10 +119,16 @@ async fn of_two_identities_at_once_one_is_the_stores() {
             let (a, b) = (one_wallet::key("aa"), one_wallet::key("bb"));
             let (one, two) =
                 tokio::join!(first.find_or_insert_user(&a), other.find_or_insert_user(&b));
+            let (one, two) = (one.unwrap().0.user_id, two.unwrap().0.user_id);
+            let (a, b) = (AuthId::with_user_id(a, one), AuthId::with_user_id(b, two));
+            let (one, two) = tokio::join!(
+                first.find_or_insert_sync_state(&a, SHARED, "s"),
+                other.find_or_insert_sync_state(&b, SHARED, "s")
+            );
             assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
             assert!(refused(one.and(two), SHARED));
-            let users = sync_support::count(&first, "SELECT COUNT(*) FROM users").await;
-            assert_eq!(users, 1);
+            let held = sync_support::count(&first, "SELECT COUNT(*) FROM sync_states").await;
+            assert_eq!(held, 1);
         }
     }
 }

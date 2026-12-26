@@ -32,4 +32,6 @@ repeated 32 times and the other's `12`, but for `second_key_once.sql`.
   received 9500 twice more; then one balance read with the other key.
 - `other_first.sql`: the same, the other key's read made before the owner's
   first call, so the other key is `user_id` 1.
+- `other_only.sql`: the store made for the owner, then one balance read with the
+  other key and nothing else: its one user, `user_id` 1, is the other key.
 - `two_wallets.sql`: each key received 9500 satoshis and paid 1000 (`noSend`).
