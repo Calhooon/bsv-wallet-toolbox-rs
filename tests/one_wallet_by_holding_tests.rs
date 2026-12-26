@@ -11,11 +11,13 @@ mod several;
 #[path = "common/standing.rs"]
 mod standing;
 
+use std::sync::Arc;
+
 use ::sqlx::Connection;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::wallet::WalletInterface;
 use bsv_wallet_toolbox_rs::storage::*;
-use bsv_wallet_toolbox_rs::{Error, StorageSqlx};
+use bsv_wallet_toolbox_rs::{Error, StorageSqlx, WalletStorageManager};
 use several::{close, connect, dump, wallet_of};
 use standing::*;
 
@@ -318,6 +320,60 @@ async fn a_store_of_several_users_is_destroyed() {
     StorageSqlx::open(&file.path).await.unwrap();
 }
 
+/// Two wallets made on a store nobody held, one of which came to hold it: the
+/// other's `destroy()` is refused and takes nothing with it, the owner's own
+/// removes the store. While nobody holds anything either may.
+#[tokio::test]
+async fn a_wallet_destroys_no_store_of_anothers() {
+    for opened_twice in [false, true] {
+        let (file, one, two) = fresh(opened_twice).await;
+        let owner = wallet_of(&root_of("11"), &one).await;
+        let other = wallet_of(&root_of("12"), &two).await;
+        fund(&root_of("11"), &owner, SUFFIXES[0]).await;
+        let before = file.dump().await;
+        assert!(shared(other.destroy().await), "twice: {opened_twice}");
+        assert!(file.dump().await == before, "a refused call removed a row");
+        pay(&owner, 700).await;
+        owner.destroy().await.unwrap();
+        assert!(!file.dump().await.contains(OWNER));
+
+        let (file, _one, two) = fresh(opened_twice).await;
+        let other = wallet_of(&root_of("12"), &two).await;
+        other.destroy().await.unwrap();
+        assert!(!file.dump().await.contains(OTHER));
+    }
+}
+
+/// The same through a manager, which removes none of its stores where one of
+/// them is another's, whichever place that one has.
+#[tokio::test]
+async fn a_manager_destroys_no_store_of_anothers() {
+    for its_own_first in [None, Some(true), Some(false)] {
+        let (file, one, two) = fresh(false).await;
+        let (own_file, own, _) = fresh(false).await;
+        let shared_store: Arc<dyn MonitorStorage> = Arc::new(two);
+        let own: Arc<dyn MonitorStorage> = Arc::new(own);
+        let (active, backups) = match its_own_first {
+            None => (shared_store, None),
+            Some(true) => (own, Some(vec![shared_store])),
+            Some(false) => (shared_store, Some(vec![own])),
+        };
+        let other = WalletStorageManager::new(OTHER.into(), Some(active), backups);
+        other.make_available().await.unwrap();
+        let owner = WalletStorageManager::new(OWNER.into(), Some(Arc::new(one.clone())), None);
+        owner.make_available().await.unwrap();
+        let w = wallet_of(&root_of("11"), &one).await;
+        fund(&root_of("11"), &w, SUFFIXES[0]).await;
+
+        let before = (file.dump().await, own_file.dump().await);
+        assert!(shared(other.destroy().await), "{its_own_first:?}");
+        let after = (file.dump().await, own_file.dump().await);
+        assert!(after == before, "a refused call removed a row");
+        owner.destroy().await.unwrap();
+        assert!(!file.dump().await.contains(OWNER));
+    }
+}
+
 /// Two wallets, each with coins: not opened, no byte of it changed, and the
 /// refusal says how many of its users hold a wallet.
 #[tokio::test]
@@ -337,25 +393,7 @@ async fn a_store_two_keys_hold_coins_in_is_not_opened() {
 /// other key's row of it beside the owner's coins is a second wallet, or not.
 #[tokio::test]
 async fn each_table_says_whether_its_user_is_a_wallet() {
-    let holds = [
-        "INSERT INTO transactions (user_id, status, reference, is_outgoing, description) \
-         VALUES (2, 'failed', 'r', 1, 'd')",
-        "INSERT INTO outputs (user_id, transaction_id, vout, satoshis, provided_by, purpose, type) \
-         VALUES (2, 1, 9, 1, '', '', '')",
-        "INSERT INTO certificates (user_id, serial_number, type, certifier, subject, \
-                                   revocation_outpoint, signature, is_deleted) \
-         VALUES (2, 's', 't', 'c', 's', '', '', 1)",
-        "INSERT INTO commissions (user_id, transaction_id, satoshis, key_offset, locking_script) \
-         VALUES (2, 1, 1, '', '')",
-        "INSERT INTO sync_states (user_id, storage_name, ref_num, sync_map) \
-         VALUES (2, 'n', 'r', '{}')",
-        "INSERT INTO certificates (certificate_id, user_id, serial_number, type, certifier, \
-                                   subject, revocation_outpoint, signature) \
-         VALUES (7, 1, 's', 't', 'c', 's', '', ''); \
-         INSERT INTO certificate_fields (user_id, certificate_id, field_name, field_value) \
-         VALUES (2, 7, 'n', 'v')",
-    ];
-    for row in holds {
+    for row in HOLDS {
         let file = File::of(AFTER).await;
         file.run(row).await;
         assert!(shared(file.open().await.map(drop)), "{row}");
@@ -377,21 +415,38 @@ async fn each_table_says_whether_its_user_is_a_wallet() {
         .fetch_all(store.pool())
         .await
         .unwrap();
-        assert_eq!(named.len(), holds.len() + names.len(), "{named:?}");
+        assert_eq!(named.len(), HOLDS.len() + names.len(), "{named:?}");
     }
 }
 
+/// A row of each table that makes its user a wallet, the other key's, as
+/// another program writes it beside the owner's.
+const HOLDS: [&str; 6] = [
+    "INSERT INTO transactions (user_id, status, reference, is_outgoing, description) \
+     VALUES (2, 'failed', 'r', 1, 'd')",
+    "INSERT INTO outputs (user_id, transaction_id, vout, satoshis, provided_by, purpose, type) \
+     VALUES (2, 1, 9, 1, '', '', '')",
+    "INSERT INTO certificates (user_id, serial_number, type, certifier, subject, \
+                               revocation_outpoint, signature, is_deleted) \
+     VALUES (2, 's', 't', 'c', 's', '', '', 1)",
+    "INSERT INTO commissions (user_id, transaction_id, satoshis, key_offset, locking_script) \
+     VALUES (2, 1, 1, '', '')",
+    "INSERT INTO sync_states (user_id, storage_name, ref_num, sync_map) \
+     VALUES (2, 'n', 'r', '{}')",
+    "INSERT INTO certificates (certificate_id, user_id, serial_number, type, certifier, \
+                               subject, revocation_outpoint, signature) \
+     VALUES (7, 1, 's', 't', 'c', 's', '', ''); \
+     INSERT INTO certificate_fields (user_id, certificate_id, field_name, field_value) \
+     VALUES (2, 7, 'n', 'v')",
+];
+
 /// Another program at the file of an open store: a `users` row alone refuses
-/// nothing; the other key's first transaction or output, whatever the store
-/// itself wrote since, refuses the next write, and nothing is written.
+/// nothing; the other key's first row of any table that makes it a wallet,
+/// whatever the store itself wrote since, refuses the next write, and nothing
+/// is written.
 #[tokio::test]
 async fn a_write_is_refused_once_another_user_holds_something() {
-    let transaction =
-        "INSERT INTO transactions (user_id, status, reference, is_outgoing, description) \
-         VALUES (2, 'unsigned', 'r', 1, 'd')";
-    let output = "INSERT INTO outputs (user_id, transaction_id, vout, satoshis, provided_by, \
-                                       purpose, type) VALUES (2, 1, 9, 1, '', '', '')";
-    for row in [transaction, output] {
+    for row in HOLDS {
         let file = File::of(AFTER).await;
         let store = file.open().await.unwrap();
         let root = root_of("11");
@@ -403,7 +458,8 @@ async fn a_write_is_refused_once_another_user_holds_something() {
         file.run(row).await;
         let before = file.dump().await;
         let paid = w.create_action(payment_of(600, true, true), APP).await;
-        assert!(paid.unwrap_err().to_string().contains("Shared store: "));
+        let refusal = paid.map(drop).expect_err(row);
+        assert!(refusal.to_string().contains("Shared store: "));
         assert!(file.dump().await == before, "{row}: a refused write wrote");
         let auth = AuthId::with_user_id(OWNER, 1);
         assert!(shared(store.find_outputs(&auth, Default::default()).await));
