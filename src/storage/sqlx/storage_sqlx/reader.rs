@@ -59,6 +59,11 @@ impl WalletStorageReader for StorageSqlx {
         self.find_outputs_internal(user_id, &args).await
     }
 
+    async fn post_record(&self, auth: &AuthId, of: &str) -> Result<crate::storage::PostRecord> {
+        let user_id = self.user_id_of(auth).await?;
+        self.post_record_of(user_id, of).await
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,

@@ -463,7 +463,8 @@ fn kill(rt: tokio::runtime::Runtime, h: Host) {
 }
 
 /// Row 8. Aborted a second after it was sent.
-/// `granted`: the abort is granted, for no broadcaster's take is on record.
+/// `granted`: the abort is granted. It is only where the payment was never
+/// handed to a broadcaster: one whose answer was lost is refused (#945).
 async fn s8(name: &str, how: How, mode: Post, again: bool, granted: bool) -> Row {
     let (mut w, h) = ready(name, &COINS).await;
     w.net.with(|s| s.post = mode);
@@ -484,7 +485,8 @@ async fn s8(name: &str, how: How, mode: Post, again: bool, granted: bool) -> Row
     w.net.with(|s| s.post = Post::Up);
     let mut asked = vec![txid.clone()];
     if again {
-        // The person pays again at once, with the coins the abort gave back.
+        // The person pays again at once: with the coins an abort gave back,
+        // or with the wallet's other coins where it was refused.
         let sent = w.pay(&h, 5_000, How::Now).await;
         println!("NOTE {name} | paid again: {sent:?}");
         asked = sent.into_iter().map(|s| s.0).collect();
@@ -718,19 +720,20 @@ fn row_8_aborted_before_it_was_sent() {
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_8_aborted_after_its_answer_was_lost() {
-    right_by(
-        &run(s8("8-lost", How::Now, Post::AnswerLost, false, true)),
-        75,
-    );
+    // The cancel is refused, so the balance is never wrong and every status
+    // is the truth from minute 10 (the proof). Granted, as before #945, the
+    // balance was wrong for 69 minutes and a status for 70.
+    let row = run(s8("8-lost", How::Now, Post::AnswerLost, false, false));
+    right_by(&row, 15);
+    assert_eq!(row.balance, Heal::NeverWrong, "{row:?}");
 }
 
 #[test]
 #[ignore = "a simulated week, about a minute"]
 fn row_8_aborted_after_its_answer_was_lost_and_paid_again() {
-    right_by(
-        &run(s8("8-lost-again", How::Now, Post::AnswerLost, true, true)),
-        75,
-    );
+    let row = run(s8("8-lost-again", How::Now, Post::AnswerLost, true, false));
+    right_by(&row, 15);
+    assert_eq!(row.balance, Heal::NeverWrong, "{row:?}");
 }
 
 #[test]

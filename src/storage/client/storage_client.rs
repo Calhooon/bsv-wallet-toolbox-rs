@@ -777,6 +777,14 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         .await
     }
 
+    /// A remote store does not answer it: the storage wire has no method for
+    /// the post record, and none is sent.
+    async fn post_record(&self, _auth: &AuthId, _of: &str) -> Result<crate::storage::PostRecord> {
+        Err(Error::InvalidOperation(
+            "a remote store does not answer the post record of a transaction".to_string(),
+        ))
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,
@@ -1222,6 +1230,12 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
         // StorageClient implements WalletStorageProvider but not the lower-level
         // StorageProvider interface (like direct table access)
         false
+    }
+
+    /// A remote store keeps its own record of a post: the guard holds
+    /// nothing, and nothing is sent.
+    async fn post_in_flight(&self, _txids: &[String]) -> crate::storage::PostInFlight {
+        crate::storage::PostInFlight::inert()
     }
 
     fn storage_identity_key(&self) -> String {

@@ -1761,6 +1761,14 @@ impl WalletStorageReader for WalletStorageManager {
         .await
     }
 
+    async fn post_record(&self, auth: &AuthId, of: &str) -> Result<crate::storage::PostRecord> {
+        self.run_as_reader(|active| async move {
+            let on_active = self.auth_on(&active, auth).await?;
+            active.post_record(&on_active, of).await
+        })
+        .await
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,
@@ -2125,6 +2133,16 @@ impl WalletStorageProvider for WalletStorageManager {
         match active {
             Some(store) => store.checks_received_beef_in_process().await,
             None => false,
+        }
+    }
+
+    /// The active store's guard, taken under no lock of the manager's: it
+    /// waits for no call in progress. One that holds nothing with no active
+    /// store.
+    async fn post_in_flight(&self, txids: &[String]) -> crate::storage::PostInFlight {
+        match self.get_active().await {
+            Ok(active) => active.post_in_flight(txids).await,
+            Err(_) => crate::storage::PostInFlight::inert(),
         }
     }
 

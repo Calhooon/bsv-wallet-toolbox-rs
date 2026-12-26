@@ -220,6 +220,10 @@ impl WalletStorageProvider for StorageSqlx {
         true
     }
 
+    async fn post_in_flight(&self, txids: &[String]) -> crate::storage::PostInFlight {
+        self.in_flight(txids)
+    }
+
     fn storage_identity_key(&self) -> String {
         lock_read(&self.storage_identity_key)
             .map(|key| key.clone())

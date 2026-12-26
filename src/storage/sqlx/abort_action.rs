@@ -12,16 +12,28 @@
 //! `built`, and refused once any acceptance wrote `announced`. This follows
 //! the stack's wallet charter section 5 (`wallet.md:97-98`), `tracker.md:25`,
 //! and broadcaster B4 (d) and section 6 item 2. An `unproven` transaction
-//! always records acceptance. A `sending` transaction is still abortable
-//! when no instance accepted, including when every named instance refused.
-//! Its label alone does not say whether the post was accepted.
+//! always records acceptance. A `sending` transaction is abortable only
+//! where its bytes cannot be with a broadcaster (#945, `post_record.rs`): it
+//! was never written as leaving, or a post of it that was out alone has
+//! reported since the last one started, and every broadcaster on record
+//! (there is one) keeps nothing of it. Nobody is asked, and no clock ends
+//! the refusal.
+//! One with no such record (an earlier version's) is answered by the words
+//! below alone. Its label alone does not say whether the post was accepted.
 //!
 //! Acceptance is read from the transaction, its proof request (`unmined`,
 //! `callback`, `unconfirmed`, `completed`, `unfail`, a proof link) and post
 //! history, broadcast memory, stored proofs (whatever the request's label,
 //! `failed` included), and the host's tracker word
 //! (`announced`, `seen`, `mined`, `stale`). The check and the abort share the
-//! write lock. The chain is not consulted: no header-service or explorer
+//! write lock: the read of the posts in flight in this process and of the
+//! record on disk (`post_record_on`) is INSIDE the abort's write
+//! transaction. The start of a post is one write on the same writer that
+//! reads the payment's standing and refuses the post of one that has
+//! ended, and its guard is taken before that write (`post_record.rs`, the
+//! rule at its head). So of an abort and a post of one payment one commits
+//! first and the other reads it: no payment is both aborted and sent. The
+//! chain is not consulted: no header-service or explorer
 //! call is made anywhere on the abort path, whether refused or honoured.
 //!
 //! An honoured `sending` abort fails the transaction, releases its inputs,
@@ -76,11 +88,11 @@ const NON_ABORTABLE_STATUSES: &[TransactionStatus] =
 
 /// Transaction entity from database.
 #[derive(Debug)]
-struct TransactionRecord {
+pub(super) struct TransactionRecord {
     transaction_id: i64,
     status: String,
     is_outgoing: bool,
-    txid: Option<String>,
+    pub(super) txid: Option<String>,
 }
 
 /// Which abort a transaction's status calls for.
@@ -188,6 +200,27 @@ pub(crate) async fn abort_on(
         };
         if let Some(word) = word {
             return Err(accepted("abort action", txid, &word).abort_accepted(
+                reference,
+                bsv_rs::WalletRefusalClass::InvalidOperation,
+                Some(txid),
+                Some(&tx.status),
+                Some(&word),
+            ));
+        }
+        // THE RULE OF A POST (#945, `post_record.rs`): a payment with a post
+        // in flight in this process is not aborted, and bytes written as
+        // leaving may still be with a broadcaster unless a post of them that
+        // was out alone has reported since the last start and every
+        // broadcaster on record keeps nothing. Read
+        // from this store and its memory alone, under this write; nobody is
+        // asked. A payment with no post in flight and no such record is
+        // answered by its status, below.
+        let record = storage.post_record_on(&mut db_tx, txid).await?;
+        if let Some(word) = record.left() {
+            return Err(Error::InvalidTransactionStatus(format!(
+                "cannot abort action: transaction {txid} was {word}; only a transaction every broadcaster keeps nothing of can be aborted"
+            ))
+            .abort_accepted(
                 reference,
                 bsv_rs::WalletRefusalClass::InvalidOperation,
                 Some(txid),
@@ -627,7 +660,7 @@ pub(crate) async fn chain_evidence_for(
 ///
 /// First searches by reference. If not found and the reference looks like
 /// a txid (64 hex characters), also searches by txid.
-async fn find_transaction(
+pub(super) async fn find_transaction(
     conn: &mut SqliteConnection,
     user_id: i64,
     reference: &str,

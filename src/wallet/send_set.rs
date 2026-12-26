@@ -101,14 +101,23 @@ pub(crate) fn keep_ancestor_closure(beef: &mut Beef, roots: &[String]) {
     beef.retain_txs(|t| keep.contains(&t.txid().to_string()));
 }
 
+/// The transactions `beef` carries the bytes of.
+pub(super) fn carried_whole(beef: &Beef) -> Vec<String> {
+    let whole = beef.txs().iter().filter(|tx| !tx.is_txid_only());
+    whole.map(|tx| tx.txid().to_string()).collect()
+}
+
 /// The action's broadcast BEEF with each moved named transaction and its
 /// stored ancestry merged in, and the txids it names (the named ones in
 /// call order, then the action). A named transaction whose bytes do not
-/// merge is left out and stays queued for the send-waiting task.
+/// merge is left out and stays queued for the send-waiting task. What the
+/// set carries whole is covered by `in_flight`; what the action's own BEEF
+/// does, its caller covered.
 fn the_set(
     txid: &str,
     beef_bytes: &[u8],
     named: Vec<(String, Vec<u8>, Vec<u8>)>,
+    in_flight: &crate::storage::PostInFlight,
 ) -> (Vec<u8>, Vec<String>) {
     let alone = || (beef_bytes.to_vec(), vec![txid.to_string()]);
     if named.is_empty() {
@@ -152,7 +161,10 @@ fn the_set(
     }
     // The action moves last before the write; either refusal posts it alone.
     match action_last(&mut beef, txid).and_then(|()| beef.to_binary()) {
-        Ok(bytes) => (bytes, txids),
+        Ok(bytes) => {
+            in_flight.cover(&carried_whole(&beef));
+            (bytes, txids)
+        }
         Err(e) => {
             tracing::warn!(txid = %txid, error = %e, "The set's BEEF was not written: the action is posted alone");
             alone()
@@ -168,18 +180,27 @@ fn the_set(
 /// broadcaster's word is never an error to the caller (bsv-stack-lean
 /// #66): every outcome but a success leaves the transaction `sending` and
 /// the monitor re-asks on the cadence.
+///
+/// `in_flight` is the caller's guard of this post (#945), taken before the
+/// store wrote the post's start, which extended it to everything that
+/// start marked as leaving. What the bundle carries whole is covered once
+/// more where it is built (the same set, unless it was built otherwise): the
+/// action's by the caller, the set's in [`the_set`]. The caller drops the
+/// guard after this returns, the words written.
 pub(super) async fn post_action_with_named<S, V>(
     storage: &S,
     services: &V,
     txid: &str,
     beef_bytes: &[u8],
     send_with_results: &mut Option<Vec<SendWithResult>>,
+    in_flight: &crate::storage::PostInFlight,
 ) where
     S: WalletStorageProvider,
     V: WalletServices,
 {
     let named = moved_in_this_call(storage, txid, send_with_results.as_deref()).await;
-    let (beef, txids) = the_set(txid, beef_bytes, named);
+    let (beef, txids) = the_set(txid, beef_bytes, named, in_flight);
+    in_flight.cover(&txids);
     tracing::debug!(txid = %txid, txids = ?txids, beef_len = beef.len(), "Posting the action and its named transactions");
     let (words, fault): (Vec<PostBeefResult>, Option<String>) =
         match services.post_beef(&beef, &txids).await {
@@ -188,14 +209,14 @@ pub(super) async fn post_action_with_named<S, V>(
         };
     for posted in &txids {
         let outcome = outcome_of(posted, txids.len(), &words, fault.as_deref());
-        super::wallet::record_post(
+        let report = super::wallet::record_post(
             storage,
             posted,
             &outcome,
             (&words, fault.as_deref()),
             send_with_results,
-        )
-        .await;
+        );
+        in_flight.present(report).await;
     }
 }
 
@@ -346,6 +367,7 @@ mod tests {
                     payment.to_binary(),
                     input.to_binary().unwrap(),
                 )],
+                &crate::storage::PostInFlight::inert(),
             );
             assert_eq!(txids, vec![payment.id(), action.id()]);
             let written = Beef::from_binary(&bytes).unwrap();

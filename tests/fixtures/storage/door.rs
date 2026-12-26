@@ -351,7 +351,9 @@ async fn post_preserves_legacy_history_text() -> Result<()> {
         .await?;
     let history: Value = serde_json::from_str(&history)?;
     assert_eq!(history["previous"], "legacy history");
-    assert_eq!(history["notes"][0]["what"], "processActionPost");
+    // The post's two notes: that it left, then what it was answered.
+    assert_eq!(history["notes"][0]["what"], "submissionStarted");
+    assert_eq!(history["notes"][1]["what"], "processActionPost");
     Ok(())
 }
 

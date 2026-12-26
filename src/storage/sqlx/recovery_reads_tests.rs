@@ -8,7 +8,7 @@ use super::proof_root_checks::record_root_checked_on;
 use super::recovery_reads::{
     action_fact, held_out, related, spender_proven, spends, ActionFact, Recorded,
 };
-use super::recovery_records::{record_inputs_on, record_posted_on};
+use super::recovery_records::{self, record_inputs_on};
 use super::StorageSqlx;
 use crate::storage::traits::WalletStorageWriter;
 use Recorded::{No, Unknown, Yes};
@@ -43,6 +43,15 @@ async fn action(conn: &mut SqliteConnection, reference: &str) -> i64 {
         .fetch_one(conn)
         .await
         .unwrap()
+}
+
+/// The record of a post's start of `txids`: its read, then its write.
+async fn record_posted_on(
+    conn: &mut SqliteConnection,
+    txids: &[String],
+) -> crate::error::Result<()> {
+    let read = super::post_record::standings_on(conn, txids).await?;
+    recovery_records::record_posted_on(conn, &read.unwritten).await
 }
 
 /// A transaction that spends outputs 0 and 7 of `parent`, and its txid.
