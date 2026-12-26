@@ -91,6 +91,7 @@ async fn a_payment_nobody_took_is_given_up_after_any_number_of_refusals() {
             *word = double_spend_post_beef_result(&word.name, txid, RIVAL);
             word.txid_results[0].status = code.to_string();
             word.txid_results[0].double_spend = false;
+            word.txid_results[0].holding = bsv_wallet_toolbox_rs::Holding::DoesNotHold;
         }
         words
     };

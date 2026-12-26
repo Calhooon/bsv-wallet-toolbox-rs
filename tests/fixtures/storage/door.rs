@@ -287,13 +287,18 @@ async fn post_keeps_acceptance_and_refusal_words_per_instance() -> Result<()> {
         .fetch_one(wallet.storage().pool())
         .await?;
     let history: Value = serde_json::from_str(&history)?;
+    // The note's form is unmoved by #1021: whether each holds the transaction
+    // is the post record's, under `posts` (`keepsNothing`).
+    let mut noted = serde_json::to_value(words)?;
+    let accepted = noted[0]["txid_results"][0].as_object_mut();
+    accepted.context("the acceptor's entry")?.remove("holding");
     assert_eq!(
         history["notes"]
             .as_array()
             .context("notes")?
             .last()
             .context("post note")?["words"],
-        serde_json::to_value(words)?
+        noted
     );
     Ok(())
 }
