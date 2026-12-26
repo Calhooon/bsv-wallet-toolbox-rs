@@ -956,7 +956,7 @@ async fn a_post_cut_off_is_open_until_the_next_posts_words() {
 
 /// STAYS REFUSED: a post in flight over a record on which every broadcaster
 /// had refused; a broadcaster silent at an earlier post that later posts do
-/// not name; a broadcaster whose latest word keeps something, after it
+/// not name; a broadcaster whose later word keeps something, after it
 /// refused.
 #[tokio::test]
 async fn what_keeps_a_refused_payment_from_its_abort() {
@@ -965,7 +965,7 @@ async fn what_keeps_a_refused_payment_from_its_abort() {
     assert!(!s.record(&txid).await.may_have_left());
     s.answers(Answer::Never);
     s.send_waiting().await;
-    assert!(s.record(&txid).await.unanswered, "a post is open");
+    assert!(s.record(&txid).await.unanswered, "a post has not reported");
     assert_eq!(s.abort(&txid).await, ("refused", false));
 
     let s = scene().await;
@@ -1069,7 +1069,7 @@ async fn the_post_record_read() {
     assert_eq!(
         read,
         [(ARCADE, Some("465"), true), (TAAL, None, false)],
-        "each broadcaster once, with its latest word; a silent one with none"
+        "each broadcaster once, with its word; a silent one with none"
     );
     let reference: String = sqlx::query_scalar("SELECT reference FROM transactions WHERE txid = ?")
         .bind(&txid)
@@ -1101,7 +1101,7 @@ async fn the_post_record_read() {
     let record = s.record(&lost).await;
     assert!(record.written_as_leaving && record.unanswered && record.answers.is_empty());
 
-    // Posted and answered: no post open, every broadcaster with an answer.
+    // Posted and answered: no post out, every broadcaster with an answer.
     let s = scene().await;
     let answered = payment(&s, State::Posted(Answer::Each(Word::Refuses, Word::Orphan))).await;
     let record = s.record(&answered).await;
@@ -1756,7 +1756,8 @@ async fn the_wallets_post_holds_a_grandparent_from_its_start() {
     );
     // The call is polled here and nowhere else. Each time it gives the
     // writer back, the store is read: the child written, the call is past
-    // the store's commit and is polled no further.
+    // the store's commit and is polled no further. (The pool takes the
+    // writer back in a task of its own: each wake gives it time to.)
     let (mut committed, mut wrote) = (false, false);
     let until = std::time::Instant::now() + Duration::from_secs(60);
     while !committed && std::time::Instant::now() < until {
@@ -1770,7 +1771,7 @@ async fn the_wallets_post_holds_a_grandparent_from_its_start() {
             committed = child != parent && s.status(&child).await == "sending";
         }
         wrote = writing;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert!(committed, "the store wrote the child");
     assert_eq!(

@@ -14,10 +14,10 @@
 //! and broadcaster B4 (d) and section 6 item 2. An `unproven` transaction
 //! always records acceptance. A `sending` transaction is abortable only
 //! where its bytes cannot be with a broadcaster (#945, `post_record.rs`): it
-//! was never written as leaving, or no post of it is open and every
-//! broadcaster on record (there is one) answered last that it keeps nothing
-//! of it. An open post counts as left until the next post of it reports its
-//! words; nobody is asked, and no clock ends the refusal.
+//! was never written as leaving, or a post of it that was out alone has
+//! reported since the last one started, and every broadcaster on record
+//! (there is one) keeps nothing of it. Nobody is asked, and no clock ends
+//! the refusal.
 //! One with no such record (an earlier version's) is answered by the words
 //! below alone. Its label alone does not say whether the post was accepted.
 //!
@@ -209,8 +209,9 @@ pub(crate) async fn abort_on(
         }
         // THE RULE OF A POST (#945, `post_record.rs`): a payment with a post
         // in flight in this process is not aborted, and bytes written as
-        // leaving may still be with a broadcaster unless no post of them is
-        // open and every broadcaster on record last kept nothing. Read
+        // leaving may still be with a broadcaster unless a post of them that
+        // was out alone has reported since the last start and every
+        // broadcaster on record keeps nothing. Read
         // from this store and its memory alone, under this write; nobody is
         // asked. A payment with no post in flight and no such record is
         // answered by its status, below.
