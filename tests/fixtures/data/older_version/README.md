@@ -20,3 +20,16 @@ for the root key `11` repeated 32 times. Nothing was edited but what is said.
   and synced back a second store of the wallet, which held a coin and a payment
   of its own beside these. Those two were stamped an hour earlier by hand in the
   second store, as if made before the first, so they come as rows 1 and 2.
+
+Stores a second key once read (`tests/one_wallet_by_holding_tests.rs`, #1016),
+each written by the published 0.13.10 alone. The owner's root key is `11`
+repeated 32 times and the other's `12`, but for `second_key_once.sql`.
+
+- `second_key_once.sql`: the published `bsv-wallet` 0.18.14 (0.13.10 under it)
+  made the store, read its balance once with another key and then once with the
+  folder's own. Neither holds anything, and the other key is `user_id` 1.
+- `other_after.sql`: the owner received 9500 satoshis and paid 1000 (`noSend`);
+  then one balance read with the other key.
+- `other_first.sql`: the same, the other key's read made before the owner's
+  first call, so the other key is `user_id` 1.
+- `two_wallets.sql`: each key received 9500 satoshis and paid 1000 (`noSend`).
