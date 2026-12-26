@@ -1832,8 +1832,13 @@ impl WalletStorageWriter for WalletStorageManager {
         .await
     }
 
+    /// Every store of the manager's, for its identity. Where one of them
+    /// holds another's wallet it is `Error::SharedStore`, and none is
+    /// destroyed: all are asked first. Each asks again in the write that
+    /// deletes it, so one another comes to hold meanwhile is left, and those
+    /// ahead of it are gone.
     async fn destroy(&self) -> Result<()> {
-        // Destroy all stores
+        let identity_key = self.auth_id.read().await.identity_key.clone();
         let storages: Vec<_> = self
             .stores
             .read()
@@ -1841,10 +1846,23 @@ impl WalletStorageWriter for WalletStorageManager {
             .iter()
             .map(|s| s.storage.clone())
             .collect();
+        if storages.len() > 1 {
+            for storage in &storages {
+                let asked = storage.find_or_insert_user(&identity_key).await;
+                if let Err(refusal @ Error::SharedStore { .. }) = asked {
+                    return Err(refusal);
+                }
+            }
+        }
         for storage in storages {
-            storage.destroy().await?;
+            storage.destroy_for(&identity_key).await?;
         }
         Ok(())
+    }
+
+    async fn destroy_for(&self, identity_key: &str) -> Result<()> {
+        self.check_identity(identity_key).await?;
+        self.destroy().await
     }
 
     async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {

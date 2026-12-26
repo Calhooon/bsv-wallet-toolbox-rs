@@ -313,7 +313,7 @@ impl StorageSqlx {
         auth: &AuthId,
         certificate: TableCertificate,
     ) -> Result<i64> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
 
         // Verify the certificate belongs to this user
         if certificate.user_id != user_id {
@@ -340,7 +340,7 @@ impl StorageSqlx {
         .bind(&certificate.signature)
         .bind(now)
         .bind(now)
-        .write_on(self)
+        .write_on(&store)
         .await?;
 
         Ok(result.last_insert_rowid())
@@ -351,7 +351,7 @@ impl StorageSqlx {
         auth: &AuthId,
         field: TableCertificateField,
     ) -> Result<i64> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
 
         // Verify the field belongs to this user
         if field.user_id != user_id {
@@ -375,7 +375,7 @@ impl StorageSqlx {
         .bind(&field.master_key)
         .bind(now)
         .bind(now)
-        .write_on(self)
+        .write_on(&store)
         .await?;
 
         Ok(result.last_insert_rowid())
@@ -387,7 +387,7 @@ impl StorageSqlx {
         certificate: TableCertificate,
         fields: Vec<TableCertificateField>,
     ) -> Result<i64> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
         if certificate.user_id != user_id {
             return Err(Error::AccessDenied(
                 "Certificate user_id does not match auth".to_string(),
@@ -402,7 +402,7 @@ impl StorageSqlx {
         let now = Utc::now();
 
         // One write transaction: the certificate and every field, or none.
-        let mut tx = self.write_tx().await?;
+        let mut tx = store.write_tx().await?;
         let certificate_id = sqlx::query(
             r#"
             INSERT INTO certificates (user_id, type, serial_number, certifier, subject, verifier, revocation_outpoint, signature, created_at, updated_at)
@@ -456,8 +456,8 @@ impl StorageSqlx {
         auth: &AuthId,
         args: RelinquishCertificateArgs,
     ) -> Result<i64> {
-        let user_id = self.user_id_of(auth).await?;
-        let mut tx = self.write_tx().await?;
+        let (store, user_id) = self.caller(auth).await?;
+        let mut tx = store.write_tx().await?;
         // ts-stack@edf6e03 StorageProvider.ts:1356-1369 includes deleted rows in verifyOne.
         let certificate_ids: Vec<i64> = sqlx::query_scalar(
             "SELECT certificate_id FROM certificates \
