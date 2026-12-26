@@ -3,7 +3,9 @@ use super::{
     lock_read, lock_write, AuthId, Error, Result, Row, StorageSqlx, TableUser, Utc,
     WalletStorageReader,
 };
-use crate::storage::sqlx::one_wallet::{refusal_on, refuse_another_on, the_one_on, Served};
+use crate::storage::sqlx::one_wallet::{
+    refusal_on, refuse_another_on, the_one_on, user_on, Served,
+};
 
 /// The `users` row as the entity.
 fn user_of(row: &sqlx::sqlite::SqliteRow) -> TableUser {
@@ -58,16 +60,18 @@ impl StorageSqlx {
         let Some(user) = row.as_ref().map(user_of) else {
             return Ok(None);
         };
-        self.serves(&user.identity_key).await?;
-        Ok(Some(user))
+        match self.served().await? {
+            Some(served) if served.identity_key != user.identity_key => Err(self.refusal().await?),
+            _ => Ok(Some(user)),
+        }
     }
 
-    /// Insert the store's user. Another identity than the one the store holds
+    /// Insert the store's user. Another identity than the one the store serves
     /// is refused (`Error::SharedStore`), nothing written.
     pub async fn insert_user(&self, identity_key: &str, active_storage: &str) -> Result<TableUser> {
         let now = Utc::now();
         let mut tx = self.write_tx().await?;
-        refuse_another_on(&mut tx, identity_key).await?;
+        self.refuse_another_on(&mut tx, identity_key).await?;
 
         let result = sqlx::query(
             r#"
@@ -81,9 +85,9 @@ impl StorageSqlx {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        super::commit(tx).await?;
-
         let user_id = result.last_insert_rowid();
+        self.commit_first(tx, Served::new(user_id, identity_key.to_string()))
+            .await?;
 
         Ok(TableUser {
             user_id,
@@ -123,41 +127,91 @@ impl StorageSqlx {
     // WHO THE CALLER IS. A store serves one identity, whatever its rows come
     // to say. Every call that names its caller is resolved here.
 
-    /// The store is open: `read` is the user it held as it was read ahead of
-    /// that. Where none was read, it is asked now that it is open.
+    /// The store is open: `read` is the user that held it as it was read ahead
+    /// of that. Where none was read, it is asked now that it is open.
     pub(super) async fn serve(&self, read: Option<Served>) -> Result<()> {
-        *lock_write(&self.served)? = read;
+        *lock_write(&self.one_wallet.served)? = read;
         self.served().await.map(drop)
     }
 
-    /// The user this store serves: the one it held when it was opened, or the
-    /// first it took since. `None` while it holds none. A store that came to
-    /// hold two before it served either is refused.
+    /// The user this store serves: the one that held it when it was opened, or
+    /// the first it took since. `None` while it has no user, or several of
+    /// whom none holds anything and none has asked. A store that came to hold
+    /// two wallets before it served either is refused.
     async fn served(&self) -> Result<Option<Served>> {
-        if let Some(served) = lock_read(&self.served)?.clone() {
+        if let Some(served) = lock_read(&self.one_wallet.served)?.clone() {
             return Ok(Some(served));
         }
         let mut conn = self.pool().acquire().await?;
-        let Some(user) = the_one_on(&mut conn).await? else {
-            return Ok(None);
-        };
-        // The first of two readers decides for both.
-        Ok(Some(lock_write(&self.served)?.get_or_insert(user).clone()))
+        match the_one_on(&mut conn).await? {
+            Some(user) => self.take(user).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The user this store serves, where `identity_key` asks: a store in which
+    /// nobody holds anything serves the first that does, where it has a user.
+    async fn served_to(&self, identity_key: &str) -> Result<Option<Served>> {
+        if let Some(served) = self.served().await? {
+            return Ok(Some(served));
+        }
+        let mut conn = self.pool().acquire().await?;
+        match user_on(&mut conn, identity_key).await? {
+            Some(user) => self.take(user).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Serves `user` from now on, or whoever was first: the first of two
+    /// decides for both.
+    fn take(&self, user: Served) -> Result<Served> {
+        let mut served = lock_write(&self.one_wallet.served)?;
+        Ok(served.get_or_insert(user).clone())
     }
 
     /// Whether `identity_key` is the one this store serves: `false` where it
     /// serves none yet, `Error::SharedStore` where it serves another.
     async fn serves(&self, identity_key: &str) -> Result<bool> {
-        match self.served().await? {
+        match self.served_to(identity_key).await? {
             None => Ok(false),
-            Some((_, served)) if served == identity_key => Ok(true),
+            Some(served) if served.identity_key == identity_key => Ok(true),
             Some(_) => Err(self.refusal().await?),
         }
     }
 
+    /// Refuses `identity_key` in `tx`, the write that would add its user,
+    /// where the store serves or is another's.
+    async fn refuse_another_on(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        identity_key: &str,
+    ) -> Result<()> {
+        let served = lock_read(&self.one_wallet.served)?.clone();
+        if served.is_some_and(|served| served.identity_key != identity_key) {
+            return Err(refusal_on(tx, None).await?);
+        }
+        refuse_another_on(tx, identity_key).await
+    }
+
+    /// Commits `tx`, which made `user`, and serves it. It is served as the
+    /// commit begins, so that the next write to add a user, which waits for
+    /// this one, finds whom the store serves.
+    async fn commit_first(
+        &self,
+        tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        user: Served,
+    ) -> Result<()> {
+        *lock_write(&self.one_wallet.served)? = Some(user);
+        let committed = super::commit(tx).await;
+        if committed.is_err() {
+            *lock_write(&self.one_wallet.served)? = None;
+        }
+        committed
+    }
+
     /// `Error::SharedStore`, naming this store.
     async fn refusal(&self) -> Result<Error> {
-        Ok(refusal_on(&mut *self.pool().acquire().await?).await?)
+        Ok(refusal_on(&mut *self.pool().acquire().await?, None).await?)
     }
 
     /// The user number `auth` carries, answered only when `auth` is the user
@@ -165,9 +219,11 @@ impl StorageSqlx {
     /// here. Another identity is `SharedStore`; no number, and one that is not
     /// that user's, are one refusal, `AuthenticationRequired`.
     pub(super) async fn user_id_of(&self, auth: &AuthId) -> Result<i64> {
-        match (auth.user_id, self.served().await?) {
-            (_, Some((_, served))) if served != auth.identity_key => Err(self.refusal().await?),
-            (Some(user_id), Some((served, _))) if user_id == served => Ok(user_id),
+        match (auth.user_id, self.served_to(&auth.identity_key).await?) {
+            (_, Some(served)) if served.identity_key != auth.identity_key => {
+                Err(self.refusal().await?)
+            }
+            (Some(user_id), Some(served)) if user_id == served.user_id => Ok(user_id),
             _ => Err(Error::AuthenticationRequired),
         }
     }
@@ -190,7 +246,7 @@ impl StorageSqlx {
         let active_storage = self.get_settings().storage_identity_key;
         let now = Utc::now();
         let mut tx = self.write_tx().await?;
-        refuse_another_on(&mut tx, identity_key).await?;
+        self.refuse_another_on(&mut tx, identity_key).await?;
         let inserted = sqlx::query(
             r#"
             INSERT INTO users (identity_key, active_storage, created_at, updated_at)
@@ -220,7 +276,8 @@ impl StorageSqlx {
         if inserted {
             super::baskets::insert_default_basket_on(&mut tx, user.user_id, now).await?;
         }
-        super::commit(tx).await?;
+        self.commit_first(tx, Served::new(user.user_id, user.identity_key.clone()))
+            .await?;
 
         Ok((user, inserted))
     }

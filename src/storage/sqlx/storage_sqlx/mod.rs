@@ -111,6 +111,7 @@ use super::create_action::{
 };
 
 use super::migration_list::MIGRATIONS;
+use super::one_wallet::OneWallet;
 
 /// Connections in the reader pool (sqlx's default pool size).
 const READER_POOL_SIZE: u32 = 10;
@@ -124,17 +125,28 @@ pub const STORE_BUSY_CEILING_MS: u64 = 5000;
 
 /// `BEGIN IMMEDIATE` on `pool`: the one sanctioned way to open a transaction
 /// (`clippy.toml` disallows `Pool::begin` and `Pool::begin_with` elsewhere).
-/// With the write lock held it reads whether the store holds a second user:
-/// one that does is written by nobody (`one_wallet`).
+/// With the write lock held it reads whether the store holds a second wallet:
+/// one that does is written by nobody (`one_wallet`). A write of the store's
+/// own goes through [`begin_for`], which knows whom it serves; here, for the
+/// migrations and the read checks of a proof, which name no user and hold a
+/// pool alone, the whole rule is asked wherever there is a second user.
 /// `pool` is a writer pool: a `PoolTimedOut` here is the writer not acquired
 /// within the store's ceiling, `StoreBusy` (`WriterNotAcquired`).
-#[allow(clippy::disallowed_methods)]
 pub(crate) async fn begin_immediate(
     pool: &SqlitePool,
 ) -> Result<sqlx::Transaction<'static, Sqlite>> {
+    begin_for(pool, &OneWallet::default()).await
+}
+
+/// [`begin_immediate`] for the store `wallet` is of.
+#[allow(clippy::disallowed_methods)]
+pub(crate) async fn begin_for(
+    pool: &SqlitePool,
+    wallet: &OneWallet,
+) -> Result<sqlx::Transaction<'static, Sqlite>> {
     match pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(mut tx) => {
-            if !super::one_wallet::several_on(&mut tx).await? {
+            if !wallet.another_on(&mut tx).await? {
                 return Ok(tx);
             }
             drop(tx);
@@ -283,9 +295,9 @@ pub struct StorageSqlx {
     storage_identity_key: Arc<std::sync::RwLock<String>>,
     /// Storage name (set during migration).
     storage_name: Arc<std::sync::RwLock<String>>,
-    /// The one user this store serves: the one it held when it was opened, or
-    /// the first it took (`users.rs`).
-    served: Arc<std::sync::RwLock<Option<super::one_wallet::Served>>>,
+    /// The one user this store serves: the one that held it when it was
+    /// opened, or the first that asked (`users.rs`).
+    one_wallet: OneWallet,
     /// Optional ChainTracker for BEEF and proof verification.
     /// When set, create_action will verify BEEF merkle roots against the chain.
     /// When NOT set, no merkle proof is ever stored as proven (P0-1).
@@ -358,7 +370,7 @@ impl Clone for StorageSqlx {
             settings: Arc::clone(&self.settings),
             storage_identity_key: Arc::clone(&self.storage_identity_key),
             storage_name: Arc::clone(&self.storage_name),
-            served: Arc::clone(&self.served),
+            one_wallet: self.one_wallet.clone(),
             chain_tracker: Arc::clone(&self.chain_tracker),
             services: Arc::clone(&self.services),
             active_transactions: Arc::clone(&self.active_transactions),
@@ -438,7 +450,7 @@ impl StorageSqlx {
     ) -> Result<Self> {
         let options = SqliteConnectOptions::from_str(database_url)
             .map_err(|e| Error::DatabaseError(e.to_string()))?;
-        // A file that holds several users is refused ahead of the first
+        // A file that holds several wallets is refused ahead of the first
         // statement that could write to it.
         let served = super::one_wallet::read_ahead(&options).await?;
         let options = options
@@ -457,8 +469,8 @@ impl StorageSqlx {
             .acquire_timeout(std::time::Duration::from_millis(STORE_BUSY_CEILING_MS));
         let changes = Arc::<std::sync::Mutex<withheld::Changes>>::default();
         let told = Arc::clone(&changes);
-        let readers = super::one_wallet::Readers::default();
-        let ends = readers.clone();
+        let one_wallet = OneWallet::default();
+        let ends = one_wallet.clone();
         #[cfg(test)]
         let writer_acquires = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
@@ -467,11 +479,11 @@ impl StorageSqlx {
             writer
                 .after_connect(move |conn, _| {
                     fresh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let (changes, readers) = (Arc::clone(&told), ends.clone());
+                    let (changes, wallet) = (Arc::clone(&told), ends.clone());
                     Box::pin(async move {
                         withheld::tell_changes(conn, changes).await?;
                         super::writer_floor::heed_on(conn).await?;
-                        readers.end_if_several_on(conn).await
+                        wallet.end_if_another_on(conn).await
                     })
                 })
                 .before_acquire(move |_, _| {
@@ -480,15 +492,15 @@ impl StorageSqlx {
                 })
         };
         // Each writer connection reads the store's floor as it opens, and one
-        // opened again its users (`one_wallet::end`); it tells of the rows it
+        // opened again its wallets (`one_wallet::end`); it tells of the rows it
         // writes (`withheld`).
         #[cfg(not(test))]
         let writer = writer.after_connect(move |conn, _| {
-            let (changes, readers) = (Arc::clone(&told), ends.clone());
+            let (changes, wallet) = (Arc::clone(&told), ends.clone());
             Box::pin(async move {
                 withheld::tell_changes(conn, changes).await?;
                 super::writer_floor::heed_on(conn).await?;
-                readers.end_if_several_on(conn).await
+                wallet.end_if_another_on(conn).await
             })
         });
         let writer = writer.connect_with(options.clone()).await?;
@@ -496,7 +508,7 @@ impl StorageSqlx {
         if let Some(timeout) = reader_acquire_timeout {
             reader = reader.acquire_timeout(timeout);
         }
-        let ended = Arc::clone(&readers.ended);
+        let ended = Arc::clone(&one_wallet.ended);
         let reader = reader
             .before_acquire(move |_, _| {
                 let open = !ended.load(std::sync::atomic::Ordering::SeqCst);
@@ -512,10 +524,11 @@ impl StorageSqlx {
             })
             .connect_with(options)
             .await?;
-        readers.are(reader.clone());
-        let broadcast_memory = Arc::new(super::broadcast_seen::SqlxBroadcastMemory::with_pools(
+        one_wallet.is_read_by(reader.clone());
+        let broadcast_memory = Arc::new(super::broadcast_seen::SqlxBroadcastMemory::of(
             reader.clone(),
             writer.clone(),
+            one_wallet.clone(),
         ));
 
         let store = Self {
@@ -526,7 +539,7 @@ impl StorageSqlx {
             settings: Default::default(),
             storage_identity_key: Default::default(),
             storage_name: Default::default(),
-            served: Default::default(),
+            one_wallet,
             chain_tracker: Default::default(),
             services: Default::default(),
             active_transactions: Default::default(),
@@ -783,7 +796,7 @@ impl StorageSqlx {
     /// with `SQLITE_BUSY_SNAPSHOT`, and one in this process waits for the
     /// writer connection. The only way this crate opens a transaction.
     pub async fn write_tx(&self) -> Result<sqlx::Transaction<'static, Sqlite>> {
-        begin_immediate(&self.writer).await
+        begin_for(&self.writer, &self.one_wallet).await
     }
 
     /// Tests only: how many times the writer connection has been handed out

@@ -203,7 +203,7 @@ impl StorageSqlx {
         let mut cached = lock_write(&self.settings)?;
         *cached = None;
         // The next store in this file takes a user of its own.
-        *lock_write(&self.served)? = None;
+        *lock_write(&self.one_wallet.served)? = None;
 
         Ok(())
     }
@@ -303,7 +303,7 @@ mod tests {
         panics_while_held(&storage.settings);
         panics_while_held(&storage.storage_identity_key);
         panics_while_held(&storage.storage_name);
-        panics_while_held(&storage.served);
+        panics_while_held(&storage.one_wallet.served);
         panics_while_held(&storage.services);
 
         assert!(storage.is_available());

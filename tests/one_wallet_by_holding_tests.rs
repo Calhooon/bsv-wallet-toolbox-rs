@@ -115,8 +115,10 @@ async fn a_store_another_key_read_once_is_its_owners() {
             let root = PrivateKey::from_hex(&"11".repeat(32)).unwrap();
             let w = wallet_of(&root, &store).await;
             let before = w.balance().await.unwrap().total;
-            pay(&w, sats).await;
+            let paid = pay(&w, sats).await;
             assert!((1..before).contains(&w.balance().await.unwrap().total));
+            abort(&w, &paid).await;
+            assert_eq!(w.balance().await.unwrap().total, before);
             refuses(&file, &store, OTHER, other).await;
             close(store).await;
         }
@@ -246,7 +248,8 @@ async fn a_write_is_refused_once_another_user_holds_something() {
         let w = wallet_of(&root, &store).await;
         file.run("INSERT INTO users (identity_key) VALUES ('a third')")
             .await;
-        pay(&w, 700).await;
+        let paid = pay(&w, 700).await;
+        abort(&w, &paid).await;
         file.run(row).await;
         let before = file.dump().await;
         let paid = w.create_action(payment_of(600, true, true), APP).await;
@@ -254,6 +257,39 @@ async fn a_write_is_refused_once_another_user_holds_something() {
         assert!(file.dump().await == before, "{row}: a refused write wrote");
         let auth = AuthId::with_user_id(OWNER, 1);
         assert!(shared(store.find_outputs(&auth, Default::default()).await));
+    }
+}
+
+/// The tables made anew by another program, whose rows are numbered from the
+/// start again: what they hold is read from the start.
+#[tokio::test]
+async fn a_write_reads_all_of_a_table_made_anew() {
+    let file = File::of(AFTER).await;
+    let store = file.open().await.unwrap();
+    let auth = AuthId::with_user_id(OWNER, 1);
+    store.set_active(&auth, OWNER).await.unwrap();
+    file.run(
+        "DELETE FROM outputs; DELETE FROM sqlite_sequence WHERE name = 'outputs'; \
+         INSERT INTO outputs (user_id, transaction_id, vout, satoshis, provided_by, purpose, type) \
+         VALUES (2, 1, 9, 1, '', '', '')",
+    )
+    .await;
+    assert!(shared(store.set_active(&auth, OTHER).await));
+}
+
+/// Both keys at once where neither holds anything: one is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_keys_at_once_one_is_served() {
+    let file = File::of(ONCE).await;
+    for _ in 0..8 {
+        let store = file.open().await.unwrap();
+        let (one, two) = tokio::join!(
+            store.find_or_insert_user(FOLDERS),
+            store.find_or_insert_user(STRANGERS)
+        );
+        assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
+        assert!(shared(one.and(two)));
+        close(store).await;
     }
 }
 

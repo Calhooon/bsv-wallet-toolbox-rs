@@ -1,6 +1,7 @@
 //! A STORE HOLDS ONE WALLET (#981). A second identity is refused on every
 //! road that would add one. A file that already holds several, as an earlier
-//! version made it, is not opened, and none of it changes. Where another
+//! version made it, is not opened, and none of it changes (a user that holds
+//! nothing is no wallet: `one_wallet_by_holding_tests.rs`). Where another
 //! program adds one to the file of an open store, the store's next write is
 //! refused with nothing written, and it answers nothing after.
 #![cfg(all(feature = "sqlite", feature = "remote"))]
@@ -620,7 +621,19 @@ async fn wallet_of_open(f: &Several, store: &StorageSqlx) -> W {
     W::new(Some(root), store.clone(), unspent()).await.unwrap()
 }
 
-/// A store that had no user when it was opened, and has two of another
+/// A first transaction of the user `user_id`, which makes it a wallet (#1016).
+async fn add_transaction(conn: &mut ::sqlx::SqliteConnection, user_id: i64) {
+    ::sqlx::query(
+        "INSERT INTO transactions (user_id, status, reference, is_outgoing, description) \
+         VALUES (?1, 'unsigned', 'of ' || ?1, 1, 'an action')",
+    )
+    .bind(user_id)
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+/// A store that had no user when it was opened, and has two wallets of another
 /// program's before it was asked for one, serves neither.
 #[tokio::test]
 async fn a_store_opened_empty_serves_neither_of_two_added_since() {
@@ -630,8 +643,10 @@ async fn a_store_opened_empty_serves_neither_of_two_added_since() {
     store.migrate("one", SHARED).await.unwrap();
     let (a, b) = (one_wallet::key("aa"), one_wallet::key("bb"));
     let mut file = connect(&path).await;
-    add_user(&mut file, 1, &a).await;
-    add_user(&mut file, 2, &b).await;
+    for (number, who) in [(1, &a), (2, &b)] {
+        add_user(&mut file, number, who).await;
+        add_transaction(&mut file, number).await;
+    }
     let before = dump(&mut file).await;
     for who in [&a, &b] {
         assert!(refused(store.find_user(who).await, SHARED));
@@ -830,12 +845,17 @@ async fn a_long_name_is_told_whole() {
     let (a, b) = (one_wallet::key("aa"), one_wallet::key("bb"));
     let (user, _) = store.find_or_insert_user(&a).await.unwrap();
     let mut file = connect(&path).await;
+    add_transaction(&mut file, user.user_id).await;
     add_user(&mut file, 2, &b).await;
+    add_transaction(&mut file, 2).await;
     let auth = AuthId::with_user_id(&a, user.user_id);
-    let told = |answer: Result<(), Error>| match answer {
-        Err(Error::SharedStore { store }) => assert_eq!(store, format!("{name:?} ({SHARED})")),
+    let told_with = |answer: Result<(), Error>, counted: &str| match answer {
+        Err(Error::SharedStore { store }) => {
+            assert_eq!(store, format!("{name:?} ({SHARED}{counted})"));
+        }
         other => panic!("{other:?}"),
     };
+    let told = |answer| told_with(answer, "");
     told(MonitorStorage::set_max_acceptable_proof_height(&store, 1).await);
     told(
         store
@@ -850,5 +870,6 @@ async fn a_long_name_is_told_whole() {
             .await
             .map(drop),
     );
-    told(StorageSqlx::open(&path).await.map(drop));
+    let counted = "; 2 of its 2 users hold a wallet";
+    told_with(StorageSqlx::open(&path).await.map(drop), counted);
 }
