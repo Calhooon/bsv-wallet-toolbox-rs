@@ -111,7 +111,7 @@ use super::create_action::{
 };
 
 use super::migration_list::MIGRATIONS;
-use super::one_wallet::OneWallet;
+use super::one_wallet::{Asks, OneWallet};
 
 /// Connections in the reader pool (sqlx's default pool size).
 const READER_POOL_SIZE: u32 = 10;
@@ -125,33 +125,36 @@ pub const STORE_BUSY_CEILING_MS: u64 = 5000;
 
 /// `BEGIN IMMEDIATE` on `pool`: the one sanctioned way to open a transaction
 /// (`clippy.toml` disallows `Pool::begin` and `Pool::begin_with` elsewhere).
-/// With the write lock held it reads whether the store holds a second wallet:
-/// one that does is written by nobody (`one_wallet`). A write of the store's
-/// own goes through [`begin_for`], which knows whom it serves; here, for the
-/// migrations and the read checks of a proof, which name no user and hold a
-/// pool alone, the whole rule is asked wherever there is a second user.
+/// With the write lock held it reads whose the store is (`one_wallet`). A write
+/// of the store's own goes through [`begin_for`]; here are the migrations and
+/// the read checks of a proof, which hold a pool alone. They pass no served
+/// identity and name no user, so the whole rule is asked, and one is refused
+/// only where the store holds several wallets.
 /// `pool` is a writer pool: a `PoolTimedOut` here is the writer not acquired
 /// within the store's ceiling, `StoreBusy` (`WriterNotAcquired`).
 pub(crate) async fn begin_immediate(
     pool: &SqlitePool,
 ) -> Result<sqlx::Transaction<'static, Sqlite>> {
-    begin_for(pool, &OneWallet::default()).await
+    begin_for(pool, &OneWallet::default(), None).await
 }
 
-/// [`begin_immediate`] for the store `wallet` is of.
+/// [`begin_immediate`] for the store `wallet` is of, and for its user number
+/// `caller` where the write is one's: refused where another holds a wallet.
 #[allow(clippy::disallowed_methods)]
 pub(crate) async fn begin_for(
     pool: &SqlitePool,
     wallet: &OneWallet,
+    caller: Option<i64>,
 ) -> Result<sqlx::Transaction<'static, Sqlite>> {
     match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(mut tx) => {
-            if !wallet.another_on(&mut tx).await? {
-                return Ok(tx);
+        Ok(mut tx) => match wallet.ask(&mut tx, caller).await? {
+            Asks::Open => Ok(tx),
+            Asks::Anothers => Err(super::one_wallet::refusal_on(&mut tx, None).await?),
+            Asks::Several => {
+                drop(tx);
+                Err(super::one_wallet::end(pool).await?)
             }
-            drop(tx);
-            Err(super::one_wallet::end(pool).await?)
-        }
+        },
         // Only a store above this build has its writer set `query_only`.
         Err(e) if is_read_only(&e) && super::writer_floor::heed(pool).await? => {
             Err(super::writer_floor::refusal())
@@ -295,9 +298,11 @@ pub struct StorageSqlx {
     storage_identity_key: Arc<std::sync::RwLock<String>>,
     /// Storage name (set during migration).
     storage_name: Arc<std::sync::RwLock<String>>,
-    /// The one user this store serves: the one that held it when it was
-    /// opened, or the first that asked (`users.rs`).
+    /// The one user this store serves, once one holds a wallet (`users.rs`).
     one_wallet: OneWallet,
+    /// The user this handle writes for, where a door gave it one
+    /// (`of_user`): the one field a handle does not share.
+    writes_for: Option<i64>,
     /// Optional ChainTracker for BEEF and proof verification.
     /// When set, create_action will verify BEEF merkle roots against the chain.
     /// When NOT set, no merkle proof is ever stored as proven (P0-1).
@@ -355,7 +360,7 @@ pub struct StorageSqlx {
     writer_acquires: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// A second handle over the same store: every field is shared, none copied
+/// A second handle over the same store: every field but `writes_for` is shared
 /// (`Pool` is an `Arc` inside; every other field is an `Arc`). The tests'
 /// busy hooks are shared too: a hook armed through one handle fires at the
 /// next matching step through any. `destroy()` through any handle drops the
@@ -371,6 +376,7 @@ impl Clone for StorageSqlx {
             storage_identity_key: Arc::clone(&self.storage_identity_key),
             storage_name: Arc::clone(&self.storage_name),
             one_wallet: self.one_wallet.clone(),
+            writes_for: self.writes_for,
             chain_tracker: Arc::clone(&self.chain_tracker),
             services: Arc::clone(&self.services),
             active_transactions: Arc::clone(&self.active_transactions),
@@ -483,7 +489,7 @@ impl StorageSqlx {
                     Box::pin(async move {
                         withheld::tell_changes(conn, changes).await?;
                         super::writer_floor::heed_on(conn).await?;
-                        wallet.end_if_another_on(conn).await
+                        wallet.end_if_several_on(conn).await
                     })
                 })
                 .before_acquire(move |_, _| {
@@ -500,7 +506,7 @@ impl StorageSqlx {
             Box::pin(async move {
                 withheld::tell_changes(conn, changes).await?;
                 super::writer_floor::heed_on(conn).await?;
-                wallet.end_if_another_on(conn).await
+                wallet.end_if_several_on(conn).await
             })
         });
         let writer = writer.connect_with(options.clone()).await?;
@@ -540,6 +546,7 @@ impl StorageSqlx {
             storage_identity_key: Default::default(),
             storage_name: Default::default(),
             one_wallet,
+            writes_for: None,
             chain_tracker: Default::default(),
             services: Default::default(),
             active_transactions: Default::default(),
@@ -796,7 +803,7 @@ impl StorageSqlx {
     /// with `SQLITE_BUSY_SNAPSHOT`, and one in this process waits for the
     /// writer connection. The only way this crate opens a transaction.
     pub async fn write_tx(&self) -> Result<sqlx::Transaction<'static, Sqlite>> {
-        begin_for(&self.writer, &self.one_wallet).await
+        begin_for(&self.writer, &self.one_wallet, self.writes_for).await
     }
 
     /// Tests only: how many times the writer connection has been handed out

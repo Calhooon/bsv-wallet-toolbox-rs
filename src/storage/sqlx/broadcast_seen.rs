@@ -374,7 +374,7 @@ impl SqlxBroadcastMemory {
     /// provider ever skips the txid again. The retire paths call this.
     pub async fn mark_rejected(&self, txid: &str) -> Result<()> {
         self.ensure_schema().await?;
-        let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet).await?;
+        let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet, None).await?;
         sqlx::query(
             "UPDATE broadcast_seen SET status = ?, seen_at = CURRENT_TIMESTAMP \
              WHERE txid = ? AND status NOT IN ('mined', 'rejected')",
@@ -412,7 +412,7 @@ impl BroadcastMemory for SqlxBroadcastMemory {
         status: &str,
     ) -> Result<()> {
         self.ensure_schema().await?;
-        let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet).await?;
+        let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet, None).await?;
         record_broadcast_status_on(&mut tx, txid, provider, status).await?;
         super::storage_sqlx::commit(tx).await?;
         Ok(())
@@ -428,7 +428,7 @@ impl BroadcastMemory for SqlxBroadcastMemory {
             return Ok(());
         }
         self.ensure_schema().await?;
-        let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet).await?;
+        let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet, None).await?;
         for txid in txids {
             record_broadcast_status_on(&mut tx, txid, provider, status).await?;
         }
@@ -450,7 +450,7 @@ impl BroadcastMemory for SqlxBroadcastMemory {
 
     async fn set_broadcast_pref(&self, key: &str, value: &str) -> Result<()> {
         self.ensure_schema().await?;
-        let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet).await?;
+        let mut tx = super::storage_sqlx::begin_for(&self.writer, &self.wallet, None).await?;
         sqlx::query(
             "INSERT INTO broadcast_prefs (key, value) VALUES (?, ?) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",

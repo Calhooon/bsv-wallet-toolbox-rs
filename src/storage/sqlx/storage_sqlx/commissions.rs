@@ -35,7 +35,7 @@ impl StorageSqlx {
         .bind(key_offset)
         .bind(now)
         .bind(now)
-        .write_on(self)
+        .write_on(&self.of_user(user_id))
         .await?;
 
         Ok(result.last_insert_rowid())

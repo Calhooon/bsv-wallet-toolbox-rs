@@ -34,9 +34,9 @@ impl WalletStorageWriter for StorageSqlx {
         auth: &AuthId,
         args: AbortActionArgs,
     ) -> Result<AbortActionResult> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
 
-        super::abort_action::abort_action_internal(self, user_id, args).await
+        super::abort_action::abort_action_internal(&store, user_id, args).await
     }
 
     async fn create_action(
@@ -44,7 +44,7 @@ impl WalletStorageWriter for StorageSqlx {
         auth: &AuthId,
         args: bsv_rs::wallet::CreateActionArgs,
     ) -> Result<StorageCreateActionResult> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
 
         // Get the ChainTracker for BEEF verification (if set)
         let chain_tracker = self.get_chain_tracker().await;
@@ -52,7 +52,7 @@ impl WalletStorageWriter for StorageSqlx {
 
         // Note: Locking scripts for change outputs are stored during process_action
         // when the signed transaction is processed.
-        super::create_action::create_action_internal(self, tracker_ref, user_id, args).await
+        super::create_action::create_action_internal(&store, tracker_ref, user_id, args).await
     }
 
     async fn create_action_at_door(
@@ -61,11 +61,17 @@ impl WalletStorageWriter for StorageSqlx {
         args: bsv_rs::wallet::CreateActionArgs,
         door: crate::storage::CreateActionDoor<'_>,
     ) -> std::result::Result<crate::storage::CreateActionDone, crate::storage::DoorRefusal> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
         let chain_tracker = self.get_chain_tracker().await;
         let tracker_ref: Option<&dyn ChainTracker> = chain_tracker.as_ref().map(|ct| ct.as_ref());
-        super::create_action::create_action_at_door_internal(self, tracker_ref, user_id, args, door)
-            .await
+        super::create_action::create_action_at_door_internal(
+            &store,
+            tracker_ref,
+            user_id,
+            args,
+            door,
+        )
+        .await
     }
 
     async fn process_action(
@@ -73,9 +79,9 @@ impl WalletStorageWriter for StorageSqlx {
         auth: &AuthId,
         args: StorageProcessActionArgs,
     ) -> Result<StorageProcessActionResults> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
 
-        super::process_action::process_action_internal(self, user_id, args).await
+        super::process_action::process_action_internal(&store, user_id, args).await
     }
 
     async fn internalize_action(
@@ -83,9 +89,9 @@ impl WalletStorageWriter for StorageSqlx {
         auth: &AuthId,
         args: InternalizeActionArgs,
     ) -> Result<StorageInternalizeActionResult> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
 
-        super::internalize_action::internalize_action_internal(self, user_id, args).await
+        super::internalize_action::internalize_action_internal(&store, user_id, args).await
     }
 
     async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {

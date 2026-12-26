@@ -1,32 +1,41 @@
 //! A STORE HOLDS ONE WALLET (#981).
 //!
-//! WHO IS COUNTED (#1016): a store holds one wallet where at most one of its
-//! users holds anything a wallet owns, a row of one of the tables
-//! [`HOLDERS`] reads. A user that holds nothing is not counted, whatever its
-//! number: versions before 0.14 wrote a `users` row and its default basket at
-//! one read with another key. Its rows stay as they are. A store of one user
-//! is that user's, whatever it holds.
+//! THE RULE (#1016): a user that holds nothing is never counted. A user holds
+//! a wallet where a row of a table [`holdings`] names is its own; versions
+//! before 0.14 wrote a `users` row and its default basket at one read with
+//! another key, and such a row stays as it is, whatever its number.
 //!
-//! A SECOND ONE IS REFUSED ([`refuse_another_on`]) in the write that would
-//! add its `users` row: `find_or_insert_user` and `insert_user`, the two that
-//! add one.
+//! WHILE NO USER HOLDS ANYTHING there is no served identity: the store serves
+//! each one that asks, writes its `users` row, and keeps nobody in memory.
 //!
-//! ITS ONE IDENTITY is the one that held it when it was opened, or the first
-//! that asked since (`storage_sqlx/users.rs`, the one place a caller is
-//! resolved): another is refused at every door.
+//! THE STORE BECOMES X'S in the write that first makes X hold something. A
+//! write of a caller's knows whose it is (`StorageSqlx::of_user`), and asks as
+//! it begins, inside its own transaction on the one writer, whether another
+//! user holds ([`OneWallet::ask`]): of two that both try, the second reads what
+//! the first committed, is refused and writes nothing. Whoever is found to
+//! hold is kept in memory ([`Served`]) by the first call that finds it, for
+//! every handle of the store; every other identity is refused at every door
+//! (`storage_sqlx/users.rs`, the one place a caller is resolved), and the
+//! store goes on serving X.
+//!
+//! A WRITE THAT NAMES NO USER (a migration, a proof's root check, the
+//! monitor's) is refused only where the store holds several wallets.
 //!
 //! A FILE THAT HOLDS SEVERAL, as an earlier version made it, is not opened
 //! ([`read_ahead`]): its wallets are counted before any statement that could
 //! change it.
 //!
-//! WHERE ANOTHER PROGRAM WRITES ONE into the file of an open store, which this
-//! crate's rule forbids, the store's next write ends it. Every write reads,
-//! inside its own transaction, whether another user than the one served has
-//! come to hold a transaction or an output ([`OneWallet::another_on`], in
-//! `begin_immediate`); one that finds such a row writes nothing, and every
-//! read after it, by any handle, is the refusal too. No read asks: until that
-//! write, one over a table that names no user may answer a row the other
-//! program wrote.
+//! WHERE ANOTHER PROGRAM WRITES ONE into the file of an open store that serves
+//! X, which this crate's rule forbids, the store's next write ends it
+//! ([`end`]): it writes nothing, and every read after it, by any handle, is
+//! the refusal too. WHAT THAT WRITE READS: the rows ADDED to `transactions`
+//! and `outputs` since this handle's last look, found by their ids. That is
+//! what another program of this crate, of any version, does when it writes
+//! another wallet into the file. It does not see a row whose `user_id` an
+//! update changes, nor a row written under an id at or below one already seen;
+//! nothing in this crate writes either. The full rule is asked at every
+//! opening. No read asks: until that write, one over a table that names no
+//! user may answer a row the other program wrote.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +49,7 @@ use crate::error::{Error, Result};
 
 type Asked<T> = std::result::Result<T, sqlx::Error>;
 
-/// The user a store serves.
+/// The user a store serves: the one that holds its wallet.
 #[derive(Clone, Debug)]
 pub(super) struct Served {
     pub(super) user_id: i64,
@@ -50,30 +59,38 @@ pub(super) struct Served {
     read_to: (i64, i64),
 }
 
-impl Served {
-    pub(super) fn new(user_id: i64, identity_key: String) -> Self {
-        Self {
-            user_id,
-            identity_key,
-            read_to: (0, 0),
-        }
-    }
-}
-
 /// How sqlx names a store of `sqlite::memory:`, which has no file.
 const IN_MEMORY: &str = "file:sqlx-in-memory-";
 
 /// Whether there is a second user.
 const SEVERAL: &str = "SELECT EXISTS (SELECT 1 FROM users LIMIT 1 OFFSET 1)";
 
-/// The users that hold a wallet. A basket, a label or a tag makes none: a new
-/// user is given its default basket, and one a caller named is a name alone
-/// until a transaction or an output, counted here, bears it. No index of the
-/// two large tables leads with the user, so each is read through, once.
-const HOLDERS: &str = "SELECT user_id, identity_key FROM users WHERE user_id IN ( \
-     SELECT user_id FROM transactions UNION SELECT user_id FROM outputs \
-     UNION SELECT user_id FROM certificates UNION SELECT user_id FROM certificate_fields \
-     UNION SELECT user_id FROM commissions UNION SELECT user_id FROM sync_states)";
+/// The rows that make their user a wallet. A basket, a label or a tag makes
+/// none: a new user is given its default basket, and one a caller named is a
+/// name alone until a transaction or an output, counted here, bears it.
+macro_rules! holdings {
+    () => {
+        "SELECT user_id FROM transactions UNION ALL SELECT user_id FROM outputs \
+         UNION ALL SELECT user_id FROM certificates \
+         UNION ALL SELECT user_id FROM certificate_fields \
+         UNION ALL SELECT user_id FROM commissions UNION ALL SELECT user_id FROM sync_states"
+    };
+}
+
+/// The users that hold a wallet. No index of the two large tables leads with
+/// the user, so each is read through, once.
+const HOLDERS: &str = concat!(
+    "SELECT user_id, identity_key FROM users WHERE user_id IN (",
+    holdings!(),
+    ")"
+);
+
+/// Whether a user holds one: read as far as its first row.
+const HOLDS: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM (",
+    holdings!(),
+    ") WHERE user_id = ?)"
+);
 
 /// The last transaction and the last output.
 const LAST: &str = "SELECT (SELECT ifnull(max(transaction_id), 0) FROM transactions), \
@@ -95,63 +112,58 @@ async fn several_on(conn: &mut SqliteConnection) -> Asked<bool> {
     }
 }
 
-async fn has_users_on(conn: &mut SqliteConnection) -> Asked<bool> {
+pub(super) async fn has_users_on(conn: &mut SqliteConnection) -> Asked<bool> {
     const MADE: &str =
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')";
     sqlx::query_scalar(MADE).fetch_one(conn).await
 }
 
-/// The one user of the store of `conn`: its only one, or of several the one
-/// that holds a wallet. `None` while it has no user, or several and none of
-/// them holds anything; where several do, the refusal.
+/// The users of the store of `conn` that hold a wallet.
+async fn holders_on(conn: &mut SqliteConnection) -> Asked<Vec<(i64, String)>> {
+    let asked = sqlx::query_as("SELECT user_id, identity_key FROM users LIMIT 2")
+        .fetch_all(&mut *conn)
+        .await;
+    let mut users: Vec<(i64, String)> = match asked {
+        Err(_) if !has_users_on(conn).await? => return Ok(Vec::new()),
+        asked => asked?,
+    };
+    if users.len() > 1 {
+        return sqlx::query_as(HOLDERS).fetch_all(conn).await;
+    }
+    if let Some((user_id, _)) = users.first() {
+        let holds: bool = sqlx::query_scalar(HOLDS)
+            .bind(user_id)
+            .fetch_one(conn)
+            .await?;
+        if !holds {
+            users.clear();
+        }
+    }
+    Ok(users)
+}
+
+/// The user that holds the wallet of the store of `conn`; `None` while none
+/// does, whatever users it has; where several do, the refusal.
 pub(super) async fn the_one_on(conn: &mut SqliteConnection) -> Result<Option<Served>> {
     if !has_users_on(conn).await? {
         return Ok(None);
     }
-    let mut users: Vec<(i64, String)> =
-        sqlx::query_as("SELECT user_id, identity_key FROM users LIMIT 2")
-            .fetch_all(&mut *conn)
-            .await?;
-    let mut read_to = (0, 0);
-    if users.len() > 1 {
-        // Ahead of the holders, so that none of what it names is unread.
-        read_to = sqlx::query_as(LAST).fetch_one(&mut *conn).await?;
-        users = sqlx::query_as(HOLDERS).fetch_all(&mut *conn).await?;
+    // Ahead of the holders, so that none of what it names is unread. Of one
+    // user's store the other rows are unread: they may be of a user whose
+    // `users` row is added later.
+    let read_to = match several_on(conn).await? {
+        true => sqlx::query_as(LAST).fetch_one(&mut *conn).await?,
+        false => (0, 0),
+    };
+    let mut holders = holders_on(conn).await?;
+    if holders.len() > 1 {
+        return Err(refusal_on(conn, Some(holders.len())).await?);
     }
-    if users.len() > 1 {
-        return Err(refusal_on(conn, Some(users.len())).await?);
-    }
-    Ok(users.pop().map(|(user_id, identity_key)| Served {
+    Ok(holders.pop().map(|(user_id, identity_key)| Served {
+        user_id,
+        identity_key,
         read_to,
-        ..Served::new(user_id, identity_key)
     }))
-}
-
-/// The user of `identity_key` in the store of `conn`, where it has one.
-pub(super) async fn user_on(
-    conn: &mut SqliteConnection,
-    identity_key: &str,
-) -> Asked<Option<Served>> {
-    if !has_users_on(conn).await? {
-        return Ok(None);
-    }
-    let number: Option<i64> =
-        sqlx::query_scalar("SELECT user_id FROM users WHERE identity_key = ?")
-            .bind(identity_key)
-            .fetch_optional(conn)
-            .await?;
-    Ok(number.map(|number| Served::new(number, identity_key.to_string())))
-}
-
-/// Refuses `identity_key` where the store of `conn`, a write, is another's.
-pub(super) async fn refuse_another_on(
-    conn: &mut SqliteConnection,
-    identity_key: &str,
-) -> Result<()> {
-    match the_one_on(conn).await? {
-        Some(one) if one.identity_key != identity_key => Err(refusal_on(conn, None).await?),
-        _ => Ok(()),
-    }
 }
 
 /// `Error::SharedStore`, naming the store of `conn` and, where they were
@@ -184,7 +196,7 @@ pub(super) async fn refusal_on(
 /// On every path the count comes before any statement of this crate that could
 /// change the file: a file that holds several is refused here, and one whose
 /// users cannot be read is answered with that error, not opened. `None` where
-/// there is no such file or it has no user yet.
+/// there is no such file or nobody holds anything in it.
 ///
 /// It is read through a connection that cannot write, told that nothing moves
 /// (`immutable`), or SQLite would leave a journal and its index beside the
@@ -249,14 +261,25 @@ fn beside(file: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// What a write reads as it begins.
+pub(super) enum Asks {
+    /// Nobody else holds a wallet: it is written.
+    Open,
+    /// The store is another user's than the caller, who is refused.
+    Anothers,
+    /// It holds two wallets, or one beside the one it serves: it is ended.
+    Several,
+}
+
 /// An open store, as its every handle and its writer share it: whom it serves,
 /// and its readers. Every read of every handle is one of theirs, so to end
 /// them is to end every call that reads.
 ///
-/// One made by default knows of nobody served: its writes ask the whole rule
-/// ([`HOLDERS`]) wherever there is a second user.
+/// One made by default serves nobody: its writes ask the whole rule
+/// ([`HOLDERS`]).
 #[derive(Clone, Default)]
 pub(crate) struct OneWallet {
+    /// The user found to hold the store's wallet; `None` until one is.
     pub(super) served: Arc<RwLock<Option<Served>>>,
     readers: Arc<OnceLock<SqlitePool>>,
     /// Asked for each connection the readers hand out.
@@ -269,27 +292,56 @@ impl OneWallet {
         self.readers.get_or_init(|| pool);
     }
 
-    /// Whether another user than the one served holds a wallet in the store of
-    /// `conn`, a write. One step of the table where there is no second user.
-    /// Where there is one, the transactions and the outputs the last write had
-    /// not read yet: their numbers only grow, and where the last one is lower
+    fn now_served(&self) -> Option<Served> {
+        let served = self.served.read().unwrap_or_else(PoisonError::into_inner);
+        served.clone()
+    }
+
+    /// Serves `user` from now on, or whoever was first.
+    pub(super) fn serve(&self, user: Served) -> Served {
+        let mut served = self.served.write().unwrap_or_else(PoisonError::into_inner);
+        served.get_or_insert(user).clone()
+    }
+
+    /// What `conn`, a write that has just begun, reads of whose the store is.
+    /// `caller` is the user it writes for, `None` where it names none: that
+    /// one is refused only where the store holds several wallets.
+    pub(super) async fn ask(
+        &self,
+        conn: &mut SqliteConnection,
+        caller: Option<i64>,
+    ) -> Result<Asks> {
+        let served = match self.now_served() {
+            Some(served) => {
+                if self.another_on(conn, &served).await? {
+                    return Ok(Asks::Several);
+                }
+                served
+            }
+            None => match the_one_on(conn).await {
+                Ok(None) => return Ok(Asks::Open),
+                // Committed before this write began: it stays the holder.
+                Ok(Some(holder)) => self.serve(holder),
+                Err(Error::SharedStore { .. }) => return Ok(Asks::Several),
+                Err(e) => return Err(e),
+            },
+        };
+        match caller {
+            Some(user_id) if user_id != served.user_id => Ok(Asks::Anothers),
+            _ => Ok(Asks::Open),
+        }
+    }
+
+    /// Whether a transaction or an output of another user than `served` was
+    /// added to the store of `conn`, a write. One step of the table where
+    /// there is no second user. Where there is one, the rows past the last
+    /// ones read: their numbers only grow, and where the last one is lower
     /// than it was (the tables made anew, or rows purged) all are read again.
-    pub(super) async fn another_on(&self, conn: &mut SqliteConnection) -> Asked<bool> {
+    async fn another_on(&self, conn: &mut SqliteConnection, served: &Served) -> Asked<bool> {
         if !several_on(conn).await? {
             return Ok(false);
         }
-        let served = self
-            .served
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some(Served {
-            user_id, read_to, ..
-        }) = served
-        else {
-            let holders: Vec<(i64, String)> = sqlx::query_as(HOLDERS).fetch_all(conn).await?;
-            return Ok(holders.len() > 1);
-        };
+        let read_to = served.read_to;
         let last: (i64, i64) = sqlx::query_as(LAST).fetch_one(&mut *conn).await?;
         if last == read_to {
             return Ok(false);
@@ -301,26 +353,42 @@ impl OneWallet {
         let another: bool = sqlx::query_scalar(ANOTHERS)
             .bind(from.0)
             .bind(from.1)
-            .bind(user_id)
+            .bind(served.user_id)
             .fetch_one(conn)
             .await?;
         if !another {
-            let mut served = self.served.write().unwrap_or_else(PoisonError::into_inner);
-            if let Some(served) = served.as_mut().filter(|now| now.user_id == user_id) {
-                served.read_to = last;
+            let mut now = self.served.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(now) = now.as_mut().filter(|now| now.user_id == served.user_id) {
+                now.read_to = last;
             }
         }
         Ok(another)
     }
 
+    /// Whether the store of `conn` holds a wallet it may not: a second, or one
+    /// that is not the served user's. The whole rule, whatever that user holds.
+    async fn several_held_on(&self, conn: &mut SqliteConnection) -> Asked<bool> {
+        let served = self.now_served();
+        if let Some(served) = &served {
+            if self.another_on(conn, served).await? {
+                return Ok(true);
+            }
+        }
+        let holders = holders_on(conn).await?;
+        Ok(match served {
+            Some(served) => holders.iter().any(|(user, _)| *user != served.user_id),
+            None => holders.len() > 1,
+        })
+    }
+
     /// Ends the readers where the file of `conn`, a writer connection just
-    /// opened, holds another's wallet. The first connection opens ahead of the
-    /// readers and asks nothing: the opening does.
-    pub(super) async fn end_if_another_on(&self, conn: &mut SqliteConnection) -> Asked<()> {
+    /// opened, holds a wallet of any kind it may not. The first connection
+    /// opens ahead of the readers and asks nothing: the opening does.
+    pub(super) async fn end_if_several_on(&self, conn: &mut SqliteConnection) -> Asked<()> {
         let Some(pool) = self.readers.get() else {
             return Ok(());
         };
-        if self.another_on(conn).await? {
+        if self.several_held_on(conn).await? {
             // SQLite is asked for a file system named by the refusal's text.
             // There is none, so no connection opens, and its error, `no such
             // vfs: <the text>`, is read back as the refusal where any sqlx
@@ -338,7 +406,7 @@ impl OneWallet {
 /// Ends the open store of `writer`, into whose file another program has
 /// written a second wallet, and answers the refusal. The writer's one
 /// connection is opened again, and as it opens it ends the readers of every
-/// handle ([`OneWallet::end_if_another_on`]).
+/// handle ([`OneWallet::end_if_several_on`]).
 pub(super) async fn end(writer: &SqlitePool) -> Result<Error> {
     let conn = writer.acquire().await.map_err(writer_acquire_error)?;
     conn.close().await?;

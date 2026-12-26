@@ -202,7 +202,7 @@ impl StorageSqlx {
         // Clear cached settings
         let mut cached = lock_write(&self.settings)?;
         *cached = None;
-        // The next store in this file takes a user of its own.
+        // The next store in this file is whoever's first holds something.
         *lock_write(&self.one_wallet.served)? = None;
 
         Ok(())
