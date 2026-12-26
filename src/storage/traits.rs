@@ -520,6 +520,77 @@ pub struct PurgeResults {
     pub log: String,
 }
 
+/// What a store knows of the posts of one transaction of its wallet (#945):
+/// whether its bytes were ever written as leaving for a broadcaster, and what
+/// each broadcaster said of them. Three states: never posted
+/// (`written_as_leaving` false), posted and not known (`unanswered`), posted
+/// and answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostRecord {
+    /// The transaction's txid; empty for an action that has none yet.
+    pub txid: String,
+    /// The store wrote, ahead of a post, that the bytes were leaving. `false`
+    /// is "no record", not "never posted": a version from before the record
+    /// posts and writes none.
+    pub written_as_leaving: bool,
+    /// What a broadcaster holds of it is not known: a post of it is in
+    /// flight in this process, no post of it that was out alone has
+    /// reported its words since one was last written as leaving (the call
+    /// failed, the process ended first, another post of it or one that
+    /// carried it was out too), no broadcaster is on record, or one on
+    /// record is kept as silent.
+    pub unanswered: bool,
+    /// Each broadcaster on record, once, by its name, with the word kept of
+    /// it: one that does not keep nothing stands until the broadcaster
+    /// refuses a post of the transaction that is out alone.
+    pub answers: Vec<PostAnswer>,
+}
+
+/// One broadcaster's recorded word about a transaction it was posted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostAnswer {
+    /// The broadcaster's name, as its answer gave it.
+    pub broadcaster: String,
+    /// What it said of the transaction: its status for it (`success`, a
+    /// rejection code, `rejected`), `doubleSpend`, `orphanMempool` or
+    /// `serviceError`. `None` where it was silent: its call erred, or its
+    /// answer had no entry for the transaction.
+    pub answer: Option<String>,
+    /// The answer says the broadcaster did not take the transaction and
+    /// holds none of it: a definitive refusal that names it. A take, "already
+    /// known", an orphan hold, a double-spend word and silence are not.
+    pub keeps_nothing: bool,
+}
+
+impl PostRecord {
+    /// Why the bytes may still be with a broadcaster, or `None`: no post is
+    /// in flight and nothing was written as leaving, or none is in flight,
+    /// the last post was out alone and reported, and every broadcaster on
+    /// record (there is one) keeps nothing. `abortAction` refuses on a
+    /// `Some`.
+    pub fn left(&self) -> Option<String> {
+        if self.unanswered {
+            return Some("handed to a broadcaster, with no answer on record".to_string());
+        }
+        if !self.written_as_leaving {
+            return None;
+        }
+        let held = self.answers.iter().find(|answer| !answer.keeps_nothing)?;
+        Some(format!(
+            "handed to {}, which answered '{}'",
+            held.broadcaster,
+            held.answer.as_deref().unwrap_or_default()
+        ))
+    }
+
+    /// Whether [`Self::left`] names a reason.
+    pub fn may_have_left(&self) -> bool {
+        self.left().is_some()
+    }
+}
+
 /// Result from reviewing storage status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -588,6 +659,19 @@ pub trait WalletStorageReader: Send + Sync {
         &self,
         args: FindProvenTxReqsArgs,
     ) -> Result<Vec<TableProvenTxReq>>;
+
+    /// The post record of one transaction of the wallet's, named by its txid
+    /// or its reference (#945): whether its bytes were written as leaving and
+    /// what each broadcaster answered. It reads only and asks no service. A
+    /// storage that keeps no such record answers `InvalidOperation`, and so
+    /// does a remote store (`StorageClient`): the storage wire has no method
+    /// for it, and none is sent.
+    async fn post_record(&self, auth: &AuthId, of: &str) -> Result<PostRecord> {
+        let _ = (auth, of);
+        Err(crate::Error::InvalidOperation(
+            "this storage does not answer the post record of a transaction".to_string(),
+        ))
+    }
 
     /// Find transactions matching criteria.
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>>;
@@ -975,6 +1059,29 @@ pub trait WalletStorageProvider: WalletStorageSync {
     /// that check, as a `StorageSqlx` it forwards to does.
     async fn checks_received_beef_in_process(&self) -> bool {
         false
+    }
+
+    /// A post of `txids`, the transactions its bundle carries whole, is
+    /// about to be made by the caller and not by this storage (the wallet's
+    /// own post, #945): the guard that says so. The caller takes it, over
+    /// the payment it posts, before it asks the storage to write that post's
+    /// start (`process_action`, the create door), holds it across the post
+    /// and the report of its words, and drops it; it makes the calls that
+    /// write the start and the words inside [`PostInFlight::present`], by
+    /// which the storage knows whose post they are. The storage's write of the
+    /// start extends it to every transaction the bundle carries whole;
+    /// [`PostInFlight::cover`] adds any other. While it lives a `StorageSqlx` refuses the abort
+    /// of each and reads its post record `unanswered`. A post that
+    /// presents no guard is not known to have been the only one out: no
+    /// refusal of it makes the payment abortable, and its start leaves no
+    /// other post in flight alone. It waits for nothing
+    /// and writes nothing. The default holds nothing: a storage that knows
+    /// nothing of posts in flight, and a remote store (`StorageClient`),
+    /// which keeps its own record; `WalletStorageManager` asks its active
+    /// store.
+    async fn post_in_flight(&self, txids: &[String]) -> crate::storage::PostInFlight {
+        let _ = txids;
+        crate::storage::PostInFlight::inert()
     }
 
     /// Get the storage identity key (owned, as `get_settings`).

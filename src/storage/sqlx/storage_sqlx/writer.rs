@@ -160,21 +160,22 @@ impl WalletStorageWriter for StorageSqlx {
         super::process_action::refuse_unheld(self, txid).await?;
         // The note goes ahead of the statuses, as on the door's post path: a fault writing
         // it is logged and the statuses still move.
-        let txids = [txid.to_string()];
-        if let Err(error) =
-            super::process_action::record_stored_post_words(self, &txids, words, service_error)
-                .await
-        {
+        let (own, txids) = (self.posts_in_flight.presented(), [txid.to_string()]);
+        let written = super::process_action::record_stored_post_words(
+            self,
+            own,
+            &txids,
+            words,
+            service_error,
+        );
+        if let Err(error) = written.await {
             crate::storage::broadcast::post_broadcast_status_write_failed(txid, &error);
         }
         #[cfg(test)]
         self.busy_status_write()?;
         // The statuses move with the take recorded in the same write, each
-        // accepting instance's name (`update_transaction_status_after_post_words`).
-        super::process_action::update_transaction_status_after_post_words(
-            self, txid, outcome, words,
-        )
-        .await
+        // accepting instance's name (`status_after_post_words`).
+        super::process_action::status_after_post_words(self, txid, outcome, words).await
     }
 
     async fn review_status(

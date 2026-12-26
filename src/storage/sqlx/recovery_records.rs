@@ -123,14 +123,32 @@ pub(crate) async fn record_inputs_on(
     }
 }
 
-/// Record that the bytes of `txids`, the transactions a BEEF carries whole,
-/// are about to be given to a broadcaster: on every row the wallet has of
-/// each, in a write that commits before the post. A cut between the two
-/// leaves a "yes" whose post did not happen. A txid the wallet has no row of
-/// is left out, and so is one the store holds a checked proof of: the proof
-/// says it (`recovery_reads::action_fact`).
-pub(crate) async fn record_posted_on(conn: &mut SqliteConnection, txids: &[String]) -> Result<()> {
-    write_posted_on(conn, txids, "NOT").await
+/// Record that the bytes of transactions a BEEF carries whole are about to
+/// be given to a broadcaster: on each of `rows`, the wallet's rows of them
+/// by their id with the txid in lower case, in a write that commits before
+/// the post. A cut between the two leaves a "yes" whose post did not happen.
+///
+/// A path that posts does not call this: it calls
+/// `StorageSqlx::start_post_on`, the one start of a post, which reads which
+/// rows are not on record yet (`post_record::standings_on`), refuses the
+/// post or extends its guard, writes this in the same write, then marks the
+/// post open (`post_record.rs`, #945).
+pub(super) async fn record_posted_on(
+    conn: &mut SqliteConnection,
+    rows: &[(i64, String)],
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO action_records (transaction_id, txid, posted) \
+         SELECT value ->> 0, value ->> 1, 1 FROM json_each(?) WHERE true \
+         ON CONFLICT(transaction_id) DO UPDATE SET txid = excluded.txid, posted = 1",
+    )
+    .bind(serde_json::to_string(rows)?)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The checked proof of `txid` is about to be taken away, or changed for one
@@ -140,29 +158,15 @@ pub(crate) async fn record_posted_of_proof_on(
     conn: &mut SqliteConnection,
     txid: &str,
 ) -> Result<()> {
-    write_posted_on(conn, &[txid.to_ascii_lowercase()], "").await
-}
-
-/// Write `posted` on the rows of `txids` that have a checked proof, or
-/// (`negated`, a `NOT`) that have none.
-async fn write_posted_on(
-    conn: &mut SqliteConnection,
-    txids: &[String],
-    negated: &str,
-) -> Result<()> {
-    if txids.is_empty() {
-        return Ok(());
-    }
     let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO action_records (transaction_id, txid, posted) \
-         SELECT t.transaction_id, lower(t.txid), 1 FROM json_each(?) carried \
-         CROSS JOIN transactions t ON t.txid IN (carried.value, upper(carried.value)) \
-         WHERE {negated} {proven} \
+         SELECT t.transaction_id, lower(t.txid), 1 FROM transactions t \
+         WHERE t.txid IN (?1, upper(?1)) AND {proven} \
          ON CONFLICT(transaction_id) DO UPDATE SET txid = excluded.txid, posted = 1 \
          WHERE posted IS NOT 1 OR txid IS NOT excluded.txid"
     )))
-    .bind(serde_json::to_string(txids)?)
+    .bind(txid.to_ascii_lowercase())
     .execute(conn)
     .await?;
     Ok(())

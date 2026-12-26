@@ -77,6 +77,7 @@ mod migration_list;
 mod monitor_state;
 mod one_wallet;
 mod poisoned_chain;
+mod post_record;
 mod process_action;
 #[cfg(test)]
 mod proof_attempt_backstop_tests;

@@ -1,6 +1,7 @@
 use super::history_off_schedule;
 use super::{commit, Error, Result, StorageSqlx, WalletStorageReader};
 use crate::storage::entities::ProvenTxReqStatus as Word;
+use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::recovery_records::record_posted_of_proof_on;
 use crate::storage::sqlx::request_words;
 
@@ -350,8 +351,18 @@ impl StorageSqlx {
             )));
         }
         let (beef, carried) = self.beef_to_announce(txid).await?;
-        self.record_posted(&carried).await?;
+        // In flight until the announce's words are written.
+        let in_flight = self.in_flight(&carried);
+        let own = in_flight.own();
+        // The start reads the standing in its own write: one aborted since
+        // the read above is not announced.
+        if let PostStart::Refused(ended) = self.start_post(own, txid, &carried).await? {
+            return Err(Error::InvalidOperation(format!(
+                "transaction {txid} carries {ended}, which has ended: not announced"
+            )));
+        }
         let results = services.post_beef(&beef, &[txid.to_string()]).await?;
+        self.record_post_answers(own, txid, &results).await;
         let outcome = classify_broadcast_results(&results);
         let word = match &outcome {
             BroadcastOutcome::Success => "accepted",

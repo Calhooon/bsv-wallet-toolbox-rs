@@ -12,7 +12,8 @@ use crate::services::broadcast_memory::{
 use super::super::abort_action::history_has_acceptance;
 use super::super::abort_recovery::records_a_post;
 use super::super::competitor_proof::TakeRows;
-use super::super::recovery_records::{carried_whole, record_posted_on};
+use super::super::post_record::PostStart;
+use super::super::recovery_records::carried_whole;
 use super::offers::{waiting_after_post, whose_on, Met, WaitingAct};
 use super::proof_requests::NOTE_PATH_PROVES_NOTHING;
 
@@ -45,7 +46,9 @@ pub(super) fn post_beef_words(results: &[crate::services::PostBeefResult]) -> se
 
 /// A request's `history` as the JSON object it is. One that is not a JSON
 /// object is kept whole under `previous`.
-pub(super) fn history_object(history: &str) -> serde_json::Map<String, serde_json::Value> {
+pub(in crate::storage::sqlx) fn history_object(
+    history: &str,
+) -> serde_json::Map<String, serde_json::Value> {
     match serde_json::from_str::<serde_json::Value>(history) {
         Ok(serde_json::Value::Object(map)) => map,
         _ if history.trim().is_empty() => serde_json::Map::new(),
@@ -59,11 +62,14 @@ pub(super) fn history_object(history: &str) -> serde_json::Map<String, serde_jso
 
 /// EACH KIND OF NOTE A RULE READS, asked of one note of the request of a txid.
 /// A rule that comes to read another names it here.
-const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 3] = [
+const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 4] = [
     // A broadcaster took the payment: the guard of the abort and the retire.
     history_has_acceptance,
     // Its bytes were handed to one: the recovery of what it was built on.
     |note, _| records_a_post(note),
+    // Its bytes were written as leaving, under the reference's name: the
+    // abort's guard, and a reference store that comes to hold the payment.
+    |note, _| super::super::post_record::is_submission_started(note),
     // No path proves it: the proof pass says so once.
     |note, _| note["what"] == NOTE_PATH_PROVES_NOTHING,
 ];
@@ -152,7 +158,9 @@ impl StorageSqlx {
         sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
             .bind(i64::from(attempts))
             .bind(history)
-            .bind(now)
+            // The time of this write, not of the pass: a stamp set back
+            // would hide the post's words from a sync made in between.
+            .bind(chrono::Utc::now())
             .bind(req.proven_tx_req_id)
             .execute(&mut *tx)
             .await?;
@@ -516,16 +524,55 @@ impl StorageSqlx {
             // Update status to sending: only a request still waiting. One
             // another write moved since this pass picked it (a retire, a
             // take, a proof) keeps its word and is not posted.
+            // In flight from before the start is written until this
+            // request's words and statuses are (`post_record.rs`).
+            let in_flight = self.in_flight(&carried);
+            let own = in_flight.own();
             let mut tx = self.write_tx().await?;
-            let waiting = sqlx::query("UPDATE proven_tx_reqs SET status = 'sending', updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
-                .bind(now)
+            let waiting: Option<String> = sqlx::query_scalar(
+                "SELECT history FROM proven_tx_reqs \
+                 WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')",
+            )
+            .bind(req.proven_tx_req_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let start = match &waiting {
+                None => None,
+                Some(history) => {
+                    let of = std::slice::from_ref(&req.txid);
+                    let start = self.start_post_on(&mut tx, own, of, &carried).await?;
+                    Some((start, history))
+                }
+            };
+            if let Some((PostStart::Started(mark), history)) = start {
+                // One write of the row: its status and the start's mark.
+                sqlx::query(
+                    "UPDATE proven_tx_reqs SET status = 'sending', updated_at = ?, \
+                     history = coalesce(?, history) WHERE proven_tx_req_id = ?",
+                )
+                .bind(chrono::Utc::now())
+                .bind(mark.on(&req.txid, history))
                 .bind(req.proven_tx_req_id)
                 .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            if waiting > 0 {
-                record_posted_on(&mut tx, &carried).await?;
+                .await?;
                 commit(tx).await?;
+            } else if let Some((PostStart::Refused(ended), _)) = start {
+                // Nothing is written: the request is as it was.
+                drop(tx);
+                tracing::warn!(
+                    txid = %req.txid,
+                    ended = %ended,
+                    marker = "failed_ancestor_not_posted",
+                    "send_waiting: the bundle carries a transaction that has ended; not posted"
+                );
+                // Its own row has ended: the caller hears that word.
+                if ended.eq_ignore_ascii_case(&req.txid) {
+                    send_with_results.push(SendWithResult {
+                        txid: req.txid.clone(),
+                        status: "failed".to_string(),
+                    });
+                }
+                continue;
             } else {
                 tracing::debug!(
                     txid = %req.txid,
@@ -540,6 +587,8 @@ impl StorageSqlx {
                 .await
             {
                 Ok(results_vec) => {
+                    // What each broadcaster answered of it (`post_record.rs`).
+                    self.record_post_answers(own, &req.txid, &results_vec).await;
                     let was_answered =
                         super::super::internalize_answer::answered(&results_vec, &req.txid);
                     if was_answered && !heard {
