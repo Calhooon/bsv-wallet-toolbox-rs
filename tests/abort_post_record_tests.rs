@@ -1437,8 +1437,9 @@ async fn a_dropped_post_does_not_hold_its_payment() {
 
 /// NO WINDOW AT THE REPORT. The last post in flight has its answer, every
 /// broadcaster refusing, and its words are not written yet (the writer is
-/// held): an abort that reaches the writer ahead of them is refused. Once
-/// they are written, and a post of it alone is refused, it is granted.
+/// held): an abort that reaches the writer ahead of them is refused, by the
+/// post's guard alone, the mark on disk cleared by hand. Once they are
+/// written, and a post of it alone is refused, it is granted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abort_ahead_of_the_words_write_is_refused() {
     for second in [Door::Pass, Door::SendWith, Door::Announce] {
@@ -1447,6 +1448,17 @@ async fn an_abort_ahead_of_the_words_write_is_refused() {
         let txid = flight.txid;
         let [older, newer] = flight.posts;
         reports(&older.0, older.1).await;
+        // What the disk says no longer holds it (as a report of another
+        // post would have left it): the newer post's guard alone does.
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET history = json_set(history, '$.posts.dirty', json('false')) \
+             WHERE txid = ?",
+        )
+        .bind(&txid)
+        .execute(s.store.writer())
+        .await
+        .unwrap();
+        assert!(s.words(&txid).await.iter().all(|(_, _, nothing)| *nothing));
         // The writer is held; the abort waits for it first, then the words.
         let held = s.store.writer().acquire().await.unwrap();
         let abort = {
