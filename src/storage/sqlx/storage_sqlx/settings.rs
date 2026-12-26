@@ -169,7 +169,8 @@ impl StorageSqlx {
     }
 
     pub(super) async fn destroy_impl(&self) -> Result<()> {
-        // Drop all tables in reverse dependency order
+        // Drop all tables in reverse dependency order, in one write: it asks
+        // whose the store is while the store is whole, and none is left in part.
         let tables = [
             "broadcast_seen",
             "broadcast_prefs",
@@ -191,13 +192,17 @@ impl StorageSqlx {
             "settings",
         ];
 
+        let mut tx = self.write_tx().await?;
         for table in crate::storage::sqlx::recovery_records::RECOVERY_TABLES
             .into_iter()
             .chain(tables)
         {
             let sql = format!("DROP TABLE IF EXISTS {}", table);
-            sqlx::query(sqlx::AssertSqlSafe(sql)).write_on(self).await?;
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut *tx)
+                .await?;
         }
+        super::commit(tx).await?;
 
         // Clear cached settings
         let mut cached = lock_write(&self.settings)?;

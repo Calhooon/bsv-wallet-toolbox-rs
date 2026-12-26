@@ -1,7 +1,7 @@
 //! A STORE HOLDS ONE WALLET (#981).
 //!
 //! THE RULE (#1016): a user that holds nothing is never counted. A user holds
-//! a wallet where a row of a table [`holdings`] names is its own; versions
+//! a wallet where a row of a table of [`HOLDINGS`] is its own; versions
 //! before 0.14 wrote a `users` row and its default basket at one read with
 //! another key, and such a row stays as it is, whatever its number.
 //!
@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, Connection, SqliteConnection, SqlitePool};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection, SqlitePool};
 
 use super::storage_sqlx::writer_acquire_error;
 use crate::error::{Error, Result};
@@ -65,32 +65,17 @@ const IN_MEMORY: &str = "file:sqlx-in-memory-";
 /// Whether there is a second user.
 const SEVERAL: &str = "SELECT EXISTS (SELECT 1 FROM users LIMIT 1 OFFSET 1)";
 
-/// The rows that make their user a wallet. A basket, a label or a tag makes
-/// none: a new user is given its default basket, and one a caller named is a
-/// name alone until a transaction or an output, counted here, bears it.
-macro_rules! holdings {
-    () => {
-        "SELECT user_id FROM transactions UNION ALL SELECT user_id FROM outputs \
-         UNION ALL SELECT user_id FROM certificates \
-         UNION ALL SELECT user_id FROM certificate_fields \
-         UNION ALL SELECT user_id FROM commissions UNION ALL SELECT user_id FROM sync_states"
-    };
-}
-
-/// The users that hold a wallet. No index of the two large tables leads with
-/// the user, so each is read through, once.
-const HOLDERS: &str = concat!(
-    "SELECT user_id, identity_key FROM users WHERE user_id IN (",
-    holdings!(),
-    ")"
-);
-
-/// Whether a user holds one: read as far as its first row.
-const HOLDS: &str = concat!(
-    "SELECT EXISTS (SELECT 1 FROM (",
-    holdings!(),
-    ") WHERE user_id = ?)"
-);
+/// The tables whose row makes its user a wallet. A basket, a label or a tag
+/// makes none: a new user is given its default basket, and one a caller named
+/// is a name alone until a transaction or an output, counted here, bears it.
+const HOLDINGS: [&str; 6] = [
+    "transactions",
+    "outputs",
+    "certificates",
+    "certificate_fields",
+    "commissions",
+    "sync_states",
+];
 
 /// The last transaction and the last output.
 const LAST: &str = "SELECT (SELECT ifnull(max(transaction_id), 0) FROM transactions), \
@@ -118,20 +103,37 @@ pub(super) async fn has_users_on(conn: &mut SqliteConnection) -> Asked<bool> {
     sqlx::query_scalar(MADE).fetch_one(conn).await
 }
 
-/// The users of the store of `conn` that hold a wallet.
+/// The users of the store of `conn` that hold a wallet, read of the tables it
+/// has: a removal cut short, by a version before 0.14, left some.
 async fn holders_on(conn: &mut SqliteConnection) -> Asked<Vec<(i64, String)>> {
-    let asked = sqlx::query_as("SELECT user_id, identity_key FROM users LIMIT 2")
-        .fetch_all(&mut *conn)
-        .await;
-    let mut users: Vec<(i64, String)> = match asked {
-        Err(_) if !has_users_on(conn).await? => return Ok(Vec::new()),
-        asked => asked?,
-    };
+    let made: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .fetch_all(&mut *conn)
+            .await?;
+    let made = |table: &str| made.iter().any(|name| name == table);
+    let holdings = HOLDINGS.into_iter().filter(|table| made(table));
+    let holdings: Vec<String> = holdings
+        .map(|table| format!("SELECT user_id FROM {table}"))
+        .collect();
+    if holdings.is_empty() || !made("users") {
+        return Ok(Vec::new());
+    }
+    let holdings = holdings.join(" UNION ALL ");
+    let mut users: Vec<(i64, String)> =
+        sqlx::query_as("SELECT user_id, identity_key FROM users LIMIT 2")
+            .fetch_all(&mut *conn)
+            .await?;
     if users.len() > 1 {
-        return sqlx::query_as(HOLDERS).fetch_all(conn).await;
+        // No index of the two large tables leads with the user, so each is
+        // read through, once.
+        let holders =
+            format!("SELECT user_id, identity_key FROM users WHERE user_id IN ({holdings})");
+        return sqlx::query_as(AssertSqlSafe(holders)).fetch_all(conn).await;
     }
     if let Some((user_id, _)) = users.first() {
-        let holds: bool = sqlx::query_scalar(HOLDS)
+        // Of one user, as far as its first row.
+        let holds = format!("SELECT EXISTS (SELECT 1 FROM ({holdings}) WHERE user_id = ?)");
+        let holds: bool = sqlx::query_scalar(AssertSqlSafe(holds))
             .bind(user_id)
             .fetch_one(conn)
             .await?;
@@ -145,9 +147,6 @@ async fn holders_on(conn: &mut SqliteConnection) -> Asked<Vec<(i64, String)>> {
 /// The user that holds the wallet of the store of `conn`; `None` while none
 /// does, whatever users it has; where several do, the refusal.
 pub(super) async fn the_one_on(conn: &mut SqliteConnection) -> Result<Option<Served>> {
-    if !has_users_on(conn).await? {
-        return Ok(None);
-    }
     // Ahead of the holders, so that none of what it names is unread. Of one
     // user's store the other rows are unread: they may be of a user whose
     // `users` row is added later.
@@ -276,7 +275,7 @@ pub(super) enum Asks {
 /// them is to end every call that reads.
 ///
 /// One made by default serves nobody: its writes ask the whole rule
-/// ([`HOLDERS`]).
+/// ([`holders_on`]).
 #[derive(Clone, Default)]
 pub(crate) struct OneWallet {
     /// The user found to hold the store's wallet; `None` until one is.

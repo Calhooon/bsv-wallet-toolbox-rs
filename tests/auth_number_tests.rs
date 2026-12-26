@@ -485,7 +485,8 @@ async fn a_user_inserted_after_a_refusal_is_answered() {
 }
 
 /// A destroyed store numbers its users afresh: a pair it gave before is
-/// refused once the number is another identity's.
+/// refused once the number is another identity's, and as another wallet's
+/// once that identity holds something.
 #[tokio::test]
 async fn a_pair_from_before_destroy_is_refused_after_it() {
     let f = fixture().await;
@@ -503,11 +504,14 @@ async fn a_pair_from_before_destroy_is_refused_after_it() {
         .unwrap();
     let (user, _) = f.store.find_or_insert_user(&alice()).await.unwrap();
     assert_eq!(user.user_id, f.bob, "the number is given again");
-    let answer = f
-        .store
-        .find_outputs(&before, FindOutputsArgs::default())
-        .await;
-    assert!(matches!(answer, Err(Error::SharedStore { .. })));
+    let asked = || f.store.find_outputs(&before, FindOutputsArgs::default());
+    assert!(matches!(asked().await, Err(Error::AuthenticationRequired)));
+    let now = AuthId::with_user_id(alice(), user.user_id);
+    f.store
+        .find_or_insert_sync_state(&now, STORE_KEY, "s")
+        .await
+        .unwrap();
+    assert!(matches!(asked().await, Err(Error::SharedStore { .. })));
 }
 
 /// The monitor's abandoned-action task acts for the row's own user, with no

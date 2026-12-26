@@ -298,6 +298,26 @@ async fn a_write_that_waited_reads_that_another_has_come_to_hold() {
     }
 }
 
+/// A store of several users is destroyed whole, by its owner's handle or while
+/// nobody holds anything, and the next one in its file is nobody's yet. One
+/// whose removal a version before this one was cut short in still opens.
+#[tokio::test]
+async fn a_store_of_several_users_is_destroyed() {
+    for given in [ONLY, ONCE, AFTER, FIRST] {
+        let file = File::of(given).await;
+        let store = file.open().await.unwrap();
+        store.destroy().await.unwrap();
+        store.migrate("wallet", OWNER).await.unwrap();
+        for who in [OTHER, OWNER] {
+            assert!(store.find_user(who).await.unwrap().is_none());
+            assert!(store.find_or_insert_user(who).await.unwrap().1);
+        }
+    }
+    let file = File::of(ONLY).await;
+    file.run("DROP TABLE sync_states; DROP TABLE outputs").await;
+    StorageSqlx::open(&file.path).await.unwrap();
+}
+
 /// Two wallets, each with coins: not opened, no byte of it changed, and the
 /// refusal says how many of its users hold a wallet.
 #[tokio::test]
