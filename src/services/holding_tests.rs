@@ -63,6 +63,7 @@ async fn whatsonchain_says_whether_its_node_holds_it() {
         (400, node("Work queue depth exceeded"), NotKnown),
         // A code with a reason that is no refusal of the node's.
         (400, node("502: Bad Gateway"), NotKnown),
+        (400, node("txn-mempool-conflict check timed out"), NotKnown),
         (400, node("256: absurdly-high-fee"), NotKnown),
         (400, node("Loading block index..."), NotKnown),
         (400, node(""), NotKnown),
@@ -111,6 +112,11 @@ async fn bitails_says_whether_its_node_holds_it() {
         (201, error("-26", ""), Some(NotKnown)),
         (201, error("-25", "request timed out"), Some(NotKnown)),
         (201, error("-26", "Bad Gateway"), Some(NotKnown)),
+        (
+            201,
+            error("-25", "txn-mempool-conflict check timed out"),
+            Some(NotKnown),
+        ),
         (
             201,
             r#"[{"error":{"code":-25}}]"#.to_string(),
