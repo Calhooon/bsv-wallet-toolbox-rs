@@ -897,6 +897,13 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageWriter for StorageClient
         Ok(())
     }
 
+    /// The wire's one `destroy`, which names nobody: the server knows whose
+    /// session it is, and one over a `StorageSqlx` answers it by that store's
+    /// `destroy_for`.
+    async fn destroy_for(&self, _identity_key: &str) -> Result<()> {
+        self.destroy().await
+    }
+
     async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
         #[derive(serde::Deserialize)]
         struct FindOrInsertUserResult {

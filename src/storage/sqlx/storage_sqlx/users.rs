@@ -173,6 +173,21 @@ impl StorageSqlx {
         }
     }
 
+    /// Refuses `identity_key` in `tx`, the write that would remove the store,
+    /// where another holds its wallet. Read of the file itself, not of what
+    /// is kept in memory: nothing undoes this write, and another program may
+    /// have made the store anew.
+    pub(super) async fn refuse_unless_its_on(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        identity_key: &str,
+    ) -> Result<()> {
+        match the_one_on(tx).await? {
+            Some(holder) if holder.identity_key != identity_key => Err(refusal_on(tx, None).await?),
+            _ => Ok(()),
+        }
+    }
+
     /// This store as its user number `user_id` writes to it: every write
     /// through the handle asks, as it begins, whether another user holds a
     /// wallet, and is refused where one does.

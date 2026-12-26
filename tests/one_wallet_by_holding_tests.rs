@@ -344,6 +344,32 @@ async fn a_wallet_destroys_no_store_of_anothers() {
     }
 }
 
+/// The other's `destroy()` had begun, past its door, when the first came to
+/// hold: refused by what it reads inside its own write.
+#[tokio::test]
+async fn a_destroy_that_waited_reads_that_another_has_come_to_hold() {
+    for opened_twice in [false, true] {
+        let (file, one, two) = fresh(opened_twice).await;
+        one.find_or_insert_user(OWNER).await.unwrap();
+        let other = wallet_of(&root_of("12"), &two).await;
+        let mut first = one.write_tx().await.unwrap();
+        ::sqlx::query(
+            "INSERT INTO transactions (user_id, status, reference, is_outgoing, description) \
+             VALUES (1, 'unsigned', 'r', 1, 'd')",
+        )
+        .execute(&mut *first)
+        .await
+        .unwrap();
+        let (waited, held) = tokio::join!(other.destroy(), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            first.commit().await.unwrap();
+            file.dump().await
+        });
+        assert!(shared(waited), "opened twice: {opened_twice}");
+        assert!(file.dump().await == held, "a refused call removed a row");
+    }
+}
+
 /// The same through a manager, which removes none of its stores where one of
 /// them is another's, whichever place that one has.
 #[tokio::test]
@@ -367,6 +393,8 @@ async fn a_manager_destroys_no_store_of_anothers() {
 
         let before = (file.dump().await, own_file.dump().await);
         assert!(shared(other.destroy().await), "{its_own_first:?}");
+        let not_its = other.destroy_for(OWNER).await;
+        assert!(matches!(not_its, Err(Error::AccessDenied(_))));
         let after = (file.dump().await, own_file.dump().await);
         assert!(after == before, "a refused call removed a row");
         owner.destroy().await.unwrap();

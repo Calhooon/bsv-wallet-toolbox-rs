@@ -62,7 +62,8 @@ Write operations (extends `WalletStorageReader`):
 |--------|-------------|
 | `make_available()` | Initialize storage, return settings |
 | `migrate()` | Run database migrations |
-| `destroy()` | Delete all storage data |
+| `destroy()` | Delete all storage data, whoever's: for the one who owns the store |
+| `destroy_for()` | The same for an identity: refused (`SharedStore`), nothing deleted, where another user holds the store's wallet. What `Wallet::destroy` and the manager's call |
 | `find_or_insert_user()` | Get a user, or make it; a store holds one wallet, and where another user holds it the identity is refused (`SharedStore`) |
 | `abort_action()` | Cancel an in-progress action |
 | `create_action()` | Create a new transaction action |

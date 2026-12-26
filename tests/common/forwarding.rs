@@ -97,6 +97,9 @@ impl WalletStorageWriter for Forwarding {
     async fn destroy(&self) -> Result<()> {
         self.inner.destroy().await
     }
+    async fn destroy_for(&self, identity_key: &str) -> Result<()> {
+        self.inner.destroy_for(identity_key).await
+    }
     async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
         self.inner.find_or_insert_user(identity_key).await
     }

@@ -286,6 +286,7 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s = at,
         s.migrate("another", SHARED),
         s.destroy(),
+        s.destroy_for(&f.owners[0].identity),
         s.find_or_insert_user("02ab"),
         s.commit_transaction(token_of_another().await),
         s.rollback_transaction(token_of_another().await),

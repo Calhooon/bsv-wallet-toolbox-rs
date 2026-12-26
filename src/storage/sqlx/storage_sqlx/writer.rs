@@ -21,8 +21,15 @@ impl WalletStorageWriter for StorageSqlx {
         self.migrate_impl(storage_name, storage_identity_key).await
     }
 
+    /// The bare store names nobody and asks for nobody: who has the handle
+    /// owns the file, and whoever's wallet it holds is deleted. Refused only
+    /// where the file holds several.
     async fn destroy(&self) -> Result<()> {
-        self.destroy_impl().await
+        self.destroy_impl(None).await
+    }
+
+    async fn destroy_for(&self, identity_key: &str) -> Result<()> {
+        self.destroy_impl(Some(identity_key)).await
     }
 
     async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {

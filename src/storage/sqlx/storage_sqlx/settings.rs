@@ -168,7 +168,9 @@ impl StorageSqlx {
         Ok(crate::storage::sqlx::migration_list::newest_name().to_string())
     }
 
-    pub(super) async fn destroy_impl(&self) -> Result<()> {
+    /// The store removed, for the identity that asks or, with none, for
+    /// whoever has its handle.
+    pub(super) async fn destroy_impl(&self, asks: Option<&str>) -> Result<()> {
         // Drop all tables in reverse dependency order, in one write: it asks
         // whose the store is while the store is whole, and none is left in part.
         let tables = [
@@ -193,6 +195,9 @@ impl StorageSqlx {
         ];
 
         let mut tx = self.write_tx().await?;
+        if let Some(identity_key) = asks {
+            self.refuse_unless_its_on(&mut tx, identity_key).await?;
+        }
         for table in crate::storage::sqlx::recovery_records::RECOVERY_TABLES
             .into_iter()
             .chain(tables)

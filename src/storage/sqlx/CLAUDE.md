@@ -225,7 +225,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 |--------|-------------|
 | `make_available()` | Initialize and load settings |
 | `migrate()` | Run schema migrations |
-| `destroy()` | Drop all tables |
+| `destroy()`, `destroy_for()` | Drop all tables in one write; the second asks in that write whose the store is |
 | `find_or_insert_user()` | Get a user, or make it; refused where another holds a wallet (`one_wallet.rs`) |
 | `insert_certificate()` | Insert new certificate |
 | `insert_certificate_field()` | Insert certificate field with keyring |
