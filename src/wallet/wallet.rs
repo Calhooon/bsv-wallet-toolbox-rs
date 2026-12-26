@@ -1537,6 +1537,15 @@ where
         let key_deriver = self.proto_wallet.key_deriver();
         let caller_inputs = args.inputs.as_deref();
         let caller_outputs = args.outputs.as_deref();
+        // The post this call makes is in flight from before the door's
+        // commit (#945): the named transactions now, the action and what
+        // it spends as it is signed, inside the door's write.
+        let posts_now = !is_sign_action && !no_send && !accept_delayed_broadcast;
+        let in_flight = match posts_now {
+            true => self.storage.post_in_flight(&send_with).await,
+            false => crate::storage::PostInFlight::inert(),
+        };
+        let in_flight = &in_flight;
         let sign = |storage_result: &crate::storage::StorageCreateActionResult| -> Result<Vec<u8>> {
             // Build the unsigned transaction from storage result
             // Pass the key_deriver so we can compute locking scripts for change outputs
@@ -1585,8 +1594,13 @@ where
                 .collect();
 
             // Sign the transaction using the wallet signer
-            self.signer
-                .sign_transaction(&unsigned_tx, &signer_inputs, &self.proto_wallet)
+            let signed =
+                self.signer
+                    .sign_transaction(&unsigned_tx, &signer_inputs, &self.proto_wallet)?;
+            in_flight.cover(&[compute_txid(&signed)]);
+            let spent = storage_result.inputs.iter();
+            in_flight.cover(&spent.map(|i| i.source_txid.clone()).collect::<Vec<_>>());
+            Ok(signed)
         };
         let door = crate::storage::CreateActionDoor {
             offer,
@@ -1605,11 +1619,15 @@ where
                 },
             }),
         };
-        let done = match self
+        let at_door = self
             .storage
-            .create_action_at_door(&auth, args.clone(), door)
-            .await
-        {
+            .create_action_at_door(&auth, args.clone(), door);
+        let at_door = in_flight.present(at_door).await;
+        if at_door.is_err() {
+            // No post follows a refusal of the door.
+            in_flight.release();
+        }
+        let done = match at_door {
             Ok(done) => done,
             Err(crate::storage::DoorRefusal::Create(e)) => return Err(e.into()),
             Err(crate::storage::DoorRefusal::Sign(e)) => {
@@ -1758,6 +1776,7 @@ where
                     // Validate BEEF structure and log its shape
                     match bsv_rs::transaction::Beef::from_binary(beef_bytes) {
                         Ok(parsed) => {
+                            in_flight.cover(&super::send_set::carried_whole(&parsed));
                             // Structural validation: check leaf count and input coverage
                             if let Err(validation_err) =
                                 crate::storage::broadcast::validate_beef_for_broadcast(
@@ -1796,6 +1815,7 @@ where
                         &txid,
                         beef_bytes,
                         &mut process_result.send_with_results,
+                        in_flight,
                     )
                     .await;
                 } else {
@@ -1803,6 +1823,7 @@ where
                     // broadcaster, so the action is aborted (its inputs released)
                     // and the caller gets the error.
                     tracing::warn!(txid = %txid, "No BEEF available for broadcast");
+                    in_flight.release();
                     if let Err(abort_err) = self
                         .storage
                         .abort_action(
@@ -2435,6 +2456,19 @@ where
         // Compute txid from signed transaction
         let txid = compute_txid(&signed_tx);
 
+        // The post this call makes is in flight from before the store's
+        // write (#945): the action, what it spends and the named ones.
+        let in_flight = match !is_no_send && !is_delayed {
+            true => {
+                let guard = self.storage.post_in_flight(&send_with).await;
+                guard.cover(std::slice::from_ref(&txid));
+                let spent = inputs.iter().map(|i| i.source_txid.clone());
+                guard.cover(&spent.collect::<Vec<_>>());
+                guard
+            }
+            false => crate::storage::PostInFlight::inert(),
+        };
+
         // Process the signed transaction
         let auth = self.auth();
         let process_args = StorageProcessActionArgs {
@@ -2448,7 +2482,13 @@ where
             send_with,
         };
 
-        let mut process_result = match self.storage.process_action(&auth, process_args).await {
+        let processed = self.storage.process_action(&auth, process_args);
+        let processed = in_flight.present(processed).await;
+        if processed.is_err() {
+            // This call posts nothing: the action is as the store holds it.
+            in_flight.release();
+        }
+        let mut process_result = match processed {
             Ok(result) => result,
             // Only a refusal of the signed transaction itself ends the action
             // (#980). After any other error (a spend refused or not judged,
@@ -2485,6 +2525,7 @@ where
                             ));
                         }
 
+                        in_flight.cover(&super::send_set::carried_whole(&broadcast_beef));
                         // Structural validation (diagnostic only — does not block broadcast)
                         if let Err(validation_err) =
                             crate::storage::broadcast::validate_beef_for_broadcast(
@@ -2522,6 +2563,7 @@ where
                     // The wallet's own fault, before any post: nothing reached
                     // a broadcaster, so the action is aborted (its inputs
                     // released) and the caller gets the error.
+                    in_flight.release();
                     if let Err(abort_err) = self
                         .storage
                         .abort_action(
@@ -2552,6 +2594,7 @@ where
                 &txid,
                 &beef_bytes,
                 &mut process_result.send_with_results,
+                &in_flight,
             )
             .await;
         }

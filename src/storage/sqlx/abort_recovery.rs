@@ -346,8 +346,11 @@ impl StorageSqlx {
 /// instance: the door's post, the wallet's own post (its stored post's
 /// words and its immediate post's hint), send-waiting's post, a refusal
 /// heard from a broadcaster, a lost proof's re-announce, a refused offer of
-/// a payment the network forgot.
-const POST_NOTES: [&str; 7] = [
+/// a payment the network forgot; and the note written ahead of every post,
+/// that its bytes are leaving (`post_record.rs`), which is there also where
+/// the post's own record was cut off.
+const POST_NOTES: [&str; 8] = [
+    super::post_record::SUBMISSION_STARTED,
     "doorPost",
     "processActionPost",
     "immediateBroadcastHint",

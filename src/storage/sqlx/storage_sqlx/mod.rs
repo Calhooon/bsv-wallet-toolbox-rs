@@ -74,7 +74,9 @@ pub(super) use reasks::{history_off_schedule, history_when_taken, record_last_ta
 pub(crate) use retirement::RetireBasis;
 pub use retirement::RetireOutcome;
 pub(super) use send_waiting::append_req_history_note;
-pub(in crate::storage::sqlx) use send_waiting::{keep_newest_notes, REQ_HISTORY_NOTES_KEPT};
+pub(in crate::storage::sqlx) use send_waiting::{
+    history_object, keep_newest_notes, REQ_HISTORY_NOTES_KEPT,
+};
 use stale_proofs::demote_linked_proof_on;
 pub(super) use stale_proofs::{demote_stale_proof_on, live_rows_on};
 pub(super) use sync_state::find_or_insert_sync_state_on;
@@ -310,6 +312,8 @@ pub struct StorageSqlx {
     /// The transactions a BEEF walk asked the providers a proof of a moment
     /// ago: no walk asks again until the interval has passed.
     proof_asks: Arc<super::create_action::ProofAsks>,
+    /// The posts in flight in this process (`post_record.rs`, #945).
+    pub(in crate::storage::sqlx) posts_in_flight: Arc<crate::storage::PostsInFlight>,
     /// The host's pace for offering a payment again, and when the next
     /// re-ask is due.
     offer_clock: Arc<reasks::OfferClock>,
@@ -366,6 +370,7 @@ impl Clone for StorageSqlx {
             broadcast_memory: Arc::clone(&self.broadcast_memory),
             in_flight_picks: Arc::clone(&self.in_flight_picks),
             proof_asks: Arc::clone(&self.proof_asks),
+            posts_in_flight: Arc::clone(&self.posts_in_flight),
             offer_clock: Arc::clone(&self.offer_clock),
             withheld: Arc::clone(&self.withheld),
             changes: Arc::clone(&self.changes),
@@ -534,6 +539,7 @@ impl StorageSqlx {
             broadcast_memory,
             in_flight_picks: Default::default(),
             proof_asks: Default::default(),
+            posts_in_flight: Default::default(),
             offer_clock: Default::default(),
             withheld: Default::default(),
             changes,

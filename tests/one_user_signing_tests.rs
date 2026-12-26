@@ -12,8 +12,10 @@
 //! Of each act the test holds the answer or the error, the requests, every
 //! row of every table that it made, changed or removed (those with no rowid
 //! too), the calls made to the services by kind, and each post with what it
-//! carried. Left out: the columns named `*_at`, all times, and the times
-//! within a history (each reads `<time>`).
+//! carried. Left out: the columns named `*_at`, all times, the times
+//! within a history (each reads `<time>`), and the record of a post in a
+//! request's history (#945, the `posts` key and the `submissionStarted`
+//! note: `abort_post_record_tests.rs` holds it).
 //!
 //! THE KEPT ANSWERS, `tests/fixtures/data/one_user_*.json`, are that
 //! version's. Where this one must differ, its own answer is kept beside them
@@ -23,6 +25,9 @@
 //!   that ages out old actions leaves one that waits to be sent (#975);
 //! - a host's word for a txid the store holds no transaction of is refused;
 //! - a signed transaction's inputs are its action's (`one_user/inputs.rs`).
+//! - an abort of a transaction written as leaving for a broadcaster, with no
+//!   answer on record, is refused (#945): the two cells of `one_user/inputs.rs`
+//!   that abort after a plain send.
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -811,6 +816,24 @@ type Request = (
     bool,
 );
 
+/// `history` without the record of a post (#945), which the version these
+/// answers are held to did not keep: the `posts` key and the
+/// `submissionStarted` note.
+fn without_post_record(mut history: Value) -> Value {
+    let Some(object) = history.as_object_mut() else {
+        return history;
+    };
+    object.remove("posts");
+    if let Some(Value::Array(notes)) = object.get_mut("notes") {
+        let before = notes.len();
+        notes.retain(|note| note["what"] != "submissionStarted");
+        if notes.is_empty() && before > 0 {
+            object.remove("notes");
+        }
+    }
+    history
+}
+
 /// Everything the call left.
 async fn left(s: &Scene, names: &Names, before: &Rows, told: Told) -> String {
     let mut out = format!("answer: {}", names.told(told));
@@ -834,7 +857,7 @@ async fn left(s: &Scene, names: &Names, before: &Rows, told: Told) -> String {
                 format!("new {at}")
             }
         };
-        let history: Value = serde_json::from_str(&history).unwrap();
+        let history = without_post_record(serde_json::from_str(&history).unwrap());
         write!(
             out,
             "\nrequest {}: {word}, raw_tx {}, input_beef {}, batch {batch}, notify {notify}, \
@@ -1245,7 +1268,15 @@ fn read(text: &str) -> Outcomes {
 
 /// The rows in which this version differs, each by the act that names it, and
 /// why.
-const NAMED: [(&str, &str); 7] = [
+const NAMED: [(&str, &str); 9] = [
+    (
+        ": sent",
+        "a post whose bundle carries whole a payment that has ended is refused its start",
+    ),
+    (
+        "signed with its action's coins",
+        "an abort is refused once the bytes were written as leaving",
+    ),
     (
         ": reviewed",
         "a payment that waits to be sent is not aged out",

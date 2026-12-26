@@ -1,0 +1,813 @@
+//! What the store knows of a payment's posts (#945): that its bytes were
+//! written as leaving, whether a post of it that was out alone has reported
+//! since, and what each broadcaster said of them; and, in memory, which
+//! posts of it are in flight in this process. `abortAction` reads both and asks nobody.
+//!
+//! AN ABORT AND A POST OF ONE PAYMENT EXCLUDE EACH OTHER. A post of a
+//! bundle that carries the transactions S whole has three steps:
+//! GUARD, before anything is written: the post is counted in flight for the
+//! payment it is made for, and START extends that guard to all of S inside
+//! its write; the guard lives until REPORT's write has committed, or until
+//! the post's path ends any other way.
+//! START, one write ([`StorageSqlx::start_post_on`], the one function every
+//! path calls): it reads the standing of every transaction of the wallet's
+//! in S and refuses the post where one has ended (nothing marked, nothing
+//! sent); otherwise it marks them as leaving. The bytes leave only after it
+//! commits.
+//! REPORT, one write: the words recorded about every transaction START
+//! marked.
+//! The ABORT is one write that reads, inside it, whether a post of the
+//! payment is in flight and what the record says, and ends the payment only
+//! where neither holds it. START and the abort are each one transaction on
+//! the store's one writer, so one commits first: the abort, and START reads
+//! the payment ended and no bytes leave; START, and its guard was taken
+//! before it, so the abort reads the payment in flight. No clock and no
+//! wait decides it.
+//!
+//! WRITTEN AS LEAVING, ahead of every post and in the write that commits
+//! before it: `action_records.posted` of every transaction the bundle
+//! carries whole (`recovery_records::record_posted_on`, which START alone
+//! calls), and the mark, on the request of the payment the post is made for
+//! and of each other carried one an abort could still end
+//! (`Standing::marked`; one a broadcaster has taken is refused by what its
+//! row reads, and neither START nor REPORT writes its request). A door that
+//! writes the payment's request in that write puts the mark into it
+//! ([`PostMark::on`]). The mark is the reference's own note
+//! `submissionStarted` (written once, as the reference writes it,
+//! `StorageReqWrite.markSubmission`) and, under the history's `posts` key,
+//! DIRTY. The request's history travels with a sync, and every write of a
+//! mark or of words moves the row's `updated_at`, by which the sync finds it:
+//! a store that later holds the payment reads the same.
+//!
+//! THE TWO RULES of what is kept of a payment T written as leaving. Each
+//! moves one way, whatever the order of posts and reports, and one thing
+//! alone turns it back: the report of a SOLO POST OF T.
+//! DIRTY: every start that marks T sets it. The report of a solo post of T
+//! clears it.
+//! HOLDING, of each broadcaster on T's record: any word about T that is not
+//! "keeps nothing" sets it (an answer, an error, silence, no entry for T),
+//! from any post, one of T or one that carried it. "Keeps nothing" about T
+//! in the report of a solo post of T clears it.
+//! A SOLO POST OF T is one made for T (each member of a batch is), with no
+//! other post that carries T in flight in this process from its guard to its
+//! report: a fact of the post's OWN guard, which its report presents
+//! (`storage::in_flight`); nothing on disk knows it. A post whose words name
+//! no broadcaster it reached settles nothing. One made with no guard (a
+//! host's own, over the storage traits) is never solo: its words can hold T
+//! and never free it, and what it carried stays dirty. Nor does its start
+//! leave another alone: every post of what it carries that is in flight then
+//! was out beside it. When such a post ends is not known here, so one that
+//! starts later is not known to be beside it.
+//!
+//! IN FLIGHT is what this process knows and the disk does not
+//! (`storage::in_flight`): each post takes a guard ahead of the write of
+//! its start and holds it until its words are written, or until its path
+//! ends any other way: an error, or a call that is dropped (the guard's
+//! drop ends it). The five paths in the store take theirs over all their
+//! bundle carries ([`StorageSqlx::in_flight`](super::StorageSqlx)); the
+//! wallet, which posts outside the store, takes its own through
+//! `WalletStorageProvider::post_in_flight` over the payment, the named
+//! transactions sent with it and the transactions it spends, and the
+//! store's write of the start extends it, in that write, to everything the
+//! start is written for (an unproven ancestor further back). It makes the
+//! calls that write the start and the words inside `PostInFlight::present`,
+//! by which the store knows whose they are. Which others
+//! the start marked is kept in the guard, for the report. No post waits for
+//! another or is skipped: only the abort and the read ask. The knowledge is
+//! this process's, one store a file a process: a second process on the
+//! file, or a second open of it, knows nothing of this one's posts, and
+//! after a kill only DIRTY is left, which the next solo post settles.
+//!
+//! THE WORDS, in the write that records what a post was answered: for every
+//! transaction the start marked, each broadcaster the words name is kept
+//! with a word about that transaction, an answer or SILENT (its call erred,
+//! or its answer has no entry for the transaction). A broadcaster a post
+//! does not name keeps its own; a result that handed nothing over
+//! (`PostBeefResult::sent_nothing`) names no broadcaster.
+//!
+//! KEEPS NOTHING ([`keeps_nothing`]) is one broadcaster's answer where every
+//! entry naming the transaction is a definitive refusal
+//! (`broadcast::is_definitive_rejection`: a rejection code, `rejected` or
+//! `invalid`, no service fault, no orphan hold) and none is flagged a double
+//! spend. Everything else is not: a take, "already known", an orphan hold, a
+//! double-spend word (the broadcaster holds both spends), the bare `error`,
+//! and silence.
+//!
+//! THE RULE ([`PostRecord::left`], on the record
+//! [`StorageSqlx::post_record_on`](super::StorageSqlx) reads): a payment may
+//! have left while a post of it is in flight in this process, and where it
+//! is written as leaving and is dirty, or no broadcaster is on its record,
+//! or any broadcaster is holding. So only a post of it, alone, that every
+//! broadcaster it reached refused definitively makes it abortable; one with
+//! no such record is answered by its status, as before this record was
+//! kept. No clock ends it. Who received the bytes of a post that ended with
+//! no words at all is not known to the store: the next solo post settles
+//! the payment by the broadcasters its own words name.
+
+use sqlx::sqlite::SqliteConnection;
+
+use super::storage_sqlx::history_object;
+use crate::error::Result;
+use crate::services::PostBeefResult;
+use crate::storage::broadcast::is_definitive_rejection;
+use crate::storage::{Own, PostAnswer, PostRecord};
+
+/// The reference's note that a request was handed to a broadcaster.
+pub(crate) const SUBMISSION_STARTED: &str = "submissionStarted";
+
+/// The key of a request's history this module keeps.
+const POSTS: &str = "posts";
+
+/// The longest answer kept, in bytes.
+const ANSWER_KEPT: usize = 120;
+
+/// Is `note` the reference's `submissionStarted`?
+pub(crate) fn is_submission_started(note: &serde_json::Value) -> bool {
+    note["what"] == SUBMISSION_STARTED
+}
+
+/// Does `word`, one broadcaster's answer to a post, say that it holds nothing
+/// of `txid` (the module's head)?
+pub(crate) fn keeps_nothing(word: &PostBeefResult, txid: &str) -> bool {
+    let mut entries = word.txid_results.iter().filter(|r| r.txid == txid);
+    let refuses =
+        |r: &crate::services::PostTxResultForTxid| is_definitive_rejection(r) && !r.double_spend;
+    entries.clone().next().is_some() && entries.all(refuses)
+}
+
+/// `word`'s answer about `txid` as it is kept: the status of its entry for
+/// the transaction; none (silent) where it has no entry for it.
+fn answer_of(word: &PostBeefResult, txid: &str) -> Option<String> {
+    let entries: Vec<_> = word
+        .txid_results
+        .iter()
+        .filter(|r| r.txid == txid)
+        .collect();
+    // The entry that says the most against "keeps nothing".
+    let held = entries
+        .iter()
+        .find(|r| !is_definitive_rejection(r) || r.double_spend);
+    let entry = held.or(entries.first())?;
+    let answer = match entry {
+        entry if entry.double_spend => "doubleSpend",
+        entry if entry.orphan_mempool => "orphanMempool",
+        entry if entry.service_error => "serviceError",
+        entry => entry.status.as_str(),
+    };
+    let mut end = answer.len().min(ANSWER_KEPT);
+    while !answer.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(answer[..end].to_string())
+}
+
+/// What a request's history holds under [`POSTS`].
+#[derive(Debug, Default, PartialEq)]
+struct Posts {
+    /// A post was written as leaving and no solo post has reported since.
+    dirty: bool,
+    /// Each broadcaster's word, by its name: its answer (`None`, silent)
+    /// and whether that keeps nothing. One that does not is holding.
+    words: std::collections::BTreeMap<String, (Option<String>, bool)>,
+}
+
+impl Posts {
+    fn read(history: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        let kept = history.get(POSTS)?;
+        let words = kept["words"].as_object().into_iter().flatten();
+        Some(Self {
+            // A flag that does not read is a post that has not reported.
+            dirty: kept["dirty"] != false,
+            words: words
+                .map(|(name, word)| {
+                    let answer = word["answer"].as_str().map(str::to_string);
+                    // Only an answer with a plain `true` is "keeps nothing".
+                    let keeps_nothing = answer.is_some() && word["keepsNothing"] == true;
+                    (name.clone(), (answer, keeps_nothing))
+                })
+                .collect(),
+        })
+    }
+
+    fn write(&self, history: &mut serde_json::Map<String, serde_json::Value>) {
+        let words: serde_json::Map<String, serde_json::Value> = self
+            .words
+            .iter()
+            .map(|(name, (answer, keeps_nothing))| {
+                let kept = serde_json::json!({"answer": answer, "keepsNothing": keeps_nothing});
+                (name.clone(), kept)
+            })
+            .collect();
+        let kept = serde_json::json!({"dirty": self.dirty, "words": words});
+        history.insert(POSTS.to_string(), kept);
+    }
+
+    /// The report of a post, `words`, about `txid`; `solo`: of a solo post
+    /// of it. The two rules (the module's head).
+    fn hear(&mut self, txid: &str, words: &[PostBeefResult], solo: bool) {
+        for word in words.iter().filter(|word| !word.sent_nothing()) {
+            let heard = (answer_of(word, txid), keeps_nothing(word, txid));
+            if solo {
+                self.dirty = false;
+                self.words.insert(word.name.clone(), heard);
+            } else {
+                hold(&mut self.words, word.name.clone(), heard);
+            }
+        }
+    }
+}
+
+/// `word` of `broadcaster` beside what `words` keeps of it: one that keeps
+/// nothing replaces no other.
+fn hold(
+    words: &mut std::collections::BTreeMap<String, (Option<String>, bool)>,
+    broadcaster: String,
+    word: (Option<String>, bool),
+) {
+    if !word.1 || !words.contains_key(&broadcaster) {
+        words.insert(broadcaster, word);
+    }
+}
+
+/// `history` with the mark of a post's start: dirty, and the reference's
+/// note that it was handed over (once).
+fn marked(mut history: serde_json::Map<String, serde_json::Value>, txid: &str) -> String {
+    let mut posts = Posts::read(&history).unwrap_or_default();
+    posts.dirty = true;
+    posts.write(&mut history);
+    let mut notes = match history.remove("notes") {
+        Some(serde_json::Value::Array(notes)) => notes,
+        _ => Vec::new(),
+    };
+    if !notes.iter().any(is_submission_started) {
+        notes.push(serde_json::json!({
+            "when": chrono::Utc::now().to_rfc3339(),
+            "what": SUBMISSION_STARTED,
+        }));
+        super::storage_sqlx::keep_newest_notes(&mut notes, txid);
+    }
+    history.insert("notes".to_string(), serde_json::Value::Array(notes));
+    serde_json::Value::Object(history).to_string()
+}
+
+/// The mark of one post's start ([`StorageSqlx::start_post_on`]) on the
+/// requests of the transactions it is made for.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct PostMark {
+    of: Vec<String>,
+}
+
+impl PostMark {
+    /// `history`, that of the request of `txid`, with the mark on it, for
+    /// the caller to write; none where the post does not carry `txid`.
+    pub(crate) fn on(&self, txid: &str, history: &str) -> Option<String> {
+        let txid = txid.to_ascii_lowercase();
+        let marks = self.of.contains(&txid);
+        marks.then(|| marked(history_object(history), &txid))
+    }
+}
+
+/// The history of each request of `txid` that is not `completed`, by its id.
+async fn histories_on(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT proven_tx_req_id, history FROM proven_tx_reqs \
+         WHERE txid IN (?1, upper(?1)) AND status != 'completed'",
+    )
+    .bind(txid)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// The record's own write of a request's row. The row's stamp moves with it,
+/// as in every write of a mark or of words: a sync carries the rows whose
+/// stamp moved, and the record with them.
+async fn write_history_on(conn: &mut SqliteConnection, id: i64, history: String) -> Result<()> {
+    sqlx::query("UPDATE proven_tx_reqs SET history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
+        .bind(history)
+        .bind(chrono::Utc::now())
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The mark of a start on the request of each of `txids` (lower case), in
+/// the caller's write, which commits before the post.
+async fn started_on(conn: &mut SqliteConnection, txids: &[String]) -> Result<()> {
+    for txid in txids {
+        for (id, history) in histories_on(conn, txid).await? {
+            write_history_on(conn, id, marked(history_object(&history), txid)).await?;
+        }
+    }
+    Ok(())
+}
+
+impl super::StorageSqlx {
+    /// REPORT on the request of `txid`, a transaction the post was made for:
+    /// its `words` kept in `history`, which the caller writes, in the write
+    /// that records the post's note and with [`Self::report_carried_on`]
+    /// beside it. `history` stays as it was where this record did not see a
+    /// post of it leave. `own`: the guard the reporting post presents, by
+    /// which alone it is solo.
+    pub(super) fn report_in(
+        &self,
+        own: Own,
+        history: &mut serde_json::Map<String, serde_json::Value>,
+        txid: &str,
+        words: &[PostBeefResult],
+    ) {
+        if let Some(mut posts) = Posts::read(history) {
+            posts.hear(txid, words, self.posts_in_flight.alone(own, txid));
+            posts.write(history);
+        }
+    }
+
+    /// REPORT on what the post of `txid` carried beside it: its `words`
+    /// about every other transaction its start marked, a broadcaster's own
+    /// entry for it or silent.
+    pub(super) async fn report_carried_on(
+        &self,
+        conn: &mut SqliteConnection,
+        own: Own,
+        txid: &str,
+        words: &[PostBeefResult],
+    ) -> Result<()> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        for other in self.posts_in_flight.carried_with(own, txid) {
+            for (id, history) in histories_on(conn, &other).await? {
+                let mut history = history_object(&history);
+                if let Some(mut posts) = Posts::read(&history) {
+                    posts.hear(&other, words, false);
+                    posts.write(&mut history);
+                    let history = serde_json::Value::Object(history).to_string();
+                    write_history_on(conn, id, history).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// REPORT in the caller's write, for a path that records no note of
+    /// its own there: [`Self::report_in`] on every request of `txid` that
+    /// is not `completed`, and [`Self::report_carried_on`].
+    async fn answered_on(
+        &self,
+        conn: &mut SqliteConnection,
+        own: Own,
+        txid: &str,
+        words: &[PostBeefResult],
+    ) -> Result<()> {
+        let txid = txid.to_ascii_lowercase();
+        for (id, history) in histories_on(conn, &txid).await? {
+            let mut history = history_object(&history);
+            self.report_in(own, &mut history, &txid, words);
+            write_history_on(conn, id, serde_json::Value::Object(history).to_string()).await?;
+        }
+        self.report_carried_on(conn, own, &txid, words).await
+    }
+}
+
+/// The post record of `txid`, as the store holds it now.
+async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> {
+    let mut record = PostRecord {
+        txid: txid.to_string(),
+        written_as_leaving: false,
+        unanswered: false,
+        answers: Vec::new(),
+    };
+    if txid.is_empty() {
+        return Ok(record);
+    }
+    let lower = txid.to_ascii_lowercase();
+    record.written_as_leaving = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM action_records WHERE txid = ? AND posted = 1)",
+    )
+    .bind(&lower)
+    .fetch_one(&mut *conn)
+    .await?;
+    let histories: Vec<String> =
+        sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid IN (?1, upper(?1))")
+            .bind(&lower)
+            .fetch_all(&mut *conn)
+            .await?;
+    // Each broadcaster once: over several requests of the txid, one that is
+    // holding on any is holding.
+    let mut words = std::collections::BTreeMap::<String, (Option<String>, bool)>::new();
+    for history in &histories {
+        let history = history_object(history);
+        let noted = matches!(history.get("notes"), Some(serde_json::Value::Array(notes))
+            if notes.iter().any(is_submission_started));
+        let posts = Posts::read(&history);
+        record.written_as_leaving |= noted || posts.is_some();
+        if let Some(posts) = posts {
+            record.unanswered |= posts.dirty;
+            for (broadcaster, word) in posts.words {
+                hold(&mut words, broadcaster, word);
+            }
+        }
+    }
+    record.answers = words
+        .into_iter()
+        .map(|(broadcaster, (answer, keeps_nothing))| PostAnswer {
+            broadcaster,
+            answer,
+            keeps_nothing,
+        })
+        .collect();
+    // Written as leaving with no broadcaster's word beside it, or with a
+    // silent one: not known.
+    record.unanswered |= record.written_as_leaving
+        && (record.answers.is_empty() || record.answers.iter().any(|a| a.answer.is_none()));
+    Ok(record)
+}
+
+/// What the write of a post's start answered ([`StorageSqlx::start_post_on`]).
+#[derive(Debug, PartialEq)]
+#[must_use = "a post that was refused its start sends nothing"]
+pub(crate) enum PostStart {
+    /// Written as leaving: the bytes may leave once the write
+    /// commits, with this mark on the requests of what it is made for.
+    Started(PostMark),
+    /// The bundle carries this transaction of the wallet's whole and it has
+    /// ended (aborted, failed): nothing is marked, and nothing is sent.
+    Refused(String),
+}
+
+impl PostStart {
+    /// The refusal as an error, for a path whose call it ends.
+    pub(crate) fn or_failed_ancestor(self) -> Result<PostMark> {
+        match self {
+            Self::Started(mark) => Ok(mark),
+            Self::Refused(txid) => Err(crate::Error::FailedAncestor { txid }),
+        }
+    }
+}
+
+/// The standing of one transaction a bundle carries whole, as the write of
+/// a post's start reads it.
+#[derive(Debug, Default)]
+struct Standing {
+    /// Rows of it the wallet holds, and how many of them read `failed`, and
+    /// `unproven` or `completed`.
+    rows: usize,
+    failed: usize,
+    taken: usize,
+    /// It has a request that is not `completed`, and one that still waits to
+    /// be sent.
+    request: bool,
+    waits: bool,
+}
+
+impl Standing {
+    /// The wallet holds it only as ended.
+    fn ended(&self) -> bool {
+        self.rows > 0 && self.failed == self.rows
+    }
+
+    /// A post that carries it is marked on its request: it has one that is
+    /// not `completed`, and an abort could still end it. It could not where
+    /// every row of it reads `unproven` or `completed` (it has been taken:
+    /// `abortAction` refuses it by that alone), unless a request of it still
+    /// waits to be sent, which the send-waiting pass posts as its own.
+    fn marked(&self) -> bool {
+        let taken = self.rows > 0 && self.taken == self.rows;
+        self.waits || (self.request && !taken)
+    }
+}
+
+/// What the write of a post's start reads of `carried`: the [`Standing`] of
+/// each by its txid, and the rows of them not yet written as leaving.
+#[derive(Debug, Default)]
+pub(super) struct Standings {
+    of: std::collections::BTreeMap<String, Standing>,
+    pub(super) unwritten: Vec<(i64, String)>,
+}
+
+/// The [`Standings`] of `carried`: one read, a seek a txid on the index by
+/// txid of each table, in the caller's write. A row is written as leaving
+/// already where its `action_records` says so, or where the store holds a
+/// checked proof of it, which says it (`recovery_reads::action_fact`).
+pub(super) async fn standings_on(
+    conn: &mut SqliteConnection,
+    carried: &[String],
+) -> Result<Standings> {
+    type Row = (String, Option<i64>, Option<String>, bool, Option<i64>);
+    let proven = super::held_receipts::checked_proof_condition("lower(t.txid)");
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT lower(c.value), t.transaction_id, t.status, \
+         CASE WHEN a.posted IS 1 AND a.txid IS lower(t.txid) THEN 0 ELSE NOT {proven} END, \
+         (SELECT max(r.status IN ('unsent', 'sending')) FROM proven_tx_reqs r \
+          WHERE r.txid IN (c.value, upper(c.value)) AND r.status != 'completed') \
+         FROM json_each(?) c \
+         LEFT JOIN transactions t ON t.txid IN (c.value, upper(c.value)) \
+         LEFT JOIN action_records a ON a.transaction_id = t.transaction_id"
+    )))
+    .bind(serde_json::to_string(carried)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut standings = Standings::default();
+    for (txid, id, status, unwritten, request) in rows {
+        let standing = standings.of.entry(txid.clone()).or_default();
+        standing.request = request.is_some();
+        standing.waits = request == Some(1);
+        if let (Some(id), Some(status)) = (id, status) {
+            standing.rows += 1;
+            standing.failed += usize::from(status == "failed");
+            standing.taken += usize::from(matches!(&status[..], "unproven" | "completed"));
+            if unwritten {
+                standings.unwritten.push((id, txid));
+            }
+        }
+    }
+    Ok(standings)
+}
+
+impl super::StorageSqlx {
+    /// A post of `txids`, the transactions its bundle carries whole, is in
+    /// flight in this process until the guard is dropped. Taken ahead of
+    /// the write of the post's start, kept past the write of its words.
+    pub(crate) fn in_flight(&self, txids: &[String]) -> crate::storage::PostInFlight {
+        self.posts_in_flight.guard(txids)
+    }
+
+    /// START (the module's head): the one function that writes the start of
+    /// a post, in the caller's write, which commits before the bytes leave.
+    /// The post is made for `posted_for` and its bundle carries `carried`
+    /// whole (lower case, `posted_for` among them). It reads the standing
+    /// of each of `carried` HERE, in this write, and refuses the post where
+    /// one has ended: nothing is marked and the caller sends nothing.
+    /// Otherwise the guard the post presents, `own`, is extended to `carried`
+    /// (with none, every live guard of it was beside another post:
+    /// `PostsInFlight::extend`),
+    /// each is written as leaving (`recovery_records::record_posted_on`),
+    /// and the request of each other one an abort could still end is marked
+    /// (`Standing::marked`): one a broadcaster has taken gets no mark and
+    /// no word. The mark on the request of each of `posted_for` is the
+    /// caller's to write: it writes that row in this write anyway
+    /// ([`PostMark::on`]).
+    pub(crate) async fn start_post_on(
+        &self,
+        conn: &mut SqliteConnection,
+        own: Own,
+        posted_for: &[String],
+        carried: &[String],
+    ) -> Result<PostStart> {
+        if carried.is_empty() {
+            return Ok(PostStart::Started(PostMark::default()));
+        }
+        let Standings { of, unwritten } = standings_on(conn, carried).await?;
+        if let Some((ended, _)) = of.iter().find(|(_, standing)| standing.ended()) {
+            return Ok(PostStart::Refused(ended.clone()));
+        }
+        super::recovery_records::record_posted_on(conn, &unwritten).await?;
+        let of_it = |txid: &String| posted_for.iter().any(|of| of.eq_ignore_ascii_case(txid));
+        let (mut mark, mut others) = (PostMark::default(), Vec::new());
+        for (txid, standing) in of {
+            if of_it(&txid) {
+                mark.of.push(txid);
+            } else if standing.marked() {
+                others.push(txid);
+            }
+        }
+        self.posts_in_flight
+            .extend(own, posted_for, carried, &others);
+        started_on(conn, &others).await?;
+        Ok(PostStart::Started(mark))
+    }
+
+    /// The mark of a start on the requests of what its post is made for, for
+    /// a path that writes none of them itself in that write.
+    pub(crate) async fn mark_on(&self, conn: &mut SqliteConnection, mark: &PostMark) -> Result<()> {
+        started_on(conn, &mark.of).await
+    }
+
+    /// [`Self::start_post_on`] in a write of its own, for a path whose
+    /// start has no other write to join: committed before the bytes leave,
+    /// and where it is not, or the post is refused, they do not.
+    pub(super) async fn start_post(
+        &self,
+        own: Own,
+        txid: &str,
+        carried: &[String],
+    ) -> Result<PostStart> {
+        let mut tx = self.write_tx().await?;
+        let start = self
+            .start_post_on(&mut tx, own, &[txid.to_string()], carried)
+            .await?;
+        if let PostStart::Started(mark) = &start {
+            self.mark_on(&mut tx, mark).await?;
+            super::storage_sqlx::commit(tx).await?;
+        }
+        Ok(start)
+    }
+
+    /// The post record of `txid` as this process knows it: [`read_on`], and
+    /// `unanswered` while a post of it is in flight here.
+    pub(super) async fn post_record_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+    ) -> Result<PostRecord> {
+        let mut record = read_on(conn, txid).await?;
+        record.unanswered |= self.posts_in_flight.holds(txid);
+        Ok(record)
+    }
+
+    /// REPORT for the post of `txid`, in a write of its own, for a path
+    /// whose answer has no write of its own to join. A failure is logged
+    /// and leaves the payment dirty: it reads as one that may have left.
+    pub(super) async fn record_post_answers(&self, own: Own, txid: &str, words: &[PostBeefResult]) {
+        if words.is_empty() {
+            return;
+        }
+        let settled = async {
+            let mut tx = self.write_tx().await?;
+            self.answered_on(&mut tx, own, txid, words).await?;
+            super::storage_sqlx::commit(tx).await
+        };
+        if let Err(error) = settled.await {
+            crate::storage::broadcast::post_broadcast_status_write_failed(txid, &error);
+        }
+    }
+
+    /// The post record of the wallet's transaction `of`, its txid or its
+    /// reference. Read only.
+    pub(super) async fn post_record_of(&self, user_id: i64, of: &str) -> Result<PostRecord> {
+        let mut conn = self.pool().acquire().await?;
+        let found = super::abort_action::find_transaction(&mut conn, user_id, of).await?;
+        let found = found.ok_or_else(|| crate::Error::NotFound {
+            entity: "transaction".to_string(),
+            id: format!("reference or txid '{of}'"),
+        })?;
+        self.post_record_on(&mut conn, found.txid.as_deref().unwrap_or_default())
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::PostTxResultForTxid;
+
+    fn entry(txid: &str, status: &str) -> PostTxResultForTxid {
+        PostTxResultForTxid {
+            txid: txid.to_string(),
+            status: status.to_string(),
+            double_spend: false,
+            competing_txs: None,
+            data: None,
+            orphan_mempool: false,
+            service_error: false,
+            block_hash: None,
+            block_height: None,
+            notes: vec![],
+        }
+    }
+
+    fn word(entries: Vec<PostTxResultForTxid>) -> PostBeefResult {
+        PostBeefResult {
+            name: "arcade".to_string(),
+            status: "error".to_string(),
+            txid_results: entries,
+            error: None,
+            notes: vec![],
+        }
+    }
+
+    /// Each recorded answer, and whether it means "keeps nothing".
+    #[test]
+    fn the_answers_that_keep_nothing() {
+        let ours = "aa".repeat(32);
+        let other = "bb".repeat(32);
+        let flagged = |status: &str, mark: fn(&mut PostTxResultForTxid)| {
+            let mut entry = entry(&ours, status);
+            mark(&mut entry);
+            entry
+        };
+        for (answer, kept, keeps) in [
+            (vec![entry(&ours, "465")], Some("465"), true),
+            (vec![entry(&ours, "rejected")], Some("rejected"), true),
+            (vec![entry(&ours, "invalid")], Some("invalid"), true),
+            (vec![entry(&ours, "success")], Some("success"), false),
+            (vec![entry(&ours, "error")], Some("error"), false),
+            (vec![entry(&ours, "429")], Some("429"), false),
+            (vec![entry(&ours, "409")], Some("409"), false),
+            (vec![entry(&ours, "503")], Some("503"), false),
+            (vec![entry(&other, "465")], None, false),
+            (vec![], None, false),
+            (
+                vec![flagged("rejected", |e| e.double_spend = true)],
+                Some("doubleSpend"),
+                false,
+            ),
+            (
+                vec![flagged("465", |e| e.orphan_mempool = true)],
+                Some("orphanMempool"),
+                false,
+            ),
+            (
+                vec![flagged("465", |e| e.service_error = true)],
+                Some("serviceError"),
+                false,
+            ),
+            // One entry of two that names it is not a refusal.
+            (
+                vec![entry(&ours, "465"), entry(&ours, "success")],
+                Some("success"),
+                false,
+            ),
+        ] {
+            let word = word(answer);
+            assert_eq!(
+                (
+                    answer_of(&word, &ours).as_deref(),
+                    keeps_nothing(&word, &ours)
+                ),
+                (kept, keeps),
+                "{word:?}"
+            );
+        }
+    }
+
+    /// A flag that does not read is dirty; an answer whose mark is
+    /// not `true`, or a mark with no answer, is not "keeps nothing".
+    #[test]
+    fn a_record_that_does_not_read_is_not_a_no() {
+        let history = history_object(
+            r#"{"posts": {"dirty": 0, "words": {"arcade": {"answer": "465", "keepsNothing": "yes"},
+                "taal": {"keepsNothing": true}}}}"#,
+        );
+        let posts = Posts::read(&history).unwrap();
+        assert!(posts.dirty);
+        assert_eq!(posts.words["arcade"], (Some("465".to_string()), false));
+        assert_eq!(posts.words["taal"], (None, false));
+        let no_flag = history_object(r#"{"posts": {"words": {}}}"#);
+        assert!(Posts::read(&no_flag).unwrap().dirty);
+        assert_eq!(Posts::read(&history_object("{}")), None);
+    }
+
+    /// THE TWO RULES, over every order of up to four events: whatever came
+    /// before, a payment reads as clean only where the last thing that
+    /// happened to it is a solo report that every broadcaster holding or
+    /// newly named refused in.
+    #[test]
+    fn only_a_solo_report_turns_either_rule_back() {
+        let ours = "aa".repeat(32);
+        let named = |name: &str, entries| PostBeefResult {
+            name: name.to_string(),
+            ..word(entries)
+        };
+        let refuses = |name| named(name, vec![entry(&ours, "465")]);
+        let mut nothing = refuses("taal");
+        nothing.status = crate::services::traits::POST_BEEF_NOTHING_SENT.to_string();
+        let answers = [
+            vec![refuses("arcade"), refuses("taal")],
+            vec![refuses("arcade")],
+            vec![refuses("arcade"), named("taal", vec![])],
+            vec![named("arcade", vec![entry(&ours, "success")])],
+            vec![nothing],
+            vec![],
+        ];
+        // An event: a start, or the report of `answers[i]`, solo or not.
+        let events = 1 + 2 * answers.len();
+        for sequence in 0..events.pow(4) {
+            let mut posts = Posts::default();
+            let (mut dirty, mut holding) = (false, std::collections::BTreeSet::new());
+            for step in 0..4 {
+                let event = sequence / events.pow(step) % events;
+                if event == 0 {
+                    posts.dirty = true;
+                    dirty = true;
+                    continue;
+                }
+                let (words, solo) = (&answers[(event - 1) / 2], event % 2 == 0);
+                posts.hear(&ours, words, solo);
+                for word in words.iter().filter(|word| !word.sent_nothing()) {
+                    dirty &= !solo;
+                    if !keeps_nothing(word, &ours) {
+                        holding.insert(word.name.clone());
+                    } else if solo {
+                        holding.remove(&word.name);
+                    }
+                }
+                let kept = posts.words.iter().filter(|(_, word)| !word.1);
+                let kept: std::collections::BTreeSet<_> = kept.map(|(n, _)| n.clone()).collect();
+                assert_eq!((posts.dirty, kept), (dirty, holding.clone()), "{sequence}");
+            }
+        }
+    }
+
+    /// The mark and the words are read back as they were written.
+    #[test]
+    fn a_record_is_read_as_it_was_written() {
+        let ours = "aa".repeat(32);
+        let mut history = history_object(&marked(serde_json::Map::new(), &ours));
+        let mut posts = Posts::read(&history).unwrap();
+        assert!(posts.dirty && posts.words.is_empty());
+        posts.hear(&ours, &[word(vec![entry(&ours, "465")])], true);
+        posts.write(&mut history);
+        assert_eq!(Posts::read(&history), Some(posts));
+    }
+}

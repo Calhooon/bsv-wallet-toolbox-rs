@@ -31,7 +31,7 @@ use crate::services::cadence::{
 use crate::storage::sqlx::contested_change::{ask_for_proof_on, shown_mined_txid_on};
 use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::process_action::{reconcile_tx_status_via_services, AliveCheck};
-use crate::storage::sqlx::recovery_records::{carried_whole, record_posted_on};
+use crate::storage::sqlx::recovery_records::carried_whole;
 
 /// The key of a request's history that holds its [`Offers`].
 const OFFERS_KEY: &str = "offers";
@@ -339,8 +339,8 @@ impl StorageSqlx {
                 return Ok("unproven");
             }
         }
-        let now = Utc::now();
         let mut tx = self.write_tx().await?;
+        let now = Utc::now();
         // Read again in this write: a take or an own row written meanwhile
         // keeps the payment.
         let current: Option<String> = sqlx::query_scalar(
@@ -432,14 +432,6 @@ impl StorageSqlx {
         beef.merge_raw_tx(raw_tx, None)?;
         crate::proof_leaf::unlink_unprovable(&mut beef);
         Ok((beef.to_binary()?, carried_whole(&beef)))
-    }
-
-    /// `carried` is about to be given to a broadcaster: committed before the
-    /// bytes leave, and where it is not, they do not.
-    pub(super) async fn record_posted(&self, carried: &[String]) -> Result<()> {
-        let mut tx = self.write_tx().await?;
-        record_posted_on(&mut tx, carried).await?;
-        commit(tx).await
     }
 }
 
