@@ -962,6 +962,30 @@ async fn a_post_cut_off_is_open_until_the_next_posts_words() {
     assert_eq!(s.abort(&txid).await, ("aborted", true));
 }
 
+/// `in_flight` is a post out NOW (#1021), apart from `unanswered`: true from
+/// the first post's start until the last one's words, and false after a post
+/// that was cut off, which only a later post settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_in_flight_now_reads_apart_from_one_not_answered() {
+    let s = Arc::new(scene().await);
+    let flight = two_in_flight(&s, Door::Create, Door::Pass, [REFUSED, REFUSED]).await;
+    let txid = flight.txid;
+    let state = |record: PostRecord| (record.in_flight, record.unanswered);
+    let [older, newer] = flight.posts;
+    assert_eq!(state(s.record(&txid).await), (true, true), "both out");
+    reports(&older.0, older.1).await;
+    assert_eq!(state(s.record(&txid).await), (true, true), "one out");
+    reports(&newer.0, newer.1).await;
+    // Neither was alone: nothing is out, and what they left is not known.
+    assert_eq!(state(s.record(&txid).await), (false, true), "none out");
+    passes_over(&s, &txid, REFUSED).await;
+    assert_eq!(state(s.record(&txid).await), (false, false), "settled");
+
+    let s = scene().await;
+    let cut_off = payment(&s, State::ByTheMonitor(Answer::Never)).await;
+    assert_eq!(state(s.record(&cut_off).await), (false, true), "cut off");
+}
+
 /// STAYS REFUSED: a post in flight over a record on which every broadcaster
 /// had refused; a broadcaster silent at an earlier post that later posts do
 /// not name; a broadcaster whose later word keeps something, after it

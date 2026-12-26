@@ -541,6 +541,13 @@ pub struct PostRecord {
     /// carried it was out too), no broadcaster is on record, or one on
     /// record is kept as silent.
     pub unanswered: bool,
+    /// A post of it is in flight in this process now: its words are still to
+    /// come, and a host that waits for them reads again. `unanswered` with
+    /// this `false` is a post that ended, or was cut off, with something not
+    /// known: only a later post settles it. The process that asks knows its
+    /// own posts alone.
+    #[serde(default)]
+    pub in_flight: bool,
     /// Each broadcaster on record, once, by its name, with the word kept of
     /// it: one that does not keep nothing stands until the broadcaster
     /// refuses a post of the transaction that is out alone.

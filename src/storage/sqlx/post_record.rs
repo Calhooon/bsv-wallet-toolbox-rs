@@ -374,6 +374,7 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
         txid: txid.to_string(),
         written_as_leaving: false,
         unanswered: false,
+        in_flight: false,
         answers: Vec::new(),
     };
     if txid.is_empty() {
@@ -603,14 +604,15 @@ impl super::StorageSqlx {
     }
 
     /// The post record of `txid` as this process knows it: [`read_on`], and
-    /// `unanswered` while a post of it is in flight here.
+    /// `in_flight`, and so `unanswered`, while a post of it is in flight here.
     pub(super) async fn post_record_on(
         &self,
         conn: &mut SqliteConnection,
         txid: &str,
     ) -> Result<PostRecord> {
         let mut record = read_on(conn, txid).await?;
-        record.unanswered |= self.posts_in_flight.holds(txid);
+        record.in_flight = self.posts_in_flight.holds(txid);
+        record.unanswered |= record.in_flight;
         Ok(record)
     }
 
