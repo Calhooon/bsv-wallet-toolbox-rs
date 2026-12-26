@@ -105,7 +105,7 @@ impl StorageSqlx {
         if let Some(held) = find_sync_state(&self.reader, user_id, storage_identity_key).await? {
             return Ok((held, false));
         }
-        let mut tx = self.write_tx().await?;
+        let mut tx = self.of_user(user_id).write_tx().await?;
         let state =
             find_or_insert_sync_state_on(&mut tx, user_id, storage_identity_key, storage_name)
                 .await?;

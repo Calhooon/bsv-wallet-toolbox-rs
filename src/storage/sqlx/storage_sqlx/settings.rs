@@ -168,8 +168,11 @@ impl StorageSqlx {
         Ok(crate::storage::sqlx::migration_list::newest_name().to_string())
     }
 
-    pub(super) async fn destroy_impl(&self) -> Result<()> {
-        // Drop all tables in reverse dependency order
+    /// The store removed, for the identity that asks or, with none, for
+    /// whoever has its handle.
+    pub(super) async fn destroy_impl(&self, asks: Option<&str>) -> Result<()> {
+        // Drop all tables in reverse dependency order, in one write: it asks
+        // whose the store is while the store is whole, and none is left in part.
         let tables = [
             "broadcast_seen",
             "broadcast_prefs",
@@ -191,19 +194,26 @@ impl StorageSqlx {
             "settings",
         ];
 
+        let mut tx = self.write_tx().await?;
+        if let Some(identity_key) = asks {
+            self.refuse_unless_its_on(&mut tx, identity_key).await?;
+        }
         for table in crate::storage::sqlx::recovery_records::RECOVERY_TABLES
             .into_iter()
             .chain(tables)
         {
             let sql = format!("DROP TABLE IF EXISTS {}", table);
-            sqlx::query(sqlx::AssertSqlSafe(sql)).write_on(self).await?;
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut *tx)
+                .await?;
         }
+        super::commit(tx).await?;
 
         // Clear cached settings
         let mut cached = lock_write(&self.settings)?;
         *cached = None;
-        // The next store in this file takes a user of its own.
-        *lock_write(&self.served)? = None;
+        // The next store in this file is whoever's first holds something.
+        *lock_write(&self.one_wallet.served)? = None;
 
         Ok(())
     }
@@ -307,7 +317,7 @@ mod tests {
         panics_while_held(&storage.settings);
         panics_while_held(&storage.storage_identity_key);
         panics_while_held(&storage.storage_name);
-        panics_while_held(&storage.served);
+        panics_while_held(&storage.one_wallet.served);
         panics_while_held(&storage.services);
 
         assert!(storage.is_available());

@@ -843,7 +843,7 @@ The `Wallet` implements all 28 methods from `WalletInterface`:
 | `list_failed_actions()` | List txids with Failed status |
 | `list_no_send_actions()` | List txids with NoSend status |
 | `get_known_txids()` | List txids with Completed/Unproven/Sending status |
-| `destroy()` | Destroy wallet storage (delegates to `storage.destroy()`) |
+| `destroy()` | Destroy wallet storage (`storage.destroy_for(identity)`); refused where it holds another's wallet |
 | `get_identity_key()` | Identity key as owned String |
 | `get_storage_identity()` | Returns `(storage_identity_key, storage_name)` tuple |
 

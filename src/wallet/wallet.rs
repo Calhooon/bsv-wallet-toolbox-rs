@@ -996,10 +996,12 @@ where
 
     /// Destroys the wallet's storage, deleting all persisted data.
     ///
-    /// This delegates to the storage backend's `destroy()` method.
+    /// Refused (`Error::SharedStore`), nothing deleted, where the storage
+    /// holds another identity's wallet; done where it holds this one's, or
+    /// nobody's yet (`WalletStorageWriter::destroy_for`).
     /// After calling this, the wallet should not be used further.
     pub async fn destroy(&self) -> Result<()> {
-        self.storage.destroy().await
+        self.storage.destroy_for(&self.identity_key).await
     }
 
     /// Returns the wallet's identity key as an owned String.

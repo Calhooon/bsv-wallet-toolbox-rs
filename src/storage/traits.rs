@@ -707,8 +707,24 @@ pub trait WalletStorageWriter: WalletStorageReader {
     /// Run database migrations.
     async fn migrate(&self, storage_name: &str, storage_identity_key: &str) -> Result<String>;
 
-    /// Destroy the storage (delete all data).
+    /// Destroy the storage (delete all data), whoever's it is: the call names
+    /// nobody, so it is for the one who owns the storage itself. A wallet, or
+    /// whoever acts for an identity, calls [`destroy_for`](Self::destroy_for).
     async fn destroy(&self) -> Result<()>;
+
+    /// Destroy the storage for `identity_key`: refused
+    /// (`Error::SharedStore`), nothing deleted, where another user holds a
+    /// wallet in it.
+    ///
+    /// `StorageSqlx` asks in the write that deletes, so nobody comes to hold
+    /// one in between. The default, for a host's own storage type, asks by
+    /// `find_or_insert_user` and then destroys; one that forwards to a store
+    /// forwards this call too. A remote store (`StorageClient`) sends its
+    /// `destroy` alone: whose the store is, is its server's to ask.
+    async fn destroy_for(&self, identity_key: &str) -> Result<()> {
+        self.find_or_insert_user(identity_key).await?;
+        self.destroy().await
+    }
 
     /// Find or create a user by identity key.
     async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)>;

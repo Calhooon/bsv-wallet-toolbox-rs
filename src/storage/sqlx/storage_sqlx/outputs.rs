@@ -174,7 +174,7 @@ impl StorageSqlx {
         auth: &AuthId,
         args: RelinquishOutputArgs,
     ) -> Result<i64> {
-        let user_id = self.user_id_of(auth).await?;
+        let (store, user_id) = self.caller(auth).await?;
 
         let now = Utc::now();
 
@@ -194,7 +194,7 @@ impl StorageSqlx {
         .bind(user_id)
         .bind(&txid)
         .bind(vout)
-        .write_on(self)
+        .write_on(&store)
         .await?;
 
         Ok(result.rows_affected() as i64)

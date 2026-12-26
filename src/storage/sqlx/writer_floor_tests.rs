@@ -64,6 +64,10 @@ async fn a_store_above_this_build_is_read_and_not_written() {
     let path = db_path(&dir);
     let storage = new_store(&path).await;
     let (user, _) = storage.find_or_insert_user(KEY).await.unwrap();
+    storage
+        .find_or_insert_sync_state_internal(user.user_id, KEY, "s")
+        .await
+        .unwrap();
     let txid = "ab".repeat(32);
     let mined = crate::services::broadcast_memory::BROADCAST_STATUS_MINED;
     storage
@@ -92,7 +96,7 @@ async fn a_store_above_this_build_is_read_and_not_written() {
     let lead = storage.set_broadcast_pref("lead", "woc").await;
     assert_refused(lead, "the broadcast memory");
 
-    // Another identity than the store's is no write: refused as itself.
+    // Another identity than the one that holds the store is no write: refused as itself.
     let another = storage.find_or_insert_user(OTHER_USER).await;
     assert!(matches!(another, Err(Error::SharedStore { .. })));
     assert_refused(storage.log_monitor_event("e", None).await, "one statement");

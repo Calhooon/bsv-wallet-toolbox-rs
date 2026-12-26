@@ -1,0 +1,282 @@
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE proven_txs (
+    proven_tx_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    txid TEXT NOT NULL UNIQUE,
+    height INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    block_hash TEXT NOT NULL,
+    merkle_root TEXT NOT NULL,
+    merkle_path BLOB NOT NULL,
+    raw_tx BLOB NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO proven_txs VALUES(1,'67abb49bdd44ec0799794cd35fb0aa8b7f6f65e1cb7dbb9f945acd00357fae14',620709,0,'14508459b221041eab257d2baaa7459775ba748246c8403609eb708f0e57e74b','67abb49bdd44ec0799794cd35fb0aa8b7f6f65e1cb7dbb9f945acd00357fae14',x'fea57809000101000214ae7f3500cd5a949fbb7dcbe1656f7f8baab05fd34c799907ec44dd9bb4ab67',x'0100000001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000','2026-12-26T00:08:53.707664+00:00','2026-12-26T00:08:53.707664+00:00');
+INSERT INTO proven_txs VALUES(2,'ea5569a6812a2c8cebdccc1b334656b3747c4af0652af0a50ef1f205bacdc15d',620710,0,'14508459b221041eab257d2baaa7459775ba748246c8403609eb708f0e57e74b','ea5569a6812a2c8cebdccc1b334656b3747c4af0652af0a50ef1f205bacdc15d',x'fea6780900010100025dc1cdba05f2f10ea5f02a65f04a7c74b35646331bccdceb8c2c2a81a66955ea',x'0100000001a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000','2026-12-26T00:08:53.714456+00:00','2026-12-26T00:08:53.714456+00:00');
+INSERT INTO proven_txs VALUES(3,'fcc432915def97b1fffec8c8575d2bc91a096aec7f0c7b1888449fd477c390ea',620711,0,'14508459b221041eab257d2baaa7459775ba748246c8403609eb708f0e57e74b','fcc432915def97b1fffec8c8575d2bc91a096aec7f0c7b1888449fd477c390ea',x'fea778090001010002ea90c377d49f4488187b0c7fec6a091ac92b5d57c8c8feffb197ef5d9132c4fc',x'0100000001a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000','2026-12-26T00:08:53.716567+00:00','2026-12-26T00:08:53.716567+00:00');
+CREATE TABLE proven_tx_reqs (
+    proven_tx_req_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    proven_tx_id INTEGER REFERENCES proven_txs(proven_tx_id),
+    status TEXT NOT NULL DEFAULT 'unknown',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    notified INTEGER NOT NULL DEFAULT 0,
+    txid TEXT NOT NULL UNIQUE,
+    batch TEXT,
+    history TEXT NOT NULL DEFAULT '{}',
+    notify TEXT NOT NULL DEFAULT '{}',
+    raw_tx BLOB NOT NULL,
+    input_beef BLOB,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO proven_tx_reqs VALUES(1,NULL,'nosend',0,0,'a49f1378aacf154710f0d26bc7ddf561332cd1ee017d653275cb5045448d0901',NULL,'{}','{"transactionIds":[2]}',x'010000000114ae7f3500cd5a949fbb7dcbe1656f7f8baab05fd34c799907ec44dd9bb4ab67000000006b483045022100fb09de5a10d8f521368d74ed221ca85d7931c761711bcc03ce17b754acc1e2ab02204961416041059e328b860f1a3f667b64ed47537b8e14031d18a24b606a9f39ba412103dd655367e5f850a9b3071761ba6f77d54a0565011437415aac1cbe8a76926dfbfeffffff02e8030000000000001976a914dbc0a7c84983c5bf199b7b2d41b3acf0408ee5aa88ac1d210000000000001976a914dcbc691af1261cbf29d03d8e83f9e0745ca0548b88ac00000000',x'0200beef01fea57809000101000214ae7f3500cd5a949fbb7dcbe1656f7f8baab05fd34c799907ec44dd9bb4ab670101000100000001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000','2026-12-26T00:08:53.712314+00:00','2026-12-26T00:08:53.712314+00:00');
+CREATE TABLE users (
+    user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    identity_key TEXT NOT NULL UNIQUE,
+    active_storage TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO users VALUES(1,'036360e856310ce5d294e8be33fc807077dc56ac80d95d9cd4ddbd21325eff73f7','034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa','2026-12-26T00:08:53.696903+00:00','2026-12-26T00:08:53.696903+00:00');
+INSERT INTO users VALUES(2,'034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa','034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa','2026-12-26T00:08:53.703848+00:00','2026-12-26T00:08:53.703848+00:00');
+CREATE TABLE certificates (
+    certificate_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(user_id),
+    serial_number TEXT NOT NULL,
+    type TEXT NOT NULL,
+    certifier TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    verifier TEXT,
+    revocation_outpoint TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, type, certifier, serial_number)
+);
+CREATE TABLE certificate_fields (
+    certificate_field_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(user_id),
+    certificate_id INTEGER NOT NULL REFERENCES certificates(certificate_id),
+    field_name TEXT NOT NULL,
+    field_value TEXT NOT NULL,
+    master_key TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(field_name, certificate_id)
+);
+CREATE TABLE output_baskets (
+    basket_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(user_id),
+    name TEXT NOT NULL,
+    number_of_desired_utxos INTEGER NOT NULL DEFAULT 6,
+    minimum_desired_utxo_value INTEGER NOT NULL DEFAULT 10000,
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(name, user_id)
+);
+INSERT INTO output_baskets VALUES(1,1,'default',6,10000,0,'2026-12-26T00:08:53.696903+00:00','2026-12-26T00:08:53.696903+00:00');
+INSERT INTO output_baskets VALUES(2,2,'default',6,10000,0,'2026-12-26T00:08:53.703848+00:00','2026-12-26T00:08:53.703848+00:00');
+CREATE TABLE transactions (
+    transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(user_id),
+    proven_tx_id INTEGER REFERENCES proven_txs(proven_tx_id),
+    status TEXT NOT NULL,
+    reference TEXT NOT NULL UNIQUE,
+    is_outgoing INTEGER NOT NULL,
+    satoshis INTEGER NOT NULL DEFAULT 0,
+    version INTEGER,
+    lock_time INTEGER,
+    description TEXT NOT NULL,
+    txid TEXT,
+    input_beef BLOB,
+    raw_tx BLOB,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO transactions VALUES(1,2,1,'completed','3dbce71c-5a9e-41fa-8637-c00131867af6',0,9500,1,0,'a payment in','67abb49bdd44ec0799794cd35fb0aa8b7f6f65e1cb7dbb9f945acd00357fae14',x'0101010114ae7f3500cd5a949fbb7dcbe1656f7f8baab05fd34c799907ec44dd9bb4ab670200beef01fea57809000101000214ae7f3500cd5a949fbb7dcbe1656f7f8baab05fd34c799907ec44dd9bb4ab670101000100000001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000',x'0100000001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000','2026-12-26T00:08:53.707513+00:00','2026-12-26T00:08:53.707513+00:00');
+INSERT INTO transactions VALUES(2,2,NULL,'nosend','Awpdwl1ocCW6e/Ep',1,-1023,1,0,'a payment out','a49f1378aacf154710f0d26bc7ddf561332cd1ee017d653275cb5045448d0901',NULL,x'010000000114ae7f3500cd5a949fbb7dcbe1656f7f8baab05fd34c799907ec44dd9bb4ab67000000006b483045022100fb09de5a10d8f521368d74ed221ca85d7931c761711bcc03ce17b754acc1e2ab02204961416041059e328b860f1a3f667b64ed47537b8e14031d18a24b606a9f39ba412103dd655367e5f850a9b3071761ba6f77d54a0565011437415aac1cbe8a76926dfbfeffffff02e8030000000000001976a914dbc0a7c84983c5bf199b7b2d41b3acf0408ee5aa88ac1d210000000000001976a914dcbc691af1261cbf29d03d8e83f9e0745ca0548b88ac00000000','2026-12-26T00:08:53.708971+00:00','2026-12-26T00:08:53.712209+00:00');
+INSERT INTO transactions VALUES(3,2,2,'completed','100031f1-2571-4498-bf20-63a6997d3b4f',0,9500,1,0,'a payment in','ea5569a6812a2c8cebdccc1b334656b3747c4af0652af0a50ef1f205bacdc15d',x'010101015dc1cdba05f2f10ea5f02a65f04a7c74b35646331bccdceb8c2c2a81a66955ea0200beef01fea6780900010100025dc1cdba05f2f10ea5f02a65f04a7c74b35646331bccdceb8c2c2a81a66955ea0101000100000001a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000',x'0100000001a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000','2026-12-26T00:08:53.714399+00:00','2026-12-26T00:08:53.714399+00:00');
+INSERT INTO transactions VALUES(4,2,3,'completed','111a2049-2278-4cc0-b24d-d820601ada92',0,9500,1,0,'a payment in','fcc432915def97b1fffec8c8575d2bc91a096aec7f0c7b1888449fd477c390ea',x'01010101ea90c377d49f4488187b0c7fec6a091ac92b5d57c8c8feffb197ef5d9132c4fc0200beef01fea778090001010002ea90c377d49f4488187b0c7fec6a091ac92b5d57c8c8feffb197ef5d9132c4fc0101000100000001a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000',x'0100000001a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3000000000100ffffffff011c250000000000001976a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac00000000','2026-12-26T00:08:53.716508+00:00','2026-12-26T00:08:53.716508+00:00');
+CREATE TABLE commissions (
+    commission_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(user_id),
+    transaction_id INTEGER NOT NULL UNIQUE REFERENCES transactions(transaction_id),
+    satoshis INTEGER NOT NULL,
+    key_offset TEXT NOT NULL,
+    is_redeemed INTEGER NOT NULL DEFAULT 0,
+    locking_script BLOB NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE outputs (
+    output_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(user_id),
+    transaction_id INTEGER NOT NULL REFERENCES transactions(transaction_id),
+    basket_id INTEGER REFERENCES output_baskets(basket_id),
+    spendable INTEGER NOT NULL DEFAULT 0,
+    change INTEGER NOT NULL DEFAULT 0,
+    vout INTEGER NOT NULL,
+    satoshis INTEGER NOT NULL,
+    provided_by TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    type TEXT NOT NULL,
+    output_description TEXT,
+    txid TEXT,
+    sender_identity_key TEXT,
+    derivation_prefix TEXT,
+    derivation_suffix TEXT,
+    custom_instructions TEXT,
+    spent_by INTEGER REFERENCES transactions(transaction_id),
+    sequence_number INTEGER,
+    spending_description TEXT,
+    script_length INTEGER,
+    script_offset INTEGER,
+    locking_script BLOB,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(transaction_id, vout, user_id)
+);
+INSERT INTO outputs VALUES(1,2,1,2,0,1,0,9500,'storage','receive','P2PKH',NULL,'67abb49bdd44ec0799794cd35fb0aa8b7f6f65e1cb7dbb9f945acd00357fae14','037962d45b38e8bcf82fa8efa8432a01f20c9a53e24c7d3f11df197cb8e70926da','cmVjZWl2ZWQtcHJlZml4','cmVjZWl2ZWQtc3VmZml4',NULL,2,NULL,NULL,25,NULL,x'76a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac','2026-12-26T00:08:53.707939+00:00','2026-12-26T00:08:53.709132+00:00');
+INSERT INTO outputs VALUES(2,2,2,NULL,0,0,0,1000,'you','','custom','a payment','a49f1378aacf154710f0d26bc7ddf561332cd1ee017d653275cb5045448d0901',NULL,NULL,NULL,NULL,NULL,NULL,NULL,25,163,x'76a914dbc0a7c84983c5bf199b7b2d41b3acf0408ee5aa88ac','2026-12-26T00:08:53.709217+00:00','2026-12-26T00:08:53.712256+00:00');
+INSERT INTO outputs VALUES(3,2,2,2,0,1,1,8477,'storage','change','P2PKH','','a49f1378aacf154710f0d26bc7ddf561332cd1ee017d653275cb5045448d0901',NULL,'qJoVx8j0etL5NrRHqZ6Tqw==','nCkRBjJS0yAJA++WMQGhow==',NULL,NULL,NULL,NULL,25,197,x'76a914dcbc691af1261cbf29d03d8e83f9e0745ca0548b88ac','2026-12-26T00:08:53.709263+00:00','2026-12-26T00:08:53.712289+00:00');
+INSERT INTO outputs VALUES(4,2,3,2,1,1,0,9500,'storage','receive','P2PKH',NULL,'ea5569a6812a2c8cebdccc1b334656b3747c4af0652af0a50ef1f205bacdc15d','037962d45b38e8bcf82fa8efa8432a01f20c9a53e24c7d3f11df197cb8e70926da','cmVjZWl2ZWQtcHJlZml4','cmVjZWl2ZWQtc3VmZml4',NULL,NULL,NULL,NULL,25,NULL,x'76a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac','2026-12-26T00:08:53.714582+00:00','2026-12-26T00:08:53.714582+00:00');
+INSERT INTO outputs VALUES(5,2,4,2,1,1,0,9500,'storage','receive','P2PKH',NULL,'fcc432915def97b1fffec8c8575d2bc91a096aec7f0c7b1888449fd477c390ea','037962d45b38e8bcf82fa8efa8432a01f20c9a53e24c7d3f11df197cb8e70926da','cmVjZWl2ZWQtcHJlZml4','cmVjZWl2ZWQtc3VmZml4',NULL,NULL,NULL,NULL,25,NULL,x'76a914abb4a3864fbf5f047abfe8015e1600a7cc80295888ac','2026-12-26T00:08:53.716674+00:00','2026-12-26T00:08:53.716674+00:00');
+CREATE TABLE output_tags (
+    output_tag_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(user_id),
+    tag TEXT NOT NULL,
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(tag, user_id)
+);
+CREATE TABLE output_tags_map (
+    output_tag_map_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    output_tag_id INTEGER NOT NULL REFERENCES output_tags(output_tag_id),
+    output_id INTEGER NOT NULL REFERENCES outputs(output_id),
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(output_tag_id, output_id)
+);
+CREATE TABLE tx_labels (
+    tx_label_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(user_id),
+    label TEXT NOT NULL,
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(label, user_id)
+);
+CREATE TABLE tx_labels_map (
+    tx_label_map_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tx_label_id INTEGER NOT NULL REFERENCES tx_labels(tx_label_id),
+    transaction_id INTEGER NOT NULL REFERENCES transactions(transaction_id),
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(tx_label_id, transaction_id)
+);
+CREATE TABLE monitor_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event TEXT NOT NULL,
+    details TEXT,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE settings (
+    settings_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    storage_identity_key TEXT NOT NULL,
+    storage_name TEXT NOT NULL,
+    chain TEXT NOT NULL,
+    dbtype TEXT NOT NULL,
+    max_output_script INTEGER NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO settings VALUES(1,'034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa','wallet','mainnet','SQLite',10000,'2026-12-26T00:08:53.690390+00:00','2026-12-26T00:08:53.690390+00:00');
+CREATE TABLE sync_states (
+    sync_state_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(user_id),
+    storage_identity_key TEXT NOT NULL DEFAULT '',
+    storage_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    init INTEGER NOT NULL DEFAULT 0,
+    ref_num TEXT NOT NULL UNIQUE,
+    sync_map TEXT NOT NULL,
+    when_last_sync_started DATETIME,
+    satoshis INTEGER,
+    error_local TEXT,
+    error_other TEXT,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE broadcast_seen (
+    txid TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL,
+    seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (txid, provider)
+);
+INSERT INTO broadcast_seen VALUES('67abb49bdd44ec0799794cd35fb0aa8b7f6f65e1cb7dbb9f945acd00357fae14','chain','mined','2026-12-26 00:08:53');
+INSERT INTO broadcast_seen VALUES('ea5569a6812a2c8cebdccc1b334656b3747c4af0652af0a50ef1f205bacdc15d','chain','mined','2026-12-26 00:08:53');
+INSERT INTO broadcast_seen VALUES('fcc432915def97b1fffec8c8575d2bc91a096aec7f0c7b1888449fd477c390ea','chain','mined','2026-12-26 00:08:53');
+CREATE TABLE broadcast_prefs (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE locked_input_checks (
+    output_id INTEGER PRIMARY KEY,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_verdict TEXT,
+    last_checked_at DATETIME,
+    next_check_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE monitor_state (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL,
+    text_value TEXT,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO monitor_state VALUES('max_acceptable_proof_height',4294967295,NULL,'2026-12-26 00:08:53');
+CREATE TABLE proof_root_checks (
+    txid TEXT PRIMARY KEY,
+    height INTEGER NOT NULL,
+    merkle_root TEXT NOT NULL,
+    checked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO proof_root_checks VALUES('67abb49bdd44ec0799794cd35fb0aa8b7f6f65e1cb7dbb9f945acd00357fae14',620709,'67abb49bdd44ec0799794cd35fb0aa8b7f6f65e1cb7dbb9f945acd00357fae14','2026-12-26T00:08:53.707784+00:00');
+INSERT INTO proof_root_checks VALUES('ea5569a6812a2c8cebdccc1b334656b3747c4af0652af0a50ef1f205bacdc15d',620710,'ea5569a6812a2c8cebdccc1b334656b3747c4af0652af0a50ef1f205bacdc15d','2026-12-26T00:08:53.714497+00:00');
+INSERT INTO proof_root_checks VALUES('fcc432915def97b1fffec8c8575d2bc91a096aec7f0c7b1888449fd477c390ea',620711,'fcc432915def97b1fffec8c8575d2bc91a096aec7f0c7b1888449fd477c390ea','2026-12-26T00:08:53.716606+00:00');
+PRAGMA writable_schema=ON;
+CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);
+DELETE FROM sqlite_sequence;
+INSERT INTO sqlite_sequence VALUES('settings',1);
+INSERT INTO sqlite_sequence VALUES('users',2);
+INSERT INTO sqlite_sequence VALUES('output_baskets',2);
+INSERT INTO sqlite_sequence VALUES('proven_txs',3);
+INSERT INTO sqlite_sequence VALUES('transactions',4);
+INSERT INTO sqlite_sequence VALUES('outputs',5);
+INSERT INTO sqlite_sequence VALUES('proven_tx_reqs',1);
+CREATE INDEX idx_proven_txs_block_hash ON proven_txs(block_hash);
+CREATE INDEX idx_proven_tx_reqs_status ON proven_tx_reqs(status);
+CREATE INDEX idx_proven_tx_reqs_batch ON proven_tx_reqs(batch);
+CREATE INDEX idx_proven_tx_reqs_txid ON proven_tx_reqs(txid);
+CREATE INDEX idx_transactions_status ON transactions(status);
+CREATE INDEX idx_transactions_txid ON transactions(txid);
+CREATE INDEX idx_commissions_transaction_id ON commissions(transaction_id);
+CREATE INDEX idx_outputs_spendable ON outputs(spendable);
+CREATE INDEX idx_output_tags_map_output_id ON output_tags_map(output_id);
+CREATE INDEX idx_tx_labels_map_transaction_id ON tx_labels_map(transaction_id);
+CREATE INDEX idx_monitor_events_event ON monitor_events(event);
+CREATE INDEX idx_sync_states_status ON sync_states(status);
+CREATE INDEX idx_sync_states_ref_num ON sync_states(ref_num);
+CREATE INDEX idx_broadcast_seen_txid ON broadcast_seen(txid);
+CREATE INDEX idx_locked_input_checks_next ON locked_input_checks(next_check_at);
+CREATE INDEX idx_transactions_updated_at ON transactions(updated_at);
+PRAGMA writable_schema=OFF;
+COMMIT;

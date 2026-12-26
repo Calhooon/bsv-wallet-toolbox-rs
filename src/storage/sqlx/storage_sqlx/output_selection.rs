@@ -101,7 +101,7 @@ impl StorageSqlx {
             )
             .bind(transaction_id)
             .bind(output_id)
-            .write_on(self)
+            .write_on(&self.of_user(user_id))
             .await?
             .rows_affected();
             if claimed == 0 {

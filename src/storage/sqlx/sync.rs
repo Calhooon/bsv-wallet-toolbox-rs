@@ -424,7 +424,7 @@ pub async fn process_sync_chunk_internal(
         .await?
         .ok_or_else(|| Error::UserNotFound(args.identity_key.clone()))?;
 
-    let mut write = storage.write_tx().await?;
+    let mut write = storage.of_user(user.user_id).write_tx().await?;
     let (state, _) = super::storage_sqlx::find_or_insert_sync_state_on(
         &mut write,
         user.user_id,
