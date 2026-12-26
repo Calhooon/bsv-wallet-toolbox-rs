@@ -465,8 +465,9 @@ impl StorageSqlx {
             // A store that cannot take the record ends the pass: nothing was
             // tried, and the payment stays due.
             // In flight until this offer's words are written.
-            let _in_flight = self.in_flight(&carried);
-            if let PostStart::Refused(ended) = self.start_post(txid, &carried).await? {
+            let in_flight = self.in_flight(&carried);
+            let own = in_flight.own();
+            if let PostStart::Refused(ended) = self.start_post(own, txid, &carried).await? {
                 // Ended since this pass read it: nothing is offered, and it
                 // waits again as one that could not be put together.
                 tracing::warn!(txid = %txid, ended = %ended, marker = "ended_payment_not_offered", "a forgotten payment carries a transaction that has ended: not offered");
@@ -479,7 +480,7 @@ impl StorageSqlx {
                 tracing::warn!(txid = %txid, error = %e, "the offer of a forgotten payment reached no broadcaster");
                 Vec::new()
             });
-            self.record_post_answers(txid, &words).await;
+            self.record_post_answers(own, txid, &words).await;
             let was_answered = answered(&words, txid);
             if was_answered && !heard {
                 self.broadcasters_answered().await?;

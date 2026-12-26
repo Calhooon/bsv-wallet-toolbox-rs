@@ -209,14 +209,14 @@ pub(super) async fn post_action_with_named<S, V>(
         };
     for posted in &txids {
         let outcome = outcome_of(posted, txids.len(), &words, fault.as_deref());
-        super::wallet::record_post(
+        let report = super::wallet::record_post(
             storage,
             posted,
             &outcome,
             (&words, fault.as_deref()),
             send_with_results,
-        )
-        .await;
+        );
+        in_flight.present(report).await;
     }
 }
 

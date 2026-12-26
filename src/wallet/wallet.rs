@@ -1621,8 +1621,8 @@ where
         };
         let at_door = self
             .storage
-            .create_action_at_door(&auth, args.clone(), door)
-            .await;
+            .create_action_at_door(&auth, args.clone(), door);
+        let at_door = in_flight.present(at_door).await;
         if at_door.is_err() {
             // No post follows a refusal of the door.
             in_flight.release();
@@ -2482,7 +2482,8 @@ where
             send_with,
         };
 
-        let processed = self.storage.process_action(&auth, process_args).await;
+        let processed = self.storage.process_action(&auth, process_args);
+        let processed = in_flight.present(processed).await;
         if processed.is_err() {
             // This call posts nothing: the action is as the store holds it.
             in_flight.release();

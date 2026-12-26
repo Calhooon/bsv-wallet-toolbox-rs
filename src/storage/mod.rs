@@ -56,7 +56,7 @@ pub mod client;
 
 pub use in_flight::PostInFlight;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
-pub(crate) use in_flight::PostsInFlight;
+pub(crate) use in_flight::{Own, PostsInFlight};
 pub use traits::*;
 
 // Re-export storage implementations

@@ -682,20 +682,20 @@ pub async fn internalize_action_internal(
     // the door posts nothing and the receipt is held.
     let mut post_with = None;
     let mut mark = None;
-    let mut _in_flight = None;
+    let mut in_flight = None;
     if let (true, Some(services)) = (door_posts, &services) {
-        _in_flight = Some(storage.in_flight(&carried_whole));
+        let own = in_flight.insert(storage.in_flight(&carried_whole)).own();
         let posted_for = std::slice::from_ref(&txid);
         match storage
-            .start_post_on(&mut tx, posted_for, &carried_whole)
+            .start_post_on(&mut tx, own, posted_for, &carried_whole)
             .await?
         {
             PostStart::Started(started) => {
-                post_with = Some(services.clone());
+                post_with = Some((services.clone(), own));
                 mark = Some(started);
             }
             PostStart::Refused(ended) => {
-                _in_flight = None;
+                in_flight = None;
                 tracing::warn!(txid = %txid, ended = %ended, marker = "ended_ancestor_not_posted", "internalize: the bundle carries a transaction that has ended: nothing posted, the payment is held");
             }
         }
@@ -787,6 +787,7 @@ pub async fn internalize_action_internal(
     } else {
         (None, None)
     };
+    drop(in_flight);
 
     Ok(StorageInternalizeActionResult {
         base: InternalizeActionResult { accepted: true },
@@ -1474,13 +1475,17 @@ async fn restore_inputs_to_spendable(
 async fn broadcast_new_internalized_req(
     storage: &StorageSqlx,
     txid: &str,
-    services: Option<std::sync::Arc<dyn crate::services::WalletServices>>,
+    services: Option<(
+        std::sync::Arc<dyn crate::services::WalletServices>,
+        crate::storage::Own,
+    )>,
     atomic_beef: &[u8],
     check: &super::competitor_proof::CompetitorCheck,
     (user, own_request): (i64, bool),
 ) -> (DoorAnswer, Result<()>) {
-    // The services the door decided its guard with, never read again here.
-    let services = match services {
+    // The services the door decided its guard with, never read again here,
+    // and that guard.
+    let (services, own) = match services {
         Some(s) => s,
         None => {
             // No instance to ask: held, `serviceError`, and the door's note
@@ -1534,7 +1539,7 @@ async fn broadcast_new_internalized_req(
     };
 
     // What each broadcaster answered of it (`post_record.rs`).
-    storage.record_post_answers(txid, &results_vec).await;
+    storage.record_post_answers(own, txid, &results_vec).await;
 
     // A take is read per txid (`internalize_answer::accepting_instances`):
     // an instance whose success names another txid did not take this one.

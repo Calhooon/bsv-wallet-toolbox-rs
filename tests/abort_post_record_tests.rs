@@ -2396,3 +2396,197 @@ async fn a_stored_send_with_nothing_left_to_send_leaves_no_mark() {
     }
     assert_eq!(s.abort_holding(&t, &coins).await, ("aborted", true));
 }
+
+// ---------------------------------------------------------------------------
+// Round 7: a post with no guard is never alone, and leaves no other alone;
+// and the record goes to a backup.
+// ---------------------------------------------------------------------------
+
+/// Every broadcaster's refusal of `txid`.
+fn refusals(txid: &str) -> Vec<PostBeefResult> {
+    let of = [txid.to_string()];
+    vec![
+        word(ARCADE, Word::Refuses, &of),
+        word(TAAL, Word::Refuses, &of),
+    ]
+}
+
+/// A host reports its own post of `txid`, every broadcaster refusing, over
+/// the storage trait and with no guard.
+async fn host_reports(s: &Scene, txid: &str) {
+    let outcome = bsv_wallet_toolbox_rs::storage::BroadcastOutcome::InvalidTx {
+        details: vec!["465".to_string()],
+    };
+    let words = refusals(txid);
+    let told = s
+        .store
+        .update_transaction_status_after_post(txid, &outcome, &words, None);
+    told.await.unwrap();
+}
+
+/// A host makes, signs and starts a post over the storage trait, with no
+/// guard: a payment on the change of `t`, whose bundle carries `t` whole.
+/// Its txid. (The row of `t` reads `unproven` meanwhile, as in `child_of`.)
+async fn host_starts_a_child_of(s: &Scene, t: &str) -> String {
+    use bsv_rs::script::LockingScript;
+    use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
+    use bsv_wallet_toolbox_rs::storage::{
+        CreateActionDoor, SignAndProcess, StorageCreateActionResult,
+    };
+    use bsv_wallet_toolbox_rs::wallet::{SignerInput, WalletSigner};
+    let sign = |made: &StorageCreateActionResult| {
+        let inputs = made.inputs.iter().map(|i| {
+            let source = bsv_rs::Txid::from_hex(&i.source_txid).unwrap();
+            TransactionInput::new(source, i.source_vout)
+        });
+        let mut outputs: Vec<_> = made.outputs.iter().collect();
+        outputs.sort_by_key(|o| o.vout);
+        let outputs = outputs.iter().map(|o| {
+            let script = match o.locking_script.as_str() {
+                "" => common::other_lock(),
+                script => LockingScript::from_hex(script).unwrap(),
+            };
+            TransactionOutput::new(o.satoshis, script)
+        });
+        let unsigned = Transaction::with_params(1, inputs.collect(), outputs.collect(), 0);
+        let keys = made.inputs.iter().map(|i| SignerInput {
+            vin: i.vin,
+            source_txid: i.source_txid.clone(),
+            source_vout: i.source_vout,
+            satoshis: i.source_satoshis,
+            source_locking_script: Some(hex::decode(&i.source_locking_script).unwrap()),
+            unlocking_script: None,
+            derivation_prefix: i.derivation_prefix.clone(),
+            derivation_suffix: i.derivation_suffix.clone(),
+            sender_identity_key: i.sender_identity_key.clone(),
+        });
+        WalletSigner::new(Some(s.root.clone())).sign_transaction(
+            &unsigned.to_binary(),
+            &keys.collect::<Vec<_>>(),
+            &bsv_rs::wallet::ProtoWallet::new(Some(s.root.clone())),
+        )
+    };
+    let (args, id) = s.spending_change_of(t, NOW).await;
+    let process = StorageProcessActionArgs {
+        is_new_tx: true,
+        is_send_with: false,
+        send_with: vec![],
+        ..send_alone(t)
+    };
+    let ids = [id];
+    let door = CreateActionDoor {
+        offer: Some(&ids),
+        must_spend: &ids,
+        sign_and_process: Some(SignAndProcess {
+            sign: &sign,
+            process,
+        }),
+    };
+    s.reads(t, "unproven").await;
+    let done = s.store.create_action_at_door(&s.auth, args, door).await;
+    s.reads(t, "sending").await;
+    let done = done.map_err(|e| e.into_error()).unwrap();
+    done.processed.unwrap().txid
+}
+
+/// A payment that `door`, a path inside the store, posts, out at the
+/// broadcasters: its txid, the coins it holds, the post's gate and task.
+async fn one_out(
+    s: &Arc<Scene>,
+    door: Door,
+    answer: Answer,
+) -> (String, Vec<i64>, Arc<Semaphore>, JoinHandle<()>) {
+    let made = match door {
+        Door::SendWith => Some(s.create(KEPT, &[]).await),
+        Door::Create => None,
+        _ => Some(s.create(QUEUED, &[]).await),
+    };
+    s.aged(61).await;
+    let gate = s.gate(answer);
+    let before = s.calls.load(SeqCst);
+    let task = start(s, door, made.clone());
+    assert!(s.until_posts(before + 1).await, "{door:?} posts");
+    let txid = match made {
+        Some(txid) => txid,
+        None => s.newest().await,
+    };
+    let coins = s.coins_of(&txid).await;
+    (txid, coins, gate, task)
+}
+
+/// (1) AN UNGUARDED START LEAVES NO OTHER POST ALONE. While a post of the
+/// payment is out, a host starts one whose bundle carries the payment, with
+/// no guard. In both orders of report, every broadcaster refusing in each:
+/// the abort is refused until a post of the payment, alone, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_with_no_guard_leaves_no_other_post_alone() {
+    let mut wrong = Vec::new();
+    for door in [Door::Pass, Door::SendWith, Door::Announce, Door::Create] {
+        for host_first in [true, false] {
+            let s = Arc::new(scene().await);
+            let (t, coins, gate, task) = one_out(&s, door, REFUSED).await;
+            let child = host_starts_a_child_of(&s, &t).await;
+            let both = s.abort_holding(&t, &coins).await;
+            let (one, other);
+            if host_first {
+                host_reports(&s, &child).await;
+                one = s.abort_holding(&t, &coins).await;
+                reports(&gate, task).await;
+                other = s.abort_holding(&t, &coins).await;
+            } else {
+                reports(&gate, task).await;
+                one = s.abort_holding(&t, &coins).await;
+                host_reports(&s, &child).await;
+                other = s.abort_holding(&t, &coins).await;
+            }
+            if other == ("refused", false) {
+                passes_over(&s, &t, REFUSED).await;
+            }
+            let alone = s.abort_holding(&t, &coins).await;
+            let name = format!("{door:?}, the host reports first {host_first}");
+            println!("R7 (1) {name}: both out {both:?}; one reported {one:?}; both {other:?}; a post alone {alone:?}");
+            let held = [both, one, other] == [("refused", false); 3];
+            if !held || alone != ("aborted", true) {
+                wrong.push(name);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "alone beside a host's post: {wrong:#?}");
+}
+
+/// (2) AN UNGUARDED REPORT IS NEVER SOLO. While a post of the payment is
+/// out, a host reports one of its own, every broadcaster refusing, with no
+/// guard; the post that was out then ends with no words, or is refused too.
+/// Only a post of the payment that held a guard of its own frees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_with_no_guard_is_never_solo() {
+    let mut wrong = Vec::new();
+    for door in [Door::Pass, Door::SendWith, Door::Announce, Door::Create] {
+        for erred in [true, false] {
+            let s = Arc::new(scene().await);
+            let (t, coins, gate, task) = one_out(&s, door, Answer::CallErrs).await;
+            host_reports(&s, &t).await;
+            let out = s.abort_holding(&t, &coins).await;
+            if erred {
+                reports(&gate, task).await;
+            } else {
+                task.abort();
+                let _ = task.await;
+            }
+            let ended = s.abort_holding(&t, &coins).await;
+            host_reports(&s, &t).await;
+            let again = s.abort_holding(&t, &coins).await;
+            if again == ("refused", false) {
+                passes_over(&s, &t, REFUSED).await;
+            }
+            let alone = s.abort_holding(&t, &coins).await;
+            let name = format!("{door:?}, its call erred {erred}");
+            println!("R7 (2) {name}: out {out:?}; ended {ended:?}; reported again {again:?}; a post alone {alone:?}");
+            let held = [out, ended, again] == [("refused", false); 3];
+            if !held || alone != ("aborted", true) {
+                wrong.push(name);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "freed by a host's report: {wrong:#?}");
+}

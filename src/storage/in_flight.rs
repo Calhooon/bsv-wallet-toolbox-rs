@@ -4,13 +4,20 @@
 //! words are; the guard's drop ends it, however the post's path ends. The
 //! write of the start extends the guard to everything it marks
 //! ([`PostsInFlight::extend`]), so a guard always covers what its post
-//! carries whole from before that write commits. Two guards that cover one
-//! transaction at once are each marked BESIDE another for it, and stay so:
-//! that is how a post's report knows whether the post was out alone
-//! ([`PostsInFlight::alone`]). The rules that read it are in
+//! carries whole from before that write commits.
+//!
+//! A START AND A REPORT PRESENT THEIR OWN GUARD ([`Own`]): a path inside the
+//! store hands over the one it took, a caller outside it makes the call
+//! inside [`PostInFlight::present`]. One that presents none is that of a post
+//! nobody here can follow. Two guards that cover one transaction at once are
+//! each marked BESIDE another for it, and stay so; a start that presents no
+//! guard marks every guard of what it carries so. That is how a report knows
+//! whether its post was out alone ([`PostsInFlight::alone`]), and one that
+//! presents no guard was not. The rules that read it are in
 //! `sqlx/post_record.rs`.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The live guards of one store, shared by its handles.
@@ -27,8 +34,8 @@ struct Guards {
 /// One live guard. Every txid in it is in lower case.
 #[derive(Debug, Default)]
 struct Guard {
-    /// What its post carries whole, and whether another guard covered the
-    /// same transaction while this one did.
+    /// What its post carries whole, and whether another post of the same
+    /// transaction was out while this guard covered it.
     covered: HashMap<String, bool>,
     /// The transactions its post is of, and the others its start marked:
     /// written by the start ([`PostsInFlight::extend`]).
@@ -41,7 +48,11 @@ fn lower(txids: &[String]) -> impl Iterator<Item = String> + '_ {
 }
 
 impl Guards {
+    /// Nothing where guard `id` is released.
     fn cover(&mut self, id: u64, txids: &[String]) {
+        if !self.live.contains_key(&id) {
+            return;
+        }
         for txid in lower(txids).filter(|txid| !txid.is_empty()) {
             let mut beside = false;
             for (_, other) in self.live.iter_mut().filter(|(other, _)| **other != id) {
@@ -76,54 +87,103 @@ impl PostsInFlight {
         let mut guards = self.guards();
         guards.next += 1;
         let id = guards.next;
+        guards.live.insert(id, Guard::default());
         guards.cover(id, txids);
         PostInFlight {
             of: Some((self.clone(), id)),
         }
     }
 
+    /// The guard the call in hand was made with ([`PostInFlight::present`]),
+    /// where it is one of these.
+    pub(crate) fn presented(self: &Arc<Self>) -> Own {
+        let ours = |post: &Presented| match post {
+            Some((of, id)) if Arc::ptr_eq(of, self) => Some(*id),
+            _ => None,
+        };
+        Own(PRESENTED.try_with(ours).ok().flatten())
+    }
+
     /// The start of a post of `posted_for` is being written: its bundle
     /// carries `whole`, and beside `posted_for` the start marks `carried`.
-    /// Every live guard that covers one of `posted_for` covers `whole` from
-    /// here on, and keeps the two lists for the post's report. Called inside
-    /// the write of the start, so the post's own guard, taken before that
-    /// write, covers all it carries before the write commits. No guard is
-    /// made here: one whose call was dropped is gone and is not extended.
-    pub(crate) fn extend(&self, posted_for: &[String], whole: &[String], carried: &[String]) {
+    /// The post's `own` guard covers `whole` from here on, and keeps the two
+    /// lists for its report. Called inside the write of the start, so the
+    /// guard, taken before that write, covers all the post carries before
+    /// the write commits. No guard is made here. With none of its own that
+    /// lives, every guard of `whole` was beside this post; those of
+    /// `posted_for`, one of which may be the caller's and not presented,
+    /// cover `whole` too.
+    pub(crate) fn extend(
+        &self,
+        own: Own,
+        posted_for: &[String],
+        whole: &[String],
+        carried: &[String],
+    ) {
         let mut guards = self.guards();
+        let own = own.0.filter(|id| guards.live.contains_key(id));
         let covers = |g: &Guard| lower(posted_for).any(|txid| g.covered.contains_key(&txid));
-        let ids = guards.live.iter().filter(|(_, g)| covers(g));
-        let ids: Vec<u64> = ids.map(|(id, _)| *id).collect();
+        let ids: Vec<u64> = match own {
+            Some(id) => vec![id],
+            None => {
+                let theirs = guards.live.iter().filter(|(_, g)| covers(g));
+                theirs.map(|(id, _)| *id).collect()
+            }
+        };
         for id in ids {
             guards.cover(id, whole);
             let guard = guards.live.entry(id).or_default();
             guard.of.extend(lower(posted_for));
             guard.carried.extend(lower(carried));
         }
+        if own.is_none() {
+            for txid in lower(whole) {
+                let guards = guards.live.values_mut();
+                for beside in guards.filter_map(|g| g.covered.get_mut(&txid)) {
+                    *beside = true;
+                }
+            }
+        }
     }
 
-    /// Is the post now reporting on `txid` a post OF it that was out ALONE:
-    /// one guard covers `txid`, its start named `txid` as what it is of, and
-    /// no other guard covered it since this one did? A post made with no
-    /// guard is not known to have been alone.
-    pub(crate) fn alone(&self, txid: &str) -> bool {
+    /// Is the post now reporting on `txid`, whose guard is `own`, a post OF
+    /// it that was out ALONE: its start named `txid` as what it is of, and no
+    /// other post of it was out since the guard covered it? One that presents
+    /// no guard is not known to have been.
+    pub(crate) fn alone(&self, own: Own, txid: &str) -> bool {
         let txid = txid.to_ascii_lowercase();
         let guards = self.guards();
-        let live = guards.live.values();
-        let mut covering = live.filter(|g| g.covered.contains_key(&txid));
-        let first = covering.next();
-        first.is_some_and(|g| !g.covered[&txid] && g.of.contains(&txid))
-            && covering.next().is_none()
+        let own = own.0.and_then(|id| guards.live.get(&id));
+        own.is_some_and(|g| g.of.contains(&txid) && g.covered.get(&txid) == Some(&false))
     }
 
-    /// The transactions the starts of the posts of `txid` now in flight
-    /// marked beside those they are of.
-    pub(crate) fn carried_with(&self, txid: &str) -> HashSet<String> {
+    /// The transactions the start of the post of `txid` marked beside those
+    /// it is of: the post whose guard is `own`; for a report that presents
+    /// none, every post of `txid` now in flight.
+    pub(crate) fn carried_with(&self, own: Own, txid: &str) -> HashSet<String> {
         let txid = txid.to_ascii_lowercase();
         let guards = self.guards();
-        let of = guards.live.values().filter(|g| g.of.contains(&txid));
-        of.flat_map(|g| g.carried.iter().cloned()).collect()
+        let whose = |id: &u64| own.0.is_none_or(|own| own == *id);
+        let of = guards.live.iter();
+        let of = of.filter(|(id, g)| whose(id) && g.of.contains(&txid));
+        of.flat_map(|(_, g)| g.carried.iter().cloned()).collect()
     }
+}
+
+/// The guard a start or a report presents as its post's own, or none.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Own(Option<u64>);
+
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+impl Own {
+    pub(crate) const NONE: Self = Self(None);
+}
+
+/// What a [`PostInFlight`] holds: the guards it is one of, and its number.
+type Presented = Option<(Arc<PostsInFlight>, u64)>;
+
+tokio::task_local! {
+    static PRESENTED: Presented;
 }
 
 /// One post in flight: while it lives, `abortAction` is refused for every
@@ -132,11 +192,15 @@ impl PostsInFlight {
 /// (`WalletStorageProvider::post_in_flight`) before the store writes the
 /// post's start, and dropped once the post's words are written or its path
 /// has ended any other way. The store's write of the start adds every
-/// transaction it marks as leaving. A storage that keeps no such knowledge
-/// (a remote store keeps its own record) gives one that holds nothing.
+/// transaction it marks as leaving. The calls that write the start and the
+/// words are made inside [`present`](Self::present): made outside it they are
+/// those of a post with no guard, which was not alone, leaves no other alone,
+/// and whose refusal makes nothing abortable. A storage that keeps no such
+/// knowledge (a remote store keeps its own record) gives one that holds
+/// nothing.
 #[derive(Debug)]
 pub struct PostInFlight {
-    of: Option<(Arc<PostsInFlight>, u64)>,
+    of: Presented,
 }
 
 impl PostInFlight {
@@ -145,8 +209,23 @@ impl PostInFlight {
         Self { of: None }
     }
 
+    /// Runs `call` as this post's: a call of the storage that writes the
+    /// post's start (`process_action`, the create door) or its words
+    /// (`update_transaction_status_after_post`), which reads there whose
+    /// start or report it is.
+    pub async fn present<F: Future>(&self, call: F) -> F::Output {
+        PRESENTED.scope(self.of.clone(), call).await
+    }
+
+    /// This guard, for a path of the store that took it.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn own(&self) -> Own {
+        Own(self.of.as_ref().map(|(_, id)| *id))
+    }
+
     /// This post also carries `txids` whole. Each is covered once, however
-    /// often it is named; it asks nothing and waits for nothing.
+    /// often it is named; it asks nothing and waits for nothing. After
+    /// [`release`](Self::release) it covers nothing.
     pub fn cover(&self, txids: &[String]) {
         if let Some((of, id)) = &self.of {
             of.guards().cover(*id, txids);
@@ -189,65 +268,118 @@ mod tests {
         second.release();
         assert!(!posts.holds(&a));
         second.cover(std::slice::from_ref(&b));
+        assert!(!posts.holds(&b), "a released guard covers nothing");
         drop(second);
-        assert!(!posts.holds(&b));
         let inert = PostInFlight::inert();
         inert.cover(std::slice::from_ref(&a));
         assert!(!posts.holds(&a));
     }
 
-    /// The write of a start extends each live guard of the payment to what
-    /// the start marks, and no other; a guard that is gone is not extended.
+    /// The write of a start extends its post's own guard to what the start
+    /// marks, and no other; with none presented, each live guard of the
+    /// payment. A guard that is gone is not extended.
     #[test]
-    fn a_start_extends_the_live_guards_of_its_payment() {
+    fn a_start_extends_the_guard_of_its_post() {
         let posts = Arc::new(PostsInFlight::default());
         let (a, b, c) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
         let of_a = posts.guard(std::slice::from_ref(&a));
         let of_c = posts.guard(std::slice::from_ref(&c));
-        posts.extend(&[a.to_ascii_uppercase()], &[a.clone(), b.clone()], &[]);
+        let own = of_a.own();
+        let another = posts.guard(std::slice::from_ref(&a));
+        posts.extend(own, &[a.to_ascii_uppercase()], &[a.clone(), b.clone()], &[]);
         assert!(posts.holds(&b));
         drop(of_a);
+        assert!(posts.holds(&a) && !posts.holds(&b), "its own guard alone");
+        posts.extend(own, &[a.clone()], &[a.clone(), b.clone()], &[]);
+        assert!(posts.holds(&b), "its own is gone: those of the payment");
+        drop(another);
         assert!(!posts.holds(&a) && !posts.holds(&b) && posts.holds(&c));
-        posts.extend(std::slice::from_ref(&a), std::slice::from_ref(&b), &[]);
+        posts.extend(own, std::slice::from_ref(&a), std::slice::from_ref(&b), &[]);
         assert!(!posts.holds(&b), "no guard is made by a start");
         of_c.release();
-        posts.extend(std::slice::from_ref(&c), std::slice::from_ref(&b), &[]);
+        let of = std::slice::from_ref(&c);
+        posts.extend(of_c.own(), of, std::slice::from_ref(&b), &[]);
         assert!(!posts.holds(&b), "a released guard is not extended");
     }
 
-    /// A post of a transaction is alone where no other guard covered the
-    /// transaction from this one's start to its report: not beside one that
-    /// has ended since, nor one its start came to cover; not where it only
-    /// carries it, nor with no guard at all.
+    /// A post of a transaction is alone where no other covered it from this
+    /// one's start to its report: not beside one that has ended since, nor
+    /// one its start came to cover; not where it only carries it.
     #[test]
     fn a_post_is_alone_only_where_no_other_was_out_with_it() {
         let posts = Arc::new(PostsInFlight::default());
         let (a, b) = (vec!["aa".repeat(32)], vec!["bb".repeat(32)]);
         let both = [a.clone(), b.clone()].concat();
-        assert!(!posts.alone(&a[0]), "no guard");
         let one = posts.guard(&a);
-        assert!(!posts.alone(&a[0]), "no start");
-        posts.extend(&a, &a, &[]);
-        assert!(posts.alone(&a[0].to_ascii_uppercase()));
+        assert!(!posts.alone(one.own(), &a[0]), "no start");
+        posts.extend(one.own(), &a, &a, &[]);
+        assert!(posts.alone(one.own(), &a[0].to_ascii_uppercase()));
         // A post of `b` whose bundle carries `a`, known at its start.
         let two = posts.guard(&b);
-        assert!(posts.alone(&a[0]));
-        posts.extend(&b, &both, &a);
-        assert!(!posts.alone(&a[0]) && posts.alone(&b[0]));
-        assert_eq!(posts.carried_with(&b[0]), HashSet::from([a[0].clone()]));
-        assert!(posts.carried_with(&a[0]).is_empty());
+        assert!(posts.alone(one.own(), &a[0]));
+        posts.extend(two.own(), &b, &both, &a);
+        assert!(!posts.alone(one.own(), &a[0]) && !posts.alone(two.own(), &a[0]));
+        assert!(posts.alone(two.own(), &b[0]) && !posts.alone(one.own(), &b[0]));
+        let with_b = posts.carried_with(two.own(), &b[0]);
+        assert_eq!(with_b, HashSet::from([a[0].clone()]));
+        assert!(posts.carried_with(one.own(), &a[0]).is_empty());
         drop(two);
-        assert!(!posts.alone(&a[0]), "the other has ended: still beside it");
+        assert!(
+            !posts.alone(one.own(), &a[0]),
+            "the other has ended: still beside it"
+        );
         // A third, while the first is out; then the first ends.
         let three = posts.guard(&a);
-        posts.extend(&a, &a, &[]);
+        posts.extend(three.own(), &a, &a, &[]);
         drop(one);
-        assert!(!posts.alone(&a[0]), "one of the three was out with it");
+        assert!(
+            !posts.alone(three.own(), &a[0]),
+            "one of the three was out with it"
+        );
         drop(three);
         let next = posts.guard(&a);
-        posts.extend(&a, &both, &b);
-        assert!(posts.alone(&a[0]) && !posts.alone(&b[0]), "it carries `b`");
+        posts.extend(next.own(), &a, &both, &b);
+        assert!(posts.alone(next.own(), &a[0]));
+        assert!(!posts.alone(next.own(), &b[0]), "it carries `b`");
+        let own = next.own();
         drop(next);
-        assert!(!posts.holds(&a[0]) && posts.carried_with(&a[0]).is_empty());
+        assert!(!posts.holds(&a[0]) && !posts.alone(own, &a[0]));
+        assert!(posts.carried_with(own, &a[0]).is_empty());
+    }
+
+    /// A post with no guard is never alone, whoever else is out, and its
+    /// start leaves no post alone that covers what it carries.
+    #[test]
+    fn a_post_with_no_guard_is_not_alone_and_leaves_none_alone() {
+        let posts = Arc::new(PostsInFlight::default());
+        let (a, b) = (vec!["aa".repeat(32)], vec!["bb".repeat(32)]);
+        let both = [a.clone(), b.clone()].concat();
+        let none = Own::NONE;
+        assert!(!posts.alone(none, &a[0]));
+        let one = posts.guard(&a);
+        posts.extend(one.own(), &a, &a, &[]);
+        assert!(posts.alone(one.own(), &a[0]) && !posts.alone(none, &a[0]));
+        posts.extend(none, &b, &both, &a);
+        assert!(!posts.alone(one.own(), &a[0]));
+        drop(one);
+        let next = posts.guard(&a);
+        posts.extend(next.own(), &a, &a, &[]);
+        assert!(posts.alone(next.own(), &a[0]));
+    }
+
+    /// A call presents the guard it is made inside, to the store the guard
+    /// is of and to no other.
+    #[tokio::test]
+    async fn a_call_presents_its_guard_to_its_own_store() {
+        let (posts, others) = (Arc::default(), Arc::default());
+        let read = |of: &Arc<PostsInFlight>| of.presented().0;
+        let guard = PostsInFlight::guard(&posts, &["aa".repeat(32)]);
+        assert_eq!(read(&posts), None);
+        let inside = guard.present(async { (read(&posts), read(&others)) });
+        assert_eq!(inside.await, (guard.own().0, None));
+        let inert = PostInFlight::inert();
+        let nested = guard.present(inert.present(async { read(&posts) }));
+        assert_eq!(nested.await, None);
+        assert!(guard.own().0.is_some() && read(&posts).is_none());
     }
 }

@@ -49,11 +49,14 @@
 //! in the report of a solo post of T clears it.
 //! A SOLO POST OF T is one made for T (each member of a batch is), with no
 //! other post that carries T in flight in this process from its guard to its
-//! report: the guards know it (`storage::in_flight`), nothing on disk does.
-//! A post whose words name no broadcaster it reached settles nothing. One
-//! made with no guard (a host's own, over the storage traits) is not known
-//! to have been alone: its words can hold T and never free it, and what it
-//! carried stays dirty.
+//! report: a fact of the post's OWN guard, which its report presents
+//! (`storage::in_flight`); nothing on disk knows it. A post whose words name
+//! no broadcaster it reached settles nothing. One made with no guard (a
+//! host's own, over the storage traits) is never solo: its words can hold T
+//! and never free it, and what it carried stays dirty. Nor does its start
+//! leave another alone: every post of what it carries that is in flight then
+//! was out beside it. When such a post ends is not known here, so one that
+//! starts later is not known to be beside it.
 //!
 //! IN FLIGHT is what this process knows and the disk does not
 //! (`storage::in_flight`): each post takes a guard ahead of the write of
@@ -65,7 +68,9 @@
 //! `WalletStorageProvider::post_in_flight` over the payment, the named
 //! transactions sent with it and the transactions it spends, and the
 //! store's write of the start extends it, in that write, to everything the
-//! start is written for (an unproven ancestor further back). Which others
+//! start is written for (an unproven ancestor further back). It makes the
+//! calls that write the start and the words inside `PostInFlight::present`,
+//! by which the store knows whose they are. Which others
 //! the start marked is kept in the guard, for the report. No post waits for
 //! another or is skipped: only the abort and the read ask. The knowledge is
 //! this process's, one store a file a process: a second process on the
@@ -104,7 +109,7 @@ use super::storage_sqlx::history_object;
 use crate::error::Result;
 use crate::services::PostBeefResult;
 use crate::storage::broadcast::is_definitive_rejection;
-use crate::storage::{PostAnswer, PostRecord};
+use crate::storage::{Own, PostAnswer, PostRecord};
 
 /// The reference's note that a request was handed to a broadcaster.
 pub(crate) const SUBMISSION_STARTED: &str = "submissionStarted";
@@ -297,15 +302,17 @@ impl super::StorageSqlx {
     /// its `words` kept in `history`, which the caller writes, in the write
     /// that records the post's note and with [`Self::report_carried_on`]
     /// beside it. `history` stays as it was where this record did not see a
-    /// post of it leave.
+    /// post of it leave. `own`: the guard the reporting post presents, by
+    /// which alone it is solo.
     pub(super) fn report_in(
         &self,
+        own: Own,
         history: &mut serde_json::Map<String, serde_json::Value>,
         txid: &str,
         words: &[PostBeefResult],
     ) {
         if let Some(mut posts) = Posts::read(history) {
-            posts.hear(txid, words, self.posts_in_flight.alone(txid));
+            posts.hear(txid, words, self.posts_in_flight.alone(own, txid));
             posts.write(history);
         }
     }
@@ -316,13 +323,14 @@ impl super::StorageSqlx {
     pub(super) async fn report_carried_on(
         &self,
         conn: &mut SqliteConnection,
+        own: Own,
         txid: &str,
         words: &[PostBeefResult],
     ) -> Result<()> {
         if words.is_empty() {
             return Ok(());
         }
-        for other in self.posts_in_flight.carried_with(txid) {
+        for other in self.posts_in_flight.carried_with(own, txid) {
             for (id, history) in histories_on(conn, &other).await? {
                 let mut history = history_object(&history);
                 if let Some(mut posts) = Posts::read(&history) {
@@ -342,16 +350,17 @@ impl super::StorageSqlx {
     async fn answered_on(
         &self,
         conn: &mut SqliteConnection,
+        own: Own,
         txid: &str,
         words: &[PostBeefResult],
     ) -> Result<()> {
         let txid = txid.to_ascii_lowercase();
         for (id, history) in histories_on(conn, &txid).await? {
             let mut history = history_object(&history);
-            self.report_in(&mut history, &txid, words);
+            self.report_in(own, &mut history, &txid, words);
             write_history_on(conn, id, serde_json::Value::Object(history).to_string()).await?;
         }
-        self.report_carried_on(conn, &txid, words).await
+        self.report_carried_on(conn, own, &txid, words).await
     }
 }
 
@@ -524,7 +533,9 @@ impl super::StorageSqlx {
     /// whole (lower case, `posted_for` among them). It reads the standing
     /// of each of `carried` HERE, in this write, and refuses the post where
     /// one has ended: nothing is marked and the caller sends nothing.
-    /// Otherwise every live guard of `posted_for` is extended to `carried`,
+    /// Otherwise the guard the post presents, `own`, is extended to `carried`
+    /// (with none, every live guard of it was beside another post:
+    /// `PostsInFlight::extend`),
     /// each is written as leaving (`recovery_records::record_posted_on`),
     /// and the request of each other one an abort could still end is marked
     /// (`Standing::marked`): one a broadcaster has taken gets no mark and
@@ -534,6 +545,7 @@ impl super::StorageSqlx {
     pub(crate) async fn start_post_on(
         &self,
         conn: &mut SqliteConnection,
+        own: Own,
         posted_for: &[String],
         carried: &[String],
     ) -> Result<PostStart> {
@@ -545,16 +557,17 @@ impl super::StorageSqlx {
             return Ok(PostStart::Refused(ended.clone()));
         }
         super::recovery_records::record_posted_on(conn, &unwritten).await?;
-        let own = |txid: &String| posted_for.iter().any(|of| of.eq_ignore_ascii_case(txid));
+        let of_it = |txid: &String| posted_for.iter().any(|of| of.eq_ignore_ascii_case(txid));
         let (mut mark, mut others) = (PostMark::default(), Vec::new());
         for (txid, standing) in of {
-            if own(&txid) {
+            if of_it(&txid) {
                 mark.of.push(txid);
             } else if standing.marked() {
                 others.push(txid);
             }
         }
-        self.posts_in_flight.extend(posted_for, carried, &others);
+        self.posts_in_flight
+            .extend(own, posted_for, carried, &others);
         started_on(conn, &others).await?;
         Ok(PostStart::Started(mark))
     }
@@ -568,10 +581,15 @@ impl super::StorageSqlx {
     /// [`Self::start_post_on`] in a write of its own, for a path whose
     /// start has no other write to join: committed before the bytes leave,
     /// and where it is not, or the post is refused, they do not.
-    pub(super) async fn start_post(&self, txid: &str, carried: &[String]) -> Result<PostStart> {
+    pub(super) async fn start_post(
+        &self,
+        own: Own,
+        txid: &str,
+        carried: &[String],
+    ) -> Result<PostStart> {
         let mut tx = self.write_tx().await?;
         let start = self
-            .start_post_on(&mut tx, &[txid.to_string()], carried)
+            .start_post_on(&mut tx, own, &[txid.to_string()], carried)
             .await?;
         if let PostStart::Started(mark) = &start {
             self.mark_on(&mut tx, mark).await?;
@@ -595,13 +613,13 @@ impl super::StorageSqlx {
     /// REPORT for the post of `txid`, in a write of its own, for a path
     /// whose answer has no write of its own to join. A failure is logged
     /// and leaves the payment dirty: it reads as one that may have left.
-    pub(super) async fn record_post_answers(&self, txid: &str, words: &[PostBeefResult]) {
+    pub(super) async fn record_post_answers(&self, own: Own, txid: &str, words: &[PostBeefResult]) {
         if words.is_empty() {
             return;
         }
         let settled = async {
             let mut tx = self.write_tx().await?;
-            self.answered_on(&mut tx, txid, words).await?;
+            self.answered_on(&mut tx, own, txid, words).await?;
             super::storage_sqlx::commit(tx).await
         };
         if let Err(error) = settled.await {

@@ -35,6 +35,7 @@ use crate::services::PostBeefResult;
 #[cfg(test)]
 use crate::storage::broadcast::classify_broadcast_results;
 use crate::storage::broadcast::BroadcastOutcome;
+use crate::storage::Own;
 use bsv_rs::transaction::{Beef, BeefTx, ScriptOffset, ScriptOffsets, Transaction};
 
 // =============================================================================
@@ -788,9 +789,10 @@ fn stored_post_result(posts: &[StoredPost]) -> StorageProcessActionResults {
 }
 
 /// `carried_whole`: the transactions the post after this write carries the
-/// bytes of; none where the set is only queued.
+/// bytes of; none where the set is only queued. `own`: that post's guard.
 async fn prepare_stored_posts(
     storage: &StorageSqlx,
+    own: Own,
     user_id: i64,
     handles: &[String],
     carried_whole: &[String],
@@ -811,7 +813,9 @@ async fn prepare_stored_posts(
         return Ok(posts);
     }
     // Refused, the set is as it was: nothing of this write is kept.
-    let start = storage.start_post_on(&mut tx, &sent, carried_whole).await?;
+    let start = storage
+        .start_post_on(&mut tx, own, &sent, carried_whole)
+        .await?;
     let mark = start.or_failed_ancestor()?;
     let batch = (posts.len() > 1).then(|| storage.rng.base64(16));
     for post in posts.iter().filter(|post| post.status == "sending") {
@@ -927,14 +931,15 @@ async fn post_stored_actions(
     }
     if args.is_delayed {
         return Ok(stored_post_result(
-            &prepare_stored_posts(storage, user_id, &handles, &[]).await?,
+            &prepare_stored_posts(storage, Own::NONE, user_id, &handles, &[]).await?,
         ));
     }
     let services = storage.get_services()?;
     let (beef, carried_whole) = stored_post_beef(storage, &posts).await?;
     // In flight from before the start is written until the words are.
-    let _in_flight = storage.in_flight(&carried_whole);
-    let posts = prepare_stored_posts(storage, user_id, &handles, &carried_whole).await?;
+    let in_flight = storage.in_flight(&carried_whole);
+    let own = in_flight.own();
+    let posts = prepare_stored_posts(storage, own, user_id, &handles, &carried_whole).await?;
     if posts.iter().any(|post| post.status == "failed") {
         return Ok(stored_post_result(&posts));
     }
@@ -948,7 +953,7 @@ async fn post_stored_actions(
         return Ok(result);
     }
     let posted = services.post_beef(&beef, &txids).await;
-    finish_stored_posts(storage, &txids, posted, &mut result).await;
+    finish_stored_posts(storage, own, &txids, posted, &mut result).await;
     Ok(result)
 }
 
@@ -958,6 +963,7 @@ fn stored_post_outcome(words: &[PostBeefResult], txid: &str) -> BroadcastOutcome
 
 async fn finish_stored_posts(
     storage: &StorageSqlx,
+    own: Own,
     txids: &[String],
     posted: Result<Vec<PostBeefResult>>,
     result: &mut StorageProcessActionResults,
@@ -966,7 +972,9 @@ async fn finish_stored_posts(
         Ok(words) => (words, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
-    if let Err(error) = record_stored_post_words(storage, txids, &words, fault.as_deref()).await {
+    if let Err(error) =
+        record_stored_post_words(storage, own, txids, &words, fault.as_deref()).await
+    {
         for txid in txids {
             crate::storage::broadcast::post_broadcast_status_write_failed(txid, &error);
         }
@@ -1040,9 +1048,10 @@ fn post_note_counts(words: &[PostBeefResult], txid: &str) -> [(&'static str, u32
 ///
 /// REPORT (`post_record.rs`) is in the same write of the history: the words
 /// on the post record of each of `txids`, and then on that of each other
-/// transaction the post's start marked.
+/// transaction the post's start marked. `own`: the guard the post presents.
 pub(crate) async fn record_stored_post_words(
     storage: &StorageSqlx,
+    own: Own,
     txids: &[String],
     words: &[PostBeefResult],
     fault: Option<&str>,
@@ -1071,13 +1080,15 @@ pub(crate) async fn record_stored_post_words(
         }
         // What each broadcaster answered of it, for the abort's guard.
         let lower = txid.to_ascii_lowercase();
-        storage.report_in(&mut history, &lower, words);
+        storage.report_in(own, &mut history, &lower, words);
         sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
             .bind(serde_json::Value::Object(history).to_string())
             .bind(txid)
             .execute(&mut *tx)
             .await?;
-        storage.report_carried_on(&mut tx, &lower, words).await?;
+        storage
+            .report_carried_on(&mut tx, own, &lower, words)
+            .await?;
     }
     super::storage_sqlx::commit(tx).await
 }
@@ -1419,7 +1430,14 @@ async fn queue_sends(
 
     // Refused, the call's whole write is not kept: nothing is signed over an
     // ended ancestor, and the wallet posts nothing.
-    let start = storage.start_post_on(&mut *tx, &sent, &posted).await?;
+    let start = storage
+        .start_post_on(
+            &mut *tx,
+            storage.posts_in_flight.presented(),
+            &sent,
+            &posted,
+        )
+        .await?;
     let mark = start.or_failed_ancestor()?;
     for ((req_id, history), txid) in requests.iter().zip(&sent) {
         let marked = mark.on(txid, history);

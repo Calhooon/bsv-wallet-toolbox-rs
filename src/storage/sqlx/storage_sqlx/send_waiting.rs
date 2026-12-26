@@ -524,7 +524,8 @@ impl StorageSqlx {
             // take, a proof) keeps its word and is not posted.
             // In flight from before the start is written until this
             // request's words and statuses are (`post_record.rs`).
-            let _in_flight = self.in_flight(&carried);
+            let in_flight = self.in_flight(&carried);
+            let own = in_flight.own();
             let mut tx = self.write_tx().await?;
             let waiting: Option<String> = sqlx::query_scalar(
                 "SELECT history FROM proven_tx_reqs \
@@ -537,7 +538,7 @@ impl StorageSqlx {
                 None => None,
                 Some(history) => {
                     let of = std::slice::from_ref(&req.txid);
-                    let start = self.start_post_on(&mut tx, of, &carried).await?;
+                    let start = self.start_post_on(&mut tx, own, of, &carried).await?;
                     Some((start, history))
                 }
             };
@@ -585,7 +586,7 @@ impl StorageSqlx {
             {
                 Ok(results_vec) => {
                     // What each broadcaster answered of it (`post_record.rs`).
-                    self.record_post_answers(&req.txid, &results_vec).await;
+                    self.record_post_answers(own, &req.txid, &results_vec).await;
                     let was_answered =
                         super::super::internalize_answer::answered(&results_vec, &req.txid);
                     if was_answered && !heard {
