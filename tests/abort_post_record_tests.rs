@@ -27,7 +27,7 @@ use bsv_rs::wallet::{
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::services::{
     BlockHeader, BroadcastStatus, FiatCurrency, GetBeefResult, GetMerklePathResult, GetRawTxResult,
-    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult,
+    GetUtxoStatusOutputFormat, GetUtxoStatusResult, Holding, NLockTimeInput, PostBeefResult,
     PostTxResultForTxid, UtxoVerdict, WalletServices,
 };
 use bsv_wallet_toolbox_rs::storage::{
@@ -89,6 +89,11 @@ fn entry(txid: &str, status: &str, data: &str) -> PostTxResultForTxid {
         data: Some(data.to_string()),
         orphan_mempool: false,
         service_error: false,
+        holding: match status {
+            "success" => Holding::Holds,
+            "465" => Holding::DoesNotHold,
+            _ => Holding::NotKnown,
+        },
         block_hash: None,
         block_height: None,
         notes: vec![],
@@ -111,6 +116,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
             None,
             each(&|t| PostTxResultForTxid {
                 double_spend: true,
+                holding: Holding::Holds,
                 ..entry(t, "error", "DOUBLE_SPEND_ATTEMPTED")
             }),
         ),
@@ -119,6 +125,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
             None,
             each(&|t| PostTxResultForTxid {
                 orphan_mempool: true,
+                holding: Holding::Holds,
                 ..entry(t, "error", "SEEN_IN_ORPHAN_MEMPOOL")
             }),
         ),
@@ -129,6 +136,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
             None,
             each(&|t| PostTxResultForTxid {
                 service_error: true,
+                holding: Holding::NotKnown,
                 ..entry(t, "error", "the service failed")
             }),
         ),

@@ -40,6 +40,7 @@ fn answer(name: &str, overall: &str, txid: &str, status: &str, data: &str) -> Po
             competing_txs: None,
             data: Some(data.to_string()),
             service_error: false,
+            holding: bsv_wallet_toolbox_rs::Holding::NotKnown,
             block_hash: None,
             block_height: None,
             notes: vec![],

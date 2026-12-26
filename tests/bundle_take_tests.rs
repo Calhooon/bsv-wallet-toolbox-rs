@@ -85,6 +85,7 @@ fn entry(txid: &str, status: &str) -> PostTxResultForTxid {
         competing_txs: None,
         data: None,
         service_error: false,
+        holding: bsv_wallet_toolbox_rs::Holding::NotKnown,
         block_hash: None,
         block_height: None,
         notes: vec![],

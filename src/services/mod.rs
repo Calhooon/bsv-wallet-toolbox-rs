@@ -39,6 +39,8 @@ mod already_known_tests;
 pub mod broadcast_memory;
 pub mod cadence;
 pub mod collection;
+#[cfg(test)]
+mod holding_tests;
 pub mod mock;
 #[cfg(test)]
 mod named_word_tests;
@@ -172,7 +174,7 @@ pub(crate) fn chain_tip(
 pub use traits::{
     BlockHeader, BoundSpender, BsvExchangeRate, FiatCurrency, FiatExchangeRates, GetBeefResult,
     GetMerklePathResult, GetRawTxResult, GetScriptHashHistoryResult, GetStatusForTxidsResult,
-    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefDelivery,
+    GetUtxoStatusOutputFormat, GetUtxoStatusResult, Holding, NLockTimeInput, PostBeefDelivery,
     PostBeefResult, PostTxResultForTxid, ScriptHistoryItem, ServicesCallHistory, TxStatusDetail,
     UnspentPages, UtxoDetail, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices, LEAD_PAGES_MAX,
     TX_STATUS_ORPHAN,

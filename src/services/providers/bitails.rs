@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::services::providers::node_word;
 #[cfg(test)]
 use crate::services::providers::pace::Clock;
 use crate::services::providers::pace::RateGate;
@@ -30,7 +31,7 @@ use crate::services::traits::{
 };
 use crate::services::traits::{
     validate_txid, BlockHeader, GetMerklePathResult, GetRawTxResult, GetStatusForTxidsResult,
-    GetUtxoStatusOutputFormat, GetUtxoStatusResult, PostBeefResult, PostTxResultForTxid,
+    GetUtxoStatusOutputFormat, GetUtxoStatusResult, Holding, PostBeefResult, PostTxResultForTxid,
     TxStatusDetail, UnspentPages, UtxoDetail, LEAD_PAGES_MAX,
 };
 use crate::services::Chain;
@@ -49,6 +50,9 @@ pub mod error_codes {
     pub const ALREADY_IN_MEMPOOL: &str = "-27";
     /// Double spend or missing inputs (same error code in Bitails).
     pub const DOUBLE_SPEND_OR_MISSING_INPUTS: &str = "-25";
+    /// The node's validation refused the transaction (a script or policy
+    /// failure).
+    pub const REJECTED: &str = "-26";
     /// Connection refused.
     pub const ECONNREFUSED: &str = "ECONNREFUSED";
     /// Connection reset.
@@ -367,6 +371,7 @@ impl Bitails {
                 competing_txs: None,
                 data: Some(format!("Expected 1 result, got {}", results.len())),
                 service_error: true,
+                holding: Holding::NotKnown,
                 block_hash: None,
                 block_height: None,
                 notes: vec![make_note("postRawsResultCount")],
@@ -386,6 +391,7 @@ impl Bitails {
                     competing_txs: None,
                     data: Some(format!("txid mismatch: {} != {}", returned_txid, txid)),
                     service_error: true,
+                    holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note("postRawsTxidMismatch")],
@@ -397,6 +403,7 @@ impl Bitails {
         if let Some(ref error) = result.error {
             let code = &error.code;
             let message = &error.message;
+            let holding = error.holding();
 
             match code.as_str() {
                 error_codes::ALREADY_IN_MEMPOOL => {
@@ -408,6 +415,7 @@ impl Bitails {
                         competing_txs: None,
                         data: Some("already-in-mempool".to_string()),
                         service_error: false,
+                        holding: Holding::Holds,
                         block_hash: None,
                         block_height: None,
                         notes: vec![make_note("postRawsSuccessAlreadyInMempool")],
@@ -428,6 +436,7 @@ impl Bitails {
                         competing_txs: None,
                         data: Some(format!("code={}, msg={}", code, message)),
                         service_error: false,
+                        holding,
                         block_hash: None,
                         block_height: None,
                         notes: vec![make_note(if is_double_spend {
@@ -446,6 +455,7 @@ impl Bitails {
                         competing_txs: None,
                         data: Some(format!("code={}, msg={}", code, message)),
                         service_error: true,
+                        holding,
                         block_hash: None,
                         block_height: None,
                         notes: vec![make_note("postRawsError")],
@@ -462,6 +472,7 @@ impl Bitails {
             competing_txs: None,
             data: None,
             service_error: false,
+            holding: Holding::Holds,
             block_hash: None,
             block_height: None,
             notes: vec![make_note("postRawsSuccess")],
@@ -514,6 +525,7 @@ impl Bitails {
                                 competing_txs: None,
                                 data: Some(err_msg),
                                 service_error: true,
+                                holding: Holding::NotKnown,
                                 block_hash: None,
                                 block_height: None,
                                 notes: vec![make_note("postBeefBroadcastError")],
@@ -529,6 +541,7 @@ impl Bitails {
                     competing_txs: None,
                     data: Some(format!("Transaction {} not found in BEEF", txid)),
                     service_error: true,
+                    holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note("postBeefTxNotFound")],
@@ -1015,6 +1028,27 @@ struct BitailsBroadcastError {
     code: String,
     #[serde(default)]
     message: String,
+}
+
+impl BitailsBroadcastError {
+    /// Whether Bitails' node holds the transaction it answered this for.
+    /// The node's word is an error with one of the codes the node's
+    /// `sendrawtransaction` gives a transaction ([`node_word`]); any other
+    /// (`ECONNREFUSED`, `ECONNRESET`, a code of another error) is a fault
+    /// of the call.
+    fn holding(&self) -> Holding {
+        match self.code.as_str() {
+            error_codes::ALREADY_IN_MEMPOOL => Holding::Holds,
+            error_codes::DOUBLE_SPEND_OR_MISSING_INPUTS | error_codes::REJECTED => {
+                if node_word::has_it(&self.message) {
+                    Holding::Holds
+                } else {
+                    Holding::DoesNotHold
+                }
+            }
+            _ => Holding::NotKnown,
+        }
+    }
 }
 
 /// A broadcast error's `code`, a JSON number or a string, as text.

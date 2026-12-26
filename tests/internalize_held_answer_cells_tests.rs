@@ -188,6 +188,11 @@ async fn a_take_beats_a_refusal_but_no_double_spend_word() {
                 competing_txs: double_spend.then(|| vec!["cc".repeat(32)]),
                 data: Some("refused".into()),
                 service_error: false,
+                holding: if double_spend {
+                    bsv_wallet_toolbox_rs::Holding::Holds
+                } else {
+                    bsv_wallet_toolbox_rs::Holding::DoesNotHold
+                },
                 block_hash: None,
                 block_height: None,
                 notes: vec![],

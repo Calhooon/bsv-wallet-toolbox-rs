@@ -25,13 +25,14 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 use crate::lock_utils::{lock_read, lock_write};
+use crate::services::providers::node_word;
 #[cfg(test)]
 use crate::services::providers::pace::Clock;
 use crate::services::providers::pace::{shared_key, RateGate};
 use crate::services::traits::{
     query_value, validate_txid, BlockHeader, BsvExchangeRate, GetMerklePathResult, GetRawTxResult,
-    GetStatusForTxidsResult, GetUtxoStatusOutputFormat, GetUtxoStatusResult, PostBeefResult,
-    PostTxResultForTxid, TxStatusDetail, UnspentPages, UtxoDetail, LEAD_PAGES_MAX,
+    GetStatusForTxidsResult, GetUtxoStatusOutputFormat, GetUtxoStatusResult, Holding,
+    PostBeefResult, PostTxResultForTxid, TxStatusDetail, UnspentPages, UtxoDetail, LEAD_PAGES_MAX,
 };
 #[cfg(feature = "break-glass-script-history")]
 use crate::services::traits::{GetScriptHashHistoryResult, ScriptHistoryItem};
@@ -93,6 +94,28 @@ const ALREADY_KNOWN_BODIES: [(&str, &str); 3] = [
     ("already in the mempool", "already-in-mempool"),
     ("already in block chain", "already-known"),
 ];
+
+/// What `WhatsOnChain` writes ahead of the word its node answered: the node
+/// answers every error of a call under HTTP 500.
+const NODE_ANSWERED: &str = "unexpected response code 500: ";
+
+/// Whether `WhatsOnChain`'s node holds a transaction it did not take, by the
+/// answer's `status` and `body`. The node's word is what follows
+/// [`NODE_ANSWERED`], read by [`node_word`]; a body without it, one whose
+/// word is not about the transaction, and a refusal under a 5xx of
+/// `WhatsOnChain`'s own are faults of the call.
+fn relayed_holding(status: StatusCode, body: &str) -> Holding {
+    let Some(word) = body.trim().strip_prefix(NODE_ANSWERED) else {
+        return Holding::NotKnown;
+    };
+    if node_word::has_it(word) {
+        Holding::Holds
+    } else if node_word::refuses(word) && !status.is_server_error() {
+        Holding::DoesNotHold
+    } else {
+        Holding::NotKnown
+    }
+}
 
 /// WhatsOnChain service provider.
 pub struct WhatsOnChain {
@@ -417,6 +440,7 @@ impl WhatsOnChain {
             competing_txs: None,
             data: Some(e.to_string()),
             service_error: true,
+            holding: Holding::NotKnown,
             block_hash: None,
             block_height: None,
             notes: vec![make_note("postRawTxRateLimited")],
@@ -447,12 +471,15 @@ impl WhatsOnChain {
                 competing_txs: None,
                 data: None,
                 service_error: false,
+                holding: Holding::Holds,
                 block_hash: None,
                 block_height: None,
                 notes: vec![make_note("postRawTxSuccess")],
             }),
             Ok(resp) => {
+                let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
+                let holding = relayed_holding(status, &body);
                 if body.contains("mempool-conflict") {
                     return Ok(PostTxResultForTxid {
                         txid: txid.clone(),
@@ -462,6 +489,7 @@ impl WhatsOnChain {
                         competing_txs: None,
                         data: Some("txn-mempool-conflict".to_string()),
                         service_error: false,
+                        holding,
                         block_hash: None,
                         block_height: None,
                         notes: vec![make_note("postRawTxDoubleSpend")],
@@ -477,6 +505,7 @@ impl WhatsOnChain {
                         competing_txs: None,
                         data: Some("Missing inputs".to_string()),
                         service_error: false,
+                        holding,
                         block_hash: None,
                         block_height: None,
                         notes: vec![make_note("postRawTxOrphanMempool")],
@@ -494,6 +523,7 @@ impl WhatsOnChain {
                         competing_txs: None,
                         data: Some(known.to_string()),
                         service_error: false,
+                        holding: Holding::Holds,
                         block_hash: None,
                         block_height: None,
                         notes: vec![make_note("postRawTxSuccessAlreadyInMempool")],
@@ -508,6 +538,7 @@ impl WhatsOnChain {
                     competing_txs: None,
                     data: Some(body),
                     service_error: true,
+                    holding,
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note("postRawTxError")],
@@ -521,6 +552,7 @@ impl WhatsOnChain {
                 competing_txs: None,
                 data: Some(e.to_string()),
                 service_error: true,
+                holding: Holding::NotKnown,
                 block_hash: None,
                 block_height: None,
                 notes: vec![make_note("postRawTxCatch")],
@@ -582,6 +614,7 @@ impl WhatsOnChain {
                             competing_txs: None,
                             data: Some(e.to_string()),
                             service_error: true,
+                            holding: Holding::NotKnown,
                             block_hash: None,
                             block_height: None,
                             notes: vec![make_note("broadcastError")],
@@ -596,6 +629,7 @@ impl WhatsOnChain {
                     competing_txs: None,
                     data: Some(format!("Transaction {} not found in BEEF", txid)),
                     service_error: true,
+                    holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
                     notes: vec![make_note("txNotInBeef")],

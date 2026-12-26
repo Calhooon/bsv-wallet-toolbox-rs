@@ -660,6 +660,7 @@ mod tests {
             data: None,
             orphan_mempool: false,
             service_error: false,
+            holding: crate::services::Holding::NotKnown,
             block_hash: None,
             block_height: None,
             notes: vec![],

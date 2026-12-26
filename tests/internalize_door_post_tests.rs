@@ -57,6 +57,7 @@ fn refused(name: &str, txid: &str) -> PostBeefResult {
             competing_txs: None,
             data: Some(format!("{name} says no")),
             service_error: false,
+            holding: bsv_wallet_toolbox_rs::Holding::DoesNotHold,
             block_hash: None,
             block_height: None,
             notes: vec![],
