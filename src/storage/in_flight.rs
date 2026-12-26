@@ -290,7 +290,7 @@ mod tests {
         assert!(posts.holds(&b));
         drop(of_a);
         assert!(posts.holds(&a) && !posts.holds(&b), "its own guard alone");
-        posts.extend(own, &[a.clone()], &[a.clone(), b.clone()], &[]);
+        posts.extend(own, std::slice::from_ref(&a), &[a.clone(), b.clone()], &[]);
         assert!(posts.holds(&b), "its own is gone: those of the payment");
         drop(another);
         assert!(!posts.holds(&a) && !posts.holds(&b) && posts.holds(&c));
