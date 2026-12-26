@@ -63,6 +63,8 @@ enum Word {
     TimedOut,
     /// 429.
     RateLimited,
+    /// An entry for the transaction that is a fault of the service.
+    Faults,
     /// An answer that names another transaction only.
     NamesAnother,
 }
@@ -122,6 +124,14 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
         ),
         Word::TimedOut => ("error", Some("timed out"), vec![]),
         Word::RateLimited => ("error", Some("429 Too Many Requests"), vec![]),
+        Word::Faults => (
+            "error",
+            None,
+            each(&|t| PostTxResultForTxid {
+                service_error: true,
+                ..entry(t, "error", "the service failed")
+            }),
+        ),
         Word::NamesAnother => (
             "error",
             None,
@@ -143,6 +153,8 @@ struct Net {
     inner: MockWalletServices,
     answer: Arc<Mutex<Answer>>,
     script: Script,
+    /// Transactions every answer names beside those the post is of.
+    named_too: Arc<Mutex<Vec<String>>>,
     calls: Arc<AtomicUsize>,
 }
 
@@ -157,7 +169,7 @@ type Script = Arc<Mutex<VecDeque<Step>>>;
 
 #[async_trait]
 impl WalletServices for Net {
-    async fn post_beef(&self, _beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
+    async fn post_beef(&self, _beef: &[u8], posted: &[String]) -> Result<Vec<PostBeefResult>> {
         self.calls.fetch_add(1, SeqCst);
         let step = self.script.lock().unwrap().pop_front();
         let answer = match step {
@@ -167,6 +179,10 @@ impl WalletServices for Net {
             }
             None => *self.answer.lock().unwrap(),
         };
+        let mut txids = posted.to_vec();
+        let named_too = self.named_too.lock().unwrap().clone();
+        txids.extend(named_too.into_iter().filter(|t| !posted.contains(t)));
+        let txids = &txids[..];
         match answer {
             Answer::CallErrs => Err(bsv_wallet_toolbox_rs::Error::NetworkError(
                 "connection reset".to_string(),
@@ -259,6 +275,7 @@ struct Scene {
     wallet: Wallet<StorageSqlx, Net>,
     answer: Arc<Mutex<Answer>>,
     script: Script,
+    named_too: Arc<Mutex<Vec<String>>>,
     calls: Arc<AtomicUsize>,
 }
 
@@ -271,6 +288,7 @@ async fn scene() -> Scene {
     store.make_available().await.unwrap();
     let answer = Arc::new(Mutex::new(Answer::Each(Word::Takes, Word::Takes)));
     let script = Script::default();
+    let named_too = Arc::default();
     let calls = Arc::new(AtomicUsize::new(0));
     let services = Net {
         inner: MockWalletServices::builder()
@@ -278,6 +296,7 @@ async fn scene() -> Scene {
             .build(),
         answer: answer.clone(),
         script: script.clone(),
+        named_too: Arc::clone(&named_too),
         calls: calls.clone(),
     };
     let wallet = Wallet::new(Some(root.clone()), store.clone(), services)
@@ -298,6 +317,7 @@ async fn scene() -> Scene {
         wallet,
         answer,
         script,
+        named_too,
         calls,
     }
 }
@@ -1230,8 +1250,10 @@ async fn reports(gate: &Semaphore, task: JoinHandle<()>) {
 
 /// TWO POSTS OF ONE PAYMENT IN FLIGHT. The first to report is refused by
 /// every broadcaster while the other has not reported: the abort is refused
-/// and the read says `unanswered`. Once the other reports the same, the
-/// abort is granted and the coins are free. In both orders of report.
+/// and the read says `unanswered`. It is refused still once the other has
+/// reported the same, neither having been out alone (round 6), and granted,
+/// the coins free, once a post of it alone is refused by every broadcaster.
+/// In both orders of report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_payment_with_a_post_in_flight_is_not_aborted() {
     use Door::*;
@@ -1282,10 +1304,18 @@ async fn a_payment_with_a_post_in_flight_is_not_aborted() {
                 s.record(&txid).await.unanswered,
                 s.abort_holding(&txid, &coins).await,
             );
-            println!("PAIR {name}: both in flight {both:?}; one reported {one_left:?}; both reported {none:?}");
+            if none.1 .0 == "refused" {
+                passes_over(&s, &txid, REFUSED).await;
+            }
+            let alone = (
+                s.record(&txid).await.unanswered,
+                s.abort_holding(&txid, &coins).await,
+            );
+            println!("PAIR {name}: both in flight {both:?}; one reported {one_left:?}; both reported {none:?}; one alone {alone:?}");
             let right = both == (true, ("refused", false))
                 && one_left == (true, ("refused", false))
-                && none == (false, ("aborted", true));
+                && none == (true, ("refused", false))
+                && alone == (false, ("aborted", true));
             if !right {
                 wrong.push(name);
             }
@@ -1379,7 +1409,8 @@ async fn a_dropped_post_does_not_hold_its_payment() {
     }
 
     // A post whose call erred beside one in flight: the one in flight
-    // holds it, and its words settle it.
+    // holds it, and its words, a post that was not out alone, do not settle
+    // it. The next post does.
     let s = Arc::new(scene().await);
     let flight = two_in_flight(&s, Door::Create, Door::Pass, [Answer::CallErrs, REFUSED]).await;
     let txid = flight.txid;
@@ -1393,6 +1424,12 @@ async fn a_dropped_post_does_not_hold_its_payment() {
     reports(&waits.0, waits.1).await;
     assert_eq!(
         s.abort_at_the_store(&txid).await,
+        ("refused", false),
+        "it was not out alone"
+    );
+    passes_over(&s, &txid, REFUSED).await;
+    assert_eq!(
+        s.abort_at_the_store(&txid).await,
         ("aborted", true),
         "the erred post holds nothing"
     );
@@ -1401,7 +1438,7 @@ async fn a_dropped_post_does_not_hold_its_payment() {
 /// NO WINDOW AT THE REPORT. The last post in flight has its answer, every
 /// broadcaster refusing, and its words are not written yet (the writer is
 /// held): an abort that reaches the writer ahead of them is refused. Once
-/// they are written it is granted.
+/// they are written, and a post of it alone is refused, it is granted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abort_ahead_of_the_words_write_is_refused() {
     for second in [Door::Pass, Door::SendWith, Door::Announce] {
@@ -1431,10 +1468,11 @@ async fn an_abort_ahead_of_the_words_write_is_refused() {
         );
         let ended = tokio::time::timeout(Duration::from_secs(20), newer.1).await;
         ended.expect("the post's path ends").unwrap();
+        passes_over(&s, &txid, REFUSED).await;
         assert_eq!(
             s.abort_at_the_store(&txid).await,
             ("aborted", true),
-            "{second:?}: the words written"
+            "{second:?}: the words of one alone written"
         );
     }
 }
@@ -1832,6 +1870,7 @@ async fn services_set_in_the_middle_of_a_receipt_post_only_in_flight() {
                 .build(),
             answer: Arc::new(Mutex::new(REFUSED)),
             script,
+            named_too: Arc::default(),
             calls: calls.clone(),
         };
         let sender = PrivateKey::random().public_key();
@@ -2139,4 +2178,177 @@ async fn a_carried_payment_that_was_taken_gets_no_record_write() {
         assert_eq!(&history(txid.clone()).await, own, "{txid}: written again");
         assert_eq!(s.abort_holding(txid, coins).await, ("refused", false));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Round 6: only a post of the payment, alone, can make it abortable again.
+// ---------------------------------------------------------------------------
+
+/// A queued payment `t` of the wallet's, never posted, and a receipt that
+/// spends it: `t`, the coins it holds, the receipt's arguments and txid.
+async fn queued_with_a_receipt_on_it(
+    s: &Scene,
+) -> (
+    String,
+    Vec<i64>,
+    bsv_rs::wallet::InternalizeActionArgs,
+    String,
+) {
+    let mut queued = pay(QUEUED, &[]);
+    queued.outputs.as_mut().unwrap()[0].locking_script = anyone_lock().to_binary();
+    let _ = s.wallet.create_action(queued, Some(ORIGIN)).await;
+    let t = s.newest().await;
+    let coins = s.coins_of(&t).await;
+    let (args, receipt) = received_on(s, &t).await;
+    (t, coins, args, receipt)
+}
+
+/// The send-waiting pass, `txid` alone due, answered `answer`.
+async fn passes_over(s: &Scene, txid: &str, answer: Answer) {
+    age_one(s, txid, 6 * 3600).await;
+    s.answers(answer);
+    let before = s.calls.load(SeqCst);
+    let pass = s.store.send_waiting_transactions(Duration::from_secs(30));
+    pass.await.unwrap();
+    assert_eq!(s.calls.load(SeqCst), before + 1, "one post, of {txid}");
+}
+
+/// The words that keep a payment held, whoever says them.
+const HOLDS: [Word; 3] = [Word::TimedOut, Word::Faults, Word::Orphan];
+
+/// (a) TWO POSTS OF ONE PAYMENT OVERLAP. The first to report says a word
+/// that keeps it held; the second, every broadcaster refusing, does not undo
+/// that: only a post of it that was out alone does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_beside_another_post_does_not_undo_its_word() {
+    let mut wrong = Vec::new();
+    for (first, second) in [(Door::Create, Door::Pass), (Door::Pass, Door::SendWith)] {
+        for word in HOLDS {
+            for older_first in [true, false] {
+                let name =
+                    format!("{first:?} then {second:?}, {word:?}, older first {older_first}");
+                let s = Arc::new(scene().await);
+                let held = Answer::Each(word, word);
+                let answers = match older_first {
+                    true => [held, REFUSED],
+                    false => [REFUSED, held],
+                };
+                let flight = two_in_flight(&s, first, second, answers).await;
+                let t = flight.txid;
+                let coins = s.coins_of(&t).await;
+                let [older, newer] = flight.posts;
+                let (one, other) = match older_first {
+                    true => (older, newer),
+                    false => (newer, older),
+                };
+                reports(&one.0, one.1).await;
+                reports(&other.0, other.1).await;
+                let after = s.abort_holding(&t, &coins).await;
+                if after == ("refused", false) {
+                    passes_over(&s, &t, REFUSED).await;
+                }
+                let alone = s.abort_holding(&t, &coins).await;
+                println!("R6 (a) {name}: both reported {after:?}; a post alone {alone:?}");
+                if (after, alone) != (("refused", false), ("aborted", true)) {
+                    wrong.push(name);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "undone beside another post: {wrong:#?}");
+}
+
+/// (b) THE SAME, the second post that of a bundle that carries the payment,
+/// its broadcasters refusing the payment by name too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_in_a_bundles_post_does_not_undo_the_payments_word() {
+    let mut wrong = Vec::new();
+    for word in HOLDS {
+        for bundle_starts_first in [true, false] {
+            let name = format!("{word:?}, the bundle starts first {bundle_starts_first}");
+            let s = Arc::new(scene().await);
+            let (t, coins, args, _) = queued_with_a_receipt_on_it(&s).await;
+            s.named_too.lock().unwrap().push(t.clone());
+            let receive = |s: Arc<Scene>| {
+                tokio::spawn(async move {
+                    let _ = s.wallet.internalize_action(args, Some(ORIGIN)).await;
+                })
+            };
+            let before = s.calls.load(SeqCst);
+            let held = Answer::Each(word, word);
+            let ((own_gate, own), (bundle_gate, bundle));
+            if bundle_starts_first {
+                bundle_gate = s.gate(REFUSED);
+                own_gate = s.gate(held);
+                bundle = receive(s.clone());
+                assert!(s.until_posts(before + 1).await, "{name}: the bundle");
+                age_one(&s, &t, 61).await;
+                own = start(&s, Door::Pass, None);
+            } else {
+                own_gate = s.gate(held);
+                bundle_gate = s.gate(REFUSED);
+                age_one(&s, &t, 61).await;
+                own = start(&s, Door::Pass, None);
+                assert!(s.until_posts(before + 1).await, "{name}: its own");
+                bundle = receive(s.clone());
+            }
+            assert!(s.until_posts(before + 2).await, "{name}: both are out");
+            reports(&own_gate, own).await;
+            reports(&bundle_gate, bundle).await;
+            let after = s.abort_holding(&t, &coins).await;
+            if after == ("refused", false) {
+                passes_over(&s, &t, REFUSED).await;
+            }
+            let alone = s.abort_holding(&t, &coins).await;
+            println!("R6 (b) {name}: both reported {after:?}; a post alone {alone:?}");
+            if (after, alone) != (("refused", false), ("aborted", true)) {
+                wrong.push(name);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "undone by a bundle's post: {wrong:#?}");
+}
+
+/// (c) A THIRD POST STARTS WHILE AN EARLIER ONE THAT CARRIES THE PAYMENT IS
+/// ALIVE. Three posts of a receipt that spends the payment: the first
+/// carries it and lasts; the second reports; the third starts when the
+/// payment reads as taken, so its start does not mark it, and reports. The
+/// first then reports a broadcaster the others did not reach, silent about
+/// the payment: that one is on the payment's record, and only its own
+/// refusal of the payment, posted alone, takes it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_carrying_post_reports_on_the_payment_whatever_started_since() {
+    let s = Arc::new(scene().await);
+    let (t, coins, args, receipt) = queued_with_a_receipt_on_it(&s).await;
+    let only = Answer::Only(Word::Refuses);
+    let before = s.calls.load(SeqCst);
+    let gate = s.gate(LOST);
+    let first = {
+        let s = s.clone();
+        tokio::spawn(async move {
+            let _ = s.wallet.internalize_action(args, Some(ORIGIN)).await;
+        })
+    };
+    assert!(s.until_posts(before + 1).await, "the first post is out");
+    passes_over(&s, &receipt, only).await;
+    let request = |word: &'static str| {
+        sqlx::query("UPDATE proven_tx_reqs SET status = ? WHERE txid = ?")
+            .bind(word)
+            .bind(t.clone())
+            .execute(s.store.writer())
+    };
+    s.reads(&t, "unproven").await;
+    request("unmined").await.unwrap();
+    passes_over(&s, &receipt, only).await;
+    s.reads(&t, "sending").await;
+    request("unsent").await.unwrap();
+    assert_eq!(s.abort_holding(&t, &coins).await, ("refused", false));
+    reports(&gate, first).await;
+    println!("R6 (c) all reported: {:?}", s.words(&t).await);
+    passes_over(&s, &t, only).await;
+    let one_reached = s.abort_holding(&t, &coins).await;
+    println!("R6 (c) a post alone that reaches one of the two: {one_reached:?}");
+    assert_eq!(one_reached, ("refused", false), "the other is not known");
+    passes_over(&s, &t, REFUSED).await;
+    assert_eq!(s.abort_holding(&t, &coins).await, ("aborted", true));
 }

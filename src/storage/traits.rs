@@ -521,8 +521,8 @@ pub struct PurgeResults {
 }
 
 /// What a store knows of the posts of one transaction of its wallet (#945):
-/// whether its bytes were ever written as leaving for a broadcaster, and each
-/// broadcaster's latest word about them. Three states: never posted
+/// whether its bytes were ever written as leaving for a broadcaster, and what
+/// each broadcaster said of them. Three states: never posted
 /// (`written_as_leaving` false), posted and not known (`unanswered`), posted
 /// and answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,16 +535,19 @@ pub struct PostRecord {
     /// posts and writes none.
     pub written_as_leaving: bool,
     /// What a broadcaster holds of it is not known: a post of it is in
-    /// flight in this process, a post written as leaving has not reported
-    /// its words (the call failed, or the process ended first), no
-    /// broadcaster is on record, or one on record was silent at its latest
-    /// word.
+    /// flight in this process, no post of it that was out alone has
+    /// reported its words since one was last written as leaving (the call
+    /// failed, the process ended first, another post of it or one that
+    /// carried it was out too), no broadcaster is on record, or one on
+    /// record is kept as silent.
     pub unanswered: bool,
-    /// Each broadcaster on record, once, with its latest word, by its name.
+    /// Each broadcaster on record, once, by its name, with the word kept of
+    /// it: one that does not keep nothing stands until the broadcaster
+    /// refuses a post of the transaction that is out alone.
     pub answers: Vec<PostAnswer>,
 }
 
-/// One broadcaster's latest recorded word about a transaction it was posted.
+/// One broadcaster's recorded word about a transaction it was posted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostAnswer {
@@ -563,9 +566,9 @@ pub struct PostAnswer {
 
 impl PostRecord {
     /// Why the bytes may still be with a broadcaster, or `None`: no post is
-    /// in flight and nothing was written as leaving, or no post is in
-    /// flight or open and every broadcaster on record (there is one)
-    /// answered last that it keeps nothing. `abortAction` refuses on a
+    /// in flight and nothing was written as leaving, or none is in flight,
+    /// the last post was out alone and reported, and every broadcaster on
+    /// record (there is one) keeps nothing. `abortAction` refuses on a
     /// `Some`.
     pub fn left(&self) -> Option<String> {
         if self.unanswered {
@@ -1066,7 +1069,9 @@ pub trait WalletStorageProvider: WalletStorageSync {
     /// and the report of its words, and drops it. The storage's write of the
     /// start extends it to every transaction the bundle carries whole;
     /// [`PostInFlight::cover`] adds any other. While it lives a `StorageSqlx` refuses the abort
-    /// of each and reads its post record `unanswered`. It waits for nothing
+    /// of each and reads its post record `unanswered`. A post made with no
+    /// guard is not known to have been the only one out, and no refusal of
+    /// it makes the payment abortable. It waits for nothing
     /// and writes nothing. The default holds nothing: a storage that knows
     /// nothing of posts in flight, and a remote store (`StorageClient`),
     /// which keeps its own record; `WalletStorageManager` asks its active

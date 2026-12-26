@@ -3,7 +3,7 @@
     {
       "args": {
         "description": "Recorded storage payment",
-        "labels": ["  LaBeL ","﻿ LABEL 　"],
+        "labels": ["  LaBeL ","\uFEFF LABEL \u3000"],
         "options": {"noSend":true,"randomizeOutputs":false,"signAndProcess":false},
         "outputs": [{"lockingScript":"51","outputDescription":"Recorded recipient","satoshis":1000}]
       },

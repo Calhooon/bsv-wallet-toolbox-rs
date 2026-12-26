@@ -4,40 +4,60 @@
 //! words are; the guard's drop ends it, however the post's path ends. The
 //! write of the start extends the guard to everything it marks
 //! ([`PostsInFlight::extend`]), so a guard always covers what its post
-//! carries whole from before that write commits. The rule that reads it is
-//! in `sqlx/post_record.rs`.
+//! carries whole from before that write commits. Two guards that cover one
+//! transaction at once are each marked BESIDE another for it, and stay so:
+//! that is how a post's report knows whether the post was out alone
+//! ([`PostsInFlight::alone`]). The rules that read it are in
+//! `sqlx/post_record.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// The live guards of one store, shared by its handles: what each covers,
-/// by its txid in lower case.
+/// The live guards of one store, shared by its handles.
 #[derive(Debug, Default)]
 pub(crate) struct PostsInFlight(Mutex<Guards>);
 
 #[derive(Debug, Default)]
 struct Guards {
     next: u64,
-    /// What each live guard covers. A handful at a time: every read walks
-    /// them all.
-    covered: HashMap<u64, Vec<String>>,
-    /// The transactions a post that carried them in the bundle of another
-    /// has reported on while a guard covered them: kept while one does.
-    beside: Vec<String>,
+    /// A handful at a time: every read walks them all.
+    live: HashMap<u64, Guard>,
+}
+
+/// One live guard. Every txid in it is in lower case.
+#[derive(Debug, Default)]
+struct Guard {
+    /// What its post carries whole, and whether another guard covered the
+    /// same transaction while this one did.
+    covered: HashMap<String, bool>,
+    /// The transactions its post is of, and the others its start marked:
+    /// written by the start ([`PostsInFlight::extend`]).
+    of: HashSet<String>,
+    carried: HashSet<String>,
+}
+
+fn lower(txids: &[String]) -> impl Iterator<Item = String> + '_ {
+    txids.iter().map(|txid| txid.to_ascii_lowercase())
 }
 
 impl Guards {
-    fn cover(&mut self, guard: u64, txids: &[String]) {
-        let covered = self.covered.entry(guard).or_default();
-        for txid in txids {
-            let txid = txid.to_ascii_lowercase();
-            if !txid.is_empty() && !covered.contains(&txid) {
-                covered.push(txid);
+    fn cover(&mut self, id: u64, txids: &[String]) {
+        for txid in lower(txids).filter(|txid| !txid.is_empty()) {
+            let mut beside = false;
+            for (_, other) in self.live.iter_mut().filter(|(other, _)| **other != id) {
+                if let Some(flag) = other.covered.get_mut(&txid) {
+                    *flag = true;
+                    beside = true;
+                }
             }
+            let guard = self.live.entry(id).or_default();
+            *guard.covered.entry(txid).or_default() |= beside;
         }
     }
 }
 
+// Read by the SQL store alone.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 impl PostsInFlight {
     // A map is whole after a holder's panic: one insert or one remove.
     fn guards(&self) -> std::sync::MutexGuard<'_, Guards> {
@@ -45,15 +65,13 @@ impl PostsInFlight {
     }
 
     /// Is a post that carries `txid` whole in flight?
-    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     pub(crate) fn holds(&self, txid: &str) -> bool {
         let txid = txid.to_ascii_lowercase();
         let guards = self.guards();
-        guards.covered.values().any(|of| of.contains(&txid))
+        guards.live.values().any(|g| g.covered.contains_key(&txid))
     }
 
     /// A guard over `txids`, for one post.
-    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     pub(crate) fn guard(self: &Arc<Self>, txids: &[String]) -> PostInFlight {
         let mut guards = self.guards();
         guards.next += 1;
@@ -64,47 +82,47 @@ impl PostsInFlight {
         }
     }
 
-    /// The report of a post that carried `txid` in the bundle of another is
-    /// being written. While any post that covers `txid` is still in flight,
-    /// the words of its report cannot be put in order with these
-    /// ([`Self::reported_beside`]).
-    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
-    pub(crate) fn carried_reported(&self, txid: &str) {
-        let txid = txid.to_ascii_lowercase();
+    /// The start of a post of `posted_for` is being written: its bundle
+    /// carries `whole`, and beside `posted_for` the start marks `carried`.
+    /// Every live guard that covers one of `posted_for` covers `whole` from
+    /// here on, and keeps the two lists for the post's report. Called inside
+    /// the write of the start, so the post's own guard, taken before that
+    /// write, covers all it carries before the write commits. No guard is
+    /// made here: one whose call was dropped is gone and is not extended.
+    pub(crate) fn extend(&self, posted_for: &[String], whole: &[String], carried: &[String]) {
         let mut guards = self.guards();
-        let covered = guards.covered.values().any(|of| of.contains(&txid));
-        if covered && !guards.beside.contains(&txid) {
-            guards.beside.push(txid);
+        let covers = |g: &Guard| lower(posted_for).any(|txid| g.covered.contains_key(&txid));
+        let ids = guards.live.iter().filter(|(_, g)| covers(g));
+        let ids: Vec<u64> = ids.map(|(id, _)| *id).collect();
+        for id in ids {
+            guards.cover(id, whole);
+            let guard = guards.live.entry(id).or_default();
+            guard.of.extend(lower(posted_for));
+            guard.carried.extend(lower(carried));
         }
     }
 
-    /// Has a post that carried `txid` in the bundle of another reported
-    /// while a post of it now in flight was out?
-    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
-    pub(crate) fn reported_beside(&self, txid: &str) -> bool {
+    /// Is the post now reporting on `txid` a post OF it that was out ALONE:
+    /// one guard covers `txid`, its start named `txid` as what it is of, and
+    /// no other guard covered it since this one did? A post made with no
+    /// guard is not known to have been alone.
+    pub(crate) fn alone(&self, txid: &str) -> bool {
         let txid = txid.to_ascii_lowercase();
-        self.guards().beside.contains(&txid)
+        let guards = self.guards();
+        let live = guards.live.values();
+        let mut covering = live.filter(|g| g.covered.contains_key(&txid));
+        let first = covering.next();
+        first.is_some_and(|g| !g.covered[&txid] && g.of.contains(&txid))
+            && covering.next().is_none()
     }
 
-    /// The start of a post for `posted_for` is being written, and it marks
-    /// `carried`: every live guard that covers one of `posted_for` covers
-    /// `carried` from here on. Called inside the write of the start, so the
-    /// post's own guard, taken before that write, covers all it carries
-    /// before the write commits. No guard is made here: one whose call was
-    /// dropped is gone and is not extended.
-    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
-    pub(crate) fn extend(&self, posted_for: &[String], carried: &[String]) {
-        let posted_for: Vec<String> = posted_for.iter().map(|t| t.to_ascii_lowercase()).collect();
-        let mut guards = self.guards();
-        let of: Vec<u64> = guards
-            .covered
-            .iter()
-            .filter(|(_, covered)| posted_for.iter().any(|txid| covered.contains(txid)))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in of {
-            guards.cover(id, carried);
-        }
+    /// The transactions the starts of the posts of `txid` now in flight
+    /// marked beside those they are of.
+    pub(crate) fn carried_with(&self, txid: &str) -> HashSet<String> {
+        let txid = txid.to_ascii_lowercase();
+        let guards = self.guards();
+        let of = guards.live.values().filter(|g| g.of.contains(&txid));
+        of.flat_map(|g| g.carried.iter().cloned()).collect()
     }
 }
 
@@ -141,12 +159,7 @@ impl PostInFlight {
     /// its bundle) calls it ahead of that abort.
     pub fn release(&self) {
         if let Some((of, id)) = &self.of {
-            let mut guards = of.guards();
-            guards.covered.remove(id);
-            let Guards {
-                covered, beside, ..
-            } = &mut *guards;
-            beside.retain(|txid| covered.values().any(|of| of.contains(txid)));
+            of.guards().live.remove(id);
         }
     }
 }
@@ -191,14 +204,50 @@ mod tests {
         let (a, b, c) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
         let of_a = posts.guard(std::slice::from_ref(&a));
         let of_c = posts.guard(std::slice::from_ref(&c));
-        posts.extend(&[a.to_ascii_uppercase()], &[a.clone(), b.clone()]);
+        posts.extend(&[a.to_ascii_uppercase()], &[a.clone(), b.clone()], &[]);
         assert!(posts.holds(&b));
         drop(of_a);
         assert!(!posts.holds(&a) && !posts.holds(&b) && posts.holds(&c));
-        posts.extend(std::slice::from_ref(&a), std::slice::from_ref(&b));
+        posts.extend(std::slice::from_ref(&a), std::slice::from_ref(&b), &[]);
         assert!(!posts.holds(&b), "no guard is made by a start");
         of_c.release();
-        posts.extend(std::slice::from_ref(&c), std::slice::from_ref(&b));
+        posts.extend(std::slice::from_ref(&c), std::slice::from_ref(&b), &[]);
         assert!(!posts.holds(&b), "a released guard is not extended");
+    }
+
+    /// A post of a transaction is alone where no other guard covered the
+    /// transaction from this one's start to its report: not beside one that
+    /// has ended since, nor one its start came to cover; not where it only
+    /// carries it, nor with no guard at all.
+    #[test]
+    fn a_post_is_alone_only_where_no_other_was_out_with_it() {
+        let posts = Arc::new(PostsInFlight::default());
+        let (a, b) = (vec!["aa".repeat(32)], vec!["bb".repeat(32)]);
+        let both = [a.clone(), b.clone()].concat();
+        assert!(!posts.alone(&a[0]), "no guard");
+        let one = posts.guard(&a);
+        assert!(!posts.alone(&a[0]), "no start");
+        posts.extend(&a, &a, &[]);
+        assert!(posts.alone(&a[0].to_ascii_uppercase()));
+        // A post of `b` whose bundle carries `a`, known at its start.
+        let two = posts.guard(&b);
+        assert!(posts.alone(&a[0]));
+        posts.extend(&b, &both, &a);
+        assert!(!posts.alone(&a[0]) && posts.alone(&b[0]));
+        assert_eq!(posts.carried_with(&b[0]), HashSet::from([a[0].clone()]));
+        assert!(posts.carried_with(&a[0]).is_empty());
+        drop(two);
+        assert!(!posts.alone(&a[0]), "the other has ended: still beside it");
+        // A third, while the first is out; then the first ends.
+        let three = posts.guard(&a);
+        posts.extend(&a, &a, &[]);
+        drop(one);
+        assert!(!posts.alone(&a[0]), "one of the three was out with it");
+        drop(three);
+        let next = posts.guard(&a);
+        posts.extend(&a, &both, &b);
+        assert!(posts.alone(&a[0]) && !posts.alone(&b[0]), "it carries `b`");
+        drop(next);
+        assert!(!posts.holds(&a[0]) && posts.carried_with(&a[0]).is_empty());
     }
 }
