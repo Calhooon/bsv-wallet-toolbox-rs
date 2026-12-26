@@ -422,6 +422,7 @@ mod tests {
             competing_txs: None,
             data: Some(format!("status {}", status)),
             service_error,
+            holding: crate::services::Holding::NotKnown,
             block_hash: None,
             block_height: None,
             notes: vec![],

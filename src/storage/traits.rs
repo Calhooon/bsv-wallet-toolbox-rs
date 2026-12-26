@@ -541,6 +541,13 @@ pub struct PostRecord {
     /// carried it was out too), no broadcaster is on record, or one on
     /// record is kept as silent.
     pub unanswered: bool,
+    /// A post of it is in flight in this process now: its words are still to
+    /// come, and a host that waits for them reads again. `unanswered` with
+    /// this `false` is a post that ended, or was cut off, with something not
+    /// known: only a later post settles it. The process that asks knows its
+    /// own posts alone.
+    #[serde(default)]
+    pub in_flight: bool,
     /// Each broadcaster on record, once, by its name, with the word kept of
     /// it: one that does not keep nothing stands until the broadcaster
     /// refuses a post of the transaction that is out alone.
@@ -558,9 +565,12 @@ pub struct PostAnswer {
     /// `serviceError`. `None` where it was silent: its call erred, or its
     /// answer had no entry for the transaction.
     pub answer: Option<String>,
-    /// The answer says the broadcaster did not take the transaction and
-    /// holds none of it: a definitive refusal that names it. A take, "already
-    /// known", an orphan hold, a double-spend word and silence are not.
+    /// The broadcaster holds none of the transaction after its answer, as
+    /// its provider says (`PostTxResultForTxid::holding`, #1021), apart from
+    /// the word in `answer`: an explorer's node that refuses a
+    /// `doubleSpend` keeps nothing of it, where ARC and Arcade keep one
+    /// contending. A take, "already known", an answer that is no word about
+    /// the transaction and silence are not.
     pub keeps_nothing: bool,
 }
 

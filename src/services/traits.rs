@@ -954,6 +954,27 @@ impl PostBeefResult {
     }
 }
 
+/// Does a broadcaster hold a transaction after its answer about it (#1021)?
+/// Only the provider knows what its own service's answer means, so each
+/// provider says it beside the answer. It is apart from the answer's
+/// `status`: an explorer's node can refuse a transaction for a reason a
+/// later post would not meet, and still keep nothing of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Holding {
+    /// It holds it: it took it, it had it already, or it keeps it waiting
+    /// (an orphan) or contending (a double spend).
+    Holds,
+    /// It does not: the answer is its own refusal of the transaction, after
+    /// which it keeps nothing of it.
+    DoesNotHold,
+    /// There is no answer to go by: a transport fault, a timeout, a rate
+    /// limit, a gateway error, a body the provider cannot read. So is every
+    /// answer a provider does not classify.
+    #[default]
+    NotKnown,
+}
+
 /// Result for a single transaction in a BEEF post.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostTxResultForTxid {
@@ -983,6 +1004,12 @@ pub struct PostTxResultForTxid {
     /// Whether this was a service error (not transaction error).
     #[serde(default)]
     pub service_error: bool,
+
+    /// Whether the broadcaster holds the transaction after this answer. The
+    /// record of a post reads this and nothing else, so an answer that
+    /// leaves it [`Holding::NotKnown`] never frees a payment to be aborted.
+    #[serde(default)]
+    pub holding: Holding,
 
     /// Block hash (if mined).
     #[serde(skip_serializing_if = "Option::is_none")]

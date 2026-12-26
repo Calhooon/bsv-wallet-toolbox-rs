@@ -100,6 +100,7 @@ pub fn accepted(txid: &str) -> PostBeefResult {
             competing_txs: None,
             data: None,
             service_error: false,
+            holding: bsv_wallet_toolbox_rs::Holding::Holds,
             block_hash: None,
             block_height: None,
             notes: vec![],

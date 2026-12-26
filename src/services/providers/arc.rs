@@ -20,7 +20,7 @@ use crate::services::providers::arcade::{
     beef_to_ef_batch_skipping, missing_parent_hint, EfBatchEntry,
 };
 use crate::services::traits::{
-    GetMerklePathResult, PostBeefDelivery, PostBeefResult, PostTxResultForTxid,
+    GetMerklePathResult, Holding, PostBeefDelivery, PostBeefResult, PostTxResultForTxid,
 };
 use crate::{Error, Result};
 
@@ -112,6 +112,18 @@ pub(crate) enum ArcStatusVerdict {
     Rejected,
     Stale,
     Invalid,
+}
+
+impl ArcStatusVerdict {
+    /// Whether ARC holds the transaction it gives this word for: a double
+    /// spend it keeps contending and an orphan waiting for its parent.
+    fn holding(self) -> Holding {
+        match self {
+            Self::Accepted | Self::DoubleSpend | Self::Orphan => Holding::Holds,
+            Self::Rejected => Holding::DoesNotHold,
+            Self::Stale | Self::Invalid => Holding::NotKnown,
+        }
+    }
 }
 
 pub(crate) fn arc_status_verdict(tx_status: &str) -> ArcStatusVerdict {
@@ -383,6 +395,7 @@ impl Arc {
             competing_txs: None,
             data: Some(detail),
             service_error: false,
+            holding: Holding::NotKnown,
             block_hash: None,
             block_height: None,
             notes: Vec::new(),
@@ -396,7 +409,9 @@ impl Arc {
         // so a CHAINED createAction saw "Insufficient funds: have 0".
         // Cross-provider federation is the re-broadcast/monitor layer's
         // responsibility, NOT this classifier.
-        let what = match arc_status_verdict(&data.tx_status) {
+        let verdict = arc_status_verdict(&data.tx_status);
+        r.holding = verdict.holding();
+        let what = match verdict {
             ArcStatusVerdict::Accepted => {
                 r.status = "success".to_string();
                 "postRawTxSuccess"
@@ -484,6 +499,7 @@ impl Arc {
                     code, body
                 )),
                 service_error: true,
+                holding: Holding::NotKnown,
                 block_hash: None,
                 block_height: None,
                 notes: vec![make_note(&self.name, "postRawTxVerificationTimeout")],
@@ -517,6 +533,7 @@ impl Arc {
                     code, body
                 )),
                 service_error: true,
+                holding: Holding::NotKnown,
                 block_hash: None,
                 block_height: None,
                 notes: vec![make_note(&self.name, NOTE_REQUEST_FAULT)],
@@ -545,6 +562,7 @@ impl Arc {
                 competing_txs: None,
                 data: Some(error_msg),
                 service_error: false,
+                holding: Holding::DoesNotHold,
                 block_hash: None,
                 block_height: None,
                 notes: vec![make_note(&self.name, "postRawTxRejected")],
@@ -559,6 +577,7 @@ impl Arc {
             competing_txs: None,
             data: Some(error_msg),
             service_error: true,
+            holding: Holding::NotKnown,
             block_hash: None,
             block_height: None,
             notes: vec![make_note(&self.name, "postRawTxError")],
@@ -585,6 +604,7 @@ impl Arc {
             competing_txs: None,
             data: Some(detail),
             service_error: true,
+            holding: Holding::NotKnown,
             block_hash: None,
             block_height: None,
             notes: vec![make_note(&self.name, note)],
@@ -1040,6 +1060,7 @@ impl Arc {
                             verdict,
                             ArcStatusVerdict::Stale | ArcStatusVerdict::Invalid
                         ),
+                        holding: verdict.holding(),
                         block_hash: data.block_hash,
                         block_height: data.block_height,
                         notes: vec![make_note(
@@ -1062,6 +1083,7 @@ impl Arc {
                         competing_txs: None,
                         data: Some("Transaction not found".to_string()),
                         service_error: true,
+                        holding: Holding::NotKnown,
                         block_hash: None,
                         block_height: None,
                         notes: vec![make_note(&self.name, "postBeefGetTxDataNotFound")],
@@ -1077,6 +1099,7 @@ impl Arc {
                         competing_txs: None,
                         data: Some(format!("Query failed: {}", e)),
                         service_error: true,
+                        holding: Holding::NotKnown,
                         block_hash: None,
                         block_height: None,
                         notes: vec![make_note(&self.name, "postBeefGetTxDataError")],

@@ -1037,6 +1037,21 @@ fn post_note_counts(words: &[PostBeefResult], txid: &str) -> [(&'static str, u32
     ]
 }
 
+/// `words` as the note keeps them: without `holding`, which the post record
+/// beside the notes keeps as `keepsNothing` (`post_record.rs`).
+fn noted_words(words: &[PostBeefResult]) -> Result<serde_json::Value> {
+    let mut noted = serde_json::to_value(words)?;
+    for word in noted.as_array_mut().into_iter().flatten() {
+        let entries = word["txid_results"].as_array_mut();
+        for entry in entries.into_iter().flatten() {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("holding");
+            }
+        }
+    }
+    Ok(noted)
+}
+
 /// The post note on each request's history, written before the post's
 /// status writes as the reference's `aggregateResults` note is
 /// (attemptToPostReqsToNetwork.ts 258-271): `reqStatus` and `attempts` as
@@ -1056,6 +1071,7 @@ pub(crate) async fn record_stored_post_words(
     words: &[PostBeefResult],
     fault: Option<&str>,
 ) -> Result<()> {
+    let noted = noted_words(words)?;
     let mut tx = storage.write_tx().await?;
     for txid in txids {
         let (history, req_status, attempts): (String, String, i64) =
@@ -1065,7 +1081,7 @@ pub(crate) async fn record_stored_post_words(
                 .await?;
         let mut history = super::storage_sqlx::history_object(&history);
         let mut note = serde_json::json!({"what": "processActionPost", "when": Utc::now().to_rfc3339(),
-            "reqStatus": req_status, "attempts": attempts, "words": words});
+            "reqStatus": req_status, "attempts": attempts, "words": noted});
         for (count, value) in post_note_counts(words, txid) {
             note[count] = value.into();
         }
@@ -3078,6 +3094,7 @@ mod tests {
                 competing_txs: None,
                 data: None,
                 service_error: false,
+                holding: crate::services::Holding::Holds,
                 block_hash: None,
                 block_height: None,
                 notes: vec![],
@@ -3108,6 +3125,7 @@ mod tests {
                 },
                 data: Some(format!("Error from {}", name)),
                 service_error,
+                holding: crate::services::Holding::NotKnown,
                 block_hash: None,
                 block_height: None,
                 notes: vec![],
@@ -3192,6 +3210,7 @@ mod tests {
                 competing_txs: None,
                 data: Some(format!("orphan mempool from {}", name)),
                 service_error: false,
+                holding: crate::services::Holding::Holds,
                 block_hash: None,
                 block_height: None,
                 notes: vec![],
@@ -3900,6 +3919,7 @@ mod tests {
                 competing_txs: None,
                 data: Some("orphan mempool: parent not found".to_string()),
                 service_error: false,
+                holding: crate::services::Holding::Holds,
                 block_hash: None,
                 block_height: None,
                 notes: vec![],
@@ -3925,6 +3945,7 @@ mod tests {
                 competing_txs: Some(vec!["competing_txid_1".to_string()]),
                 data: Some("double spend".to_string()),
                 service_error: false,
+                holding: crate::services::Holding::Holds,
                 block_hash: None,
                 block_height: None,
                 notes: vec![],
@@ -3951,6 +3972,7 @@ mod tests {
                     competing_txs: None,
                     data: Some("orphan mempool".to_string()),
                     service_error: false,
+                    holding: crate::services::Holding::Holds,
                     block_hash: None,
                     block_height: None,
                     notes: vec![],
@@ -3969,6 +3991,7 @@ mod tests {
                     competing_txs: Some(vec!["competing_txid_1".to_string()]),
                     data: Some("double spend".to_string()),
                     service_error: false,
+                    holding: crate::services::Holding::Holds,
                     block_hash: None,
                     block_height: None,
                     notes: vec![],
@@ -3999,6 +4022,7 @@ mod tests {
                     competing_txs: None,
                     data: Some("orphan mempool".to_string()),
                     service_error: false,
+                    holding: crate::services::Holding::Holds,
                     block_hash: None,
                     block_height: None,
                     notes: vec![],
