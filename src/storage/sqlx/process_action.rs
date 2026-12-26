@@ -805,6 +805,11 @@ async fn prepare_stored_posts(
         .filter(|post| post.status == "sending")
         .map(|post| post.txid.to_ascii_lowercase())
         .collect();
+    // Every handle moved on since it was read: no post follows, so no start
+    // is written.
+    if sent.is_empty() {
+        return Ok(posts);
+    }
     // Refused, the set is as it was: nothing of this write is kept.
     let start = storage.start_post_on(&mut tx, &sent, carried_whole).await?;
     let mark = start.or_failed_ancestor()?;

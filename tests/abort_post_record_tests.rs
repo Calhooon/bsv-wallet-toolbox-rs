@@ -2352,3 +2352,35 @@ async fn a_carrying_post_reports_on_the_payment_whatever_started_since() {
     passes_over(&s, &t, REFUSED).await;
     assert_eq!(s.abort_holding(&t, &coins).await, ("aborted", true));
 }
+
+/// (d) A STORED `sendWith` WITH NOTHING LEFT TO SEND WRITES NO START: its one
+/// handle moved on between the read and the write, so no post follows, and
+/// the payment its bundle carried has no mark and is still abortable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_send_with_nothing_left_to_send_leaves_no_mark() {
+    let (s, lands) = landing_scene().await;
+    s.answers(TAKEN);
+    let t = s.create(QUEUED, &[]).await;
+    let coins = s.coins_of(&t).await;
+    let child = s.child_of(&t, KEPT, "sending").await;
+    let before = s.calls.load(SeqCst);
+    let (s2, moved) = (s.clone(), child.clone());
+    let landing: Landing = Box::pin(async move {
+        s2.reads(&moved, "unproven").await;
+        sqlx::query("UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?")
+            .bind(&moved)
+            .execute(s2.store.writer())
+            .await
+            .unwrap();
+    });
+    arm(&s, &lands, landing).await;
+    runs(&s, Door::SendWith, &child).await;
+    assert_eq!(s.status(&child).await, "unproven", "it moved on");
+    assert_eq!(s.calls.load(SeqCst), before, "nothing is posted");
+    for txid in [&t, &child] {
+        let record = s.record(txid).await;
+        println!("R6 (d) {record:?}");
+        assert!(!record.written_as_leaving && !record.unanswered);
+    }
+    assert_eq!(s.abort_holding(&t, &coins).await, ("aborted", true));
+}
