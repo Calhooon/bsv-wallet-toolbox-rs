@@ -28,21 +28,19 @@
 //! WHERE ANOTHER PROGRAM WRITES ONE into the file of an open store that serves
 //! X, which this crate's rule forbids, the store's next write ends it
 //! ([`end`]): it writes nothing, and every read after it, by any handle, is
-//! the refusal too. WHAT THAT WRITE READS: the rows ADDED to `transactions`
-//! and `outputs` since this handle's last look, found by their ids. That is
-//! what another program of this crate, of any version, does when it writes
-//! another wallet into the file. It does not see a row whose `user_id` an
-//! update changes, nor a row written under an id at or below one already seen;
-//! nothing in this crate writes either. The full rule is asked at every
-//! opening. No read asks: until that write, one over a table that names no
-//! user may answer a row the other program wrote.
+//! the refusal too. WHAT THAT WRITE READS: a row ADDED to any table that makes
+//! a user a wallet since this handle's last look, found by its id. It does not
+//! see a row whose `user_id` an update changes, nor a row written under an id
+//! at or below one already seen; nothing in this crate writes either. The full
+//! rule is asked at every opening. No read asks: until that write, one over a
+//! table that names no user may answer a row the other program wrote.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection, SqlitePool};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, Row, SqliteConnection, SqlitePool};
 
 use super::storage_sqlx::writer_acquire_error;
 use crate::error::{Error, Result};
@@ -54,9 +52,9 @@ type Asked<T> = std::result::Result<T, sqlx::Error>;
 pub(super) struct Served {
     pub(super) user_id: i64,
     pub(super) identity_key: String,
-    /// The last transaction and the last output known to be no other user's:
-    /// a write reads those past them.
-    read_to: (i64, i64),
+    /// The last row of each table of [`HOLDINGS`] known to be no other
+    /// user's: a write reads those past it.
+    read_to: Ids,
 }
 
 /// How sqlx names a store of `sqlite::memory:`, which has no file.
@@ -77,14 +75,9 @@ const HOLDINGS: [&str; 6] = [
     "sync_states",
 ];
 
-/// The last transaction and the last output.
-const LAST: &str = "SELECT (SELECT ifnull(max(transaction_id), 0) FROM transactions), \
-     (SELECT ifnull(max(output_id), 0) FROM outputs)";
-
-/// Whether a transaction or an output past the last ones read is another's.
-const ANOTHERS: &str = "SELECT \
-     EXISTS (SELECT 1 FROM transactions WHERE transaction_id > ?1 AND user_id <> ?3) \
-     OR EXISTS (SELECT 1 FROM outputs WHERE output_id > ?2 AND user_id <> ?3)";
+/// An id of each table of [`HOLDINGS`], in its order. Each table's key is an
+/// `INTEGER PRIMARY KEY`, which SQLite also calls `rowid`.
+type Ids = [i64; HOLDINGS.len()];
 
 /// Whether the store of `conn` has a second user, whatever it holds: one step
 /// of the table. A store with no such table, before its first migration or
@@ -103,13 +96,35 @@ pub(super) async fn has_users_on(conn: &mut SqliteConnection) -> Asked<bool> {
     sqlx::query_scalar(MADE).fetch_one(conn).await
 }
 
+/// The tables the store of `conn` has: a removal cut short, by a version
+/// before 0.14, left some.
+async fn made_on(conn: &mut SqliteConnection) -> Asked<Vec<String>> {
+    sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .fetch_all(conn)
+        .await
+}
+
+/// The last row of each table of [`HOLDINGS`]; 0 of one that is empty or not
+/// there.
+async fn last_on(conn: &mut SqliteConnection) -> Asked<Ids> {
+    let made = made_on(conn).await?;
+    let last = HOLDINGS.map(|table| match made.iter().any(|name| name == table) {
+        true => format!("(SELECT ifnull(max(rowid), 0) FROM {table})"),
+        false => "0".to_string(),
+    });
+    let last = format!("SELECT {}", last.join(", "));
+    let row = sqlx::query(AssertSqlSafe(last)).fetch_one(conn).await?;
+    let mut ids = Ids::default();
+    for (at, id) in ids.iter_mut().enumerate() {
+        *id = row.try_get(at)?;
+    }
+    Ok(ids)
+}
+
 /// The users of the store of `conn` that hold a wallet, read of the tables it
-/// has: a removal cut short, by a version before 0.14, left some.
+/// has.
 async fn holders_on(conn: &mut SqliteConnection) -> Asked<Vec<(i64, String)>> {
-    let made: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .fetch_all(&mut *conn)
-            .await?;
+    let made = made_on(conn).await?;
     let made = |table: &str| made.iter().any(|name| name == table);
     let holdings = HOLDINGS.into_iter().filter(|table| made(table));
     let holdings: Vec<String> = holdings
@@ -151,8 +166,8 @@ pub(super) async fn the_one_on(conn: &mut SqliteConnection) -> Result<Option<Ser
     // user's store the other rows are unread: they may be of a user whose
     // `users` row is added later.
     let read_to = match several_on(conn).await? {
-        true => sqlx::query_as(LAST).fetch_one(&mut *conn).await?,
-        false => (0, 0),
+        true => last_on(conn).await?,
+        false => Ids::default(),
     };
     let mut holders = holders_on(conn).await?;
     if holders.len() > 1 {
@@ -331,37 +346,44 @@ impl OneWallet {
         }
     }
 
-    /// Whether a transaction or an output of another user than `served` was
-    /// added to the store of `conn`, a write. One step of the table where
-    /// there is no second user. Where there is one, the rows past the last
-    /// ones read: their numbers only grow, and where the last one is lower
-    /// than it was (the tables made anew, or rows purged) all are read again.
+    /// Whether a row that makes another user than `served` a wallet was added
+    /// to the store of `conn`, a write. One step of `users` where there is no
+    /// second one. Where there is, the rows of each table past the last one
+    /// read: their numbers only grow, and where a last one is lower than it
+    /// was (the tables made anew, or rows purged) all are read again.
     async fn another_on(&self, conn: &mut SqliteConnection, served: &Served) -> Asked<bool> {
         if !several_on(conn).await? {
             return Ok(false);
         }
         let read_to = served.read_to;
-        let last: (i64, i64) = sqlx::query_as(LAST).fetch_one(&mut *conn).await?;
+        let last = last_on(conn).await?;
         if last == read_to {
             return Ok(false);
         }
-        let from = match last.0 < read_to.0 || last.1 < read_to.1 {
-            true => (0, 0),
+        let from = match last.iter().zip(&read_to).any(|(last, read)| last < read) {
+            true => Ids::default(),
             false => read_to,
         };
-        let another: bool = sqlx::query_scalar(ANOTHERS)
-            .bind(from.0)
-            .bind(from.1)
-            .bind(served.user_id)
-            .fetch_one(conn)
-            .await?;
-        if !another {
-            let mut now = self.served.write().unwrap_or_else(PoisonError::into_inner);
-            if let Some(now) = now.as_mut().filter(|now| now.user_id == served.user_id) {
-                now.read_to = last;
+        for ((table, from), last) in HOLDINGS.into_iter().zip(from).zip(last) {
+            if from == last {
+                continue;
+            }
+            let anothers =
+                format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE rowid > ? AND user_id <> ?)");
+            let another: bool = sqlx::query_scalar(AssertSqlSafe(anothers))
+                .bind(from)
+                .bind(served.user_id)
+                .fetch_one(&mut *conn)
+                .await?;
+            if another {
+                return Ok(true);
             }
         }
-        Ok(another)
+        let mut now = self.served.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(now) = now.as_mut().filter(|now| now.user_id == served.user_id) {
+            now.read_to = last;
+        }
+        Ok(false)
     }
 
     /// Whether the store of `conn` holds a wallet it may not: a second, or one
