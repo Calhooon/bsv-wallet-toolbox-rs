@@ -1033,17 +1033,21 @@ struct BitailsBroadcastError {
 impl BitailsBroadcastError {
     /// Whether Bitails' node holds the transaction it answered this for.
     /// The node's word is an error with one of the codes the node's
-    /// `sendrawtransaction` gives a transaction ([`node_word`]); any other
-    /// (`ECONNREFUSED`, `ECONNRESET`, a code of another error) is a fault
-    /// of the call.
+    /// `sendrawtransaction` gives a transaction, AND a text that is the
+    /// node's refusal ([`node_word`]): under those codes an empty text, or
+    /// one that is no refusal the crate knows, says nothing of what the node
+    /// holds. Any other code (`ECONNREFUSED`, `ECONNRESET`, a code of
+    /// another error) is a fault of the call.
     fn holding(&self) -> Holding {
         match self.code.as_str() {
             error_codes::ALREADY_IN_MEMPOOL => Holding::Holds,
             error_codes::DOUBLE_SPEND_OR_MISSING_INPUTS | error_codes::REJECTED => {
                 if node_word::has_it(&self.message) {
                     Holding::Holds
-                } else {
+                } else if node_word::refuses(&self.message) {
                     Holding::DoesNotHold
+                } else {
+                    Holding::NotKnown
                 }
             }
             _ => Holding::NotKnown,

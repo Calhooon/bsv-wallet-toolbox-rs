@@ -39,7 +39,9 @@ async fn whatsonchain_says_whether_its_node_holds_it() {
         (400, node("Transaction already in block chain"), Holds),
         // Its outcome is a fault, as at the reference; the node has it.
         (400, node("257: txn-already-known"), Holds),
-        // The node refuses it, whatever the reason.
+        // The same word cut short: the code says the node has it.
+        (400, node("257: txn-alre"), Holds),
+        // The node refuses it, by a text that is its refusal.
         (400, node("258: txn-mempool-conflict"), DoesNotHold),
         (400, node("Missing inputs"), DoesNotHold),
         (
@@ -59,6 +61,9 @@ async fn whatsonchain_says_whether_its_node_holds_it() {
         ),
         (429, "Too Many Requests".to_string(), NotKnown),
         (400, node("Work queue depth exceeded"), NotKnown),
+        // A code with a reason that is no refusal of the node's.
+        (400, node("502: Bad Gateway"), NotKnown),
+        (400, node("256: absurdly-high-fee"), NotKnown),
         (400, node("Loading block index..."), NotKnown),
         (400, node(""), NotKnown),
         (400, "258: txn-mempool-conflict".to_string(), NotKnown),
@@ -100,6 +105,18 @@ async fn bitails_says_whether_its_node_holds_it() {
             error("-26", "16: mandatory-script-verify-flag-failed"),
             Some(DoesNotHold),
         ),
+        // The node's code with no text, or with a text that is no refusal:
+        // nothing is said of what the node holds.
+        (201, error("-25", ""), Some(NotKnown)),
+        (201, error("-26", ""), Some(NotKnown)),
+        (201, error("-25", "request timed out"), Some(NotKnown)),
+        (201, error("-26", "Bad Gateway"), Some(NotKnown)),
+        (
+            201,
+            r#"[{"error":{"code":-25}}]"#.to_string(),
+            Some(NotKnown),
+        ),
+        (201, error("-26", "257: txn-alre"), Some(Holds)),
         // Faults of the call.
         (201, error("\"ECONNREFUSED\"", "refused"), Some(NotKnown)),
         (201, error("\"ECONNRESET\"", "reset"), Some(NotKnown)),

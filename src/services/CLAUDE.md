@@ -717,7 +717,9 @@ answer: `PostTxResultForTxid::holding` (`Holds`, `DoesNotHold`, `NotKnown`, the
 default; #1021). It is the one thing the post record reads
 (`storage/sqlx/post_record.rs`), apart from `status`, which decides the
 outcome. A provider sets `DoesNotHold` only from its service's own refusal of
-the transaction, and leaves what it cannot place `NotKnown`. The table by
+the transaction, read from a text that is one (an empty text, a cut one or a
+code it does not know says nothing), and leaves what it cannot place
+`NotKnown`. The table by
 provider: `docs/ARCHITECTURE.md`. The explorers' two readers share
 `providers/node_word.rs`, the node's `sendrawtransaction` texts; no answer of
 Bitails with `-26` is recorded. Witnesses: `holding_tests.rs`.
