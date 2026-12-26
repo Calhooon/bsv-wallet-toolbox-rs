@@ -1737,6 +1737,17 @@ async fn an_ancestors_abort_that_commits_after_a_path_read_its_request_ends_the_
 /// grandparent then is refused, the wallet's post of it being in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_wallets_post_holds_a_grandparent_from_its_start() {
+    for _ in 0..20 {
+        if a_grandparent_is_held_from_the_start().await {
+            return;
+        }
+    }
+    panic!("no call was stopped between the store's commit and the post");
+}
+
+/// The row above, once. False where the call was past its post before it was
+/// seen to have committed: nothing was asked, so it says nothing.
+async fn a_grandparent_is_held_from_the_start() -> bool {
     let s = Arc::new(scene().await);
     s.answers(REFUSED);
     let grandparent = s.create(QUEUED, &[]).await;
@@ -1757,7 +1768,8 @@ async fn the_wallets_post_holds_a_grandparent_from_its_start() {
     // The call is polled here and nowhere else. Each time it gives the
     // writer back, the store is read: the child written, the call is past
     // the store's commit and is polled no further. (The pool takes the
-    // writer back in a task of its own: each wake gives it time to.)
+    // writer back in a task of its own, which a busy host can delay past
+    // the post: that run is no answer, and another is made.)
     let (mut committed, mut wrote) = (false, false);
     let until = std::time::Instant::now() + Duration::from_secs(60);
     while !committed && std::time::Instant::now() < until {
@@ -1774,11 +1786,9 @@ async fn the_wallets_post_holds_a_grandparent_from_its_start() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert!(committed, "the store wrote the child");
-    assert_eq!(
-        s.calls.load(SeqCst),
-        before,
-        "the wallet has not posted yet"
-    );
+    if s.calls.load(SeqCst) != before {
+        return false;
+    }
     // Another post of the grandparent, by the pass, refused by every
     // broadcaster.
     age_one(&s, &grandparent, 61).await;
@@ -1817,6 +1827,7 @@ async fn the_wallets_post_holds_a_grandparent_from_its_start() {
         s.abort_holding(&grandparent, &coins).await,
         ("aborted", true)
     );
+    true
 }
 
 /// One wake of `door`: `Some` once it has ended.
