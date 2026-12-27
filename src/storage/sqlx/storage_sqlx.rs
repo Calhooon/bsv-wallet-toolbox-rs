@@ -3976,6 +3976,22 @@ pub(super) fn append_req_history_note(history: &str, note: serde_json::Value) ->
     serde_json::Value::Object(object).to_string()
 }
 
+/// `history` with the unfail task's raise under `raised`: when, and the
+/// source that showed the transaction. A key of its own, so the notes that
+/// follow never push it out.
+fn with_raise(history: &str, source: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    let mut object = match serde_json::from_str::<serde_json::Value>(history) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ if history.trim().is_empty() => serde_json::Map::new(),
+        _ => serde_json::Map::from_iter([("previous".to_string(), history.into())]),
+    };
+    object.insert(
+        "raised".to_string(),
+        serde_json::json!({ "when": now.to_rfc3339(), "source": source }),
+    );
+    serde_json::Value::Object(object).to_string()
+}
+
 /// Private helpers of `MonitorStorage::send_waiting_transactions`.
 impl StorageSqlx {
     /// A post drew no accepting word, or never reached a broadcaster: the
@@ -6430,7 +6446,8 @@ impl MonitorStorage for StorageSqlx {
         // evidence, spent by a transaction still `unproven`, `sending` or
         // `nosend`; retiring from it is the abort's own retirement (outside
         // inputs released only on verification). A root with a completed
-        // descendant, or a descendant with chain evidence, is left.
+        // descendant, or a descendant with chain evidence, is left, and so is
+        // one with a live descendant the unfail task raised.
         let roots: Vec<(i64, String)> = sqlx::query_as(
             r#"
             SELECT DISTINCT p.transaction_id, p.txid
@@ -6481,13 +6498,22 @@ impl MonitorStorage for StorageSqlx {
                         evidenced = Some((descendant.txid.clone(), evidence));
                         break;
                     }
+                    // Raised on a broadcaster's own word, which is no chain
+                    // evidence: the raise is on its request's history.
+                    if descendant.is_retirable() {
+                        if let Some(source) = self.raised_on_word_of(&descendant.txid).await? {
+                            evidenced =
+                                Some((descendant.txid.clone(), format!("raised: {source} has it")));
+                            break;
+                        }
+                    }
                 }
                 if let Some((descendant, evidence)) = evidenced {
                     tracing::debug!(
                         txid = %txid,
                         descendant = %descendant,
                         evidence = %evidence,
-                        "review_status: a descendant of a failed root has chain evidence; descendants left"
+                        "review_status: a descendant of a failed root has chain evidence or was raised; descendants left"
                     );
                     continue;
                 }
@@ -7615,6 +7641,20 @@ impl StorageSqlx {
         None
     }
 
+    /// The source on whose word the unfail task raised `txid`
+    /// (`with_raise`), if it did. It says nothing of a transaction that
+    /// ended again since: the caller asks of a live one.
+    async fn raised_on_word_of(&self, txid: &str) -> Result<Option<String>> {
+        let history: Option<String> =
+            sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+                .bind(txid)
+                .fetch_optional(self.pool())
+                .await?;
+        Ok(history
+            .and_then(|h| serde_json::from_str::<serde_json::Value>(&h).ok())
+            .and_then(|h| h["raised"]["source"].as_str().map(str::to_string)))
+    }
+
     /// Restore a false-failed transaction whose chain evidence says it is
     /// known/mined: req → 'unmined' (attempts 0, so
     /// `synchronize_transaction_statuses` re-polls it and completes it with
@@ -7624,9 +7664,11 @@ impl StorageSqlx {
     /// Shared by the Phase A canary and Phase B explicit-'unfail' requests.
     ///
     /// The word of the source that showed it is recorded first, `seen` under
-    /// `source`: the status review leaves a transaction that reads so, so
-    /// the one raised here is not ended again for a failed ancestor. Written
-    /// first, a fault after it leaves the row failed and asked again.
+    /// `source`, and the raise goes on the request's history with its word
+    /// (`raised`, read by `raised_on_word_of`): the status review leaves a
+    /// transaction the chain index has seen and one that was raised, so the
+    /// one raised here is not ended again for a failed ancestor. A fault
+    /// before the row is written leaves it failed.
     async fn recover_false_failed_req(
         &self,
         req_id: i64,
@@ -7644,9 +7686,15 @@ impl StorageSqlx {
         )
         .await?;
 
+        let history: String =
+            sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE proven_tx_req_id = ?")
+                .bind(req_id)
+                .fetch_one(self.pool())
+                .await?;
         sqlx::query(
-            "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
+            "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, history = ?, updated_at = ? WHERE proven_tx_req_id = ?",
         )
+        .bind(with_raise(&history, source, now))
         .bind(now)
         .bind(req_id)
         .execute(&mut *self.writer_conn().await?)
