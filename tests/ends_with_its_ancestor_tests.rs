@@ -525,3 +525,54 @@ async fn what_is_built_on_a_beaten_payment_ends_whatever_a_broadcaster_said() {
     );
     assert_eq!(line.open_and_recorded().await, (0, 0));
 }
+
+// ---- a request that waits beside an ended transaction
+
+async fn history(store: &StorageSqlx, txid: &str) -> serde_json::Value {
+    let history: String = sqlx::query_scalar("SELECT history FROM proven_tx_reqs WHERE txid = ?")
+        .bind(txid)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    serde_json::from_str(&history).unwrap()
+}
+
+fn notes_of(history: &serde_json::Value, what: &str) -> usize {
+    let notes = history["notes"].as_array().cloned().unwrap_or_default();
+    notes.iter().filter(|note| note["what"] == what).count()
+}
+
+/// A `failed` row beside a request that waits to be sent, as a sync or an
+/// older store leaves it: one pass ends the request, says why, and tells its
+/// caller; the next pass has nothing to do.
+#[tokio::test]
+async fn a_request_that_waits_beside_an_ended_transaction_is_ended_by_the_pass() {
+    for waits in ["unsent", "sending"] {
+        let (store, w, _) = funded(1).await;
+        let p = pay(&w, 1000).await;
+        set_words(&store, &p, "failed", waits).await;
+        let services = Arc::new(absent(&p));
+        store.set_services(services.clone() as Arc<dyn WalletServices>);
+        pass(&store, 60).await;
+        let first = MonitorStorage::send_waiting_transactions(&store, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            request(&store, &p).await.as_deref(),
+            Some("invalid"),
+            "{waits}"
+        );
+        assert_eq!(word(&store, &p).await, "failed");
+        let told = first.unwrap().send_with_results.unwrap();
+        assert_eq!((told.len(), told[0].status.as_str()), (1, "failed"));
+        assert_eq!(
+            notes_of(&history(&store, &p).await, "endedWithItsTransaction"),
+            1
+        );
+        let again = MonitorStorage::send_waiting_transactions(&store, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(again.is_none(), "the next pass does not meet it");
+        assert_eq!(services.call_count("post_beef"), 0);
+    }
+}

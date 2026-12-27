@@ -24,7 +24,8 @@
 //! - an abort ends the request whatever word it read, and the monitor's pass
 //!   that ages out old actions leaves one that waits to be sent (#975);
 //! - a request that reads `doubleSpend` keeps the word when its transaction or
-//!   one it is built on ends (#944);
+//!   one it is built on ends, and the send-waiting pass ends a request that
+//!   waits beside a transaction already `failed` (#944);
 //! - a host's word for a txid the store holds no transaction of is refused;
 //! - a signed transaction's inputs are its action's (`one_user/inputs.rs`).
 //! - an abort of a transaction written as leaving for a broadcaster, with no
@@ -1275,7 +1276,8 @@ const KEEPS_THE_WORD: &str = "a request that reads doubleSpend keeps it when an 
 const NAMED: [(&str, &str); 12] = [
     (
         ": sent",
-        "a post whose bundle carries whole a payment that has ended is refused its start",
+        "a post whose bundle carries whole a payment that has ended is refused its start; \
+         a request that waits beside a transaction that has ended is ended",
     ),
     (
         "signed with its action's coins",

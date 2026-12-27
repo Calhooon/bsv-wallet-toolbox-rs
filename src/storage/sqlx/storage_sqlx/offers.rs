@@ -216,6 +216,15 @@ pub(super) enum WaitingAct {
     EndHold(TableProvenTxReq),
 }
 
+impl WaitingAct {
+    /// The payment it is about.
+    pub(super) fn txid(&self) -> &str {
+        match self {
+            Self::Offer(req) | Self::EndHold(req) => &req.txid,
+        }
+    }
+}
+
 /// The broadcasters' own back-off.
 impl StorageSqlx {
     /// How many tries in a row no broadcaster answered, and the last of them.
