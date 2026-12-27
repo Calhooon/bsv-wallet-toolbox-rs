@@ -1,0 +1,32 @@
+# The policy of the secrets scan (the `checks` job; gitleaks 8.30.1):
+#
+#   gitleaks git --redact --no-banner --exit-code 1 -v --log-opts=HEAD .
+#
+# It reads the whole history of the commit under test, on every event, a
+# docs-only change included. The default rules apply everywhere. Each allowlist
+# below names recorded test material that looks like a key and is not one: a
+# real secret never belongs under these paths, and a reviewer reads a new file
+# there as a vector. A finding judged not a secret anywhere else is named by its
+# fingerprint in `.gitleaksignore`, under a line that says what it is.
+title = "bsv-wallet-toolbox-rs"
+
+[extend]
+useDefault = true
+
+# tests/fixtures/: the golden fixtures, rows and bundles recorded from this
+# crate's own writers with the fixed test keys of test_vectors/keys/.
+[[allowlists]]
+description = "golden fixtures recorded with fixed test keys"
+paths = ['''^tests/fixtures/''']
+
+# test_vectors/: the shared vectors; keys/ holds the fixed test keys by name
+# (the test users, the BRC-29 and UMP token vectors). None holds value.
+[[allowlists]]
+description = "the shared vectors and their fixed test keys"
+paths = ['''^test_vectors/''']
+
+# conformance/upstream/: the scripts that record a vector from the reference,
+# with the same fixed test keys.
+[[allowlists]]
+description = "the recorders of the reference's vectors, with the fixed test keys"
+paths = ['''^conformance/upstream/''']

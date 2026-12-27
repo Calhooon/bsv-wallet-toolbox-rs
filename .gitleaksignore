@@ -1,0 +1,16 @@
+# Findings of the history judged not secrets, by fingerprint (commit:file:rule:line).
+# A line here is added only with what the finding is, above it.
+
+# Prose about the key file's KDF (the words "token", "salt", "password_rounds"), no literal.
+66d291b24ea640db60f5c067f5fd3d85f452b40b:src/managers/cwi_style_wallet_manager.rs:generic-api-key:232
+f810f19847ea4ada4a8ba9d7443ec8d6c35b2ece:docs/design/ump-token-format.md:generic-api-key:237
+
+# The default certifiers' identity keys: public keys, in the settings' defaults and in a design page since removed.
+8748b002eebb834162e2e147922f31f614d6b536:docs/design/discovery-trust-settings.md:generic-api-key:118
+8748b002eebb834162e2e147922f31f614d6b536:docs/design/discovery-trust-settings.md:generic-api-key:126
+8d72fbf9c8e489d2174737222e92e0f3ddabce65:src/managers/settings_manager.rs:generic-api-key:77
+8d72fbf9c8e489d2174737222e92e0f3ddabce65:src/managers/settings_manager.rs:generic-api-key:88
+
+# A made-up identity key (02abcdef12...) and nonce in the remote store client's own unit tests.
+f0a260999dc9a997d10cce0fa0d5a7596f953179:src/storage/client/storage_client.rs:generic-api-key:2283
+eead9b78b4064752726d06c028a859bfe182e79d:src/storage/client/storage_client.rs:generic-api-key:1852

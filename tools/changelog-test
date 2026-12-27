@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""The cases of tools/changelog, each over a tree made for it.
+
+    python3 -B tools/changelog-test
+"""
+
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = pathlib.Path(__file__).resolve().parent / "changelog"
+
+LOG = """# Changelog
+
+## [Unreleased]
+
+## [0.1.0] - 2026-01-01
+
+### Fixed
+
+- An older line.
+"""
+
+
+def run(tree, *args):
+    # The tree is passed whole, so its folder lives until the call has returned.
+    r = subprocess.run([sys.executable, "-B", str(TOOL), "--root", str(tree.root), *args], capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+class Tree:
+    def __init__(self, log=LOG, readme=True):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.dir.name)
+        (self.root / "CHANGELOG.md").write_text(log, encoding="utf-8")
+        (self.root / "changelog.d").mkdir()
+        if readme:
+            (self.root / "changelog.d" / "README.md").write_text("# The folder's page\n", encoding="utf-8")
+
+    def __del__(self):
+        self.dir.cleanup()
+
+    def put(self, name, text):
+        (self.root / "changelog.d" / name).write_text(text, encoding="utf-8")
+        return self
+
+    def log(self):
+        return (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    def names(self):
+        return sorted(p.name for p in (self.root / "changelog.d").iterdir())
+
+
+ONE = "### Fixed\n\n- A fix.\n  - With a line under it.\n"
+
+
+class Check(unittest.TestCase):
+    def refused(self, tree, text, *args):
+        code, out = run(tree, "check", *args)
+        self.assertEqual(code, 1, out)
+        self.assertIn(text, out)
+
+    def test_an_empty_folder_and_an_empty_section_pass(self):
+        self.assertEqual(run(Tree(), "check"), (0, "changelog=ok\n"))
+
+    def test_a_fragment_in_form_passes(self):
+        self.assertEqual(run(Tree().put("20261227T180000Z-a-fix.md", ONE), "check")[0], 0)
+
+    def test_a_name_out_of_form_is_refused(self):
+        for name in ("a-fix.md", "20261227-a-fix.md", "20261227T180000Z-A-Fix.md", "20261227T180000Z-a_fix.md", "20261227T180000Z-.md", "20261227T180000Z-a-fix.txt"):
+            self.refused(Tree().put(name, ONE), "not named <YYYYMMDDTHHMMSSZ>-<slug>.md")
+
+    def test_a_stamp_that_is_no_date_is_refused(self):
+        for name in ("20261327T180000Z-a-fix.md", "20261227T250000Z-a-fix.md", "20260230T000000Z-a-fix.md"):
+            self.refused(Tree().put(name, ONE), "not named")
+
+    def test_a_first_line_that_is_no_section_is_refused(self):
+        for text in ("- A fix.\n", "## Fixed\n\n- A fix.\n", "### \n\n- A fix.\n", "\n### Fixed\n\n- A fix.\n"):
+            self.refused(Tree().put("20261227T180000Z-a-fix.md", text), "first line is not a `### ` section heading")
+
+    def test_a_second_heading_is_refused(self):
+        for more in ("### Hosts\n\n- A second.\n", "## [1.0.0]\n", "# A title\n"):
+            self.refused(Tree().put("20261227T180000Z-a-fix.md", ONE + "\n" + more), "a second heading")
+
+    def test_a_heading_with_nothing_under_it_is_refused(self):
+        for text in ("### Fixed\n", "### Fixed\n\n", "### Fixed\n\n   \n", "### Fixed\n- No blank line before it.\n"):
+            self.refused(Tree().put("20261227T180000Z-a-fix.md", text), "no entry under its heading")
+
+    def test_an_ending_that_is_not_one_newline_is_refused(self):
+        for text in (ONE.rstrip("\n"), ONE + "\n"):
+            self.refused(Tree().put("20261227T180000Z-a-fix.md", text), "exactly one newline")
+
+    def test_text_in_the_unreleased_section_is_refused(self):
+        self.refused(Tree(LOG.replace("## [Unreleased]\n", "## [Unreleased]\n\n### Fixed\n\n- Written by hand.\n")), "`[Unreleased]` holds text")
+
+    def test_a_changelog_without_its_one_unreleased_heading_is_refused(self):
+        self.refused(Tree(LOG.replace("## [Unreleased]\n\n", "")), "has 0 lines that read")
+        self.refused(Tree(LOG + "\n## [Unreleased]\n"), "has 2 lines that read")
+
+    def test_a_folder_without_its_page_is_refused(self):
+        self.refused(Tree(readme=False), "changelog.d/README.md is missing")
+
+    def test_every_fault_is_named_not_the_first_alone(self):
+        tree = Tree().put("a-fix.md", ONE).put("20261227T180000Z-b.md", "- No heading.\n")
+        code, out = run(tree, "check")
+        self.assertEqual((code, out.count("::error::")), (1, 2), out)
+
+    def test_a_release_with_an_entry_left_is_refused(self):
+        tree = Tree().put("20261227T180000Z-a-fix.md", ONE)
+        self.assertEqual(run(tree, "check")[0], 0)
+        self.refused(tree, "20261227T180000Z-a-fix.md: not folded", "--released")
+        self.refused(Tree().put("carried.md", "### Fixed\n\n- Carried.\n"), "carried.md: not folded", "--released")
+        self.assertEqual(run(Tree(), "check", "--released")[0], 0)
+
+
+class Assemble(unittest.TestCase):
+    def test_sections_in_their_order_and_the_newest_entry_first(self):
+        tree = (Tree()
+                .put("20261227T180000Z-older-fix.md", "### Fixed\n\n- The older fix.\n")
+                .put("20261228T090000Z-newer-fix.md", "### Fixed\n\n- The newer fix.\n  - Its second line.\n")
+                .put("20261226T000000Z-hosts.md", "### Hosts\n\n- A word for hosts.\n")
+                .put("20261225T000000Z-change.md", "### Changed\n\n- A change.\n")
+                .put("20261229T000000Z-zebra.md", "### Upgrading\n\n- A step.\n")
+                .put("20261224T000000Z-break.md", "### Changed, breaking\n\n- A break.\n"))
+        code, out = run(tree, "assemble")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out, "### Changed, breaking\n\n- A break.\n\n### Changed\n\n- A change.\n\n### Fixed\n\n"
+                              "- The newer fix.\n  - Its second line.\n- The older fix.\n\n### Hosts\n\n- A word for hosts.\n\n"
+                              "### Upgrading\n\n- A step.\n")
+
+    def test_the_carried_text_is_last_and_whole(self):
+        carried = "### Changed\n\n- Carried one.\n\n### Hosts\n\n- Carried two.\n\n### Changed\n\n- Carried three.\n"
+        tree = Tree().put("carried.md", carried).put("20261227T180000Z-a-fix.md", ONE)
+        self.assertEqual(run(tree, "assemble")[1], ONE + "\n" + carried)
+
+    def test_a_folder_out_of_form_is_not_assembled(self):
+        code, out = run(Tree().put("a-fix.md", ONE), "assemble")
+        self.assertEqual(code, 1, out)
+        self.assertIn("not named", out)
+
+
+class Fold(unittest.TestCase):
+    def test_the_fold_writes_the_section_and_empties_the_folder(self):
+        tree = Tree().put("20261227T180000Z-a-fix.md", ONE).put("carried.md", "### Hosts\n\n- Carried.\n")
+        self.assertEqual(run(tree, "fold", "0.2.0", "2026-12-28"), (0, "folded into ## [0.2.0] - 2026-12-28\n"))
+        self.assertEqual(tree.log(), "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-12-28\n\n" + ONE + "\n### Hosts\n\n- Carried.\n\n"
+                                     "## [0.1.0] - 2026-01-01\n\n### Fixed\n\n- An older line.\n")
+        self.assertEqual(tree.names(), ["README.md"])
+        self.assertEqual(run(tree, "check", "--released")[0], 0)
+
+    def test_a_prerelease_version_folds(self):
+        for version in ("0.2.0-beta.11", "0.2.0-beta.11.1"):
+            tree = Tree().put("20261227T180000Z-a-fix.md", ONE)
+            self.assertEqual(run(tree, "fold", version, "2026-12-28")[0], 0)
+            self.assertIn(f"## [{version}] - 2026-12-28\n", tree.log())
+
+    def refused(self, tree, text, version="0.2.0", date="2026-12-28"):
+        before = tree.log(), tree.names()
+        code, out = run(tree, "fold", version, date)
+        self.assertEqual(code, 1, out)
+        self.assertIn(text, out)
+        self.assertEqual((tree.log(), tree.names()), before, "a refused fold wrote something")
+
+    def test_a_refused_fold_writes_nothing(self):
+        full = lambda: Tree().put("20261227T180000Z-a-fix.md", ONE)
+        self.refused(full(), "already has a section for 0.1.0", version="0.1.0")
+        self.refused(full(), "is not a version", version="v0.2.0")
+        self.refused(full(), "is not a version", version="0.2.0-rc.1")
+        self.refused(full(), "is not a date", date="2026-13-01")
+        self.refused(full(), "is not a date", date="28-12-2026")
+        self.refused(Tree(), "nothing to fold")
+        self.refused(full().put("b.md", ONE), "not named")
+        self.refused(Tree(LOG.replace("## [Unreleased]\n", "## [Unreleased]\n\n- By hand.\n")).put("20261227T180000Z-a-fix.md", ONE), "holds text")
+
+    def test_a_version_that_only_starts_like_another_is_its_own(self):
+        tree = Tree(LOG.replace("## [0.1.0] - 2026-01-01", "## [0.1.10] - 2026-01-01")).put("20261227T180000Z-a-fix.md", ONE)
+        self.assertEqual(run(tree, "fold", "0.1.1", "2026-12-28")[0], 0)
+
+
+class Calls(unittest.TestCase):
+    def test_name_prints_a_path_the_check_takes(self):
+        tree = Tree()
+        code, out = run(tree, "name", "a-new-entry")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"^changelog\.d/\d{8}T\d{6}Z-a-new-entry\.md\n$")
+        tree.put(out.strip().split("/")[1], ONE)
+        self.assertEqual(run(tree, "check")[0], 0)
+        self.assertEqual(run(tree, "name", "Not A Slug")[0], 1)
+
+    def test_a_wrong_call_is_exit_2(self):
+        for args in ([], ["fold"], ["fold", "0.2.0"], ["check", "--other"], ["name"], ["assemble", "more"]):
+            self.assertEqual(run(Tree(), *args)[0], 2, args)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

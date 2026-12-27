@@ -10,15 +10,19 @@ A lane is one issue, worked in its own worktree on a branch from `origin/beta`; 
 
    ```bash
    cargo fmt --all -- --check
+   python3 -B tools/changelog check
    cargo clippy --all-targets --features sqlite,remote -- -D warnings
    cargo clippy --all-targets --no-default-features --features remote -- -D warnings
+   cargo clippy --all-targets --no-default-features --features sqlite -- -D warnings
+   cargo clippy --all-targets --all-features -- -D warnings
+   RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --features sqlite,remote
    cargo test --lib --features sqlite,remote
    cargo test --test '*' --features sqlite,remote,bench-support   # the vectors and the fixtures among them
    cargo test --lib --tests --no-default-features --features remote
    ```
 
 6. **Never push, never a pull request, never a tag, never `git stash`.** Commit on your lane branch; the captain lands. A public API shape, the schema, a pin, a version: the owner's word; stop and say so, do the rest.
-7. **Public text.** No hostname of a deployment, no token shape, no account id. Where this crate differs from the reference, say what this crate does and that it differs, with the reference's file; never what another implementation does. A `CHANGELOG.md` line under `## [Unreleased]` when behaviour or the public surface changes.
+7. **Public text.** No hostname of a deployment, no token shape, no account id. Where this crate differs from the reference, say what this crate does and that it differs, with the reference's file; never what another implementation does. When behaviour or the public surface changes: one new file under `changelog.d/` (`tools/changelog name <slug>` prints its path, `changelog.d/README.md` its form), never an edit of `CHANGELOG.md`.
 8. **The report** opens with `REPORT: STATUS done|blocked|walled`, then your commits, what you ran, what you did not run and why, and what the captain must do at landing.
 9. **Bounds.** The brief's limit is the limit; past it, `STATUS blocked` with what remains and what is committed.
 10. **Test isolation.** Every `cargo test` runs as `env HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 cargo test ...`, so nothing reaches a provider while the loopback mock servers stay reachable (without the two `NO_PROXY` variables every test against a local mock fails). Never set the proxy variables for `git` or `gh`. Run `cargo fetch` once without them: the prefix also proxies cargo's index fetch. A `cargo test` that prints no `Compiling` line for a tree you just changed ran another worktree's binary and is not a run.

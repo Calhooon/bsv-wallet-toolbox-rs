@@ -301,6 +301,41 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo clippy --all-targets --no-default-features --features remote -- -D warnings
 
+      # The slice two consumers build (#1048), and every feature at once: the
+      # tests gated on `bench-support` and the builds behind `mysql` and the
+      # two off-by-default features are linted by this run alone.
+      - name: Clippy (sqlite only)
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: cargo clippy --all-targets --no-default-features --features sqlite -- -D warnings
+
+      - name: Clippy (every feature)
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      # The committed dependency rules (deny.toml, #1034): a crate the rules ban,
+      # a licence they do not allow, a source that is not the registry. The
+      # advisory list is not read here: it changes by the day, and a pull
+      # request must not turn red for a notice about a crate it did not touch.
+      - name: Install cargo-deny
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Dependency rules, the bans, the licences and the sources
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: cargo deny --locked check bans licenses sources
+
+      # The documentation builds with no warning (#1034): a link that does not
+      # resolve, or one from a public page to a private item, is found here and
+      # not on docs.rs after a release. It reuses Clippy's check of the
+      # dependencies.
+      - name: Documentation, no warning
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo doc --no-deps --features sqlite,remote
+
   # The cross-SDK vectors, the golden fixtures and the mysql-alone build. The
   # vectors and the fixtures build the same `sqlite` test set, so they compile
   # it once.
@@ -312,6 +347,39 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
+
+      # The secrets scan (#1034): gitleaks over the whole history of the commit
+      # under test, the values redacted and the places printed, on every event,
+      # a docs-only change included (these two steps come before the docs-only
+      # exit and carry no condition). What it lets through and why is in
+      # .gitleaks.toml and .gitleaksignore. The scanner is its publisher's own
+      # release, held by its sha256.
+      - name: Install the secrets scanner
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks" gitleaks
+
+      # The checkout is two commits deep; the scan reads every commit behind
+      # this one, so the rest of this commit's history is fetched here.
+      - name: secrets, the whole history of this commit
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --quiet --no-tags --unshallow origin "$GITHUB_SHA"
+          fi
+          "$RUNNER_TEMP/gitleaks/gitleaks" git --redact --no-banner --exit-code 1 -v --log-opts="HEAD" .
+
+      # The changelog between releases (#1044): an entry is a file of its own
+      # under changelog.d/, in form, and CHANGELOG.md's [Unreleased] holds none.
+      # Before the docs-only exit: an entry is a document.
+      - name: changelog, the folder's form
+        run: python3 -B tools/changelog check
 
       # As the Test Suite's step: the docs-only short-circuit (#632).
       - name: Docs only
@@ -368,6 +436,65 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo check --no-default-features --features mysql
 
+      # The release's own decisions (the tag's line, the CHANGELOG's section, the
+      # registry's answer) run only on a tag; their cases run here, so a change
+      # that breaks one is seen on its pull request and not at a release.
+      - name: release scripts, their own cases
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: |
+          bash tools/release-tag-check-test.sh
+          bash tools/release-guards-test.sh
+          python3 -B tools/changelog-test
+
+      # The saved inputs of every fuzz target, each run once under the address
+      # sanitizer (#1034): on a release's tag before it publishes, and on a pull
+      # request that changes a target, the corpus, the script or this workflow.
+      # These steps stay last in the job: the nightly toolchain they install
+      # becomes the runner's default.
+      - name: Does this run replay the fuzz corpus
+        id: fuzz
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          replay=false
+          case "$EVENT" in
+            push)
+              case "$GITHUB_REF" in refs/tags/*) replay=true ;; esac ;;
+            pull_request)
+              # Read whole, then matched: a pipe that grep closes early would
+              # fail under pipefail and read as "no".
+              changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
+              if grep -q -E '^(fuzz/|tools/fuzz-replay$|\.github/workflows/ci\.yml$)' <<<"$changed"; then
+                replay=true
+              fi ;;
+          esac
+          echo "replay=$replay" >> "$GITHUB_OUTPUT"
+          echo "replay the fuzz corpus: $replay"
+
+      # A dated nightly: a replay must not turn red for a toolchain's change.
+      - name: Install the fuzzing toolchain
+        if: ${{ !cancelled() && steps.fuzz.outputs.replay == 'true' }}
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+        with:
+          toolchain: nightly-2026-12-15
+
+      - name: Install cargo-fuzz
+        if: ${{ !cancelled() && steps.fuzz.outputs.replay == 'true' }}
+        run: command -v cargo-fuzz || cargo install cargo-fuzz --locked --version 0.13.2
+
+      # RUSTFLAGS is emptied for this step alone: cargo-fuzz adds its own flags
+      # to it, and the workflow's -Dwarnings would hold the fuzz build to a
+      # nightly's new lints.
+      - name: fuzz corpus, every saved input once
+        if: ${{ !cancelled() && steps.fuzz.outputs.replay == 'true' }}
+        env:
+          RUSTFLAGS: ""
+          FUZZ_TOOLCHAIN: nightly-2026-12-15
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/fuzz-target" >> "$GITHUB_ENV"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/fuzz-target" tools/fuzz-replay
+
   # The public API against the last release tag before this commit. It is a
   # release's check: it runs on a tag (release.yml's call, before the publish)
   # and on a push to a line, where nothing waits on it. On a pull request and a
@@ -415,7 +542,7 @@ jobs:
         if: ${{ github.event_name == 'push' }}
         uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
         with:
-          tool: cargo-semver-checks
+          tool: cargo-semver-checks@0.51.0
 
       # The baseline is HEAD^'s last tag, never a tag on the commit itself, so the
       # line's whole distance from its last release is read, and the api-break
