@@ -1761,9 +1761,13 @@ where
                 },
             }),
         };
-        let at_door = self
-            .storage
-            .create_action_at_door(&auth, args.clone(), door);
+        // An action signed later is posted from what the wallet keeps of it,
+        // so every store is asked for its sources whole (#1025).
+        let asked = match is_sign_action {
+            true => crate::storage::draft_sources::asking_them_whole(args.clone()),
+            false => args.clone(),
+        };
+        let at_door = self.storage.create_action_at_door(&auth, asked, door);
         let at_door = in_flight.present(at_door).await;
         if at_door.is_err() {
             // No post follows a refusal of the door.

@@ -200,11 +200,7 @@ async fn signed_and_answered_as_asked(now: bool) {
                     for input in tx.inputs() {
                         let source = beef.find_txid(input.get_source_txid().unwrap());
                         let by_txid = source.map(|e| e.is_txid_only());
-                        // A deferred answer over a named coin carries what the
-                        // server's own BEEF does of it.
-                        if now || named != Named::Stored {
-                            assert_eq!(by_txid, Some(known == Known::Everything), "{case}");
-                        }
+                        assert_eq!(by_txid, Some(known == Known::Everything), "{case}");
                     }
                 }
             }

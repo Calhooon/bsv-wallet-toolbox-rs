@@ -279,34 +279,6 @@ fn posted_whole(made: &Made, over: Over, ask: Ask) {
     }
 }
 
-async fn every_post_over_a_server_is_whole(named: Named) {
-    for over in SERVERS {
-        for ask in asks(named) {
-            posted_whole(&made(over, ask).await, over, ask);
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_payment_over_a_server_is_posted_whole() {
-    every_post_over_a_server_is_whole(Named::Nothing).await;
-}
-
-#[tokio::test]
-async fn a_named_coin_over_a_server_is_posted_whole() {
-    every_post_over_a_server_is_whole(Named::Stored).await;
-}
-
-#[tokio::test]
-async fn a_named_coin_given_with_its_bytes_is_posted_whole() {
-    every_post_over_a_server_is_whole(Named::WithBytes).await;
-}
-
-#[tokio::test]
-async fn a_named_coin_unlocked_later_is_posted_whole() {
-    every_post_over_a_server_is_whole(Named::Later).await;
-}
-
 /// A coin whose source's request is gone from the server: nobody answers the
 /// source's ancestry. Unlocked in the call that signs, it has no bytes beside
 /// it either and is refused; deferred, it has them, and is signed and posted
@@ -361,18 +333,19 @@ fn differ(far: &Made, own: &Made) -> String {
     format!("{} and {}", of(far), of(own))
 }
 
-/// Over a server the caller is answered what this crate's own store answers,
-/// field for field and byte for byte, at every door and under every option.
-async fn every_answer_is_the_own_stores(named: Named) {
+/// Under every option and over every server the action is posted whole and
+/// the caller is answered what this crate's own store answers, field for
+/// field and byte for byte. That store's own deferred action is posted whole
+/// too, whatever its caller asked back.
+async fn whole_and_as_over_the_own_store(named: Named) {
     for ask in asks(named) {
-        // The own store's deferred door posts nothing under the option.
-        let deferred = !ask.now || named == Named::Later;
-        if ask.txid_only && deferred && !ask.no_send {
-            continue;
-        }
         let own = made(Over::Own, ask).await;
+        if !ask.now || named == Named::Later {
+            posted_whole(&own, Over::Own, ask);
+        }
         for over in SERVERS {
             let far = made(over, ask).await;
+            posted_whole(&far, over, ask);
             let same = far.answers == own.answers;
             assert!(same, "{over:?} {ask:?}: {}", differ(&far, &own));
         }
@@ -380,21 +353,21 @@ async fn every_answer_is_the_own_stores(named: Named) {
 }
 
 #[tokio::test]
-async fn a_payment_is_answered_as_over_the_own_store() {
-    every_answer_is_the_own_stores(Named::Nothing).await;
+async fn a_payment_is_posted_whole_and_answered_as_over_the_own_store() {
+    whole_and_as_over_the_own_store(Named::Nothing).await;
 }
 
 #[tokio::test]
-async fn a_named_coin_is_answered_as_over_the_own_store() {
-    every_answer_is_the_own_stores(Named::Stored).await;
+async fn a_named_coin_is_posted_whole_and_answered_as_over_the_own_store() {
+    whole_and_as_over_the_own_store(Named::Stored).await;
 }
 
 #[tokio::test]
-async fn a_named_coin_with_its_bytes_is_answered_as_over_the_own_store() {
-    every_answer_is_the_own_stores(Named::WithBytes).await;
+async fn a_named_coin_with_its_bytes_is_posted_whole_and_answered_as_over_the_own_store() {
+    whole_and_as_over_the_own_store(Named::WithBytes).await;
 }
 
 #[tokio::test]
-async fn a_named_coin_unlocked_later_is_answered_as_over_the_own_store() {
-    every_answer_is_the_own_stores(Named::Later).await;
+async fn a_named_coin_unlocked_later_is_posted_whole_and_answered_as_over_the_own_store() {
+    whole_and_as_over_the_own_store(Named::Later).await;
 }

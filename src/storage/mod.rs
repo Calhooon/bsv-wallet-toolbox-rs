@@ -22,7 +22,7 @@
 //! - `StorageClient` - Remote storage via JSON-RPC to storage.babbage.systems
 //! - `WalletStorageManager` - Orchestrates multiple providers with active/backup
 
-mod draft_sources;
+pub(crate) mod draft_sources;
 pub mod entities;
 pub mod fees;
 mod host_post;
