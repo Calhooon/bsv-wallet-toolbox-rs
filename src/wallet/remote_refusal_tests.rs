@@ -68,6 +68,8 @@ pub(super) struct Server {
     ahead: Mutex<Option<(&'static str, &'static str)>>,
     /// What is changed of each draft `createAction` answers.
     drafted: Mutex<Option<ChangeDraft>>,
+    /// What is changed of each answer to `processAction` that is no error.
+    processed: Mutex<Option<ChangeDraft>>,
     /// `abortAction` answers a fault and the store is not asked.
     aborts_fail: Mutex<bool>,
     calls: Mutex<Vec<String>>,
@@ -158,7 +160,12 @@ impl Server {
             "processAction" => {
                 let args: StorageProcessActionArgs = read(&params[1]);
                 self.signed.lock().unwrap().extend(args.raw_tx.clone());
-                answered(store.process_action(&auth(), args).await, form)
+                let mut answer = answered(store.process_action(&auth(), args).await, form);
+                let change = self.processed.lock().unwrap();
+                if let (Some(change), Some(result)) = (change.as_ref(), answer.get_mut("result")) {
+                    change(result);
+                }
+                answer
             }
             "abortAction" if *self.aborts_fail.lock().unwrap() => {
                 json!({"error": {"code": -32603, "message": "no abort today"}})
@@ -341,6 +348,7 @@ pub(super) async fn served(
         meets: Mutex::new(Meets::Store(Form::Reference)),
         ahead: Mutex::default(),
         drafted: Mutex::default(),
+        processed: Mutex::default(),
         aborts_fail: Mutex::default(),
         calls: Mutex::default(),
         signed: Mutex::default(),
@@ -384,15 +392,18 @@ pub(super) struct Held {
 
 impl Remote {
     pub(super) async fn new() -> Self {
+        Self::with_services(MockWalletServices::new()).await
+    }
+
+    /// The wallet over the client posts by `services`.
+    pub(super) async fn with_services(services: MockWalletServices) -> Self {
         let scene = named_input_scene().await;
         for tag in 1..=3 {
             fund_tagged(&scene.wallet, &own_lock(&scene.wallet), tag).await;
         }
         let root = scene.wallet.proto_wallet.key_deriver().root_key().clone();
         let (server, client) = served(scene.wallet.storage().clone(), root.clone()).await;
-        let wallet = Wallet::new(Some(root), client, MockWalletServices::new())
-            .await
-            .unwrap();
+        let wallet = Wallet::new(Some(root), client, services).await.unwrap();
         assert_eq!(wallet.identity_key(), scene.wallet.identity_key());
         Self {
             scene,
@@ -404,6 +415,11 @@ impl Remote {
     /// Each draft the server answers from here on is changed by `change`.
     pub(super) fn drafts(&self, change: impl Fn(&mut Value) + Send + Sync + 'static) {
         *self.server.drafted.lock().unwrap() = Some(Box::new(change));
+    }
+
+    /// Each answer to `processAction` is changed by `change`.
+    pub(super) fn processed(&self, change: impl Fn(&mut Value) + Send + Sync + 'static) {
+        *self.server.processed.lock().unwrap() = Some(Box::new(change));
     }
 
     pub(super) fn aborts_fail(&self) {

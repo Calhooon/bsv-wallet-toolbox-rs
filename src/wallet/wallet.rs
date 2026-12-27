@@ -76,6 +76,10 @@ mod own_word_tests;
 mod remote_refusal_tests;
 
 #[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "remote_send_results_tests.rs"]
+mod remote_send_results_tests;
+
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
 #[path = "remote_draft_tests.rs"]
 mod remote_draft_tests;
 
@@ -3455,26 +3459,35 @@ pub(super) fn compute_txid(raw_tx: &[u8]) -> String {
     hex::encode(reversed)
 }
 
-/// Reflect an immediate broadcast's classified outcome in the `sendWithResults`
-/// entry for `txid`.
-///
-/// `process_action` records the entry BEFORE the broadcast, as `sending`. Once
-/// the broadcaster has ACCEPTED the transaction the entry is `unproven` — the
-/// ts wallet-toolbox contract (`attemptToPostReqsToNetwork` sets `'unproven'`
-/// on success), and the signal a serving wallet (bsv-wallet-cli `/createAction`)
-/// uses to answer at once instead of re-verifying presence inline. A transient
-/// outcome (service error, orphan mempool: the tx may or may not be out) leaves
-/// it `sending`; permanent failures never reach a result at all — they return
-/// an error.
+/// The `sendWithResults` entry of `txid` after the wallet's own post of it
+/// (#1015): `unproven` where a broadcaster took it (the reference's
+/// `attemptToPostReqsToNetwork` sets that on a success, and a host reads it as
+/// "it is out"), and `sending` after any other outcome, which leaves the
+/// transaction to be sent again. What the store wrote was written ahead of the
+/// post and says nothing of it: a remote store may answer `unproven`, or no
+/// entry at all, and the wallet's own word is written over it or added.
 fn mark_send_with_result_after_broadcast(
     results: &mut Option<Vec<crate::storage::SendWithResult>>,
     txid: &str,
     outcome: &BroadcastOutcome,
 ) {
-    if let (Some(results), BroadcastOutcome::Success) = (results.as_mut(), outcome) {
-        for r in results.iter_mut().filter(|r| r.txid == txid) {
-            r.status = "unproven".to_string();
+    let status = match outcome {
+        BroadcastOutcome::Success => "unproven",
+        _ => "sending",
+    };
+    let results = results.get_or_insert_default();
+    let mut written = false;
+    for entry in results.iter_mut() {
+        if entry.txid.eq_ignore_ascii_case(txid) {
+            entry.status = status.to_string();
+            written = true;
         }
+    }
+    if !written {
+        results.push(crate::storage::SendWithResult {
+            txid: txid.to_string(),
+            status: status.to_string(),
+        });
     }
 }
 

@@ -930,7 +930,7 @@ When broadcasting (not no_send, not delayed):
 4. Broadcast via `services.post_beef()`
 5. Check results: at least one provider must return "success"
 6. Call `storage.update_transaction_status_after_post()` with the per-instance words, or the post's fault, to write the `processActionPost` note and update the status (#330; the same note the door's post writes)
-7. On broadcast failure: return error with "Transaction marked as failed and inputs restored"
+7. Write what the post did into `sendWithResults` (`record_post`, #1015): each posted txid's entry is `unproven` after a take and `sending` after any other outcome, over whatever the store answered ahead of the post, and added where the store gave none. A post nobody took is no error of the call's: the send-waiting task sends it again. Witness `remote_send_results_tests.rs`, over a remote store's every answer
 
 ### Change Output Locking Scripts
 
