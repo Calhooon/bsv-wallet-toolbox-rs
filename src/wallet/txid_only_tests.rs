@@ -11,7 +11,10 @@ use crate::{Result, StorageSqlx};
 use async_trait::async_trait;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::transaction::{Beef, ChainTracker, Transaction};
-use bsv_rs::wallet::{CreateActionArgs, CreateActionResult, SendWithResultStatus, WalletInterface};
+use bsv_rs::wallet::{
+    CreateActionArgs, CreateActionResult, SendWithResultStatus, SignActionArgs, SignActionOptions,
+    WalletInterface,
+};
 use std::sync::Mutex;
 
 struct Post {
@@ -344,4 +347,46 @@ async fn immediate_broadcast_writes_no_beef_dump() {
         let _ = std::fs::remove_file(&path);
     }
     assert!(written.is_none(), "the broadcast wrote {}", path.display());
+}
+
+/// `returnTXIDOnly` said at `signAction` trims its answer to the transaction
+/// alone, as the option said at the deferred create does, and is what counts
+/// where the two differ. The post is whole under each.
+#[tokio::test]
+async fn sign_action_reads_its_own_return_txid_only() {
+    for (at_create, at_sign, alone) in [
+        (None, None, false),
+        (None, Some(true), true),
+        (Some(true), None, true),
+        (Some(true), Some(false), false),
+        (Some(false), Some(true), true),
+    ] {
+        let case = format!("create {at_create:?}, sign {at_sign:?}");
+        let (wallet, parent) = funded_wallet().await;
+        let mut args = txid_only_payment(&parent);
+        let options = args.options.as_mut().unwrap();
+        options.known_txids = None;
+        options.return_txid_only = at_create;
+        options.sign_and_process = Some(false);
+        let made = created(wallet.create_action(args, None).await);
+        let reference = made.signable_transaction.unwrap().reference;
+        let args = SignActionArgs {
+            reference: bsv_rs::primitives::to_base64(&reference),
+            spends: Default::default(),
+            options: Some(SignActionOptions {
+                accept_delayed_broadcast: None,
+                return_txid_only: at_sign,
+                no_send: None,
+                send_with: None,
+            }),
+        };
+        let signed = wallet.sign_action(args, None).await.unwrap();
+        let answer = Beef::from_binary(&signed.tx.unwrap()).unwrap();
+        assert_eq!(answer.txs().len() == 1, alone, "{case}");
+        assert!(answer.find_txid(signed.txid.unwrap()).is_some(), "{case}");
+        let posts = wallet.services().posts.lock().unwrap();
+        assert_eq!(posts.len(), 1, "{case}");
+        let posted = Beef::from_binary(&posts[0].beef).unwrap();
+        assert!(posted.find_txid(crate::tid(&parent)).is_some(), "{case}");
+    }
 }

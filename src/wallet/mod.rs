@@ -103,7 +103,7 @@ mod signer;
 #[allow(clippy::module_inception)]
 mod wallet;
 
-pub use draft::DraftRefusal;
+pub use draft::{DraftRefusal, OutputMark};
 pub use label::{normalize_label, trim_ecmascript};
 pub use lookup::{
     dedup_certificates, HttpLookupResolver, OverlayCertificate, OverlayLookupResolver,
