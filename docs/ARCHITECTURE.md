@@ -106,8 +106,18 @@ nothing" by every broadcaster it reached.
 
 A host reads the state with `WalletStorageReader::post_record`: `in_flight`, a
 post is out in this process now and its words will come; `unanswered` without
-it, only the next post settles the payment; `answers`, each broadcaster's word
-and whether it keeps nothing.
+it, only the next post settles the payment; `answers`, each broadcaster's word,
+whether it keeps nothing and when it was recorded (`recorded_at`);
+`unreported`, a post has started and none alone has reported since, so the
+words may be those of an earlier post; `last_started_at`, when that post
+started. No rule reads a time.
+
+A host that posts by the chain services alone makes that post one the store
+knows (#1020): `WalletStorageProvider::host_post(&beef, &[txid])` before it,
+which writes the start and is refused where a payment has ended, and
+`HostPost::report(&words)` after it. The post is about the payments the store
+held at its start, named or carried whole, and its report writes about no
+other; an error of the report leaves each of them held.
 
 The pre-check and the step can disagree: a coin taken, or a root unread,
 between them rolls the step back and the pre-check runs once more; the second

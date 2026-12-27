@@ -393,6 +393,8 @@ fn timestamp(key: &str) -> bool {
             | "tried_at"
             | "checked_at"
             | "when"
+            | "started_at"
+            | "recorded_at"
             | "timestamp"
             | "last_checked_at"
             | "next_check_at"

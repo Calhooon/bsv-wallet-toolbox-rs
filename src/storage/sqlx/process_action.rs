@@ -1071,17 +1071,40 @@ pub(crate) async fn record_stored_post_words(
     words: &[PostBeefResult],
     fault: Option<&str>,
 ) -> Result<()> {
-    let noted = noted_words(words)?;
     let mut tx = storage.write_tx().await?;
     for txid in txids {
-        let (history, req_status, attempts): (String, String, i64) =
-            sqlx::query_as("SELECT history, status, attempts FROM proven_tx_reqs WHERE txid = ?")
-                .bind(txid)
-                .fetch_one(&mut *tx)
-                .await?;
+        let lower = txid.to_ascii_lowercase();
+        let solo = storage.posts_in_flight.alone(own, &lower);
+        note_post_on(storage, &mut tx, solo, &lower, words, fault).await?;
+        storage
+            .report_carried_on(&mut tx, own, &lower, words)
+            .await?;
+    }
+    super::storage_sqlx::commit(tx).await
+}
+
+/// [`record_stored_post_words`] on the request of `txid` (lower case) in the
+/// caller's write; `solo`: the words are those of a solo post of it. Nothing
+/// where it has no request (a transaction taken in with its proof).
+pub(super) async fn note_post_on(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    solo: bool,
+    txid: &str,
+    words: &[PostBeefResult],
+    fault: Option<&str>,
+) -> Result<()> {
+    let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+        "SELECT proven_tx_req_id, history, status, attempts FROM proven_tx_reqs \
+         WHERE txid IN (?1, upper(?1))",
+    )
+    .bind(txid)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, history, req_status, attempts) in rows {
         let mut history = super::storage_sqlx::history_object(&history);
         let mut note = serde_json::json!({"what": "processActionPost", "when": Utc::now().to_rfc3339(),
-            "reqStatus": req_status, "attempts": attempts, "words": noted});
+            "reqStatus": req_status, "attempts": attempts, "words": noted_words(words)?});
         for (count, value) in post_note_counts(words, txid) {
             note[count] = value.into();
         }
@@ -1095,19 +1118,11 @@ pub(crate) async fn record_stored_post_words(
             history.insert("notes".to_string(), serde_json::json!([note]));
         }
         // What each broadcaster answered of it, for the abort's guard.
-        let lower = txid.to_ascii_lowercase();
-        storage.report_in(own, &mut history, &lower, words);
-        sqlx::query("UPDATE proven_tx_reqs SET history = ?, updated_at = ? WHERE txid = ?")
-            .bind(serde_json::Value::Object(history).to_string())
-            .bind(Utc::now())
-            .bind(txid)
-            .execute(&mut *tx)
-            .await?;
-        storage
-            .report_carried_on(&mut tx, own, &lower, words)
-            .await?;
+        storage.report_in(solo, &mut history, txid, words);
+        let history = serde_json::Value::Object(history).to_string();
+        super::post_record::write_history_on(conn, id, history).await?;
     }
-    super::storage_sqlx::commit(tx).await
+    Ok(())
 }
 
 /// The refusal of a signed transaction that serializes to exactly 64 bytes.

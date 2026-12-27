@@ -8,7 +8,7 @@ use bsv_rs::transaction::{Beef, MerklePath};
 
 use super::provider_entry_tests::spending;
 use super::providers::arcade::Arcade;
-use super::{Arc, Bitails, Chain, WhatsOnChain};
+use super::{Arc, Bitails, Chain, Holding, WhatsOnChain};
 
 /// A proven parent and an unproven T spending it: the BEEF, T's txid and
 /// T's bytes.
@@ -88,13 +88,29 @@ async fn whatsonchain_already_known_is_a_take() {
 }
 
 /// Bitails answers per transaction with an error code, a JSON number or a
-/// string: -27 (already in the mempool) is a take; -25 with a conflict
-/// word stays a double spend.
+/// string: -27 (already in the mempool) is a take, and so is the node's word
+/// that it has the transaction under any code it relays (`-26`, `-25`); a
+/// conflict stays a double spend and a script failure a fault.
 #[tokio::test]
 async fn bitails_already_in_mempool_is_a_take() {
     let (_, txid, raw) = one();
     // (the body, take, double spend)
     let cells = [
+        (
+            r#"[{"error":{"code":-26,"message":"257: txn-already-known"}}]"#,
+            true,
+            false,
+        ),
+        (
+            r#"[{"error":{"code":"-26","message":"txn-already-known"}}]"#,
+            true,
+            false,
+        ),
+        (
+            r#"[{"error":{"code":-25,"message":"Transaction already in the mempool"}}]"#,
+            true,
+            false,
+        ),
         (
             r#"[{"error":{"code":-27,"message":"already-in-mempool"}}]"#,
             true,
@@ -126,7 +142,63 @@ async fn bitails_already_in_mempool_is_a_take() {
         assert_eq!(entry.is_success(), take, "{body}: {entry:?}");
         assert_eq!(entry.double_spend, double_spend, "{body}: {entry:?}");
         assert!(!entry.service_error, "{body}: {entry:?}");
+        assert!(!entry.orphan_mempool, "{body}: {entry:?}");
+        if take {
+            assert_eq!(entry.holding, Holding::Holds, "{body}");
+            assert_eq!(entry.data.as_deref(), Some("already-in-mempool"), "{body}");
+        }
     }
+    // Under the same code a word that is no "has it" is no take.
+    let mut server = super::mock_server().await;
+    let failed = r#"[{"error":{"code":-26,"message":"16: mandatory-script-verify-flag-failed"}}]"#;
+    let posted = server.mock("POST", "/tx/broadcast/multi").with_status(201);
+    let _posted = posted.with_body(failed).create_async().await;
+    let bitails = Bitails::with_base_url(Chain::Main, &format!("{}/", server.url()));
+    assert!(!bitails.broadcast(&raw).await.unwrap().is_success());
+}
+
+/// A text that only CONTAINS the node's words for "already known" is not the
+/// node saying so: no take, by either explorer. Whether the broadcaster holds
+/// the transaction is read the looser way: it still does.
+#[tokio::test]
+async fn a_longer_text_with_the_nodes_words_is_no_take_and_still_holds() {
+    let (_, _, raw) = one();
+    let mut wrong = Vec::new();
+    for text in [
+        "not Transaction already in the mempool at all, a proxy says",
+        "Transaction already in the mempool: check timed out",
+        "Transaction already in block chain, or so a proxy says",
+        "lookup of already-in-mempool failed",
+        "error: 257: txn-already-in-mempool was not found",
+    ] {
+        for (code, whatsonchain) in [("400", true), ("500", true), ("-25", false), ("-26", false)] {
+            let mut server = super::mock_server().await;
+            let entry = if whatsonchain {
+                let answer = server
+                    .mock("POST", "/tx/raw")
+                    .with_status(code.parse().unwrap())
+                    .with_body(format!("\"unexpected response code 500: {text}\"\n"));
+                let _answer = answer.create_async().await;
+                let woc = WhatsOnChain::with_base_url(Chain::Main, &server.url());
+                woc.post_raw_tx(&hex::encode(&raw)).await.unwrap()
+            } else {
+                let answer = server
+                    .mock("POST", "/tx/broadcast/multi")
+                    .with_status(201)
+                    .with_body(format!(
+                        r#"[{{"error":{{"code":{code},"message":"{text}"}}}}]"#
+                    ));
+                let _answer = answer.create_async().await;
+                let bitails = Bitails::with_base_url(Chain::Main, &format!("{}/", server.url()));
+                bitails.broadcast(&raw).await.unwrap()
+            };
+            if entry.is_success() || entry.holding != Holding::Holds {
+                let (status, holding) = (&entry.status, entry.holding);
+                wrong.push(format!("{code} {text:?}: {status}, {holding:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Classic ARC answers a repeat with 200 and the transaction's current

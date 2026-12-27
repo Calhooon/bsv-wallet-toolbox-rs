@@ -236,7 +236,7 @@ The client calls these remote methods via `rpc_call()`:
 | `insertCertificateFieldAuth` | Writer | Add certificate field |
 | `relinquishCertificate` | Writer | Release certificate |
 | `relinquishOutput` | Writer | Release output |
-| `updateTransactionStatusAfterBroadcast` | Writer | Update tx status post-broadcast |
+| `updateTransactionStatusAfterBroadcast` | Writer | A broadcaster took the wallet's own post; sent for a take alone (#1015) |
 | `reviewStatus` | Writer | Review aged transaction statuses |
 | `purgeData` | Writer | Purge old/completed data |
 | `beginStorageTransaction` | Writer | Begin a storage transaction, returns `TrxToken` |

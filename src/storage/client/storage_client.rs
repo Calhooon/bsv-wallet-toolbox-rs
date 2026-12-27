@@ -1089,13 +1089,17 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageWriter for StorageClient
         txid: &str,
         outcome: &crate::storage::broadcast::BroadcastOutcome,
     ) -> Result<()> {
-        // For remote client, map outcome to the legacy bool protocol.
-        // Remote servers may not support the classified outcome yet.
-        let success = outcome.is_success();
+        // A take alone is told (#1015). The wire's word is a yes or a no,
+        // and after any other outcome the bytes may still be with a
+        // broadcaster: a no would say more than the wallet knows. The server
+        // keeps the transaction `sending`, as it wrote it.
+        if !outcome.is_success() {
+            return Ok(());
+        }
         let result: Result<()> = self
             .rpc_call(
                 "updateTransactionStatusAfterBroadcast",
-                vec![Value::String(txid.to_string()), Value::Bool(success)],
+                vec![Value::String(txid.to_string()), Value::Bool(true)],
             )
             .await;
         match result {
@@ -1243,6 +1247,29 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
     /// nothing, and nothing is sent.
     async fn post_in_flight(&self, _txids: &[String]) -> crate::storage::PostInFlight {
         crate::storage::PostInFlight::inert()
+    }
+
+    /// Refused, and nothing is sent: the storage wire has no method for it.
+    async fn host_post(
+        &self,
+        _beef: &[u8],
+        _txids: &[String],
+    ) -> Result<crate::storage::HostPost<'_>> {
+        Err(Error::InvalidOperation(
+            "a remote store does not take a host's own post".to_string(),
+        ))
+    }
+
+    /// Refused as [`Self::host_post`] is, and nothing is sent.
+    async fn report_host_post(
+        &self,
+        _named: &[String],
+        _carried: &[String],
+        _words: &[crate::services::PostBeefResult],
+    ) -> Result<()> {
+        Err(Error::InvalidOperation(
+            "a remote store does not take a host's own post".to_string(),
+        ))
     }
 
     fn storage_identity_key(&self) -> String {
