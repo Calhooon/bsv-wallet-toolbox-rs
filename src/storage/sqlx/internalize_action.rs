@@ -1701,7 +1701,9 @@ async fn record_door_take(
 /// This function:
 /// 1. Sets the transaction status to 'failed'
 /// 2. Marks all outputs created by this transaction as unspendable (spendable = 0)
-/// 3. Sets the proven_tx_req status to 'invalid'
+/// 3. Sets the proven_tx_req status to 'invalid' (a 'doubleSpend' stays)
+/// 4. Ends what the wallet built on it, but what a broadcaster took
+///    (`ended_line`), all in one write
 ///
 /// NOTE: restoring the INPUT coins this internalize marked spent (Step 9b,
 /// `mark_user_inputs_spent`) is NOT done here — it is transition-scoped and
@@ -1713,18 +1715,15 @@ pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> R
     let now = Utc::now();
     let mut tx = storage.write_tx().await?;
 
-    // 1. Mark transaction as failed
-    let ended: Vec<i64> = sqlx::query_scalar(
-        "UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ? \
-         RETURNING transaction_id",
-    )
-    .bind(now)
-    .bind(txid)
-    .fetch_all(&mut *tx)
-    .await?;
-    for id in ended {
-        super::contested_change::record_ended_on(&mut tx, id, now).await?;
-    }
+    // 1. Mark transaction as failed, with what is built on it
+    let ids: Vec<i64> =
+        sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+            .bind(txid)
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut line = super::spends::built_on(&mut tx, &ids).await?;
+    let word = super::ended_line::With::WhatNobodyTook;
+    let ended = super::ended_line::end_on(&mut tx, &mut line, &ids, word, now).await?;
 
     // 2. Mark created outputs as unspendable
     // Use a subquery to find the transaction_id, then update outputs for that tx.
@@ -1740,12 +1739,16 @@ pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> R
     .await?;
 
     // 3. Mark proven_tx_req as invalid
-    sqlx::query("UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE txid = ?")
-        .bind(now)
-        .bind(txid)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
+         WHERE txid = ? AND status <> 'doubleSpend'",
+    )
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *tx)
+    .await?;
     super::storage_sqlx::commit(tx).await?;
+    storage.settle_ended(None, &ended).await;
 
     tracing::info!(
         txid = %txid,

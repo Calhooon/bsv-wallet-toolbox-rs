@@ -18,6 +18,7 @@
 use super::WriteOne;
 use chrono::{DateTime, Utc};
 
+use super::super::ended_line::With;
 use super::retirement::fail_rows_on;
 use super::send_waiting::{append_req_history_note, history_object};
 use super::{
@@ -321,8 +322,9 @@ impl StorageSqlx {
     /// ([`Offers::end_is_due`]) and not offered meanwhile. Answers the
     /// payment's word then.
     ///
-    /// Nothing of the wallet's own is released: a received payment spends
-    /// none of its coins. Its bytes stay, so one that is mined after all is
+    /// What the wallet built on it ends in the same write, but what a
+    /// broadcaster took (`ended_line`). Nothing of the wallet's own is
+    /// released: a received payment spends none of its coins. Its bytes stay, so one that is mined after all is
     /// recovered as any `failed` transaction is.
     pub(super) async fn end_hold(
         &self,
@@ -383,7 +385,8 @@ impl StorageSqlx {
         .bind(txid)
         .fetch_all(&mut *tx)
         .await?;
-        fail_rows_on(&mut tx, &ids, "AND spent_by IS NULL", now).await?;
+        let unspent = "AND spent_by IS NULL";
+        let ended = fail_rows_on(&mut tx, &ids, unspent, With::WhatNobodyTook, now).await?;
         let history = append_req_history_note(
             &history,
             txid,
@@ -403,6 +406,7 @@ impl StorageSqlx {
         .execute(&mut *tx)
         .await?;
         commit(tx).await?;
+        self.settle_ended(None, &ended).await;
         tracing::warn!(txid = %txid, offers, marker = "received_hold_ended", "a received payment no broadcaster took: its hold is over and it is no longer listed");
         Ok("failed")
     }

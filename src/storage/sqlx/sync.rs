@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::storage::entities::*;
@@ -433,7 +433,7 @@ pub async fn process_sync_chunk_internal(
     )
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
-    let (result, to_check) = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
+    let (result, after) = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
     let stored = super::sync_map::stored_after(ids.clone(), &args, &checked.chunk, result.done)?;
     sqlx::query("UPDATE sync_states SET sync_map = ?, updated_at = ? WHERE sync_state_id = ?")
         .bind(stored)
@@ -444,7 +444,8 @@ pub async fn process_sync_chunk_internal(
     super::storage_sqlx::commit(write).await?;
     *sync_map = ids;
     // The chunk is stored whatever becomes of these.
-    for txid in &to_check {
+    storage.settle_ended(None, &after.ended).await;
+    for txid in &after.to_check {
         if let Err(e) = check_brought_proof(storage, txid).await {
             tracing::warn!(txid = %txid, error = %e, "sync: a proof brought was not checked; the next read of it checks it");
         }
@@ -545,7 +546,7 @@ async fn apply_chunk(
     user_id: i64,
     checked: &CheckedChunk,
     sync_map: &mut crate::storage::SyncMap,
-) -> Result<(ProcessSyncChunkResult, Vec<String>)> {
+) -> Result<(ProcessSyncChunkResult, Moved)> {
     let chunk = &checked.chunk;
     let mut result = ProcessSyncChunkResult {
         done: false,
@@ -583,7 +584,7 @@ async fn apply_chunk(
 
     if chunk_is_empty {
         result.done = true;
-        return Ok((result, Vec::new()));
+        return Ok((result, Moved::default()));
     }
 
     // Process output baskets
@@ -668,7 +669,7 @@ async fn apply_chunk(
     // step ahead of the requests.
     let mut moved = BTreeSet::new();
     let mut coins = Vec::new();
-    let mut to_check = Vec::new();
+    let mut after = Moved::default();
 
     // Process transactions
     if let Some(transactions) = &chunk.transactions {
@@ -893,10 +894,10 @@ async fn apply_chunk(
 
     // After the requests: one may carry bytes no other row does.
     if !moved.is_empty() || !coins.is_empty() {
-        to_check = record_moved(&mut *conn, user_id, &moved, &coins).await?;
+        after = record_moved(&mut *conn, user_id, &moved, &coins).await?;
     }
 
-    Ok((result, to_check))
+    Ok((result, after))
 }
 
 /// The transactions of `user_id` that stand and whose bytes `reqs` alone
@@ -919,20 +920,29 @@ async fn standing_by_requests(
     .await?)
 }
 
+/// What is left to do of a chunk's rows once it is stored.
+#[derive(Default)]
+struct Moved {
+    /// The `completed` ones whose proof, not checked here yet, would show a
+    /// parent.
+    to_check: Vec<String>,
+    /// What ended with the ones it brought `failed`.
+    ended: super::ended_line::Ended,
+}
+
 /// What a chunk's rows do to the coins and to the change offered, read once
 /// its transactions and its outputs are written (`contested_change`): each
 /// of `moved`, the transactions it brought, that ended or stands; each that
 /// stands and spends one of `coins`, the outputs it brought, since a
 /// transaction comes in a chunk ahead of the coins it spends; and each
 /// `completed` one built on one it brought. A coin that reads free and that
-/// one of them spends is closed as spent by it. Returns the `completed` ones
-/// whose proof, not checked here yet, would show a parent.
+/// one of them spends is closed as spent by it.
 async fn record_moved(
     conn: &mut SqliteConnection,
     user_id: i64,
     moved: &BTreeSet<i64>,
     coins: &[i64],
-) -> Result<Vec<String>> {
+) -> Result<Moved> {
     super::stored_spenders::close_if_spent_here(conn, coins, None).await?;
     let outpoints: Vec<(String, u32)> = sqlx::query_as(
         "SELECT lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
@@ -947,7 +957,7 @@ async fn record_moved(
     let named = super::spends::named_at(conn, user_id, &outpoints).await?;
     touched.extend(named.into_iter().flatten().map(|(id, _)| id));
     let brought: Vec<i64> = moved.iter().copied().collect();
-    let line = super::spends::built_on(conn, &brought).await?;
+    let mut line = super::spends::built_on(conn, &brought).await?;
     let mined = line.members.iter().filter(|(_, m)| m.status == "completed");
     touched.extend(mined.map(|(id, _)| *id));
 
@@ -961,17 +971,28 @@ async fn record_moved(
     .fetch_all(&mut *conn)
     .await?;
     let now = Utc::now();
+    // What the chunk brought `failed` ends what is built on it here, but what
+    // a broadcaster took: another store's word is no evidence.
+    let failed = |status: &str| status == "failed";
+    let brought = rows.iter().filter(|(id, ..)| moved.contains(id));
+    let roots: Vec<i64> = brought
+        .filter(|(.., status)| failed(status))
+        .map(|(id, ..)| *id)
+        .collect();
+    let word = super::ended_line::With::WhatNobodyTook;
+    let ended = super::ended_line::end_on(conn, &mut line, &roots, word, now).await?;
+    let with_them: HashSet<i64> = ended.with_it.iter().map(|(id, _)| *id).collect();
     let mut standing = Vec::new();
     for (id, txid, status) in rows {
-        if status == "failed" {
-            if moved.contains(&id) {
-                super::contested_change::record_ended_with(conn, &line, id, now).await?;
-            }
-        } else if let Some(txid) = txid.filter(|t| !t.is_empty()) {
+        if failed(&status) || with_them.contains(&id) {
+            continue;
+        }
+        if let Some(txid) = txid.filter(|t| !t.is_empty()) {
             standing.push((id, txid, status));
         }
     }
-    super::contested_change::record_brought_on(conn, user_id, standing, now).await
+    let to_check = super::contested_change::record_brought_on(conn, user_id, standing, now).await?;
+    Ok(Moved { to_check, ended })
 }
 
 // =============================================================================

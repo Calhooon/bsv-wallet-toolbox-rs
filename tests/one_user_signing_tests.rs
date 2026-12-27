@@ -23,6 +23,8 @@
 //!
 //! - an abort ends the request whatever word it read, and the monitor's pass
 //!   that ages out old actions leaves one that waits to be sent (#975);
+//! - a request that reads `doubleSpend` keeps the word when its transaction or
+//!   one it is built on ends (#944);
 //! - a host's word for a txid the store holds no transaction of is refused;
 //! - a signed transaction's inputs are its action's (`one_user/inputs.rs`).
 //! - an abort of a transaction written as leaving for a broadcaster, with no
@@ -1266,9 +1268,11 @@ fn read(text: &str) -> Outcomes {
         .collect()
 }
 
+const KEEPS_THE_WORD: &str = "a request that reads doubleSpend keeps it when an ancestor ends";
+
 /// The rows in which this version differs, each by the act that names it, and
 /// why.
-const NAMED: [(&str, &str); 9] = [
+const NAMED: [(&str, &str); 12] = [
     (
         ": sent",
         "a post whose bundle carries whole a payment that has ended is refused its start",
@@ -1283,6 +1287,9 @@ const NAMED: [(&str, &str); 9] = [
     ),
     ("spends ", "a signed transaction's inputs are its action's"),
     (": given up", "an abort ends the request"),
+    (": its parent given up", KEEPS_THE_WORD),
+    (": its parent refused", KEEPS_THE_WORD),
+    (": its parent retired", KEEPS_THE_WORD),
     ("its named payment given up: ", "an abort ends the request"),
     (": a take", "the store holds no transaction of the txid"),
     (

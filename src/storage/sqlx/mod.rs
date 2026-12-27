@@ -55,6 +55,7 @@ mod checked_word_route_tests;
 mod competitor_proof;
 mod contested_change;
 mod create_action;
+mod ended_line;
 mod handed_pass;
 #[cfg(test)]
 mod held_receipt_scope_tests;

@@ -4,6 +4,12 @@
 
 ### Changed
 
+- A payment that ends takes what was built on it with it, in the same write (#944). A coin of an ended payment does not exist, so nothing that spends one can be sent.
+  - ONE FUNCTION, on every road that writes a transaction `failed`: the abort, the pass that ages out old actions, a broadcaster's fatal verdict, a retire on a competitor's checked proof or by a host, the end of a received payment nobody took, the internalize door's refusal, the review, and a sync chunk that brings a `failed` one. Each one built on it, unsigned ones included, is `failed` with its free outputs closed and its request ended. Before, some roads ended the payment alone and the others ended the rest in a later write, which a fault or a crash could cut off.
+  - ON A WORD, WHAT A BROADCASTER TOOK IS LEFT: an end that rests on a broadcaster's or another store's word leaves a descendant that is `unproven` or has a take on record, its change withheld, until a proof settles it. A checked competitor's proof, an abort of a broadcast payment and a host's retire end every one. Where one of the line is `completed`, none built on it is ended.
+  - A request that reads `doubleSpend` keeps the word; before, most of these ends wrote `invalid` over it.
+  - `abortAction` of a broadcast payment: a fault while what is built on it ends is the call's error, with nothing written. Before, the call answered `aborted` and the rest was left to the monitor. The abort may be asked again.
+  - No coin is freed that was not before: the coins the ended ones held from outside are asked after once the write is committed, as they were.
 - `createAction` checks a store's draft before it signs it, one way for every store, local or remote (#1014). THE RULE: the wallet signs only what it can derive again from the caller's own request and its own keys; everything else in a draft is held to a limit the wallet computes itself. The outputs are checked as before.
   - The version and the lock time are the request's, 1 and 0 where it names none.
   - A draft is read once, into one order: its inputs are numbered (`vin`) from 0 and its outputs (`vout`) from 0, none missing and none twice, whatever the order of its arrays. The check, the unsigned bytes and the signer read that. The request's inputs are the first, in its order; what follows is the store's addition, which the wallet signs, whatever `providedBy` says of it. An outpoint is spent once. A draft that is not so is refused (`InputNumber`, `OutputNumber`, `Input`, `SpentTwice`).
