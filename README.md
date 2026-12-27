@@ -70,8 +70,9 @@ requests and pushes, the required set and nothing more (the owner's word of
 2026-10-27); the dependents check, mutants and fuzz are workflows started by
 hand before a release, with their own badges above. The vector job checks
 broadcast-body, status-word and cross-SDK fixtures. [deny.toml](deny.toml) is
-the stack's dependency policy for `cargo deny check`, which the workflow does
-not run. Dependabot moves the stack's crates daily at 18:00Z under
+the dependency policy: the `lint` job checks its bans, licences and sources on
+every pull request, and a release reads the advisory list before it publishes.
+The `checks` job scans every commit's history for secrets. Dependabot moves the stack's crates daily at 18:00Z under
 [.github/dependabot.yml](.github/dependabot.yml).
 
 ## Reorgs
