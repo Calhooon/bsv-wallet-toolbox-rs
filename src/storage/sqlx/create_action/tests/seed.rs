@@ -150,7 +150,7 @@ async fn seeded_wallet_actions_repeat_references_derivations_and_unsigned_bytes(
     let mut observations = Vec::new();
     for _ in 0..2 {
         let (storage, auth) = setup(Some([42; 32])).await;
-        seed_change_output(&storage, auth.user_id.unwrap(), 100_000).await;
+        seed_true_change_output(&storage, auth.user_id.unwrap(), 100_000).await;
         let wallet = Wallet::with_options(
             None,
             storage,

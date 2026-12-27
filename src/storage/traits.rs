@@ -803,9 +803,17 @@ pub trait WalletStorageWriter: WalletStorageReader {
         let raw_tx = match (then.sign)(&created) {
             Ok(raw_tx) => raw_tx,
             Err(e) => {
-                if let Err(abort_err) = abort(&e).await {
-                    tracing::error!(reference = %created.reference, error = %abort_err, "Failed to abort transaction after signing error");
-                }
+                let e = match abort(&e).await {
+                    Ok(answer) if answer.aborted => e.released(),
+                    Ok(_) => {
+                        tracing::error!(reference = %created.reference, "The abort after a signing error answered that it aborted nothing");
+                        e
+                    }
+                    Err(abort_err) => {
+                        tracing::error!(reference = %created.reference, error = %abort_err, "Failed to abort transaction after signing error");
+                        e
+                    }
+                };
                 return Err(DoorRefusal::Sign(not_busy(e)));
             }
         };

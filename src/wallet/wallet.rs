@@ -40,10 +40,9 @@ use crate::rng::RandomSource;
 use crate::services::{Chain, WalletServices};
 use crate::storage::broadcast::BroadcastOutcome;
 use crate::storage::entities::{TableCertificate, TableCertificateField, TransactionStatus};
-use crate::storage::{
-    AuthId, FindOutputsArgs, StorageProcessActionArgs, StorageProvidedBy, WalletStorageProvider,
-};
+use crate::storage::{AuthId, FindOutputsArgs, StorageProcessActionArgs, WalletStorageProvider};
 
+use super::draft;
 use super::signer::{SignerInput, WalletSigner};
 
 #[path = "direct_acquire.rs"]
@@ -75,6 +74,26 @@ mod own_word_tests;
 #[cfg(all(test, feature = "sqlite", feature = "remote"))]
 #[path = "remote_refusal_tests.rs"]
 mod remote_refusal_tests;
+
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "remote_draft_tests.rs"]
+mod remote_draft_tests;
+
+#[cfg(test)]
+#[path = "draft_tests.rs"]
+mod draft_tests;
+
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "honest_draft_tests.rs"]
+mod honest_draft_tests;
+
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "reference_server_tests.rs"]
+mod reference_server_tests;
+
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "own_server_tests.rs"]
+mod own_server_tests;
 
 #[cfg(all(test, feature = "sqlite"))]
 #[path = "txid_only_tests.rs"]
@@ -354,6 +373,21 @@ pub struct StoredCertificateReverification {
 // =============================================================================
 
 /// Configuration options for the Wallet.
+///
+/// # The limits on what the wallet signs
+///
+/// A store answers `createAction` with a draft, and the wallet signs it only
+/// where it is the caller's request and what the store adds is inside three
+/// limits, which are the host's to set. The fee may be at most
+/// `ceil(size * max_fee_rate / 1000) + max_fee_extra` satoshis, `size` in
+/// bytes, and the draft may hold at most `max_change_outputs` change outputs.
+/// There is no limit on the count of inputs. A transaction wholly the
+/// caller's own, every input unlocked by the caller and nothing added, keeps
+/// the fee the caller gave it. A draft past a limit is `Error::DraftRefused`
+/// with the figure and the limit ([`DraftRefusal`](super::DraftRefusal)):
+/// nothing is signed and the action is released. Raise `max_fee_rate` for a
+/// store that charges more, and `max_change_outputs` where the default
+/// basket asks for more than 500 outputs, to twice its count.
 #[derive(Debug, Clone)]
 pub struct WalletOptions {
     /// Optional host script verifier (ts-stack `Wallet.ts:308`). This wallet
@@ -387,6 +421,18 @@ pub struct WalletOptions {
     /// Shared host trust settings, read afresh by each discovery call.
     /// `None` uses the chain's default settings.
     pub settings_manager: Option<Arc<crate::managers::WalletSettingsManager>>,
+
+    /// The highest fee rate the wallet signs, in satoshis per 1,000 bytes.
+    /// Default: 500
+    pub max_fee_rate: u64,
+
+    /// The satoshis a fee may be above that rate: what is left over where it
+    /// is too little for a change output. Default: 100
+    pub max_fee_extra: u64,
+
+    /// The most change outputs the wallet signs. Default: 1,000, twice the
+    /// count of a default basket that asks for 500 outputs.
+    pub max_change_outputs: u32,
 }
 
 impl Default for WalletOptions {
@@ -398,6 +444,9 @@ impl Default for WalletOptions {
             auto_known_txids: false,
             trust_self: Some("known".to_string()),
             settings_manager: None,
+            max_fee_rate: 500,
+            max_fee_extra: 100,
+            max_change_outputs: 1_000,
         }
     }
 }
@@ -1105,8 +1154,17 @@ where
         let args = bsv_rs::wallet::AbortActionArgs {
             reference: reference.to_string(),
         };
-        let Err(abort_err) = self.storage.abort_action(auth, args).await else {
-            return "Transaction aborted and UTXOs released.".to_string();
+        let abort_err = match self.storage.abort_action(auth, args).await {
+            Ok(answer) if answer.aborted => {
+                return "Transaction aborted and UTXOs released.".to_string();
+            }
+            Ok(_) => {
+                tracing::error!(reference = %reference, "The abort after a {step} error answered that it aborted nothing");
+                return "Its abort answered that nothing was aborted: abortAction on its \
+                        reference releases its coins if it is still reserved."
+                    .to_string();
+            }
+            Err(abort_err) => abort_err,
         };
         tracing::error!(reference = %reference, error = %abort_err, "Failed to abort transaction after {step} error");
         if matches!(abort_err, Error::StoreBusy { .. }) {
@@ -1119,6 +1177,29 @@ where
                 "Its abort answered an error ({abort_err}): abortAction on its reference \
                  releases its coins if it is still reserved."
             )
+        }
+    }
+
+    /// The answer to a deferred draft that was not built: its action is
+    /// released at the store, and the error says so only where it was.
+    async fn refuse_deferred(&self, auth: &AuthId, reference: &str, e: Error) -> bsv_rs::Error {
+        if !matches!(e, Error::DraftRefused { .. }) {
+            let release = self.release_after_failure(auth, reference, "build").await;
+            return internal_fault(format!("Failed to build transaction: {e}. {release}"));
+        }
+        let args = bsv_rs::wallet::AbortActionArgs {
+            reference: reference.to_string(),
+        };
+        match self.storage.abort_action(auth, args).await {
+            Ok(answer) if answer.aborted => e.released().into(),
+            Ok(_) => {
+                tracing::error!(reference = %reference, "The abort of a refused draft's action answered that it aborted nothing");
+                e.into()
+            }
+            Err(abort_err) => {
+                tracing::error!(reference = %reference, error = %abort_err, "Failed to abort the action of a refused draft");
+                e.into()
+            }
         }
     }
 
@@ -1537,8 +1618,6 @@ where
         // after. A refusal leaves nothing written, so a busy is honestly
         // WalletBusy. The signer here is local CPU only.
         let key_deriver = self.proto_wallet.key_deriver();
-        let caller_inputs = args.inputs.as_deref();
-        let caller_outputs = args.outputs.as_deref();
         // The post this call makes is in flight from before the door's
         // commit (#945): the named transactions now, the action and what
         // it spends as it is signed, inside the door's write.
@@ -1549,56 +1628,21 @@ where
         };
         let in_flight = &in_flight;
         let sign = |storage_result: &crate::storage::StorageCreateActionResult| -> Result<Vec<u8>> {
-            // Build the unsigned transaction from storage result
-            // Pass the key_deriver so we can compute locking scripts for change outputs
-            let unsigned_tx = build_unsigned_transaction(
-                storage_result,
-                Some(key_deriver),
-                caller_inputs,
-                caller_outputs,
-            )
-            .map_err(|e| Error::TransactionError(format!("Failed to build transaction: {}", e)))?;
-
-            // Convert storage inputs to signer inputs.
-            //
-            // Honor a caller-provided unlocking script (e.g. a covenant spend):
-            // storage only records the script LENGTH, so re-attach the actual
-            // bytes here, matched by outpoint. The signer then SKIPS deriving +
-            // signing this input — which it could not do anyway, since a covenant
-            // output has no BRC-29 derivation_prefix. Without this, a wallet-owned
-            // covenant UTXO was treated as a normal P2PKH change input and the
-            // sign step aborted with "requires signing but has no derivation_prefix".
-            let signer_inputs: Vec<SignerInput> = storage_result
-                .inputs
-                .iter()
-                .map(|input| {
-                    let outpoint_key = format!("{}.{}", input.source_txid, input.source_vout);
-                    let provided_unlocking_script = caller_inputs
-                        .and_then(|ins| {
-                            ins.iter()
-                                .find(|ci| ci.outpoint.to_string() == outpoint_key)
-                        })
-                        .and_then(|ci| ci.unlocking_script.clone());
-                    SignerInput {
-                        vin: input.vin,
-                        source_txid: input.source_txid.clone(),
-                        source_vout: input.source_vout,
-                        satoshis: input.source_satoshis,
-                        source_locking_script: Some(
-                            hex::decode(&input.source_locking_script).unwrap_or_default(),
-                        ),
-                        unlocking_script: provided_unlocking_script,
-                        derivation_prefix: input.derivation_prefix.clone(),
-                        derivation_suffix: input.derivation_suffix.clone(),
-                        sender_identity_key: input.sender_identity_key.clone(),
-                    }
-                })
-                .collect();
+            // The draft is checked and built once; the signer reads what
+            // was built and nothing else of the draft. A script the caller
+            // gave for an input it named is on that input, and the signer
+            // inserts it without signing.
+            let built =
+                build_unsigned_transaction(storage_result, Some(key_deriver), &args, &self.options)
+                    .map_err(|e| match e {
+                        e @ Error::DraftRefused { .. } => e,
+                        e => Error::TransactionError(format!("Failed to build transaction: {e}")),
+                    })?;
 
             // Sign the transaction using the wallet signer
             let signed =
                 self.signer
-                    .sign_transaction(&unsigned_tx, &signer_inputs, &self.proto_wallet)?;
+                    .sign_transaction(&built.raw_tx, &built.inputs, &self.proto_wallet)?;
             in_flight.cover(&[compute_txid(&signed)]);
             let spent = storage_result.inputs.iter();
             in_flight.cover(&spent.map(|i| i.source_txid.clone()).collect::<Vec<_>>());
@@ -1632,6 +1676,10 @@ where
         let done = match at_door {
             Ok(done) => done,
             Err(crate::storage::DoorRefusal::Create(e)) => return Err(e.into()),
+            Err(crate::storage::DoorRefusal::Sign(e @ Error::DraftRefused { .. })) => {
+                tracing::error!(error = %e, "The store's draft was refused in create_action");
+                return Err(e.into());
+            }
             Err(crate::storage::DoorRefusal::Sign(e)) => {
                 // Signing failed inside the door: rolled back, nothing written.
                 tracing::error!(error = %e, "Signing failed in create_action; the action was not written");
@@ -1881,51 +1929,41 @@ where
         // Return the result with signable transaction for external signing
         // Build transaction before consuming storage_result fields
         // Pass the key_deriver so we can compute locking scripts for change outputs
-        let unsigned_tx = build_unsigned_transaction(
+        // The call still holds the request, so the draft is checked against
+        // it here too; signAction signs these bytes and asks the store nothing.
+        let built = build_unsigned_transaction(
             &storage_result,
             Some(self.proto_wallet.key_deriver()),
-            args.inputs.as_deref(),
-            args.outputs.as_deref(),
-        )
-        .map_err(|e| internal_fault(format!("Failed to build transaction: {}", e)))?;
+            &args,
+            &self.options,
+        );
+        let Built {
+            raw_tx: unsigned_tx,
+            inputs: signer_inputs,
+        } = match built {
+            Ok(built) => built,
+            Err(e) => {
+                let reference = &storage_result.reference;
+                return Err(self.refuse_deferred(&auth, reference, e).await);
+            }
+        };
         let reference = storage_result.reference.clone();
-        // Storage and signAction use base64 text; the SDK result carries the
-        // decoded bytes, as does the reference's binary wallet wire.
-        let reference_bytes = bsv_rs::primitives::from_base64(&reference)
-            .map_err(|e| internal_fault(format!("Invalid storage reference: {e}")))?;
+        // What is handed back is made before anything is kept: where it
+        // cannot be made the action is released, as for every other failure
+        // to build.
+        let (reference_bytes, atomic_beef) = match signable_parts(&storage_result, &unsigned_tx) {
+            Ok(parts) => parts,
+            Err(e) => return Err(self.refuse_deferred(&auth, &reference, e).await),
+        };
 
-        // Convert storage inputs to signer inputs for caching
-        let signer_inputs: Vec<SignerInput> = storage_result
-            .inputs
-            .iter()
-            .map(|input| SignerInput {
-                vin: input.vin,
-                source_txid: input.source_txid.clone(),
-                source_vout: input.source_vout,
-                satoshis: input.source_satoshis,
-                source_locking_script: Some(
-                    hex::decode(&input.source_locking_script).unwrap_or_default(),
-                ),
-                unlocking_script: caller_inputs
-                    .and_then(|inputs| inputs.get(input.vin as usize))
-                    .and_then(|input| input.unlocking_script.clone()),
-                derivation_prefix: input.derivation_prefix.clone(),
-                derivation_suffix: input.derivation_suffix.clone(),
-                sender_identity_key: input.sender_identity_key.clone(),
-            })
-            .collect();
-
-        // Only storage-allocated inputs authorize wallet signing. Named inputs
-        // remain the caller's even if their stored outputs carry derivation.
-        let storage_inputs = storage_result
-            .inputs
-            .iter()
-            .filter(|input| {
-                input.provided_by == StorageProvidedBy::Storage
-                    && input.vin as usize >= caller_inputs.unwrap_or(&[]).len()
-            })
-            .map(|input| input.vin)
-            .collect();
+        // The request's inputs are the first of the draft and remain the
+        // caller's even if their stored outputs carry derivation. What
+        // follows is the store's addition, whoever the draft says provided
+        // it, and is the wallet's to sign.
+        let caller_inputs = args.inputs.as_deref();
+        let named = caller_inputs.unwrap_or(&[]).len();
+        let added = signer_inputs.iter().skip(named);
+        let storage_inputs = added.map(|input| input.vin).collect();
 
         // Like the reference's pendingSignActions, retain the caller's lengths
         // from the create args alongside the transaction until sign_action.
@@ -1968,49 +2006,6 @@ where
                 },
             );
         }
-
-        // The canonical TS `WalletPermissionsManager.createAction`
-        // parses `signableTransaction.tx` via
-        // `Transaction.fromAtomicBEEF(createResult.signableTransaction.tx)`
-        // before authorizing the spend. That parser throws
-        // "Serialized BEEF must start with 4022206465 or 4022206466
-        // but starts with 1" on raw transaction bytes (raw tx version
-        // is little-endian `0x01000000` = 1). The field therefore must
-        // be AtomicBEEF, not raw tx.
-        //
-        // Build AtomicBEEF from `input_beef` (the parent chain already
-        // assembled by `validate_with_canonical_storage`) plus the
-        // unsigned transaction merged in as the atomic subject.
-        // `WPM.computeNetSpend` uses the parsed structural fields
-        // (outputs, inputs) for spending authorization, not the
-        // final-signed txid, so the tentative txid computed from the
-        // unsigned bytes is the correct atomic subject at this point.
-        //
-        // Same builder pattern as the sign-and-process branch above
-        // (which already returns AtomicBEEF in `tx`), applied
-        // symmetrically to the deferred-signing return.
-        let mut beef = match storage_result.input_beef.as_deref() {
-            Some(input_beef) if !input_beef.is_empty() => {
-                bsv_rs::transaction::Beef::from_binary(input_beef).map_err(|e| {
-                    internal_fault(format!("create_action: failed to parse input_beef: {}", e))
-                })?
-            }
-            _ => bsv_rs::transaction::Beef::new(),
-        };
-        beef.merge_raw_tx(unsigned_tx.clone(), None).map_err(|e| {
-            internal_fault(format!(
-                "create_action: failed to merge the unsigned transaction into input_beef: {e}"
-            ))
-        })?;
-        let unsigned_txid = compute_txid(&unsigned_tx);
-        let atomic_beef = bsv_rs::Txid::from_hex(&unsigned_txid)
-            .and_then(|t| beef.to_binary_atomic(t))
-            .map_err(|e| {
-                internal_fault(format!(
-                    "create_action: failed to encode AtomicBEEF for signableTransaction.tx: {}",
-                    e
-                ))
-            })?;
 
         Ok(CreateActionResult {
             txid: None,
@@ -3454,7 +3449,7 @@ fn with_trust_self_default(
     args
 }
 
-fn compute_txid(raw_tx: &[u8]) -> String {
+pub(super) fn compute_txid(raw_tx: &[u8]) -> String {
     let mut reversed = sha256d(raw_tx).to_vec();
     reversed.reverse();
     hex::encode(reversed)
@@ -3507,12 +3502,29 @@ pub(super) async fn record_post<S: WalletStorageProvider>(
 ///
 /// If `key_deriver` is provided, it will be used to compute locking scripts
 /// for change outputs that have a derivation_suffix but no locking_script.
+///
+/// The draft is checked against the caller's `request` and the host's limits
+/// (`draft.rs`); one that does not pass is `Error::DraftRefused`. What is
+/// built is the draft's one view: the unsigned bytes, and beside them the
+/// signer's inputs in the bytes' own order, each with the value and the
+/// locking script its source transaction's bytes hold.
 fn build_unsigned_transaction(
     result: &crate::storage::StorageCreateActionResult,
     key_deriver: Option<&dyn bsv_rs::wallet::KeyDeriverApi>,
-    caller_inputs: Option<&[bsv_rs::wallet::CreateActionInput]>,
-    caller_outputs: Option<&[bsv_rs::wallet::CreateActionOutput]>,
-) -> Result<Vec<u8>> {
+    request: &CreateActionArgs,
+    options: &WalletOptions,
+) -> Result<Built> {
+    let refused = |why| Error::DraftRefused {
+        why,
+        held: Some(result.reference.clone()),
+    };
+    let caller_inputs = request.inputs.as_deref().unwrap_or(&[]);
+    let caller_outputs = request.outputs.as_deref();
+
+    let view = draft::view(result, request).map_err(refused)?;
+    let sources = draft::sources(result, request, &view).map_err(refused)?;
+    let sorted_inputs = &view.inputs;
+
     // ── GHSA-36f9-7rg5-cpf8 guard (CVE-2026-56744) ──────────────────────────
     // A malicious/compromised STORAGE operator can substitute or inject
     // output scripts in the createAction result; pre-guard code signed the
@@ -3543,15 +3555,11 @@ fn build_unsigned_transaction(
     // Version
     tx.extend_from_slice(&result.version.to_le_bytes());
 
-    // Sort inputs by vin
-    let mut sorted_inputs: Vec<_> = result.inputs.iter().collect();
-    sorted_inputs.sort_by_key(|i| i.vin);
-
     // Input count
     tx.extend_from_slice(&to_var_int(sorted_inputs.len() as u64));
 
     // Inputs
-    for input in &sorted_inputs {
+    for (vin, input) in sorted_inputs.iter().enumerate() {
         // Previous txid - needs to be reversed from display format to transaction format
         let mut txid_bytes = hex::decode(&input.source_txid)
             .map_err(|e| Error::TransactionError(format!("Invalid txid: {}", e)))?;
@@ -3570,26 +3578,23 @@ fn build_unsigned_transaction(
         // caller's sequence_number if set, else 0xffffffff (the @bsv/sdk default the
         // frontend's preimage uses when it doesn't override, e.g. upvote/reply).
         // Wallet-selected funding/change inputs keep the non-final 0xfffffffe.
-        let outpoint_key = format!("{}.{}", input.source_txid, input.source_vout);
+        // The request's inputs are the first of the view, in its order.
         let sequence = caller_inputs
-            .and_then(|ins| {
-                ins.iter()
-                    .find(|ci| ci.outpoint.to_string() == outpoint_key)
-            })
+            .get(vin)
             .map(|ci| ci.sequence_number.unwrap_or(0xffffffff))
             .unwrap_or(0xfffffffe);
         tx.extend_from_slice(&sequence.to_le_bytes());
     }
 
-    // Sort outputs by vout
-    let mut sorted_outputs: Vec<_> = result.outputs.iter().collect();
-    sorted_outputs.sort_by_key(|o| o.vout);
+    let sorted_outputs = &view.outputs;
 
     // Output count
     tx.extend_from_slice(&to_var_int(sorted_outputs.len() as u64));
 
     // Outputs
-    for output in &sorted_outputs {
+    let mut built = Vec::with_capacity(sorted_outputs.len());
+    for output in sorted_outputs {
+        let claimed_before = requested_claimed;
         // Satoshis
         tx.extend_from_slice(&output.satoshis.to_le_bytes());
 
@@ -3687,6 +3692,11 @@ fn build_unsigned_transaction(
 
         tx.extend_from_slice(&to_var_int(script.len() as u64));
         tx.extend_from_slice(&script);
+        built.push(draft::BuiltOutput {
+            satoshis: output.satoshis,
+            script_length: script.len(),
+            change: requested_claimed == claimed_before,
+        });
     }
 
     // Every requested output must have been echoed (GHSA guard: a dropped
@@ -3699,10 +3709,96 @@ fn build_unsigned_transaction(
         )));
     }
 
+    draft::check_output_order(&view, request).map_err(refused)?;
+    draft::check_amounts(&view, &sources, &built, request, options).map_err(refused)?;
+
     // Locktime
     tx.extend_from_slice(&result.lock_time.to_le_bytes());
 
-    Ok(tx)
+    // The signer's inputs, in the order of the bytes above. Only an input the
+    // request names carries the caller's script; every other is the store's
+    // addition and is signed by the wallet's own key.
+    let inputs = sorted_inputs
+        .iter()
+        .zip(sources)
+        .enumerate()
+        .map(|(vin, (input, source))| SignerInput {
+            vin: input.vin,
+            source_txid: input.source_txid.clone(),
+            source_vout: input.source_vout,
+            satoshis: source.satoshis,
+            source_locking_script: Some(source.locking_script),
+            unlocking_script: caller_inputs
+                .get(vin)
+                .and_then(|named| named.unlocking_script.clone()),
+            derivation_prefix: input.derivation_prefix.clone(),
+            derivation_suffix: input.derivation_suffix.clone(),
+            sender_identity_key: input.sender_identity_key.clone(),
+        })
+        .collect();
+
+    Ok(Built { raw_tx: tx, inputs })
+}
+
+/// The reference and the transaction a deferred `createAction` hands back.
+///
+/// The canonical TS `WalletPermissionsManager.createAction`
+/// parses `signableTransaction.tx` via
+/// `Transaction.fromAtomicBEEF(createResult.signableTransaction.tx)`
+/// before authorizing the spend. That parser throws
+/// "Serialized BEEF must start with 4022206465 or 4022206466
+/// but starts with 1" on raw transaction bytes (raw tx version
+/// is little-endian `0x01000000` = 1). The field therefore must
+/// be AtomicBEEF, not raw tx.
+///
+/// Build AtomicBEEF from `input_beef` (the parent chain already
+/// assembled by `validate_with_canonical_storage`) plus the
+/// unsigned transaction merged in as the atomic subject.
+/// `WPM.computeNetSpend` uses the parsed structural fields
+/// (outputs, inputs) for spending authorization, not the
+/// final-signed txid, so the tentative txid computed from the
+/// unsigned bytes is the correct atomic subject at this point.
+///
+/// Same builder pattern as the sign-and-process branch above
+/// (which already returns AtomicBEEF in `tx`), applied
+/// symmetrically to the deferred-signing return.
+fn signable_parts(
+    draft: &crate::storage::StorageCreateActionResult,
+    unsigned_tx: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let fault = |what: &str, e: &dyn std::fmt::Display| {
+        Error::TransactionError(format!("create_action: {what}: {e}"))
+    };
+    // Storage and signAction use base64 text; the SDK result carries the
+    // decoded bytes, as does the reference's binary wallet wire.
+    let reference = bsv_rs::primitives::from_base64(&draft.reference)
+        .map_err(|e| Error::TransactionError(format!("Invalid storage reference: {e}")))?;
+    let mut beef = match draft.input_beef.as_deref() {
+        Some(input_beef) if !input_beef.is_empty() => {
+            bsv_rs::transaction::Beef::from_binary(input_beef)
+                .map_err(|e| fault("failed to parse input_beef", &e))?
+        }
+        _ => bsv_rs::transaction::Beef::new(),
+    };
+    beef.merge_raw_tx(unsigned_tx.to_vec(), None).map_err(|e| {
+        fault(
+            "failed to merge the unsigned transaction into input_beef",
+            &e,
+        )
+    })?;
+    let atomic = bsv_rs::Txid::from_hex(&compute_txid(unsigned_tx))
+        .and_then(|txid| beef.to_binary_atomic(txid))
+        .map_err(|e| fault("failed to encode AtomicBEEF for signableTransaction.tx", &e))?;
+    Ok((reference, atomic))
+}
+
+/// A draft as the wallet built it from its one view (`draft::View`).
+#[derive(Debug)]
+struct Built {
+    /// The unsigned transaction.
+    raw_tx: Vec<u8>,
+    /// The signer's inputs, in the transaction's own order.
+    inputs: Vec<SignerInput>,
 }
 
 /// Protocol for certificate field encryption (BRC-52/53).
@@ -7377,11 +7473,33 @@ mod tests {
         }
     }
 
+    /// The draft built for a request of these outputs, over one coin that
+    /// pays for them.
+    fn ghsa_build(
+        result: &crate::storage::StorageCreateActionResult,
+        requested: &[bsv_rs::wallet::CreateActionOutput],
+    ) -> Result<Vec<u8>> {
+        let mut result = result.clone();
+        result.inputs = super::draft_tests::coins(&[requested.iter().map(|o| o.satoshis).sum()]);
+        let request = CreateActionArgs {
+            description: "outputs".to_string(),
+            input_beef: None,
+            inputs: None,
+            outputs: Some(requested.to_vec()),
+            lock_time: None,
+            version: None,
+            labels: None,
+            options: None,
+        };
+        build_unsigned_transaction(&result, None, &request, &WalletOptions::default())
+            .map(|built| built.raw_tx)
+    }
+
     #[test]
     fn ghsa_exact_echo_accepted() {
         let requested = vec![ghsa_requested(1000, &[0xaa, 0xbb])];
         let result = ghsa_result(vec![ghsa_storage_output(0, 1000, "aabb")]);
-        assert!(build_unsigned_transaction(&result, None, None, Some(&requested)).is_ok());
+        assert!(ghsa_build(&result, &requested).is_ok());
     }
 
     #[test]
@@ -7389,7 +7507,7 @@ mod tests {
         let requested = vec![ghsa_requested(1000, &[0xaa, 0xbb])];
         // storage swapped the script (attacker address)
         let result = ghsa_result(vec![ghsa_storage_output(0, 1000, "ccdd")]);
-        let err = build_unsigned_transaction(&result, None, None, Some(&requested)).unwrap_err();
+        let err = ghsa_build(&result, &requested).unwrap_err();
         assert!(format!("{err:?}").contains("GHSA"), "got: {err:?}");
     }
 
@@ -7397,7 +7515,7 @@ mod tests {
     fn ghsa_substituted_satoshis_rejected() {
         let requested = vec![ghsa_requested(1000, &[0xaa, 0xbb])];
         let result = ghsa_result(vec![ghsa_storage_output(0, 999_999, "aabb")]);
-        let err = build_unsigned_transaction(&result, None, None, Some(&requested)).unwrap_err();
+        let err = ghsa_build(&result, &requested).unwrap_err();
         assert!(format!("{err:?}").contains("GHSA"));
     }
 
@@ -7409,7 +7527,7 @@ mod tests {
             // injected non-derivable output (would-be commission/theft)
             ghsa_storage_output(1, 500_000, "76a914deadbeef88ac"),
         ]);
-        let err = build_unsigned_transaction(&result, None, None, Some(&requested)).unwrap_err();
+        let err = ghsa_build(&result, &requested).unwrap_err();
         assert!(format!("{err:?}").contains("injected"), "got: {err:?}");
     }
 
@@ -7421,7 +7539,7 @@ mod tests {
         ];
         // storage silently dropped the second requested output
         let result = ghsa_result(vec![ghsa_storage_output(0, 1000, "aabb")]);
-        let err = build_unsigned_transaction(&result, None, None, Some(&requested)).unwrap_err();
+        let err = ghsa_build(&result, &requested).unwrap_err();
         assert!(
             format!("{err:?}").contains("omitted or substituted"),
             "got: {err:?}"
@@ -7433,7 +7551,7 @@ mod tests {
         // Consolidation-style action: nothing requested; storage injects a
         // non-derivable output. Must be refused (no commission allowance).
         let result = ghsa_result(vec![ghsa_storage_output(0, 42_000, "76a914deadbeef88ac")]);
-        let err = build_unsigned_transaction(&result, None, None, Some(&[])).unwrap_err();
+        let err = ghsa_build(&result, &[]).unwrap_err();
         assert!(format!("{err:?}").contains("injected"));
     }
 

@@ -2,7 +2,7 @@
 //! ts-stack@edf6e03 validationHelpers.ts:755 calls `validateStringLength`
 //! (348-356): 5 to 2000 UTF-8 bytes, untrimmed, with the reference's text.
 
-use super::super::test_support::seed_change_output;
+use super::super::test_support::seed_true_change_output;
 use super::nosend_tests::{no_send_args, transaction_rows};
 use crate::services::mock::MockWalletServices;
 use crate::storage::WalletStorageWriter;
@@ -25,7 +25,7 @@ pub(super) async fn wallet() -> Wallet<StorageSqlx, MockWalletServices> {
         .unwrap();
     storage.make_available().await.unwrap();
     let (user, _) = storage.find_or_insert_user(&identity).await.unwrap();
-    seed_change_output(&storage, user.user_id, 100_000).await;
+    seed_true_change_output(&storage, user.user_id, 100_000).await;
     Wallet::new(Some(root), storage, MockWalletServices::new())
         .await
         .unwrap()
