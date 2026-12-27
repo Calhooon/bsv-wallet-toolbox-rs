@@ -81,15 +81,32 @@ pub(crate) fn refuse_no_send_beside_send_with(no_send: bool, named: usize) -> Re
     Ok(())
 }
 
+/// The total of the request's outputs, at most [`MAX_SATOSHIS`]: the rule of
+/// the validation, and the amount a spending permission is asked for. This
+/// crate's own rule: the reference holds each output to it, not their total.
+pub(crate) fn outputs_total(args: &bsv_rs::wallet::CreateActionArgs) -> Result<u64> {
+    let outputs = args.outputs.as_deref().unwrap_or_default();
+    outputs
+        .iter()
+        .try_fold(0u64, |total, output| total.checked_add(output.satoshis))
+        .filter(|total| *total <= MAX_SATOSHIS)
+        .ok_or_else(|| {
+            Error::ValidationError(format!(
+                "The outputs parameter must be outputs that total at most {MAX_SATOSHIS} satoshis"
+            ))
+        })
+}
+
 /// Validates create action arguments.
 pub(crate) fn validate_create_action_args(args: &bsv_rs::wallet::CreateActionArgs) -> Result<()> {
     validate_description(&args.description)?;
 
     // ts-stack@edf6e03 validationHelpers.ts validateCreateActionArgs order
     // (749-808): description (755), inputs (758), outputs (759, each
-    // output's tags last at 639), labels (762), options (763), the inputBEEF
-    // envelope (775), then the duplicate input outpoints (784). Each array's
-    // validateArray bound (105-114) runs ahead of its items.
+    // output's tags last at 639; then their total, this crate's own),
+    // labels (762), options (763), the inputBEEF envelope (775), then the
+    // duplicate input outpoints (784). Each array's validateArray bound
+    // (105-114) runs ahead of its items.
 
     // Validate inputs
     if let Some(ref inputs) = args.inputs {
@@ -184,6 +201,7 @@ pub(crate) fn validate_create_action_args(args: &bsv_rs::wallet::CreateActionArg
             }
         }
     }
+    outputs_total(args)?;
 
     // Validate labels
     if let Some(ref labels) = args.labels {
