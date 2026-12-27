@@ -582,19 +582,66 @@ pub(crate) async fn release_sent_change(
                 None => held.unreadable += 1,
             }
         }
-        if held.none_held() {
-            released += sqlx::query(
-                "UPDATE outputs SET spendable = 1, updated_at = ? \
-                 WHERE output_id = ? AND spendable = 0 AND spent_by IS NULL",
-            )
-            .bind(now)
-            .bind(output_id)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected();
-        } else if held.spenders.is_empty() {
-            record_withheld(&mut *conn, output_id, txid, vout, now).await?;
-        }
+        released += offer_unless_held(&mut *conn, output_id, txid, vout, &held, now).await?;
     }
     Ok(released)
+}
+
+/// In the caller's write: the output becomes spendable when nothing this
+/// store holds spends it (`held`) and its row records no spender; withheld
+/// only for an unread row, it is recorded for the unfail task to try again.
+/// Answers how many rows it set spendable.
+async fn offer_unless_held(
+    conn: &mut SqliteConnection,
+    output_id: i64,
+    txid: &str,
+    vout: u32,
+    held: &StoredSpenders,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64> {
+    if held.none_held() {
+        return Ok(sqlx::query(
+            "UPDATE outputs SET spendable = 1, updated_at = ? \
+             WHERE output_id = ? AND spendable = 0 AND spent_by IS NULL",
+        )
+        .bind(now)
+        .bind(output_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected());
+    }
+    if held.spenders.is_empty() {
+        record_withheld(&mut *conn, output_id, txid, vout, now).await?;
+    }
+    Ok(0)
+}
+
+/// The outputs of the row `transaction_id` of `txid`, which read failed and
+/// a checked proof is completing in the caller's write: each one the
+/// failure took back (not spendable, no spender recorded, in a basket)
+/// becomes spendable, unless a transaction this store holds spends it or an
+/// unread row could hide one. The search runs on the writer: a proof of a
+/// row that read failed is rare. Answers how many were set spendable.
+pub(crate) async fn offer_proven_outputs(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+    txid: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT output_id, vout FROM outputs \
+         WHERE transaction_id = ? AND basket_id IS NOT NULL \
+           AND spendable = 0 AND spent_by IS NULL \
+         ORDER BY output_id",
+    )
+    .bind(transaction_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut offered = 0;
+    for (output_id, vout) in rows {
+        let vout = vout as u32;
+        let held = stored_spenders_of_output(&mut *conn, output_id, txid, vout).await?;
+        offered += offer_unless_held(&mut *conn, output_id, txid, vout, &held, now).await?;
+    }
+    Ok(offered)
 }

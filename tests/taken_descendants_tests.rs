@@ -9,6 +9,8 @@
 //!    change and `E`, and ends `X`.
 //! 2. A failed payment a source shows is raised, and the status review
 //!    leaves it raised.
+//! 3. A checked proof of a payment that read failed locks its coins and
+//!    gives its change back.
 #![cfg(feature = "sqlite")]
 
 use std::sync::Arc;
@@ -292,6 +294,16 @@ impl World {
         assert_eq!(self.words(t).await, "failed/invalid");
         assert_eq!(self.coin(change).await, (false, None));
     }
+
+    async fn push_proof(&self, t: &Tx) {
+        let path = MerklePath::from_coinbase_txid(&t.txid, HEIGHT).to_binary();
+        let said = self
+            .s
+            .ingest_push_proof(&t.txid, &path, HEIGHT, &"cc".repeat(32))
+            .await
+            .unwrap();
+        assert!(format!("{said:?}").contains("Ingested"), "{said:?}");
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -539,5 +551,78 @@ async fn the_raise_records_the_source_that_showed_the_payment() {
         };
         assert_eq!(word(BROADCAST_PROVIDER_CHAIN).await.as_deref(), chain);
         assert_eq!(word(PROVIDER_TAAL_ARC).await.as_deref(), taal);
+    }
+}
+
+/// A pushed proof of a payment that read failed: its coins read spent by it
+/// again and its change is spendable again.
+#[tokio::test]
+async fn a_proof_makes_a_payment_that_read_failed_whole() {
+    let w = World::made().await;
+    w.ended(&w.c, w.coin_c, w.change_c).await;
+    w.push_proof(&w.c).await;
+    assert_eq!(w.words(&w.c).await, "completed/completed");
+    assert_eq!(w.coin(w.coin_c).await, (false, Some(w.c.id)));
+    assert_eq!(w.coin(w.change_c).await, (true, None));
+}
+
+/// The coin another live payment took meanwhile stays that payment's, and
+/// nothing of that payment is written. One a failed payment still names is
+/// the proven payment's.
+#[tokio::test]
+async fn a_coin_another_payment_took_meanwhile_stays_as_it_reads() {
+    for (status, request) in [("sending", "unsent"), ("failed", "invalid")] {
+        let w = World::made().await;
+        w.ended(&w.c, w.coin_c, w.change_c).await;
+        let source: String = sqlx::query_scalar("SELECT txid FROM outputs WHERE output_id = ?")
+            .bind(w.coin_c)
+            .fetch_one(w.s.pool())
+            .await
+            .unwrap();
+        let user = w.auth.user_id.unwrap();
+        let d = spending(&[(&source, 1)], 1, 900);
+        let d = row(&w.s, user, d, status, request).await;
+        w.sql(&format!(
+            "UPDATE outputs SET spendable = 0, spent_by = {} WHERE output_id = {}",
+            d.id, w.coin_c
+        ))
+        .await;
+        let before = w.marks(&d).await;
+        w.push_proof(&w.c).await;
+        assert_eq!(w.words(&w.c).await, "completed/completed");
+        let holder = if status == "failed" { w.c.id } else { d.id };
+        assert_eq!(w.coin(w.coin_c).await, (false, Some(holder)), "{status}");
+        assert_eq!(w.words(&d).await, format!("{status}/{request}"));
+        assert_eq!(w.marks(&d).await, before);
+        assert_eq!(w.coin(w.change_c).await, (true, None));
+    }
+}
+
+/// An output of the proven payment that names a spender, that a held
+/// transaction spends by its bytes, or that is in no basket is not offered.
+#[tokio::test]
+async fn an_output_already_spent_is_not_offered_by_the_proof() {
+    for case in ["names a spender", "spent by its bytes", "in no basket"] {
+        let w = World::made().await;
+        w.ended(&w.c, w.coin_c, w.change_c).await;
+        let sql = match case {
+            "names a spender" => format!(
+                "UPDATE outputs SET spent_by = {} WHERE output_id = {}",
+                w.e.id, w.change_c
+            ),
+            "in no basket" => format!(
+                "UPDATE outputs SET basket_id = NULL WHERE output_id = {}",
+                w.change_c
+            ),
+            _ => format!(
+                "UPDATE transactions SET status = 'sending' WHERE transaction_id = {}",
+                w.e.id
+            ),
+        };
+        w.sql(&sql).await;
+        w.push_proof(&w.c).await;
+        assert_eq!(w.words(&w.c).await, "completed/completed", "{case}");
+        assert!(!w.coin(w.change_c).await.0, "{case}");
+        assert_eq!(w.coin(w.coin_c).await, (false, Some(w.c.id)), "{case}");
     }
 }

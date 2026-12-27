@@ -1,6 +1,8 @@
 //! The recovery of a `failed` row beside a proof row this store's tracker
 //! refutes, called from the refuted arms of the status review's pass
-//! (`invalid_beside_proof.rs`), inside the pass's one write.
+//! (`invalid_beside_proof.rs`), inside the pass's one write; and what a
+//! checked proof gives back to a `failed` row it completes
+//! (`make_proven_rows_whole_on`), inside the proof's one write.
 
 use super::storage_sqlx::append_req_history_note;
 use crate::Result;
@@ -115,6 +117,83 @@ pub(super) async fn recover_failed_rows_on(
     .execute(&mut *tx)
     .await?;
     Ok(recovered)
+}
+
+/// In the write of a checked proof of `txid`, before its rows are written
+/// `completed`: a row that reads `failed` gets back what its failure took,
+/// so it reads as a row that never failed does.
+///
+/// - Each coin of the row's user at one of its input outpoints reads spent
+///   by it again: a coin that records no spender, or one that names a
+///   `failed` transaction. A coin another transaction that is not `failed`
+///   holds stays that one's, and nothing of that transaction is written.
+/// - Each output of the row the failure took back is spendable again, where
+///   nothing this store holds spends it (`offer_proven_outputs`).
+///
+/// The inputs are read from the row's own bytes, else the proof row's, and
+/// only from bytes that hash to `txid`. Returns how many rows it wrote for.
+pub(super) async fn make_proven_rows_whole_on(
+    tx: &mut sqlx::SqliteConnection,
+    txid: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<usize> {
+    #[allow(clippy::type_complexity)]
+    let failed: Vec<(i64, i64, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT t.transaction_id, t.user_id, t.raw_tx, p.raw_tx FROM transactions t \
+         LEFT JOIN proven_txs p ON p.txid = t.txid \
+         WHERE t.txid = ? AND t.status = 'failed'",
+    )
+    .bind(txid)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (transaction_id, user_id, own, proven) in &failed {
+        let parsed = [own, proven].into_iter().flatten().find_map(|raw| {
+            bsv_rs::transaction::Transaction::from_binary(raw)
+                .ok()
+                .filter(|t| t.id() == txid)
+        });
+        let mut locked = 0;
+        match parsed {
+            Some(parsed) => {
+                for (source_txid, vout) in
+                    super::internalize_action::extract_input_outpoints(&parsed)
+                {
+                    locked += sqlx::query(
+                        "UPDATE outputs SET spendable = 0, spent_by = ?1, updated_at = ?2 \
+                         WHERE txid = ?3 AND vout = ?4 AND user_id = ?5 \
+                           AND (spendable = 1 OR spent_by IS NOT ?1) \
+                           AND (spent_by IS NULL OR spent_by IN \
+                                (SELECT transaction_id FROM transactions WHERE status = 'failed'))",
+                    )
+                    .bind(transaction_id)
+                    .bind(now)
+                    .bind(&source_txid)
+                    .bind(i64::from(vout))
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                }
+            }
+            None => tracing::warn!(
+                txid = %txid,
+                transaction_id,
+                "proof of a failed row: no bytes that hash to its txid, its coins are not read"
+            ),
+        }
+        let offered =
+            super::stored_spenders::offer_proven_outputs(&mut *tx, *transaction_id, txid, now)
+                .await?;
+        tracing::warn!(
+            txid = %txid,
+            transaction_id,
+            coins_locked = locked,
+            outputs_offered = offered,
+            marker = "proof_makes_failed_row_whole",
+            "a checked proof completes a transaction that read failed: its coins read spent by it, its outputs spendable"
+        );
+    }
+    Ok(failed.len())
 }
 
 /// After a refuted arm beside a `completed` request: where every

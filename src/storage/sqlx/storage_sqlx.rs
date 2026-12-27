@@ -3223,7 +3223,9 @@ impl StorageSqlx {
     /// 3. `INSERT OR IGNORE INTO proven_txs` (raw_tx sourced from existing
     ///    transactions / proven_tx_reqs rows), and record that this row's
     ///    root was checked.
-    /// 4. Mark the proven_tx_req and transaction `completed`.
+    /// 4. Where the transaction read `failed`, its coins read spent by it
+    ///    again and its outputs spendable again.
+    /// 5. Mark the proven_tx_req and transaction `completed`.
     ///
     /// Invalid or unverifiable proofs are NEVER stored; the outcome tells the
     /// caller whether to retry (see [`ProofIngestOutcome`]).
@@ -3376,6 +3378,9 @@ impl StorageSqlx {
             | StoreProofOutcome::Unchanged { proven_tx_id } => proven_tx_id,
         };
         let now = chrono::Utc::now();
+
+        // A row that read `failed` gets back what its failure took.
+        super::failed_row_recovery::make_proven_rows_whole_on(&mut tx, txid, now).await?;
 
         // Update proven_tx_req to completed
         sqlx::query(
