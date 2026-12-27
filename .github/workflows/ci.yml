@@ -301,6 +301,17 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo clippy --all-targets --no-default-features --features remote -- -D warnings
 
+      # The slice two consumers build (#1048), and every feature at once: the
+      # tests gated on `bench-support` and the builds behind `mysql` and the
+      # two off-by-default features are linted by this run alone.
+      - name: Clippy (sqlite only)
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: cargo clippy --all-targets --no-default-features --features sqlite -- -D warnings
+
+      - name: Clippy (every feature)
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
       # The committed dependency rules (deny.toml, #1034): a crate the rules ban,
       # a licence they do not allow, a source that is not the registry. The
       # advisory list is not read here: it changes by the day, and a pull
