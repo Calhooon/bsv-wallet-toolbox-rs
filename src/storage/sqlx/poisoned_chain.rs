@@ -48,7 +48,6 @@
 //! ended before. The report names each one left and why
 //! ([`PoisonReport::left`]), on a dry run too. A checked proof settles them.
 
-use super::storage_sqlx::history_when_taken;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -61,8 +60,9 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::WalletServices;
 
+use super::competitor_proof::TakeRows;
 use super::ended_line::{double_spends_of, end_rows_on, end_these_on, ending_of, With};
-use super::held::Held;
+use super::held::{beaten_at_depth_on, Held};
 use super::spends::Line;
 use super::storage_sqlx::StorageSqlx;
 
@@ -498,10 +498,13 @@ impl StorageSqlx {
     }
 
     /// Asks the status source about `txid` and, where it holds it (mempool or
-    /// chain), writes what a retire's real run writes for such a root: the
-    /// request `unmined`, a `sending` row `unproven`, the source on record.
-    /// Answers whether it holds it. Retires nothing, whatever the answer
-    /// (#1027); an error where the source could not look.
+    /// chain), writes what a retire's real run writes for such a root: its
+    /// word, as every take is applied (`competitor_proof::apply_take_on`): the
+    /// request `unmined`, the row `unproven`, one the wallet gave up taken back
+    /// with its coins, the source on record. Answers whether it holds it:
+    /// `false`, nothing written, where another transaction's checked proof has
+    /// beaten it (`held.rs`). Retires nothing, whatever the answer (#1027); an
+    /// error where the source could not look.
     pub async fn raise_if_held(&self, services: &dyn WalletServices, txid: &str) -> Result<bool> {
         self.held_by_a_source(services, txid, true).await
     }
@@ -521,33 +524,19 @@ impl StorageSqlx {
         if !answer.is_alive() {
             return Ok(false);
         }
+        // A source's word is none against the proof that has beaten it.
+        let mut conn = self.pool().acquire().await?;
+        if beaten_at_depth_on(&mut conn, txid).await? {
+            return Ok(false);
+        }
+        drop(conn);
         // Chain evidence, so no reconciler re-examines the same root every
         // pass.
-        self.record_broadcast_status_quiet(txid, BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)
-            .await;
+        let (chain, seen) = (BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN);
+        self.record_broadcast_status_quiet(txid, chain, seen).await;
         if raise {
-            let now = Utc::now();
-            let mut write = self.write_tx().await?;
-            sqlx::query(
-                concat!(
-                    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ?, history = ",
-                    history_when_taken!(),
-                    " WHERE txid = ? AND status IN ('unsent', 'sending', 'unknown', 'callback', 'unconfirmed', 'invalid')"
-                ),
-            )
-            .bind(now)
-            .bind(txid)
-            .execute(&mut *write)
-            .await?;
-            sqlx::query(
-                "UPDATE transactions SET status = 'unproven', updated_at = ? \
-                 WHERE txid = ? AND status IN ('sending', 'unproven')",
-            )
-            .bind(now)
-            .bind(txid)
-            .execute(&mut *write)
-            .await?;
-            super::storage_sqlx::commit(write).await?;
+            self.apply_take(txid, &[(chain, seen)], TakeRows::Held)
+                .await?;
         }
         Ok(true)
     }

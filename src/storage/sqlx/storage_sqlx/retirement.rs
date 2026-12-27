@@ -367,7 +367,7 @@ impl StorageSqlx {
     }
 
     /// The competitor lookup, then the one write that applies a take.
-    async fn apply_take(
+    pub(in super::super) async fn apply_take(
         &self,
         txid: &str,
         takers: &[(&str, &str)],

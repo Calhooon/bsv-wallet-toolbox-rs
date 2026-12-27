@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use sqlx::{Row, SqliteConnection};
 
+use super::contested_change::shown_mined_on;
 use super::kept_script::KeptScripts;
 use super::locked_inputs::{
     locked_verdict_label, LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN,
@@ -351,9 +352,14 @@ impl StorageSqlx {
 
     /// Gives back each coin of `unspent` that `id` still holds, `failed` in
     /// this write too, but one a checked proof showed spent or another
-    /// standing transaction spends. Those given back.
+    /// standing transaction spends; none where a proof that came since the end
+    /// shows `id` itself in the chain. Those given back.
     async fn give_back(&self, id: i64, unspent: &[(i64, i64)]) -> Result<HashSet<i64>> {
         let mut write = self.write_tx().await?;
+        if !shown_mined_on(&mut write, &[id]).await?.is_empty() {
+            write.rollback().await?;
+            return Ok(HashSet::new());
+        }
         let mut released = Vec::new();
         for (output_id, _) in unspent {
             let freed = sqlx::query(

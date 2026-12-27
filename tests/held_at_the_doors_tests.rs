@@ -9,11 +9,13 @@ mod common;
 #[path = "common/standing.rs"]
 mod standing;
 
+use async_trait::async_trait;
 use bsv_rs::primitives::PrivateKey;
+use bsv_rs::transaction::ChainTracker;
 use bsv_rs::transaction::{MerklePath, Transaction, TransactionInput, TransactionOutput};
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
-use bsv_wallet_toolbox_rs::services::{GetStatusForTxidsResult, TxStatusDetail};
-use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx};
+use bsv_wallet_toolbox_rs::services::*;
+use bsv_wallet_toolbox_rs::{MonitorStorage, Result as ToolboxResult, StorageSqlx};
 use standing::*;
 
 struct Line {
@@ -334,5 +336,174 @@ async fn a_taken_request_beside_an_ended_row_is_not_retired() {
     let before = read(&line).await;
     let said = aborted_or_retired(&line, "retire", &line.p).await;
     assert!(said.is_err(), "{said:?}");
+    assert_eq!(read(&line).await, before);
+}
+
+/// Services by which every coin reads unspent, and which bring the proof of
+/// `mined` when the first is asked of.
+struct ProofComesMeanwhile {
+    inner: MockWalletServices,
+    store: StorageSqlx,
+    mined: String,
+}
+
+#[async_trait]
+impl WalletServices for ProofComesMeanwhile {
+    async fn is_utxo(&self, _: &str, _: u32, _: &[u8]) -> UtxoVerdict {
+        if word(&self.store, &self.mined).await != "completed" {
+            mined(&self.store, &self.mined).await;
+        }
+        UtxoVerdict::UnspentHint
+    }
+    async fn get_chain_tracker(&self) -> ToolboxResult<&dyn ChainTracker> {
+        self.inner.get_chain_tracker().await
+    }
+    async fn get_height(&self) -> ToolboxResult<u32> {
+        self.inner.get_height().await
+    }
+    async fn get_header_for_height(&self, height: u32) -> ToolboxResult<Vec<u8>> {
+        self.inner.get_header_for_height(height).await
+    }
+    async fn hash_to_header(&self, hash: &str) -> ToolboxResult<BlockHeader> {
+        self.inner.hash_to_header(hash).await
+    }
+    async fn get_raw_tx(&self, txid: &str, next: bool) -> ToolboxResult<GetRawTxResult> {
+        self.inner.get_raw_tx(txid, next).await
+    }
+    async fn get_merkle_path(&self, txid: &str, next: bool) -> ToolboxResult<GetMerklePathResult> {
+        self.inner.get_merkle_path(txid, next).await
+    }
+    async fn post_beef(&self, beef: &[u8], txids: &[String]) -> ToolboxResult<Vec<PostBeefResult>> {
+        self.inner.post_beef(beef, txids).await
+    }
+    async fn get_utxo_status(
+        &self,
+        output: &str,
+        format: Option<GetUtxoStatusOutputFormat>,
+        outpoint: Option<&str>,
+        next: bool,
+    ) -> ToolboxResult<GetUtxoStatusResult> {
+        self.inner
+            .get_utxo_status(output, format, outpoint, next)
+            .await
+    }
+    async fn get_status_for_txids(
+        &self,
+        txids: &[String],
+        next: bool,
+    ) -> ToolboxResult<GetStatusForTxidsResult> {
+        self.inner.get_status_for_txids(txids, next).await
+    }
+    async fn get_bsv_exchange_rate(&self) -> ToolboxResult<f64> {
+        self.inner.get_bsv_exchange_rate().await
+    }
+    async fn get_fiat_exchange_rate(
+        &self,
+        currency: FiatCurrency,
+        base: Option<FiatCurrency>,
+    ) -> ToolboxResult<f64> {
+        self.inner.get_fiat_exchange_rate(currency, base).await
+    }
+    fn hash_output_script(&self, script: &[u8]) -> String {
+        self.inner.hash_output_script(script)
+    }
+    async fn n_lock_time_is_final(&self, lock_time: u32) -> ToolboxResult<bool> {
+        self.inner.n_lock_time_is_final(lock_time).await
+    }
+    async fn n_lock_time_is_final_for_tx(&self, input: NLockTimeInput) -> ToolboxResult<bool> {
+        self.inner.n_lock_time_is_final_for_tx(input).await
+    }
+    async fn get_beef(&self, txid: &str, known: &[String]) -> ToolboxResult<GetBeefResult> {
+        self.inner.get_beef(txid, known).await
+    }
+}
+
+/// The coins of an ended line are asked after once its end is written. The
+/// proof of a transaction built on it that comes meanwhile shows the line in
+/// the chain: no coin it spends is given back.
+#[tokio::test]
+async fn a_coin_is_not_given_back_once_a_mined_grandchild_shows_it_spent() {
+    let line = line().await;
+    let store = &line.store;
+    set_words(store, &line.h, "unproven", "unmined").await;
+    let grandchild = pay(&line.w, 3000).await;
+    for txid in [&line.p, &line.h, &grandchild] {
+        set_words(store, txid, "sending", "unsent").await;
+    }
+    let services = ProofComesMeanwhile {
+        inner: absent(&line.p),
+        store: store.clone(),
+        mined: grandchild.clone(),
+    };
+    let done = store.retire_poisoned_chain(&services, &line.p, "invalid", true);
+    let report = done.await.unwrap();
+    assert_eq!(report.failed, 3);
+    assert_eq!(word(store, &grandchild).await, "completed");
+    let coins = (
+        coin(store, &line.funds[0]).await,
+        coin(store, &line.funds[1]).await,
+    );
+    let own = |txid: &String| (false, Some(txid.clone()));
+    assert_eq!(coins, (own(&line.p), own(&line.h)));
+    assert_eq!((report.restored, report.kept), (0, 2));
+}
+
+/// A line that evidence has ended does not stand on a status source's old
+/// word of it: the review ends it at the depth, and not short of it.
+#[tokio::test]
+async fn an_old_word_of_a_status_source_keeps_no_beaten_line() {
+    let mut wrong = Vec::new();
+    for of_the_root in [true, false] {
+        for gate in [HEIGHT - 1, HEIGHT] {
+            let line = beaten("unproven").await;
+            let of = if of_the_root { &line.p } else { &line.h };
+            line.store
+                .mark_transaction_seen_on_network_by(of, "chain")
+                .await
+                .unwrap();
+            set_words(&line.store, &line.p, "failed", "doubleSpend").await;
+            at_the_gate(&line.store, gate).await;
+            MonitorStorage::review_status(&line.store).await.unwrap();
+            let ended = word(&line.store, &line.h).await == "failed";
+            if ended != (gate == HEIGHT) {
+                let after = read(&line).await;
+                wrong.push(format!("the root's {of_the_root}, gate {gate}: {after}"));
+            }
+        }
+    }
+    told(&wrong);
+}
+
+/// `raise_if_held` applies a status source's word as every take is: a payment
+/// given up is taken back with its coin, and a beaten one is not raised.
+#[tokio::test]
+async fn a_root_a_source_holds_is_raised_as_every_take_is() {
+    let known = |txid: &str| {
+        MockWalletServices::builder()
+            .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                name: "status".into(),
+                status: "success".into(),
+                error: None,
+                results: vec![TxStatusDetail::new(txid, "known", Some(0))],
+            }))
+            .build()
+    };
+    let line = line().await;
+    set_words(&line.store, &line.h, "failed", "invalid").await;
+    set_words(&line.store, &line.p, "sending", "unsent").await;
+    abort(&line.w, &line.p).await;
+    assert!(coin(&line.store, &line.funds[0]).await.0);
+    let raised = line.store.raise_if_held(&known(&line.p), &line.p).await;
+    assert!(raised.unwrap());
+    let after = read(&line).await;
+    assert_eq!(
+        after,
+        "P unproven/unmined H failed/invalid coins [\"P\", \"H\"]"
+    );
+
+    let line = beaten("sending").await;
+    let before = read(&line).await;
+    let raised = line.store.raise_if_held(&known(&line.p), &line.p).await;
+    assert!(!raised.unwrap());
     assert_eq!(read(&line).await, before);
 }

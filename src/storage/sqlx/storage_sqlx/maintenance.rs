@@ -141,6 +141,17 @@ async fn update_by_ids_on(
 }
 
 impl StorageSqlx {
+    /// The chain evidence held for `txid`, but where another transaction's
+    /// checked proof has beaten it (`held.rs`).
+    async fn standing_evidence_for(&self, txid: &str) -> Result<Option<String>> {
+        let Some(evidence) = super::abort_action::chain_evidence_for(self, txid).await? else {
+            return Ok(None);
+        };
+        let mut conn = self.pool().acquire().await?;
+        let beaten = super::super::held::beaten_at_depth_on(&mut conn, txid).await?;
+        Ok((!beaten).then_some(evidence))
+    }
+
     pub(super) async fn review_status_for_user(
         &self,
         auth: &AuthId,
@@ -506,7 +517,8 @@ impl StorageSqlx {
         // as the records of what is built on an ended one have it
         // (`contested_change`). Outside inputs are released only on
         // verification. A root with a completed
-        // descendant, or a descendant with chain evidence, is left.
+        // descendant, or a descendant with chain evidence, is left, but where
+        // a competitor's proof has beaten that one: its word is an old one.
         let roots: Vec<(i64, String)> = sqlx::query_as(
             r#"
             WITH spent(maker, child) AS (
@@ -533,7 +545,7 @@ impl StorageSqlx {
         if !roots.is_empty() {
             let mut retired = 0usize;
             for (transaction_id, txid) in &roots {
-                if let Some(evidence) = super::abort_action::chain_evidence_for(self, txid).await? {
+                if let Some(evidence) = self.standing_evidence_for(txid).await? {
                     tracing::warn!(
                         txid = %txid,
                         evidence = %evidence,
@@ -557,9 +569,7 @@ impl StorageSqlx {
                 }
                 let mut evidenced = None;
                 for descendant in &descendants {
-                    if let Some(evidence) =
-                        super::abort_action::chain_evidence_for(self, &descendant.txid).await?
-                    {
+                    if let Some(evidence) = self.standing_evidence_for(&descendant.txid).await? {
                         evidenced = Some((descendant.txid.clone(), evidence));
                         break;
                     }
