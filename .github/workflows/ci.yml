@@ -301,6 +301,16 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo clippy --all-targets --no-default-features --features remote -- -D warnings
 
+      # A MEASUREMENT, NOT FOR MERGING (#1048): are these two slices clean today,
+      # and what does each cost beside the two above.
+      - name: MEASURE Clippy, sqlite alone
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: cargo clippy --all-targets --no-default-features --features sqlite -- -D warnings
+
+      - name: MEASURE Clippy, every feature
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
       # The committed dependency rules (deny.toml, #1034): a crate the rules ban,
       # a licence they do not allow, a source that is not the registry. The
       # advisory list is not read here: it changes by the day, and a pull
