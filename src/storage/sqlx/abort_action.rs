@@ -46,8 +46,9 @@
 //! that stands (any status but `failed`), is not released: it is spent by
 //! that one (`stored_spenders::close_if_spent_here`, the same rule at every
 //! release and every opening of a transaction's own outputs).
-//! A proven descendant refuses the abort too (`contested_change::shown_mined_on`). The monitor still uses
-//! `chain_evidence_for`; that check is not the abort rule.
+//! A `completed` descendant refuses the abort too, its proof checked or not
+//! (`held.rs`). The monitor still uses `chain_evidence_for`; that check is not
+//! the abort rule.
 
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BroadcastStatus, BROADCAST_PROVIDER_CHAIN};
@@ -208,7 +209,12 @@ pub(crate) async fn abort_on(
         };
         let held = match own {
             Some(word) => Some(Held::itself(word)),
-            None => held_through_another(storage, &mut db_tx, &line, &rows).await?,
+            // Or through one built on it, a `completed` one whether this
+            // store checked its proof or not.
+            None => {
+                let mut held = storage.held_on(&mut db_tx, &line, &rows).await?;
+                rows.iter().find_map(|id| held.remove(id))
+            }
         };
         if let Some(held) = held {
             let refusal = held.refusal("abort action", txid, "aborted");
@@ -226,23 +232,6 @@ pub(crate) async fn abort_on(
         AbortKind::Pending => abort_pending(storage, db_tx, &tx, &mut line, by).await,
         AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx, &mut line).await,
     }
-}
-
-/// Whether one of `rows`, the transaction's own, is held through one built on
-/// it. Where one built on it is `completed` its proof is the answer, which the
-/// abort of a broadcast transaction gives.
-async fn held_through_another(
-    storage: &StorageSqlx,
-    conn: &mut SqliteConnection,
-    line: &Line,
-    rows: &[i64],
-) -> Result<Option<Held>> {
-    let mut built = line.walk(rows).into_iter();
-    if built.any(|(id, _)| line.members[&id].status == "completed") {
-        return Ok(None);
-    }
-    let mut held = storage.held_on(conn, line, rows).await?;
-    Ok(rows.iter().find_map(|id| held.remove(id)))
 }
 
 /// The abort of a never-broadcast transaction.
@@ -338,23 +327,6 @@ async fn abort_broadcast(
             tx.status
         ))
     })?;
-
-    // Everything built on it goes with it, unless something is proven,
-    // which means the transaction is on chain after all.
-    let rows = line.members.iter();
-    let roots: Vec<i64> = rows
-        .filter(|(_, m)| m.txid.as_deref() == Some(txid))
-        .map(|(id, _)| *id)
-        .collect();
-    let descendants = line.walk(&roots);
-    let members = descendants.iter().map(|(id, _)| &line.members[id]);
-    if let Some(proven) = members.into_iter().find(|m| m.status == "completed") {
-        return Err(Error::InvalidTransactionStatus(format!(
-            "cannot abort action: transaction {} has a proven descendant {}, so it is on chain",
-            txid,
-            proven.txid.as_deref().unwrap_or_default()
-        )));
-    }
 
     let now = Utc::now();
 
@@ -1798,13 +1770,17 @@ mod tests {
         )
         .await
         .unwrap_err();
-        match err {
-            Error::InvalidTransactionStatus(msg) => {
-                assert!(msg.contains("proven descendant"), "{}", msg);
-                assert!(msg.contains(&c.d_txid), "{}", msg);
-            }
-            other => panic!("Expected InvalidTransactionStatus, got: {:?}", other),
-        }
+        // Typed as every refusal of a payment that is held (bsv-rs #439).
+        assert!(
+            matches!(err, Error::SdkError(bsv_rs::Error::AbortAccepted(_))),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("built on it, has a recorded acceptance"),
+            "{msg}"
+        );
+        assert!(msg.contains(&c.d_txid), "{msg}");
         assert_eq!(get_transaction_status(&storage, c.a).await, "sending");
         assert!(!is_output_spendable(&storage, c.coin_a).await);
     }
