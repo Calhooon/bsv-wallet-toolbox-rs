@@ -736,7 +736,7 @@ conflict and a script or policy failure stay refusals.
 | Arcade | `POST /tx` 2xx with the current word (`SEEN_ON_NETWORK`, `MINED`, ...); `POST /txs` 202 counts it in `duplicates` | `/tx`: a take under the named txid; `/txs`: the member's own status read (above) |
 | Classic ARC | `POST /v1/tx` 200 with the current word | a take |
 | WhatsOnChain | non-2xx, body `unexpected response code 500: Transaction already in the mempool`; `Transaction already in block chain`. The node's `257: txn-already-known` is a fault, as at the reference | a take (`data` `already-in-mempool` or `already-known`), read after `mempool-conflict` (double spend) and `Missing inputs` (orphan) |
-| Bitails | 201 with `[{"error":{"code":-27,"message":"already-in-mempool"}}]`, the code a JSON number or a string | a take (`data` `already-in-mempool`); `-25` a double spend or an orphan by its message |
+| Bitails | 201 with `[{"error":{"code":-27,"message":"already-in-mempool"}}]`, the code a JSON number or a string; or `-26` or `-25` with the node's word that it has it (`node_word::has_it`: `257: txn-already-known`), whichever code carries it (#1020) | a take (`data` `already-in-mempool`); any other `-25` a double spend or an orphan by its message, any other `-26` a fault |
 
 Witnesses: `already_known_tests.rs`.
 

@@ -406,7 +406,9 @@ impl Bitails {
             let holding = error.holding();
 
             match code.as_str() {
-                error_codes::ALREADY_IN_MEMPOOL => {
+                // The node has it already: `-27`, or its own word for that
+                // under a code it refuses with (`-26`, `257: txn-already-known`).
+                _ if holding == Holding::Holds => {
                     return Ok(PostTxResultForTxid {
                         txid,
                         status: "success".to_string(),

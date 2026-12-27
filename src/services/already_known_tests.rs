@@ -8,7 +8,7 @@ use bsv_rs::transaction::{Beef, MerklePath};
 
 use super::provider_entry_tests::spending;
 use super::providers::arcade::Arcade;
-use super::{Arc, Bitails, Chain, WhatsOnChain};
+use super::{Arc, Bitails, Chain, Holding, WhatsOnChain};
 
 /// A proven parent and an unproven T spending it: the BEEF, T's txid and
 /// T's bytes.
@@ -88,13 +88,29 @@ async fn whatsonchain_already_known_is_a_take() {
 }
 
 /// Bitails answers per transaction with an error code, a JSON number or a
-/// string: -27 (already in the mempool) is a take; -25 with a conflict
-/// word stays a double spend.
+/// string: -27 (already in the mempool) is a take, and so is the node's word
+/// that it has the transaction under any code it relays (`-26`, `-25`); a
+/// conflict stays a double spend and a script failure a fault.
 #[tokio::test]
 async fn bitails_already_in_mempool_is_a_take() {
     let (_, txid, raw) = one();
     // (the body, take, double spend)
     let cells = [
+        (
+            r#"[{"error":{"code":-26,"message":"257: txn-already-known"}}]"#,
+            true,
+            false,
+        ),
+        (
+            r#"[{"error":{"code":"-26","message":"txn-already-known"}}]"#,
+            true,
+            false,
+        ),
+        (
+            r#"[{"error":{"code":-25,"message":"Transaction already in the mempool"}}]"#,
+            true,
+            false,
+        ),
         (
             r#"[{"error":{"code":-27,"message":"already-in-mempool"}}]"#,
             true,
@@ -126,7 +142,19 @@ async fn bitails_already_in_mempool_is_a_take() {
         assert_eq!(entry.is_success(), take, "{body}: {entry:?}");
         assert_eq!(entry.double_spend, double_spend, "{body}: {entry:?}");
         assert!(!entry.service_error, "{body}: {entry:?}");
+        assert!(!entry.orphan_mempool, "{body}: {entry:?}");
+        if take {
+            assert_eq!(entry.holding, Holding::Holds, "{body}");
+            assert_eq!(entry.data.as_deref(), Some("already-in-mempool"), "{body}");
+        }
     }
+    // Under the same code a word that is no "has it" is no take.
+    let mut server = super::mock_server().await;
+    let failed = r#"[{"error":{"code":-26,"message":"16: mandatory-script-verify-flag-failed"}}]"#;
+    let posted = server.mock("POST", "/tx/broadcast/multi").with_status(201);
+    let _posted = posted.with_body(failed).create_async().await;
+    let bitails = Bitails::with_base_url(Chain::Main, &format!("{}/", server.url()));
+    assert!(!bitails.broadcast(&raw).await.unwrap().is_success());
 }
 
 /// Classic ARC answers a repeat with 200 and the transaction's current

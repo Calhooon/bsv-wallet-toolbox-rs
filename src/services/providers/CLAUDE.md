@@ -156,7 +156,7 @@ Bitails::new(Chain::Test, BitailsConfig::with_api_key("key"))?;
 **Error Codes:**
 | Code | Constant | Meaning |
 |------|----------|---------|
-| "-27" | `ALREADY_IN_MEMPOOL` | Transaction already known (treated as success) |
+| "-27" | `ALREADY_IN_MEMPOOL` | Transaction already known (treated as success, as is `-26` or `-25` with the node's word that it has it) |
 | "-25" | `DOUBLE_SPEND_OR_MISSING_INPUTS` | Double spend or missing input |
 | "ECONNREFUSED" | `ECONNREFUSED` | Connection refused |
 | "ECONNRESET" | `ECONNRESET` | Connection reset |
