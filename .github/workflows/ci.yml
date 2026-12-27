@@ -301,6 +301,14 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo clippy --all-targets --no-default-features --features remote -- -D warnings
 
+      # A MEASUREMENT, NOT FOR MERGING (#1034): does the documentation build with
+      # no warning today, and what does the step cost beside Clippy's cache.
+      - name: MEASURE the documentation build
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo doc --no-deps --features sqlite,remote
+
   # The cross-SDK vectors, the golden fixtures and the mysql-alone build. The
   # vectors and the fixtures build the same `sqlite` test set, so they compile
   # it once.
