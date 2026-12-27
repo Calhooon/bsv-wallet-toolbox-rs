@@ -7,6 +7,8 @@
 //!
 //! 1. Every road that retires what is built on `P` leaves `C`, its coin, its
 //!    change and `E`, and ends `X`.
+//! 2. A failed payment a source shows is raised, and the status review
+//!    leaves it raised.
 #![cfg(feature = "sqlite")]
 
 use std::sync::Arc;
@@ -14,13 +16,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bsv_rs::script::{LockingScript, UnlockingScript};
 use bsv_rs::transaction::{
-    ChainTracker, ChainTrackerError, Transaction, TransactionInput, TransactionOutput,
+    ChainTracker, ChainTrackerError, MerklePath, Transaction, TransactionInput, TransactionOutput,
 };
 use bsv_rs::wallet::AbortActionArgs;
-use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::{
+    BlockHeader, BroadcastStatus, GetMerklePathResult, GetStatusForTxidsResult, TxStatusDetail,
+};
 use bsv_wallet_toolbox_rs::{
     AuthId, MonitorStorage, StorageSqlx, WalletStorageProvider, WalletStorageWriter,
-    PROVIDER_ARCADE_V2, PROVIDER_TAAL_ARC,
+    BROADCAST_PROVIDER_CHAIN, PROVIDER_ARCADE_V2, PROVIDER_TAAL_ARC,
 };
 
 const LOCK: &str = "76a914dbc0a7c84983c5bf199b7b2d41b3acf0408ee5aa88ac";
@@ -263,6 +268,30 @@ impl World {
             .unwrap()
             .aborted
     }
+
+    /// `t` as an ended payment reads: failed, its request `invalid`, the
+    /// memory's rows `rejected`, `coin` offered again, `change` dead, and
+    /// `E`, which would spend that change, failed with it.
+    async fn ended(&self, t: &Tx, coin: i64, change: i64) {
+        assert!(self
+            .s
+            .mark_transaction_rejected(&t.txid, false)
+            .await
+            .unwrap());
+        self.sql(&format!(
+            "UPDATE outputs SET spendable = 1, spent_by = NULL WHERE output_id = {coin}"
+        ))
+        .await;
+        self.sql(&format!(
+            "UPDATE transactions SET status = 'failed' WHERE transaction_id = {}",
+            self.e.id
+        ))
+        .await;
+        self.sql("UPDATE proven_tx_reqs SET updated_at = '2020-01-01T00:00:00+00:00'")
+            .await;
+        assert_eq!(self.words(t).await, "failed/invalid");
+        assert_eq!(self.coin(change).await, (false, None));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -408,5 +437,107 @@ async fn a_take_is_the_memorys_word_or_the_own_requests() {
             assert_eq!(w.words(&w.c).await, "failed/invalid", "{case}");
             assert_eq!(w.coin(w.coin_c).await, (true, None), "{case}");
         }
+    }
+}
+
+fn shows(txid: &str, status: &str) -> MockResponse<GetStatusForTxidsResult> {
+    MockResponse::Success(GetStatusForTxidsResult {
+        name: "status".into(),
+        status: "success".into(),
+        error: None,
+        results: vec![TxStatusDetail::new(txid.to_string(), status, Some(3))],
+    })
+}
+
+fn path_of(txid: &str) -> MockResponse<GetMerklePathResult> {
+    MockResponse::Success(GetMerklePathResult {
+        name: Some("path".into()),
+        merkle_path: Some(hex::encode(
+            MerklePath::from_coinbase_txid(txid, HEIGHT).to_binary(),
+        )),
+        header: Some(BlockHeader {
+            version: 1,
+            previous_hash: "bb".repeat(32),
+            merkle_root: txid.into(),
+            time: 1_700_000_000,
+            bits: 0,
+            nonce: 0,
+            hash: "cc".repeat(32),
+            height: HEIGHT,
+        }),
+        error: None,
+        notes: vec![],
+    })
+}
+
+/// A failed payment built on a failed one, shown by the status source: the
+/// review of the round that raised it leaves it, and its proof completes it.
+#[tokio::test]
+async fn a_raised_payment_stays_raised_and_completes() {
+    let w = World::made().await;
+    w.ended(&w.c, w.coin_c, w.change_c).await;
+    assert!(w
+        .s
+        .mark_transaction_rejected(&w.p.txid, false)
+        .await
+        .unwrap());
+    w.s.set_services(Arc::new(
+        MockWalletServices::builder()
+            .get_status_for_txids_response(shows(&w.c.txid, "mined"))
+            .get_merkle_path_response(path_of(&w.c.txid))
+            .build(),
+    ));
+    w.s.un_fail().await.unwrap();
+    assert_eq!(w.words(&w.c).await, "unproven/unmined");
+    w.review().await;
+    assert_eq!(w.words(&w.c).await, "unproven/unmined", "the same round");
+    assert_eq!(w.coin(w.coin_c).await, (false, Some(w.c.id)));
+    w.s.synchronize_transaction_statuses().await.unwrap();
+    assert_eq!(w.words(&w.c).await, "completed/completed");
+    assert_eq!(w.coin(w.coin_c).await, (false, Some(w.c.id)));
+    assert_eq!(w.coin(w.change_c).await, (true, None));
+}
+
+/// The raise records who showed the payment: the chain index for a status
+/// source, the broadcaster itself for a broadcaster's own word.
+#[tokio::test]
+async fn the_raise_records_the_source_that_showed_the_payment() {
+    for by_status in [true, false] {
+        let w = World::made().await;
+        w.ended(&w.c, w.coin_c, w.change_c).await;
+        assert!(w
+            .s
+            .mark_transaction_rejected(&w.p.txid, false)
+            .await
+            .unwrap());
+        let services = if by_status {
+            MockWalletServices::builder()
+                .get_status_for_txids_response(shows(&w.c.txid, "known"))
+                .build()
+        } else {
+            MockWalletServices::builder()
+                .broadcaster_statuses(vec![(PROVIDER_TAAL_ARC.to_string(), BroadcastStatus::Seen)])
+                .build()
+        };
+        w.s.set_services(Arc::new(services));
+        w.s.un_fail().await.unwrap();
+        w.review().await;
+        assert_eq!(w.words(&w.c).await, "unproven/unmined");
+        let word = |provider: &'static str| {
+            let (s, txid) = (w.s.clone(), w.c.txid.clone());
+            async move {
+                s.broadcast_status_of(&txid, provider)
+                    .await
+                    .unwrap()
+                    .map(|r| r.status)
+            }
+        };
+        let (chain, taal) = if by_status {
+            (Some("seen"), None)
+        } else {
+            (None, Some("seen"))
+        };
+        assert_eq!(word(BROADCAST_PROVIDER_CHAIN).await.as_deref(), chain);
+        assert_eq!(word(PROVIDER_TAAL_ARC).await.as_deref(), taal);
     }
 }

@@ -16,6 +16,7 @@ use tokio::sync::RwLock;
 use super::locked_inputs::{LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN};
 use super::poisoned_chain::{PoisonedTx, Reach};
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::services::broadcast_memory::BROADCAST_PROVIDER_CHAIN;
 
 /// What the unfail task's reopen of an output did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4655,9 +4656,9 @@ impl StorageSqlx {
                 // nothing now; they say which case the log line is.
                 let evidence = match self.memory_holds(&req.txid, None, false).await {
                     Some(e) => Some(e),
-                    None => {
-                        Self::network_holds(services.as_ref(), &req.txid, None, false, false).await
-                    }
+                    None => Self::network_holds(services.as_ref(), &req.txid, None, false, false)
+                        .await
+                        .map(|shown| shown.said),
                 };
                 match evidence {
                     Some(evidence) => tracing::info!(
@@ -6177,29 +6178,19 @@ impl MonitorStorage for StorageSqlx {
             // path. A failed transaction is usually failed on ONE
             // broadcaster's word; the one that accepted it is the likeliest
             // to know better.
-            let status_word = match services
-                .get_status_for_txids(std::slice::from_ref(&txid), false)
-                .await
-            {
-                Ok(result) => result
-                    .results
-                    .iter()
-                    .find(|d| d.txid == txid && (d.status == "known" || d.status == "mined"))
-                    .map(|d| format!("status sources {}", d.status)),
-                // Provider error: no evidence from these sources.
-                Err(_) => None,
-            };
-            let evidence = match status_word {
-                Some(word) => Some(word),
-                None => Self::network_holds(services.as_ref(), &txid, None, false, true).await,
-            };
-            match evidence {
-                Some(evidence) => {
-                    self.recover_false_failed_req(req_id, &txid, raw_tx.as_deref(), now)
-                        .await?;
+            match Self::network_holds(services.as_ref(), &txid, None, true, true).await {
+                Some(shown) => {
+                    self.recover_false_failed_req(
+                        req_id,
+                        &txid,
+                        raw_tx.as_deref(),
+                        &shown.source,
+                        now,
+                    )
+                    .await?;
                     tracing::warn!(
                         "un_fail canary: false-failed tx is on network ({}) — recovered txid={}",
-                        evidence,
+                        shown.said,
                         txid
                     );
                 }
@@ -6232,6 +6223,7 @@ impl MonitorStorage for StorageSqlx {
                         req.proven_tx_req_id,
                         &req.txid,
                         req.raw_tx.as_deref(),
+                        BROADCAST_PROVIDER_CHAIN,
                         now,
                     )
                     .await?;
@@ -7534,6 +7526,16 @@ impl StorageSqlx {
 /// transaction one broadcaster refused (Calgooon/zanaadu-v2#357).
 const MEMORY_EVIDENCE_MAX_AGE_SECS: i64 = 2 * 60 * 60;
 
+/// A source that holds a transaction (`StorageSqlx::network_holds`).
+struct NetworkWord {
+    /// What it said, for the log.
+    said: String,
+    /// The broadcast memory's provider the word is recorded under: the
+    /// broadcaster that said it, or the chain index for a status source and
+    /// for a path the chain tracker accepted.
+    source: String,
+}
+
 /// Private helpers for the `MonitorStorage::un_fail` recovery path.
 impl StorageSqlx {
     /// THE FINAL-VERSUS-TRANSIENT RULE for one broadcaster's refusal
@@ -7596,7 +7598,7 @@ impl StorageSqlx {
         refusing: Option<&str>,
         ask_status: bool,
         ask_proof: bool,
-    ) -> Option<String> {
+    ) -> Option<NetworkWord> {
         let txids = [txid.to_string()];
         if ask_status {
             if let Ok(result) = services.get_status_for_txids(&txids, false).await {
@@ -7605,19 +7607,28 @@ impl StorageSqlx {
                     .iter()
                     .find(|d| d.txid == txid && (d.status == "known" || d.status == "mined"))
                 {
-                    return Some(format!("status sources {}", detail.status));
+                    return Some(NetworkWord {
+                        said: format!("status sources {}", detail.status),
+                        source: BROADCAST_PROVIDER_CHAIN.to_string(),
+                    });
                 }
             }
         }
         for (provider, status) in services.get_broadcaster_statuses(txid).await {
             if Some(provider.as_str()) != refusing && status.is_network_evidence() {
-                return Some(format!("{} {}", provider, status.as_str()));
+                return Some(NetworkWord {
+                    said: format!("{} {}", provider, status.as_str()),
+                    source: provider,
+                });
             }
         }
         if ask_proof {
             if let Ok(result) = services.get_merkle_path(txid, false).await {
                 if result.merkle_path.is_some() {
-                    return Some("a merkle path the chain tracker accepted".to_string());
+                    return Some(NetworkWord {
+                        said: "a merkle path the chain tracker accepted".to_string(),
+                        source: BROADCAST_PROVIDER_CHAIN.to_string(),
+                    });
                 }
             }
         }
@@ -7631,14 +7642,27 @@ impl StorageSqlx {
     /// chain (is_utxo) before re-enabling, and the tx's consumed inputs
     /// re-marked spent (they were released when the tx was wrongly failed).
     /// Shared by the Phase A canary and Phase B explicit-'unfail' requests.
+    ///
+    /// The word of the source that showed it is recorded first, `seen` under
+    /// `source`: the status review leaves a transaction that reads so, so
+    /// the one raised here is not ended again for a failed ancestor. Written
+    /// first, a fault after it leaves the row failed and asked again.
     async fn recover_false_failed_req(
         &self,
         req_id: i64,
         txid: &str,
         raw_tx: Option<&[u8]>,
+        source: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
         let services = self.get_services()?;
+
+        self.record_broadcast_status(
+            txid,
+            source,
+            crate::services::broadcast_memory::BROADCAST_STATUS_SEEN,
+        )
+        .await?;
 
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",

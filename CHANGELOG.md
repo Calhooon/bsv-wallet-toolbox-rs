@@ -5,6 +5,7 @@
 ### Fixed
 
 - When a payment ends, a payment built on it that a broadcaster took is left as it is, with its coins, its change and everything built on it, whichever call or pass ended the first one; only a competitor's checked proof ends them all, and what no broadcaster took ends as before.
+- A failed payment that a source shows on the network, once raised, stays raised: the source's word is recorded with the raise, and the status review leaves the payment.
 
 ## [0.13.10] - 2026-11-28
 
