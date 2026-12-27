@@ -576,3 +576,30 @@ async fn a_request_that_waits_beside_an_ended_transaction_is_ended_by_the_pass()
         assert_eq!(services.call_count("post_beef"), 0);
     }
 }
+
+/// A child the rule leaves, met by the send-waiting pass: its ended parent
+/// has another child that is `completed`. The request says once why it is
+/// not offered, and keeps its word.
+#[tokio::test]
+async fn a_request_not_offered_over_an_ended_parent_says_why_once() {
+    let line = line("sending", "unsent").await;
+    set_words(&line.store, &line.p, "failed", "invalid").await;
+    let services = Arc::new(absent(&line.c));
+    line.store
+        .set_services(services.clone() as Arc<dyn WalletServices>);
+    pass(&line.store, 60).await;
+    for _ in 0..3 {
+        MonitorStorage::send_waiting_transactions(&line.store, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+    assert_eq!(services.call_count("post_beef"), 0);
+    assert_eq!(
+        request(&line.store, &line.c).await.as_deref(),
+        Some("unsent")
+    );
+    let history = history(&line.store, &line.c).await;
+    assert_eq!(notes_of(&history, "notOfferedOverEnded"), 1, "{history}");
+    let notes = history["notes"].as_array().unwrap();
+    assert!(notes.iter().any(|note| note["ancestor"] == line.p.as_str()));
+}

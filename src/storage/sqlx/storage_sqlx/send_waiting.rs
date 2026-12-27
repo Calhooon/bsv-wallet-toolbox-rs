@@ -62,7 +62,7 @@ pub(in crate::storage::sqlx) fn history_object(
 
 /// EACH KIND OF NOTE A RULE READS, asked of one note of the request of a txid.
 /// A rule that comes to read another names it here.
-const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 4] = [
+const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 5] = [
     // A broadcaster took the payment: the guard of the abort and the retire.
     history_has_acceptance,
     // Its bytes were handed to one: the recovery of what it was built on.
@@ -72,7 +72,14 @@ const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 4] = [
     |note, _| super::super::post_record::is_submission_started(note),
     // No path proves it: the proof pass says so once.
     |note, _| note["what"] == NOTE_PATH_PROVES_NOTHING,
+    // It is not offered over an ended ancestor: the send-waiting pass says so
+    // once.
+    |note, _| note["what"] == NOTE_NOT_OFFERED,
 ];
+
+/// The note of a request that waits and is not offered: a transaction it is
+/// built on has ended (`ancestor`), and the end left it (`ended_line`).
+const NOTE_NOT_OFFERED: &str = "notOfferedOverEnded";
 
 /// The note of a request ended beside its transaction, which had ended.
 const NOTE_ENDED_WITH_ITS_TRANSACTION: &str = "endedWithItsTransaction";
@@ -354,6 +361,36 @@ impl StorageSqlx {
         Ok(ended)
     }
 
+    /// `req` waits and is not offered, `ancestor` having ended: said on its
+    /// history and in the log once for each ancestor. It goes on waiting: a
+    /// proof settles it, or the status review ends it.
+    async fn not_offered_over(&self, req: &TableProvenTxReq, ancestor: &str) -> Result<()> {
+        let history = history_object(&req.history);
+        let notes = history.get("notes").and_then(|notes| notes.as_array());
+        let said = notes
+            .into_iter()
+            .flatten()
+            .any(|note| note["what"] == NOTE_NOT_OFFERED && note["ancestor"] == ancestor);
+        if said {
+            return Ok(());
+        }
+        tracing::warn!(
+            txid = %req.txid,
+            ended = %ancestor,
+            marker = "failed_ancestor_not_posted",
+            "send_waiting: built on a transaction that has ended; not posted while that one is"
+        );
+        self.note_on_req_history(
+            &req.txid,
+            serde_json::json!({
+                "when": chrono::Utc::now().to_rfc3339(),
+                "what": NOTE_NOT_OFFERED,
+                "ancestor": ancestor,
+            }),
+        )
+        .await
+    }
+
     pub(super) async fn send_waiting_transactions_impl(
         &self,
         min_transaction_age: Duration,
@@ -504,12 +541,9 @@ impl StorageSqlx {
                     // A failed ancestor: the stored inputBEEF carries the
                     // same dead lineage, so there is no fallback and no
                     // post (bsv-wallet-toolbox-rs #42 point 4).
-                    Err(e @ Error::FailedAncestor { .. }) => {
-                        tracing::warn!(
-                            txid = %req.txid,
-                            marker = "failed_ancestor_not_posted",
-                            "send_waiting: {e}; not posted"
-                        );
+                    Err(Error::FailedAncestor { txid }) => {
+                        drop(conn);
+                        self.not_offered_over(req, &txid).await?;
                         continue;
                     }
                     Err(e) => {
@@ -622,12 +656,6 @@ impl StorageSqlx {
             } else if let Some((PostStart::Refused(ended), _)) = start {
                 // No start is written.
                 drop(tx);
-                tracing::warn!(
-                    txid = %req.txid,
-                    ended = %ended,
-                    marker = "failed_ancestor_not_posted",
-                    "send_waiting: the bundle carries a transaction that has ended; not posted"
-                );
                 // Its own row has ended: the caller hears that word, and the
                 // next pass ends its request.
                 if ended.eq_ignore_ascii_case(&req.txid) {
@@ -635,6 +663,8 @@ impl StorageSqlx {
                         txid: req.txid.clone(),
                         status: "failed".to_string(),
                     });
+                } else {
+                    self.not_offered_over(req, &ended).await?;
                 }
                 continue;
             } else {
