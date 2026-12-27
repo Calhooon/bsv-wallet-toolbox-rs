@@ -122,7 +122,7 @@ requests also carry `jsonrpc:"2.0"`, `method:S`, `params:[]`, `id:N`.
 | `insertCertificateFieldAuth` | `[Auth,CertificateField]` | absent | absent | N; toolbox-only, entity naming still audited |
 | `relinquishCertificate` | `[Auth,{certificateType:B,serialNumber:B,certifier:H}]` | `[Auth,{type:B,serialNumber:B,certifier:H}]` C799-800 | same W936-940 | N; D6 |
 | `relinquishOutput` | `[Auth,{basket:S,output:S}]` | same C812-813 | W648-651 | N; same (output is `H.N`) |
-| `updateTransactionStatusAfterBroadcast` | `[txid:H,success:F]` | absent | absent | null; toolbox-only; method-not-found ignored |
+| `updateTransactionStatusAfterBroadcast` | `[txid:H,success:F]` | absent | absent | null; toolbox-only; method-not-found ignored. The client sends it only where a broadcaster took the transaction, so `success` is always `true`; after a refusal, a fault or a timeout it sends nothing (#1015). An earlier client sends `false` there |
 | `reviewStatus` | `[Auth,agedLimit:D]` | absent | absent | `{log:S}`; toolbox-only |
 | `purgeData` | `[Auth,{maxAgeDays:N,purgeCompleted:F,purgeFailed:F}]` | absent | absent | `{count:N,log:S}`; toolbox-only; I414-434 uses separate millisecond ages and `purgeSpent` locally |
 | `beginStorageTransaction` | `[]` | absent | absent | Value discarded; toolbox-only |

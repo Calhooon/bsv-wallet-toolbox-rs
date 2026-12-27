@@ -115,3 +115,18 @@ async fn send_with_results_say_what_the_wallets_own_post_did() {
     }
     assert!(wrong.is_empty(), "not as told:\n{}", wrong.join("\n"));
 }
+
+/// The server is told of a take and of nothing else: a fault or a refusal
+/// sends no `updateTransactionStatusAfterBroadcast`, at either door.
+#[tokio::test]
+async fn the_server_is_told_of_a_take_alone() {
+    for (meets, told) in [(Meets::Taken, 1), (Meets::Fault, 0), (Meets::Refused, 0)] {
+        for deferred in [false, true] {
+            let remote = Remote::with_services(meets.services()).await;
+            paid(&remote, deferred).await;
+            assert_eq!(remote.calls("processAction"), 1);
+            let calls = remote.calls("updateTransactionStatusAfterBroadcast");
+            assert_eq!(calls, told, "{meets:?}, deferred {deferred}");
+        }
+    }
+}

@@ -1089,13 +1089,17 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageWriter for StorageClient
         txid: &str,
         outcome: &crate::storage::broadcast::BroadcastOutcome,
     ) -> Result<()> {
-        // For remote client, map outcome to the legacy bool protocol.
-        // Remote servers may not support the classified outcome yet.
-        let success = outcome.is_success();
+        // A take alone is told (#1015). The wire's word is a yes or a no,
+        // and after any other outcome the bytes may still be with a
+        // broadcaster: a no would say more than the wallet knows. The server
+        // keeps the transaction `sending`, as it wrote it.
+        if !outcome.is_success() {
+            return Ok(());
+        }
         let result: Result<()> = self
             .rpc_call(
                 "updateTransactionStatusAfterBroadcast",
-                vec![Value::String(txid.to_string()), Value::Bool(success)],
+                vec![Value::String(txid.to_string()), Value::Bool(true)],
             )
             .await;
         match result {
