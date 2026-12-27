@@ -61,6 +61,11 @@ jobs:
       - name: The release guards' own cases
         run: bash tools/release-guards-test.sh
 
+      # A release cut without the fold: an entry still under changelog.d/ would
+      # be in no section of the CHANGELOG this tag publishes.
+      - name: The changelog is folded
+        run: python3 -B tools/changelog check --released
+
       # The CHANGELOG holds a section for this version with something in it, and
       # the registry does not hold the version yet (#1034): asked here, before
       # the long checks, not found out at the publish. The request names nobody.

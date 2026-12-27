@@ -13,7 +13,7 @@ One GitHub milestone, and nothing else, holds the order of work: [0.14.0, the on
 
 ## How a change lands
 
-1. A branch from `origin/beta`, one concern, with a `CHANGELOG.md` line under `## [Unreleased]` when behaviour or the public surface changes.
+1. A branch from `origin/beta`, one concern, with one new file under `changelog.d/` when behaviour or the public surface changes (`tools/changelog name <slug>` prints its path, `changelog.d/README.md` its form); `CHANGELOG.md` itself is written at a release alone.
 2. The run before the hand-over: `docs/lanes/README.md`.
 3. A pull request into `beta`. It waits on five jobs: `Test Suite (ubuntu-latest, stable)`, `Test Suite (remote only)`, `lint`, `checks` and `semver` (which passes at once here and checks the public API on a push to a line and on a tag). A change to documents alone passes all five in seconds.
 4. One review of the finished work; a second, on another model, for code that can lose money, leak a secret or corrupt stored data: `docs/MONEY-PATHS.md` says which code that is.
