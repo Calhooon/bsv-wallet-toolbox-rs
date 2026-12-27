@@ -4,13 +4,12 @@
 
 ### Fixed
 
-- When a payment ends, a payment built on it that a broadcaster took is left as it is, with its coins, its change and everything built on it, whichever call or pass ended the first one; only a competitor's checked proof ends them all, and what no broadcaster took ends as before.
 - A failed payment that a source shows on the network, once raised, stays raised: the source's word is recorded with the raise, and the status review leaves the payment.
 - A checked proof of a payment that read failed makes it whole, where a pushed or fetched proof, the status review or the building of a later payment's bundle completes it: the coins it spends read spent by it again and its own outputs are spendable again; a coin another payment holds meanwhile stays that payment's.
 
 ### Hosts
 
-- **What a caller reads.** `abortAction` of a failed payment that was raised because the chain index showed it is refused, in the words it is refused with for any payment the chain index has seen (`cannot abort action: the network has transaction <txid> (the chain index has seen it); only a broadcast transaction with no chain evidence can be aborted`). No public item, schema or stored format changes.
+- **What a caller reads.** What ends a payment is unchanged in this release. `abortAction` of a failed payment that was raised because the chain index showed it is refused, in the words it is refused with for any payment the chain index has seen (`cannot abort action: the network has transaction <txid> (the chain index has seen it); only a broadcast transaction with no chain evidence can be aborted`). No public item, schema or stored format changes.
 - **A payment an earlier version left `completed` beside coins that do not say so.** No pass goes looking for one whose coin still reads offered or whose change still reads unspendable. For each, a host that runs the monitor takes the request's id from `find_proven_tx_reqs` with the payment's txid and calls `update_proven_tx_req_status(id, ProvenTxReqStatus::Unfail)`: once a source serves the payment's merkle path, the next unfail task marks its coins spent by it and offers its change where a source answers it unspent, and the proof task then completes it again. Where no source can say, the change stays as it is and the host makes the call again later. A coin another payment holds stays that payment's. The same call serves a payment that read failed here and that a sync from another store completed.
 
 ## [0.13.10] - 2026-11-28
