@@ -74,9 +74,20 @@
 //! by which the store knows whose they are. Which others
 //! the start marked is kept in the guard, for the report. No post waits for
 //! another or is skipped: only the abort and the read ask. The knowledge is
-//! this process's, one store a file a process: a second process on the
-//! file, or a second open of it, knows nothing of this one's posts, and
-//! after a kill only DIRTY is left, which the next solo post settles.
+//! this process's, one store a file a process; after a kill only DIRTY is
+//! left, which the next solo post settles.
+//!
+//! ANOTHER PROCESS ON THE FILE (a second open of it is one too) reads the
+//! mark on disk and nothing of what is in flight here. From the commit of a
+//! START here to its REPORT its read says `unanswered`, not `in_flight`, and
+//! its abort is refused by DIRTY; after the report of a solo post it answers
+//! as this one does. What it cannot see is a post beside its own: where two
+//! processes post one payment at the same time, each takes its own post for
+//! a solo one, and the first to report a refusal by every broadcaster clears
+//! DIRTY while the other's bytes are still out. An abort in the process that
+//! reported is then granted, though a broadcaster may yet take those bytes
+//! (a take heard after it undoes the abort, `abort_recovery`). So one process
+//! posts a payment at a time: a host that runs two on one file sees to it.
 //!
 //! A HOST'S OWN POST (#1020), made by the chain services alone, has the same
 //! three steps and is counted as the store's own:

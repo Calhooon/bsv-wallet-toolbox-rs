@@ -29,7 +29,8 @@ use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
 use bsv_wallet_toolbox_rs::services::*;
 use bsv_wallet_toolbox_rs::storage::{classify_broadcast_results, MonitorStorage};
 use bsv_wallet_toolbox_rs::{
-    Error, Result, Wallet, WalletStorageManager, WalletStorageProvider, WalletStorageWriter,
+    Error, Result, StorageSqlx, Wallet, WalletStorageManager, WalletStorageProvider,
+    WalletStorageWriter,
 };
 use real_ladder::*;
 use tokio::sync::Semaphore;
@@ -504,6 +505,73 @@ async fn a_manager_takes_a_hosts_post_to_its_active_store() {
     assert_eq!(p.abort().await, FREED);
     let refused = manager.host_post(&beef, &txids).await.unwrap_err();
     assert!(matches!(refused, Error::FailedAncestor { .. }));
+}
+
+/// One queued payment in a file that two processes hold open, each seen as
+/// one of them sees it: two openings of one file share no memory.
+async fn two_openings() -> (tempfile::TempDir, Payment, Payment) {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("wallet.db");
+    let path = path.to_str().unwrap();
+    let store = StorageSqlx::open(path).await.unwrap();
+    let ours = payment_in(store, LADDERS[0], true, &|_| Says::Silent).await;
+    let store = StorageSqlx::open(path).await.unwrap();
+    store.make_available().await.unwrap();
+    let theirs = Payment {
+        root: ours.root.clone(),
+        auth: ours.auth.clone(),
+        store,
+        txid: ours.txid.clone(),
+        coins: ours.coins.clone(),
+    };
+    (folder, ours, theirs)
+}
+
+/// ANOTHER PROCESS on the file, while a host's post of this one is out and
+/// after it: the post is not in flight there, but the mark its start left on
+/// disk is read, so the abort is refused from the start's commit to the
+/// report; after the report of a post alone that every rung refused it is
+/// granted.
+#[tokio::test]
+async fn another_process_reads_the_mark_of_a_hosts_post_and_not_the_post() {
+    let (_folder, ours, theirs) = two_openings().await;
+    let (beef, txids) = (bundle_of(&ours).await, [ours.txid.clone()]);
+    let before = theirs.read().await;
+    assert!(!before.written_as_leaving && !before.may_have_left());
+
+    let post = ours.store.host_post(&beef, &txids).await.unwrap();
+    let (here, there) = (ours.read().await, theirs.read().await);
+    assert!(here.in_flight && here.unanswered);
+    assert!(!there.in_flight && there.unanswered && there.written_as_leaving);
+    assert_eq!((ours.abort().await, theirs.abort().await), (HELD, HELD));
+    let (services, _) = services(LADDERS[0], &|_| Says::Refuses, &ours.txid);
+    let words = services.post_beef(&beef, &txids).await.unwrap();
+    assert_eq!(theirs.abort().await, HELD, "answered, not reported yet");
+
+    post.report(&words).await.unwrap();
+    let there = theirs.read().await;
+    assert!(!there.unanswered && !there.may_have_left(), "{there:?}");
+    assert_eq!(theirs.abort().await, FREED);
+    // And the abort of that process ends the next post of this one.
+    let refused = ours.store.host_post(&beef, &txids).await;
+    assert!(matches!(refused, Err(Error::FailedAncestor { .. })));
+}
+
+/// THE LIMIT: two processes that post one payment at the same time. Each
+/// takes its own post for one that was out alone, so the first to report a
+/// refusal by every rung clears the mark while the other's bytes are still
+/// out. The process whose post is out refuses the abort; the other, which
+/// cannot know of it, grants it.
+#[tokio::test]
+async fn two_processes_that_post_one_payment_each_take_theirs_as_alone() {
+    let (_folder, ours, theirs) = two_openings().await;
+    let (beef, txids) = (bundle_of(&ours).await, [ours.txid.clone()]);
+    let still_out = theirs.store.host_post(&beef, &txids).await.unwrap();
+    host_posts(&ours, LADDERS[0], &|_| Says::Refuses, Road::Now).await;
+    assert!(theirs.read().await.in_flight);
+    assert_eq!(theirs.abort().await, HELD, "it knows its own post");
+    assert_eq!(ours.abort().await, FREED, "it knows nothing of that post");
+    drop(still_out);
 }
 
 /// A remote store refuses it by a type of error, and nothing is sent.
