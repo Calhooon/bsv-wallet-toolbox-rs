@@ -27,7 +27,7 @@ A coin is an output the wallet can spend. p50 is the middle time of the runs; 99
 
 ## The plan
 
-Two GitHub milestones: [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8), then [After 0.14.0](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/11).
+One GitHub milestone holds the next release: [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8). An open issue with no milestone waits until after it.
 Nothing else on this page orders work.
 
 ## What needs the owner's word

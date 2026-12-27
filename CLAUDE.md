@@ -4,7 +4,7 @@ The Rust wallet toolbox: storage, chain services and a monitor for BSV wallets, 
 Its answers are kept to those of the TypeScript reference (`@bsv/wallet-toolbox`) and the Go one (`go-wallet-toolbox`).
 Our own hosts use it: the wallet CLI, the Cloudflare wallet server and its operator tool, and a game's wallet daemons.
 
-**The plan:** two GitHub milestones, [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8) then [After 0.14.0](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/11): epics with sub-issues and "blocked by" links. An issue is open only if it can lose money, keys or stored data, gives a wrong answer, or breaks one of our consumers. Who this is for and what winning looks like: `docs/NORTH-STAR.md`.
+**The plan:** one GitHub milestone, [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8), holds the next release: epics with sub-issues and "blocked by" links. An open issue with no milestone waits until after it. An issue is open only if it can lose money, keys or stored data, gives a wrong answer, or breaks one of our consumers. Who this is for and what winning looks like: `docs/NORTH-STAR.md`.
 
 ## Commands
 
