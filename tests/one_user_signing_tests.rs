@@ -1278,7 +1278,7 @@ const HELD: &str = "a payment a broadcaster may hold is not ended on its request
 
 /// The rows in which this version differs, each by the act that names it, and
 /// why.
-const NAMED: [(&str, &str); 13] = [
+const NAMED: &[(&str, &str)] = &[
     (
         ": sent",
         "a post whose bundle carries whole a payment that has ended is refused its start; \
