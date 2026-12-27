@@ -12,8 +12,8 @@ use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::TxStatusDetail;
 use bsv_wallet_toolbox_rs::{
     GetStatusForTxidsResult, PoisonOutcome, RetireOutcome, StorageSqlx, WalletStorageWriter,
-    BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_REJECTED, BROADCAST_STATUS_UNKNOWN,
-    DEFAULT_ABSENCE_MINUTES, PROVIDER_ARCADE_V2,
+    BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_REJECTED,
+    BROADCAST_STATUS_SEEN, DEFAULT_ABSENCE_MINUTES, PROVIDER_ARCADE_V2,
 };
 
 /// An on-chain parent (outside the poisoned set).
@@ -117,8 +117,6 @@ async fn insert_req(storage: &StorageSqlx, txid: &str, status: &str) {
 /// P (completed) -> C1 <- R (unproven, received, 10,000 sats at R:0)
 /// C1 (unproven): change C1:0 (40,000, spent by C2), payment C1:1 (5,000)
 /// C2 (unproven): change C2:0 (39,000)
-/// No broadcaster took C1 or C2: their requests are `unsent`, and a probe
-/// found them absent.
 async fn seed(c2_status: &str) -> Seeded {
     let storage = StorageSqlx::in_memory().await.expect("storage");
     let storage_key = "02".to_string() + &"ab".repeat(32);
@@ -158,15 +156,15 @@ async fn seed(c2_status: &str) -> Seeded {
     let c1_payment = insert_output(&storage, user_id, basket, c1, C1, 1, 5_000, true, None).await;
     let c2_change = insert_output(&storage, user_id, basket, c2, C2, 0, 39_000, true, None).await;
 
-    insert_req(&storage, C1, "unsent").await;
-    insert_req(&storage, C2, "unsent").await;
+    insert_req(&storage, C1, "unmined").await;
+    insert_req(&storage, C2, "unmined").await;
 
     storage
-        .record_broadcast_status(C1, PROVIDER_ARCADE_V2, BROADCAST_STATUS_UNKNOWN)
+        .record_broadcast_status(C1, PROVIDER_ARCADE_V2, BROADCAST_STATUS_SEEN)
         .await
         .unwrap();
     storage
-        .record_broadcast_status(C2, PROVIDER_ARCADE_V2, BROADCAST_STATUS_UNKNOWN)
+        .record_broadcast_status(C2, PROVIDER_ARCADE_V2, BROADCAST_STATUS_ACCEPTED)
         .await
         .unwrap();
 
@@ -275,7 +273,7 @@ async fn a_dry_run_reports_the_chain_and_touches_nothing() {
         memory_status(&s.storage, C1, PROVIDER_ARCADE_V2)
             .await
             .as_deref(),
-        Some(BROADCAST_STATUS_UNKNOWN)
+        Some(BROADCAST_STATUS_SEEN)
     );
 }
 
@@ -517,7 +515,7 @@ struct ClimbIds {
 }
 
 /// G (`g_status`, known to the chain) -> P2 (unproven) -> X (unproven) -> CH
-/// (unproven). No broadcaster took any: their requests are `unsent`.
+/// (unproven).
 async fn seed_climb(g_status: &str) -> (StorageSqlx, ClimbIds) {
     let storage = StorageSqlx::in_memory().await.expect("storage");
     let storage_key = "02".to_string() + &"ab".repeat(32);
@@ -545,7 +543,7 @@ async fn seed_climb(g_status: &str) -> (StorageSqlx, ClimbIds) {
     let x0 = insert_output(&storage, user_id, basket, x, X, 0, 28_000, false, Some(ch)).await;
     let ch0 = insert_output(&storage, user_id, basket, ch, CH, 0, 27_000, true, None).await;
     for txid in [P2, X, CH] {
-        insert_req(&storage, txid, "unsent").await;
+        insert_req(&storage, txid, "unmined").await;
     }
     (storage, ClimbIds { g0, p2_0, x0, ch0 })
 }

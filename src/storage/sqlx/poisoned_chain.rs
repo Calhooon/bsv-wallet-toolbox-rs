@@ -38,15 +38,8 @@
 //! `invalid`, and the broadcast memory forgets them (`rejected`). A chain
 //! that reaches a proven transaction is refused: a proven descendant means
 //! the root is on chain and the verdict was wrong.
-//!
-//! WHAT A BROADCASTER TOOK IS LEFT. A descendant this store holds
-//! as taken by a broadcaster (`TAKEN`), and everything built on it, is left
-//! as it is by every retire: its status, its request, its coins and its
-//! outputs. The descendants nobody took are retired. The one retire that
-//! leaves nothing is the one that stands on a competitor's checked proof
-//! (`Reach::Everything`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -69,65 +62,6 @@ const RETIRABLE_STATUSES: &[&str] = &["unproven", "sending", "nosend"];
 /// Statuses a parent may be in for the upward climb to pass through it (not
 /// proven: a `completed` parent is on chain by definition).
 const CLIMBABLE_STATUSES: &[&str] = &["unproven", "sending", "nosend", "failed"];
-
-/// Whether this store holds a transaction (`t`) as taken by a broadcaster:
-///
-/// 1. a row of the broadcast memory at `accepted`, `seen` or `mined`, from
-///    any provider. `accepted` is written for a provider's acceptance of a
-///    submit, `seen` for a node's or a status source's report of it on the
-///    network, `mined` for a proof or a provider's mined word. `rejected`
-///    and `unknown` are no take, and replace the take of the provider that
-///    wrote one;
-/// 2. for the wallet's own transaction, its request at `unmined`, unless the
-///    memory holds a `rejected` row of it. A post a broadcaster took writes
-///    that word in the store of a wallet whose services hold no memory of
-///    the store (a wallet on a remote store) or whose memory write failed,
-///    and a sync carries the word and not the memory. The other writers of
-///    it on an own transaction are the host's word that it was broadcast
-///    and a proof that was withdrawn; a request never posted, refused or
-///    unanswered reads `unsent` or `sending`. A received transaction is
-///    judged by the memory alone: its request is born `unmined` where it
-///    came with a path.
-const TAKEN: &str = "(EXISTS (SELECT 1 FROM broadcast_seen b WHERE b.txid = t.txid \
-        AND b.status IN ('accepted', 'seen', 'mined')) \
-     OR (t.is_outgoing = 1 \
-         AND EXISTS (SELECT 1 FROM proven_tx_reqs r \
-                     WHERE r.txid = t.txid AND r.status = 'unmined') \
-         AND NOT EXISTS (SELECT 1 FROM broadcast_seen b \
-                         WHERE b.txid = t.txid AND b.status = 'rejected')))";
-
-/// Which descendants of a retired root a retire ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reach {
-    /// Those no broadcaster took and that are built on none one took.
-    NobodyTook,
-    /// All of them: a competitor's checked proof spends the root's input,
-    /// so nothing built on the root can mine.
-    Everything,
-}
-
-/// The descendants of a root as one walk read them.
-pub(crate) struct Descendants {
-    /// Every descendant, in walk order (depth 1 first).
-    pub all: Vec<PoisonedTx>,
-    /// The `transaction_id`s of those a broadcaster took and of everything
-    /// built on them.
-    held: HashSet<i64>,
-}
-
-impl Descendants {
-    /// The descendants a retire of `reach` ends.
-    pub fn ended_by(&self, reach: Reach) -> impl Iterator<Item = &PoisonedTx> {
-        self.all
-            .iter()
-            .filter(move |t| reach == Reach::Everything || !self.held.contains(&t.transaction_id))
-    }
-
-    /// The first proven descendant.
-    pub fn proven(&self) -> Option<&PoisonedTx> {
-        self.all.iter().find(|t| t.status == "completed")
-    }
-}
 
 /// Pause between two chain lookups of a climb (WhatsOnChain's public rate).
 const CLIMB_PACE: Duration = Duration::from_millis(350);
@@ -211,9 +145,7 @@ pub struct PoisonReport {
     /// outcome).
     pub executed: bool,
     /// The root (when this wallet holds it) and every descendant, in walk
-    /// order (root first, then by depth). For `Retired`, what the retire
-    /// ends: a descendant a broadcaster took, and what is built on it, is
-    /// left and not listed.
+    /// order (root first, then by depth).
     pub chain: Vec<PoisonedTx>,
     /// Transactions turned `failed`.
     pub failed: u32,
@@ -324,13 +256,6 @@ impl StorageSqlx {
     /// one of its outputs, recursively, in walk order (depth 1 first). The
     /// root itself is not included. Read-only.
     pub async fn poisoned_descendants(&self, root_txid: &str) -> Result<Vec<PoisonedTx>> {
-        Ok(self.walk_descendants(root_txid).await?.all)
-    }
-
-    /// The walk of [`StorageSqlx::poisoned_descendants`], which also reads
-    /// what a broadcaster took ([`TAKEN`]) on the way.
-    pub(crate) async fn walk_descendants(&self, root_txid: &str) -> Result<Descendants> {
-        self.ensure_broadcast_schema().await?;
         let root: Option<(i64,)> =
             sqlx::query_as("SELECT transaction_id FROM transactions WHERE txid = ?")
                 .bind(root_txid)
@@ -364,13 +289,7 @@ impl StorageSqlx {
             }
         }
 
-        let sql = format!(
-            "SELECT t.txid, t.status, t.is_outgoing, {TAKEN} AS taken \
-             FROM transactions t WHERE t.transaction_id = ?"
-        );
         let mut chain: Vec<PoisonedTx> = Vec::new();
-        let mut taken: Vec<i64> = Vec::new();
-        let mut built_on: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut index = 0usize;
         while index < frontier.len() {
             let (id, depth) = frontier[index];
@@ -378,10 +297,12 @@ impl StorageSqlx {
             if !visited.insert(id) {
                 continue;
             }
-            let row = sqlx::query(&sql)
-                .bind(id)
-                .fetch_optional(self.pool())
-                .await?;
+            let row = sqlx::query(
+                "SELECT txid, status, is_outgoing FROM transactions WHERE transaction_id = ?",
+            )
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?;
             let Some(row) = row else {
                 continue;
             };
@@ -393,23 +314,11 @@ impl StorageSqlx {
                 is_outgoing: is_outgoing != 0,
                 depth,
             });
-            if row.get::<bool, _>("taken") {
-                taken.push(id);
-            }
-            let children = self.spenders_of_transaction(id).await?;
-            frontier.extend(children.iter().map(|c| (*c, depth + 1)));
-            built_on.insert(id, children);
-        }
-
-        // Everything built on a taken one is held with it, by whichever
-        // path the walk first reached it.
-        let mut held: HashSet<i64> = HashSet::new();
-        while let Some(id) = taken.pop() {
-            if held.insert(id) {
-                taken.extend(built_on.get(&id).into_iter().flatten());
+            for child in self.spenders_of_transaction(id).await? {
+                frontier.push((child, depth + 1));
             }
         }
-        Ok(Descendants { all: chain, held })
+        Ok(chain)
     }
 
     /// `transaction_id`s of the transactions spending an output of
@@ -550,9 +459,7 @@ impl StorageSqlx {
 
     /// [`StorageSqlx::retire_poisoned_chain`] from the topmost absent
     /// ancestor of `txid` ([`StorageSqlx::poisoned_root_of`] with
-    /// `absence_minutes`). Where the climb passed `txid`, it is a descendant
-    /// of the root like any other: taken by a broadcaster, it is left, and
-    /// [`StorageSqlx::retire_poisoned_chain`] of `txid` itself ends it.
+    /// `absence_minutes`).
     pub async fn retire_poisoned_chain_from(
         &self,
         services: &dyn WalletServices,
@@ -572,8 +479,8 @@ impl StorageSqlx {
         Ok(report)
     }
 
-    /// Retire `root_txid` and every unproven descendant no broadcaster took
-    /// (see the module docs). `req_status` is the root's proven_tx_req status (`"invalid"`
+    /// Retire `root_txid` and every unproven descendant (see the module
+    /// docs). `req_status` is the root's proven_tx_req status (`"invalid"`
     /// for a phantom, `"doubleSpend"` for a named competitor); descendants
     /// always get `"invalid"`. With `execute == false` nothing is written:
     /// the report says what would happen (the root's alive check still runs,
@@ -602,8 +509,8 @@ impl StorageSqlx {
                 depth: 0,
             }
         });
-        let descendants = self.walk_descendants(root_txid).await?;
-        if root.is_none() && descendants.all.is_empty() {
+        let descendants = self.poisoned_descendants(root_txid).await?;
+        if root.is_none() && descendants.is_empty() {
             return Ok(PoisonReport::new(root_txid, PoisonOutcome::NotFound));
         }
 
@@ -611,7 +518,7 @@ impl StorageSqlx {
         // chain: refuse, loudly.
         if let Some(proven) = root
             .iter()
-            .chain(descendants.all.iter())
+            .chain(descendants.iter())
             .find(|t| t.status == "completed")
         {
             tracing::error!(
@@ -625,7 +532,7 @@ impl StorageSqlx {
                     proven_txid: proven.txid.clone(),
                 },
             );
-            report.chain = root.into_iter().chain(descendants.all).collect();
+            report.chain = root.into_iter().chain(descendants).collect();
             return Ok(report);
         }
 
@@ -659,15 +566,12 @@ impl StorageSqlx {
                 .await?;
             }
             let mut report = PoisonReport::new(root_txid, PoisonOutcome::Alive);
-            report.chain = root.into_iter().chain(descendants.all).collect();
+            report.chain = root.into_iter().chain(descendants).collect();
             return Ok(report);
         }
 
         let mut report = PoisonReport::new(root_txid, PoisonOutcome::Retired);
-        report.chain = root
-            .into_iter()
-            .chain(descendants.ended_by(Reach::NobodyTook).cloned())
-            .collect();
+        report.chain = root.into_iter().chain(descendants).collect();
         if !execute {
             return Ok(report);
         }
@@ -710,20 +614,18 @@ impl StorageSqlx {
     /// happens when a descendant is proven. Without `services` no chain
     /// oracle is available: every outside input stays locked and is
     /// scheduled for the re-checks (an unknown never releases money).
-    /// `reach` says whether what a broadcaster took is left.
     pub(crate) async fn retire_poisoned_descendants(
         &self,
         services: Option<&dyn WalletServices>,
         root_txid: &str,
         root_transaction_id: i64,
-        reach: Reach,
         now: DateTime<Utc>,
     ) -> Result<(u32, u32)> {
-        let descendants = self.walk_descendants(root_txid).await?;
-        if descendants.all.is_empty() {
+        let descendants = self.poisoned_descendants(root_txid).await?;
+        if descendants.is_empty() {
             return Ok((0, 0));
         }
-        if let Some(proven) = descendants.proven() {
+        if let Some(proven) = descendants.iter().find(|t| t.status == "completed") {
             tracing::error!(
                 root = %root_txid,
                 proven = %proven.txid,
@@ -736,19 +638,6 @@ impl StorageSqlx {
             return Err(crate::error::Error::StoreBusy {
                 reason: crate::error::StoreBusyReason::SqliteBusy { code: 5 },
             });
-        }
-        let left = descendants.all.len() - descendants.ended_by(reach).count();
-        if left > 0 {
-            tracing::info!(
-                root = %root_txid,
-                left,
-                marker = "taken_descendants_left",
-                "poisoned chain: descendants a broadcaster took, and what is built on them, are left as they are"
-            );
-        }
-        let descendants: Vec<&PoisonedTx> = descendants.ended_by(reach).collect();
-        if descendants.is_empty() {
-            return Ok((0, 0));
         }
         let mut poisoned_ids: HashSet<i64> = descendants.iter().map(|t| t.transaction_id).collect();
         poisoned_ids.insert(root_transaction_id);

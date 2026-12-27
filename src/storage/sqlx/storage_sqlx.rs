@@ -14,7 +14,6 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use super::locked_inputs::{LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN};
-use super::poisoned_chain::{PoisonedTx, Reach};
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::services::broadcast_memory::BROADCAST_PROVIDER_CHAIN;
 
@@ -3829,14 +3828,9 @@ impl StorageSqlx {
         // it is a phantom too (the poisoned chain, 2026-09-02).
         self.mark_broadcast_rejected_quiet(txid).await;
         // No services: the descendants' outside inputs are kept and
-        // scheduled, never released on an explorer's word. A descendant a
-        // broadcaster took is left, unless the competitor's proof ends it.
-        let reach = match basis {
-            RetireBasis::Undelivered => Reach::NobodyTook,
-            RetireBasis::CompetitorProven { .. } => Reach::Everything,
-        };
+        // scheduled, never released on an explorer's word.
         let (descendants_restored, descendants_kept) = self
-            .retire_poisoned_descendants(None, txid, transaction_id, reach, now)
+            .retire_poisoned_descendants(None, txid, transaction_id, now)
             .await?;
 
         Ok(RetireOutcome::Retired {
@@ -6436,10 +6430,7 @@ impl MonitorStorage for StorageSqlx {
         // evidence, spent by a transaction still `unproven`, `sending` or
         // `nosend`; retiring from it is the abort's own retirement (outside
         // inputs released only on verification). A root with a completed
-        // descendant, or a descendant with chain evidence, is left, and so
-        // is each descendant a broadcaster took with what is built on it: a
-        // root with no other live descendant is passed over, so nothing of
-        // it is written pass after pass.
+        // descendant, or a descendant with chain evidence, is left.
         let roots: Vec<(i64, String)> = sqlx::query_as(
             r#"
             SELECT DISTINCT p.transaction_id, p.txid
@@ -6474,26 +6465,16 @@ impl MonitorStorage for StorageSqlx {
                 // canary judges the root). A completed descendant makes the
                 // retirement refuse, so the root is skipped, uncounted, and
                 // the pass stays quiet (review 4 G3).
-                let descendants = self.walk_descendants(txid).await?;
-                if descendants.proven().is_some() {
+                let descendants = self.poisoned_descendants(txid).await?;
+                if descendants.iter().any(|d| d.status == "completed") {
                     tracing::debug!(
                         txid = %txid,
                         "review_status: a failed root has a completed descendant; descendants left"
                     );
                     continue;
                 }
-                if !descendants
-                    .ended_by(Reach::NobodyTook)
-                    .any(PoisonedTx::is_retirable)
-                {
-                    tracing::debug!(
-                        txid = %txid,
-                        "review_status: a broadcaster took every live descendant of a failed root; descendants left"
-                    );
-                    continue;
-                }
                 let mut evidenced = None;
-                for descendant in &descendants.all {
+                for descendant in &descendants {
                     if let Some(evidence) =
                         super::abort_action::chain_evidence_for(self, &descendant.txid).await?
                     {
@@ -6510,14 +6491,8 @@ impl MonitorStorage for StorageSqlx {
                     );
                     continue;
                 }
-                self.retire_poisoned_descendants(
-                    services.as_deref(),
-                    txid,
-                    *transaction_id,
-                    Reach::NobodyTook,
-                    now,
-                )
-                .await?;
+                self.retire_poisoned_descendants(services.as_deref(), txid, *transaction_id, now)
+                    .await?;
                 retired += 1;
             }
             if retired > 0 {
@@ -10006,7 +9981,7 @@ mod tests {
         for (index, (status, req_status)) in [
             ("completed", None),
             ("unproven", Some("invalid")),
-            ("unproven", Some("unsent")),
+            ("unproven", Some("unmined")),
         ]
         .into_iter()
         .enumerate()
