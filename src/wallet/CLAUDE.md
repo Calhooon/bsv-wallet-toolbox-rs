@@ -87,6 +87,7 @@ from `bsv-rs =0.9.0-beta.2`'s `src/error.rs`.
 | `UnspendableCoin { outpoint, missing }` | `InvalidOperation` | `WERR_INVALID_OPERATION` (nearest) | `Unspendable coin: {outpoint}: its stored ancestry is incomplete, ancestor(s) not stored: [{missing joined with commas}]; createAction fetches none, and the wallet's other coins do not cover the action` |
 | `DraftRefused { why, held }` | `InvalidOperation` | none; the port's own | `Draft refused: {why}; the action is released`, or `; the action {reference} is not released: abortAction on its reference releases its coins` |
 | `FailedAncestor { txid }` | `InvalidOperation` | `WERR_INVALID_OPERATION` (nearest) | `Failed ancestor: {txid} is failed in this wallet; nothing built on it is assembled or broadcast` |
+| `ChainNotJudged { root, others }` (`StorageSqlx::retire_judged_chain`, #1027) | `InvalidOperation` | none; the port's own | `Chain not judged: ...`, naming `others`; nothing retired |
 | `Duplicate { entity, id }` | `InvalidOperation` | `WERR_INVALID_OPERATION` (nearest) | `Duplicate entity: {entity} with id {id}` |
 | `AccessDenied(detail)` | `Unauthorized` | `WERR_UNAUTHORIZED` | `Access denied: {detail}` |
 | `AuthenticationRequired` | `Unauthorized` | `WERR_UNAUTHORIZED` | `Authentication required` |

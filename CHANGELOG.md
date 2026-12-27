@@ -12,6 +12,12 @@
   - No coin is freed that was not before: the coins the ended ones held from outside are asked after once the write is committed, as they were.
 - The send-waiting pass ends a request that waits beside a transaction already `failed`, in one write, with the note `endedWithItsTransaction` and the result `failed`; it does not meet it again (#944). Before, the request was read on every pass for ever.
 - A payment the send-waiting pass does not offer because one it is built on has ended says so once in its request's history, the note `notOfferedOverEnded` with the `ancestor` (#944). Before, it was passed over in silence.
+- A host retires exactly the set it judged (#1027). New: `StorageSqlx::retire_judged_chain`. It reads the set again in the write that retires it, and where that holds a transaction the host did not name, one built since the listing, nothing is retired and the answer is `Error::ChainNotJudged { root, others }`: list again, judge again. `retire_poisoned_chain` and `retire_poisoned_chain_from` answer as they did.
+  - What a host writes:
+    1. `let listed = store.retire_poisoned_chain_from(&services, &txid, "invalid", false, minutes).await?;`
+    2. judge `listed.chain`
+    3. `store.retire_judged_chain(&services, &listed.root, "invalid", &listed.chain).await?;`
+  - New: `StorageSqlx::raise_if_held(&services, &txid)`: what a retire's real run writes for a root a status source holds (the request `unmined`, a `sending` row `unproven`, the source on record), as a call of its own that retires nothing.
 - `createAction` checks a store's draft before it signs it, one way for every store, local or remote (#1014). THE RULE: the wallet signs only what it can derive again from the caller's own request and its own keys; everything else in a draft is held to a limit the wallet computes itself. The outputs are checked as before.
   - The version and the lock time are the request's, 1 and 0 where it names none.
   - A draft is read once, into one order: its inputs are numbered (`vin`) from 0 and its outputs (`vout`) from 0, none missing and none twice, whatever the order of its arrays. The check, the unsigned bytes and the signer read that. The request's inputs are the first, in its order; what follows is the store's addition, which the wallet signs, whatever `providedBy` says of it. An outpoint is spent once. A draft that is not so is refused (`InputNumber`, `OutputNumber`, `Input`, `SpentTwice`).

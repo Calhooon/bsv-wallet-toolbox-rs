@@ -43,6 +43,7 @@
 //! the root is on chain and the verdict was wrong.
 
 use super::storage_sqlx::history_when_taken;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -439,8 +440,35 @@ impl StorageSqlx {
         req_status: &str,
         execute: bool,
     ) -> Result<PoisonReport> {
-        self.retire_chain(services, root_txid, req_status, execute)
+        self.retire_chain(services, root_txid, req_status, execute, None)
             .await
+    }
+
+    /// [`StorageSqlx::retire_poisoned_chain`] of exactly the set the caller
+    /// judged (#1027). `judged` is the `chain` of a report made with
+    /// `execute == false`. The set is read again in the write that retires it,
+    /// and where that write would end a transaction `judged` does not name,
+    /// one built since, nothing is retired and the answer is
+    /// [`crate::Error::ChainNotJudged`], which names the others: list again,
+    /// judge again.
+    pub async fn retire_judged_chain(
+        &self,
+        services: &dyn WalletServices,
+        root_txid: &str,
+        req_status: &str,
+        judged: &[PoisonedTx],
+    ) -> Result<PoisonReport> {
+        self.retire_chain(services, root_txid, req_status, true, Some(judged))
+            .await
+    }
+
+    /// Asks the status source about `txid` and, where it holds it (mempool or
+    /// chain), writes what a retire's real run writes for such a root: the
+    /// request `unmined`, a `sending` row `unproven`, the source on record.
+    /// Answers whether it holds it. Retires nothing, whatever the answer
+    /// (#1027); an error where the source could not look.
+    pub async fn raise_if_held(&self, services: &dyn WalletServices, txid: &str) -> Result<bool> {
+        self.held_by_a_source(services, txid, true).await
     }
 
     /// The alive check of a root: whether the status source holds it, on
@@ -489,12 +517,14 @@ impl StorageSqlx {
         Ok(true)
     }
 
+    /// The retire of a chain, of the set `judged` alone where one is given.
     async fn retire_chain(
         &self,
         services: &dyn WalletServices,
         root_txid: &str,
         req_status: &str,
         execute: bool,
+        judged: Option<&[PoisonedTx]>,
     ) -> Result<PoisonReport> {
         let chain = {
             let mut conn = self.pool().acquire().await?;
@@ -513,13 +543,23 @@ impl StorageSqlx {
         }
 
         // The set as this write finds it: one built on it since the read
-        // above ends with it.
+        // above ends with it, or refuses the retire of a set judged without it.
         let now = Utc::now();
         let mut write = self.write_tx().await?;
         let mut chain = chain_on(&mut write, root_txid).await?;
         if let Some(report) = chain.not_to_retire(root_txid) {
             write.rollback().await?;
             return Ok(report);
+        }
+        if let Some(judged) = judged {
+            let others = chain.not_named_in(judged);
+            if !others.is_empty() {
+                write.rollback().await?;
+                return Err(crate::Error::ChainNotJudged {
+                    root: root_txid.to_string(),
+                    others,
+                });
+            }
         }
         let mut report = chain.report(root_txid, PoisonOutcome::Retired);
         // One ended on a checked double spend keeps every mark and word that
@@ -646,6 +686,20 @@ impl Chain {
             "poisoned chain: a transaction of the chain is PROVEN; the verdict on the root is wrong, nothing retired"
         );
         Some(self.report(root_txid, PoisonOutcome::Refused { proven_txid }))
+    }
+
+    /// Those a retire would end that `judged` does not name: by txid, or by
+    /// row for an action not signed yet.
+    fn not_named_in(&self, judged: &[PoisonedTx]) -> Vec<String> {
+        let judged: HashSet<i64> = judged.iter().map(|t| t.transaction_id).collect();
+        let chain = self.root.iter().chain(&self.built);
+        chain
+            .filter(|t| t.is_retirable() && !judged.contains(&t.transaction_id))
+            .map(|t| match t.txid.as_str() {
+                "" => format!("unsigned action (transaction_id {})", t.transaction_id),
+                txid => txid.to_string(),
+            })
+            .collect()
     }
 }
 

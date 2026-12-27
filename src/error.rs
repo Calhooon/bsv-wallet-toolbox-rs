@@ -177,6 +177,19 @@ pub enum Error {
         txid: String,
     },
 
+    /// `StorageSqlx::retire_judged_chain`: the write that retires a chain
+    /// found transactions built on `root` that the caller did not name, made
+    /// since it judged the chain. Nothing is retired: list the chain again and
+    /// judge it again. The boundary carries `WalletRefusalClass::InvalidOperation`.
+    #[error("Chain not judged: {root} was not retired, for transactions built on it were not named: [{}]", .others.join(","))]
+    ChainNotJudged {
+        /// The root's txid.
+        root: String,
+        /// The transactions not named: a txid, or the row of an action not
+        /// signed yet.
+        others: Vec<String>,
+    },
+
     /// `createAction`: the store's draft is not what the wallet can derive
     /// again from the request, or is above one of its limits
     /// (`WalletOptions::max_fee_rate`, `max_fee_extra`, `max_change_outputs`).
@@ -499,6 +512,7 @@ impl From<Error> for bsv_rs::Error {
             | Error::InvalidTransactionStatus(_)
             | Error::UnspendableCoin { .. }
             | Error::FailedAncestor { .. }
+            | Error::ChainNotJudged { .. }
             | Error::DraftRefused { .. }
             | Error::SharedStore { .. }
             | Error::Duplicate { .. } => WalletRefusalClass::InvalidOperation,
