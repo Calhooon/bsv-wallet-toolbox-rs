@@ -63,7 +63,7 @@ use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
 use super::ended_line::{end_on, With};
 use super::held::{lost_on, Lost};
-use super::locked_inputs::{LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN};
+use super::locked_inputs::LOCKED_VERDICT_UNKNOWN;
 use super::spends::{built_on_rows_of, Line};
 use super::StorageSqlx;
 
@@ -822,15 +822,13 @@ async fn release_locked_outputs(
     Ok(lost)
 }
 
-/// The coins an abort kept: one another's proof spends is lost for good.
+/// The coins an abort kept because what makes them is shown dead, for their
+/// re-check. One another's proof spends is marked in the write (`ended_line`).
 async fn schedule_lost(storage: &StorageSqlx, lost: &[(i64, Lost)]) {
-    for (output_id, why) in lost {
-        let verdict = match why {
-            Lost::ToAnother => LOCKED_VERDICT_SPENT_PROVEN,
-            Lost::NeverMade => LOCKED_VERDICT_UNKNOWN,
-        };
+    let never_made = lost.iter().filter(|(_, why)| *why == Lost::NeverMade);
+    for (output_id, _) in never_made {
         storage
-            .schedule_locked_input_check(*output_id, verdict)
+            .schedule_locked_input_check(*output_id, LOCKED_VERDICT_UNKNOWN)
             .await;
     }
 }

@@ -11,16 +11,18 @@
 //! proof settles it, its own or a competitor's.
 //!
 //! THE COINS THE ENDED ONES HELD from outside the line stay locked in that
-//! write, and [`StorageSqlx::settle_ended`] asks after them once it is
-//! committed: a service is never asked while the write is held.
+//! write, and one another transaction's checked proof spends (`held::lost_on`)
+//! is marked `spent-proven` in it: no later ask offers it. After the others
+//! [`StorageSqlx::settle_ended`] asks once it is committed: a service is never
+//! asked while the write is held.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sqlx::{Row, SqliteConnection};
 
 use super::contested_change::shown_mined_on;
-use super::held::lost_on;
+use super::held::{lost_on, Lost};
 use super::kept_script::KeptScripts;
 use super::locked_inputs::{
     locked_verdict_label, LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN,
@@ -77,7 +79,8 @@ pub(crate) struct Settled {
 /// Ends `roots` and what is built on them, on the caller's write. `line` holds
 /// them (`spends::built_on`), and says afterwards that they have ended.
 ///
-/// Of a root: its row `failed` and the record that it ended. Of each one ended
+/// Of a root: its row `failed`, the record that it ended and the mark of each
+/// coin it holds that a proof shows lost. Of each one ended
 /// with it: also its free outputs closed and its request `invalid`, one that
 /// reads `doubleSpend` or `completed` as it is. One that had ended before is
 /// written the same, but one a checked double spend ended: that proof's marks
@@ -178,6 +181,8 @@ pub(crate) async fn end_rows_on(
     if !closing.is_empty() {
         close_on(conn, &closing, now).await?;
     }
+    let holders: Vec<i64> = roots.iter().chain(&closing).copied().collect();
+    mark_lost_of(conn, line, &holders, &ended.dead).await?;
     for id in &all {
         if let Some(member) = line.members.get_mut(id) {
             member.status = "failed".to_string();
@@ -216,6 +221,57 @@ async fn close_on(conn: &mut SqliteConnection, ids: &[i64], now: DateTime<Utc>) 
     )
     .bind(now)
     .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Marks each coin that `holders`, ended, hold from outside the line and that
+/// another transaction's checked proof spends.
+async fn mark_lost_of(
+    conn: &mut SqliteConnection,
+    line: &Line,
+    holders: &[i64],
+    dead: &HashSet<i64>,
+) -> Result<()> {
+    let held: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT o.spent_by, o.output_id, o.transaction_id FROM json_each(?) j \
+         CROSS JOIN outputs o ON o.spent_by = j.value",
+    )
+    .bind(serde_json::to_string(holders)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut coins: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (holder, output_id, maker) in held {
+        if !dead.contains(&maker) {
+            coins.entry(holder).or_default().push(output_id);
+        }
+    }
+    for (holder, coins) in coins {
+        let txid = line.members.get(&holder).and_then(|m| m.txid.as_deref());
+        let lost = lost_on(conn, txid.unwrap_or_default(), &coins, false).await?;
+        mark_lost_on(conn, &lost).await?;
+    }
+    Ok(())
+}
+
+/// The terminal mark of each of `lost` that another transaction's checked
+/// proof spends, on the caller's write.
+pub(super) async fn mark_lost_on(conn: &mut SqliteConnection, lost: &[(i64, Lost)]) -> Result<()> {
+    let spent = lost.iter().filter(|(_, why)| *why == Lost::ToAnother);
+    let spent: Vec<i64> = spent.map(|(output_id, _)| *output_id).collect();
+    if spent.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO locked_input_checks \
+         (output_id, attempts, last_verdict, last_checked_at, next_check_at) \
+         SELECT value, 1, ?2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM json_each(?1) WHERE true \
+         ON CONFLICT(output_id) DO UPDATE SET \
+         last_verdict = excluded.last_verdict, last_checked_at = CURRENT_TIMESTAMP",
+    )
+    .bind(serde_json::to_string(&spent)?)
+    .bind(LOCKED_VERDICT_SPENT_PROVEN)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -352,8 +408,8 @@ impl StorageSqlx {
     }
 
     /// Gives back each coin of `unspent` that `id` still holds, `failed` in
-    /// this write too, but one a checked proof shows spent (`held::lost_on`)
-    /// or another standing transaction spends; none where a proof that came since the end
+    /// this write too, but one a checked proof shows spent (`held::lost_on`),
+    /// marked so here where that proof came since the end, or one another standing transaction spends; none where a proof that came since the end
     /// shows `id` itself in the chain. Those given back.
     async fn give_back(&self, id: i64, unspent: &[(i64, i64)]) -> Result<HashSet<i64>> {
         let mut write = self.write_tx().await?;
@@ -368,6 +424,7 @@ impl StorageSqlx {
                 .await?;
         let asked: Vec<i64> = unspent.iter().map(|(output_id, _)| *output_id).collect();
         let lost = lost_on(&mut write, &txid.unwrap_or_default(), &asked, false).await?;
+        mark_lost_on(&mut write, &lost).await?;
         let lost: HashSet<i64> = lost.into_iter().map(|(output_id, _)| output_id).collect();
         let mut released = Vec::new();
         for output_id in asked.iter().filter(|output_id| !lost.contains(output_id)) {

@@ -1,10 +1,8 @@
-use super::{
-    Result, Row, StorageSqlx, WalletServices, LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN,
-};
+use super::{Result, Row, StorageSqlx, WalletServices, LOCKED_VERDICT_UNKNOWN};
 
 use super::super::competitor_proof::TakeRows;
-use super::super::ended_line::{end_on, Ended, With};
-use super::super::held::{lost_on, Held, Lost};
+use super::super::ended_line::{end_on, mark_lost_on, Ended, With};
+use super::super::held::{Held, Lost};
 use super::super::process_action::AliveCheck;
 
 /// Outcome of `StorageSqlx::retire_undeliverable_tx`.
@@ -62,6 +60,8 @@ struct RetireRows<'a> {
     evidence: bool,
     /// The competitor whose checked proof the retire stands on, with it.
     competitor: Option<(&'a str, &'a super::competitors::CheckedCompetitorProof)>,
+    /// The outpoints that proof spends of the retired one's: lost for good.
+    lost: &'a [(String, u32)],
     /// The word's ask, made before the write (`word_scope`); empty on
     /// evidence.
     ask: super::super::competitor_proof::WordAsk,
@@ -99,7 +99,8 @@ impl StorageSqlx {
     ///    at a lagging explorer: bsv-wallet-toolbox-rs #42 point 5), so this
     ///    path releases nothing: every input stays locked (`spent_by`
     ///    intact, `spendable = 0`). An input the competitor's checked proof
-    ///    spends is lost, scheduled `spent-proven` (terminal); every other
+    ///    spends is lost, marked `spent-proven` (terminal) in the write that
+    ///    ends the transaction; every other
     ///    input is scheduled for the locked-input re-check. The descendants'
     ///    outside inputs are kept and scheduled the same way.
     ///
@@ -171,6 +172,7 @@ impl StorageSqlx {
                 } => Some((competitor, proof)),
                 RetireBasis::Undelivered => None,
             },
+            lost,
             ask,
             now,
         };
@@ -182,38 +184,18 @@ impl StorageSqlx {
         };
 
         // Committed. Its inputs: none released (a node's verdict releases a
-        // coin; an explorer's unspent set does not). Lost to a proven
-        // competitor, or kept for the re-check.
-        let mut kept = 0u32;
-        // On a host's word, one a proof already on record spends is lost too.
-        let on_record = match evidence {
-            true => Vec::new(),
-            false => self.lost_inputs(txid, &inputs).await,
-        };
+        // coin; an explorer's unspent set does not). Each is asked after
+        // later, but one marked lost in the write, whose mark stands.
         for (output_id, source_txid, vout) in &inputs {
-            kept += 1;
-            let is_lost = on_record.contains(&(*output_id, Lost::ToAnother))
-                || lost
-                    .iter()
-                    .any(|(t, v)| *v as i64 == *vout as i64 && t.eq_ignore_ascii_case(source_txid));
-            if is_lost {
-                self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_SPENT_PROVEN)
-                    .await;
-                tracing::warn!(
-                    txid = %txid,
-                    outpoint = %format!("{}:{}", source_txid, vout),
-                    "retire: input spent by the proven competitor: lost, locked for good"
-                );
-            } else {
-                self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_UNKNOWN)
-                    .await;
-                tracing::info!(
-                    txid = %txid,
-                    outpoint = %format!("{}:{}", source_txid, vout),
-                    "retire: input stays LOCKED (no explorer's word releases it), re-checked later"
-                );
-            }
+            self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_UNKNOWN)
+                .await;
+            tracing::info!(
+                txid = %txid,
+                outpoint = %format!("{}:{}", source_txid, vout),
+                "retire: input stays LOCKED (no explorer's word releases it)"
+            );
         }
+        let kept = inputs.len() as u32;
 
         // No provider skips it again. No services: the outside inputs of what
         // ended with it are kept and scheduled, never released on an
@@ -224,21 +206,6 @@ impl StorageSqlx {
         Ok(RetireOutcome::Retired {
             restored: settled.restored,
             kept: kept + settled.kept,
-        })
-    }
-
-    /// Which of the `inputs` of `txid`, retired, are lost (`held::lost_on`).
-    /// The retire is written: a fault is logged, and the coins are asked after
-    /// as any other.
-    async fn lost_inputs(&self, txid: &str, inputs: &[RetireInput]) -> Vec<(i64, Lost)> {
-        let outputs: Vec<i64> = inputs.iter().map(|(id, ..)| *id).collect();
-        let read = async {
-            let mut conn = self.pool().acquire().await?;
-            lost_on(&mut conn, txid, &outputs, false).await
-        };
-        read.await.unwrap_or_else(|e: crate::Error| {
-            tracing::warn!(txid = %txid, error = %e, "retire: the lost inputs were not read");
-            Vec::new()
         })
     }
 
@@ -312,6 +279,18 @@ impl StorageSqlx {
         let ended = self
             .fail_rows_on(&mut db_tx, &ended, "AND spent_by IS NULL", with, rows.now)
             .await?;
+        // The coins the named competitor's proof spends, at whatever depth.
+        let named = |source: &str, vout: i32| {
+            let same = |(t, v): &(String, u32)| {
+                i64::from(*v) == i64::from(vout) && t.eq_ignore_ascii_case(source)
+            };
+            rows.lost.iter().any(same)
+        };
+        let lost = inputs
+            .iter()
+            .filter(|(_, source, vout)| named(source, *vout));
+        let lost: Vec<(i64, Lost)> = lost.map(|(id, ..)| (*id, Lost::ToAnother)).collect();
+        mark_lost_on(&mut db_tx, &lost).await?;
         super::commit(db_tx).await?;
         Ok(Some((ended, inputs)))
     }

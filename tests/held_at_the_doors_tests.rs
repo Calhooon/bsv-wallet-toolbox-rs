@@ -782,3 +782,89 @@ async fn a_status_sources_word_raises_no_beaten_payment() {
     }
     told(&wrong);
 }
+
+/// Every road that ends the beaten P and H, by a store that fails from its
+/// k-th write on: together or not at all, and the coin X's proof spends is
+/// free after no cut, nor once an explorer lists it unspent at the re-check.
+#[tokio::test]
+async fn no_cut_and_no_later_ask_offers_a_coin_a_proof_shows_lost() {
+    let mut wrong = Vec::new();
+    for road in ["abort", "retire", "chain", "review"] {
+        let (mut cut_at, mut writes) = (0i64, 1i64);
+        while cut_at <= writes {
+            let line = beaten("unproven").await;
+            let store = &line.store;
+            let lying = says(&line.p, "unknown", true);
+            if road == "review" {
+                set_words(store, &line.p, "failed", "doubleSpend").await;
+            }
+            let faults = "CREATE TABLE faults (n INTEGER, k INTEGER)";
+            sqlx::query(faults).execute(store.writer()).await.unwrap();
+            let first = "INSERT INTO faults VALUES (0, 0)";
+            sqlx::query(first).execute(store.writer()).await.unwrap();
+            let tables = "SELECT name FROM sqlite_master WHERE type = 'table' \
+                AND name NOT LIKE 'sqlite_%' AND name <> 'faults'";
+            let tables = sqlx::query_scalar(tables).fetch_all(store.pool());
+            let tables: Vec<String> = tables.await.unwrap();
+            for table in tables {
+                for act in ["INSERT", "UPDATE", "DELETE"] {
+                    let trigger = format!(
+                        "CREATE TRIGGER cut_{table}_{act} BEFORE {act} ON \"{table}\" \
+                         WHEN (SELECT k FROM faults) > 0 BEGIN UPDATE faults SET n = n + 1; \
+                         SELECT RAISE(ABORT, 'cut') WHERE (SELECT n >= k FROM faults); END"
+                    );
+                    let trigger = sqlx::query(sqlx::AssertSqlSafe(trigger));
+                    trigger.execute(store.writer()).await.unwrap();
+                }
+            }
+            let at = if cut_at == 0 { i64::MAX } else { cut_at };
+            let set = sqlx::query("UPDATE faults SET k = ?").bind(at);
+            set.execute(store.writer()).await.unwrap();
+            let before = read(&line).await;
+            match road {
+                "chain" => {
+                    let done = store.retire_poisoned_chain(&lying, &line.p, "invalid", true);
+                    let _ = done.await;
+                }
+                "review" => {
+                    let services = says(&line.p, "unknown", true);
+                    store.set_services(std::sync::Arc::new(services));
+                    let _ = MonitorStorage::review_status(store).await;
+                }
+                _ => {
+                    let _ = aborted_or_retired(&line, road, &line.p).await;
+                }
+            }
+            // The counting run of a statement the cut undid is undone too.
+            let n = sqlx::query_scalar("SELECT n FROM faults").fetch_one(store.pool());
+            let n: i64 = n.await.unwrap();
+            let end = sqlx::query("UPDATE faults SET k = 0");
+            end.execute(store.writer()).await.unwrap();
+            if cut_at == 0 {
+                writes = n;
+            }
+            let after = read(&line).await;
+            let ended = word(store, &line.h).await == "failed";
+            if ended != (word(store, &line.p).await == "failed") && road != "review" {
+                wrong.push(format!("{road}, cut {cut_at}: {before} -> {after}"));
+            }
+            if ended {
+                store.adopt_locked_inputs().await.unwrap();
+                let due =
+                    "UPDATE locked_input_checks SET next_check_at = datetime('now', '-1 day')";
+                sqlx::query(due).execute(store.writer()).await.unwrap();
+                let asked = store.recheck_locked_inputs(&lying, 20, true);
+                asked.await.unwrap();
+                if coin(store, &line.funds[0]).await.0 {
+                    let now = read(&line).await;
+                    wrong.push(format!("{road}, cut {cut_at} of {writes}: offered, {now}"));
+                }
+            } else if cut_at == 0 {
+                wrong.push(format!("{road}: not ended, {after}"));
+            }
+            cut_at += 1;
+        }
+        println!("{road}: {writes} writes");
+    }
+    told(&wrong);
+}

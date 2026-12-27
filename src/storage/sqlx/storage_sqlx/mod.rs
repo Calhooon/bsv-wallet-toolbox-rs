@@ -92,7 +92,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use super::locked_inputs::{LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN};
+use super::locked_inputs::LOCKED_VERDICT_UNKNOWN;
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::lock_utils::{lock_read, lock_write};
 use crate::rng::RandomSource;
