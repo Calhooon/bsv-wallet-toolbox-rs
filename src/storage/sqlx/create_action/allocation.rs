@@ -5,6 +5,7 @@ use super::outputs::validate_and_extend_outputs;
 use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, ANY_RECORD};
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use bsv_rs::transaction::ChainTracker;
@@ -345,6 +346,7 @@ pub(super) async fn allocate_change_input_by(
     pick: &mut ChangePick<'_>,
     scripts: &mut KeptScripts,
 ) -> Result<Option<AllocatedChangeInput>> {
+    let target = amounts::signed("the amount to pick coins for", target_satoshis)?;
     // A dry run reserves each coin it picks; a coin another call reserved
     // between the query and the reservation is passed over and the query
     // asked again (each pass over adds the coin to the unavailable set, so
@@ -426,8 +428,8 @@ pub(super) async fn allocate_change_input_by(
             query = query.bind(*id);
         }
         let row = query
-            .bind(target_satoshis as i64)
-            .bind(target_satoshis as i64)
+            .bind(target)
+            .bind(target)
             .fetch_optional(&mut *conn)
             .await?;
         let may_withhold = row.as_ref().is_some_and(|row| row.get("may_withhold"));
@@ -451,9 +453,9 @@ pub(super) async fn allocate_change_input_by(
 
     if let Some(row) = row {
         let output_id: i64 = row.get("output_id");
-        let satoshis: i64 = row.get("satoshis");
         let txid: String = row.get("txid");
         let vout: i32 = row.get("vout");
+        let satoshis = amounts::of_row(format_args!("output {txid}.{vout}"), row.get("satoshis"))?;
         let mut locking_script: Option<Vec<u8>> = row.get("locking_script");
         let derivation_prefix: Option<String> = row.get("derivation_prefix");
         let derivation_suffix: Option<String> = row.get("derivation_suffix");
@@ -478,7 +480,7 @@ pub(super) async fn allocate_change_input_by(
 
         Ok(Some(AllocatedChangeInput {
             output_id,
-            satoshis: satoshis as u64,
+            satoshis,
             txid,
             vout,
             locking_script: locking_script.unwrap_or_default(),

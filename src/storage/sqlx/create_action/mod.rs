@@ -32,7 +32,7 @@ use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 
 use super::kept_script::KeptScripts;
-use super::{beef_verification, proof_root_checks, StorageSqlx};
+use super::{amounts, beef_verification, proof_root_checks, StorageSqlx};
 #[cfg(test)]
 use beef::build_input_beef;
 use beef::{assemble_input_beef, caller_roots_tracker, AssemblyTrackers, CallerWord};
@@ -461,17 +461,12 @@ impl Door<'_> {
         }
 
         // Step 10: Calculate net satoshis (change received - change spent)
-        let change_out_sats: i64 = change_result
-            .change_outputs
-            .iter()
-            .map(|o| o.satoshis as i64)
-            .sum();
-        let change_in_sats: i64 = change_result
-            .allocated_change_inputs
-            .iter()
-            .map(|i| i.satoshis as i64)
-            .sum();
-        let satoshis = change_out_sats - change_in_sats;
+        let received = change_result.change_outputs.iter().map(|o| o.satoshis);
+        let received = amounts::total("the change outputs", received)?;
+        let coins = change_result.allocated_change_inputs.iter();
+        let spent = amounts::total("the coins picked", coins.map(|i| i.satoshis))?;
+        let satoshis = i128::from(received) - i128::from(spent);
+        let satoshis = amounts::signed("the change less the coins picked", satoshis)?;
 
         // Update transaction with calculated satoshis
         update_transaction_satoshis(&mut tx, transaction_id, satoshis).await?;
@@ -495,7 +490,7 @@ impl Door<'_> {
                 transaction_id,
                 basket_id,
                 xo.vout as i32,
-                xo.satoshis as i64,
+                amounts::signed("an output", xo.satoshis)?,
                 &xo.locking_script,
                 &xo.output_description,
                 &xo.provided_by,
@@ -553,7 +548,7 @@ impl Door<'_> {
                 transaction_id,
                 Some(change_basket.basket_id),
                 vout as i32,
-                co.satoshis as i64,
+                amounts::signed("a change output", co.satoshis)?,
                 &[], // Locking script stored in process_action after signing
                 "",
                 &StorageProvidedBy::Storage,

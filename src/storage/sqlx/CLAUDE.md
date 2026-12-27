@@ -33,6 +33,7 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `create_action/allocation.rs` | Change-coin selection, reservations, and precheck |
 | `create_action/must_spend.rs` | The offering call's must-spend list: the listed checks and the named coin's allocation ahead of the pick (#353) |
 | `create_action/change.rs` | Change planning, funding, and starvation loop |
+| `amounts.rs` | Every sum of amounts in `create_action/`, checked (`total`), and the one conversion to a row's signed amount (`signed`) and back (`of_row`); what cannot be held is a `ValidationError`. The request's outputs are held to the whole supply ahead of it (`src/wallet/create_args.rs`, `outputs_total`). Witnesses `create_action/tests/sums.rs`, `tests/outputs_total_tests.rs` |
 | `create_action/signing.rs` | Caller signature commitments and funding permission |
 | `create_action/validation.rs` | Calls the create-action argument validator, `src/wallet/create_args.rs` (#416), which the wallet runs ahead of storage |
 | `create_action/inputs.rs` | Caller input preparation and spent-input writes |

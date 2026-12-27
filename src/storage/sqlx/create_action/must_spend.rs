@@ -7,6 +7,7 @@
 
 use super::allocation::{coin_script, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::contested_change::withheld_change_on;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use chrono::Utc;
@@ -165,11 +166,14 @@ impl NamedCoin {
                 "is not spendable: another action of the wallet spends an input its transaction spends, or its transaction is built on one that ended",
             ));
         }
-        let satoshis: i64 = row.get("satoshis");
+        let satoshis = amounts::of_row(
+            format_args!("mustSpend[{index}]: output {outpoint}"),
+            row.get("satoshis"),
+        )?;
         let locking_script: Option<Vec<u8>> = row.get("locking_script");
         Ok(AllocatedChangeInput {
             output_id: self.output_id,
-            satoshis: satoshis.cast_unsigned(),
+            satoshis,
             txid,
             vout,
             locking_script: coin_script(conn, self.output_id, locking_script, scripts).await?,

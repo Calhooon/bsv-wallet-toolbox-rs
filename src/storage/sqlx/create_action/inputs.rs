@@ -1,6 +1,7 @@
 use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
+use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::kept_script::{KeptScript, KeptScripts};
 use crate::storage::sqlx::storage_sqlx::output_from_row;
 use crate::txid_text::BeefText;
@@ -59,7 +60,9 @@ pub(super) async fn validate_and_extend_inputs(
             let (satoshis, locking_script, output) = if let Some(ref row) = output_row {
                 let (out, script) =
                     apply_stored_input_script(conn, row, i, &txid, vout, scripts).await?;
-                (out.satoshis as u64, script, Some(out))
+                let satoshis =
+                    amounts::of_row(format_args!("inputs[{i}]: {txid}.{vout}"), out.satoshis)?;
+                (satoshis, script, Some(out))
             } else if let Some(ref beef) = input_beef {
                 // Output not in storage - look it up in the input_beef
                 if let Some(beef_tx) = beef.find_txid_text(&txid) {

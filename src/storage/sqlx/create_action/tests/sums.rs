@@ -1,0 +1,251 @@
+//! The funding's sums are checked: amounts handed to `plan_change` past the
+//! door's own rule, and amounts read from rows. A total or a row that cannot
+//! be held is a refusal, in a debug build and with `--release` alike.
+use super::super::*;
+use super::*;
+
+use crate::storage::StorageProvidedBy;
+
+const SUPPLY: u64 = 2_100_000_000_000_000;
+
+fn asked(amounts: &[u64]) -> Vec<ExtendedOutput> {
+    let output = |(vout, satoshis): (usize, &u64)| ExtendedOutput {
+        vout: vout as u32,
+        satoshis: *satoshis,
+        locking_script: vec![0x51],
+        output_description: "asked".to_string(),
+        basket: None,
+        tags: Vec::new(),
+        custom_instructions: None,
+        provided_by: StorageProvidedBy::You,
+        purpose: None,
+        derivation_suffix: None,
+    };
+    amounts.iter().enumerate().map(output).collect()
+}
+
+fn named(amounts: &[u64]) -> Vec<ExtendedInput> {
+    let input = |(vin, satoshis): (usize, &u64)| ExtendedInput {
+        vin: vin as u32,
+        txid: "11".repeat(32),
+        vout: vin as u32,
+        satoshis: *satoshis,
+        locking_script: vec![0x51],
+        unlocking_script_length: 107,
+        input_description: None,
+        output: None,
+    };
+    amounts.iter().enumerate().map(input).collect()
+}
+
+/// `plan_change` over a store with no coin. `sighash` of the inputs' scripts,
+/// `None` where the wallet signs them.
+async fn plan(inputs: &[u64], outputs: &[u64], sighash: Option<u8>) -> Result<Vec<u64>> {
+    let (storage, user_id) = caller_complete_storage().await;
+    let basket = storage
+        .find_or_create_default_basket(user_id)
+        .await
+        .unwrap();
+    let one = |_| {
+        let mut input = covenant_input(&"11".repeat(32), Vec::new());
+        input.unlocking_script = sighash.map(p2pkh_unlock);
+        input
+    };
+    let args = bsv_rs::wallet::CreateActionArgs {
+        description: "a request".to_string(),
+        input_beef: None,
+        inputs: Some(inputs.iter().map(one).collect()),
+        outputs: None,
+        lock_time: None,
+        version: None,
+        labels: None,
+        options: None,
+    };
+    let mut conn = storage.writer().acquire().await.unwrap();
+    let (planned, _) = plan_change(
+        &mut conn,
+        user_id,
+        &basket,
+        0,
+        &args,
+        &named(inputs),
+        &asked(outputs),
+        0,
+        &mut ChangePick::Allocate,
+        &storage.rng,
+        &mut KeptScripts::default(),
+    )
+    .await?;
+    Ok(planned.change_outputs.iter().map(|o| o.satoshis).collect())
+}
+
+/// The caller signs (its signatures let the wallet add, or do not), or the
+/// wallet does.
+const SIGNED: [Option<u8>; 3] = [Some(0xc3), Some(0x41), None];
+
+fn is_refusal(planned: &Result<Vec<u64>>) -> bool {
+    matches!(planned, Err(Error::ValidationError(text)) if text.contains("satoshis"))
+}
+
+#[tokio::test]
+async fn outputs_that_total_more_than_can_be_held_are_refused() {
+    let mut whole = vec![SUPPLY; 8_784];
+    whole.push(344_073_709_551_616);
+    for inputs in [vec![], vec![1]] {
+        for sighash in SIGNED {
+            let planned = plan(&inputs, &whole, sighash).await;
+            assert!(is_refusal(&planned), "{inputs:?} {sighash:?}: {planned:?}");
+        }
+    }
+}
+
+/// The total is held as an unsigned amount and the shortfall not as a signed
+/// one: refused where the wallet would fund it, short of funds where it may
+/// not add a coin.
+#[tokio::test]
+async fn a_shortfall_that_cannot_be_held_is_refused() {
+    let half = vec![SUPPLY; 4_393];
+    for (inputs, sighash) in [(vec![], None), (vec![1], None), (vec![1], Some(0xc3))] {
+        let planned = plan(&inputs, &half, sighash).await;
+        assert!(is_refusal(&planned), "{inputs:?} {sighash:?}: {planned:?}");
+    }
+    let planned = plan(&[1], &half, Some(0x41)).await;
+    let Err(Error::InsufficientFunds { needed, available }) = planned else {
+        panic!("{planned:?}");
+    };
+    assert_eq!((needed, available), (4_393 * SUPPLY, 1));
+}
+
+#[tokio::test]
+async fn inputs_that_total_more_than_can_be_held_are_refused() {
+    for inputs in [vec![u64::MAX, 1], vec![1 << 53; 2_048]] {
+        for sighash in SIGNED {
+            let planned = plan(&inputs, &[1_000], sighash).await;
+            assert!(is_refusal(&planned), "{sighash:?}: {planned:?}");
+        }
+    }
+}
+
+/// The inputs' total is held and what they leave over is no signed amount;
+/// a satoshi within it is one, and all of it is change.
+#[tokio::test]
+async fn an_excess_that_cannot_be_held_is_refused() {
+    let planned = plan(&[u64::MAX], &[1], None).await;
+    assert!(is_refusal(&planned), "{planned:?}");
+    let change = plan(&[1 << 63], &[1], None).await.unwrap();
+    let fee = fee_with(change.len());
+    assert_eq!(change.iter().sum::<u64>(), (1 << 63) - 1 - fee);
+}
+
+/// The fee of one P2PKH input, an output of a one-byte script and `change`.
+fn fee_with(change: usize) -> u64 {
+    ((10 + 148 + 10 + 34 * change as u64) * 101).div_ceil(1_000)
+}
+
+/// Every satoshi of a total close above 2^63 is told apart where the inputs
+/// and the outputs are near each other: the difference is taken at full width.
+#[tokio::test]
+async fn large_totals_near_each_other_are_exact() {
+    let change = plan(&[(1 << 63) + 5_000], &[1 << 63], None).await.unwrap();
+    let fee = fee_with(change.len());
+    assert_eq!(change.iter().sum::<u64>(), 5_000 - fee, "{change:?}");
+}
+
+/// The figure a refusal names is a sum too.
+#[tokio::test]
+async fn the_figure_of_a_refusal_is_a_checked_sum() {
+    let planned = plan(&[(1 << 63) + 10], &[u64::MAX / 2 + 11, 1], None).await;
+    assert!(
+        matches!(planned, Err(Error::InsufficientFunds { needed, .. }) if needed > 1 << 63),
+        "{planned:?}"
+    );
+    let planned = plan(&[u64::MAX - 5], &[u64::MAX - 3], None).await;
+    assert!(is_refusal(&planned), "{planned:?}");
+}
+
+/// What `createAction` says over one coin whose row holds `satoshis`, by
+/// `offer`: picked, named in the offering call, or an input of the request's.
+async fn over_a_row(satoshis: i64, how: &str) -> Result<StorageCreateActionResult> {
+    let (storage, user_id) = caller_complete_storage().await;
+    let mut inputs = None;
+    if how == "input" {
+        let txid = seed_custom_output(&storage, user_id, 5_000, &[0x51], "c1c3").await;
+        inputs = Some(vec![covenant_input(&txid, p2pkh_unlock(0xc3))]);
+    } else {
+        seed_change_output(&storage, user_id, 5_000).await;
+    }
+    ::sqlx::query("UPDATE outputs SET satoshis = ?")
+        .bind(satoshis)
+        .execute(storage.writer())
+        .await
+        .unwrap();
+    let id: i64 = ::sqlx::query_scalar("SELECT output_id FROM outputs")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let args = bsv_rs::wallet::CreateActionArgs {
+        description: "a request".to_string(),
+        input_beef: None,
+        inputs,
+        outputs: Some(vec![p2pkh_output(1_000, "a payment")]),
+        lock_time: None,
+        version: None,
+        labels: None,
+        options: None,
+    };
+    let named = [id];
+    let door = CreateActionDoor {
+        must_spend: if how == "named" { &named } else { &[] },
+        ..Default::default()
+    };
+    let made = create_action_at_door_internal(&storage, None, user_id, args, door).await;
+    let rows: (i64, i64, i64) = ::sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM transactions), (SELECT COUNT(*) FROM outputs), \
+         (SELECT COUNT(*) FROM outputs WHERE spendable = 1 AND spent_by IS NULL)",
+    )
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+    if made.is_err() {
+        assert_eq!(rows, (1, 1, 1), "{how} {satoshis}: rows written");
+    }
+    made.map(|done| done.created)
+        .map_err(DoorRefusal::into_error)
+}
+
+#[tokio::test]
+async fn a_row_that_holds_no_amount_is_refused_by_name() {
+    for how in ["picked", "named", "input"] {
+        over_a_row(5_000, how).await.expect(how);
+        for satoshis in [-1, i64::MIN] {
+            let said = over_a_row(satoshis, how).await;
+            let Err(Error::ValidationError(text)) = &said else {
+                panic!("{how} {satoshis}: {said:?}");
+            };
+            assert!(text.contains("satoshis"), "{how} {satoshis}: {text}");
+        }
+    }
+}
+
+/// The amounts a basket asks of its change are read as amounts too.
+#[tokio::test]
+async fn a_basket_that_asks_for_no_amount_is_refused() {
+    let (storage, user_id) = caller_complete_storage().await;
+    seed_change_output(&storage, user_id, 5_000).await;
+    ::sqlx::query("UPDATE output_baskets SET minimum_desired_utxo_value = -5")
+        .execute(storage.writer())
+        .await
+        .unwrap();
+    let args = bsv_rs::wallet::CreateActionArgs {
+        description: "a request".to_string(),
+        input_beef: None,
+        inputs: None,
+        outputs: Some(vec![p2pkh_output(1_000, "a payment")]),
+        lock_time: None,
+        version: None,
+        labels: None,
+        options: None,
+    };
+    let said = create_action_internal(&storage, None, user_id, args).await;
+    assert!(matches!(said, Err(Error::ValidationError(_))), "{said:?}");
+}
