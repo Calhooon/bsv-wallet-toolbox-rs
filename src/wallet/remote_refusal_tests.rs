@@ -80,7 +80,14 @@ pub(super) struct Server {
     /// `createAction` answers the source bytes of an input where the
     /// reference's server answers them (`as_the_reference_answers`).
     pub(super) as_reference: Mutex<bool>,
+    /// The fee the server adds to each action, as the reference's does.
+    pub(super) fee: Mutex<Option<u64>>,
+    /// Each call's params as sent and its answer, by method.
+    pub(super) wire: Mutex<Vec<(String, Value, Value)>>,
 }
+
+/// What the server's fee pays: a script that is not the wallet's.
+pub(super) const FEE_LOCK: &str = "76a914fefefefefefefefefefefefefefefefefefefefe88ac";
 
 pub(super) type ChangeDraft = Box<dyn Fn(&mut Value) + Send + Sync>;
 
@@ -145,9 +152,19 @@ impl Server {
                     asked["options"]["returnTXIDOnly"] = json!(false);
                     asked["options"]["knownTxids"] = json!([]);
                 }
+                let fee = *self.fee.lock().unwrap();
+                if let Some(fee) = fee {
+                    let outputs = asked["outputs"].as_array_mut().unwrap();
+                    outputs.push(json!({"satoshis": fee, "lockingScript": FEE_LOCK,
+                        "outputDescription": "the server's fee", "tags": []}));
+                }
                 let args = read_create_action_args(asked).unwrap();
                 let made = store.create_action(&auth(), args).await;
                 let mut answer = answered(made, Form::Reference);
+                if fee.is_some() && answer.get("result").is_some() {
+                    let vout = params[1]["outputs"].as_array().unwrap().len();
+                    self.mark_the_fee(vout, &mut answer["result"]).await;
+                }
                 if as_reference && answer.get("result").is_some() {
                     self.as_the_reference_answers(&params[1], &mut answer["result"])
                         .await;
@@ -261,6 +278,36 @@ impl Server {
         };
     }
 
+    /// The server's fee as the reference's storage keeps and answers it
+    /// (ts-stack 57c5f130 `storage/methods/createAction.ts` 680-703,
+    /// 875-890): funded with the action, after the outputs asked for and
+    /// ahead of the change, provided by `storage` with the purpose
+    /// `storage-commission`, not spendable, beside a row of its own.
+    async fn mark_the_fee(&self, vout: usize, draft: &mut Value) {
+        let output = &mut draft["outputs"][vout];
+        output["providedBy"] = json!("storage");
+        output["purpose"] = json!("storage-commission");
+        output["outputDescription"] = json!("");
+        let mut tx = self.store.write_tx().await.unwrap();
+        for sql in [
+            "UPDATE outputs SET provided_by = 'storage', purpose = 'storage-commission', \
+             output_description = '', spendable = 0 WHERE vout = ?2 AND transaction_id = \
+             (SELECT transaction_id FROM transactions WHERE reference = ?1)",
+            "INSERT INTO commissions (user_id, transaction_id, satoshis, locking_script, \
+             key_offset, is_redeemed, created_at, updated_at) SELECT user_id, transaction_id, \
+             satoshis, locking_script, 'offset', 0, created_at, updated_at FROM outputs \
+             WHERE vout = ?2 AND transaction_id = \
+             (SELECT transaction_id FROM transactions WHERE reference = ?1)",
+        ] {
+            let marked = sqlx::query(sql)
+                .bind(draft["reference"].as_str())
+                .bind(vout as i64)
+                .execute(&mut *tx);
+            assert_eq!(marked.await.unwrap().rows_affected(), 1);
+        }
+        tx.commit().await.unwrap();
+    }
+
     /// The action as a sync can leave it: `unprocessed`
     /// with its request. Then `change`, its `?` the action.
     async fn request_ahead(&self, args: &StorageProcessActionArgs, word: &str, change: &str) {
@@ -316,6 +363,12 @@ impl Server {
             Meets::Store(form) => {
                 let params = request["params"].as_array().unwrap();
                 let mut answer = self.answer(method, params, form).await;
+                let seen = (
+                    method.to_string(),
+                    request["params"].clone(),
+                    answer.clone(),
+                );
+                self.wire.lock().unwrap().push(seen);
                 answer["jsonrpc"] = json!("2.0");
                 answer["id"] = request["id"].clone();
                 ("200 OK", serde_json::to_vec(&answer).unwrap())
@@ -354,6 +407,8 @@ pub(super) async fn served(
         signed: Mutex::default(),
         aborts_nothing: Mutex::default(),
         as_reference: Mutex::default(),
+        fee: Mutex::default(),
+        wire: Mutex::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -397,13 +452,30 @@ impl Remote {
 
     /// The wallet over the client posts by `services`.
     pub(super) async fn with_services(services: MockWalletServices) -> Self {
-        let scene = named_input_scene().await;
+        Self::with_options(services, crate::WalletOptions::default()).await
+    }
+
+    /// The wallet over the client holds a draft to the limits of `options`.
+    pub(super) async fn with_options(
+        services: MockWalletServices,
+        options: crate::WalletOptions,
+    ) -> Self {
+        Self::over(named_input_scene().await, services, options).await
+    }
+
+    /// The wallet over a client of the scene's own store.
+    pub(super) async fn over(
+        scene: NamedInputScene,
+        services: MockWalletServices,
+        options: crate::WalletOptions,
+    ) -> Self {
         for tag in 1..=3 {
             fund_tagged(&scene.wallet, &own_lock(&scene.wallet), tag).await;
         }
         let root = scene.wallet.proto_wallet.key_deriver().root_key().clone();
         let (server, client) = served(scene.wallet.storage().clone(), root.clone()).await;
-        let wallet = Wallet::new(Some(root), client, services).await.unwrap();
+        let wallet = Wallet::with_options(Some(root), client, services, options);
+        let wallet = wallet.await.unwrap();
         assert_eq!(wallet.identity_key(), scene.wallet.identity_key());
         Self {
             scene,

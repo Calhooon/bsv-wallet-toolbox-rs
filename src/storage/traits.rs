@@ -784,7 +784,11 @@ pub trait WalletStorageWriter: WalletStorageReader {
     /// signer refuses or the process step refuses the signed transaction
     /// itself (`Error::TransactionRefused`); any other process error ends
     /// nothing, the action left as the store holds it (#980; a busy there is
-    /// a `StorageError`: the create step wrote). It refuses an `offer` and a
+    /// a `StorageError`: the create step wrote). It asks for the bytes of
+    /// every input's source, which the signer checks: `create_action` is
+    /// called without `returnTXIDOnly` and `knownTxids`, and what it created
+    /// is answered whole, for the caller of this door to trim. It refuses an
+    /// `offer` and a
     /// `must_spend` list, which it cannot enforce.
     async fn create_action_at_door(
         &self,
@@ -802,7 +806,10 @@ pub trait WalletStorageWriter: WalletStorageReader {
                 "this storage cannot allocate a must-spend list".to_string(),
             )));
         }
-        let created = self.create_action(auth, args).await?;
+        let named = super::draft_sources::Named::of(&args);
+        let args = super::draft_sources::asking_them_whole(args);
+        let mut created = self.create_action(auth, args).await?;
+        named.complete(self, &mut created).await;
         // A template with no inputs is not signed (the caller signs it).
         let Some(then) = door.sign_and_process.filter(|_| !created.inputs.is_empty()) else {
             return Ok(CreateActionDone {

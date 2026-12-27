@@ -96,8 +96,16 @@ mod honest_draft_tests;
 mod reference_server_tests;
 
 #[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "whole_bundle_tests.rs"]
+mod whole_bundle_tests;
+
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
 #[path = "own_server_tests.rs"]
 mod own_server_tests;
+
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "server_fee_tests.rs"]
+mod server_fee_tests;
 
 #[cfg(all(test, feature = "sqlite"))]
 #[path = "txid_only_tests.rs"]
@@ -331,6 +339,80 @@ struct PendingSignAction {
     storage_inputs: HashSet<u32>,
     /// Caller-declared byte lengths in `create_action` input (vin) order.
     unlocking_script_lengths: Vec<Option<u32>>,
+    /// What the caller asked to be left out of the BEEFs it is answered. The
+    /// post carries them whole.
+    left_out: LeftOut,
+}
+
+/// What a caller asks to be left out of the BEEF it is answered. A store may
+/// answer the wallet more than that: the wallet checks and posts with it, and
+/// trims what it hands on.
+#[derive(Debug, Clone, Default)]
+struct LeftOut {
+    /// `returnTXIDOnly`: no BEEF at all.
+    all: bool,
+    /// `knownTxids`: each by its txid alone.
+    known: Vec<bsv_rs::Txid>,
+}
+
+impl LeftOut {
+    fn of(args: &CreateActionArgs) -> Self {
+        let options = args.options.as_ref();
+        Self {
+            all: options.and_then(|o| o.return_txid_only).unwrap_or(false),
+            known: options
+                .and_then(|o| o.known_txids.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Makes each known transaction the BEEF holds whole an entry by txid
+    /// alone. Whether there was one.
+    fn trim_known(&self, beef: &mut bsv_rs::transaction::Beef) -> bool {
+        let mut trimmed = false;
+        for txid in &self.known {
+            if beef.find_txid(*txid).is_some_and(|t| !t.is_txid_only()) {
+                beef.make_txid_only(*txid);
+                trimmed = true;
+            }
+        }
+        trimmed
+    }
+
+    /// The store's BEEF of a deferred action's inputs as its caller asked
+    /// it; an empty one where there is none.
+    fn of_inputs(&self, input_beef: Option<&[u8]>) -> Result<bsv_rs::transaction::Beef> {
+        let mut beef = match input_beef {
+            Some(bytes) if !bytes.is_empty() => bsv_rs::transaction::Beef::from_binary(bytes)?,
+            _ => bsv_rs::transaction::Beef::new(),
+        };
+        if self.all {
+            return Ok(bsv_rs::transaction::Beef::new());
+        }
+        if self.trim_known(&mut beef) {
+            // Written and read back, an entry by txid alone names no merkle
+            // path, so the answer carries none for it.
+            beef = bsv_rs::transaction::Beef::from_binary(&beef.to_binary()?)?;
+        }
+        Ok(beef)
+    }
+
+    /// The posted BEEF of `txid` trimmed for its caller; `None` where the
+    /// caller gets it as it was posted, or gets none.
+    fn of_posted(&self, txid: &str, mut beef: bsv_rs::transaction::Beef) -> Option<Vec<u8>> {
+        if self.all || !self.trim_known(&mut beef) {
+            return None;
+        }
+        // What only a known transaction needed goes with its bytes, and an
+        // entry by txid alone is BEEF V2's.
+        super::send_set::keep_ancestor_closure(&mut beef, &[txid.to_string()]);
+        beef.version = bsv_rs::transaction::BEEF_V2;
+        beef.to_binary()
+            .inspect_err(|e| {
+                tracing::error!(txid = %txid, error = %e, "The answer's BEEF was not trimmed of the known transactions");
+            })
+            .ok()
+    }
 }
 
 // =============================================================================
@@ -381,8 +463,8 @@ pub struct StoredCertificateReverification {
 /// # The limits on what the wallet signs
 ///
 /// A store answers `createAction` with a draft, and the wallet signs it only
-/// where it is the caller's request and what the store adds is inside three
-/// limits, which are the host's to set. The fee may be at most
+/// where it is the caller's request and what the store adds is inside
+/// limits that are the host's to set. The fee may be at most
 /// `ceil(size * max_fee_rate / 1000) + max_fee_extra` satoshis, `size` in
 /// bytes, and the draft may hold at most `max_change_outputs` change outputs.
 /// There is no limit on the count of inputs. A transaction wholly the
@@ -392,6 +474,11 @@ pub struct StoredCertificateReverification {
 /// nothing is signed and the action is released. Raise `max_fee_rate` for a
 /// store that charges more, and `max_change_outputs` where the default
 /// basket asks for more than 500 outputs, to twice its count.
+///
+/// A storage server may take a fee: one output of its own, marked as such,
+/// in each action. It is refused unless `max_server_fee` is set, and then
+/// taken up to that amount. It is no part of the miner's fee; `listActions`
+/// counts it in the action's amount.
 #[derive(Debug, Clone)]
 pub struct WalletOptions {
     /// Optional host script verifier (ts-stack `Wallet.ts:308`). This wallet
@@ -437,6 +524,11 @@ pub struct WalletOptions {
     /// The most change outputs the wallet signs. Default: 1,000, twice the
     /// count of a default basket that asks for 500 outputs.
     pub max_change_outputs: u32,
+
+    /// The most satoshis a storage server may take from one action as its
+    /// fee, an output of its own it adds to the draft. Default: `None`, no
+    /// server fee is taken and a draft that holds one is refused.
+    pub max_server_fee: Option<u64>,
 }
 
 impl Default for WalletOptions {
@@ -451,6 +543,7 @@ impl Default for WalletOptions {
             max_fee_rate: 500,
             max_fee_extra: 100,
             max_change_outputs: 1_000,
+            max_server_fee: None,
         }
     }
 }
@@ -1603,11 +1696,10 @@ where
             .and_then(|o| o.accept_delayed_broadcast)
             .unwrap_or(false);
 
-        let return_txid_only = args
-            .options
-            .as_ref()
-            .and_then(|o| o.return_txid_only)
-            .unwrap_or(false);
+        // The store may answer more than the caller asked back: the wallet
+        // checks and posts with it, and trims its own answer.
+        let left_out = LeftOut::of(&args);
+        let return_txid_only = left_out.all;
 
         let send_with: Vec<String> = args
             .options
@@ -1669,9 +1761,13 @@ where
                 },
             }),
         };
-        let at_door = self
-            .storage
-            .create_action_at_door(&auth, args.clone(), door);
+        // An action signed later is posted from what the wallet keeps of it,
+        // so every store is asked for its sources whole (#1025).
+        let asked = match is_sign_action {
+            true => crate::storage::draft_sources::asking_them_whole(args.clone()),
+            false => args.clone(),
+        };
+        let at_door = self.storage.create_action_at_door(&auth, asked, door);
         let at_door = in_flight.present(at_door).await;
         if at_door.is_err() {
             // No post follows a refusal of the door.
@@ -1743,10 +1839,11 @@ where
                 "processAction returned"
             );
 
-            // Under returnTXIDOnly the response has no BEEF. processAction
-            // moved the untrimmed input BEEF to the committed proof request.
-            // Read it only when this call must post immediately.
-            let stored_input_beef = if return_txid_only && !no_send && !accept_delayed_broadcast {
+            // Under returnTXIDOnly this crate's own store answers no BEEF.
+            // processAction moved the untrimmed input BEEF to the committed
+            // proof request. Read it only when this call must post at once.
+            let unanswered = return_txid_only && storage_result.input_beef.is_none();
+            let stored_input_beef = if unanswered && !no_send && !accept_delayed_broadcast {
                 self.storage
                     .find_proven_tx_reqs(crate::storage::FindProvenTxReqsArgs {
                         txids: Some(vec![txid.clone()]),
@@ -1763,7 +1860,9 @@ where
                 .as_ref()
                 .or(storage_result.input_beef.as_ref());
 
-            // Build the full BEEF (signed tx + ancestor proofs) for broadcasting and returning to caller
+            // Build the full BEEF (signed tx + ancestor proofs) for broadcasting and returning to caller,
+            // trimmed for the caller where it knows a transaction the store answered whole
+            let mut trimmed_beef = None;
             let full_beef_bytes = if let Some(input_beef_bytes) = input_beef {
                 match bsv_rs::transaction::Beef::from_binary(input_beef_bytes) {
                     Ok(mut beef) => 'build: {
@@ -1805,7 +1904,10 @@ where
                         }
 
                         match beef.to_binary() {
-                            Ok(bytes) => Some(bytes),
+                            Ok(bytes) => {
+                                trimmed_beef = left_out.of_posted(&txid, beef);
+                                Some(bytes)
+                            }
                             Err(e) => {
                                 tracing::error!(txid = %txid, error = %e, "Failed to write the broadcast BEEF");
                                 None
@@ -1926,7 +2028,9 @@ where
                 input_type: None,
                 inputs: None,
                 reference_number: None,
-                beef: full_beef_bytes.filter(|_| !return_txid_only),
+                beef: trimmed_beef
+                    .or(full_beef_bytes)
+                    .filter(|_| !return_txid_only),
             });
         }
 
@@ -1955,10 +2059,11 @@ where
         // What is handed back is made before anything is kept: where it
         // cannot be made the action is released, as for every other failure
         // to build.
-        let (reference_bytes, atomic_beef) = match signable_parts(&storage_result, &unsigned_tx) {
-            Ok(parts) => parts,
-            Err(e) => return Err(self.refuse_deferred(&auth, &reference, e).await),
-        };
+        let (reference_bytes, atomic_beef) =
+            match signable_parts(&storage_result, &unsigned_tx, &left_out) {
+                Ok(parts) => parts,
+                Err(e) => return Err(self.refuse_deferred(&auth, &reference, e).await),
+            };
 
         // The request's inputs are the first of the draft and remain the
         // caller's even if their stored outputs carry derivation. What
@@ -2007,6 +2112,7 @@ where
                     transaction: pending_tx,
                     storage_inputs,
                     unlocking_script_lengths,
+                    left_out,
                 },
             );
         }
@@ -2335,6 +2441,7 @@ where
             transaction: pending_tx,
             storage_inputs,
             unlocking_script_lengths,
+            mut left_out,
         } = pending_tx.ok_or_else(|| bsv_rs::Error::WalletRefusal {
             class: bsv_rs::WalletRefusalClass::NotImplemented,
             message: format!("No pending transaction found for reference: {}", reference),
@@ -2364,6 +2471,10 @@ where
             .as_ref()
             .and_then(|o| o.accept_delayed_broadcast)
             .unwrap_or(pending_tx.is_delayed);
+
+        if let Some(all) = args.options.as_ref().and_then(|o| o.return_txid_only) {
+            left_out.all = all;
+        }
 
         let send_with = args
             .options
@@ -2624,17 +2735,12 @@ where
         // create_action's inline branch: the cached input_beef plus the signed
         // subject merged in.
         let atomic_tx = {
-            let mut beef = match pending_tx.input_beef.as_deref() {
-                Some(input_beef) if !input_beef.is_empty() => {
-                    bsv_rs::transaction::Beef::from_binary(input_beef).map_err(|e| {
-                        internal_fault(format!(
-                            "sign_action: failed to parse cached input_beef: {}",
-                            e
-                        ))
-                    })?
-                }
-                _ => bsv_rs::transaction::Beef::new(),
-            };
+            let input_beef = pending_tx.input_beef.as_deref();
+            let mut beef = left_out.of_inputs(input_beef).map_err(|e| {
+                internal_fault(format!(
+                    "sign_action: failed to parse cached input_beef: {e}"
+                ))
+            })?;
             beef.merge_raw_tx(signed_tx.clone(), None).map_err(|e| {
                 internal_fault(format!(
                     "sign_action: failed to merge the signed transaction into input_beef: {e}"
@@ -3542,12 +3648,10 @@ fn build_unsigned_transaction(
     // A malicious/compromised STORAGE operator can substitute or inject
     // output scripts in the createAction result; pre-guard code signed the
     // echoed lockingScripts verbatim, silently paying an attacker-chosen
-    // address. Mirror of ts-stack wallet-toolbox 2.4.0
-    // (buildSignableTransaction.ts verifyRequestedOutputsUnchanged +
-    // verifyUnrequestedOutputsAreChangeOrCommission), STRICTER for our
-    // deployment: wallet-infra never adds a storage commission, so ANY
-    // unrequested output that is not client-derivable change is rejected
-    // outright (no 500k-sat commission allowance).
+    // address. An output the request did not ask for is signed only where it
+    // is change the wallet derives itself, or the one output marked as the
+    // storage's fee, up to the host's `max_server_fee` (`draft::take_added`;
+    // none is taken where the host set no limit).
     //
     // Multiset claim over (script, satoshis): every caller-REQUESTED output
     // must be echoed byte-identically; leftovers must be change we can
@@ -3562,6 +3666,7 @@ fn build_unsigned_transaction(
     }
     let requested_total: usize = requested_pool.values().sum();
     let mut requested_claimed: usize = 0;
+    let mut server_fee_taken = false;
 
     let mut tx = Vec::new();
 
@@ -3607,7 +3712,6 @@ fn build_unsigned_transaction(
     // Outputs
     let mut built = Vec::with_capacity(sorted_outputs.len());
     for output in sorted_outputs {
-        let claimed_before = requested_claimed;
         // Satoshis
         tx.extend_from_slice(&output.satoshis.to_le_bytes());
 
@@ -3648,59 +3752,33 @@ fn build_unsigned_transaction(
                 None
             };
 
-        let supplied: Option<Vec<u8>> =
-            if output.locking_script.is_empty() {
-                None
-            } else {
-                Some(hex::decode(&output.locking_script).map_err(|e| {
-                    Error::TransactionError(format!("Invalid locking script: {}", e))
-                })?)
-            };
-
         // Classify + verify (GHSA guard):
         //  1. requested echo — byte-identical (script, satoshis) claim;
         //  2. change — derivation info present: use OUR derived script; a
         //     storage-supplied script must match it exactly;
-        //  3. anything else — storage-injected: REJECT.
-        let script: Vec<u8> = if let Some(sup) = &supplied {
-            let key = (hex::encode(sup).to_lowercase(), output.satoshis);
-            let claimed = match requested_pool.get_mut(&key) {
-                Some(n) if *n > 0 => {
-                    *n -= 1;
-                    requested_claimed += 1;
-                    true
-                }
-                _ => false,
-            };
-            if claimed {
-                sup.clone() // exact echo of a requested output
-            } else if let Some(derived) = &derived_change {
-                // Unclaimed but derivable: it must be OUR change — the
-                // supplied script has to match the client-derived key.
-                if derived == sup {
-                    sup.clone()
-                } else {
-                    return Err(Error::TransactionError(format!(
-                        "GHSA-36f9-7rg5-cpf8: storage returned a change script at vout {} that does not match the client-derived key",
-                        output.vout
-                    )));
-                }
-            } else {
-                // Not requested, not derivable — injected. No exceptions:
-                // wallet-infra never adds a storage commission, so unlike
-                // upstream 2.4.0 there is no commission allowance here.
-                return Err(Error::TransactionError(format!(
-                    "GHSA-36f9-7rg5-cpf8: storage injected an unrequested, non-derivable output at vout {} ({} sat) — refusing to sign",
-                    output.vout, output.satoshis
-                )));
+        //  3. anything else — the storage's fee within the host's limit, or
+        //     refused. A script that is not hexadecimal is neither.
+        let supplied = hex::decode(&output.locking_script).ok();
+        let claimed = supplied
+            .as_ref()
+            .filter(|sup| !sup.is_empty())
+            .is_some_and(|sup| {
+                let key = (hex::encode(sup), output.satoshis);
+                let left = requested_pool.get_mut(&key).filter(|left| **left > 0);
+                left.map(|left| *left -= 1).is_some()
+            });
+        let ours = output.locking_script.is_empty() || supplied == derived_change;
+        let (script, change): (Vec<u8>, bool) = match (supplied, derived_change) {
+            (Some(asked), _) if claimed => {
+                requested_claimed += 1;
+                (asked, false)
             }
-        } else if let Some(derived) = derived_change {
-            derived
-        } else {
-            return Err(Error::TransactionError(format!(
-                "Output at vout {} has neither a locking script nor derivation info — unsignable",
-                output.vout
-            )));
+            (_, Some(derived)) if ours => (derived, true),
+            (supplied, _) => {
+                draft::take_added(output, &mut server_fee_taken, options.max_server_fee)
+                    .map_err(refused)?;
+                (supplied.unwrap_or_default(), false)
+            }
         };
 
         tx.extend_from_slice(&to_var_int(script.len() as u64));
@@ -3708,18 +3786,17 @@ fn build_unsigned_transaction(
         built.push(draft::BuiltOutput {
             satoshis: output.satoshis,
             script_length: script.len(),
-            change: requested_claimed == claimed_before,
+            change,
         });
     }
 
     // Every requested output must have been echoed (GHSA guard: a dropped
     // or substituted output is as dangerous as an injected one).
     if requested_claimed < requested_total {
-        return Err(Error::TransactionError(format!(
-            "GHSA-36f9-7rg5-cpf8: storage omitted or substituted {} of {} requested output(s) — refusing to sign",
-            requested_total - requested_claimed,
-            requested_total
-        )));
+        return Err(refused(draft::DraftRefusal::MissingOutputs {
+            missing: u32::try_from(requested_total - requested_claimed).unwrap_or(u32::MAX),
+            asked: u32::try_from(requested_total).unwrap_or(u32::MAX),
+        }));
     }
 
     draft::check_output_order(&view, request).map_err(refused)?;
@@ -3778,6 +3855,7 @@ fn build_unsigned_transaction(
 fn signable_parts(
     draft: &crate::storage::StorageCreateActionResult,
     unsigned_tx: &[u8],
+    left_out: &LeftOut,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let fault = |what: &str, e: &dyn std::fmt::Display| {
         Error::TransactionError(format!("create_action: {what}: {e}"))
@@ -3786,13 +3864,9 @@ fn signable_parts(
     // decoded bytes, as does the reference's binary wallet wire.
     let reference = bsv_rs::primitives::from_base64(&draft.reference)
         .map_err(|e| Error::TransactionError(format!("Invalid storage reference: {e}")))?;
-    let mut beef = match draft.input_beef.as_deref() {
-        Some(input_beef) if !input_beef.is_empty() => {
-            bsv_rs::transaction::Beef::from_binary(input_beef)
-                .map_err(|e| fault("failed to parse input_beef", &e))?
-        }
-        _ => bsv_rs::transaction::Beef::new(),
-    };
+    let mut beef = left_out
+        .of_inputs(draft.input_beef.as_deref())
+        .map_err(|e| fault("failed to parse input_beef", &e))?;
     beef.merge_raw_tx(unsigned_tx.to_vec(), None).map_err(|e| {
         fault(
             "failed to merge the unsigned transaction into input_beef",
@@ -7449,8 +7523,8 @@ mod tests {
     // ── GHSA-36f9-7rg5-cpf8 guard (CVE-2026-56744) ──────────────────────────
     // A malicious storage operator must not be able to substitute, inject,
     // or drop outputs in the createAction echo (ts-stack wallet-toolbox
-    // 2.4.0 buildSignableTransaction guards; ours is stricter — no
-    // commission allowance because wallet-infra never adds one).
+    // 2.4.0 buildSignableTransaction guards; ours takes no storage fee unless
+    // the host sets a limit for it).
 
     fn ghsa_result(
         outputs: Vec<crate::storage::StorageCreateTransactionOutput>,
@@ -7521,7 +7595,11 @@ mod tests {
         // storage swapped the script (attacker address)
         let result = ghsa_result(vec![ghsa_storage_output(0, 1000, "ccdd")]);
         let err = ghsa_build(&result, &requested).unwrap_err();
-        assert!(format!("{err:?}").contains("GHSA"), "got: {err:?}");
+        assert!(
+            err.to_string()
+                .contains("output 0 of 1000 satoshis is not the request's"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -7529,7 +7607,11 @@ mod tests {
         let requested = vec![ghsa_requested(1000, &[0xaa, 0xbb])];
         let result = ghsa_result(vec![ghsa_storage_output(0, 999_999, "aabb")]);
         let err = ghsa_build(&result, &requested).unwrap_err();
-        assert!(format!("{err:?}").contains("GHSA"));
+        assert!(
+            err.to_string()
+                .contains("output 0 of 999999 satoshis is not the request's"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -7537,11 +7619,15 @@ mod tests {
         let requested = vec![ghsa_requested(1000, &[0xaa, 0xbb])];
         let result = ghsa_result(vec![
             ghsa_storage_output(0, 1000, "aabb"),
-            // injected non-derivable output (would-be commission/theft)
+            // injected non-derivable output (would-be theft)
             ghsa_storage_output(1, 500_000, "76a914deadbeef88ac"),
         ]);
         let err = ghsa_build(&result, &requested).unwrap_err();
-        assert!(format!("{err:?}").contains("injected"), "got: {err:?}");
+        assert!(
+            err.to_string()
+                .contains("output 1 of 500000 satoshis is not the request's"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -7554,18 +7640,23 @@ mod tests {
         let result = ghsa_result(vec![ghsa_storage_output(0, 1000, "aabb")]);
         let err = ghsa_build(&result, &requested).unwrap_err();
         assert!(
-            format!("{err:?}").contains("omitted or substituted"),
-            "got: {err:?}"
+            err.to_string()
+                .contains("1 of the request's 2 outputs are not in it"),
+            "{err}"
         );
     }
 
     #[test]
     fn ghsa_no_outputs_requested_injection_rejected() {
         // Consolidation-style action: nothing requested; storage injects a
-        // non-derivable output. Must be refused (no commission allowance).
+        // non-derivable output. Must be refused.
         let result = ghsa_result(vec![ghsa_storage_output(0, 42_000, "76a914deadbeef88ac")]);
         let err = ghsa_build(&result, &[]).unwrap_err();
-        assert!(format!("{err:?}").contains("injected"));
+        assert!(
+            err.to_string()
+                .contains("output 0 of 42000 satoshis is not the request's"),
+            "{err}"
+        );
     }
 
     // ── is_sign_action (BRC-100, ts-sdk validationHelpers.ts) ────────────────

@@ -91,7 +91,12 @@ pub(super) fn payment(satoshis: u64) -> CreateActionArgs {
 }
 
 pub(super) async fn named_input_scene() -> NamedInputScene {
-    let (dir, wallet) = wallet().await;
+    named_input_scene_of(wallet().await).await
+}
+
+pub(super) async fn named_input_scene_of(
+    (dir, wallet): (tempfile::TempDir, Wallet<StorageSqlx, MockWalletServices>),
+) -> NamedInputScene {
     fund_wallet_change(&wallet, 0).await;
     let made = wallet
         .create_action(payment(1_000), Some(ORIGINATOR))
