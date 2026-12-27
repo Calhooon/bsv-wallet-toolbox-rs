@@ -868,3 +868,36 @@ async fn no_cut_and_no_later_ask_offers_a_coin_a_proof_shows_lost() {
     }
     told(&wrong);
 }
+
+/// A retire ends a payment that was sent. One that reads as never sent, with a
+/// take of it on record, is refused and left as it is though a proof has beaten
+/// it: the retire of its chain ends it.
+#[tokio::test]
+async fn a_beaten_payment_the_retire_does_not_end_is_refused() {
+    let mut wrong = Vec::new();
+    for (row, asks) in [
+        ("nosend", "nosend"),
+        ("unprocessed", "unsent"),
+        ("nonfinal", "unsent"),
+        ("unfail", "unsent"),
+    ] {
+        for on_it in ["unproven", "nosend"] {
+            let line = beaten("unproven").await;
+            set_words(&line.store, &line.p, row, asks).await;
+            set_words(&line.store, &line.h, on_it, "unmined").await;
+            let before = read(&line).await;
+            let said = aborted_or_retired(&line, "retire", &line.p).await;
+            let after = read(&line).await;
+            println!("{row}, {on_it} on it: {said:?}\n  {after}");
+            let refused = said.as_ref().is_err_and(|e| {
+                e.contains("cannot retire transaction") && e.contains("has a recorded acceptance")
+            });
+            if !refused || after != before {
+                wrong.push(format!(
+                    "{row}, {on_it} on it: {said:?} {before} -> {after}"
+                ));
+            }
+        }
+    }
+    told(&wrong);
+}

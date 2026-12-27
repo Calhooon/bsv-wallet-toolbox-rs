@@ -201,21 +201,28 @@ impl StorageSqlx {
     }
 
     /// [`Self::held_txid_on`] for a host's retire, which ends the request of
-    /// `txid` too: where no row of it stands, by what is on record of it.
+    /// `txid` and those rows of it that were sent. Where a row stands that the
+    /// retire does not end (one that reads as never sent), what is on record
+    /// of it holds it whatever has beaten it: its request is not ended beside
+    /// it. Where no row stands, by what is on record of it.
     pub(super) async fn held_request_on(
         &self,
         conn: &mut SqliteConnection,
         txid: &str,
     ) -> Result<Option<Held>> {
         let held = self.held_txid_on(conn, txid).await?;
-        let stands: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ? AND status <> 'failed')",
+        let (stands, sent): (bool, bool) = sqlx::query_as(
+            "SELECT COUNT(*) > 0, COALESCE(SUM(status IN ('sending', 'unproven')), 0) > 0 \
+             FROM transactions WHERE txid = ? AND status <> 'failed'",
         )
         .bind(txid)
         .fetch_one(&mut *conn)
         .await?;
-        if held.is_some() || stands {
+        if held.is_some() || sent {
             return Ok(held);
+        }
+        if stands {
+            return Ok(self.held_word_on(conn, txid).await?.map(Held::itself));
         }
         let word = match stored_accepting_word(conn, txid).await? {
             Some(word) => word,
