@@ -323,3 +323,16 @@ async fn a_beaten_payment_ends_with_what_is_built_on_it_in_one_write() {
         assert_eq!(read(&line).await, before, "{road}");
     }
 }
+
+/// A request with a take on record is not ended by a host's word also where
+/// no row of its transaction stands.
+#[tokio::test]
+async fn a_taken_request_beside_an_ended_row_is_not_retired() {
+    let line = line().await;
+    seen(&line.store, &line.p).await;
+    set_words(&line.store, &line.p, "failed", "unmined").await;
+    let before = read(&line).await;
+    let said = aborted_or_retired(&line, "retire", &line.p).await;
+    assert!(said.is_err(), "{said:?}");
+    assert_eq!(read(&line).await, before);
+}

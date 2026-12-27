@@ -188,11 +188,7 @@ impl StorageSqlx {
         // On a host's word, one a proof already on record spends is lost too.
         let on_record = match evidence {
             true => Vec::new(),
-            false => {
-                let outputs: Vec<i64> = inputs.iter().map(|(id, ..)| *id).collect();
-                let mut conn = self.pool().acquire().await?;
-                lost_on(&mut conn, txid, &outputs, false).await?
-            }
+            false => self.lost_inputs(txid, &inputs).await,
         };
         for (output_id, source_txid, vout) in &inputs {
             kept += 1;
@@ -231,6 +227,21 @@ impl StorageSqlx {
         })
     }
 
+    /// Which of the `inputs` of `txid`, retired, are lost (`held::lost_on`).
+    /// The retire is written: a fault is logged, and the coins are asked after
+    /// as any other.
+    async fn lost_inputs(&self, txid: &str, inputs: &[RetireInput]) -> Vec<(i64, Lost)> {
+        let outputs: Vec<i64> = inputs.iter().map(|(id, ..)| *id).collect();
+        let read = async {
+            let mut conn = self.pool().acquire().await?;
+            lost_on(&mut conn, txid, &outputs, false).await
+        };
+        read.await.unwrap_or_else(|e: crate::Error| {
+            tracing::warn!(txid = %txid, error = %e, "retire: the lost inputs were not read");
+            Vec::new()
+        })
+    }
+
     /// The retire's own rows in one write transaction (`BEGIN IMMEDIATE`):
     /// the held-payment guard when `guard` names the operation, the req
     /// at its terminal status (a `doubleSpend` it reads stays), the
@@ -247,7 +258,7 @@ impl StorageSqlx {
     ) -> Result<Option<(Ended, Vec<RetireInput>)>> {
         let mut db_tx = self.write_tx().await?;
         if let Some(operation) = rows.guard {
-            if let Some(held) = self.held_txid_on(&mut db_tx, rows.txid).await? {
+            if let Some(held) = self.held_request_on(&mut db_tx, rows.txid).await? {
                 return Err(held.refusal(operation, rows.txid, "retired"));
             }
         }
@@ -407,7 +418,7 @@ impl StorageSqlx {
         // under the retire's write lock, where it decides.
         {
             let mut conn = self.pool().acquire().await?;
-            let held = self.held_txid_on(&mut conn, txid).await?;
+            let held = self.held_request_on(&mut conn, txid).await?;
             if let Some(held) = held.filter(Held::on_record) {
                 return Err(held.refusal(RETIRE_OPERATION, txid, "retired"));
             }

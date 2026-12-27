@@ -24,6 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use sqlx::SqliteConnection;
 
 use super::abort_action::stored_accepting_word;
+use super::contested_change::shown_mined_txid_on;
 use super::spends::Line;
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
@@ -197,6 +198,32 @@ impl StorageSqlx {
         let line = super::spends::built_on(conn, &rows).await?;
         let mut held = self.held_on(conn, &line, &rows).await?;
         Ok(rows.iter().find_map(|id| held.remove(id)))
+    }
+
+    /// [`Self::held_txid_on`] for a host's retire, which ends the request of
+    /// `txid` too: where no row of it stands, by what is on record of it.
+    pub(super) async fn held_request_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+    ) -> Result<Option<Held>> {
+        let held = self.held_txid_on(conn, txid).await?;
+        let stands: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ? AND status <> 'failed')",
+        )
+        .bind(txid)
+        .fetch_one(&mut *conn)
+        .await?;
+        if held.is_some() || stands {
+            return Ok(held);
+        }
+        let word = match stored_accepting_word(conn, txid).await? {
+            Some(word) => word,
+            None if shown_mined_txid_on(conn, txid).await? => SHOWN_WORD.to_string(),
+            None => return Ok(None),
+        };
+        let beaten = beaten_at_depth_on(conn, txid).await?;
+        Ok((!beaten).then(|| Held::itself(HeldWord::Accepted(word))))
     }
 }
 
