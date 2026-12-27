@@ -773,3 +773,44 @@ async fn on_every_path_a_coin_another_payment_took_stays_that_payments() {
         assert_eq!(w.coin(w.spare_c).await, (true, None), "{path:?}");
     }
 }
+
+/// An abort of a payment raised on the chain index's word is refused with
+/// the words it is refused with for any payment the chain index has seen.
+#[tokio::test]
+async fn an_abort_of_a_raised_payment_is_refused_as_of_any_the_index_has_seen() {
+    let said = |w: &World| {
+        let (s, auth, txid) = (w.s.clone(), w.auth.clone(), w.c.txid.clone());
+        async move {
+            s.abort_action(&auth, AbortActionArgs { reference: txid })
+                .await
+        }
+    };
+    let raised = World::made().await;
+    raised
+        .ended(&raised.c, raised.coin_c, raised.change_c)
+        .await;
+    raised.s.set_services(Arc::new(
+        MockWalletServices::builder()
+            .get_status_for_txids_response(shows(&raised.c.txid, "known"))
+            .build(),
+    ));
+    raised.s.un_fail().await.unwrap();
+    assert_eq!(raised.words(&raised.c).await, "unproven/unmined");
+
+    let seen = World::made().await;
+    seen.s
+        .mark_transaction_seen_on_network_by(&seen.c.txid, BROADCAST_PROVIDER_CHAIN)
+        .await
+        .unwrap();
+    let (raised, seen) = (said(&raised).await, said(&seen).await);
+    let (raised, seen) = (raised.unwrap_err(), seen.unwrap_err());
+    println!("REFUSED raised: {raised}\nREFUSED seen:   {seen}");
+    assert!(
+        matches!(
+            raised,
+            bsv_wallet_toolbox_rs::Error::InvalidTransactionStatus(_)
+        ),
+        "{raised:?}"
+    );
+    assert_eq!(raised.to_string(), seen.to_string());
+}
