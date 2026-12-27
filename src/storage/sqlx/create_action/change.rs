@@ -1,8 +1,4 @@
 use super::allocation::{allocate_change_input_by, release_change_input, ChangePick};
-use super::fees::{
-    calculate_transaction_size, caller_fixed_fee_required, FixedInput, FixedOutput,
-    DEFAULT_FEE_RATE_SAT_PER_KB, P2PKH_LOCKING_SCRIPT_LENGTH, P2PKH_UNLOCKING_SCRIPT_LENGTH,
-};
 use super::inputs::ExtendedInput;
 use super::must_spend::allocate_named_change_input;
 use super::outputs::ExtendedOutput;
@@ -11,8 +7,29 @@ use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
 use crate::rng::RandomSource;
 use crate::storage::entities::TableOutputBasket;
+use crate::storage::fees::{
+    calculate_transaction_size, fee_at_rate, DEFAULT_FEE_RATE_SAT_PER_KB,
+    P2PKH_UNLOCKING_SCRIPT_LENGTH,
+};
 use crate::storage::sqlx::kept_script::KeptScripts;
 use sqlx::sqlite::SqliteConnection;
+
+/// P2PKH locking script length (25 bytes).
+pub(super) const P2PKH_LOCKING_SCRIPT_LENGTH: u32 = 25;
+
+/// A fixed input for fee calculation.
+#[derive(Debug, Clone)]
+pub(super) struct FixedInput {
+    pub(super) satoshis: u64,
+    pub(super) unlocking_script_length: u32,
+}
+
+/// A fixed output for fee calculation.
+#[derive(Debug, Clone)]
+pub(super) struct FixedOutput {
+    pub(super) satoshis: u64,
+    pub(super) locking_script_length: u32,
+}
 
 /// Parameters for change generation.
 pub(super) struct GenerateChangeParams {
@@ -215,6 +232,22 @@ enum CallerCompletePlan {
     Unfundable,
 }
 
+/// The miner fee the wallet would require for the transaction exactly as the
+/// caller provided it (its fixed inputs and outputs only, no change).
+fn caller_fixed_fee_required(params: &GenerateChangeParams) -> u64 {
+    let input_script_lengths: Vec<u32> = params
+        .fixed_inputs
+        .iter()
+        .map(|i| i.unlocking_script_length)
+        .collect();
+    let output_script_lengths: Vec<u32> = params
+        .fixed_outputs
+        .iter()
+        .map(|o| o.locking_script_length)
+        .collect();
+    let size = calculate_transaction_size(&input_script_lengths, &output_script_lengths);
+    fee_at_rate(size, params.fee_rate)
+}
 /// Named coins (#353) are appended as funding is: only where every provided
 /// signature permits it, and never dropped.
 fn with_named_coins(
@@ -317,7 +350,7 @@ async fn generate_change(
             .collect();
 
         let size = calculate_transaction_size(&input_script_lengths, &output_script_lengths);
-        let fee_required = (size * params.fee_rate).div_ceil(1000); // Ceiling division
+        let fee_required = fee_at_rate(size, params.fee_rate);
 
         let fee_excess = input_sats as i64 - output_sats as i64 - fee_required as i64;
 

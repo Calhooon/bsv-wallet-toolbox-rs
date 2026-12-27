@@ -3,6 +3,7 @@
 #[cfg(feature = "remote")]
 pub(crate) mod from_wire;
 
+use crate::wallet::draft::{DraftRefusal, DRAFT_REFUSED};
 use thiserror::Error;
 
 /// Result type alias using the toolbox Error type.
@@ -174,6 +175,22 @@ pub enum Error {
     FailedAncestor {
         /// The failed transaction's txid.
         txid: String,
+    },
+
+    /// `createAction`: the store's draft is not what the wallet can derive
+    /// again from the request, or is above one of its limits
+    /// (`WalletOptions::max_fee_rate`, `max_fee_extra`, `max_change_outputs`).
+    /// Nothing is signed. The Display begins exactly `Draft refused: `, then
+    /// the check with its figures, then whether the action is released; the
+    /// boundary carries it as `WalletRefusalClass::InvalidOperation`, and
+    /// `DraftRefusal::from_message` reads the check back from it.
+    #[error("{DRAFT_REFUSED}{why}; {}", held_text(.held.as_deref()))]
+    DraftRefused {
+        /// The check, its figure and its limit.
+        why: DraftRefusal,
+        /// The reference of the action the store still holds, its coins
+        /// reserved; `None` once the store released it.
+        held: Option<String>,
     },
 
     // ===================
@@ -434,6 +451,28 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+/// How a refused draft's sentence ends.
+fn held_text(held: Option<&str>) -> String {
+    match held {
+        None => "the action is released".to_string(),
+        Some(reference) => format!(
+            "the action {reference} is not released: abortAction on its reference releases its coins"
+        ),
+    }
+}
+
+impl Error {
+    /// The same error, once the store has released the action it is about: a
+    /// refused draft then says so. A store's `create_action_at_door` calls it
+    /// where its write was rolled back or its abort succeeded.
+    pub fn released(self) -> Self {
+        match self {
+            Error::DraftRefused { why, .. } => Error::DraftRefused { why, held: None },
+            other => other,
+        }
+    }
+}
+
 /// The toolbox error at the `WalletInterface` boundary. A `StoreBusy` is
 /// bsv-rs's `WalletBusy`: the store refused before acting and the action
 /// writes nothing (the pre-check's evidence records are idempotent and
@@ -460,6 +499,7 @@ impl From<Error> for bsv_rs::Error {
             | Error::InvalidTransactionStatus(_)
             | Error::UnspendableCoin { .. }
             | Error::FailedAncestor { .. }
+            | Error::DraftRefused { .. }
             | Error::SharedStore { .. }
             | Error::Duplicate { .. } => WalletRefusalClass::InvalidOperation,
             Error::AccessDenied(_) | Error::AuthenticationRequired => {

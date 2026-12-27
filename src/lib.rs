@@ -152,8 +152,9 @@ pub use services::{
 
 // Re-export Wallet types
 pub use wallet::{
-    HttpLookupResolver, OverlayCertificate, OverlayLookupResolver, ScriptType, SignerInput,
-    UnlockingScriptTemplate, UtxoInfo, Wallet, WalletBalance, WalletOptions, WalletSigner,
+    DraftRefusal, HttpLookupResolver, OverlayCertificate, OverlayLookupResolver, ScriptType,
+    SignerInput, UnlockingScriptTemplate, UtxoInfo, Wallet, WalletBalance, WalletOptions,
+    WalletSigner,
 };
 
 // Re-export Monitor types

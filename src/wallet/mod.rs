@@ -93,6 +93,7 @@
 
 mod certificate_issuance;
 pub(crate) mod create_args;
+pub(crate) mod draft;
 pub(crate) mod internalize_answer;
 pub(crate) mod internalize_args;
 pub(crate) mod label;
@@ -102,6 +103,7 @@ mod signer;
 #[allow(clippy::module_inception)]
 mod wallet;
 
+pub use draft::DraftRefusal;
 pub use label::{normalize_label, trim_ecmascript};
 pub use lookup::{
     dedup_certificates, HttpLookupResolver, OverlayCertificate, OverlayLookupResolver,
