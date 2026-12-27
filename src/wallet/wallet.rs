@@ -99,6 +99,10 @@ mod reference_server_tests;
 #[path = "own_server_tests.rs"]
 mod own_server_tests;
 
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "server_fee_tests.rs"]
+mod server_fee_tests;
+
 #[cfg(all(test, feature = "sqlite"))]
 #[path = "txid_only_tests.rs"]
 mod txid_only_tests;
@@ -381,8 +385,8 @@ pub struct StoredCertificateReverification {
 /// # The limits on what the wallet signs
 ///
 /// A store answers `createAction` with a draft, and the wallet signs it only
-/// where it is the caller's request and what the store adds is inside three
-/// limits, which are the host's to set. The fee may be at most
+/// where it is the caller's request and what the store adds is inside
+/// limits that are the host's to set. The fee may be at most
 /// `ceil(size * max_fee_rate / 1000) + max_fee_extra` satoshis, `size` in
 /// bytes, and the draft may hold at most `max_change_outputs` change outputs.
 /// There is no limit on the count of inputs. A transaction wholly the
@@ -392,6 +396,11 @@ pub struct StoredCertificateReverification {
 /// nothing is signed and the action is released. Raise `max_fee_rate` for a
 /// store that charges more, and `max_change_outputs` where the default
 /// basket asks for more than 500 outputs, to twice its count.
+///
+/// A storage server may take a fee: one output of its own, marked as such,
+/// in each action. It is refused unless `max_server_fee` is set, and then
+/// taken up to that amount. It is no part of the miner's fee; `listActions`
+/// counts it in the action's amount.
 #[derive(Debug, Clone)]
 pub struct WalletOptions {
     /// Optional host script verifier (ts-stack `Wallet.ts:308`). This wallet
@@ -437,6 +446,11 @@ pub struct WalletOptions {
     /// The most change outputs the wallet signs. Default: 1,000, twice the
     /// count of a default basket that asks for 500 outputs.
     pub max_change_outputs: u32,
+
+    /// The most satoshis a storage server may take from one action as its
+    /// fee, an output of its own it adds to the draft. Default: `None`, no
+    /// server fee is taken and a draft that holds one is refused.
+    pub max_server_fee: Option<u64>,
 }
 
 impl Default for WalletOptions {
@@ -451,6 +465,7 @@ impl Default for WalletOptions {
             max_fee_rate: 500,
             max_fee_extra: 100,
             max_change_outputs: 1_000,
+            max_server_fee: None,
         }
     }
 }
@@ -3542,12 +3557,10 @@ fn build_unsigned_transaction(
     // A malicious/compromised STORAGE operator can substitute or inject
     // output scripts in the createAction result; pre-guard code signed the
     // echoed lockingScripts verbatim, silently paying an attacker-chosen
-    // address. Mirror of ts-stack wallet-toolbox 2.4.0
-    // (buildSignableTransaction.ts verifyRequestedOutputsUnchanged +
-    // verifyUnrequestedOutputsAreChangeOrCommission), STRICTER for our
-    // deployment: wallet-infra never adds a storage commission, so ANY
-    // unrequested output that is not client-derivable change is rejected
-    // outright (no 500k-sat commission allowance).
+    // address. An output the request did not ask for is signed only where it
+    // is change the wallet derives itself, or the one output marked as the
+    // storage's fee, up to the host's `max_server_fee` (`draft::take_added`;
+    // none is taken where the host set no limit).
     //
     // Multiset claim over (script, satoshis): every caller-REQUESTED output
     // must be echoed byte-identically; leftovers must be change we can
@@ -3562,6 +3575,7 @@ fn build_unsigned_transaction(
     }
     let requested_total: usize = requested_pool.values().sum();
     let mut requested_claimed: usize = 0;
+    let mut server_fee_taken = false;
 
     let mut tx = Vec::new();
 
@@ -3607,7 +3621,6 @@ fn build_unsigned_transaction(
     // Outputs
     let mut built = Vec::with_capacity(sorted_outputs.len());
     for output in sorted_outputs {
-        let claimed_before = requested_claimed;
         // Satoshis
         tx.extend_from_slice(&output.satoshis.to_le_bytes());
 
@@ -3648,59 +3661,33 @@ fn build_unsigned_transaction(
                 None
             };
 
-        let supplied: Option<Vec<u8>> =
-            if output.locking_script.is_empty() {
-                None
-            } else {
-                Some(hex::decode(&output.locking_script).map_err(|e| {
-                    Error::TransactionError(format!("Invalid locking script: {}", e))
-                })?)
-            };
-
         // Classify + verify (GHSA guard):
         //  1. requested echo — byte-identical (script, satoshis) claim;
         //  2. change — derivation info present: use OUR derived script; a
         //     storage-supplied script must match it exactly;
-        //  3. anything else — storage-injected: REJECT.
-        let script: Vec<u8> = if let Some(sup) = &supplied {
-            let key = (hex::encode(sup).to_lowercase(), output.satoshis);
-            let claimed = match requested_pool.get_mut(&key) {
-                Some(n) if *n > 0 => {
-                    *n -= 1;
-                    requested_claimed += 1;
-                    true
-                }
-                _ => false,
-            };
-            if claimed {
-                sup.clone() // exact echo of a requested output
-            } else if let Some(derived) = &derived_change {
-                // Unclaimed but derivable: it must be OUR change — the
-                // supplied script has to match the client-derived key.
-                if derived == sup {
-                    sup.clone()
-                } else {
-                    return Err(Error::TransactionError(format!(
-                        "GHSA-36f9-7rg5-cpf8: storage returned a change script at vout {} that does not match the client-derived key",
-                        output.vout
-                    )));
-                }
-            } else {
-                // Not requested, not derivable — injected. No exceptions:
-                // wallet-infra never adds a storage commission, so unlike
-                // upstream 2.4.0 there is no commission allowance here.
-                return Err(Error::TransactionError(format!(
-                    "GHSA-36f9-7rg5-cpf8: storage injected an unrequested, non-derivable output at vout {} ({} sat) — refusing to sign",
-                    output.vout, output.satoshis
-                )));
+        //  3. anything else — the storage's fee within the host's limit, or
+        //     refused. A script that is not hexadecimal is neither.
+        let supplied = hex::decode(&output.locking_script).ok();
+        let claimed = supplied
+            .as_ref()
+            .filter(|sup| !sup.is_empty())
+            .is_some_and(|sup| {
+                let key = (hex::encode(sup), output.satoshis);
+                let left = requested_pool.get_mut(&key).filter(|left| **left > 0);
+                left.map(|left| *left -= 1).is_some()
+            });
+        let ours = output.locking_script.is_empty() || supplied == derived_change;
+        let (script, change): (Vec<u8>, bool) = match (supplied, derived_change) {
+            (Some(asked), _) if claimed => {
+                requested_claimed += 1;
+                (asked, false)
             }
-        } else if let Some(derived) = derived_change {
-            derived
-        } else {
-            return Err(Error::TransactionError(format!(
-                "Output at vout {} has neither a locking script nor derivation info — unsignable",
-                output.vout
-            )));
+            (_, Some(derived)) if ours => (derived, true),
+            (supplied, _) => {
+                draft::take_added(output, &mut server_fee_taken, options.max_server_fee)
+                    .map_err(refused)?;
+                (supplied.unwrap_or_default(), false)
+            }
         };
 
         tx.extend_from_slice(&to_var_int(script.len() as u64));
@@ -3708,18 +3695,17 @@ fn build_unsigned_transaction(
         built.push(draft::BuiltOutput {
             satoshis: output.satoshis,
             script_length: script.len(),
-            change: requested_claimed == claimed_before,
+            change,
         });
     }
 
     // Every requested output must have been echoed (GHSA guard: a dropped
     // or substituted output is as dangerous as an injected one).
     if requested_claimed < requested_total {
-        return Err(Error::TransactionError(format!(
-            "GHSA-36f9-7rg5-cpf8: storage omitted or substituted {} of {} requested output(s) — refusing to sign",
-            requested_total - requested_claimed,
-            requested_total
-        )));
+        return Err(refused(draft::DraftRefusal::MissingOutputs {
+            missing: u32::try_from(requested_total - requested_claimed).unwrap_or(u32::MAX),
+            asked: u32::try_from(requested_total).unwrap_or(u32::MAX),
+        }));
     }
 
     draft::check_output_order(&view, request).map_err(refused)?;
@@ -7449,8 +7435,8 @@ mod tests {
     // ── GHSA-36f9-7rg5-cpf8 guard (CVE-2026-56744) ──────────────────────────
     // A malicious storage operator must not be able to substitute, inject,
     // or drop outputs in the createAction echo (ts-stack wallet-toolbox
-    // 2.4.0 buildSignableTransaction guards; ours is stricter — no
-    // commission allowance because wallet-infra never adds one).
+    // 2.4.0 buildSignableTransaction guards; ours takes no storage fee unless
+    // the host sets a limit for it).
 
     fn ghsa_result(
         outputs: Vec<crate::storage::StorageCreateTransactionOutput>,
@@ -7521,7 +7507,11 @@ mod tests {
         // storage swapped the script (attacker address)
         let result = ghsa_result(vec![ghsa_storage_output(0, 1000, "ccdd")]);
         let err = ghsa_build(&result, &requested).unwrap_err();
-        assert!(format!("{err:?}").contains("GHSA"), "got: {err:?}");
+        assert!(
+            err.to_string()
+                .contains("output 0 of 1000 satoshis is not the request's"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -7529,7 +7519,11 @@ mod tests {
         let requested = vec![ghsa_requested(1000, &[0xaa, 0xbb])];
         let result = ghsa_result(vec![ghsa_storage_output(0, 999_999, "aabb")]);
         let err = ghsa_build(&result, &requested).unwrap_err();
-        assert!(format!("{err:?}").contains("GHSA"));
+        assert!(
+            err.to_string()
+                .contains("output 0 of 999999 satoshis is not the request's"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -7537,11 +7531,15 @@ mod tests {
         let requested = vec![ghsa_requested(1000, &[0xaa, 0xbb])];
         let result = ghsa_result(vec![
             ghsa_storage_output(0, 1000, "aabb"),
-            // injected non-derivable output (would-be commission/theft)
+            // injected non-derivable output (would-be theft)
             ghsa_storage_output(1, 500_000, "76a914deadbeef88ac"),
         ]);
         let err = ghsa_build(&result, &requested).unwrap_err();
-        assert!(format!("{err:?}").contains("injected"), "got: {err:?}");
+        assert!(
+            err.to_string()
+                .contains("output 1 of 500000 satoshis is not the request's"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -7554,18 +7552,23 @@ mod tests {
         let result = ghsa_result(vec![ghsa_storage_output(0, 1000, "aabb")]);
         let err = ghsa_build(&result, &requested).unwrap_err();
         assert!(
-            format!("{err:?}").contains("omitted or substituted"),
-            "got: {err:?}"
+            err.to_string()
+                .contains("1 of the request's 2 outputs are not in it"),
+            "{err}"
         );
     }
 
     #[test]
     fn ghsa_no_outputs_requested_injection_rejected() {
         // Consolidation-style action: nothing requested; storage injects a
-        // non-derivable output. Must be refused (no commission allowance).
+        // non-derivable output. Must be refused.
         let result = ghsa_result(vec![ghsa_storage_output(0, 42_000, "76a914deadbeef88ac")]);
         let err = ghsa_build(&result, &[]).unwrap_err();
-        assert!(format!("{err:?}").contains("injected"));
+        assert!(
+            err.to_string()
+                .contains("output 0 of 42000 satoshis is not the request's"),
+            "{err}"
+        );
     }
 
     // ── is_sign_action (BRC-100, ts-sdk validationHelpers.ts) ────────────────

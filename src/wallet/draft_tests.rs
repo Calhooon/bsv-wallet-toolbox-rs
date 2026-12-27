@@ -6,11 +6,13 @@ use crate::storage::{
     StorageCreateActionResult, StorageCreateTransactionInput, StorageCreateTransactionOutput,
     StorageProvidedBy,
 };
-use crate::{DraftRefusal, Error};
+use crate::{DraftRefusal, Error, OutputMark};
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::{LockingScript, UnlockingScript};
 use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
-use bsv_rs::wallet::{CreateActionArgs, CreateActionOutput, ProtoWallet};
+use bsv_rs::wallet::{
+    CreateActionArgs, CreateActionInput, CreateActionOutput, Outpoint, ProtoWallet,
+};
 
 const COIN: u64 = 10_000;
 const PAID: u64 = 1_000;
@@ -231,9 +233,158 @@ fn the_limits_are_the_hosts() {
     }
 }
 
+/// A draft that leaves `miner` for the miner and holds, beside the payment
+/// and the change, the storage's fees of `fees`.
+fn with_fees(miner: u64, fees: &[u64]) -> StorageCreateActionResult {
+    let mut answered = draft(miner + fees.iter().sum::<u64>(), 1);
+    for (vout, fee) in (2..).zip(fees) {
+        answered.outputs.push(StorageCreateTransactionOutput {
+            provided_by: StorageProvidedBy::Storage,
+            purpose: Some("storage-commission".to_string()),
+            ..output(vout, *fee, false)
+        });
+    }
+    answered
+}
+
+fn why(draft: &StorageCreateActionResult, limit: Option<u64>) -> Option<DraftRefusal> {
+    let options = WalletOptions {
+        max_server_fee: limit,
+        ..Default::default()
+    };
+    match build_under(draft, &request(), &options) {
+        Ok(_) => None,
+        Err(Error::DraftRefused { why, .. }) => Some(why),
+        Err(other) => panic!("not a refused draft: {other}"),
+    }
+}
+
+/// The storage's fee is taken once in a draft and up to the host's limit;
+/// with no limit none is.
+#[test]
+fn the_storages_fee_is_taken_once_up_to_the_hosts_limit() {
+    let refused = |vout, satoshis, mark, limit| {
+        Some(DraftRefusal::AddedOutput {
+            vout,
+            satoshis,
+            mark,
+            limit,
+        })
+    };
+    let fee = OutputMark::ServerFee;
+    for (limit, says) in [
+        (None, refused(2, 700, fee, None)),
+        (Some(699), refused(2, 700, fee, Some(699))),
+        (Some(700), None),
+        (Some(u64::MAX), None),
+    ] {
+        assert_eq!(why(&with_fees(21, &[700]), limit), says, "{limit:?}");
+    }
+    let second = refused(3, 1, OutputMark::SecondServerFee, Some(700));
+    assert_eq!(why(&with_fees(21, &[700, 1]), Some(700)), second);
+}
+
+/// The miner's fee is held to its own limit beside the storage's: neither
+/// makes room for the other.
+#[test]
+fn the_storages_fee_is_no_part_of_the_miners() {
+    // 212 bytes at 500 a thousand, and 100 more.
+    assert_eq!(why(&with_fees(206, &[700]), Some(700)), None);
+    let above = DraftRefusal::Fee {
+        fee: 207,
+        limit: 206,
+        size: 212,
+    };
+    assert_eq!(why(&with_fees(207, &[700]), Some(700)), Some(above));
+}
+
+/// A transaction wholly the caller's own keeps the fee it gives the miner
+/// only while the store adds nothing: with a server fee it is held to the
+/// limit.
+#[test]
+fn the_callers_own_transaction_has_a_limit_once_a_server_fee_is_added() {
+    let coin = &coins(&[COIN])[0];
+    let mut asked = request();
+    asked.inputs = Some(vec![CreateActionInput {
+        outpoint: Outpoint {
+            txid: crate::tid(&coin.source_txid),
+            vout: 0,
+        },
+        input_description: "the caller's own".to_string(),
+        unlocking_script: Some(vec![0; 107]),
+        unlocking_script_length: None,
+        sequence_number: None,
+    }]);
+    let options = WalletOptions {
+        max_server_fee: Some(700),
+        ..Default::default()
+    };
+    let mut answered = draft(5_000, 1);
+    answered.outputs.truncate(1);
+    build_under(&answered, &asked, &options).unwrap();
+    let mut fee = with_fees(0, &[700]).outputs.remove(2);
+    fee.vout = 1;
+    answered.outputs.push(fee);
+    let refused = build_under(&answered, &asked, &options).unwrap_err();
+    let says = refused.to_string();
+    assert!(says.contains("the fee 8300 is above the limit"), "{says}");
+}
+
+/// Only the storage's own mark is one: any other added output is refused
+/// whatever the limit, by what it is marked as.
+#[test]
+fn an_added_output_without_the_storages_mark_is_refused_under_any_limit() {
+    type Case = (OutputMark, fn(&mut StorageCreateTransactionOutput));
+    let cases: [Case; 7] = [
+        (OutputMark::Other, |o| o.purpose = None),
+        (OutputMark::Other, |o| {
+            o.purpose = Some("service".to_string());
+        }),
+        (OutputMark::Other, |o| {
+            o.provided_by = StorageProvidedBy::You;
+        }),
+        (OutputMark::Other, |o| o.locking_script.clear()),
+        (OutputMark::Change, |o| {
+            o.purpose = Some("change".to_string());
+        }),
+        (OutputMark::Change, |o| {
+            o.derivation_suffix = Some("suffix".to_string());
+        }),
+        (OutputMark::Other, |o| {
+            o.locking_script = "not hexadecimal".to_string();
+        }),
+    ];
+    for (case, (mark, change)) in cases.into_iter().enumerate() {
+        let mut answered = with_fees(21, &[700]);
+        change(&mut answered.outputs[2]);
+        let refused = DraftRefusal::AddedOutput {
+            vout: 2,
+            satoshis: 700,
+            mark,
+            limit: Some(u64::MAX),
+        };
+        assert_eq!(why(&answered, Some(u64::MAX)), Some(refused), "case {case}");
+    }
+}
+
 #[test]
 fn every_refusal_is_read_back_from_its_message() {
-    for why in [
+    let marks = [
+        OutputMark::ServerFee,
+        OutputMark::SecondServerFee,
+        OutputMark::Change,
+        OutputMark::Other,
+    ];
+    let limits = [None, Some(0), Some(u64::MAX)];
+    let added = marks.into_iter().flat_map(|mark| {
+        limits.map(|limit| DraftRefusal::AddedOutput {
+            vout: 6,
+            satoshis: 1_500,
+            mark,
+            limit,
+        })
+    });
+    let others = [
         DraftRefusal::Version {
             draft: 2,
             request: 1,
@@ -266,7 +417,12 @@ fn every_refusal_is_read_back_from_its_message() {
             count: 13,
             limit: 12,
         },
-    ] {
+        DraftRefusal::MissingOutputs {
+            missing: 1,
+            asked: 3,
+        },
+    ];
+    for why in others.into_iter().chain(added) {
         for held in [None, Some("cmVmMTIz".to_string())] {
             let message = Error::DraftRefused { why, held }.to_string();
             assert_eq!(DraftRefusal::from_message(&message), Some(why), "{message}");

@@ -17,6 +17,7 @@ use crate::storage::fees::{
 };
 use crate::storage::{
     StorageCreateActionResult, StorageCreateTransactionInput, StorageCreateTransactionOutput,
+    StorageProvidedBy,
 };
 use bsv_rs::transaction::{Beef, Transaction};
 use bsv_rs::wallet::{CreateActionArgs, CreateActionInput, CreateActionOutput};
@@ -73,6 +74,87 @@ pub enum DraftRefusal {
     /// More change outputs than [`WalletOptions::max_change_outputs`].
     #[error("{count} change outputs are above max_change_outputs {limit}")]
     ChangeOutputs { count: u32, limit: u32 },
+    /// The store added an output the request did not ask for and the wallet
+    /// does not take: what it asks, how the output is marked, and
+    /// [`WalletOptions::max_server_fee`], `None` where the host set none.
+    #[error("output {vout} of {satoshis} satoshis is not the request's, {mark}, and max_server_fee is {}", limit_text(*.limit))]
+    AddedOutput {
+        vout: u32,
+        satoshis: u64,
+        mark: OutputMark,
+        limit: Option<u64>,
+    },
+    /// Outputs the request asked for are not in the draft with their script
+    /// and their amount.
+    #[error("{missing} of the request's {asked} outputs are not in it")]
+    MissingOutputs { missing: u32, asked: u32 },
+}
+
+/// How a store marked an output it added to a draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum OutputMark {
+    /// The storage server's fee. It is refused where
+    /// [`WalletOptions::max_server_fee`] is not set or is under the amount.
+    #[error("marked as the storage's fee")]
+    ServerFee,
+    /// The storage server's fee, where the draft already holds one.
+    #[error("marked as a second fee of the storage's")]
+    SecondServerFee,
+    /// Change, to a script that is not the one the wallet derives.
+    #[error("marked as change but not to the wallet")]
+    Change,
+    /// No mark the wallet takes.
+    #[error("under no mark the wallet takes")]
+    Other,
+}
+
+impl OutputMark {
+    /// The mark of an output that is none of the request's and none of the
+    /// wallet's own. The storage's fee is provided by `storage` with the
+    /// purpose `storage-commission`, and carries its script.
+    fn of(output: &StorageCreateTransactionOutput) -> Self {
+        let purpose = output.purpose.as_deref();
+        if output.derivation_suffix.is_some() || purpose == Some("change") {
+            Self::Change
+        } else if output.provided_by == StorageProvidedBy::Storage
+            && purpose == Some("storage-commission")
+            && hex::decode(&output.locking_script).is_ok_and(|script| !script.is_empty())
+        {
+            Self::ServerFee
+        } else {
+            Self::Other
+        }
+    }
+}
+
+fn limit_text(limit: Option<u64>) -> String {
+    limit.map_or_else(|| "not set".to_string(), |limit| limit.to_string())
+}
+
+/// Takes an output the store added, neither the request's nor change of the
+/// wallet's own: the storage's fee, once in a draft (`taken` says whether it
+/// holds one already), up to the host's `limit`. Any other is refused.
+pub(super) fn take_added(
+    output: &StorageCreateTransactionOutput,
+    taken: &mut bool,
+    limit: Option<u64>,
+) -> Result<(), DraftRefusal> {
+    let mark = match OutputMark::of(output) {
+        OutputMark::ServerFee if *taken => OutputMark::SecondServerFee,
+        mark => mark,
+    };
+    let within = limit.is_some_and(|limit| output.satoshis <= limit);
+    if mark == OutputMark::ServerFee && within {
+        *taken = true;
+        return Ok(());
+    }
+    Err(DraftRefusal::AddedOutput {
+        vout: output.vout,
+        satoshis: output.satoshis,
+        mark,
+        limit,
+    })
 }
 
 /// How the message of `Error::DraftRefused` begins.
@@ -130,7 +212,25 @@ impl DraftRefusal {
                 limit: short(1),
             },
         ];
-        (source.into_iter().chain(plain)).find(|refusal| refusal.to_string() == says)
+        let missing = Self::MissingOutputs {
+            missing: short(0),
+            asked: short(1),
+        };
+        let marks = [
+            OutputMark::ServerFee,
+            OutputMark::SecondServerFee,
+            OutputMark::Change,
+            OutputMark::Other,
+        ];
+        let added = marks.map(|mark| Self::AddedOutput {
+            vout: short(0),
+            satoshis: long(1),
+            mark,
+            limit: figures.get(2).copied(),
+        });
+        let read = source.into_iter().chain(plain).chain([missing]);
+        read.chain(added)
+            .find(|refusal| refusal.to_string() == says)
     }
 }
 
@@ -270,7 +370,7 @@ fn hashing(raw: &[u8], txid: &str) -> Option<Transaction> {
 pub(super) struct BuiltOutput {
     pub(super) satoshis: u64,
     pub(super) script_length: usize,
-    /// Not one the request asked for: its script is the wallet's own.
+    /// Change: its script is the wallet's own.
     pub(super) change: bool,
 }
 
@@ -328,7 +428,7 @@ pub(super) fn check_amounts(
     // The caller's own transaction, every input unlocked by the caller and
     // nothing added: its fee is the request's.
     let signed_by_caller = |input: &CreateActionInput| input.unlocking_script.is_some();
-    if count == 0
+    if outputs.len() == request.outputs.as_deref().map_or(0, <[_]>::len)
         && !named.is_empty()
         && inputs.len() == named.len()
         && named.iter().all(signed_by_caller)
