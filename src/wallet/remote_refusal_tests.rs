@@ -66,8 +66,21 @@ pub(super) struct Server {
     /// Ahead of the next `processAction`: the word of a request made for its
     /// transaction, and what is changed of the action first.
     ahead: Mutex<Option<(&'static str, &'static str)>>,
+    /// What is changed of each draft `createAction` answers.
+    drafted: Mutex<Option<ChangeDraft>>,
+    /// `abortAction` answers a fault and the store is not asked.
+    aborts_fail: Mutex<bool>,
     calls: Mutex<Vec<String>>,
+    /// Every signed transaction handed to `processAction`.
+    pub(super) signed: Mutex<Vec<Vec<u8>>>,
+    /// `abortAction` answers `aborted: false` and the store is not asked.
+    pub(super) aborts_nothing: Mutex<bool>,
+    /// `createAction` answers the source bytes of an input where the
+    /// reference's server answers them (`as_the_reference_answers`).
+    pub(super) as_reference: Mutex<bool>,
 }
+
+pub(super) type ChangeDraft = Box<dyn Fn(&mut Value) + Send + Sync>;
 
 fn answered<T: serde::Serialize>(result: crate::Result<T>, form: Form) -> Value {
     let error = match result {
@@ -122,12 +135,36 @@ impl Server {
                 answered(user, form)
             }
             "createAction" => {
-                let args = read_create_action_args(params[1].clone()).unwrap();
-                answered(store.create_action(&auth(), args).await, Form::Reference)
+                let as_reference = *self.as_reference.lock().unwrap();
+                let mut asked = params[1].clone();
+                if as_reference {
+                    // The whole BEEF first; what the request leaves out of
+                    // it is taken out below.
+                    asked["options"]["returnTXIDOnly"] = json!(false);
+                    asked["options"]["knownTxids"] = json!([]);
+                }
+                let args = read_create_action_args(asked).unwrap();
+                let made = store.create_action(&auth(), args).await;
+                let mut answer = answered(made, Form::Reference);
+                if as_reference && answer.get("result").is_some() {
+                    self.as_the_reference_answers(&params[1], &mut answer["result"])
+                        .await;
+                }
+                if let Some(change) = self.drafted.lock().unwrap().as_ref() {
+                    change(&mut answer["result"]);
+                }
+                answer
             }
             "processAction" => {
                 let args: StorageProcessActionArgs = read(&params[1]);
+                self.signed.lock().unwrap().extend(args.raw_tx.clone());
                 answered(store.process_action(&auth(), args).await, form)
+            }
+            "abortAction" if *self.aborts_fail.lock().unwrap() => {
+                json!({"error": {"code": -32603, "message": "no abort today"}})
+            }
+            "abortAction" if *self.aborts_nothing.lock().unwrap() => {
+                json!({"result": {"aborted": false}})
             }
             "abortAction" => answered(
                 store.abort_action(&auth(), read(&params[1])).await,
@@ -146,6 +183,7 @@ impl Server {
                 fields.extend(partial.as_object().cloned().unwrap_or_default());
                 answered(store.find_outputs(&auth(), read(&args)).await, form)
             }
+            "findProvenTxReqs" => answered(store.find_proven_tx_reqs(read(&params[0])).await, form),
             "getSyncChunk" => answered(store.get_sync_chunk(read(&params[0])).await, form),
             "processSyncChunk" => {
                 let mut chunk = params[1].clone();
@@ -158,6 +196,62 @@ impl Server {
             }
             other => json!({"error": {"code": -32601, "message": format!("no {other}")}}),
         }
+    }
+
+    /// The source bytes of a draft's inputs, where the reference's server
+    /// answers them (ts-stack 57c5f130 `storage/methods/createAction.ts`).
+    /// Beside an input (`sourceTransaction`): only for an input with a
+    /// stored output, and only where the request says `isSignAction` and
+    /// `includeAllSourceTransactions` (527-530). In `inputBeef`: none under
+    /// `returnTXIDOnly` (1823, 2035); a coin the store adds whole unless
+    /// `knownTxids` names it (1954-1957, 1824-1830); an input the request
+    /// names only where the caller's `inputBEEF` carried its bytes or the
+    /// store holds no output of it (1034, 1071-1082, 1103-1107). An entry the
+    /// reference leaves out is here an entry by txid alone: no bytes either
+    /// way.
+    async fn as_the_reference_answers(&self, request: &Value, draft: &mut Value) {
+        let bytes = |value: &Value| serde_json::from_value::<Vec<u8>>(value.clone()).ok();
+        let read = |beef: Vec<u8>| Beef::from_binary(&beef).unwrap();
+        let mut beef = bytes(&draft["inputBeef"]).map_or_else(Beef::new, read);
+        let callers = bytes(&request["inputBEEF"]).map_or_else(Beef::new, read);
+        let raw_in = |beef: &Beef, txid: &str| {
+            let entry = beef.find_txid(crate::tid(txid));
+            entry.and_then(|entry| entry.raw_tx_or_compute())
+        };
+        let options = &request["options"];
+        let named = request["inputs"].as_array().map_or(0, Vec::len);
+        let beside =
+            request["isSignAction"] == true && request["includeAllSourceTransactions"] == true;
+        let mut by_txid: Vec<String> =
+            serde_json::from_value(options["knownTxids"].clone()).unwrap_or_default();
+        for (vin, input) in draft["inputs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let txid = input["sourceTxid"].as_str().unwrap().to_string();
+            let rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM outputs WHERE txid = ? AND vout = ?")
+                    .bind(&txid)
+                    .bind(input["sourceVout"].as_i64())
+                    .fetch_one(self.store.pool())
+                    .await
+                    .unwrap();
+            let stored = vin >= named || rows > 0;
+            let whole = raw_in(&beef, &txid).filter(|_| beside && stored);
+            input["sourceTransaction"] = json!(whole);
+            if vin < named && stored && raw_in(&callers, &txid).is_none() {
+                by_txid.push(txid);
+            }
+        }
+        for txid in by_txid {
+            beef.make_txid_only(crate::tid(&txid));
+        }
+        draft["inputBeef"] = match options["returnTXIDOnly"] == true {
+            true => Value::Null,
+            false => json!(beef.to_binary().unwrap()),
+        };
     }
 
     /// The action as a sync can leave it: `unprocessed`
@@ -246,7 +340,12 @@ pub(super) async fn served(
         store,
         meets: Mutex::new(Meets::Store(Form::Reference)),
         ahead: Mutex::default(),
+        drafted: Mutex::default(),
+        aborts_fail: Mutex::default(),
         calls: Mutex::default(),
+        signed: Mutex::default(),
+        aborts_nothing: Mutex::default(),
+        as_reference: Mutex::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -262,10 +361,10 @@ pub(super) async fn served(
 }
 
 /// A wallet over the client, and the server's store beside it.
-struct Remote {
-    scene: NamedInputScene,
-    server: Arc<Server>,
-    wallet: Wallet<StorageClient<ProtoWallet>, MockWalletServices>,
+pub(super) struct Remote {
+    pub(super) scene: NamedInputScene,
+    pub(super) server: Arc<Server>,
+    pub(super) wallet: Wallet<StorageClient<ProtoWallet>, MockWalletServices>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -278,13 +377,13 @@ const DOORS: [Door; 2] = [Door::Sign, Door::Create];
 
 /// What the store holds of an action: its status and the coins it holds.
 #[derive(Debug, PartialEq, Eq)]
-struct Held {
-    status: String,
-    coins: i64,
+pub(super) struct Held {
+    pub(super) status: String,
+    pub(super) coins: i64,
 }
 
 impl Remote {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let scene = named_input_scene().await;
         for tag in 1..=3 {
             fund_tagged(&scene.wallet, &own_lock(&scene.wallet), tag).await;
@@ -300,6 +399,15 @@ impl Remote {
             server,
             wallet,
         }
+    }
+
+    /// Each draft the server answers from here on is changed by `change`.
+    pub(super) fn drafts(&self, change: impl Fn(&mut Value) + Send + Sync + 'static) {
+        *self.server.drafted.lock().unwrap() = Some(Box::new(change));
+    }
+
+    pub(super) fn aborts_fail(&self) {
+        *self.server.aborts_fail.lock().unwrap() = true;
     }
 
     fn meets(&self, meets: Meets) {
@@ -337,7 +445,7 @@ impl Remote {
         self.wallet.sign_action(args, Some(ORIGINATOR)).await
     }
 
-    async fn held(&self, reference: &str) -> Held {
+    pub(super) async fn held(&self, reference: &str) -> Held {
         let coins = "SELECT COUNT(*) FROM outputs WHERE spendable = 0 AND spent_by = \
              (SELECT transaction_id FROM transactions WHERE reference = ?)";
         Held {
@@ -351,7 +459,7 @@ impl Remote {
     }
 
     /// The store's newest action.
-    async fn newest(&self) -> String {
+    pub(super) async fn newest(&self) -> String {
         sqlx::query_scalar(
             "SELECT reference FROM transactions ORDER BY transaction_id DESC LIMIT 1",
         )
@@ -391,7 +499,7 @@ impl Remote {
     }
 
     /// The posts of the server's store and of the wallet.
-    fn posts(&self) -> usize {
+    pub(super) fn posts(&self) -> usize {
         self.scene.wallet.services().call_count("post_beef")
             + self.wallet.services().call_count("post_beef")
     }
@@ -419,7 +527,7 @@ impl Remote {
         }
     }
 
-    fn calls(&self, method: &str) -> usize {
+    pub(super) fn calls(&self, method: &str) -> usize {
         let calls = self.server.calls.lock().unwrap();
         calls.iter().filter(|call| *call == method).count()
     }

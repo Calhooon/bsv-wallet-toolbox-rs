@@ -11,6 +11,7 @@ This module provides the storage layer for the wallet toolbox, defining traits f
 |------|---------|
 | `mod.rs` | Module root; exports traits and conditionally compiles storage backends |
 | `beef_verification.rs` | BEEF verification; `beef_verification/received.rs` is the one check of a received BEEF both `internalizeAction` doors call |
+| `fees.rs` | The size of a transaction and the fee this build charges for it, under every feature set: the store's change, the wallet's draft check and a host's read (#1014) |
 | `traits.rs` | Core trait definitions, associated types, and `TrxToken` (921 lines) |
 
 ## Submodules

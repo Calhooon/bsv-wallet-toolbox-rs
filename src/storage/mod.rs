@@ -23,6 +23,7 @@
 //! - `WalletStorageManager` - Orchestrates multiple providers with active/backup
 
 pub mod entities;
+pub mod fees;
 mod in_flight;
 mod traits;
 

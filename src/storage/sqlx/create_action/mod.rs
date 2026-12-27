@@ -10,7 +10,6 @@ mod beef_storage;
 mod beef_walk;
 mod broadcast;
 mod change;
-mod fees;
 mod inputs;
 mod must_spend;
 mod outputs;
@@ -23,6 +22,7 @@ mod validation;
 
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::entities::TableOutputBasket;
+use crate::storage::fees::P2PKH_UNLOCKING_SCRIPT_LENGTH;
 use crate::storage::traits::{
     CreateActionDone, CreateActionDoor, DoorProcessed, DoorRefusal, SignAndProcess,
     StorageCreateActionResult, StorageCreateTransactionInput, StorageCreateTransactionOutput,
@@ -37,7 +37,6 @@ use super::{beef_verification, proof_root_checks, StorageSqlx};
 use beef::build_input_beef;
 use beef::{assemble_input_beef, caller_roots_tracker, AssemblyTrackers, CallerWord};
 use change::plan_change;
-use fees::P2PKH_UNLOCKING_SCRIPT_LENGTH;
 use inputs::{update_output_spent, validate_and_extend_inputs};
 use outputs::{
     create_transaction_record, find_or_insert_output_tag, find_or_insert_output_tag_map,
@@ -76,8 +75,8 @@ use test_support::{
     create_spending_tx, fake_der_signature, l2_23_args, l2_23_assembly, l2_23_input, l2_23_storage,
     linked_in_memory_entry, p2pkh_output, p2pkh_unlock, seed_change_output,
     seed_change_output_with_status, seed_custom_output, seed_proven_chain_tx, seed_proven_tx,
-    seed_raw_tx, seed_tagged_change_output, seed_tx_with_input_beef, seed_unproven_tx, synth_bump,
-    synth_chain, txid_of,
+    seed_raw_tx, seed_tagged_change_output, seed_true_change_output, seed_tx_with_input_beef,
+    seed_unproven_tx, synth_bump, synth_chain, txid_of,
 };
 
 // =============================================================================
@@ -706,6 +705,19 @@ impl Door<'_> {
             .map_err(Error::from)?;
         }
 
+        // The wallet reads the value and the locking script of every input
+        // from its source's bytes: where the caller's copy of the BEEF leaves
+        // them out (`returnTXIDOnly`, `knownTxids`), they go beside the input.
+        // So do those of a source the caller's own BEEF names by its txid
+        // with its merkle path, which stays an entry by txid alone.
+        if let Some(bytes) = &assembled {
+            let known = self.known_txids();
+            let all = self.return_txid_only();
+            let left_out = |txid: &String| all || known.iter().any(|known| known == txid);
+            let by_caller = args.input_beef.is_some();
+            attach_sources(&mut tx, &mut result_inputs, bytes, left_out, by_caller).await?;
+        }
+
         // Build final result
         let created = StorageCreateActionResult {
             reference,
@@ -724,7 +736,7 @@ impl Door<'_> {
         // A template with no inputs is not signed (the caller signs it).
         let processed = match self.then {
             Some(then) if !created.inputs.is_empty() => {
-                let raw_tx = (then.sign)(&created).map_err(DoorRefusal::Sign)?;
+                let raw_tx = (then.sign)(&created).map_err(|e| DoorRefusal::Sign(e.released()))?;
                 let txid = {
                     let mut hash = bsv_rs::primitives::sha256d(&raw_tx);
                     hash.reverse();
@@ -803,6 +815,43 @@ fn trim_known_txids(untrimmed: &[u8], known_txids: &[String]) -> Result<Vec<u8>>
     let mut beef = bsv_rs::transaction::Beef::from_binary(untrimmed)?;
     crate::txid_text::BeefText::make_txids_only(&mut beef, known_txids);
     Ok(beef.to_binary()?)
+}
+
+/// The bytes of a source beside each input whose copy the caller does not get
+/// in the BEEF: where `left_out` says so of its txid, and, with `by_caller`
+/// (the caller gave a BEEF of its own), where the assembled BEEF holds the
+/// source by its txid alone. They come from the assembled BEEF, else from the
+/// store; a source neither holds stays absent.
+async fn attach_sources(
+    conn: &mut sqlx::SqliteConnection,
+    inputs: &mut [StorageCreateTransactionInput],
+    untrimmed: &[u8],
+    left_out: impl Fn(&String) -> bool,
+    by_caller: bool,
+) -> Result<()> {
+    if !by_caller && !inputs.iter().any(|input| left_out(&input.source_txid)) {
+        return Ok(());
+    }
+    // Read before any await: no borrow of a `BeefTx` may live across one.
+    let mut by_txid_alone = Vec::new();
+    {
+        let beef = bsv_rs::transaction::Beef::from_binary(untrimmed)?;
+        for (at, input) in inputs.iter_mut().enumerate() {
+            let txid = bsv_rs::Txid::from_hex(&input.source_txid)?;
+            let raw = beef.find_txid(txid).and_then(|t| t.raw_tx_or_compute());
+            match raw {
+                None => by_txid_alone.push(at),
+                raw if left_out(&input.source_txid) => input.source_transaction = raw,
+                Some(_) => {}
+            }
+        }
+    }
+    for at in by_txid_alone {
+        let input = &mut inputs[at];
+        let held = beef_storage::get_tx_with_proof(&mut *conn, &input.source_txid).await?;
+        input.source_transaction = held.map(|held| held.raw_tx).filter(|raw| !raw.is_empty());
+    }
+    Ok(())
 }
 
 // =============================================================================
