@@ -309,7 +309,7 @@ jobs:
 
       - name: MEASURE Clippy, every feature
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets --all-features --keep-going -- -D warnings
 
       # The committed dependency rules (deny.toml, #1034): a crate the rules ban,
       # a licence they do not allow, a source that is not the registry. The
