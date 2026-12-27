@@ -809,9 +809,7 @@ pub trait WalletStorageWriter: WalletStorageReader {
         let named = super::draft_sources::Named::of(&args);
         let args = super::draft_sources::asking_them_whole(args);
         let mut created = self.create_action(auth, args).await?;
-        if let Some(named) = named {
-            named.complete(self, &mut created).await;
-        }
+        named.complete(self, &mut created).await;
         // A template with no inputs is not signed (the caller signs it).
         let Some(then) = door.sign_and_process.filter(|_| !created.inputs.is_empty()) else {
             return Ok(CreateActionDone {

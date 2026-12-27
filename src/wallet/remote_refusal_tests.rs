@@ -460,7 +460,15 @@ impl Remote {
         services: MockWalletServices,
         options: crate::WalletOptions,
     ) -> Self {
-        let scene = named_input_scene().await;
+        Self::over(named_input_scene().await, services, options).await
+    }
+
+    /// The wallet over a client of the scene's own store.
+    pub(super) async fn over(
+        scene: NamedInputScene,
+        services: MockWalletServices,
+        options: crate::WalletOptions,
+    ) -> Self {
         for tag in 1..=3 {
             fund_tagged(&scene.wallet, &own_lock(&scene.wallet), tag).await;
         }

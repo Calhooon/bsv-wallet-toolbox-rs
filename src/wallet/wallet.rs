@@ -96,6 +96,10 @@ mod honest_draft_tests;
 mod reference_server_tests;
 
 #[cfg(all(test, feature = "sqlite", feature = "remote"))]
+#[path = "whole_bundle_tests.rs"]
+mod whole_bundle_tests;
+
+#[cfg(all(test, feature = "sqlite", feature = "remote"))]
 #[path = "own_server_tests.rs"]
 mod own_server_tests;
 

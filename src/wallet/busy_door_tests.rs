@@ -24,10 +24,23 @@ fn pay_lock() -> Vec<u8> {
 
 /// A wallet over a file store (WAL; a held writer does not block readers).
 pub(super) async fn wallet() -> (tempfile::TempDir, Wallet<StorageSqlx, MockWalletServices>) {
+    wallet_of(PrivateKey::random(), None).await
+}
+
+/// The same of a given key, its store's draws from `rng_seed`.
+pub(super) async fn wallet_of(
+    root: PrivateKey,
+    rng_seed: Option<[u8; 32]>,
+) -> (tempfile::TempDir, Wallet<StorageSqlx, MockWalletServices>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("busy.db").to_string_lossy().to_string();
-    let storage = StorageSqlx::open(&path).await.unwrap();
-    let root = PrivateKey::random();
+    let options = crate::storage::sqlx::StorageSqlxOptions {
+        rng_seed,
+        ..Default::default()
+    };
+    let storage = StorageSqlx::open_with_options(&path, options)
+        .await
+        .unwrap();
     storage
         .migrate("busy-door-tests", &root.public_key().to_hex())
         .await
