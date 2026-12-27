@@ -1,7 +1,7 @@
 //! THE ABORT'S DOORS READ WHAT A BROADCASTER MAY HOLD AS EVERY ROAD DOES
 //! (#944, `held.rs`). P spends a coin; H spends P's change and a second coin;
 //! K, a `completed` transaction another device brought, spends P's payment
-//! output.
+//! output. X, another's transaction, spends the coin P spends.
 #![cfg(all(feature = "sqlite", feature = "bench-support"))]
 
 #[path = "common/received_spend.rs"]
@@ -11,7 +11,9 @@ mod standing;
 
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::transaction::{MerklePath, Transaction, TransactionInput, TransactionOutput};
-use bsv_wallet_toolbox_rs::StorageSqlx;
+use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
+use bsv_wallet_toolbox_rs::services::{GetStatusForTxidsResult, TxStatusDetail};
+use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx};
 use standing::*;
 
 struct Line {
@@ -184,4 +186,140 @@ async fn a_payment_a_completed_one_is_built_on_is_not_aborted() {
         }
     }
     told(&wrong);
+}
+
+/// Every status source answers that it does not know `txid`.
+fn absent(txid: &str) -> MockWalletServices {
+    MockWalletServices::builder()
+        .is_utxo_response(MockResponse::Success(false))
+        .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            name: "status".into(),
+            status: "success".into(),
+            error: None,
+            results: vec![TxStatusDetail::new(txid, "unknown", None)],
+        }))
+        .build()
+}
+
+async fn aborted_or_retired(line: &Line, road: &str, txid: &str) -> Result<(), String> {
+    if road == "abort" {
+        return try_abort(&line.w, txid).await;
+    }
+    let services = absent(txid);
+    let done = line
+        .store
+        .retire_undeliverable_txid(&services, txid, "invalid");
+    done.await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+async fn at_the_gate(store: &StorageSqlx, gate: u32) {
+    let set = MonitorStorage::set_max_acceptable_proof_height(store, gate);
+    set.await.unwrap();
+}
+
+/// P, taken by a broadcaster, and H on it, taken too; X's checked proof.
+async fn beaten(row: &str) -> Line {
+    let line = line().await;
+    let asks = if row == "unproven" {
+        "unmined"
+    } else {
+        "unsent"
+    };
+    set_words(&line.store, &line.h, "unproven", "unmined").await;
+    seen(&line.store, &line.p).await;
+    set_words(&line.store, &line.p, row, asks).await;
+    proof_row(&line.store, &spending(&line.funds[0]), true).await;
+    line
+}
+
+/// A payment a broadcaster took is refused while the proof is short of the
+/// depth, and at the depth ends with all that is built on it; the coin the
+/// proof shows spent is no coin, and is never offered again.
+#[tokio::test]
+async fn a_taken_payment_another_proof_has_beaten_ends_by_the_abort_and_the_retire() {
+    let mut wrong = Vec::new();
+    for road in ["abort", "retire"] {
+        for row in ["sending", "unproven"] {
+            for gate in [HEIGHT - 1, HEIGHT] {
+                let line = beaten(row).await;
+                at_the_gate(&line.store, gate).await;
+                let before = read(&line).await;
+                let said = aborted_or_retired(&line, road, &line.p).await;
+                let after = read(&line).await;
+                println!("{road} {row} {gate}: {said:?}\n  before {before}\n  after  {after}");
+                let ends = gate == HEIGHT;
+                let right = match ends {
+                    true => {
+                        said.is_ok()
+                            && word(&line.store, &line.p).await == "failed"
+                            && word(&line.store, &line.h).await == "failed"
+                            && !coin(&line.store, &line.funds[0]).await.0
+                    }
+                    false => said.is_err() && after == before,
+                };
+                if !right {
+                    wrong.push(format!("{road} {row} {gate}: {said:?} {before} -> {after}"));
+                }
+            }
+        }
+    }
+    told(&wrong);
+}
+
+/// The coins of a payment that ends come back but for the lost ones: of H,
+/// built on the beaten P, its own second coin comes back and P's change does
+/// not; of a payment never sent, the coin another's proof spends does not.
+#[tokio::test]
+async fn a_coin_a_proof_shows_lost_is_not_given_back_by_an_abort() {
+    let line = beaten("unproven").await;
+    aborted_or_retired(&line, "abort", &line.h).await.unwrap();
+    let after = read(&line).await;
+    let want = "P unproven/unmined H failed/invalid coins [\"P\", \"free,nobody\"]";
+    assert_eq!(after, want);
+    let change: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outputs WHERE txid = ? AND change = 1 AND spendable = 1",
+    )
+    .bind(&line.p)
+    .fetch_one(line.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(change, 0, "a coin P never makes");
+
+    let line = self::line().await;
+    set_words(&line.store, &line.h, "failed", "invalid").await;
+    proof_row(&line.store, &spending(&line.funds[0]), true).await;
+    by_bytes_alone(&line).await;
+    try_abort(&line.w, &line.p).await.unwrap();
+    let after = read(&line).await;
+    assert_eq!(
+        after,
+        "P failed/invalid H failed/invalid coins [\"P\", \"H\"]"
+    );
+    let checks = "SELECT last_verdict FROM locked_input_checks c \
+        JOIN outputs o ON o.output_id = c.output_id WHERE o.txid = ?";
+    let checks: Vec<String> = sqlx::query_scalar(checks)
+        .bind(&line.funds[0])
+        .fetch_all(line.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(checks, ["spent-proven"]);
+}
+
+/// A fault in what ends H leaves P as it was: one write, by either door.
+#[tokio::test]
+async fn a_beaten_payment_ends_with_what_is_built_on_it_in_one_write() {
+    for road in ["abort", "retire"] {
+        let line = beaten("unproven").await;
+        let before = read(&line).await;
+        let cut = format!(
+            "CREATE TRIGGER cut BEFORE UPDATE ON proven_tx_reqs \
+             WHEN OLD.txid = '{}' BEGIN SELECT RAISE(ABORT, 'cut'); END",
+            line.h
+        );
+        let cut = sqlx::query(sqlx::AssertSqlSafe(cut));
+        cut.execute(line.store.writer()).await.unwrap();
+        let said = aborted_or_retired(&line, road, &line.p).await;
+        assert!(said.is_err(), "{road}");
+        assert_eq!(read(&line).await, before, "{road}");
+    }
 }

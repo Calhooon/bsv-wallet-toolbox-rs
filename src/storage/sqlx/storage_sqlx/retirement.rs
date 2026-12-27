@@ -4,6 +4,7 @@ use super::{
 
 use super::super::competitor_proof::TakeRows;
 use super::super::ended_line::{end_on, Ended, With};
+use super::super::held::{lost_on, Held, Lost};
 use super::super::process_action::AliveCheck;
 
 /// Outcome of `StorageSqlx::retire_undeliverable_tx`.
@@ -184,11 +185,21 @@ impl StorageSqlx {
         // coin; an explorer's unspent set does not). Lost to a proven
         // competitor, or kept for the re-check.
         let mut kept = 0u32;
+        // On a host's word, one a proof already on record spends is lost too.
+        let on_record = match evidence {
+            true => Vec::new(),
+            false => {
+                let outputs: Vec<i64> = inputs.iter().map(|(id, ..)| *id).collect();
+                let mut conn = self.pool().acquire().await?;
+                lost_on(&mut conn, txid, &outputs, false).await?
+            }
+        };
         for (output_id, source_txid, vout) in &inputs {
             kept += 1;
-            let is_lost = lost
-                .iter()
-                .any(|(t, v)| *v as i64 == *vout as i64 && t.eq_ignore_ascii_case(source_txid));
+            let is_lost = on_record.contains(&(*output_id, Lost::ToAnother))
+                || lost
+                    .iter()
+                    .any(|(t, v)| *v as i64 == *vout as i64 && t.eq_ignore_ascii_case(source_txid));
             if is_lost {
                 self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_SPENT_PROVEN)
                     .await;
@@ -236,8 +247,9 @@ impl StorageSqlx {
     ) -> Result<Option<(Ended, Vec<RetireInput>)>> {
         let mut db_tx = self.write_tx().await?;
         if let Some(operation) = rows.guard {
-            super::super::abort_action::refuse_if_held(self, &mut db_tx, rows.txid, operation)
-                .await?;
+            if let Some(held) = self.held_txid_on(&mut db_tx, rows.txid).await? {
+                return Err(held.refusal(operation, rows.txid, "retired"));
+            }
         }
         sqlx::query("UPDATE proven_tx_reqs SET status = CASE status WHEN 'doubleSpend' THEN status ELSE ? END, \
              attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?")
@@ -395,8 +407,10 @@ impl StorageSqlx {
         // under the retire's write lock, where it decides.
         {
             let mut conn = self.pool().acquire().await?;
-            super::super::abort_action::refuse_if_accepted(&mut conn, txid, RETIRE_OPERATION)
-                .await?;
+            let held = self.held_txid_on(&mut conn, txid).await?;
+            if let Some(held) = held.filter(Held::on_record) {
+                return Err(held.refusal(RETIRE_OPERATION, txid, "retired"));
+            }
         }
         let req: Option<(i64, i64)> =
             sqlx::query_as("SELECT proven_tx_req_id, attempts FROM proven_tx_reqs WHERE txid = ?")

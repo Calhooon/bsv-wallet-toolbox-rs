@@ -28,6 +28,9 @@ use super::spends::Line;
 use super::storage_sqlx::StorageSqlx;
 use crate::error::{Error, Result};
 
+/// The word for a transaction that a mined one built on it shows in the chain.
+const SHOWN_WORD: &str = "a transaction built on it is proven";
+
 /// Why a broadcaster may hold a transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HeldWord {
@@ -64,6 +67,12 @@ impl Held {
         }
     }
 
+    /// Whether a take or a proof of the transaction itself is on record: no
+    /// service is asked of one that is.
+    pub fn on_record(&self) -> bool {
+        self.through.is_none() && matches!(self.word, HeldWord::Accepted(_))
+    }
+
     /// The reason, for a report and a log.
     pub fn why(&self) -> String {
         let said = match &self.word {
@@ -96,7 +105,7 @@ impl Held {
 
 impl StorageSqlx {
     /// Whether a broadcaster may hold `txid` itself, and why.
-    pub(super) async fn held_word_on(
+    async fn held_word_on(
         &self,
         conn: &mut SqliteConnection,
         txid: &str,
@@ -122,6 +131,7 @@ impl StorageSqlx {
         let mut asked: BTreeSet<i64> = ids.iter().copied().collect();
         asked.extend(walked.iter().map(|(id, _)| *id));
         let mut held: HashMap<i64, Held> = HashMap::new();
+        let shown = line.shown();
         for id in &asked {
             let Some(member) = line.members.get(id).filter(|m| m.status != "failed") else {
                 continue;
@@ -129,13 +139,19 @@ impl StorageSqlx {
             let Some(txid) = member.txid.as_deref().filter(|txid| !txid.is_empty()) else {
                 continue;
             };
-            let Some(word) = self.held_word_on(conn, txid).await? else {
-                continue;
+            let in_chain = line.shown_by_another(*id, &shown);
+            let word = match self.held_word_on(conn, txid).await? {
+                Some(HeldWord::Accepted(word)) => HeldWord::Accepted(word),
+                // The chain's word goes ahead of what the post record cannot
+                // say.
+                _ if in_chain => HeldWord::Accepted(SHOWN_WORD.to_string()),
+                Some(word) => word,
+                None => continue,
             };
-            if member.status != "completed" && beaten_at_depth_on(conn, txid).await? {
-                continue;
+            let settled = in_chain || member.status == "completed";
+            if settled || !beaten_at_depth_on(conn, txid).await? {
+                held.insert(*id, Held::itself(word));
             }
-            held.insert(*id, Held::itself(word));
         }
         if held.is_empty() {
             return Ok(held);
@@ -184,15 +200,14 @@ impl StorageSqlx {
     }
 }
 
-/// Another transaction spends a coin of `?1` (`[txid, vout]` each), on a
-/// proof this store checked, no higher than `?3`; `?2` is the spender asked
-/// for.
-fn beaten_sql() -> String {
+/// The place in `?1` (`[txid, vout]` each) of each coin another transaction
+/// than `?2` spends, on a proof this store checked, no higher than `?3`.
+fn lost_sql() -> String {
     format!(
-        "SELECT EXISTS (SELECT 1 FROM json_each(?1) coin \
+        "SELECT coin.key FROM json_each(?1) coin \
            CROSS JOIN tx_inputs i ON i.source_txid = coin.value ->> 0 \
              AND i.source_vout = coin.value ->> 1 AND i.vin IS NOT NULL AND i.txid <> ?2 \
-           CROSS JOIN {} WHERE p.txid = i.txid AND p.height <= ?3)",
+           CROSS JOIN {} WHERE p.txid = i.txid AND p.height <= ?3",
         super::held_receipts::CHECKED_PROOF_JOIN
     )
 }
@@ -207,6 +222,7 @@ pub(crate) async fn beaten_at_depth_on(conn: &mut SqliteConnection, txid: &str) 
     if gate == 0 {
         return Ok(false);
     }
+    let beaten = format!("SELECT EXISTS ({})", lost_sql());
     let mut seen: HashSet<String> = HashSet::new();
     let mut next = vec![txid.to_ascii_lowercase()];
     while let Some(txid) = next.pop() {
@@ -218,13 +234,13 @@ pub(crate) async fn beaten_at_depth_on(conn: &mut SqliteConnection, txid: &str) 
         };
         let coins = super::competitor_proof::inputs_of(&tx);
         let sources = serde_json::to_string(&coins)?;
-        let beaten: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(beaten_sql()))
+        let is_beaten: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(beaten.as_str()))
             .bind(&sources)
             .bind(&txid)
             .bind(i64::from(gate))
             .fetch_one(&mut *conn)
             .await?;
-        if beaten {
+        if is_beaten {
             return Ok(true);
         }
         let parents: Vec<String> = sqlx::query_scalar(
@@ -238,4 +254,66 @@ pub(crate) async fn beaten_at_depth_on(conn: &mut SqliteConnection, txid: &str) 
         next.extend(parents);
     }
     Ok(false)
+}
+
+/// Why a coin an ended transaction spent is no coin to give back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lost {
+    /// Another transaction spends it, on the evidence that ends a payment.
+    ToAnother,
+    /// What makes it is shown dead on that evidence.
+    NeverMade,
+}
+
+/// Which of `outputs`, the coins the transaction `txid` spent, are not to be
+/// given back when it ends. What makes them is read where `makers`, for a
+/// payment that was sent.
+pub(super) async fn lost_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    outputs: &[i64],
+    makers: bool,
+) -> Result<Vec<(i64, Lost)>> {
+    let gate = super::monitor_state::read_proof_gate_on(conn).await?;
+    if gate == 0 || outputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let coins: Vec<(i64, String, i64, String)> = sqlx::query_as(
+        "SELECT o.output_id, lower(COALESCE(NULLIF(o.txid, ''), m.txid)), o.vout, m.status \
+         FROM json_each(?) asked CROSS JOIN outputs o ON o.output_id = asked.value \
+         CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
+         WHERE m.txid IS NOT NULL",
+    )
+    .bind(serde_json::to_string(outputs)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let outpoints: Vec<(&str, i64)> = coins.iter().map(|(_, t, v, _)| (t.as_str(), *v)).collect();
+    let spent: HashSet<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(lost_sql()))
+        .bind(serde_json::to_string(&outpoints)?)
+        .bind(txid.to_ascii_lowercase())
+        .bind(i64::from(gate))
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+    let mut lost = Vec::new();
+    let mut dead: HashMap<&str, bool> = HashMap::new();
+    for (at, (output, maker, _, status)) in coins.iter().enumerate() {
+        if spent.contains(&(at as i64)) {
+            lost.push((*output, Lost::ToAnother));
+            continue;
+        }
+        if !makers || status == "completed" {
+            continue;
+        }
+        let is_dead = match dead.get(maker.as_str()) {
+            Some(is_dead) => *is_dead,
+            None => beaten_at_depth_on(conn, maker).await?,
+        };
+        dead.insert(maker, is_dead);
+        if is_dead {
+            lost.push((*output, Lost::NeverMade));
+        }
+    }
+    Ok(lost)
 }

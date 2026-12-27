@@ -12,7 +12,9 @@
 //! `built`, and refused once any acceptance wrote `announced`. This follows
 //! the stack's wallet charter section 5 (`wallet.md:97-98`), `tracker.md:25`,
 //! and broadcaster B4 (d) and section 6 item 2. An `unproven` transaction
-//! always records acceptance. A `sending` transaction is abortable only
+//! always records acceptance, and is aborted only where a checked proof of
+//! another transaction has shown it dead (`held.rs`), as one of any status is:
+//! the coin that proof spends is then not released. A `sending` transaction is abortable only
 //! where its bytes cannot be with a broadcaster (#945, `post_record.rs`): it
 //! was never written as leaving, or a post of it that was out alone has
 //! reported since the last one started, and every broadcaster on record
@@ -60,7 +62,8 @@ use sqlx::Row;
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
 use super::ended_line::{end_on, With};
-use super::held::{Held, HeldWord};
+use super::held::{lost_on, Lost};
+use super::locked_inputs::{LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN};
 use super::spends::{built_on_rows_of, Line};
 use super::StorageSqlx;
 
@@ -105,8 +108,11 @@ pub(super) struct TransactionRecord {
 enum AbortKind {
     /// Never broadcast: release the inputs, fail the transaction.
     Pending,
-    /// Sending: honoured only without an accepting word.
+    /// Sending: honoured only where no broadcaster may hold it.
     Broadcast,
+    /// Unproven: a broadcaster took it, so only a proof of another
+    /// transaction ends it.
+    Taken,
 }
 
 // =============================================================================
@@ -179,7 +185,11 @@ pub(crate) async fn abort_on(
     }
 
     // Step 2: Validate the transaction can be aborted
-    let kind = validate_transaction_for_abort(&tx, reference)?;
+    let kind = validate_transaction_for_abort(&tx)?;
+    let has_txid = tx.txid.as_deref().is_some_and(|txid| !txid.is_empty());
+    if kind == AbortKind::Taken && !has_txid {
+        return Err(taken_refusal(&tx, reference));
+    }
     // What is built on it, read once for the guard and for the end.
     let mut line = built_on_rows_of(&mut db_tx, tx.transaction_id, tx.txid.as_deref()).await?;
     if let Some(txid) = tx.txid.as_deref() {
@@ -191,32 +201,16 @@ pub(crate) async fn abort_on(
         // post carried it whole. Read from this store and its memory alone,
         // under this write; nobody is asked. The refusal is typed for the
         // host (bsv-rs #439).
-        let own = storage.held_word_on(&mut db_tx, txid).await?;
         let rows = line.members.iter();
         let rows: Vec<i64> = rows
             .filter(|(_, m)| m.txid.as_deref() == Some(txid))
             .map(|(id, _)| *id)
             .collect();
-        // The chain's word goes ahead of what the post record cannot say.
-        let shown = !matches!(own, Some(HeldWord::Accepted(_))) && {
-            let shown = line.shown();
-            rows.iter().any(|id| line.shown_by_another(*id, &shown))
-        };
-        let own = if shown {
-            Some(HeldWord::Accepted(SHOWN_WORD.to_string()))
-        } else {
-            own
-        };
-        let held = match own {
-            Some(word) => Some(Held::itself(word)),
-            // Or through one built on it, a `completed` one whether this
-            // store checked its proof or not.
-            None => {
-                let mut held = storage.held_on(&mut db_tx, &line, &rows).await?;
-                rows.iter().find_map(|id| held.remove(id))
+        let mut held = storage.held_on(&mut db_tx, &line, &rows).await?;
+        if let Some(held) = rows.iter().find_map(|id| held.remove(id)) {
+            if kind == AbortKind::Taken {
+                return Err(taken_refusal(&tx, reference));
             }
-        };
-        if let Some(held) = held {
             let refusal = held.refusal("abort action", txid, "aborted");
             return Err(refusal.abort_accepted(
                 reference,
@@ -230,7 +224,9 @@ pub(crate) async fn abort_on(
 
     match kind {
         AbortKind::Pending => abort_pending(storage, db_tx, &tx, &mut line, by).await,
-        AbortKind::Broadcast => abort_broadcast(storage, db_tx, &tx, &mut line).await,
+        AbortKind::Broadcast | AbortKind::Taken => {
+            abort_broadcast(storage, db_tx, &tx, &mut line).await
+        }
     }
 }
 
@@ -246,7 +242,7 @@ async fn abort_pending(
     check_outputs_not_spent(&mut db_tx, tx.transaction_id).await?;
 
     // Step 4: Release locked outputs (make them spendable again)
-    release_locked_outputs(&mut db_tx, line, tx.transaction_id).await?;
+    let lost = release_locked_outputs(&mut db_tx, line, tx, false).await?;
 
     // Step 5: Update transaction status to 'failed', and end what is built on
     // it by its bytes alone (its coins' rows name no spender, step 3)
@@ -296,6 +292,7 @@ async fn abort_pending(
 
     // Commit the transaction to make all changes durable.
     super::storage_sqlx::commit(db_tx).await?;
+    schedule_lost(storage, &lost).await;
     storage.settle_ended(None, &ended).await;
 
     Ok(AbortActionResult { aborted: true })
@@ -331,7 +328,8 @@ async fn abort_broadcast(
     let now = Utc::now();
 
     // Its inputs come back: the caller vouches the transaction never mines.
-    release_locked_outputs(&mut db_tx, line, tx.transaction_id).await?;
+    // But for one a proof shows lost, which is no coin.
+    let lost = release_locked_outputs(&mut db_tx, line, tx, true).await?;
 
     // Its own outputs never fund anything again; the ones it closes are
     // named on the abort's mark, which a later take reads
@@ -364,6 +362,7 @@ async fn abort_broadcast(
     // No provider ever skips it again, and the reconciler treats it as a
     // rejected root rather than a candidate.
     storage.mark_broadcast_rejected_quiet(txid).await;
+    schedule_lost(storage, &lost).await;
 
     // The outside inputs of what ended with it stay locked, without a network
     // call, and are scheduled for the monitor's later check.
@@ -378,48 +377,6 @@ async fn abort_broadcast(
     );
 
     Ok(AbortActionResult { aborted: true })
-}
-
-/// The accepting word on record of a transaction a host would retire, asked
-/// ahead of any service.
-pub(crate) async fn refuse_if_accepted(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    operation: &str,
-) -> Result<()> {
-    if let Some(word) = accepting_word_for(conn, txid).await? {
-        let held = Held::itself(HeldWord::Accepted(word));
-        return Err(held.refusal(operation, txid, "retired"));
-    }
-    Ok(())
-}
-
-/// The guard of a retire on a host's word, inside its write: the accepting
-/// word, and what `abortAction` refuses besides (`held.rs`).
-pub(crate) async fn refuse_if_held(
-    storage: &StorageSqlx,
-    conn: &mut SqliteConnection,
-    txid: &str,
-    operation: &str,
-) -> Result<()> {
-    refuse_if_accepted(conn, txid, operation).await?;
-    match storage.held_txid_on(conn, txid).await? {
-        Some(held) => Err(held.refusal(operation, txid, "retired")),
-        None => Ok(()),
-    }
-}
-
-/// The guard's word for a transaction a mined child shows in the chain.
-const SHOWN_WORD: &str = "a transaction built on it is proven";
-
-/// [`stored_accepting_word`], or a transaction built on it is proven: the
-/// chain holds it.
-async fn accepting_word_for(conn: &mut SqliteConnection, txid: &str) -> Result<Option<String>> {
-    if let Some(word) = stored_accepting_word(conn, txid).await? {
-        return Ok(Some(word));
-    }
-    let shown = super::contested_change::shown_mined_txid_on(conn, txid).await?;
-    Ok(shown.then(|| SHOWN_WORD.to_string()))
 }
 
 /// Reads only stored words, including acceptance kept after a later refusal
@@ -727,8 +684,25 @@ fn parse_status(status: &str) -> Option<TransactionStatus> {
     }
 }
 
+/// The refusal of an `unproven` action. The status guard keeps its reference
+/// class, `InvalidParameter`; the acceptance it reads is the status itself
+/// (bsv-rs #439).
+fn taken_refusal(tx: &TransactionRecord, reference: &str) -> Error {
+    Error::InvalidTransactionStatus(format!(
+        "cannot abort action: action with status '{}' records an acceptance and cannot be aborted",
+        tx.status
+    ))
+    .abort_accepted(
+        reference,
+        bsv_rs::WalletRefusalClass::InvalidParameter,
+        tx.txid.as_deref(),
+        Some(&tx.status),
+        None,
+    )
+}
+
 /// Validate that the transaction can be aborted, and how.
-fn validate_transaction_for_abort(tx: &TransactionRecord, reference: &str) -> Result<AbortKind> {
+fn validate_transaction_for_abort(tx: &TransactionRecord) -> Result<AbortKind> {
     // ts-stack@edf6e03 StorageProvider.ts:716-720 classes these reference refusals.
     // Must be an outgoing transaction
     if !tx.is_outgoing {
@@ -743,20 +717,9 @@ fn validate_transaction_for_abort(tx: &TransactionRecord, reference: &str) -> Re
         Error::InvalidTransactionStatus(format!("unknown transaction status: {}", tx.status))
     })?;
 
-    // The status guard keeps its reference class, `InvalidParameter`; the
-    // acceptance it reads is the status itself (bsv-rs #439).
+    // Taken: `held.rs` refuses it but where a proof has shown it dead.
     if status == TransactionStatus::Unproven {
-        return Err(Error::InvalidTransactionStatus(format!(
-            "cannot abort action: action with status '{}' records an acceptance and cannot be aborted",
-            tx.status
-        ))
-        .abort_accepted(
-            reference,
-            bsv_rs::WalletRefusalClass::InvalidParameter,
-            tx.txid.as_deref(),
-            Some(&tx.status),
-            None,
-        ));
+        return Ok(AbortKind::Taken);
     }
 
     // Check if status is abortable
@@ -815,12 +778,17 @@ async fn check_outputs_not_spent(conn: &mut SqliteConnection, transaction_id: i6
 ///
 /// This sets `spendable = true` and `spent_by = NULL` for outputs that
 /// were being spent by this transaction, but for one that another
-/// transaction still standing spends by its bytes, which is spent by that one.
+/// transaction still standing spends by its bytes, which is spent by that one,
+/// and for one a proof shows lost (`held::lost_on`), which stays spent by this
+/// one: those, for their re-check after the commit. `sent`: the transaction
+/// was handed to be broadcast.
 async fn release_locked_outputs(
     conn: &mut SqliteConnection,
     line: &Line,
-    transaction_id: i64,
-) -> Result<()> {
+    tx: &TransactionRecord,
+    sent: bool,
+) -> Result<Vec<(i64, Lost)>> {
+    let transaction_id = tx.transaction_id;
     let now = Utc::now();
 
     // Find outputs that were being spent by this transaction and release them
@@ -838,9 +806,33 @@ async fn release_locked_outputs(
     .bind(transaction_id)
     .fetch_all(&mut *conn)
     .await?;
-    super::stored_spenders::close_or_hold_on(conn, &released, Some(transaction_id), line).await?;
+    let ended = Some(transaction_id);
+    let shut = super::stored_spenders::close_or_hold_on(conn, &released, ended, line).await?;
+    let mut open = released;
+    open.retain(|output_id| !shut.contains(output_id));
+    let txid = tx.txid.as_deref().unwrap_or_default();
+    let lost = lost_on(conn, txid, &open, sent).await?;
+    for (output_id, _) in &lost {
+        sqlx::query("UPDATE outputs SET spendable = 0, spent_by = ? WHERE output_id = ?")
+            .bind(transaction_id)
+            .bind(output_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(lost)
+}
 
-    Ok(())
+/// The coins an abort kept: one another's proof spends is lost for good.
+async fn schedule_lost(storage: &StorageSqlx, lost: &[(i64, Lost)]) {
+    for (output_id, why) in lost {
+        let verdict = match why {
+            Lost::ToAnother => LOCKED_VERDICT_SPENT_PROVEN,
+            Lost::NeverMade => LOCKED_VERDICT_UNKNOWN,
+        };
+        storage
+            .schedule_locked_input_check(*output_id, verdict)
+            .await;
+    }
 }
 
 // =============================================================================
