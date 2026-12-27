@@ -507,3 +507,28 @@ async fn a_root_a_source_holds_is_raised_as_every_take_is() {
     assert!(!raised.unwrap());
     assert_eq!(read(&line).await, before);
 }
+
+/// An explorer that has not seen the competitor's block lists the coin
+/// unspent: the proof on record is the word, and the retire of the chain gives
+/// back the other coins alone.
+#[tokio::test]
+async fn an_explorers_unspent_word_gives_back_no_coin_a_proof_shows_lost() {
+    let line = beaten("unproven").await;
+    let services = MockWalletServices::builder()
+        .is_utxo_response(MockResponse::Success(true))
+        .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            name: "status".into(),
+            status: "success".into(),
+            error: None,
+            results: vec![TxStatusDetail::new(&line.p, "unknown", None)],
+        }))
+        .build();
+    let done = line
+        .store
+        .retire_poisoned_chain(&services, &line.p, "invalid", true);
+    let report = done.await.unwrap();
+    let after = read(&line).await;
+    let want = "P failed/invalid H failed/invalid coins [\"P\", \"free,nobody\"]";
+    assert_eq!(after, want);
+    assert_eq!((report.restored, report.kept), (1, 1));
+}

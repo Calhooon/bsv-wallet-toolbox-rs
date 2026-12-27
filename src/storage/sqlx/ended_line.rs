@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{Row, SqliteConnection};
 
 use super::contested_change::shown_mined_on;
+use super::held::lost_on;
 use super::kept_script::KeptScripts;
 use super::locked_inputs::{
     locked_verdict_label, LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN,
@@ -351,8 +352,8 @@ impl StorageSqlx {
     }
 
     /// Gives back each coin of `unspent` that `id` still holds, `failed` in
-    /// this write too, but one a checked proof showed spent or another
-    /// standing transaction spends; none where a proof that came since the end
+    /// this write too, but one a checked proof shows spent (`held::lost_on`)
+    /// or another standing transaction spends; none where a proof that came since the end
     /// shows `id` itself in the chain. Those given back.
     async fn give_back(&self, id: i64, unspent: &[(i64, i64)]) -> Result<HashSet<i64>> {
         let mut write = self.write_tx().await?;
@@ -360,8 +361,16 @@ impl StorageSqlx {
             write.rollback().await?;
             return Ok(HashSet::new());
         }
+        let txid: Option<String> =
+            sqlx::query_scalar("SELECT txid FROM transactions WHERE transaction_id = ?")
+                .bind(id)
+                .fetch_one(&mut *write)
+                .await?;
+        let asked: Vec<i64> = unspent.iter().map(|(output_id, _)| *output_id).collect();
+        let lost = lost_on(&mut write, &txid.unwrap_or_default(), &asked, false).await?;
+        let lost: HashSet<i64> = lost.into_iter().map(|(output_id, _)| output_id).collect();
         let mut released = Vec::new();
-        for (output_id, _) in unspent {
+        for output_id in asked.iter().filter(|output_id| !lost.contains(output_id)) {
             let freed = sqlx::query(
                 "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ?1 \
                  WHERE output_id = ?2 AND spent_by = ?3 \
