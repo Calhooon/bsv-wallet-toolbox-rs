@@ -58,6 +58,34 @@ jobs:
           echo "tag ${GITHUB_REF_NAME}, Cargo.toml ${version}, ${GITHUB_SHA} on: ${branches[*]:-neither line}"
           bash tools/release-tag-check.sh "$GITHUB_REF_NAME" "$version" ${branches[@]+"${branches[@]}"} | tee -a "$GITHUB_OUTPUT"
 
+      - name: The release guards' own cases
+        run: bash tools/release-guards-test.sh
+
+      # The CHANGELOG holds a section for this version with something in it, and
+      # the registry does not hold the version yet (#1034): asked here, before
+      # the long checks, not found out at the publish. The request names nobody.
+      - name: The CHANGELOG has this version and the registry has not
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          status="$(curl -sS -o /dev/null -w '%{http_code}' -A 'release-guards' "https://crates.io/api/v1/crates/bsv-wallet-toolbox-rs/${version}" || true)"
+          echo "the registry's answer for ${version}: ${status:-none}"
+          bash tools/release-guards.sh "$version" CHANGELOG.md "${status:-000}"
+
+      # The advisory list is read at a release and nowhere else (#1034): it
+      # changes by the day, and a pull request must not turn red for a notice
+      # about a crate it did not touch. deny.toml names the one exception.
+      - name: Resolve the dependency lock
+        run: test -f Cargo.lock || cargo generate-lockfile
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Dependency rules, the advisories
+        run: cargo deny --locked check advisories
+
   ci:
     name: CI
     needs: version
