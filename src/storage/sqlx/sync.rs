@@ -433,7 +433,8 @@ pub async fn process_sync_chunk_internal(
     )
     .await?;
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
-    let (result, after) = apply_chunk(&mut write, user.user_id, &checked, &mut ids).await?;
+    let (result, after) =
+        apply_chunk(storage, &mut write, user.user_id, &checked, &mut ids).await?;
     let stored = super::sync_map::stored_after(ids.clone(), &args, &checked.chunk, result.done)?;
     sqlx::query("UPDATE sync_states SET sync_map = ?, updated_at = ? WHERE sync_state_id = ?")
         .bind(stored)
@@ -542,6 +543,7 @@ fn remap(map: &mut HashMap<i64, i64>, entity: &str, from: i64, to: i64) -> Resul
 /// inserted when this store holds none of its key, else updated when the
 /// chunk's `updated_at` is newer than the stored one.
 async fn apply_chunk(
+    storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     user_id: i64,
     checked: &CheckedChunk,
@@ -894,7 +896,7 @@ async fn apply_chunk(
 
     // After the requests: one may carry bytes no other row does.
     if !moved.is_empty() || !coins.is_empty() {
-        after = record_moved(&mut *conn, user_id, &moved, &coins).await?;
+        after = record_moved(storage, &mut *conn, user_id, &moved, &coins).await?;
     }
 
     Ok((result, after))
@@ -938,6 +940,7 @@ struct Moved {
 /// `completed` one built on one it brought. A coin that reads free and that
 /// one of them spends is closed as spent by it.
 async fn record_moved(
+    storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     user_id: i64,
     moved: &BTreeSet<i64>,
@@ -972,15 +975,15 @@ async fn record_moved(
     .await?;
     let now = Utc::now();
     // What the chunk brought `failed` ends what is built on it here, but what
-    // a broadcaster took: another store's word is no evidence.
+    // a broadcaster may hold: another store's word is no evidence.
     let failed = |status: &str| status == "failed";
     let brought = rows.iter().filter(|(id, ..)| moved.contains(id));
     let roots: Vec<i64> = brought
         .filter(|(.., status)| failed(status))
         .map(|(id, ..)| *id)
         .collect();
-    let word = super::ended_line::With::WhatNobodyTook;
-    let ended = super::ended_line::end_on(conn, &mut line, &roots, word, now).await?;
+    let with = super::ended_line::With::WhatNobodyHolds;
+    let ended = super::ended_line::end_on(storage, conn, &mut line, &roots, with, now).await?;
     let with_them: HashSet<i64> = ended.with_it.iter().map(|(id, _)| *id).collect();
     let mut standing = Vec::new();
     for (id, txid, status) in rows {

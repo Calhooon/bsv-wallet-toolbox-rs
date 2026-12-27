@@ -187,8 +187,12 @@ impl StorageSqlx {
         words: serde_json::Value,
         now: chrono::DateTime<chrono::Utc>,
         services: &dyn crate::services::WalletServices,
+        post: &crate::storage::PostInFlight,
     ) -> Result<SendWithResult> {
         let stays = self.record_send_waiting_hint(req, met, words, now).await?;
+        // The post's words are written: it is in flight no more, and holds
+        // nothing against the end below.
+        post.release();
         let word = if stays {
             "sending"
         } else {
@@ -789,6 +793,7 @@ impl StorageSqlx {
                                     post_beef_words(&results_vec),
                                     now,
                                     &*services,
+                                    &in_flight,
                                 )
                                 .await?;
                             tracing::warn!(
@@ -843,6 +848,7 @@ impl StorageSqlx {
                                     post_beef_words(&results_vec),
                                     now,
                                     &*services,
+                                    &in_flight,
                                 )
                                 .await?;
                             let competitors: Vec<String> = results_vec
@@ -875,6 +881,7 @@ impl StorageSqlx {
                                     post_beef_words(&results_vec),
                                     now,
                                     &*services,
+                                    &in_flight,
                                 )
                                 .await?;
                             tracing::warn!(
@@ -909,6 +916,7 @@ impl StorageSqlx {
                             serde_json::json!([{ "error": e.to_string() }]),
                             now,
                             &*services,
+                            &in_flight,
                         )
                         .await?;
 

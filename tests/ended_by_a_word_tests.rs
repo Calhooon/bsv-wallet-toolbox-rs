@@ -23,6 +23,24 @@ fn unspent_is(answer: bool) -> MockWalletServices {
         .build()
 }
 
+/// `txid`, seen, ended by a word all the same: what a store an earlier
+/// version wrote holds (this one ends no payment the network was seen to
+/// have on a word).
+async fn an_earlier_version_ended(store: &StorageSqlx, txid: &str, doubled: bool) {
+    let request = if doubled {
+        "UPDATE proven_tx_reqs SET status = 'doubleSpend' WHERE txid = ?"
+    } else {
+        "UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = ?"
+    };
+    for statement in [
+        "UPDATE transactions SET status = 'failed' WHERE txid = ?",
+        "UPDATE outputs SET spendable = 0 WHERE txid = ?",
+        request,
+    ] {
+        sql(store, statement, txid).await;
+    }
+}
+
 /// A is aborted, B takes its coin, the network is seen to hold A, then
 /// `doubled` or not a word ends A. The store, the wallet, the coin, A, B.
 async fn seen_then_ended(doubled: bool) -> (StorageSqlx, W, String, String, String) {
@@ -31,10 +49,10 @@ async fn seen_then_ended(doubled: bool) -> (StorageSqlx, W, String, String, Stri
     abort(&w, &a).await;
     let b = to_base64(&unsigned(&w, 1000).await);
     seen(&store, &a).await;
-    MonitorStorage::mark_transaction_rejected(&store, &a, doubled)
-        .await
-        .unwrap();
-    assert_eq!(word(&store, &a).await, "failed");
+    let told = MonitorStorage::mark_transaction_rejected(&store, &a, doubled);
+    assert!(!told.await.unwrap(), "the word is a hint");
+    assert_eq!(word(&store, &a).await, "unproven");
+    an_earlier_version_ended(&store, &a, doubled).await;
     (store, w, funds[0].clone(), a, b)
 }
 
@@ -93,9 +111,7 @@ async fn a_checked_proof_against_the_payment_leaves_its_other_coin_free() {
         sql(&store, back, &funds[0]).await;
         let b = to_base64(&unsigned(&w, 100).await);
         seen(&store, &a).await;
-        MonitorStorage::mark_transaction_rejected(&store, &a, true)
-            .await
-            .unwrap();
+        an_earlier_version_ended(&store, &a, true).await;
         if proven {
             mined(&store, &c).await;
         }

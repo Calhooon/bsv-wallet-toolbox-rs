@@ -154,7 +154,7 @@ pub use monitor_state::{
     MONITOR_STATE_KEY_HEADER_TRACKER, MONITOR_STATE_KEY_PROOF_GATE,
 };
 pub use poisoned_chain::{
-    chain_knowledge, utxo_verdict, ChainKnowledge, InternalizedPhantom, PoisonOutcome,
+    chain_knowledge, utxo_verdict, ChainKnowledge, InternalizedPhantom, LeftTx, PoisonOutcome,
     PoisonReport, PoisonedTx, UtxoVerdict, DEFAULT_ABSENCE_MINUTES,
 };
 pub use proof_root_checks::{

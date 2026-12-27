@@ -1702,8 +1702,11 @@ async fn record_door_take(
 /// 1. Sets the transaction status to 'failed'
 /// 2. Marks all outputs created by this transaction as unspendable (spendable = 0)
 /// 3. Sets the proven_tx_req status to 'invalid' (a 'doubleSpend' stays)
-/// 4. Ends what the wallet built on it, but what a broadcaster took
+/// 4. Ends what the wallet built on it, but what a broadcaster may hold
 ///    (`ended_line`), all in one write
+///
+/// One a broadcaster may hold, itself or through one built on it, is left as
+/// it is (`held.rs`).
 ///
 /// NOTE: restoring the INPUT coins this internalize marked spent (Step 9b,
 /// `mark_user_inputs_spent`) is NOT done here — it is transition-scoped and
@@ -1721,9 +1724,19 @@ pub async fn mark_internalized_tx_failed(storage: &StorageSqlx, txid: &str) -> R
             .bind(txid)
             .fetch_all(&mut *tx)
             .await?;
+    if let Some(held) = storage.held_txid_on(&mut tx, txid).await? {
+        // A broadcaster may hold it, or one built on it: a proof settles it.
+        tracing::warn!(
+            txid = %txid,
+            why = %held.why(),
+            marker = "held_payment_not_ended",
+            "a received payment a broadcaster may hold is not ended: nothing written"
+        );
+        return Ok(());
+    }
     let mut line = super::spends::built_on(&mut tx, &ids).await?;
-    let word = super::ended_line::With::WhatNobodyTook;
-    let ended = super::ended_line::end_on(&mut tx, &mut line, &ids, word, now).await?;
+    let with = super::ended_line::With::WhatNobodyHolds;
+    let ended = super::ended_line::end_on(storage, &mut tx, &mut line, &ids, with, now).await?;
 
     // 2. Mark created outputs as unspendable
     // Use a subquery to find the transaction_id, then update outputs for that tx.

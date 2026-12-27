@@ -192,7 +192,7 @@ impl Line {
                       \"triedAt\":\"2020-01-01T00:00:00Z\"}}' WHERE txid = ?";
                 sql(store, history, p).await;
             }
-            Road::InvalidWord => set_words(store, p, "unproven", "invalid").await,
+            Road::InvalidWord => set_words(store, p, "sending", "invalid").await,
             Road::LeftByAnOlderStore => set_words(store, p, "failed", "invalid").await,
             Road::Unreadable => {
                 for statement in [
@@ -395,9 +395,14 @@ async fn a_fault_between_the_two_ends_leaves_neither() {
         }
         line.uncut().await;
         if road == Road::Unreadable {
-            // The pass looks at it again after its wait.
-            let waited = "UPDATE proven_tx_reqs SET history = '{}' WHERE txid = ?";
-            sql(&line.store, waited, &line.p).await;
+            // The pass went on to post C, which holds the line until every
+            // broadcaster refuses it; and it looks at P again after its wait.
+            for txid in [&line.p, &line.c] {
+                let waited = "UPDATE proven_tx_reqs SET history = '{}' WHERE txid = ?";
+                sql(&line.store, waited, txid).await;
+                let posted = "DELETE FROM action_records WHERE txid = ?";
+                sql(&line.store, posted, txid).await;
+            }
             sqlx::query("DELETE FROM monitor_state WHERE key = 'broadcasters_silent'")
                 .execute(line.store.writer())
                 .await
@@ -412,30 +417,33 @@ async fn a_fault_between_the_two_ends_leaves_neither() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A child a broadcaster took, and U on it: a word that ends P leaves the
-/// child, to be settled by a proof, and ends U, which nobody took. The roads
-/// that ended such a child before end it still.
+/// A child a broadcaster took, and U on it. Its post carried P whole, so no
+/// road ends P but a competitor's checked proof, and that one ends all three.
+/// Where P reads `failed` without one (an older store, a sync), the child
+/// stands, its change withheld, and U, which nobody took, ends.
 #[tokio::test]
-async fn a_word_leaves_the_child_a_broadcaster_took_and_ends_what_nobody_took() {
+async fn a_child_a_broadcaster_took_ends_on_a_competitors_proof_alone() {
     let mut wrong = Vec::new();
     for road in ROADS {
         let mut line = line("unproven", "unmined").await;
         line.ready(road).await;
-        line.take(road).await.unwrap();
+        let stood = line.words().await[0].clone();
+        let answered = line.take(road).await;
         let words = line.words().await;
-        let leaves = matches!(
-            road,
-            Road::AbortNoSend | Road::Rejected | Road::HoldEnds | Road::Internalized | Road::Sync
-        );
-        let of_c = if leaves {
-            ("unproven", "unmined")
-        } else {
-            ("failed", "invalid")
+        println!("{road:?}: {answered:?} {words:?}");
+        let expected = match road {
+            Road::Beaten => ["failed", "failed", "failed"],
+            Road::LeftByAnOlderStore | Road::Sync => ["failed", "unproven", "failed"],
+            _ => [stood.as_str(), "unproven", "unsigned"],
         };
-        if (words[1].as_str(), words[4].as_str()) != of_c || words[2] != "failed" {
+        if words[..3] != expected {
             wrong.push(format!("{road:?}: {words:?}"));
         }
-        if leaves && listed(&line.w).await.contains(&line.c) {
+        let refuses = matches!(road, Road::Retire | Road::AbortSending | Road::AbortNoSend);
+        if answered.is_err() != refuses {
+            wrong.push(format!("{road:?}: {answered:?}"));
+        }
+        if words[0] == "failed" && listed(&line.w).await.contains(&line.c) {
             wrong.push(format!("{road:?}: the change of C is offered"));
         }
     }

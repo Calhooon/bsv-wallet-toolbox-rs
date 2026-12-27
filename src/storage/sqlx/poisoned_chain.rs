@@ -41,9 +41,15 @@
 //! after once it is committed. A chain
 //! that reaches a proven transaction is refused: a proven descendant means
 //! the root is on chain and the verdict was wrong.
+//!
+//! WHAT A BROADCASTER MAY HOLD IS NOT RETIRED (`held.rs`, the rule
+//! `abortAction` reads): not a root that is held, itself or through one built
+//! on it ([`PoisonOutcome::Held`]), and not a held one built on a root that
+//! ended before. The report names each one left and why
+//! ([`PoisonReport::left`]), on a dry run too. A checked proof settles them.
 
 use super::storage_sqlx::history_when_taken;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -55,7 +61,8 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::WalletServices;
 
-use super::ended_line::{double_spends_of, end_on, end_these_on, With};
+use super::ended_line::{double_spends_of, end_rows_on, end_these_on, ending_of, With};
+use super::held::Held;
 use super::spends::Line;
 use super::storage_sqlx::StorageSqlx;
 
@@ -92,9 +99,10 @@ pub struct PoisonedTx {
 }
 
 impl PoisonedTx {
-    /// Whether the retire ends this transaction: every one that stands, one
-    /// not signed yet too, since what it spends can never exist. A
-    /// `completed` one refuses the whole retire.
+    /// Whether a retire can end a transaction of this status: every one that
+    /// stands, one not signed yet too, since what it spends can never exist. A
+    /// `completed` one refuses the whole retire, and one a broadcaster may
+    /// hold is left ([`PoisonReport::left`]).
     pub fn is_retirable(&self) -> bool {
         !matches!(self.status.as_str(), "completed" | "failed")
     }
@@ -126,8 +134,25 @@ pub enum PoisonOutcome {
         /// The proven transaction that stopped the retire.
         proven_txid: String,
     },
-    /// The chain was retired (or, on a dry run, would be).
+    /// A broadcaster may hold the root, itself or through a transaction built
+    /// on it: nothing is touched, as `abortAction` refuses it.
+    /// [`PoisonReport::left`] says who is held and why.
+    Held,
+    /// The chain was retired (or, on a dry run, would be), but those of
+    /// [`PoisonReport::left`].
     Retired,
+}
+
+/// A transaction of a chain that a retire leaves as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftTx {
+    /// Transaction id.
+    pub txid: String,
+    /// `transactions.transaction_id`.
+    pub transaction_id: i64,
+    /// Why a broadcaster may hold it: its own record, or that of one built on
+    /// it, which is named.
+    pub why: String,
 }
 
 /// The result of one poison retirement (or dry run).
@@ -164,6 +189,10 @@ pub struct PoisonReport {
     pub invalidated_sats: i64,
     /// Internalized payments among the set's outputs.
     pub internalized: Vec<InternalizedPhantom>,
+    /// Those of `chain` a broadcaster may hold, in its order: none is retired.
+    /// Read where the outcome is [`PoisonOutcome::Held`] or
+    /// [`PoisonOutcome::Retired`].
+    pub left: Vec<LeftTx>,
 }
 
 impl PoisonReport {
@@ -182,14 +211,20 @@ impl PoisonReport {
             invalidated: 0,
             invalidated_sats: 0,
             internalized: Vec::new(),
+            left: Vec::new(),
         }
     }
 
-    /// The txids of the chain that the retire touches (retirable statuses).
+    /// The txids of the chain that the retire touches: those of a retirable
+    /// status, but the ones it leaves, and none under a root that is held.
     pub fn retirable_txids(&self) -> Vec<String> {
+        if self.outcome == PoisonOutcome::Held {
+            return Vec::new();
+        }
+        let left: HashSet<i64> = self.left.iter().map(|t| t.transaction_id).collect();
         self.chain
             .iter()
-            .filter(|t| t.is_retirable())
+            .filter(|t| t.is_retirable() && !left.contains(&t.transaction_id))
             .map(|t| t.txid.clone())
             .collect()
     }
@@ -526,20 +561,26 @@ impl StorageSqlx {
         execute: bool,
         judged: Option<&[PoisonedTx]>,
     ) -> Result<PoisonReport> {
-        let chain = {
+        let (chain, held) = {
             let mut conn = self.pool().acquire().await?;
-            chain_on(&mut conn, root_txid).await?
+            let chain = chain_on(&mut conn, root_txid).await?;
+            if let Some(report) = chain.not_to_retire(root_txid) {
+                return Ok(report);
+            }
+            let held = chain.held_on(self, &mut conn).await?;
+            (chain, held)
         };
-        if let Some(report) = chain.not_to_retire(root_txid) {
-            return Ok(report);
-        }
         // The alive check: the status service knowing the root promotes it
         // (mempool or chain) and ends the retire.
         if self.held_by_a_source(services, root_txid, execute).await? {
             return Ok(chain.report(root_txid, PoisonOutcome::Alive));
         }
         if !execute {
-            return Ok(chain.report(root_txid, PoisonOutcome::Retired));
+            let outcome = match chain.root_is_held(&held) {
+                true => PoisonOutcome::Held,
+                false => PoisonOutcome::Retired,
+            };
+            return Ok(chain.report_with(root_txid, outcome, &held));
         }
 
         // The set as this write finds it: one built on it since the read
@@ -551,8 +592,20 @@ impl StorageSqlx {
             write.rollback().await?;
             return Ok(report);
         }
+        let held = chain.held_on(self, &mut write).await?;
+        if chain.root_is_held(&held) {
+            write.rollback().await?;
+            let report = chain.report_with(root_txid, PoisonOutcome::Held, &held);
+            tracing::warn!(
+                root = %root_txid,
+                left = ?report.left,
+                marker = "held_payment_not_ended",
+                "poisoned chain: a broadcaster may hold the root, itself or through one built on it; nothing retired"
+            );
+            return Ok(report);
+        }
         if let Some(judged) = judged {
-            let others = chain.not_named_in(judged);
+            let others = chain.not_named_in(judged, &held);
             if !others.is_empty() {
                 write.rollback().await?;
                 return Err(crate::Error::ChainNotJudged {
@@ -561,14 +614,16 @@ impl StorageSqlx {
                 });
             }
         }
-        let mut report = chain.report(root_txid, PoisonOutcome::Retired);
+        let mut report = chain.report_with(root_txid, PoisonOutcome::Retired, &held);
         // One ended on a checked double spend keeps every mark and word that
         // proof wrote.
         let over = report.chain.iter().filter(|tx| tx.status == "failed");
         let over: Vec<i64> = over.map(|tx| tx.transaction_id).collect();
         let shown = double_spends_of(&mut write, &over).await?;
         let mut touched = report.chain.clone();
-        touched.retain(|tx| !shown.contains(&tx.transaction_id));
+        touched.retain(|tx| {
+            !shown.contains(&tx.transaction_id) && !held.contains_key(&tx.transaction_id)
+        });
         report.failed = touched.iter().filter(|tx| tx.is_retirable()).count() as u32;
         invalidated_on(&mut write, &touched, root_txid, &mut report).await?;
         let root = touched.iter().find(|tx| tx.depth == 0);
@@ -592,9 +647,9 @@ impl StorageSqlx {
             .execute(&mut *write)
             .await?;
         }
-        let line = &mut chain.line;
+        let (line, with) = (&mut chain.line, With::WhatNobodyHolds);
         let mut ended =
-            end_these_on(&mut write, line, &roots, &chain.walked, With::All, now).await?;
+            end_these_on(self, &mut write, line, &roots, &chain.walked, with, now).await?;
         super::storage_sqlx::commit(write).await?;
 
         ended.and_dead(root_txid);
@@ -622,24 +677,36 @@ impl StorageSqlx {
     }
 
     /// Ends what is built on the transaction `root`, which ended before (an
-    /// older store's, or one whose descendants a word left), in one write;
-    /// `(restored, kept)` over the outside inputs, asked after its commit:
-    /// without `services` every one stays locked and is scheduled for the
-    /// re-checks. Nothing where one built on it is `completed`, or where
+    /// older store's, or one whose descendants a sync brought), in one write,
+    /// but what a broadcaster may hold (`held.rs`), whose change is withheld
+    /// from here on; how many ended. The outside inputs are asked after its
+    /// commit: without `services` every one stays locked and is scheduled for
+    /// the re-checks. Nothing where one built on it is `completed`, or where
     /// `root` no longer reads `failed`.
     pub(crate) async fn retire_poisoned_descendants(
         &self,
         services: Option<&dyn WalletServices>,
         root: i64,
-    ) -> Result<(u32, u32)> {
+    ) -> Result<usize> {
         let mut write = self.write_tx().await?;
         let mut line = super::spends::built_on(&mut write, &[root]).await?;
         let word = line.members.get(&root).map(|m| m.status.as_str());
         if word != Some("failed") {
             write.rollback().await?;
-            return Ok((0, 0));
+            return Ok(0);
         }
-        let ended = end_on(&mut write, &mut line, &[root], With::All, Utc::now()).await?;
+        let now = Utc::now();
+        let built: Vec<i64> = line.walk(&[root]).into_iter().map(|(id, _)| id).collect();
+        let with = With::WhatNobodyHolds;
+        let ending = ending_of(self, &mut write, &line, &[root], &built, with).await?;
+        if ending.standing.is_empty() {
+            // Met at every pass until a proof settles what is held: nothing
+            // is written again.
+            super::contested_change::record_ended_with(&mut write, &line, &[root], now).await?;
+            super::storage_sqlx::commit(write).await?;
+            return Ok(0);
+        }
+        let ended = end_rows_on(&mut write, &mut line, &[root], ending, now).await?;
         super::storage_sqlx::commit(write).await?;
         let settled = self.settle_ended(services, &ended).await;
         tracing::warn!(
@@ -649,7 +716,7 @@ impl StorageSqlx {
             kept_locked = settled.kept,
             "poisoned chain: descendants of an ended transaction ended too"
         );
-        Ok((settled.restored, settled.kept))
+        Ok(ended.with_it.len())
     }
 }
 
@@ -672,6 +739,44 @@ impl Chain {
         report
     }
 
+    /// [`Self::report`], with those of `held` it leaves.
+    fn report_with(
+        &self,
+        root_txid: &str,
+        outcome: PoisonOutcome,
+        held: &HashMap<i64, Held>,
+    ) -> PoisonReport {
+        let mut report = self.report(root_txid, outcome);
+        let left = report.chain.iter().filter_map(|tx| {
+            Some(LeftTx {
+                txid: tx.txid.clone(),
+                transaction_id: tx.transaction_id,
+                why: held.get(&tx.transaction_id)?.why(),
+            })
+        });
+        report.left = left.collect();
+        report
+    }
+
+    /// Those of the chain a broadcaster may hold.
+    async fn held_on(
+        &self,
+        storage: &StorageSqlx,
+        conn: &mut SqliteConnection,
+    ) -> Result<HashMap<i64, Held>> {
+        let root = self.root.iter().map(|root| root.transaction_id);
+        let ids: Vec<i64> = root.chain(self.walked.iter().copied()).collect();
+        storage.held_on(conn, &self.line, &ids).await
+    }
+
+    /// Whether the root stands and is held. One that ended before does not
+    /// stand, whatever holds what is built on it.
+    fn root_is_held(&self, held: &HashMap<i64, Held>) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| root.status != "failed" && held.contains_key(&root.transaction_id))
+    }
+
     /// The report of a chain no retire may end: there is none, or one of it
     /// is proven, so that the verdict on the root is wrong.
     fn not_to_retire(&self, root_txid: &str) -> Option<PoisonReport> {
@@ -690,11 +795,12 @@ impl Chain {
 
     /// Those a retire would end that `judged` does not name: by txid, or by
     /// row for an action not signed yet.
-    fn not_named_in(&self, judged: &[PoisonedTx]) -> Vec<String> {
+    fn not_named_in(&self, judged: &[PoisonedTx], held: &HashMap<i64, Held>) -> Vec<String> {
         let judged: HashSet<i64> = judged.iter().map(|t| t.transaction_id).collect();
         let chain = self.root.iter().chain(&self.built);
         chain
             .filter(|t| t.is_retirable() && !judged.contains(&t.transaction_id))
+            .filter(|t| !held.contains_key(&t.transaction_id))
             .map(|t| match t.txid.as_str() {
                 "" => format!("unsigned action (transaction_id {})", t.transaction_id),
                 txid => txid.to_string(),

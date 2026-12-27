@@ -164,6 +164,24 @@ impl StorageSqlx {
         held.retain(|id, _| line.members[id].status != "failed");
         Ok(held)
     }
+
+    /// [`Self::held_on`] of every row of `txid`, the first of them that is
+    /// held: for a road that would end a payment on a word.
+    pub(super) async fn held_txid_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+    ) -> Result<Option<Held>> {
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT transaction_id FROM transactions WHERE txid = ? ORDER BY transaction_id",
+        )
+        .bind(txid)
+        .fetch_all(&mut *conn)
+        .await?;
+        let line = super::spends::built_on(conn, &rows).await?;
+        let mut held = self.held_on(conn, &line, &rows).await?;
+        Ok(rows.iter().find_map(|id| held.remove(id)))
+    }
 }
 
 /// Another transaction spends a coin of `?1` (`[txid, vout]` each), on a

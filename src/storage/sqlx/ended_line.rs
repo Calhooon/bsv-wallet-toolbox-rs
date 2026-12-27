@@ -6,9 +6,9 @@
 //! payment itself (its outputs, its request, its inputs) it writes beside it.
 //!
 //! WHAT IS LEFT. Where one of the line is `completed`, all of it but the
-//! payment itself: the chain disagrees with the end. On a word ([`With`]),
-//! each one a broadcaster took: a proof settles it, its own or a
-//! competitor's.
+//! payment itself: the chain disagrees with the end. Without evidence that the
+//! payment is dead ([`With`]), each one a broadcaster may hold (`held.rs`): a
+//! proof settles it, its own or a competitor's.
 //!
 //! THE COINS THE ENDED ONES HELD from outside the line stay locked in that
 //! write, and [`StorageSqlx::settle_ended`] asks after them once it is
@@ -32,11 +32,10 @@ use crate::services::WalletServices;
 /// Which of the transactions built on an ended one end with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum With {
-    /// Every one.
+    /// Every one: the end stands on a competitor's checked proof.
     All,
-    /// Those nobody took: not `unproven`, and with no take on record. For an
-    /// end on a broadcaster's or another store's word.
-    WhatNobodyTook,
+    /// Those no broadcaster may hold, and those shown dead (`held.rs`).
+    WhatNobodyHolds,
 }
 
 /// What an end wrote beyond the payment itself, for the steps after its
@@ -82,6 +81,7 @@ pub(crate) struct Settled {
 /// written the same, but one a checked double spend ended: that proof's marks
 /// and word stay.
 pub(crate) async fn end_on(
+    storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     line: &mut Line,
     roots: &[i64],
@@ -89,12 +89,13 @@ pub(crate) async fn end_on(
     now: DateTime<Utc>,
 ) -> Result<Ended> {
     let walked: Vec<i64> = line.walk(roots).into_iter().map(|(id, _)| id).collect();
-    end_these_on(conn, line, roots, &walked, with, now).await
+    end_these_on(storage, conn, line, roots, &walked, with, now).await
 }
 
 /// [`end_on`], `built` the transactions built on `roots`: for a payment the
 /// store holds no row of, whose spenders are known.
 pub(crate) async fn end_these_on(
+    storage: &StorageSqlx,
     conn: &mut SqliteConnection,
     line: &mut Line,
     roots: &[i64],
@@ -102,27 +103,60 @@ pub(crate) async fn end_these_on(
     with: With,
     now: DateTime<Utc>,
 ) -> Result<Ended> {
+    let ending = ending_of(storage, conn, line, roots, built, with).await?;
+    end_rows_on(conn, line, roots, ending, now).await
+}
+
+/// What ends with a payment.
+#[derive(Debug, Default)]
+pub(crate) struct Ending {
+    /// Those that stand.
+    pub standing: Vec<i64>,
+    /// Those that had ended before.
+    before: Vec<i64>,
+}
+
+/// Which of `built`, the transactions built on `roots`, end with them.
+pub(crate) async fn ending_of(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    line: &Line,
+    roots: &[i64],
+    built: &[i64],
+    with: With,
+) -> Result<Ending> {
     let word = |id: &i64| line.members.get(id).map(|m| m.status.as_str());
-    let proven = built.iter().find(|id| word(id) == Some("completed"));
-    let (mut ending, mut before) = (Vec::new(), Vec::new());
-    let mut ended = Ended::default();
-    if let Some(proven) = proven {
+    if let Some(proven) = built.iter().find(|id| word(id) == Some("completed")) {
         tracing::error!(
             ended = ?roots,
             proven = ?line.members[proven].txid,
             marker = "ended_below_a_proven_one",
             "a transaction built on an ended one is PROVEN: what is built on it is left as it is"
         );
-    } else {
-        let failed = |id: &&i64| word(id) == Some("failed");
-        before = built.iter().filter(failed).copied().collect();
-        ending = built.iter().filter(|id| !failed(id)).copied().collect();
-        if with == With::WhatNobodyTook && !ending.is_empty() {
-            let taken = taken_of(conn, &ending).await?;
-            ending.retain(|id| !taken.contains(id));
-        }
+        return Ok(Ending::default());
     }
+    let (before, mut standing): (Vec<i64>, Vec<i64>) =
+        built.iter().partition(|id| word(id) == Some("failed"));
+    if with == With::WhatNobodyHolds && !standing.is_empty() {
+        let held = storage.held_on(conn, line, &standing).await?;
+        standing.retain(|id| !held.contains_key(id));
+    }
+    Ok(Ending { standing, before })
+}
 
+/// [`end_these_on`] of what [`ending_of`] answered in the same write.
+pub(crate) async fn end_rows_on(
+    conn: &mut SqliteConnection,
+    line: &mut Line,
+    roots: &[i64],
+    ending: Ending,
+    now: DateTime<Utc>,
+) -> Result<Ended> {
+    let Ending {
+        standing: ending,
+        mut before,
+    } = ending;
+    let mut ended = Ended::default();
     let all: Vec<i64> = roots.iter().chain(&ending).copied().collect();
     if all.is_empty() {
         return Ok(ended);
@@ -203,21 +237,6 @@ pub(crate) async fn double_spends_of(
     .bind(LOCKED_VERDICT_SPENT_PROVEN)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(ids.into_iter().collect())
-}
-
-/// Those of `ids` a broadcaster took, as the row or the records have it.
-async fn taken_of(conn: &mut SqliteConnection, ids: &[i64]) -> Result<HashSet<i64>> {
-    let taken = super::held_receipts::taken_condition("t.txid");
-    let sql = format!(
-        "SELECT t.transaction_id FROM json_each(?) j \
-         CROSS JOIN transactions t ON t.transaction_id = j.value \
-         WHERE t.status = 'unproven' OR {taken}"
-    );
-    let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(serde_json::to_string(ids)?)
-        .fetch_all(&mut *conn)
-        .await?;
     Ok(ids.into_iter().collect())
 }
 

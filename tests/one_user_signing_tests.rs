@@ -1269,11 +1269,13 @@ fn read(text: &str) -> Outcomes {
         .collect()
 }
 
-const KEEPS_THE_WORD: &str = "a request that reads doubleSpend keeps it when an ancestor ends";
+const KEEPS_THE_WORD: &str = "a request that reads doubleSpend keeps it when an ancestor ends; \
+     a payment a broadcaster may hold, itself or through one built on it, is not ended";
+const HELD: &str = "a payment a broadcaster may hold is not ended on its request's word";
 
 /// The rows in which this version differs, each by the act that names it, and
 /// why.
-const NAMED: [(&str, &str); 12] = [
+const NAMED: [(&str, &str); 13] = [
     (
         ": sent",
         "a post whose bundle carries whole a payment that has ended is refused its start; \
@@ -1285,8 +1287,11 @@ const NAMED: [(&str, &str); 12] = [
     ),
     (
         ": reviewed",
-        "a payment that waits to be sent is not aged out",
+        "a payment that waits to be sent is not aged out; one a broadcaster may hold is not \
+         ended on its request's word",
     ),
+    // Reviewed after the door's refusal.
+    ("refused: ", HELD),
     ("spends ", "a signed transaction's inputs are its action's"),
     (": given up", "an abort ends the request"),
     (": its parent given up", KEEPS_THE_WORD),

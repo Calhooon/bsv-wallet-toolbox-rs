@@ -1,7 +1,8 @@
 use std::fmt::Write as _;
 
-use super::super::contested_change::{ask_for_proof_on, shown_mined_on};
+use super::super::contested_change::ask_for_proof_on;
 use super::super::ended_line::{end_on, Ended, With};
+use super::super::held::HeldWord;
 use super::super::spends::built_on;
 use super::stale_proofs::may_be_taken;
 use super::WriteOne;
@@ -52,28 +53,72 @@ async fn invalid_word_candidates_on(
 }
 
 /// Check 1's write: [`invalid_word_rows_on`]'s rows ended with what is built
-/// on them that nobody took (`ended_line`), on its write, but those a
-/// transaction built on them shows in the chain, whose request asks for their
-/// proof again. Returns their ids and what ended with them.
+/// on them that no broadcaster may hold (`ended_line`), on its write. Left are
+/// those a transaction built on them shows in the chain, and those a
+/// broadcaster may hold (`held.rs`): a request's word is no evidence against
+/// one, so its request goes back to work, asking for the proof, or, where no
+/// take of it is on record, to be offered again. Returns their ids and what
+/// ended with them.
 async fn fail_invalid_word_rows_on(
+    storage: &StorageSqlx,
     conn: &mut sqlx::SqliteConnection,
     ask: &super::super::competitor_proof::WordAsk,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(Vec<i64>, Ended)> {
     let mut failed_ids = invalid_word_rows_on(conn, ask, now).await?;
-    let shown = shown_mined_on(conn, &failed_ids).await?;
-    for id in &shown {
-        let txid: String =
-            sqlx::query_scalar("SELECT txid FROM transactions WHERE transaction_id = ?")
-                .bind(id)
-                .fetch_one(&mut *conn)
-                .await?;
-        ask_for_proof_on(conn, &txid, now).await?;
+    if failed_ids.is_empty() {
+        return Ok((failed_ids, Ended::default()));
     }
-    failed_ids.retain(|id| !shown.contains(id));
     let mut line = built_on(conn, &failed_ids).await?;
-    let ended = end_on(conn, &mut line, &failed_ids, With::WhatNobodyTook, now).await?;
+    let shown = line.shown();
+    let held = storage.held_on(conn, &line, &failed_ids).await?;
+    let mut left = Vec::new();
+    for id in &failed_ids {
+        let member = &line.members[id];
+        let txid = member.txid.as_deref().unwrap_or_default();
+        let in_chain = line.shown_by_another(*id, &shown);
+        let held = held.get(id);
+        if !in_chain && held.is_none() {
+            continue;
+        }
+        left.push(*id);
+        let taken =
+            held.is_some_and(|h| h.through.is_none() && matches!(h.word, HeldWord::Accepted(_)));
+        if in_chain || taken || member.status != "sending" {
+            ask_for_proof_on(conn, txid, now).await?;
+        } else {
+            offer_again_on(conn, txid, now).await?;
+        }
+        if let Some(held) = held {
+            tracing::warn!(
+                txid = %txid,
+                why = %held.why(),
+                marker = "held_payment_not_ended",
+                "review_status: a request reads invalid and a broadcaster may hold its transaction: not ended"
+            );
+        }
+    }
+    failed_ids.retain(|id| !left.contains(id));
+    let with = With::WhatNobodyHolds;
+    let ended = end_on(storage, conn, &mut line, &failed_ids, with, now).await?;
     Ok((failed_ids, ended))
+}
+
+/// The request of `txid`, which reads `invalid`, waits to be sent again.
+async fn offer_again_on(
+    conn: &mut sqlx::SqliteConnection,
+    txid: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET status = 'unsent', attempts = 0, updated_at = ? \
+         WHERE txid = ? AND status = 'invalid'",
+    )
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// `update` (binding `now`) on the rows of `ids`, 400 a statement.
@@ -360,7 +405,7 @@ impl StorageSqlx {
                 .await?
         };
         let mut tx = self.write_tx().await?;
-        let (failed_ids, ended) = fail_invalid_word_rows_on(&mut tx, &ask, now).await?;
+        let (failed_ids, ended) = fail_invalid_word_rows_on(self, &mut tx, &ask, now).await?;
 
         // Void only the outputs created by transactions this pass just failed.
         // Keep both writes atomic, without releasing their consumed inputs.
@@ -451,8 +496,10 @@ impl StorageSqlx {
         // Check 4: the unproven descendants of a retired root (bsv-wallet-cli
         // #44). Every end takes what is built on it in its own write
         // (`ended_line`), so what is met here is what an older store or a
-        // sync left, and a descendant a word left because a broadcaster took
-        // it. A root is a failed
+        // sync left, and a descendant left because a broadcaster may hold it.
+        // That one stands (`held.rs`): no failed root ends it, no source is
+        // asked of it, and only the change it made is withheld, until a
+        // proof settles it. A root is a failed
         // transaction whose req is `invalid` or `doubleSpend`, with no chain
         // evidence, spent by a transaction neither `failed` nor `completed`
         // (one not signed yet among them): by the coin's row, or by its bytes,
@@ -526,9 +573,10 @@ impl StorageSqlx {
                     );
                     continue;
                 }
-                self.retire_poisoned_descendants(services.as_deref(), *transaction_id)
+                let ended = self
+                    .retire_poisoned_descendants(services.as_deref(), *transaction_id)
                     .await?;
-                retired += 1;
+                retired += usize::from(ended > 0);
             }
             if retired > 0 {
                 log.push_str(&format!(

@@ -261,8 +261,8 @@ async fn abort_pending(
 
     // Step 5: Update transaction status to 'failed', and end what is built on
     // it by its bytes alone (its coins' rows name no spender, step 3)
-    let (own, word) = ([tx.transaction_id], With::WhatNobodyTook);
-    let ended = end_on(&mut db_tx, line, &own, word, Utc::now()).await?;
+    let (own, with) = ([tx.transaction_id], With::WhatNobodyHolds);
+    let ended = end_on(storage, &mut db_tx, line, &own, with, Utc::now()).await?;
 
     // The abort's mark, which a later take reads (`abort_recovery`). It
     // names the outputs left open here: the review-status pass closes them,
@@ -371,7 +371,8 @@ async fn abort_broadcast(
         .execute(&mut *db_tx)
         .await?;
 
-    let ended = end_on(&mut db_tx, line, &[tx.transaction_id], With::All, now).await?;
+    let (own, with) = ([tx.transaction_id], With::WhatNobodyHolds);
+    let ended = end_on(storage, &mut db_tx, line, &own, with, now).await?;
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
     // asking for it.
@@ -419,6 +420,21 @@ pub(crate) async fn refuse_if_accepted(
         return Err(held.refusal(operation, txid, "retired"));
     }
     Ok(())
+}
+
+/// The guard of a retire on a host's word, inside its write: the accepting
+/// word, and what `abortAction` refuses besides (`held.rs`).
+pub(crate) async fn refuse_if_held(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    txid: &str,
+    operation: &str,
+) -> Result<()> {
+    refuse_if_accepted(conn, txid, operation).await?;
+    match storage.held_txid_on(conn, txid).await? {
+        Some(held) => Err(held.refusal(operation, txid, "retired")),
+        None => Ok(()),
+    }
 }
 
 /// The guard's word for a transaction a mined child shows in the chain.
