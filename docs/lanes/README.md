@@ -12,6 +12,7 @@ A lane is one issue, worked in its own worktree on a branch from `origin/beta`; 
    cargo fmt --all -- --check
    cargo clippy --all-targets --features sqlite,remote -- -D warnings
    cargo clippy --all-targets --no-default-features --features remote -- -D warnings
+   RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --features sqlite,remote
    cargo test --lib --features sqlite,remote
    cargo test --test '*' --features sqlite,remote,bench-support   # the vectors and the fixtures among them
    cargo test --lib --tests --no-default-features --features remote

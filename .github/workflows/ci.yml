@@ -315,6 +315,16 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo deny --locked check bans licenses sources
 
+      # The documentation builds with no warning (#1034): a link that does not
+      # resolve, or one from a public page to a private item, is found here and
+      # not on docs.rs after a release. It reuses Clippy's check of the
+      # dependencies.
+      - name: Documentation, no warning
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo doc --no-deps --features sqlite,remote
+
   # The cross-SDK vectors, the golden fixtures and the mysql-alone build. The
   # vectors and the fixtures build the same `sqlite` test set, so they compile
   # it once.
@@ -514,7 +524,7 @@ jobs:
         if: ${{ github.event_name == 'push' }}
         uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
         with:
-          tool: cargo-semver-checks
+          tool: cargo-semver-checks@0.51.0
 
       # The baseline is HEAD^'s last tag, never a tag on the commit itself, so the
       # line's whole distance from its last release is read, and the api-break
