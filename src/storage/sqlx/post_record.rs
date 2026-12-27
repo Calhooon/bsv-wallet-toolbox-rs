@@ -341,7 +341,11 @@ async fn histories_on(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<(i6
 /// The record's own write of a request's row. The row's stamp moves with it,
 /// as in every write of a mark or of words: a sync carries the rows whose
 /// stamp moved, and the record with them.
-async fn write_history_on(conn: &mut SqliteConnection, id: i64, history: String) -> Result<()> {
+pub(super) async fn write_history_on(
+    conn: &mut SqliteConnection,
+    id: i64,
+    history: String,
+) -> Result<()> {
     sqlx::query("UPDATE proven_tx_reqs SET history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
         .bind(history)
         .bind(Utc::now())
@@ -367,17 +371,17 @@ impl super::StorageSqlx {
     /// its `words` kept in `history`, which the caller writes, in the write
     /// that records the post's note and with [`Self::report_carried_on`]
     /// beside it. `history` stays as it was where this record did not see a
-    /// post of it leave. `own`: the guard the reporting post presents, by
-    /// which alone it is solo.
+    /// post of it leave. `solo`: the report of a solo post of it, which the
+    /// guard it presents alone tells (`PostsInFlight::alone`).
     pub(super) fn report_in(
         &self,
-        own: Own,
+        solo: bool,
         history: &mut serde_json::Map<String, serde_json::Value>,
         txid: &str,
         words: &[PostBeefResult],
     ) {
         if let Some(mut posts) = Posts::read(history) {
-            posts.hear(txid, words, self.posts_in_flight.alone(own, txid));
+            posts.hear(txid, words, solo);
             posts.write(history);
         }
     }
@@ -392,10 +396,22 @@ impl super::StorageSqlx {
         txid: &str,
         words: &[PostBeefResult],
     ) -> Result<()> {
+        let carried = self.posts_in_flight.carried_with(own, txid);
+        self.report_beside_on(conn, carried, words).await
+    }
+
+    /// `words` about each of `carried` (lower case), which a post they are
+    /// the answer to carried and was not made for: they never free one.
+    async fn report_beside_on(
+        &self,
+        conn: &mut SqliteConnection,
+        carried: impl IntoIterator<Item = String>,
+        words: &[PostBeefResult],
+    ) -> Result<()> {
         if words.is_empty() {
             return Ok(());
         }
-        for other in self.posts_in_flight.carried_with(own, txid) {
+        for other in carried {
             for (id, history) in histories_on(conn, &other).await? {
                 let mut history = history_object(&history);
                 if let Some(mut posts) = Posts::read(&history) {
@@ -420,13 +436,37 @@ impl super::StorageSqlx {
         words: &[PostBeefResult],
     ) -> Result<()> {
         let txid = txid.to_ascii_lowercase();
-        for (id, history) in histories_on(conn, &txid).await? {
-            let mut history = history_object(&history);
-            self.report_in(own, &mut history, &txid, words);
-            write_history_on(conn, id, serde_json::Value::Object(history).to_string()).await?;
-        }
+        let solo = self.posts_in_flight.alone(own, &txid);
+        self.answered_as_on(conn, solo, &txid, words).await?;
         self.report_carried_on(conn, own, &txid, words).await
     }
+
+    /// [`Self::report_in`] on every request of `txid` (lower case) that is
+    /// not `completed`.
+    async fn answered_as_on(
+        &self,
+        conn: &mut SqliteConnection,
+        solo: bool,
+        txid: &str,
+        words: &[PostBeefResult],
+    ) -> Result<()> {
+        for (id, history) in histories_on(conn, txid).await? {
+            let mut history = history_object(&history);
+            self.report_in(solo, &mut history, txid, words);
+            write_history_on(conn, id, serde_json::Value::Object(history).to_string()).await?;
+        }
+        Ok(())
+    }
+}
+
+/// `words`, each entry naming its transaction in lower case, as the store's
+/// records do: a broadcaster answers in the case it was asked in.
+fn in_lower_case(words: &[PostBeefResult]) -> Vec<PostBeefResult> {
+    let mut words = words.to_vec();
+    for entry in words.iter_mut().flat_map(|word| &mut word.txid_results) {
+        entry.txid.make_ascii_lowercase();
+    }
+    words
 }
 
 /// The post record of `txid`, as the store holds it now.
@@ -671,7 +711,9 @@ impl super::StorageSqlx {
 
     /// GUARD and START of a post the host makes itself
     /// (`WalletStorageProvider::host_post`): what the bundle carries whole is
-    /// read from its bytes, as for every path here.
+    /// read from its bytes, as for every path here. The post is made for
+    /// those of `txids` the wallet holds, read in the write of the start; one
+    /// it does not is only carried, the guard over it as its bytes leave.
     pub(super) async fn start_host_post(
         &self,
         beef: &[u8],
@@ -684,15 +726,76 @@ impl super::StorageSqlx {
         }
         let beef = bsv_rs::transaction::Beef::from_binary(beef)?;
         let mut carried = super::recovery_records::carried_whole(&beef);
-        for txid in txids.iter().map(|txid| txid.to_ascii_lowercase()) {
-            if !carried.contains(&txid) {
-                carried.push(txid);
+        let named: Vec<String> = txids.iter().map(|txid| txid.to_ascii_lowercase()).collect();
+        for txid in &named {
+            if !carried.contains(txid) {
+                carried.push(txid.clone());
             }
         }
         let guard = self.in_flight(&carried);
-        let start = self.start_post(guard.own(), txids, &carried).await?;
-        start.or_failed_ancestor()?;
-        Ok(HostPost::new(guard, txids, self))
+        let own = guard.own();
+        let mut tx = self.write_tx().await?;
+        let standings = standings_on(&mut tx, &named).await?.of.into_iter();
+        let held = standings.filter(|(_, standing)| standing.rows > 0);
+        let held: Vec<String> = held.map(|(txid, _)| txid).collect();
+        let start = self.start_post_on(&mut tx, own, &held, &carried).await?;
+        self.mark_on(&mut tx, &start.or_failed_ancestor()?).await?;
+        super::storage_sqlx::commit(tx).await?;
+        let marked = self.posts_in_flight.carried_by(own);
+        Ok(HostPost::new(guard, held, marked, self))
+    }
+
+    /// REPORT of a host's own post (`WalletStorageProvider::report_host_post`),
+    /// made inside its guard: about `named` and `carried`, the set its start
+    /// fixed. Three steps, so that an error frees nothing. The words are
+    /// recorded first and only hold: they are on disk before anybody is asked
+    /// anything. Then the statuses of each of `named` move. Only when all of
+    /// that is written does the report of a solo post let a payment go, in
+    /// the one write that ends it.
+    pub(super) async fn write_host_report(
+        &self,
+        named: &[String],
+        carried: &[String],
+        words: &[PostBeefResult],
+    ) -> Result<()> {
+        let own = self.posts_in_flight.presented();
+        let words = &in_lower_case(words);
+        let recorded = async {
+            let mut tx = self.write_tx().await?;
+            for txid in named {
+                super::process_action::note_post_on(self, &mut tx, false, txid, words, None)
+                    .await?;
+            }
+            self.report_beside_on(&mut tx, carried.iter().cloned(), words)
+                .await?;
+            super::storage_sqlx::commit(tx).await
+        };
+        let mut fault = recorded.await.err();
+        for txid in named {
+            let outcome = crate::storage::broadcast::classify_for_txid(words, txid);
+            let moved = super::process_action::update_transaction_status_after_post_words(
+                self, txid, &outcome, words,
+            );
+            match moved.await {
+                Ok(()) | Err(crate::Error::NotFound { .. }) => {}
+                Err(error) => fault = fault.or(Some(error)),
+            }
+        }
+        if let Some(fault) = fault {
+            return Err(fault);
+        }
+        let solo = named.iter();
+        let solo: Vec<_> = solo
+            .filter(|txid| self.posts_in_flight.alone(own, txid))
+            .collect();
+        if solo.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.write_tx().await?;
+        for txid in solo {
+            self.answered_as_on(&mut tx, true, txid, words).await?;
+        }
+        super::storage_sqlx::commit(tx).await
     }
 
     /// The post record of `txid` as this process knows it: [`read_on`], and

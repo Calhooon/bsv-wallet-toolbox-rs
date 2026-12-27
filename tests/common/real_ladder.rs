@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::transaction::MockChainTracker;
+use bsv_rs::transaction::{Beef, MockChainTracker, Transaction, TransactionOutput};
 use bsv_rs::wallet::{
     AbortActionArgs, CreateActionArgs, CreateActionOptions, CreateActionOutput, WalletInterface,
 };
@@ -27,7 +27,7 @@ use bsv_wallet_toolbox_rs::services::{Chain, Services, ServicesOptions};
 use bsv_wallet_toolbox_rs::storage::{AuthId, MonitorStorage, PostRecord, WalletStorageReader};
 use bsv_wallet_toolbox_rs::{StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter};
 
-use crate::{common, offer_clock, seed};
+use crate::{bundle, common, offer_clock, seed};
 
 pub const ORIGIN: &str = "test.local";
 pub const ARCADE: &str = "arcade.test";
@@ -257,6 +257,54 @@ pub async fn payment_in(
         txid,
         coins,
     }
+}
+
+/// The bundle the host builds: the store's own stored one of the payment,
+/// with the payment's raw bytes merged in.
+pub async fn bundle_of(p: &Payment) -> Vec<u8> {
+    stored_bundle(&p.store, &p.txid).await
+}
+
+/// [`bundle_of`] for the transaction `txid` of `store`.
+pub async fn stored_bundle(store: &StorageSqlx, txid: &str) -> Vec<u8> {
+    let (input, raw): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT coalesce(r.input_beef, t.input_beef), t.raw_tx FROM transactions t \
+         JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.txid = ?",
+    )
+    .bind(txid)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    let mut beef = Beef::from_binary(&input).unwrap();
+    beef.merge_raw_tx(raw, None).unwrap();
+    beef.to_binary().unwrap()
+}
+
+/// The bundle of a transaction of another's that spends the payment's output
+/// 0, over [`bundle_of`], and that transaction's txid.
+pub async fn child_of(p: &Payment) -> (Vec<u8>, String) {
+    let mut child = Transaction::new();
+    child.inputs_mut().push(bundle::input(&p.txid, 0));
+    child.outputs_mut().push(TransactionOutput {
+        satoshis: Some(500),
+        locking_script: bundle::anyone_lock(),
+        change: false,
+    });
+    let mut beef = Beef::from_binary(&bundle_of(p).await).unwrap();
+    beef.merge_raw_tx(child.to_binary(), None).unwrap();
+    (beef.to_binary().unwrap(), child.id())
+}
+
+/// What the payment's transaction and its request read.
+pub async fn status_of(p: &Payment) -> (String, String) {
+    sqlx::query_as(
+        "SELECT t.status, r.status FROM transactions t JOIN proven_tx_reqs r ON r.txid = t.txid \
+         WHERE t.txid = ?",
+    )
+    .bind(&p.txid)
+    .fetch_one(p.store.pool())
+    .await
+    .unwrap()
 }
 
 /// The rungs that were posted to (an explorer's status read is a `POST` too).

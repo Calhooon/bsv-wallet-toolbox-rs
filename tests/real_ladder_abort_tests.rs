@@ -9,6 +9,8 @@
 
 #![cfg(all(feature = "sqlite", feature = "bench-support"))]
 
+#[path = "common/bundle.rs"]
+mod bundle;
 #[path = "common/internalize_payment.rs"]
 mod common;
 #[path = "common/offer_clock.rs"]

@@ -3,10 +3,15 @@
 //! the store's own, by the same three steps (`sqlx/post_record.rs`):
 //! [`WalletStorageProvider::host_post`] takes the GUARD and writes the START,
 //! the host posts, and [`HostPost::report`] writes the REPORT.
+//!
+//! IT IS ABOUT exactly the payments of the wallet's that the store held when
+//! its start was written: those the host named and those its bundle carries
+//! whole. That set is the handle's; the report writes about it and about
+//! nothing else, so not about a named transaction that entered the store
+//! while the post was out.
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::services::PostBeefResult;
-use crate::storage::broadcast::classify_for_txid;
 use crate::storage::{PostInFlight, WalletStorageProvider};
 
 /// A host's own post, written as leaving and in flight: the host now hands
@@ -17,29 +22,37 @@ use crate::storage::{PostInFlight, WalletStorageProvider};
 #[must_use = "a post that is not reported holds its payment"]
 pub struct HostPost<'a> {
     guard: PostInFlight,
-    txids: Vec<String>,
+    /// The named transactions the store held at the start, and the others the
+    /// start marked. Each once, in lower case, as the start read it.
+    named: Vec<String>,
+    carried: Vec<String>,
     store: &'a dyn WalletStorageProvider,
 }
 
 impl std::fmt::Debug for HostPost<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut shown = f.debug_struct("HostPost");
-        shown.field("txids", &self.txids).finish_non_exhaustive()
+        shown.field("named", &self.named);
+        shown
+            .field("carried", &self.carried)
+            .finish_non_exhaustive()
     }
 }
 
 impl<'a> HostPost<'a> {
-    /// The post of `txids` whose start `guard` was written for; its report
-    /// goes to `store`.
+    /// The post whose start `guard` was written for, about `named` and
+    /// `carried`; its report goes to `store`.
     #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     pub(crate) fn new(
         guard: PostInFlight,
-        txids: &[String],
+        named: Vec<String>,
+        carried: Vec<String>,
         store: &'a dyn WalletStorageProvider,
     ) -> Self {
         Self {
             guard,
-            txids: txids.to_vec(),
+            named,
+            carried,
             store,
         }
     }
@@ -49,30 +62,30 @@ impl<'a> HostPost<'a> {
     pub fn reporting_to<'b>(self, store: &'b dyn WalletStorageProvider) -> HostPost<'b> {
         HostPost {
             guard: self.guard,
-            txids: self.txids,
+            named: self.named,
+            carried: self.carried,
             store,
         }
     }
 
-    /// What `post_beef` answered, written for each txid the post named as
-    /// the store writes its own post's words
-    /// (`WalletStorageWriter::update_transaction_status_after_post`): the
-    /// note, the record and the statuses, under this post's own guard, which
-    /// ends once they are written. A txid the store holds no transaction of
-    /// has nothing to write. An error is a store's fault: every txid was
-    /// tried, and one not written stays held.
+    /// What `post_beef` answered, written about each payment this post is
+    /// about ([`WalletStorageProvider::report_host_post`]), under this post's
+    /// own guard, which ends once it is written. With none there is nothing
+    /// to write.
+    ///
+    /// AN ERROR is a store's fault, and no payment of this post is freer than
+    /// before the report: each stays held until a post of it alone reports.
+    /// What could be written is: where the words could not, the statuses are
+    /// still moved (a take is a take); where a status could not, the words
+    /// are on record.
     pub async fn report(self, words: &[PostBeefResult]) -> Result<()> {
-        let mut fault = None;
-        for txid in &self.txids {
-            let outcome = classify_for_txid(words, txid);
-            let written = self
-                .store
-                .update_transaction_status_after_post(txid, &outcome, words, None);
-            match self.guard.present(written).await {
-                Ok(()) | Err(Error::NotFound { .. }) => {}
-                Err(error) => fault = fault.or(Some(error)),
-            }
-        }
-        fault.map_or(Ok(()), Err)
+        let Self {
+            guard,
+            named,
+            carried,
+            store,
+        } = &self;
+        let report = store.report_host_post(named, carried, words);
+        guard.present(report).await
     }
 }

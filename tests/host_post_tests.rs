@@ -42,22 +42,6 @@ enum Road {
     Before,
 }
 
-/// The bundle the host builds: the store's own stored one of the payment,
-/// with the payment's raw bytes merged in.
-async fn bundle_of(p: &Payment) -> Vec<u8> {
-    let (input, raw): (Vec<u8>, Vec<u8>) = sqlx::query_as(
-        "SELECT coalesce(r.input_beef, t.input_beef), t.raw_tx FROM transactions t \
-         JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.txid = ?",
-    )
-    .bind(&p.txid)
-    .fetch_one(p.store.pool())
-    .await
-    .unwrap();
-    let mut beef = Beef::from_binary(&input).unwrap();
-    beef.merge_raw_tx(raw, None).unwrap();
-    beef.to_binary().unwrap()
-}
-
 /// One post of the host's, by `road`, through a ladder that answers `says`:
 /// how many rungs were posted to, and the call's error.
 async fn host_posts(
@@ -88,17 +72,6 @@ async fn host_posts(
     }
     .await;
     (posts(&table), done.err())
-}
-
-async fn status_of(p: &Payment) -> (String, String) {
-    sqlx::query_as(
-        "SELECT t.status, r.status FROM transactions t JOIN proven_tx_reqs r ON r.txid = t.txid \
-         WHERE t.txid = ?",
-    )
-    .bind(&p.txid)
-    .fetch_one(p.store.pool())
-    .await
-    .unwrap()
 }
 
 /// Alone, and refused by every broadcaster it reached: the abort is granted
@@ -216,34 +189,24 @@ async fn a_payment_that_ended_is_not_posted_by_the_host() {
 #[tokio::test]
 async fn a_bundle_that_carries_an_ended_payment_is_not_posted_by_the_host() {
     let p = payment(LADDERS[0], true, &|_| Says::Silent).await;
-    // A transaction of another's that spends the payment's output.
-    let child = {
-        let mut tx = bsv_rs::transaction::Transaction::new();
-        tx.inputs_mut().push(bundle::input(&p.txid, 0));
-        tx.outputs_mut()
-            .push(bsv_rs::transaction::TransactionOutput {
-                satoshis: Some(500),
-                locking_script: bundle::anyone_lock(),
-                change: false,
-            });
-        tx
-    };
-    let mut beef = Beef::from_binary(&bundle_of(&p).await).unwrap();
-    beef.merge_raw_tx(child.to_binary(), None).unwrap();
-    let beef = beef.to_binary().unwrap();
+    let (beef, child) = child_of(&p).await;
     // While the payment stands, the post holds it: it is carried whole.
-    let post = p.store.host_post(&beef, &[child.id()]).await.unwrap();
+    let post = p.store.host_post(&beef, &[child.clone()]).await.unwrap();
     assert!(p.read().await.in_flight);
     assert_eq!(p.abort().await, HELD);
     // A word about the child alone says nothing of the payment.
-    let (services, _) = services(LADDERS[0], &|_| Says::Refuses, &child.id());
-    let words = services.post_beef(&beef, &[child.id()]).await.unwrap();
+    let (services, _) = services(LADDERS[0], &|_| Says::Refuses, &child);
+    let words = services.post_beef(&beef, &[child.clone()]).await.unwrap();
     post.report(&words).await.unwrap();
     let record = p.read().await;
     assert!(!record.in_flight && record.unanswered, "{record:?}");
     host_posts(&p, LADDERS[0], &|_| Says::Refuses, Road::Now).await;
     assert_eq!(p.abort().await, FREED);
-    let refused = p.store.host_post(&beef, &[child.id()]).await.unwrap_err();
+    let refused = p
+        .store
+        .host_post(&beef, &[child.clone()])
+        .await
+        .unwrap_err();
     assert!(
         matches!(&refused, Error::FailedAncestor { txid } if *txid == p.txid),
         "{refused:?}"

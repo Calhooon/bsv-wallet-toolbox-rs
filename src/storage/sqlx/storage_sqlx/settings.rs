@@ -242,6 +242,15 @@ impl WalletStorageProvider for StorageSqlx {
         self.start_host_post(beef, txids).await
     }
 
+    async fn report_host_post(
+        &self,
+        named: &[String],
+        carried: &[String],
+        words: &[crate::services::PostBeefResult],
+    ) -> Result<()> {
+        self.write_host_report(named, carried, words).await
+    }
+
     fn storage_identity_key(&self) -> String {
         lock_read(&self.storage_identity_key)
             .map(|key| key.clone())

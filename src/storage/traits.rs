@@ -1149,7 +1149,8 @@ pub trait WalletStorageProvider: WalletStorageSync {
     /// where the payment itself was aborted): nothing is marked, and the host
     /// sends nothing. So for every other error. A txid the store does not
     /// hold, and a carried transaction that is not the wallet's, are no
-    /// error and mark nothing.
+    /// error and mark nothing: the post is about the payments held now, and
+    /// its report writes about no other, whatever enters the store meanwhile.
     ///
     /// The default, and a remote store (`StorageClient`), refuse it with
     /// `Error::InvalidOperation` and write nothing: they keep no record a
@@ -1160,6 +1161,29 @@ pub trait WalletStorageProvider: WalletStorageSync {
         txids: &[String],
     ) -> Result<crate::storage::HostPost<'_>> {
         let _ = (beef, txids);
+        Err(crate::Error::InvalidOperation(
+            "this storage does not take a host's own post".to_string(),
+        ))
+    }
+
+    /// The report of a host's own post, which
+    /// [`HostPost::report`](crate::storage::HostPost::report) makes as that
+    /// post's own; a host calls that. `named` are the transactions held at
+    /// the start that the post was made for, `carried` the others the start
+    /// marked, and `words` what `post_beef` answered. Of each of them every
+    /// broadcaster's word is recorded, its own entry or silent, and of each
+    /// of `named` the note and the statuses are written as after the store's
+    /// own post. An error is a store's fault, and leaves none of them freer
+    /// than before.
+    ///
+    /// The storages that refuse [`host_post`](Self::host_post) refuse this.
+    async fn report_host_post(
+        &self,
+        named: &[String],
+        carried: &[String],
+        words: &[crate::services::PostBeefResult],
+    ) -> Result<()> {
+        let _ = (named, carried, words);
         Err(crate::Error::InvalidOperation(
             "this storage does not take a host's own post".to_string(),
         ))

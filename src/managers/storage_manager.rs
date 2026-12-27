@@ -2178,6 +2178,18 @@ impl WalletStorageProvider for WalletStorageManager {
         .await
     }
 
+    async fn report_host_post(
+        &self,
+        named: &[String],
+        carried: &[String],
+        words: &[crate::services::PostBeefResult],
+    ) -> Result<()> {
+        self.run_as_writer(
+            |active| async move { active.report_host_post(named, carried, words).await },
+        )
+        .await
+    }
+
     /// The active store's; before the first open, the store ahead in the
     /// order. Empty with no store, as a store answers before `migrate`.
     fn storage_identity_key(&self) -> String {

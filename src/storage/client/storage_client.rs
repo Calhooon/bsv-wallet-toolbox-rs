@@ -1260,6 +1260,18 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
         ))
     }
 
+    /// Refused as [`Self::host_post`] is, and nothing is sent.
+    async fn report_host_post(
+        &self,
+        _named: &[String],
+        _carried: &[String],
+        _words: &[crate::services::PostBeefResult],
+    ) -> Result<()> {
+        Err(Error::InvalidOperation(
+            "a remote store does not take a host's own post".to_string(),
+        ))
+    }
+
     fn storage_identity_key(&self) -> String {
         // This would need to be fetched from settings
         // For now, return empty - proper implementation would cache this
