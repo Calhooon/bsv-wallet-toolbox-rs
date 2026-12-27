@@ -356,7 +356,9 @@ impl StorageSqlx {
         let own = in_flight.own();
         // The start reads the standing in its own write: one aborted since
         // the read above is not announced.
-        if let PostStart::Refused(ended) = self.start_post(own, txid, &carried).await? {
+        if let PostStart::Refused(ended) =
+            self.start_post(own, &[txid.to_string()], &carried).await?
+        {
             return Err(Error::InvalidOperation(format!(
                 "transaction {txid} carries {ended}, which has ended: not announced"
             )));

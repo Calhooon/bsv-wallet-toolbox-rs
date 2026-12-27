@@ -182,9 +182,9 @@ macro_rules! ask {
         let store = $at.next().await;
         let given = dump(&mut $at.f.file().await).await;
         let $s = &store;
-        let answer = $call.await;
         let call = stringify!($call);
-        if !refused(answer, SHARED) {
+        // In a frame of its own: all of them in one is past a test's stack.
+        if !Box::pin(async { refused($call.await, SHARED) }).await {
             $answered.push(name_of(call));
         }
         $at.over(store, &given, call).await;
@@ -309,6 +309,8 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.begin_transaction(),
         s.update_transaction_status_after_broadcast(txid, outcome),
         s.update_transaction_status_after_post(txid, outcome, word, None),
+        s.host_post(&internalize.tx, txids),
+        s.report_host_post(txids, &[], word),
         WalletStorageWriter::review_status(s, auth, Utc::now()),
         WalletStorageWriter::purge_data(s, auth, purge()),
     );

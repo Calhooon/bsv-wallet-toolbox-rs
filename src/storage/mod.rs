@@ -24,6 +24,7 @@
 
 pub mod entities;
 pub mod fees;
+mod host_post;
 mod in_flight;
 mod traits;
 
@@ -55,6 +56,7 @@ pub mod client;
 // Future implementations
 // pub mod manager;
 
+pub use host_post::HostPost;
 pub use in_flight::PostInFlight;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use in_flight::{Own, PostsInFlight};

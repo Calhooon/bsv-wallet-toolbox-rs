@@ -168,6 +168,14 @@ impl PostsInFlight {
         let of = of.filter(|(id, g)| whose(id) && g.of.contains(&txid));
         of.flat_map(|(_, g)| g.carried.iter().cloned()).collect()
     }
+
+    /// The transactions the start of the post whose guard is `own` marked
+    /// beside those it is of, whatever it is of.
+    pub(crate) fn carried_by(&self, own: Own) -> Vec<String> {
+        let guards = self.guards();
+        let own = own.0.and_then(|id| guards.live.get(&id));
+        own.map_or_else(Vec::new, |g| g.carried.iter().cloned().collect())
+    }
 }
 
 /// The guard a start or a report presents as its post's own, or none.

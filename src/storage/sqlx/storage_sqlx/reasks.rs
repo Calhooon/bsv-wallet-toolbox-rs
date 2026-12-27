@@ -467,7 +467,9 @@ impl StorageSqlx {
             // In flight until this offer's words are written.
             let in_flight = self.in_flight(&carried);
             let own = in_flight.own();
-            if let PostStart::Refused(ended) = self.start_post(own, txid, &carried).await? {
+            if let PostStart::Refused(ended) =
+                self.start_post(own, &[txid.to_string()], &carried).await?
+            {
                 // Ended since this pass read it: nothing is offered, and it
                 // waits again as one that could not be put together.
                 tracing::warn!(txid = %txid, ended = %ended, marker = "ended_payment_not_offered", "a forgotten payment carries a transaction that has ended: not offered");
