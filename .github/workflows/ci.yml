@@ -368,6 +368,55 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo check --no-default-features --features mysql
 
+      # The saved inputs of every fuzz target, each run once under the address
+      # sanitizer (#1034): on a release's tag before it publishes, and on a pull
+      # request that changes a target, the corpus, the script or this workflow.
+      # These steps stay last in the job: the nightly toolchain they install
+      # becomes the runner's default.
+      - name: Does this run replay the fuzz corpus
+        id: fuzz
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          replay=false
+          case "$EVENT" in
+            push)
+              case "$GITHUB_REF" in refs/tags/*) replay=true ;; esac ;;
+            pull_request)
+              # Read whole, then matched: a pipe that grep closes early would
+              # fail under pipefail and read as "no".
+              changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
+              if grep -q -E '^(fuzz/|tools/fuzz-replay$|\.github/workflows/ci\.yml$)' <<<"$changed"; then
+                replay=true
+              fi ;;
+          esac
+          echo "replay=$replay" >> "$GITHUB_OUTPUT"
+          echo "replay the fuzz corpus: $replay"
+
+      # A dated nightly: a replay must not turn red for a toolchain's change.
+      - name: Install the fuzzing toolchain
+        if: ${{ !cancelled() && steps.fuzz.outputs.replay == 'true' }}
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+        with:
+          toolchain: nightly-2026-12-15
+
+      - name: Install cargo-fuzz
+        if: ${{ !cancelled() && steps.fuzz.outputs.replay == 'true' }}
+        run: command -v cargo-fuzz || cargo install cargo-fuzz --locked --version 0.13.2
+
+      # RUSTFLAGS is emptied for this step alone: cargo-fuzz adds its own flags
+      # to it, and the workflow's -Dwarnings would hold the fuzz build to a
+      # nightly's new lints.
+      - name: fuzz corpus, every saved input once
+        if: ${{ !cancelled() && steps.fuzz.outputs.replay == 'true' }}
+        env:
+          RUSTFLAGS: ""
+          FUZZ_TOOLCHAIN: nightly-2026-12-15
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/fuzz-target" >> "$GITHUB_ENV"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/fuzz-target" tools/fuzz-replay
+
   # The public API against the last release tag before this commit. It is a
   # release's check: it runs on a tag (release.yml's call, before the publish)
   # and on a push to a line, where nothing waits on it. On a pull request and a
