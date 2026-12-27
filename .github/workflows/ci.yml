@@ -382,6 +382,15 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo check --no-default-features --features mysql
 
+      # The release's own decisions (the tag's line, the CHANGELOG's section, the
+      # registry's answer) run only on a tag; their cases run here, so a change
+      # that breaks one is seen on its pull request and not at a release.
+      - name: release scripts, their own cases
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: |
+          bash tools/release-tag-check-test.sh
+          bash tools/release-guards-test.sh
+
       # The saved inputs of every fuzz target, each run once under the address
       # sanitizer (#1034): on a release's tag before it publishes, and on a pull
       # request that changes a target, the corpus, the script or this workflow.
