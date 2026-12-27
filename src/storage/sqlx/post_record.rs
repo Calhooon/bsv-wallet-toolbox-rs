@@ -77,6 +77,11 @@
 //! this process's, one store a file a process; after a kill only DIRTY is
 //! left, which the next solo post settles.
 //!
+//! FOR A READER ALONE, two times are kept beside them: when the last start
+//! was written, and when each word was. By DIRTY (`PostRecord::unreported`)
+//! and these a host tells the words of the last post from those of one
+//! before it. No rule reads a time.
+//!
 //! ANOTHER PROCESS ON THE FILE (a second open of it is one too) reads the
 //! mark on disk and nothing of what is in flight here. From the commit of a
 //! START here to its REPORT its read says `unanswered`, not `in_flight`, and
@@ -123,6 +128,7 @@
 //! no words at all is not known to the store: the next solo post settles
 //! the payment by the broadcasters its own words name.
 
+use chrono::{DateTime, Utc};
 use sqlx::sqlite::SqliteConnection;
 
 use super::storage_sqlx::history_object;
@@ -178,14 +184,32 @@ fn answer_of(word: &PostBeefResult, txid: &str) -> Option<String> {
     Some(answer[..end].to_string())
 }
 
+/// A broadcaster's word as it is kept.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Word {
+    /// `None`: silent.
+    answer: Option<String>,
+    /// One that does not is holding.
+    keeps_nothing: bool,
+    /// When it was recorded; for a reader, no rule here asks it.
+    at: Option<DateTime<Utc>>,
+}
+
 /// What a request's history holds under [`POSTS`].
 #[derive(Debug, Default, PartialEq)]
 struct Posts {
     /// A post was written as leaving and no solo post has reported since.
     dirty: bool,
-    /// Each broadcaster's word, by its name: its answer (`None`, silent)
-    /// and whether that keeps nothing. One that does not is holding.
-    words: std::collections::BTreeMap<String, (Option<String>, bool)>,
+    /// When the last start was written; for a reader, no rule here asks it.
+    started: Option<DateTime<Utc>>,
+    /// Each broadcaster's word, by its name.
+    words: std::collections::BTreeMap<String, Word>,
+}
+
+/// A time this module wrote; none where there is none, or it does not read.
+fn time_of(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    let time = DateTime::parse_from_rfc3339(value.as_str()?).ok()?;
+    Some(time.with_timezone(&Utc))
 }
 
 impl Posts {
@@ -195,12 +219,19 @@ impl Posts {
         Some(Self {
             // A flag that does not read is a post that has not reported.
             dirty: kept["dirty"] != false,
+            started: time_of(&kept["startedAt"]),
             words: words
                 .map(|(name, word)| {
                     let answer = word["answer"].as_str().map(str::to_string);
                     // Only an answer with a plain `true` is "keeps nothing".
                     let keeps_nothing = answer.is_some() && word["keepsNothing"] == true;
-                    (name.clone(), (answer, keeps_nothing))
+                    let at = time_of(&word["recordedAt"]);
+                    let word = Word {
+                        answer,
+                        keeps_nothing,
+                        at,
+                    };
+                    (name.clone(), word)
                 })
                 .collect(),
         })
@@ -210,12 +241,21 @@ impl Posts {
         let words: serde_json::Map<String, serde_json::Value> = self
             .words
             .iter()
-            .map(|(name, (answer, keeps_nothing))| {
-                let kept = serde_json::json!({"answer": answer, "keepsNothing": keeps_nothing});
+            .map(|(name, word)| {
+                let mut kept = serde_json::json!({
+                    "answer": word.answer,
+                    "keepsNothing": word.keeps_nothing,
+                });
+                if let Some(at) = word.at {
+                    kept["recordedAt"] = at.to_rfc3339().into();
+                }
                 (name.clone(), kept)
             })
             .collect();
-        let kept = serde_json::json!({"dirty": self.dirty, "words": words});
+        let mut kept = serde_json::json!({"dirty": self.dirty, "words": words});
+        if let Some(started) = self.started {
+            kept["startedAt"] = started.to_rfc3339().into();
+        }
         history.insert(POSTS.to_string(), kept);
     }
 
@@ -223,7 +263,11 @@ impl Posts {
     /// of it. The two rules (the module's head).
     fn hear(&mut self, txid: &str, words: &[PostBeefResult], solo: bool) {
         for word in words.iter().filter(|word| !word.sent_nothing()) {
-            let heard = (answer_of(word, txid), keeps_nothing(word, txid));
+            let heard = Word {
+                answer: answer_of(word, txid),
+                keeps_nothing: keeps_nothing(word, txid),
+                at: Some(Utc::now()),
+            };
             if solo {
                 self.dirty = false;
                 self.words.insert(word.name.clone(), heard);
@@ -235,13 +279,10 @@ impl Posts {
 }
 
 /// `word` of `broadcaster` beside what `words` keeps of it: one that keeps
-/// nothing replaces no other.
-fn hold(
-    words: &mut std::collections::BTreeMap<String, (Option<String>, bool)>,
-    broadcaster: String,
-    word: (Option<String>, bool),
-) {
-    if !word.1 || !words.contains_key(&broadcaster) {
+/// nothing replaces no word that is holding.
+fn hold(words: &mut std::collections::BTreeMap<String, Word>, broadcaster: String, word: Word) {
+    let holding = words.get(&broadcaster).is_some_and(|w| !w.keeps_nothing);
+    if !(holding && word.keeps_nothing) {
         words.insert(broadcaster, word);
     }
 }
@@ -250,7 +291,9 @@ fn hold(
 /// note that it was handed over (once).
 fn marked(mut history: serde_json::Map<String, serde_json::Value>, txid: &str) -> String {
     let mut posts = Posts::read(&history).unwrap_or_default();
+    let now = Utc::now();
     posts.dirty = true;
+    posts.started = Some(now);
     posts.write(&mut history);
     let mut notes = match history.remove("notes") {
         Some(serde_json::Value::Array(notes)) => notes,
@@ -258,7 +301,7 @@ fn marked(mut history: serde_json::Map<String, serde_json::Value>, txid: &str) -
     };
     if !notes.iter().any(is_submission_started) {
         notes.push(serde_json::json!({
-            "when": chrono::Utc::now().to_rfc3339(),
+            "when": now.to_rfc3339(),
             "what": SUBMISSION_STARTED,
         }));
         super::storage_sqlx::keep_newest_notes(&mut notes, txid);
@@ -301,7 +344,7 @@ async fn histories_on(conn: &mut SqliteConnection, txid: &str) -> Result<Vec<(i6
 async fn write_history_on(conn: &mut SqliteConnection, id: i64, history: String) -> Result<()> {
     sqlx::query("UPDATE proven_tx_reqs SET history = ?, updated_at = ? WHERE proven_tx_req_id = ?")
         .bind(history)
-        .bind(chrono::Utc::now())
+        .bind(Utc::now())
         .bind(id)
         .execute(&mut *conn)
         .await?;
@@ -393,6 +436,8 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
         written_as_leaving: false,
         unanswered: false,
         in_flight: false,
+        unreported: false,
+        last_started_at: None,
         answers: Vec::new(),
     };
     if txid.is_empty() {
@@ -412,7 +457,7 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
             .await?;
     // Each broadcaster once: over several requests of the txid, one that is
     // holding on any is holding.
-    let mut words = std::collections::BTreeMap::<String, (Option<String>, bool)>::new();
+    let mut words = std::collections::BTreeMap::<String, Word>::new();
     for history in &histories {
         let history = history_object(history);
         let noted = matches!(history.get("notes"), Some(serde_json::Value::Array(notes))
@@ -420,7 +465,8 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
         let posts = Posts::read(&history);
         record.written_as_leaving |= noted || posts.is_some();
         if let Some(posts) = posts {
-            record.unanswered |= posts.dirty;
+            record.unreported |= posts.dirty;
+            record.last_started_at = record.last_started_at.max(posts.started);
             for (broadcaster, word) in posts.words {
                 hold(&mut words, broadcaster, word);
             }
@@ -428,12 +474,14 @@ async fn read_on(conn: &mut SqliteConnection, txid: &str) -> Result<PostRecord> 
     }
     record.answers = words
         .into_iter()
-        .map(|(broadcaster, (answer, keeps_nothing))| PostAnswer {
+        .map(|(broadcaster, word)| PostAnswer {
             broadcaster,
-            answer,
-            keeps_nothing,
+            answer: word.answer,
+            keeps_nothing: word.keeps_nothing,
+            recorded_at: word.at,
         })
         .collect();
+    record.unanswered = record.unreported;
     // Written as leaving with no broadcaster's word beside it, or with a
     // silent one: not known.
     record.unanswered |= record.written_as_leaving
@@ -832,8 +880,16 @@ mod tests {
         );
         let posts = Posts::read(&history).unwrap();
         assert!(posts.dirty);
-        assert_eq!(posts.words["arcade"], (Some("465".to_string()), false));
-        assert_eq!(posts.words["taal"], (None, false));
+        let untimed = |answer: Option<&str>| Word {
+            answer: answer.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(posts.words["arcade"], untimed(Some("465")));
+        assert_eq!(posts.words["taal"], untimed(None));
+        // As an earlier version wrote it, and a time that does not read.
+        assert_eq!(posts.started, None);
+        let bad = history_object(r#"{"posts": {"startedAt": "soon", "words": {}}}"#);
+        assert_eq!(Posts::read(&bad).unwrap().started, None);
         let no_flag = history_object(r#"{"posts": {"words": {}}}"#);
         assert!(Posts::read(&no_flag).unwrap().dirty);
         assert_eq!(Posts::read(&history_object("{}")), None);
@@ -883,7 +939,7 @@ mod tests {
                         holding.remove(&word.name);
                     }
                 }
-                let kept = posts.words.iter().filter(|(_, word)| !word.1);
+                let kept = posts.words.iter().filter(|(_, word)| !word.keeps_nothing);
                 let kept: std::collections::BTreeSet<_> = kept.map(|(n, _)| n.clone()).collect();
                 assert_eq!((posts.dirty, kept), (dirty, holding.clone()), "{sequence}");
             }
@@ -896,7 +952,7 @@ mod tests {
         let ours = "aa".repeat(32);
         let mut history = history_object(&marked(serde_json::Map::new(), &ours));
         let mut posts = Posts::read(&history).unwrap();
-        assert!(posts.dirty && posts.words.is_empty());
+        assert!(posts.dirty && posts.words.is_empty() && posts.started.is_some());
         posts.hear(&ours, &[word(vec![entry(&ours, "465")])], true);
         posts.write(&mut history);
         assert_eq!(Posts::read(&history), Some(posts));

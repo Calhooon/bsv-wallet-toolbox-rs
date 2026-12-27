@@ -27,7 +27,7 @@ use bsv_rs::transaction::{Beef, ChainTracker};
 use bsv_rs::wallet::{CreateActionArgs, CreateActionOptions, WalletInterface};
 use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
 use bsv_wallet_toolbox_rs::services::*;
-use bsv_wallet_toolbox_rs::storage::{classify_broadcast_results, MonitorStorage};
+use bsv_wallet_toolbox_rs::storage::{classify_broadcast_results, MonitorStorage, PostRecord};
 use bsv_wallet_toolbox_rs::{
     Error, Result, StorageSqlx, Wallet, WalletStorageManager, WalletStorageProvider,
     WalletStorageWriter,
@@ -572,6 +572,56 @@ async fn two_processes_that_post_one_payment_each_take_theirs_as_alone() {
     assert_eq!(theirs.abort().await, HELD, "it knows its own post");
     assert_eq!(ours.abort().await, FREED, "it knows nothing of that post");
     drop(still_out);
+}
+
+/// A STALE ANSWER IS TOLD FROM A CURRENT ONE. Post one: the first rung does
+/// not hold it, the next has no entry for it (silent). Post two fails whole
+/// and reports nothing. The kept words are those of post one: the read says so.
+#[tokio::test]
+async fn a_read_after_a_post_that_failed_whole_is_not_the_read_before_it() {
+    let ladder = LADDERS[0];
+    let p = payment(ladder, true, &|_| Says::Silent).await;
+    let (beef, txids) = (bundle_of(&p).await, [p.txid.clone()]);
+    let post = p.store.host_post(&beef, &txids).await.unwrap();
+    let (services, _) = services(ladder, &|_| Says::Refuses, &p.txid);
+    let mut words = services.post_beef(&beef, &txids).await.unwrap();
+    words.truncate(2);
+    words[1].txid_results.clear();
+    post.report(&words).await.unwrap();
+    let first = p.read().await;
+    drop(p.store.host_post(&beef, &txids).await.unwrap());
+    let second = p.read().await;
+    assert_eq!(first.answers, second.answers, "no word was recorded since");
+    assert_ne!(first, second, "the read tells post two from post one");
+    assert!(first.unanswered && !first.unreported, "{first:?}");
+    assert!(second.unanswered && second.unreported, "{second:?}");
+    let (one, two) = (first.last_started_at, second.last_started_at);
+    assert!(one.is_some() && two > one);
+    for answer in &second.answers {
+        assert!(answer.recorded_at > one && answer.recorded_at < two);
+    }
+
+    // Post three, alone, reports: the words are current again. A word that a
+    // refusal heard beside another post does not replace keeps its time.
+    let current = |record: &PostRecord| {
+        let since = record.last_started_at;
+        !record.unreported && record.answers.iter().all(|a| a.recorded_at >= since)
+    };
+    let take = |place| [Says::Takes, Says::Refuses][usize::from(place > 0)];
+    host_posts(&p, ladder, &take, Road::Now).await;
+    let third = p.read().await;
+    assert!(current(&third), "{third:?}");
+    let beside = p.store.host_post(&beef, &txids).await.unwrap();
+    host_posts(&p, ladder, &|_| Says::Refuses, Road::Now).await;
+    drop(beside);
+    let fourth = p.read().await;
+    assert!(fourth.unreported && !current(&fourth));
+    let of = |record: &PostRecord, name: &str| {
+        let mut answers = record.answers.iter();
+        answers.find(|a| a.broadcaster == name).cloned().unwrap()
+    };
+    assert_eq!(of(&fourth, "ArcadeV2"), of(&third, "ArcadeV2"));
+    assert!(of(&fourth, "Bitails").recorded_at > of(&third, "Bitails").recorded_at);
 }
 
 /// A remote store refuses it by a type of error, and nothing is sent.

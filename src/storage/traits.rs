@@ -548,6 +548,19 @@ pub struct PostRecord {
     /// own posts alone.
     #[serde(default)]
     pub in_flight: bool,
+    /// A post of it, or one that carried it, was written as leaving and no
+    /// post of it that was out alone has reported since: `answers` may be
+    /// older than that post, and say nothing of it. `false` beside
+    /// `unanswered`: the words are those of the last post, one of them silent
+    /// (or none named a broadcaster).
+    #[serde(default)]
+    pub unreported: bool,
+    /// When the last post of it, or that carried it, was written as leaving;
+    /// a word whose `recorded_at` is before it is of an earlier post. `None`
+    /// where none is on record, or an earlier version wrote it. For a reader:
+    /// no rule of the store reads a time.
+    #[serde(default)]
+    pub last_started_at: Option<DateTime<Utc>>,
     /// Each broadcaster on record, once, by its name, with the word kept of
     /// it: one that does not keep nothing stands until the broadcaster
     /// refuses a post of the transaction that is out alone.
@@ -572,6 +585,12 @@ pub struct PostAnswer {
     /// contending. A take, "already known", an answer that is no word about
     /// the transaction and silence are not.
     pub keeps_nothing: bool,
+    /// When this word was recorded, by the clock of the process that recorded
+    /// it: a word that stands against a later refusal keeps its own time.
+    /// `None` where an earlier version wrote it. For a reader, as
+    /// [`PostRecord::last_started_at`].
+    #[serde(default)]
+    pub recorded_at: Option<DateTime<Utc>>,
 }
 
 impl PostRecord {
