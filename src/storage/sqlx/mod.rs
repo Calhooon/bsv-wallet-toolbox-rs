@@ -57,6 +57,7 @@ mod contested_change;
 mod create_action;
 mod ended_line;
 mod handed_pass;
+mod held;
 #[cfg(test)]
 mod held_receipt_scope_tests;
 mod held_receipts;

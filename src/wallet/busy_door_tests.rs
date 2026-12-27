@@ -1078,6 +1078,17 @@ async fn broadcast_chain(
     (a_txid, d_txid, coin_a, change_d)
 }
 
+/// `txid` waits to be sent: no broadcaster took it.
+async fn nobody_took(wallet: &Wallet<StorageSqlx, MockWalletServices>, txid: &str) {
+    for statement in [
+        "UPDATE transactions SET status = 'sending' WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?",
+    ] {
+        let set = sqlx::query(statement).bind(txid);
+        set.execute(wallet.storage().writer()).await.unwrap();
+    }
+}
+
 /// `(transaction status, req status)` of `txid`.
 async fn tx_and_req(
     wallet: &Wallet<StorageSqlx, MockWalletServices>,
@@ -1121,16 +1132,8 @@ async fn a_fault_at_a_descendants_end_is_the_aborts_and_the_abort_repeated_ends_
     let (_dir, wallet) = wallet().await;
     let (a_txid, d_txid, coin_a, change_d) = broadcast_chain(&wallet, "abort-retire").await;
     // #165: this recovery path starts with a built root that no instance accepted.
-    sqlx::query("UPDATE transactions SET status = 'sending' WHERE txid = ?")
-        .bind(&a_txid)
-        .execute(wallet.storage().writer())
-        .await
-        .unwrap();
-    sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?")
-        .bind(&a_txid)
-        .execute(wallet.storage().writer())
-        .await
-        .unwrap();
+    nobody_took(&wallet, &a_txid).await;
+    nobody_took(&wallet, &d_txid).await;
     let abort = || {
         wallet.abort_action(
             AbortActionArgs {
@@ -1159,7 +1162,7 @@ async fn a_fault_at_a_descendants_end_is_the_aborts_and_the_abort_repeated_ends_
     assert!(!spendable(coin_a).await, "the root holds its input");
     assert_eq!(
         tx_and_req(&wallet, &d_txid).await,
-        ("unproven".to_string(), "unmined".to_string()),
+        ("sending".to_string(), "unsent".to_string()),
     );
     assert!(spendable(change_d).await);
     uncut(&wallet).await;
@@ -1742,6 +1745,7 @@ async fn review_status_with_a_completed_descendant_is_quiet_every_pass() {
 async fn a_fault_in_a_retirement_leaves_the_descendant_whole_for_the_next_pass() {
     let (_dir, wallet) = wallet().await;
     let (a_txid, d_txid, _, change_d) = broadcast_chain(&wallet, "g4").await;
+    nobody_took(&wallet, &d_txid).await;
     fail_root(&wallet, &a_txid, "invalid").await;
 
     cut(&wallet, &d_txid).await;
@@ -1749,7 +1753,7 @@ async fn a_fault_in_a_retirement_leaves_the_descendant_whole_for_the_next_pass()
     assert!(faulted.is_err(), "{faulted:?}");
     assert_eq!(
         tx_and_req(&wallet, &d_txid).await,
-        ("unproven".to_string(), "unmined".to_string()),
+        ("sending".to_string(), "unsent".to_string()),
         "neither its row nor its request is written"
     );
     uncut(&wallet).await;
