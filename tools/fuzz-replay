@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Runs every saved input of every fuzz target once, under the address
+# sanitizer (cargo-fuzz's default), and fails on the first input that crashes,
+# leaks or passes its time limit. It makes no new input (-runs=0) and leaves the
+# corpus as committed.
+#
+#   tools/fuzz-replay                 every target of fuzz/Cargo.toml
+#   tools/fuzz-replay arc bitails     the targets named
+#
+# FUZZ_TOOLCHAIN names the nightly toolchain (default: nightly). cargo-fuzz and
+# that toolchain are the caller's to have installed (docs/FUZZ.md).
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root/fuzz"
+toolchain=${FUZZ_TOOLCHAIN:-nightly}
+
+if [ "$#" -gt 0 ]; then
+  targets="$*"
+else
+  targets=$(cargo "+$toolchain" fuzz list)
+fi
+[ -n "$targets" ] || { echo "fuzz-replay: no fuzz target found" >&2; exit 1; }
+
+total=0
+count_of_targets=0
+for target in $targets; do
+  corpus="corpus/$target"
+  count=$(find "$corpus" -type f 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$count" -eq 0 ]; then
+    echo "fuzz-replay: $target has no saved input under fuzz/$corpus" >&2
+    exit 1
+  fi
+  echo "== $target: $count inputs"
+  cargo "+$toolchain" fuzz run "$target" "$corpus" -- -runs=0 -timeout=10
+  total=$((total + count))
+  count_of_targets=$((count_of_targets + 1))
+done
+
+# A replay reads the corpus and writes nothing to it.
+if [ -n "$(git -C "$root" status --porcelain -- fuzz/corpus)" ]; then
+  echo "fuzz-replay: the corpus changed under the replay:" >&2
+  git -C "$root" status --porcelain -- fuzz/corpus | head -20 >&2
+  exit 1
+fi
+
+echo "fuzz-replay: $total inputs of $count_of_targets targets, none failed"

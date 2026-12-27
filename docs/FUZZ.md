@@ -104,6 +104,23 @@ runs, minimized with `cargo fuzz cmin`. To keep a later run's growth, run
 `cargo +nightly fuzz cmin <target>`, run `python3 fuzz/seed_corpus.py` to put
 the named seeds back, drop the hash-named copies of a seed, and commit.
 
+## The replay
+
+`tools/fuzz-replay` runs every saved input of every target once, under the
+address sanitizer, and fails on the first that crashes, leaks or passes its
+time limit; it makes no new input and leaves the corpus as committed. The
+`checks` job runs it on a release's tag, before anything is published, and on a
+pull request that changes `fuzz/`, the script or the workflow (#1034). A target
+with no saved input fails it.
+
+```bash
+tools/fuzz-replay                 # every target
+tools/fuzz-replay arc bitails     # the targets named
+```
+
+A red replay names the input. Reproduce it with
+`cargo +nightly fuzz run <target> fuzz/corpus/<target>/<file>`.
+
 ## Running one locally
 
 Fuzzing needs the nightly toolchain and cargo-fuzz. Keep the build out of the
