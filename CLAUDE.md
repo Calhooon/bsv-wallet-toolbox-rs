@@ -9,13 +9,9 @@ Two programs of ours build on it: the wallet CLI, whose daemon is how our hosts 
 ## Commands
 
 ```bash
-cargo build                                                        # the default feature, sqlite
-cargo test --lib --features sqlite,remote                          # unit tests
-cargo test --test '*' --features sqlite,remote,bench-support       # integration tests
-cargo test --lib --tests --no-default-features --features remote   # remote only, no SQL store
-cargo fmt --all -- --check
-cargo clippy --all-targets --features sqlite,remote -- -D warnings
-cargo clippy --all-targets --no-default-features --features remote -- -D warnings
+cargo build              # the default feature, sqlite
+tools/gate all           # every check a pull request's jobs run, by the same commands
+tools/gate list          # its parts; tools/gate <part> runs one (fmt, clippy, unit, integration, remote, ...)
 ```
 
 The run before a hand-over, with the prefix that keeps tests off the network: `docs/lanes/README.md`.

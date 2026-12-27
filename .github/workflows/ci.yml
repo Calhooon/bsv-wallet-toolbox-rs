@@ -114,7 +114,7 @@ jobs:
       # the cache key hashes the lock this build uses, not the manifest alone.
       - name: Resolve the dependency lock
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: test -f Cargo.lock || cargo generate-lockfile
+        run: tools/gate lock
 
       # The dependencies' build, keyed by the action on the lock, the rustc
       # release and host, and the CARGO* and RUST* environment (RUSTFLAGS and
@@ -140,14 +140,14 @@ jobs:
       # builds and compiles nothing.
       - name: Build unit tests (sqlite)
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: cargo test --no-run --lib --features sqlite,remote
+        run: tools/gate build-unit
 
       # Every target under tests/, not services_tests alone: the witnesses of
       # the 0.4.x fixes live in the other files.
       # `bench-support` also runs the four network-isolation witnesses of #182.
       - name: Build integration tests
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: cargo test --no-run --test '*' --features sqlite,remote,bench-support
+        run: tools/gate build-integration
 
       # An empty filter is every test of the run; a run the change does not
       # reach is skipped, and the job still reports. A filtered run may match
@@ -157,7 +157,7 @@ jobs:
         if: ${{ steps.affected.outputs.unit_run == 'true' && steps.scope.outputs.docs_only != 'true' }}
         run: |
           filter=(); [ -z "$FILTER" ] || filter=(-E "$FILTER" --no-tests=warn)
-          cargo nextest run --lib --features sqlite,remote --no-fail-fast "${filter[@]}"
+          tools/gate unit "${filter[@]}"
         env:
           FILTER: ${{ steps.affected.outputs.unit_filter }}
           # Two replays for a ladder scene a runner stall failed (#513); one locally.
@@ -167,7 +167,7 @@ jobs:
         if: ${{ steps.affected.outputs.tests_run == 'true' && steps.scope.outputs.docs_only != 'true' }}
         run: |
           filter=(); [ -z "$FILTER" ] || filter=(-E "$FILTER" --no-tests=warn)
-          cargo nextest run --test '*' --features sqlite,remote,bench-support --no-fail-fast "${filter[@]}"
+          tools/gate integration "${filter[@]}"
         env:
           FILTER: ${{ steps.affected.outputs.tests_filter }}
 
@@ -176,7 +176,7 @@ jobs:
       # test: nextest does not run them.
       - name: Run doc tests
         if: ${{ steps.affected.outputs.doc_run == 'true' && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo test --doc --features sqlite,remote,bench-support
+        run: tools/gate doctest
 
   # The unit tests and every suite under tests/ with `remote` alone: a test
   # needing a SQL store carries its feature gate (#429). The run takes well
@@ -216,7 +216,7 @@ jobs:
       # the cache key hashes the lock this build uses, not the manifest alone.
       - name: Resolve the dependency lock
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: test -f Cargo.lock || cargo generate-lockfile
+        run: tools/gate lock
 
       # As the Test Suite's cache, keyed for the remote-only feature set.
       - name: Cache the dependency build
@@ -234,13 +234,13 @@ jobs:
 
       - name: Build unit and integration tests (remote only)
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: cargo test --no-run --lib --tests --no-default-features --features remote
+        run: tools/gate build-remote
 
       - name: Run unit and integration tests (remote only)
         if: ${{ steps.affected.outputs.remote_run == 'true' && steps.scope.outputs.docs_only != 'true' }}
         run: |
           filter=(); [ -z "$FILTER" ] || filter=(-E "$FILTER" --no-tests=warn)
-          cargo nextest run --lib --tests --no-default-features --features remote --no-fail-fast "${filter[@]}"
+          tools/gate remote "${filter[@]}"
         env:
           FILTER: ${{ steps.affected.outputs.remote_filter }}
           # Two replays for a ladder scene a runner stall failed (#513); one locally.
@@ -276,7 +276,7 @@ jobs:
       # the cache key hashes the lock this build uses, not the manifest alone.
       - name: Resolve the dependency lock
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: test -f Cargo.lock || cargo generate-lockfile
+        run: tools/gate lock
 
       # As the Test Suite's cache, keyed for this job's check builds.
       - name: Cache the dependency build
@@ -288,29 +288,29 @@ jobs:
 
       - name: Rustfmt
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo fmt --all -- --check
+        run: tools/gate fmt
 
       # Clippy covers SQL storage with remote, plus remote without default features,
       # each on every target; a target that needs `sqlite` declares it in
       # `required-features`, so the remote-only build skips it (#660).
       - name: Clippy
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo clippy --all-targets --features sqlite,remote -- -D warnings
+        run: tools/gate clippy
 
       - name: Clippy (remote only)
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo clippy --all-targets --no-default-features --features remote -- -D warnings
+        run: tools/gate clippy-remote
 
       # The slice two consumers build (#1048), and every feature at once: the
       # tests gated on `bench-support` and the builds behind `mysql` and the
       # two off-by-default features are linted by this run alone.
       - name: Clippy (sqlite only)
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo clippy --all-targets --no-default-features --features sqlite -- -D warnings
+        run: tools/gate clippy-sqlite
 
       - name: Clippy (every feature)
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: tools/gate clippy-all
 
       # The committed dependency rules (deny.toml, #1034): a crate the rules ban,
       # a licence they do not allow, a source that is not the registry. The
@@ -324,7 +324,7 @@ jobs:
 
       - name: Dependency rules, the bans, the licences and the sources
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo deny --locked check bans licenses sources
+        run: tools/gate deny
 
       # The documentation builds with no warning (#1034): a link that does not
       # resolve, or one from a public page to a private item, is found here and
@@ -332,9 +332,7 @@ jobs:
       # dependencies.
       - name: Documentation, no warning
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        env:
-          RUSTDOCFLAGS: -Dwarnings
-        run: cargo doc --no-deps --features sqlite,remote
+        run: tools/gate doc
 
   # The cross-SDK vectors, the golden fixtures and the mysql-alone build. The
   # vectors and the fixtures build the same `sqlite` test set, so they compile
@@ -373,13 +371,13 @@ jobs:
           if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
             git fetch --quiet --no-tags --unshallow origin "$GITHUB_SHA"
           fi
-          "$RUNNER_TEMP/gitleaks/gitleaks" git --redact --no-banner --exit-code 1 -v --log-opts="HEAD" .
+          GITLEAKS="$RUNNER_TEMP/gitleaks/gitleaks" tools/gate secrets
 
       # The changelog between releases (#1044): an entry is a file of its own
       # under changelog.d/, in form, and CHANGELOG.md's [Unreleased] holds none.
       # Before the docs-only exit: an entry is a document.
       - name: changelog, the folder's form
-        run: python3 -B tools/changelog check
+        run: tools/gate changelog
 
       # As the Test Suite's step: the docs-only short-circuit (#632).
       - name: Docs only
@@ -400,10 +398,7 @@ jobs:
       # hashes the lock this build uses, and before the fixtures' locked replay.
       - name: Prepare dependency lock
         if: ${{ steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          if ! test -f Cargo.lock; then
-            cargo generate-lockfile
-          fi
+        run: tools/gate lock
 
       # As the Test Suite's cache, keyed for this job's `sqlite` builds.
       - name: Cache the dependency build
@@ -423,28 +418,25 @@ jobs:
       # Test Suite.
       - name: vectors, the Arcade status vector, the broadcast-body rows and the cross-SDK vectors
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo test --features sqlite --test arcade_status_vector_tests --test arc_broadcast_body_tests --test test_vectors --verbose
+        run: tools/gate vectors
 
       - name: fixtures, replay the golden fixtures
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo test --test fixtures --locked
+        run: tools/gate fixtures
 
       # The mysql feature alone (#684): it implies sqlite, since StorageSqlx is
       # SQLite-typed; this check fails if the table drops that. The cached
       # dependencies leave the crate's own check and sqlx's MySQL driver.
       - name: mysql alone, the feature builds
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: cargo check --no-default-features --features mysql
+        run: tools/gate mysql
 
       # The release's own decisions (the tag's line, the CHANGELOG's section, the
       # registry's answer) run only on a tag; their cases run here, so a change
       # that breaks one is seen on its pull request and not at a release.
       - name: release scripts, their own cases
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
-        run: |
-          bash tools/release-tag-check-test.sh
-          bash tools/release-guards-test.sh
-          python3 -B tools/changelog-test
+        run: tools/gate release-scripts
 
       # A release's pull request is the one that changes the manifest's version
       # (#1057). On it the package is built as the registry would take it, and
@@ -558,7 +550,7 @@ jobs:
       # the cache key hashes the lock this build uses, not the manifest alone.
       - name: Resolve the dependency lock
         if: ${{ github.event_name == 'push' }}
-        run: test -f Cargo.lock || cargo generate-lockfile
+        run: tools/gate lock
 
       # As the Test Suite's cache, keyed for this job's rustdoc JSON builds of
       # the tree and its baseline (#617, off actions/cache).
