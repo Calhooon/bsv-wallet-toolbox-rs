@@ -3327,6 +3327,14 @@ async fn fetch_and_store_merkle_path(storage: Option<&StorageSqlx>, txid: &str) 
     };
     let now = Utc::now();
 
+    // A row that read `failed` gets back what its failure took, as in
+    // ingest_merkle_proof; if that fails nothing of this write is kept.
+    if let Err(e) = super::failed_row_recovery::make_proven_rows_whole_on(&mut wtx, txid, now).await
+    {
+        tracing::debug!(txid = %txid, error = %e, "could not make the proven tx's failed row whole");
+        return None;
+    }
+
     // A proven transaction is completed by definition. Same two updates
     // ingest_merkle_proof makes, so a later monitor pass finds nothing to do.
     let _ = sqlx::query(
