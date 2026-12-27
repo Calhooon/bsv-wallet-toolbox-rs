@@ -348,3 +348,53 @@ async fn an_ancestry_nobody_answers_ends_no_deferred_payment() {
     }
     assert_eq!((refused, short, kept), (20, 30, 30));
 }
+
+/// The refusals, or how long the texts of each answer are.
+fn differ(far: &Made, own: &Made) -> String {
+    let of = |made: &Made| {
+        let answers = made.answers.iter().map(|answer| match answer.as_str() {
+            Some(refusal) => refusal.to_string(),
+            None => answer.to_string().len().to_string(),
+        });
+        answers.collect::<Vec<_>>().join(", ")
+    };
+    format!("{} and {}", of(far), of(own))
+}
+
+/// Over a server the caller is answered what this crate's own store answers,
+/// field for field and byte for byte, at every door and under every option.
+async fn every_answer_is_the_own_stores(named: Named) {
+    for ask in asks(named) {
+        // The own store's deferred door posts nothing under the option.
+        let deferred = !ask.now || named == Named::Later;
+        if ask.txid_only && deferred && !ask.no_send {
+            continue;
+        }
+        let own = made(Over::Own, ask).await;
+        for over in SERVERS {
+            let far = made(over, ask).await;
+            let same = far.answers == own.answers;
+            assert!(same, "{over:?} {ask:?}: {}", differ(&far, &own));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_payment_is_answered_as_over_the_own_store() {
+    every_answer_is_the_own_stores(Named::Nothing).await;
+}
+
+#[tokio::test]
+async fn a_named_coin_is_answered_as_over_the_own_store() {
+    every_answer_is_the_own_stores(Named::Stored).await;
+}
+
+#[tokio::test]
+async fn a_named_coin_with_its_bytes_is_answered_as_over_the_own_store() {
+    every_answer_is_the_own_stores(Named::WithBytes).await;
+}
+
+#[tokio::test]
+async fn a_named_coin_unlocked_later_is_answered_as_over_the_own_store() {
+    every_answer_is_the_own_stores(Named::Later).await;
+}

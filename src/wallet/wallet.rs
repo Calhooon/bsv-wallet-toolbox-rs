@@ -389,7 +389,11 @@ impl LeftOut {
         if self.all {
             return Ok(bsv_rs::transaction::Beef::new());
         }
-        self.trim_known(&mut beef);
+        if self.trim_known(&mut beef) {
+            // Written and read back, an entry by txid alone names no merkle
+            // path, so the answer carries none for it.
+            beef = bsv_rs::transaction::Beef::from_binary(&beef.to_binary()?)?;
+        }
         Ok(beef)
     }
 
