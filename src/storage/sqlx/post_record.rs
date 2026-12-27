@@ -789,16 +789,13 @@ impl super::StorageSqlx {
         if let Some(fault) = fault {
             return Err(fault);
         }
-        let solo = named.iter();
-        let solo: Vec<_> = solo
-            .filter(|txid| self.posts_in_flight.alone(own, txid))
-            .collect();
-        if solo.is_empty() {
-            return Ok(());
-        }
+        // Alone is asked inside this write, as at every report: a post whose
+        // start commits ahead of it took its guard ahead of that.
         let mut tx = self.write_tx().await?;
-        for txid in solo {
-            self.answered_as_on(&mut tx, true, txid, words).await?;
+        for txid in named {
+            if self.posts_in_flight.alone(own, txid) {
+                self.answered_as_on(&mut tx, true, txid, words).await?;
+            }
         }
         super::storage_sqlx::commit(tx).await
     }
