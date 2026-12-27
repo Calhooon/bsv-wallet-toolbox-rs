@@ -24,6 +24,16 @@
 /// (already known, 257), whatever is left of the reason.
 const HAS_IT_CODE: &str = "257";
 
+/// The texts with which the node, or a service that relays its reason with no
+/// code ahead of it, says that it has the transaction already.
+const HAS_IT: [&str; 5] = [
+    "Transaction already in the mempool",
+    "Transaction already in block chain",
+    "txn-already-known",
+    "txn-already-in-mempool",
+    "already-in-mempool",
+];
+
 /// The reject codes with which the node's validation refuses a transaction
 /// and keeps nothing of it: invalid (16), non-standard (64), dust (65), a fee
 /// too low (66), a conflict with a transaction in its pool (258). A code that
@@ -46,7 +56,19 @@ fn reject_code(text: &str) -> Option<&str> {
     (is_code && !reason.trim().is_empty()).then_some(code)
 }
 
-/// Does the node's `text` say that it has the transaction already?
+/// Is `text` the node saying that it has the transaction already, as it
+/// writes it: one of [`HAS_IT`] whole, or [`HAS_IT_CODE`] with its reason?
+/// By this alone a refused broadcast is a TAKE. The strict reading is the
+/// safe one there: a text that only contains the words moves no payment.
+pub(super) fn takes(text: &str) -> bool {
+    let text = text.trim();
+    HAS_IT.iter().any(|known| text.eq_ignore_ascii_case(known))
+        || reject_code(text) == Some(HAS_IT_CODE)
+}
+
+/// Does the node's `text` say, anywhere in it, that it has the transaction
+/// already? By this the broadcaster HOLDS it. The loose reading is the safe
+/// one there: it keeps a payment held.
 pub(super) fn has_it(text: &str) -> bool {
     [
         "already in the mempool",
@@ -73,6 +95,29 @@ pub(super) fn refuses(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words whole, or the code with a reason, are a take; a longer text
+    /// that contains them only says that the node may hold it.
+    #[test]
+    fn a_take_is_the_nodes_own_text_whole() {
+        for (text, take) in [
+            ("Transaction already in the mempool", true),
+            ("transaction already in block chain", true),
+            ("257: txn-already-known", true),
+            ("257: txn-already-in-mempool\n", true),
+            ("txn-already-known", true),
+            ("already-in-mempool", true),
+            ("257: txn-alre", true),
+            ("not txn-already-known at all", false),
+            ("error: 257: txn-already-known was not found", false),
+            ("Transaction already in the mempool: timed out", false),
+        ] {
+            assert_eq!((takes(text), has_it(text)), (take, true), "{text:?}");
+        }
+        for text in ["Missing inputs", "257: ", "257", "16: bad-txns", ""] {
+            assert_eq!((takes(text), has_it(text)), (false, false), "{text:?}");
+        }
+    }
 
     #[test]
     fn the_nodes_words() {

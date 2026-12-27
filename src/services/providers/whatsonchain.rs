@@ -80,8 +80,13 @@ impl WhatsOnChainConfig {
 /// already holds: `already-in-mempool` for "already in the mempool" (the
 /// reference's `postRawTxSuccessAlreadyInMempool` body), `already-known`
 /// for "already in block chain". `None` for every other body, the node's
-/// `txn-already-known` reject reason included.
+/// `txn-already-known` reject reason included, and for a longer text that
+/// only contains the node's ([`node_word::takes`]).
 fn already_known_word(body: &str) -> Option<&'static str> {
+    let text = refused_text(body);
+    if !node_word::takes(text.strip_prefix(NODE_ANSWERED).unwrap_or(&text)) {
+        return None;
+    }
     ALREADY_KNOWN_BODIES
         .iter()
         .find(|(text, _)| body.contains(text))
@@ -112,17 +117,16 @@ fn refused_text(body: &str) -> std::borrow::Cow<'_, str> {
 /// Whether `WhatsOnChain`'s node holds a transaction it did not take, by the
 /// answer's `status` and `body`. The node's word is what follows
 /// [`NODE_ANSWERED`] in the body's text ([`refused_text`]), read by
-/// [`node_word`]; a body without it, one whose word is not about the
+/// [`node_word`]; a body without it that does not say the node has the
+/// transaction, one whose word is not about the
 /// transaction, and a refusal under a 5xx of `WhatsOnChain`'s own are faults
 /// of the call.
 fn relayed_holding(status: StatusCode, body: &str) -> Holding {
     let text = refused_text(body);
-    let Some(word) = text.strip_prefix(NODE_ANSWERED) else {
-        return Holding::NotKnown;
-    };
-    if node_word::has_it(word) {
+    let word = text.strip_prefix(NODE_ANSWERED);
+    if node_word::has_it(word.unwrap_or(&text)) {
         Holding::Holds
-    } else if node_word::refuses(word) && !status.is_server_error() {
+    } else if word.is_some_and(node_word::refuses) && !status.is_server_error() {
         Holding::DoesNotHold
     } else {
         Holding::NotKnown

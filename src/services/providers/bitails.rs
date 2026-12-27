@@ -406,9 +406,10 @@ impl Bitails {
             let holding = error.holding();
 
             match code.as_str() {
-                // The node has it already: `-27`, or its own word for that
-                // under a code it refuses with (`-26`, `257: txn-already-known`).
-                _ if holding == Holding::Holds => {
+                // The node has it already: `-27`, or its own word for that,
+                // whole, under a code it refuses with (`-26`,
+                // `257: txn-already-known`).
+                _ if error.takes() => {
                     return Ok(PostTxResultForTxid {
                         txid,
                         status: "success".to_string(),
@@ -1033,6 +1034,18 @@ struct BitailsBroadcastError {
 }
 
 impl BitailsBroadcastError {
+    /// Whether the node says, as it writes it, that it has the transaction
+    /// already ([`node_word::takes`]).
+    fn takes(&self) -> bool {
+        match self.code.as_str() {
+            error_codes::ALREADY_IN_MEMPOOL => true,
+            error_codes::DOUBLE_SPEND_OR_MISSING_INPUTS | error_codes::REJECTED => {
+                node_word::takes(&self.message)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether Bitails' node holds the transaction it answered this for.
     /// The node's word is an error with one of the codes the node's
     /// `sendrawtransaction` gives a transaction, AND a text that is the

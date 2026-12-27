@@ -157,6 +157,50 @@ async fn bitails_already_in_mempool_is_a_take() {
     assert!(!bitails.broadcast(&raw).await.unwrap().is_success());
 }
 
+/// A text that only CONTAINS the node's words for "already known" is not the
+/// node saying so: no take, by either explorer. Whether the broadcaster holds
+/// the transaction is read the looser way: it still does.
+#[tokio::test]
+async fn a_longer_text_with_the_nodes_words_is_no_take_and_still_holds() {
+    let (_, _, raw) = one();
+    let mut wrong = Vec::new();
+    for text in [
+        "not Transaction already in the mempool at all, a proxy says",
+        "Transaction already in the mempool: check timed out",
+        "Transaction already in block chain, or so a proxy says",
+        "lookup of already-in-mempool failed",
+        "error: 257: txn-already-in-mempool was not found",
+    ] {
+        for (code, whatsonchain) in [("400", true), ("500", true), ("-25", false), ("-26", false)] {
+            let mut server = super::mock_server().await;
+            let entry = if whatsonchain {
+                let answer = server
+                    .mock("POST", "/tx/raw")
+                    .with_status(code.parse().unwrap())
+                    .with_body(format!("\"unexpected response code 500: {text}\"\n"));
+                let _answer = answer.create_async().await;
+                let woc = WhatsOnChain::with_base_url(Chain::Main, &server.url());
+                woc.post_raw_tx(&hex::encode(&raw)).await.unwrap()
+            } else {
+                let answer = server
+                    .mock("POST", "/tx/broadcast/multi")
+                    .with_status(201)
+                    .with_body(format!(
+                        r#"[{{"error":{{"code":{code},"message":"{text}"}}}}]"#
+                    ));
+                let _answer = answer.create_async().await;
+                let bitails = Bitails::with_base_url(Chain::Main, &format!("{}/", server.url()));
+                bitails.broadcast(&raw).await.unwrap()
+            };
+            if entry.is_success() || entry.holding != Holding::Holds {
+                let (status, holding) = (&entry.status, entry.holding);
+                wrong.push(format!("{code} {text:?}: {status}, {holding:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Classic ARC answers a repeat with 200 and the transaction's current
 /// word: a held one (`SEEN_ON_NETWORK`, `MINED`) is a take; a
 /// double-spend word stays a refusal.
