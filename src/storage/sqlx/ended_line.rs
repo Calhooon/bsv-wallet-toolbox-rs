@@ -408,9 +408,10 @@ impl StorageSqlx {
     }
 
     /// Gives back each coin of `unspent` that `id` still holds, `failed` in
-    /// this write too, but one a checked proof shows spent (`held::lost_on`),
-    /// marked so here where that proof came since the end, or one another standing transaction spends; none where a proof that came since the end
-    /// shows `id` itself in the chain. Those given back.
+    /// this write too, but one a checked proof shows spent (`held::lost_on`;
+    /// marked so here, where that proof came since the end) or another
+    /// standing transaction spends; none where a proof that came since the
+    /// end shows `id` itself in the chain. Those given back.
     async fn give_back(&self, id: i64, unspent: &[(i64, i64)]) -> Result<HashSet<i64>> {
         let mut write = self.write_tx().await?;
         if !shown_mined_on(&mut write, &[id]).await?.is_empty() {

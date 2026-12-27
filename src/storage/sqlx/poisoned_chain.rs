@@ -356,8 +356,9 @@ impl StorageSqlx {
     /// the current transaction is in this wallet, not proven, older than
     /// `absence_minutes`, and unknown to the status service, the poison
     /// starts above. The climb stops at the first parent the chain knows
-    /// (recorded as chain evidence where the word can be applied), at a parent younger than the threshold
-    /// (not yet indexed is not absent; the verdict was about the child),
+    /// (recorded as chain evidence where the word can be applied), at a
+    /// parent younger than the threshold (not yet indexed is not absent; the
+    /// verdict was about the child),
     /// when the status service cannot answer (never climb on silence), or
     /// after `CLIMB_LIMIT` steps. Returns `(root, climbed)`: the root and
     /// the transactions passed on the way up (`txid` first; empty when
@@ -382,7 +383,7 @@ impl StorageSqlx {
                         } else {
                             BROADCAST_STATUS_SEEN
                         };
-                        if self.would_take(parent).await? {
+                        if self.would_take(parent).await {
                             let chain = BROADCAST_PROVIDER_CHAIN;
                             self.record_broadcast_status_quiet(parent, chain, status)
                                 .await;
@@ -440,14 +441,22 @@ impl StorageSqlx {
     }
 
     /// Whether a source's word of `txid` would be applied: the write that
-    /// applies a take, undone. Only then is the word recorded.
-    async fn would_take(&self, txid: &str) -> Result<bool> {
-        let check = self.competitor_check(txid, None).await?;
-        let word = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
-        let mut write = self.write_tx().await?;
-        let taken = apply_take_on(&mut write, &check, &word, TakeRows::Held, Utc::now()).await?;
-        write.rollback().await?;
-        Ok(taken.applied())
+    /// applies a take, undone. Only then is the word recorded. A fault is
+    /// logged and is a no: the word is a note, never the climb's error.
+    async fn would_take(&self, txid: &str) -> bool {
+        let read = async {
+            let check = self.competitor_check(txid, None).await?;
+            let word = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
+            let mut write = self.write_tx().await?;
+            let taken = apply_take_on(&mut write, &check, &word, TakeRows::Held, Utc::now());
+            let taken = taken.await?;
+            write.rollback().await?;
+            Ok(taken.applied())
+        };
+        read.await.unwrap_or_else(|e: crate::Error| {
+            tracing::warn!(txid = %txid, error = %e, "poisoned chain: a source's word of a parent was not recorded");
+            false
+        })
     }
 
     /// [`StorageSqlx::retire_poisoned_chain`] from the topmost absent

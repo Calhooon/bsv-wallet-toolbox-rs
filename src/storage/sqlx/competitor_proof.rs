@@ -53,10 +53,10 @@
 //! lifted and no take is recorded, the note alone (`takeNotCounted`) goes
 //! on the request's history. A status source's word alone is refused so too
 //! where a checked proof at the proof gate has beaten the transaction or
-//! something it is built on (`held::beaten_at_depth_on`). Inside the write the lookup's indexed read is run
-//! again, so a competitor stored after the header read refuses the take
-//! too; a root a reorg has taken away stands no more, and a take heard
-//! after that counts.
+//! something it is built on (`held::beaten_at_depth_on`). Inside the write
+//! the lookup's indexed read is run again, so a competitor stored after the
+//! header read refuses the take too; a root a reorg has taken away stands
+//! no more, and a take heard after that counts.
 
 use super::storage_sqlx::{history_when_taken, record_last_take_on};
 use sqlx::SqliteConnection;
