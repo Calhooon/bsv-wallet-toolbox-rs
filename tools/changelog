@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""The changelog between releases: one small file a change under `changelog.d/`,
+folded into `CHANGELOG.md` by the release's pull request (#1044).
+
+Every change used to add its entry at one place, the head of `[Unreleased]`, so
+two changes that landed near each other met there. A change now adds one file
+and edits no shared one:
+
+    changelog.d/<YYYYMMDDTHHMMSSZ>-<slug>.md
+
+Its first line is the section it belongs to (`### Changed`, `### Fixed`,
+`### Hosts`, ...), then a blank line, then the entry as it reads in that
+section. `changelog.d/README.md` says the same to whoever opens the folder.
+`changelog.d/carried.md`, while it exists, is what `[Unreleased]` held when the
+folder began: it is written last and whole.
+
+    tools/changelog name <slug>            the path of a new fragment, stamped now (UTC)
+    tools/changelog check                  the folder's form; [Unreleased] in CHANGELOG.md is empty
+    tools/changelog check --released       also: no fragment is left (a release cut without the fold)
+    tools/changelog assemble               print the section as it would stand
+    tools/changelog fold <version> <date>  write the section under its heading; empty the folder
+
+`--root DIR` reads another tree (the tests). No command reaches the network.
+Exit 1 is a refusal, each fault on a line; exit 2 a wrong call.
+"""
+
+import datetime
+import pathlib
+import re
+import sys
+
+NAME = re.compile(r"^(\d{8}T\d{6}Z)-([a-z0-9]+(?:-[a-z0-9]+)*)\.md$")
+VERSION = re.compile(r"^\d+\.\d+\.\d+(?:-beta\.\d+(?:\.\d+)?)?$")
+UNRELEASED = "## [Unreleased]"
+# The sections a reader looks for first; any other follows, by its name.
+ORDER = ["Changed, breaking", "Removed, breaking", "Changed", "Added", "Fixed", "Hosts"]
+KEPT = "README.md"
+CARRIED = "carried.md"
+
+
+class Refused(Exception):
+    pass
+
+
+def stamp_ok(stamp):
+    try:
+        datetime.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ")
+        return True
+    except ValueError:
+        return False
+
+
+def fragments(root):
+    """(faults, [(stamp, slug, kind, body)]) for the folder, newest first."""
+    folder = root / "changelog.d"
+    faults, found = [], []
+    if not folder.is_dir():
+        return [f"no folder {folder.name}/"], found
+    for path in sorted(folder.iterdir()):
+        name = path.name
+        if name in (KEPT, CARRIED):
+            continue
+        where = f"changelog.d/{name}"
+        m = NAME.match(name)
+        if not path.is_file() or not m or not stamp_ok(m.group(1)):
+            faults.append(f"{where}: not named <YYYYMMDDTHHMMSSZ>-<slug>.md")
+            continue
+        text = path.read_text(encoding="utf-8")
+        lines = text.split("\n")
+        if not lines[0].startswith("### ") or not lines[0][4:].strip():
+            faults.append(f"{where}: its first line is not a `### ` section heading")
+            continue
+        rest = lines[1:]
+        if any(l.startswith("## ") or l.startswith("### ") or l.startswith("# ") for l in rest):
+            faults.append(f"{where}: a second heading (one entry a file, under one section)")
+            continue
+        if len(rest) < 2 or rest[0] != "" or not "".join(rest).strip():
+            faults.append(f"{where}: no entry under its heading (a blank line, then the text)")
+            continue
+        if not text.endswith("\n") or text.endswith("\n\n"):
+            faults.append(f"{where}: does not end with exactly one newline")
+            continue
+        found.append((m.group(1), m.group(2), lines[0][4:].strip(), "\n".join(rest[1:]).rstrip("\n")))
+    found.sort(key=lambda f: (f[0], f[1]), reverse=True)
+    return faults, found
+
+
+def unreleased(root):
+    """(lines of CHANGELOG.md, index of the heading, index of the next version heading)."""
+    path = root / "CHANGELOG.md"
+    if not path.is_file():
+        raise Refused("no CHANGELOG.md")
+    lines = path.read_text(encoding="utf-8").split("\n")
+    at = [i for i, l in enumerate(lines) if l == UNRELEASED]
+    if len(at) != 1:
+        raise Refused(f"CHANGELOG.md has {len(at)} lines that read `{UNRELEASED}`, not one")
+    after = [i for i in range(at[0] + 1, len(lines)) if lines[i].startswith("## [")]
+    return lines, at[0], (after[0] if after else len(lines))
+
+
+def check(root, released=False):
+    faults, found = fragments(root)
+    try:
+        lines, start, end = unreleased(root)
+        if "".join(lines[start + 1:end]).strip():
+            faults.append("CHANGELOG.md: `[Unreleased]` holds text; an entry is a file under changelog.d/")
+    except Refused as e:
+        faults.append(str(e))
+    if not (root / "changelog.d" / KEPT).is_file():
+        faults.append(f"changelog.d/{KEPT} is missing")
+    if released:
+        for stamp, slug, _, _ in found:
+            faults.append(f"changelog.d/{stamp}-{slug}.md: not folded (run `tools/changelog fold` in the release's pull request)")
+        if (root / "changelog.d" / CARRIED).is_file():
+            faults.append(f"changelog.d/{CARRIED}: not folded")
+    return faults
+
+
+def assembled(root):
+    faults, found = fragments(root)
+    if faults:
+        raise Refused("\n".join(faults))
+    kinds = {}
+    for _, _, kind, body in found:
+        kinds.setdefault(kind, []).append(body)
+    order = [k for k in ORDER if k in kinds] + sorted(k for k in kinds if k not in ORDER)
+    parts = [f"### {k}\n\n" + "\n".join(kinds[k]) for k in order]
+    carried = root / "changelog.d" / CARRIED
+    if carried.is_file():
+        parts.append(carried.read_text(encoding="utf-8").strip("\n"))
+    return "\n\n".join(parts)
+
+
+def fold(root, version, date):
+    if not VERSION.match(version):
+        raise Refused(f"`{version}` is not a version of this crate's form (1.2.3, 1.2.3-beta.4, 1.2.3-beta.4.5)")
+    try:
+        datetime.datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise Refused(f"`{date}` is not a date (YYYY-MM-DD)")
+    faults = check(root)
+    if faults:
+        raise Refused("\n".join(faults))
+    lines, start, end = unreleased(root)
+    if any(l == f"## [{version}]" or l.startswith(f"## [{version}] ") for l in lines):
+        raise Refused(f"CHANGELOG.md already has a section for {version}")
+    text = assembled(root)
+    if not text.strip():
+        raise Refused("nothing to fold: changelog.d/ holds no entry")
+    new = lines[:start] + [UNRELEASED, "", f"## [{version}] - {date}", ""] + text.split("\n") + [""] + lines[end:]
+    (root / "CHANGELOG.md").write_text("\n".join(new), encoding="utf-8")
+    for path in (root / "changelog.d").iterdir():
+        if path.name != KEPT:
+            path.unlink()
+
+
+def main(argv):
+    root = pathlib.Path(__file__).resolve().parent.parent
+    if "--root" in argv:
+        i = argv.index("--root")
+        root = pathlib.Path(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
+    try:
+        if argv[:1] == ["name"] and len(argv) == 2:
+            slug = argv[1]
+            if not re.match(r"^[a-z0-9]+(?:-[a-z0-9]+)*$", slug):
+                raise Refused("a slug is lower-case letters and digits in words joined by `-`")
+            now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            print(f"changelog.d/{now}-{slug}.md")
+        elif argv[:1] == ["check"] and argv[1:] in ([], ["--released"]):
+            faults = check(root, released=bool(argv[1:]))
+            if faults:
+                raise Refused("\n".join(faults))
+            print("changelog=ok")
+        elif argv == ["assemble"]:
+            print(assembled(root))
+        elif argv[:1] == ["fold"] and len(argv) == 3:
+            fold(root, argv[1], argv[2])
+            print(f"folded into ## [{argv[1]}] - {argv[2]}")
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except Refused as e:
+        for line in str(e).split("\n"):
+            print(f"::error::{line}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
