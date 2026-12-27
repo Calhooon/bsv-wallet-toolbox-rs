@@ -795,11 +795,16 @@ async fn the_hosts_retire_releases_nothing_on_an_explorers_unspent_word() {
 /// #42 point 5, the competitor's proof: R's checked proof spends C, and an
 /// explorer still lists C as unspent. C stays locked and is lost to R
 /// (`spent-proven`, terminal: the re-check never asks about it again). At
-/// 0.11.0 the explorer's hint released C.
+/// 0.11.0 the explorer's hint released C. The proof ends everything built on
+/// P, what a broadcaster took included.
 #[tokio::test]
 async fn a_coin_a_proven_competitor_spent_is_lost_whatever_an_explorer_says() {
     let s = storage().await;
     let l = seed(&s, Some("unproven")).await;
+    let (d, d_id, d0) = l.d.clone().unwrap();
+    s.record_broadcast_status(&d, "ArcadeV2", "accepted")
+        .await
+        .unwrap();
     let r = competitor_spending(COINBASE_TXID);
     let r_txid = txid_of(&r);
     set(&s, MockWalletServicesBuilder::default());
@@ -829,6 +834,11 @@ async fn a_coin_a_proven_competitor_spent_is_lost_whatever_an_explorer_says() {
         Some("spent-proven"),
         "C lost to R"
     );
+    // D is built on P, which can never mine: it ends though a broadcaster
+    // took it.
+    assert_eq!(words(&s, &d).await, ("failed".into(), "invalid".into()));
+    assert_eq!(output(&s, d0).await, (false, None), "D's change is dead");
+    assert_eq!(output(&s, l.p0).await, (false, Some(d_id)));
     assert_eq!(
         s.locked_inputs_pending().await.unwrap(),
         0,

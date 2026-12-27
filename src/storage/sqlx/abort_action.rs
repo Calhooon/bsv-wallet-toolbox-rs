@@ -27,10 +27,11 @@
 //! (the caller vouches that the transaction will never mine, so nothing it
 //! spent is spent), invalidates its own outputs, records `rejected` in the
 //! broadcast memory (no provider skips it, the reconciler never resurrects
-//! it), and retires every unproven descendant through the poisoned-chain
-//! path (`retire_poisoned_descendants`): change built on the aborted
-//! transaction is never spent, and a descendant's outside inputs are
-//! released only on chain verification (kept and re-checked otherwise).
+//! it), and retires the unproven descendants no broadcaster took through the
+//! poisoned-chain path (`retire_poisoned_descendants`): a descendant's
+//! outside inputs are released only on chain verification (kept and
+//! re-checked otherwise). A descendant a broadcaster took, and what is built
+//! on it, is left as it is.
 
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BroadcastStatus, BROADCAST_PROVIDER_CHAIN};
@@ -42,6 +43,7 @@ use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
+use super::poisoned_chain::Reach;
 use super::StorageSqlx;
 
 // =============================================================================
@@ -244,8 +246,8 @@ async fn abort_broadcast(
     // rejected root rather than a candidate.
     storage.mark_broadcast_rejected_quiet(txid).await;
 
-    // The descendants: change chained on the aborted transaction, and
-    // whatever was built on that. The chain oracle, when the wallet has
+    // The descendants no broadcaster took: change chained on the aborted
+    // transaction, and whatever was built on that. The chain oracle, when the wallet has
     // one, decides their outside inputs; without one they stay locked and
     // re-checked.
     //
@@ -257,7 +259,13 @@ async fn abort_broadcast(
     // failed root with an `invalid` req and no chain evidence.
     let services = storage.get_services().ok();
     let (restored, kept) = match storage
-        .retire_poisoned_descendants(services.as_deref(), txid, tx.transaction_id, now)
+        .retire_poisoned_descendants(
+            services.as_deref(),
+            txid,
+            tx.transaction_id,
+            Reach::NobodyTook,
+            now,
+        )
         .await
     {
         Ok(counts) => counts,
@@ -273,7 +281,7 @@ async fn abort_broadcast(
         descendants = descendants.len(),
         descendant_inputs_restored = restored,
         descendant_inputs_kept = kept,
-        "abort_action: broadcast transaction aborted on the caller's word (no chain evidence); inputs released, descendants retired"
+        "abort_action: broadcast transaction aborted on the caller's word (no chain evidence); inputs released, the descendants no broadcaster took retired"
     );
 
     Ok(AbortActionResult { aborted: true })
@@ -553,7 +561,8 @@ mod tests {
     use super::*;
     use crate::services::broadcast_memory::{
         BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_MINED,
-        BROADCAST_STATUS_REJECTED, BROADCAST_STATUS_SEEN, PROVIDER_ARCADE_V2, PROVIDER_TAAL_ARC,
+        BROADCAST_STATUS_REJECTED, BROADCAST_STATUS_SEEN, BROADCAST_STATUS_UNKNOWN,
+        PROVIDER_ARCADE_V2, PROVIDER_TAAL_ARC,
     };
     use crate::storage::traits::AuthId;
     use crate::storage::WalletStorageWriter;
@@ -1183,7 +1192,8 @@ mod tests {
 
     /// The 2026-09-03 shape: a completed coin funds the aborted head spend
     /// `A`; `A`'s change funds a descendant `D` together with another
-    /// completed coin; `D` has change of its own.
+    /// completed coin; `D` has change of its own. No broadcaster took `D`:
+    /// its request is `unsent`.
     struct BroadcastChain {
         a: i64,
         a_txid: String,
@@ -1232,7 +1242,7 @@ mod tests {
         let change_a = insert_test_output(storage, user_id, a, 0, false, Some(d)).await;
         let change_d = insert_test_output(storage, user_id, d, 0, true, None).await;
         insert_test_req(storage, &a_txid, "unmined").await;
-        insert_test_req(storage, &d_txid, "unmined").await;
+        insert_test_req(storage, &d_txid, "unsent").await;
         BroadcastChain {
             a,
             a_txid,
@@ -1264,7 +1274,7 @@ mod tests {
             .await
             .unwrap();
         storage
-            .record_broadcast_status(&c.d_txid, PROVIDER_ARCADE_V2, BROADCAST_STATUS_ACCEPTED)
+            .record_broadcast_status(&c.d_txid, PROVIDER_ARCADE_V2, BROADCAST_STATUS_UNKNOWN)
             .await
             .unwrap();
         assert!(chain_evidence_for(&storage, &c.a_txid)

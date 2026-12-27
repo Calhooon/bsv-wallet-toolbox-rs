@@ -1,0 +1,412 @@
+//! What ends with a payment that ended, and what a proof gives back.
+//!
+//! The fixture: `P`, a payment of the wallet's, with two change outputs.
+//! `C` spends one of them and a coin from outside; `X` spends the other and
+//! a coin from outside; `E` spends the change of both. A broadcaster took
+//! `C` (the broadcast memory says so); nobody took `X` or `E`.
+//!
+//! 1. Every road that retires what is built on `P` leaves `C`, its coin, its
+//!    change and `E`, and ends `X`.
+#![cfg(feature = "sqlite")]
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bsv_rs::script::{LockingScript, UnlockingScript};
+use bsv_rs::transaction::{
+    ChainTracker, ChainTrackerError, Transaction, TransactionInput, TransactionOutput,
+};
+use bsv_rs::wallet::AbortActionArgs;
+use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
+use bsv_wallet_toolbox_rs::{
+    AuthId, MonitorStorage, StorageSqlx, WalletStorageProvider, WalletStorageWriter,
+    PROVIDER_ARCADE_V2, PROVIDER_TAAL_ARC,
+};
+
+const LOCK: &str = "76a914dbc0a7c84983c5bf199b7b2d41b3acf0408ee5aa88ac";
+const HEIGHT: u32 = 900;
+
+struct AnyRoot;
+#[async_trait]
+impl ChainTracker for AnyRoot {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, ChainTrackerError> {
+        Ok(true)
+    }
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        Ok(HEIGHT + 100)
+    }
+}
+
+/// A transaction of the store: its row and its txid.
+#[derive(Clone)]
+struct Tx {
+    id: i64,
+    txid: String,
+}
+
+struct World {
+    s: StorageSqlx,
+    auth: AuthId,
+    p: Tx,
+    c: Tx,
+    x: Tx,
+    e: Tx,
+    /// The outside coins of C and X.
+    coin_c: i64,
+    coin_x: i64,
+    change_c: i64,
+    change_x: i64,
+}
+
+fn spending(inputs: &[(&str, u32)], outputs: u32, satoshis: u64) -> (String, Vec<u8>) {
+    let mut t = Transaction::new();
+    for (txid, vout) in inputs {
+        let mut input = TransactionInput::new(txid.to_string(), *vout);
+        input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
+        t.inputs.push(input);
+    }
+    for i in 0..outputs {
+        t.outputs.push(TransactionOutput {
+            satoshis: Some(satoshis + u64::from(i)),
+            locking_script: LockingScript::from_hex(LOCK).unwrap(),
+            change: false,
+        });
+    }
+    (t.id(), t.to_binary())
+}
+
+async fn row(s: &StorageSqlx, user: i64, made: (String, Vec<u8>), status: &str, req: &str) -> Tx {
+    let (txid, raw) = made;
+    let old = chrono::Utc::now() - chrono::Duration::days(2);
+    let id = sqlx::query(
+        "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, lock_time, description, txid, raw_tx, created_at, updated_at) \
+         VALUES (?, ?, ?, 1, 0, 1, 0, 'a payment', ?, ?, ?, ?)",
+    )
+    .bind(user)
+    .bind(status)
+    .bind(&txid[..12])
+    .bind(&txid)
+    .bind(&raw)
+    .bind(old)
+    .bind(old)
+    .execute(s.writer())
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    sqlx::query(
+        "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, created_at, updated_at) \
+         VALUES (?, ?, 0, '{}', 0, '{}', ?, ?, ?)",
+    )
+    .bind(&txid)
+    .bind(req)
+    .bind(&raw)
+    .bind(old)
+    .bind(old)
+    .execute(s.writer())
+    .await
+    .unwrap();
+    Tx { id, txid }
+}
+
+async fn output(
+    s: &StorageSqlx,
+    user: i64,
+    basket: i64,
+    of: &Tx,
+    vout: u32,
+    spent_by: Option<i64>,
+) -> i64 {
+    let old = chrono::Utc::now() - chrono::Duration::days(2);
+    sqlx::query(
+        "INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, locking_script, txid, type, spendable, change, spent_by, provided_by, purpose, output_description, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 5000, ?, ?, 'P2PKH', ?, 1, ?, 'storage', 'change', 'coin', ?, ?)",
+    )
+    .bind(user)
+    .bind(of.id)
+    .bind(basket)
+    .bind(vout)
+    .bind(hex::decode(LOCK).unwrap())
+    .bind(&of.txid)
+    .bind(spent_by.is_none())
+    .bind(spent_by)
+    .bind(old)
+    .bind(old)
+    .execute(s.writer())
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+impl World {
+    async fn made() -> World {
+        let s = StorageSqlx::in_memory().await.unwrap();
+        s.migrate("taken", &("02".to_string() + &"ab".repeat(32)))
+            .await
+            .unwrap();
+        s.make_available().await.unwrap();
+        let identity = "02".to_string() + &"cd".repeat(32);
+        let (user, _) = s.find_or_insert_user(&identity).await.unwrap();
+        let user = user.user_id;
+        let basket = s
+            .find_or_create_default_basket(user)
+            .await
+            .unwrap()
+            .basket_id;
+        let zero = "00".repeat(32);
+        let source = spending(&[(&zero, u32::MAX)], 3, 5000);
+        let source = row(&s, user, source, "completed", "completed").await;
+        let p = spending(&[(&source.txid, 0)], 2, 4000);
+        let p = row(&s, user, p, "unproven", "unmined").await;
+        let c = spending(&[(&p.txid, 0), (&source.txid, 1)], 1, 3000);
+        let c = row(&s, user, c, "unproven", "unmined").await;
+        let x = spending(&[(&p.txid, 1), (&source.txid, 2)], 1, 3100);
+        let x = row(&s, user, x, "sending", "unsent").await;
+        let e = spending(&[(&c.txid, 0), (&x.txid, 0)], 1, 2000);
+        let e = row(&s, user, e, "sending", "unsent").await;
+        output(&s, user, basket, &source, 0, Some(p.id)).await;
+        let coin_c = output(&s, user, basket, &source, 1, Some(c.id)).await;
+        let coin_x = output(&s, user, basket, &source, 2, Some(x.id)).await;
+        output(&s, user, basket, &p, 0, Some(c.id)).await;
+        output(&s, user, basket, &p, 1, Some(x.id)).await;
+        let change_c = output(&s, user, basket, &c, 0, None).await;
+        let change_x = output(&s, user, basket, &x, 0, None).await;
+        output(&s, user, basket, &e, 0, None).await;
+        s.record_broadcast_status(&c.txid, PROVIDER_ARCADE_V2, "accepted")
+            .await
+            .unwrap();
+        s.set_services(Arc::new(MockWalletServices::new()));
+        s.set_chain_tracker(Arc::new(AnyRoot)).await;
+        MonitorStorage::set_max_acceptable_proof_height(&s, HEIGHT)
+            .await
+            .unwrap();
+        World {
+            auth: AuthId::with_user_id(&identity, user),
+            s,
+            p,
+            c,
+            x,
+            e,
+            coin_c,
+            coin_x,
+            change_c,
+            change_x,
+        }
+    }
+
+    /// E spends the change of C and X.
+    async fn with_e(self) -> World {
+        for change in [self.change_c, self.change_x] {
+            self.sql(&format!(
+                "UPDATE outputs SET spendable = 0, spent_by = {} WHERE output_id = {change}",
+                self.e.id
+            ))
+            .await;
+        }
+        self
+    }
+
+    async fn sql(&self, sql: &str) {
+        sqlx::query(sql).execute(self.s.writer()).await.unwrap();
+    }
+
+    /// `transaction/request`.
+    async fn words(&self, t: &Tx) -> String {
+        sqlx::query_scalar(
+            "SELECT t.status || '/' || r.status FROM transactions t \
+             JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.txid = ?",
+        )
+        .bind(&t.txid)
+        .fetch_one(self.s.pool())
+        .await
+        .unwrap()
+    }
+
+    /// `(spendable, spent_by)`.
+    async fn coin(&self, id: i64) -> (bool, Option<i64>) {
+        sqlx::query_as("SELECT spendable, spent_by FROM outputs WHERE output_id = ?")
+            .bind(id)
+            .fetch_one(self.s.pool())
+            .await
+            .unwrap()
+    }
+
+    /// The request's count and stamp, which every write of it moves.
+    async fn marks(&self, t: &Tx) -> (i64, String) {
+        sqlx::query_as("SELECT attempts, updated_at FROM proven_tx_reqs WHERE txid = ?")
+            .bind(&t.txid)
+            .fetch_one(self.s.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn checks_of(&self, output_id: i64) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM locked_input_checks WHERE output_id = ?")
+            .bind(output_id)
+            .fetch_one(self.s.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn review(&self) -> String {
+        MonitorStorage::review_status(&self.s).await.unwrap().log
+    }
+
+    async fn abort(&self, t: &Tx) -> bool {
+        self.s
+            .abort_action(
+                &self.auth,
+                AbortActionArgs {
+                    reference: t.txid.clone(),
+                },
+            )
+            .await
+            .unwrap()
+            .aborted
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Road {
+    Review,
+    Abort,
+    RetireTxid,
+    RetireChain,
+}
+const ROADS: [Road; 4] = [
+    Road::Review,
+    Road::Abort,
+    Road::RetireTxid,
+    Road::RetireChain,
+];
+
+async fn end_p(w: &World, road: Road) {
+    let services = MockWalletServices::new();
+    match road {
+        Road::Review => {
+            assert!(w
+                .s
+                .mark_transaction_rejected(&w.p.txid, false)
+                .await
+                .unwrap());
+            w.review().await;
+        }
+        Road::Abort => assert!(w.abort(&w.p).await),
+        Road::RetireTxid => {
+            w.s.retire_undeliverable_txid(&services, &w.p.txid, "invalid")
+                .await
+                .unwrap();
+        }
+        Road::RetireChain => {
+            let dry =
+                w.s.retire_poisoned_chain(&services, &w.p.txid, "invalid", false)
+                    .await
+                    .unwrap();
+            let report =
+                w.s.retire_poisoned_chain_from(&services, &w.p.txid, "invalid", true, 30)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                dry.retirable_txids(),
+                report.retirable_txids(),
+                "the dry run names what the retire ends"
+            );
+        }
+    }
+    assert_eq!(w.words(&w.p).await, "failed/invalid", "{road:?}");
+}
+
+/// Every road: what a broadcaster took is left, with its coin and its
+/// change; the sibling nobody took ends.
+#[tokio::test]
+async fn a_descendant_a_broadcaster_took_is_left_and_its_sibling_ends() {
+    for road in ROADS {
+        let w = World::made().await;
+        let before = w.marks(&w.c).await;
+        end_p(&w, road).await;
+        assert_eq!(w.words(&w.c).await, "unproven/unmined", "{road:?}");
+        assert_eq!(w.marks(&w.c).await, before, "{road:?}");
+        assert_eq!(w.coin(w.coin_c).await, (false, Some(w.c.id)), "{road:?}");
+        assert_eq!(w.checks_of(w.coin_c).await, 0, "{road:?}");
+        assert_eq!(w.coin(w.change_c).await, (true, None), "{road:?}");
+
+        assert_eq!(w.words(&w.x).await, "failed/invalid", "{road:?}");
+        assert_eq!(w.coin(w.change_x).await, (false, None), "{road:?}");
+        let coin_x = match road {
+            Road::RetireTxid => (false, Some(w.x.id)),
+            _ => (true, None),
+        };
+        assert_eq!(w.coin(w.coin_x).await, coin_x, "{road:?}");
+    }
+}
+
+/// What is built on a taken payment is left, though it is built on one
+/// nobody took as well.
+#[tokio::test]
+async fn what_is_built_on_a_taken_payment_is_left() {
+    for road in ROADS {
+        let w = World::made().await.with_e().await;
+        end_p(&w, road).await;
+        assert_eq!(w.words(&w.c).await, "unproven/unmined", "{road:?}");
+        assert_eq!(w.words(&w.e).await, "sending/unsent", "{road:?}");
+        assert_eq!(w.coin(w.change_c).await, (false, Some(w.e.id)), "{road:?}");
+        assert_eq!(w.words(&w.x).await, "failed/invalid", "{road:?}");
+    }
+}
+
+/// A later review writes nothing of a root whose live descendants are all
+/// left, and does not say it retired any.
+#[tokio::test]
+async fn a_later_review_writes_nothing_of_what_ended() {
+    let w = World::made().await;
+    end_p(&w, Road::Abort).await;
+    let ended = w.marks(&w.x).await;
+    let log = w.review().await;
+    assert!(!log.contains("Retired"), "{log}");
+    assert_eq!(w.marks(&w.x).await, ended);
+    assert_eq!(w.words(&w.c).await, "unproven/unmined");
+}
+
+/// What counts as taken: the memory's word of a take, or the wallet's own
+/// request at `unmined` where the memory holds no refusal of it.
+#[tokio::test]
+async fn a_take_is_the_memorys_word_or_the_own_requests() {
+    for (memory, request, outgoing, left) in [
+        (Some((PROVIDER_TAAL_ARC, "accepted")), "unsent", 1, true),
+        (Some((PROVIDER_TAAL_ARC, "seen")), "sending", 1, true),
+        (Some(("network", "seen")), "unsent", 0, true),
+        (None, "unmined", 1, true),
+        (Some((PROVIDER_ARCADE_V2, "unknown")), "unmined", 1, true),
+        (Some((PROVIDER_ARCADE_V2, "rejected")), "unmined", 1, false),
+        (Some((PROVIDER_ARCADE_V2, "unknown")), "sending", 1, false),
+        (None, "unmined", 0, false),
+        (None, "unsent", 1, false),
+        (None, "sending", 1, false),
+    ] {
+        let case = format!("memory {memory:?}, request {request}, outgoing {outgoing}");
+        let w = World::made().await;
+        w.sql("DELETE FROM broadcast_seen").await;
+        w.sql(&format!(
+            "UPDATE proven_tx_reqs SET status = '{request}' WHERE txid = '{}'",
+            w.c.txid
+        ))
+        .await;
+        w.sql(&format!(
+            "UPDATE transactions SET is_outgoing = {outgoing} WHERE transaction_id = {}",
+            w.c.id
+        ))
+        .await;
+        if let Some((provider, word)) = memory {
+            w.s.record_broadcast_status(&w.c.txid, provider, word)
+                .await
+                .unwrap();
+        }
+        end_p(&w, Road::Review).await;
+        if left {
+            assert_eq!(w.words(&w.c).await, format!("unproven/{request}"), "{case}");
+            assert_eq!(w.coin(w.coin_c).await, (false, Some(w.c.id)), "{case}");
+        } else {
+            assert_eq!(w.words(&w.c).await, "failed/invalid", "{case}");
+            assert_eq!(w.coin(w.coin_c).await, (true, None), "{case}");
+        }
+    }
+}

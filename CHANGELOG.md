@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When a payment ends, a payment built on it that a broadcaster took is left as it is, with its coins, its change and everything built on it, whichever call or pass ended the first one; only a competitor's checked proof ends them all, and what no broadcaster took ends as before.
+
 ## [0.13.10] - 2026-11-28
 
 This release applies one rule at this crate's own comparisons and refuses a `sendWith` alone by name. A transaction that serializes to exactly 64 bytes is never taken as proven by a merkle path, at every place this crate judges a path itself (BRC-237's condition), and two calls are refused by name for it: `internalizeAction` of such a subject, and `createAction` or `signAction` of an action whose signed transaction is that long. `createAction` with txids in `sendWith`, no inputs and no outputs, from a caller that does not accept a delayed post, is refused by name before anything is built or written; `signAction` refuses the same build at its door; and `signAction`'s failure no longer says the coins were released when its own abort did not answer. A wallet over one local store meets the two refusals of a 64-byte transaction, the bundle `createAction` builds for a coin of one and the read check of a stored proof in that bundle's walk, `listOutputs`' BEEF for an output of one (it carries that transaction with no path and with its parent), the `sendWith` refusals and `signAction`'s text; the proof task's asks (its own and a competitor's), the status review, the send-waiting task's bundle and the unfail task are seen only where a monitor runs or a host calls those tasks itself, the services' spender and `get_beef` answers wherever they are called, and the sync door's handling of a peer's proof row and the rows that name it only by a host that syncs stores. A host that neither makes nor receives a transaction of exactly 64 bytes sees no change from the rule. Before it upgrades, a host reads the Hosts bullets below by name: **The key library a host builds with**, **Rows a store already holds**, **A transaction of exactly 64 bytes** and **A `sendWith` alone**. The bsv-rs requirement is unchanged at "0.8.13".

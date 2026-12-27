@@ -925,7 +925,8 @@ async fn create_action_offering_spends_only_the_offer() {
 
 /// A broadcast head `A` (`unproven`, reference `reference`) funded by a
 /// completed coin, and its descendant `D` (`unproven`) spending `A`'s
-/// change, `D` with change of its own; both reqs `unmined`. Returns
+/// change, `D` with change of its own; `A`'s request `unmined`, `D`'s
+/// `unsent` (no broadcaster took it). Returns
 /// `(a_txid, d_txid, coin_a, change_d)`.
 async fn broadcast_chain(
     wallet: &Wallet<StorageSqlx, MockWalletServices>,
@@ -979,12 +980,13 @@ async fn broadcast_chain(
     let coin_a = output(funding, f_txid, false, Some(a)).await;
     output(a, a_txid.clone(), false, Some(d)).await;
     let change_d = output(d, d_txid.clone(), true, None).await;
-    for txid in [&a_txid, &d_txid] {
+    for (txid, status) in [(&a_txid, "unmined"), (&d_txid, "unsent")] {
         sqlx::query(
             "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, created_at, updated_at) \
-             VALUES (?, 'unmined', 0, '{}', 0, '{}', X'01000000', ?, ?)",
+             VALUES (?, ?, 0, '{}', 0, '{}', X'01000000', ?, ?)",
         )
         .bind(txid)
+        .bind(status)
         .bind(now)
         .bind(now)
         .execute(writer)
@@ -1069,7 +1071,7 @@ async fn a_busy_retirement_after_a_broadcast_abort_is_its_success_and_review_sta
     assert!(spendable(coin_a).await, "the root's input released");
     assert_eq!(
         tx_and_req(&wallet, &d_txid).await,
-        ("unproven".to_string(), "unmined".to_string()),
+        ("unproven".to_string(), "unsent".to_string()),
         "the descendant not yet retired"
     );
     assert!(spendable(change_d).await);
@@ -1131,7 +1133,7 @@ async fn review_status_leaves_the_descendants_of_a_failed_root_with_chain_eviden
         .unwrap();
     assert_eq!(
         tx_and_req(&wallet, &d_txid).await,
-        ("unproven".to_string(), "unmined".to_string())
+        ("unproven".to_string(), "unsent".to_string())
     );
 }
 
@@ -1587,7 +1589,7 @@ async fn review_status_leaves_the_descendants_when_a_descendant_has_chain_eviden
     assert_eq!(review.log, "No status mismatches found\n");
     assert_eq!(
         tx_and_req(&wallet, &d_txid).await,
-        ("unproven".to_string(), "unmined".to_string()),
+        ("unproven".to_string(), "unsent".to_string()),
         "the spender the chain knows is not retired"
     );
     assert!(
@@ -1642,7 +1644,7 @@ async fn review_status_with_a_completed_descendant_is_quiet_every_pass() {
     assert!(refusals.is_empty(), "{refusals:?}");
     assert_eq!(
         tx_and_req(&wallet, &d_txid).await,
-        ("unproven".to_string(), "unmined".to_string())
+        ("unproven".to_string(), "unsent".to_string())
     );
 }
 
