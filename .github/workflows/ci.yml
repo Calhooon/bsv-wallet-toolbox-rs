@@ -446,6 +446,37 @@ jobs:
           bash tools/release-guards-test.sh
           python3 -B tools/changelog-test
 
+      # A release's pull request is the one that changes the manifest's version
+      # (#1057). On it the package is built as the registry would take it, and
+      # its size is read, here and not after the tag, which cannot be moved.
+      - name: Does this change the version
+        id: version
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' && github.event_name == 'pull_request' }}
+        run: |
+          changed=$(git diff --no-renames -U0 HEAD^1 HEAD -- Cargo.toml)
+          release=false
+          if grep -q -E '^[+-]version = ' <<<"$changed"; then release=true; fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "this pull request changes the version: $release"
+
+      - name: release, the package as the registry would take it
+        if: ${{ !cancelled() && steps.version.outputs.release == 'true' }}
+        run: |
+          set -euo pipefail
+          cargo publish --dry-run
+          # The dry run packs, verifies and removes its package; this packs it
+          # again, without a second build, and leaves the file to be measured.
+          cargo package --no-verify
+          crate=$(find "${CARGO_TARGET_DIR:-target}/package" -maxdepth 1 -name '*.crate' | head -1)
+          [ -n "$crate" ] || { echo "::error::no package was left to measure"; exit 1; }
+          bytes=$(stat -c %s "$crate")
+          # The registry takes a package of at most 10 MiB.
+          echo "the package: $(basename "$crate"), $bytes bytes ($(( bytes * 100 / 10485760 )) percent of what the registry takes)" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$bytes" -gt 10485760 ]; then
+            echo "::error::the package is $bytes bytes; the registry takes at most 10485760"
+            exit 1
+          fi
+
       # The saved inputs of every fuzz target, each run once under the address
       # sanitizer (#1034): on a release's tag before it publishes, and on a pull
       # request that changes a target, the corpus, the script or this workflow.
