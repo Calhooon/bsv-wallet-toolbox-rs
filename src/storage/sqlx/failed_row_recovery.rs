@@ -2,7 +2,8 @@
 //! refutes, called from the refuted arms of the status review's pass
 //! (`invalid_beside_proof.rs`), inside the pass's one write; and what a
 //! checked proof gives back to a `failed` row it completes
-//! (`make_proven_rows_whole_on`), inside the proof's one write.
+//! (`make_proven_rows_whole_on`), inside the write that completes it: the
+//! proof ingest's, the status review's and the BEEF walk's.
 
 use super::storage_sqlx::append_req_history_note;
 use crate::Result;

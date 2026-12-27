@@ -94,7 +94,8 @@
 use bsv_rs::transaction::MerklePath;
 
 use super::failed_row_recovery::{
-    end_request_beside_failed_rows_on, live_rows_on, note_recovery_on, recover_failed_rows_on,
+    end_request_beside_failed_rows_on, live_rows_on, make_proven_rows_whole_on, note_recovery_on,
+    recover_failed_rows_on,
 };
 use super::monitor_state::{
     read_invalid_beside_proof_cursor_on, write_invalid_beside_proof_cursor_on,
@@ -655,9 +656,10 @@ async fn complete_beside_checked_proof(
     complete_transactions_of_on(&mut *tx, txid, proven_tx_id, now).await
 }
 
-/// Check 3's write, as this line has always made it: every transaction row
-/// of `txid` `completed` and linked to `proven_tx_id`. Returns how many of
-/// them were not `completed` before.
+/// Check 3's write: every transaction row of `txid` `completed` and linked
+/// to `proven_tx_id`, a proof the caller read as checked; one that read
+/// `failed` is made whole first (`make_proven_rows_whole_on`). Returns how
+/// many of them were not `completed` before.
 pub(super) async fn complete_transactions_of_on(
     tx: &mut sqlx::SqliteConnection,
     txid: &str,
@@ -670,6 +672,8 @@ pub(super) async fn complete_transactions_of_on(
     .bind(txid)
     .fetch_one(&mut *tx)
     .await?;
+    // A row that read `failed` gets back what its failure took.
+    make_proven_rows_whole_on(&mut *tx, txid, now).await?;
     sqlx::query(
         "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
     )

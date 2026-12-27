@@ -276,8 +276,8 @@ async fn a_drain_leaves_the_held_status_and_a_confirming_tracker_completes_both(
             "{}",
             v[2]
         );
-        // The failed row completed as check 3 writes it: the status and the
-        // link alone, its output as the failure left it.
+        // The failed row completed as check 3 writes it. Its output is in
+        // no basket, so it is not offered.
         assert!(
             v[2].starts_with("X ") && v[2].contains("checked 1 | spendable 0 ||"),
             "{}",

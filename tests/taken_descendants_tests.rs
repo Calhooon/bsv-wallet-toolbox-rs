@@ -10,7 +10,7 @@
 //! 2. A failed payment a source shows is raised, and the status review
 //!    leaves it raised.
 //! 3. A checked proof of a payment that read failed locks its coins and
-//!    gives its change back.
+//!    gives its change back, whichever path completes it.
 #![cfg(feature = "sqlite")]
 
 use std::sync::Arc;
@@ -62,6 +62,8 @@ struct World {
     coin_c: i64,
     coin_x: i64,
     change_c: i64,
+    /// C's second change, which nothing spends.
+    spare_c: i64,
     change_x: i64,
 }
 
@@ -164,7 +166,7 @@ impl World {
         let source = row(&s, user, source, "completed", "completed").await;
         let p = spending(&[(&source.txid, 0)], 2, 4000);
         let p = row(&s, user, p, "unproven", "unmined").await;
-        let c = spending(&[(&p.txid, 0), (&source.txid, 1)], 1, 3000);
+        let c = spending(&[(&p.txid, 0), (&source.txid, 1)], 2, 3000);
         let c = row(&s, user, c, "unproven", "unmined").await;
         let x = spending(&[(&p.txid, 1), (&source.txid, 2)], 1, 3100);
         let x = row(&s, user, x, "sending", "unsent").await;
@@ -176,6 +178,7 @@ impl World {
         output(&s, user, basket, &p, 0, Some(c.id)).await;
         output(&s, user, basket, &p, 1, Some(x.id)).await;
         let change_c = output(&s, user, basket, &c, 0, None).await;
+        let spare_c = output(&s, user, basket, &c, 1, None).await;
         let change_x = output(&s, user, basket, &x, 0, None).await;
         output(&s, user, basket, &e, 0, None).await;
         s.record_broadcast_status(&c.txid, PROVIDER_ARCADE_V2, "accepted")
@@ -196,6 +199,7 @@ impl World {
             coin_c,
             coin_x,
             change_c,
+            spare_c,
             change_x,
         }
     }
@@ -220,9 +224,9 @@ impl World {
     async fn words(&self, t: &Tx) -> String {
         sqlx::query_scalar(
             "SELECT t.status || '/' || r.status FROM transactions t \
-             JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.txid = ?",
+             JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.transaction_id = ?",
         )
-        .bind(&t.txid)
+        .bind(t.id)
         .fetch_one(self.s.pool())
         .await
         .unwrap()
@@ -292,7 +296,7 @@ impl World {
         self.sql("UPDATE proven_tx_reqs SET updated_at = '2020-01-01T00:00:00+00:00'")
             .await;
         assert_eq!(self.words(t).await, "failed/invalid");
-        assert_eq!(self.coin(change).await, (false, None));
+        assert!(!self.coin(change).await.0);
     }
 
     async fn push_proof(&self, t: &Tx) {
@@ -624,5 +628,148 @@ async fn an_output_already_spent_is_not_offered_by_the_proof() {
         assert_eq!(w.words(&w.c).await, "completed/completed", "{case}");
         assert!(!w.coin(w.change_c).await.0, "{case}");
         assert_eq!(w.coin(w.coin_c).await, (false, Some(w.c.id)), "{case}");
+    }
+}
+
+/// The paths that complete a payment that read failed on a checked proof,
+/// beside the pushed one: the status review's three (the proof this store
+/// checked beside a `completed` request; the same not checked yet; a row that
+/// links a proof not checked yet beside an `invalid` request), and the walk
+/// that builds the bundle of a payment built on it, where another user of
+/// the store holds the same transaction and it does not read failed there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Completes {
+    ReviewChecked,
+    ReviewUnchecked,
+    ReviewLinked,
+    Walk,
+}
+const COMPLETES: [Completes; 4] = [
+    Completes::ReviewChecked,
+    Completes::ReviewUnchecked,
+    Completes::ReviewLinked,
+    Completes::Walk,
+];
+
+impl World {
+    /// C reads failed, its coin is offered (or `taken` by another payment)
+    /// and its change is dead, and `path` finds its proof.
+    async fn failed_beside_a_proof(&self, path: Completes, taken: Option<&Tx>) {
+        if path == Completes::Walk {
+            self.ended(&self.c, self.coin_c, self.change_c).await;
+            // The walk carries no transaction that reads failed for every
+            // user that holds it: another user holds C, unproven.
+            let other = "02".to_string() + &"ef".repeat(32);
+            let (other, _) = self.s.find_or_insert_user(&other).await.unwrap();
+            self.sql(&format!(
+                "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, lock_time, description, txid, raw_tx, created_at, updated_at) \
+                 SELECT {}, 'unproven', 'other ' || reference, 0, 0, 1, 0, 'received', txid, raw_tx, created_at, updated_at \
+                 FROM transactions WHERE transaction_id = {}",
+                other.user_id, self.c.id
+            ))
+            .await;
+            // E, which spends C's change and X's, is due for a post.
+            self.sql(&format!(
+                "UPDATE transactions SET status = 'sending' WHERE transaction_id = {}",
+                self.e.id
+            ))
+            .await;
+            self.s.set_services(Arc::new(
+                MockWalletServices::builder()
+                    .get_merkle_path_response(path_of(&self.c.txid))
+                    .build(),
+            ));
+        } else {
+            self.push_proof(&self.c).await;
+            self.sql(&format!(
+                "UPDATE transactions SET status = 'failed' WHERE transaction_id IN ({}, {})",
+                self.c.id, self.e.id
+            ))
+            .await;
+            self.sql(&format!(
+                "UPDATE outputs SET spendable = 0 WHERE transaction_id = {}",
+                self.c.id
+            ))
+            .await;
+            self.sql(&format!(
+                "UPDATE outputs SET spendable = 1, spent_by = NULL WHERE output_id = {}",
+                self.coin_c
+            ))
+            .await;
+            if path != Completes::ReviewChecked {
+                self.sql("DELETE FROM proof_root_checks").await;
+            }
+            if path == Completes::ReviewLinked {
+                self.sql(&format!(
+                    "UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = '{}'",
+                    self.c.txid
+                ))
+                .await;
+            }
+        }
+        if let Some(d) = taken {
+            self.sql(&format!(
+                "UPDATE outputs SET spendable = 0, spent_by = {} WHERE output_id = {}",
+                d.id, self.coin_c
+            ))
+            .await;
+        }
+        assert!(self.words(&self.c).await.starts_with("failed/"), "{path:?}");
+        assert_eq!(self.coin(self.spare_c).await, (false, None), "{path:?}");
+    }
+
+    async fn complete_c(&self, path: Completes) {
+        if path == Completes::Walk {
+            self.s
+                .send_waiting_transactions(std::time::Duration::from_secs(1))
+                .await
+                .unwrap();
+        } else {
+            self.review().await;
+        }
+        assert_eq!(self.words(&self.c).await, "completed/completed", "{path:?}");
+    }
+}
+
+/// Every path that completes a payment that read failed makes it whole, as
+/// the pushed proof does.
+#[tokio::test]
+async fn every_path_that_completes_a_failed_payment_makes_it_whole() {
+    let mut read = Vec::new();
+    for path in COMPLETES {
+        let w = World::made().await.with_e().await;
+        w.failed_beside_a_proof(path, None).await;
+        w.complete_c(path).await;
+        read.push((
+            path,
+            w.coin(w.coin_c).await == (false, Some(w.c.id)),
+            w.coin(w.spare_c).await == (true, None),
+        ));
+        assert_eq!(w.coin(w.change_c).await, (false, Some(w.e.id)), "{path:?}");
+    }
+    let whole: Vec<_> = COMPLETES.iter().map(|path| (*path, true, true)).collect();
+    assert_eq!(read, whole, "(path, coin spent by C, change spendable)");
+}
+
+/// On each of those paths a coin another live payment took meanwhile keeps
+/// that payment's name, and nothing of that payment is written.
+#[tokio::test]
+async fn on_every_path_a_coin_another_payment_took_stays_that_payments() {
+    for path in COMPLETES {
+        let w = World::made().await.with_e().await;
+        let source: String = sqlx::query_scalar("SELECT txid FROM outputs WHERE output_id = ?")
+            .bind(w.coin_c)
+            .fetch_one(w.s.pool())
+            .await
+            .unwrap();
+        let d = spending(&[(&source, 1)], 1, 900);
+        let d = row(&w.s, w.auth.user_id.unwrap(), d, "unproven", "unmined").await;
+        w.failed_beside_a_proof(path, Some(&d)).await;
+        let before = w.marks(&d).await;
+        w.complete_c(path).await;
+        assert_eq!(w.coin(w.coin_c).await, (false, Some(d.id)), "{path:?}");
+        assert_eq!(w.words(&d).await, "unproven/unmined", "{path:?}");
+        assert_eq!(w.marks(&d).await, before, "{path:?}");
+        assert_eq!(w.coin(w.spare_c).await, (true, None), "{path:?}");
     }
 }
