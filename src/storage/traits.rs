@@ -1118,6 +1118,34 @@ pub trait WalletStorageProvider: WalletStorageSync {
         crate::storage::PostInFlight::inert()
     }
 
+    /// The start of a host's own post (#1020): `beef` is about to be handed
+    /// to `post_beef` by the host itself, for `txids`. The storage takes the
+    /// post's guard, reads from the bytes what the bundle carries whole, and
+    /// writes the start as for a post of its own; the host posts the same
+    /// bytes and txids only once this answers, and gives the answer to
+    /// [`HostPost::report`](crate::storage::HostPost::report).
+    ///
+    /// `Error::FailedAncestor` names a payment of the wallet's that the post
+    /// names or carries whole and that has ended (its txid is the named one
+    /// where the payment itself was aborted): nothing is marked, and the host
+    /// sends nothing. So for every other error. A txid the store does not
+    /// hold, and a carried transaction that is not the wallet's, are no
+    /// error and mark nothing.
+    ///
+    /// The default, and a remote store (`StorageClient`), refuse it with
+    /// `Error::InvalidOperation` and write nothing: they keep no record a
+    /// host's post could join. `WalletStorageManager` asks its active store.
+    async fn host_post(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+    ) -> Result<crate::storage::HostPost<'_>> {
+        let _ = (beef, txids);
+        Err(crate::Error::InvalidOperation(
+            "this storage does not take a host's own post".to_string(),
+        ))
+    }
+
     /// Get the storage identity key (owned, as `get_settings`).
     fn storage_identity_key(&self) -> String;
 

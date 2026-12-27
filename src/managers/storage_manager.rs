@@ -2164,6 +2164,20 @@ impl WalletStorageProvider for WalletStorageManager {
         }
     }
 
+    /// The active store's, its start written and its words reported under
+    /// this manager's writer lock, as the wallet's own post is.
+    async fn host_post(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+    ) -> Result<crate::storage::HostPost<'_>> {
+        self.run_as_writer(|active| async move {
+            let post = active.host_post(beef, txids).await?;
+            Ok(post.reporting_to(self))
+        })
+        .await
+    }
+
     /// The active store's; before the first open, the store ahead in the
     /// order. Empty with no store, as a store answers before `migrate`.
     fn storage_identity_key(&self) -> String {

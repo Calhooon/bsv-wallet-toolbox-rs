@@ -53,7 +53,7 @@
 //! report: a fact of the post's OWN guard, which its report presents
 //! (`storage::in_flight`); nothing on disk knows it. A post whose words name
 //! no broadcaster it reached settles nothing. One made with no guard (a
-//! host's own, over the storage traits) is never solo: its words can hold T
+//! host's own, by the storage's post calls alone) is never solo: its words can hold T
 //! and never free it, and what it carried stays dirty. Nor does its start
 //! leave another alone: every post of what it carries that is in flight then
 //! was out beside it. When such a post ends is not known here, so one that
@@ -77,6 +77,13 @@
 //! this process's, one store a file a process: a second process on the
 //! file, or a second open of it, knows nothing of this one's posts, and
 //! after a kill only DIRTY is left, which the next solo post settles.
+//!
+//! A HOST'S OWN POST (#1020), made by the chain services alone, has the same
+//! three steps and is counted as the store's own:
+//! `WalletStorageProvider::host_post` takes the guard over what the bytes
+//! carry whole and writes the start, and `storage::HostPost::report` writes
+//! the words as after the wallet's post
+//! (`update_transaction_status_after_post`), presenting that guard.
 //!
 //! THE WORDS, in the write that records what a post was answered: for every
 //! transaction the start marked, each broadcaster the words name is kept
@@ -110,7 +117,7 @@ use sqlx::sqlite::SqliteConnection;
 use super::storage_sqlx::history_object;
 use crate::error::Result;
 use crate::services::{Holding, PostBeefResult, PostTxResultForTxid};
-use crate::storage::{Own, PostAnswer, PostRecord};
+use crate::storage::{HostPost, Own, PostAnswer, PostRecord};
 
 /// The reference's note that a request was handed to a broadcaster.
 pub(crate) const SUBMISSION_STARTED: &str = "submissionStarted";
@@ -589,18 +596,44 @@ impl super::StorageSqlx {
     pub(super) async fn start_post(
         &self,
         own: Own,
-        txid: &str,
+        posted_for: &[String],
         carried: &[String],
     ) -> Result<PostStart> {
         let mut tx = self.write_tx().await?;
         let start = self
-            .start_post_on(&mut tx, own, &[txid.to_string()], carried)
+            .start_post_on(&mut tx, own, posted_for, carried)
             .await?;
         if let PostStart::Started(mark) = &start {
             self.mark_on(&mut tx, mark).await?;
             super::storage_sqlx::commit(tx).await?;
         }
         Ok(start)
+    }
+
+    /// GUARD and START of a post the host makes itself
+    /// (`WalletStorageProvider::host_post`): what the bundle carries whole is
+    /// read from its bytes, as for every path here.
+    pub(super) async fn start_host_post(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+    ) -> Result<HostPost<'_>> {
+        if txids.is_empty() {
+            return Err(crate::Error::ValidationError(
+                "a host's post names the transactions it is made for".to_string(),
+            ));
+        }
+        let beef = bsv_rs::transaction::Beef::from_binary(beef)?;
+        let mut carried = super::recovery_records::carried_whole(&beef);
+        for txid in txids.iter().map(|txid| txid.to_ascii_lowercase()) {
+            if !carried.contains(&txid) {
+                carried.push(txid);
+            }
+        }
+        let guard = self.in_flight(&carried);
+        let start = self.start_post(guard.own(), txids, &carried).await?;
+        start.or_failed_ancestor()?;
+        Ok(HostPost::new(guard, txids, self))
     }
 
     /// The post record of `txid` as this process knows it: [`read_on`], and

@@ -1245,6 +1245,17 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
         crate::storage::PostInFlight::inert()
     }
 
+    /// Refused, and nothing is sent: the storage wire has no method for it.
+    async fn host_post(
+        &self,
+        _beef: &[u8],
+        _txids: &[String],
+    ) -> Result<crate::storage::HostPost<'_>> {
+        Err(Error::InvalidOperation(
+            "a remote store does not take a host's own post".to_string(),
+        ))
+    }
+
     fn storage_identity_key(&self) -> String {
         // This would need to be fetched from settings
         // For now, return empty - proper implementation would cache this

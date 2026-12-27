@@ -12,6 +12,7 @@ This module provides the storage layer for the wallet toolbox, defining traits f
 | `mod.rs` | Module root; exports traits and conditionally compiles storage backends |
 | `beef_verification.rs` | BEEF verification; `beef_verification/received.rs` is the one check of a received BEEF both `internalizeAction` doors call |
 | `fees.rs` | The size of a transaction and the fee this build charges for it, under every feature set: the store's change, the wallet's draft check and a host's read (#1014) |
+| `in_flight.rs`, `host_post.rs` | The guard of a post in flight (`PostInFlight`), and the handle of a host's own post (`HostPost`) |
 | `traits.rs` | Core trait definitions, associated types, and `TrxToken` (921 lines) |
 
 ## Submodules
@@ -102,6 +103,7 @@ Full provider interface (extends `WalletStorageSync`):
 | `storage_identity_key()` | Get storage's identity key |
 | `storage_name()` | Get storage's display name |
 | `checks_received_beef_in_process()` | Whether this storage's own `internalize_action` checks a received BEEF in the wallet's process (default false: the wallet checks it first; `StorageSqlx` true; `WalletStorageManager` answers for its active store) |
+| `host_post()` | The start of a post the host makes itself by the chain services alone (#1020): the guard and the start over what its bytes carry whole, refused (`FailedAncestor`) where a payment it names or carries has ended; answers a `HostPost`, whose `report(&words)` writes what the store's own post writes. `StorageSqlx` real, the manager its active store's, a remote store and the default a refusal (`InvalidOperation`) |
 | `set_services()` | Set `WalletServices` instance (required before blockchain operations) |
 
 ### MonitorStorage

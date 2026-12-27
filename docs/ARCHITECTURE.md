@@ -109,6 +109,11 @@ post is out in this process now and its words will come; `unanswered` without
 it, only the next post settles the payment; `answers`, each broadcaster's word
 and whether it keeps nothing.
 
+A host that posts by the chain services alone makes that post one the store
+knows (#1020): `WalletStorageProvider::host_post(&beef, &[txid])` before it,
+which writes the start and is refused where a payment has ended, and
+`HostPost::report(&words)` after it.
+
 The pre-check and the step can disagree: a coin taken, or a root unread,
 between them rolls the step back and the pre-check runs once more; the second
 time a coin taken refuses `StoreBusy { MovedUnderUs }` (never

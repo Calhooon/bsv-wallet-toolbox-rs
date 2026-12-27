@@ -234,6 +234,14 @@ impl WalletStorageProvider for StorageSqlx {
         self.in_flight(txids)
     }
 
+    async fn host_post(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+    ) -> Result<crate::storage::HostPost<'_>> {
+        self.start_host_post(beef, txids).await
+    }
+
     fn storage_identity_key(&self) -> String {
         lock_read(&self.storage_identity_key)
             .map(|key| key.clone())
