@@ -129,19 +129,19 @@ mod review_status {
         let user_id = auth.user_id.unwrap();
         let txid = "aa".repeat(32);
 
-        // Insert a transaction with status 'unproven'
-        insert_transaction(&storage, user_id, &txid, "unproven").await;
+        // Insert a transaction with status 'sending'
+        insert_transaction(&storage, user_id, &txid, "sending").await;
 
         // Insert a proven_tx_req with status 'invalid' for the same txid
         insert_proven_tx_req(&storage, &txid, "invalid", None).await;
 
-        // Verify initial state: transaction is 'unproven'
+        // Verify initial state: transaction is 'sending'
         let row: (String,) = sqlx::query_as("SELECT status FROM transactions WHERE txid = ?")
             .bind(&txid)
             .fetch_one(storage.pool())
             .await
             .unwrap();
-        assert_eq!(row.0, "unproven", "precondition: tx should be unproven");
+        assert_eq!(row.0, "sending", "precondition: tx should be sending");
 
         // Run review_status (MonitorStorage trait method — no auth needed)
         let result = MonitorStorage::review_status(storage.as_ref())

@@ -1248,7 +1248,12 @@ mod monitor_integration {
                 data: Some(status.to_string()),
                 orphan_mempool: orphan,
                 service_error: false,
-                holding: bsv_wallet_toolbox_rs::Holding::NotKnown,
+                // A 466 keeps nothing of it.
+                holding: if status == "466" {
+                    bsv_wallet_toolbox_rs::Holding::DoesNotHold
+                } else {
+                    bsv_wallet_toolbox_rs::Holding::NotKnown
+                },
                 block_hash: None,
                 block_height: None,
                 notes: vec![],

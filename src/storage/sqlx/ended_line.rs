@@ -1,0 +1,393 @@
+//! THE ONE END OF A PAYMENT AND OF WHAT IS BUILT ON IT (#944). A transaction
+//! that ends takes with it, in the write that ends it, every transaction
+//! built on it: a coin of an ended payment does not exist, so nothing that
+//! spends one can be sent or mined. Every road that writes a transaction
+//! `failed` calls [`end_on`] on its own connection; what the road knows of the
+//! payment itself (its outputs, its request, its inputs) it writes beside it.
+//!
+//! WHAT IS LEFT. Where one of the line is `completed`, all of it but the
+//! payment itself: the chain disagrees with the end. Without evidence that the
+//! payment is dead ([`With`]), each one a broadcaster may hold (`held.rs`): a
+//! proof settles it, its own or a competitor's.
+//!
+//! THE COINS THE ENDED ONES HELD from outside the line stay locked in that
+//! write, and [`StorageSqlx::settle_ended`] asks after them once it is
+//! committed: a service is never asked while the write is held.
+
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
+use sqlx::{Row, SqliteConnection};
+
+use super::kept_script::KeptScripts;
+use super::locked_inputs::{
+    locked_verdict_label, LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN,
+};
+use super::poisoned_chain::{coin_verdict, UtxoVerdict};
+use super::spends::Line;
+use super::storage_sqlx::StorageSqlx;
+use crate::error::Result;
+use crate::services::WalletServices;
+
+/// Which of the transactions built on an ended one end with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum With {
+    /// Every one: the end stands on a competitor's checked proof.
+    All,
+    /// Those no broadcaster may hold, and those shown dead (`held.rs`).
+    WhatNobodyHolds,
+}
+
+/// What an end wrote beyond the payment itself, for the steps after its
+/// commit.
+#[derive(Debug, Default)]
+pub(crate) struct Ended {
+    /// The transactions ended with it: the row, and its txid where it has one.
+    pub with_it: Vec<(i64, Option<String>)>,
+    /// Those of the line that had ended before, but by a checked double spend.
+    pub before: Vec<(i64, Option<String>)>,
+    /// Every ended transaction of the line, by row and by txid: a coin of one
+    /// is no coin.
+    dead: HashSet<i64>,
+    dead_txids: HashSet<String>,
+}
+
+impl Ended {
+    /// A payment whose coins are no coins, held by a row or by its txid alone.
+    pub fn and_dead(&mut self, txid: &str) {
+        self.dead_txids.insert(txid.to_ascii_lowercase());
+    }
+
+    /// The payment `id` itself, for a caller that settles its coins too.
+    pub fn and_itself(&mut self, id: i64, txid: &str) {
+        self.with_it.push((id, Some(txid.to_string())));
+    }
+}
+
+/// What became of the coins the ended ones held.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settled {
+    pub restored: u32,
+    pub restored_sats: i64,
+    pub kept: u32,
+}
+
+/// Ends `roots` and what is built on them, on the caller's write. `line` holds
+/// them (`spends::built_on`), and says afterwards that they have ended.
+///
+/// Of a root: its row `failed` and the record that it ended. Of each one ended
+/// with it: also its free outputs closed and its request `invalid`, one that
+/// reads `doubleSpend` or `completed` as it is. One that had ended before is
+/// written the same, but one a checked double spend ended: that proof's marks
+/// and word stay.
+pub(crate) async fn end_on(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    line: &mut Line,
+    roots: &[i64],
+    with: With,
+    now: DateTime<Utc>,
+) -> Result<Ended> {
+    let walked: Vec<i64> = line.walk(roots).into_iter().map(|(id, _)| id).collect();
+    end_these_on(storage, conn, line, roots, &walked, with, now).await
+}
+
+/// [`end_on`], `built` the transactions built on `roots`: for a payment the
+/// store holds no row of, whose spenders are known.
+pub(crate) async fn end_these_on(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    line: &mut Line,
+    roots: &[i64],
+    built: &[i64],
+    with: With,
+    now: DateTime<Utc>,
+) -> Result<Ended> {
+    let ending = ending_of(storage, conn, line, roots, built, with).await?;
+    end_rows_on(conn, line, roots, ending, now).await
+}
+
+/// What ends with a payment.
+#[derive(Debug, Default)]
+pub(crate) struct Ending {
+    /// Those that stand.
+    pub standing: Vec<i64>,
+    /// Those that had ended before.
+    before: Vec<i64>,
+}
+
+/// Which of `built`, the transactions built on `roots`, end with them.
+pub(crate) async fn ending_of(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    line: &Line,
+    roots: &[i64],
+    built: &[i64],
+    with: With,
+) -> Result<Ending> {
+    let word = |id: &i64| line.members.get(id).map(|m| m.status.as_str());
+    if let Some(proven) = built.iter().find(|id| word(id) == Some("completed")) {
+        tracing::error!(
+            ended = ?roots,
+            proven = ?line.members[proven].txid,
+            marker = "ended_below_a_proven_one",
+            "a transaction built on an ended one is PROVEN: what is built on it is left as it is"
+        );
+        return Ok(Ending::default());
+    }
+    let (before, mut standing): (Vec<i64>, Vec<i64>) =
+        built.iter().partition(|id| word(id) == Some("failed"));
+    if with == With::WhatNobodyHolds && !standing.is_empty() {
+        let held = storage.held_on(conn, line, &standing).await?;
+        standing.retain(|id| !held.contains_key(id));
+    }
+    Ok(Ending { standing, before })
+}
+
+/// [`end_these_on`] of what [`ending_of`] answered in the same write.
+pub(crate) async fn end_rows_on(
+    conn: &mut SqliteConnection,
+    line: &mut Line,
+    roots: &[i64],
+    ending: Ending,
+    now: DateTime<Utc>,
+) -> Result<Ended> {
+    let Ending {
+        standing: ending,
+        mut before,
+    } = ending;
+    let mut ended = Ended::default();
+    let all: Vec<i64> = roots.iter().chain(&ending).copied().collect();
+    if all.is_empty() {
+        return Ok(ended);
+    }
+    sqlx::query(
+        "UPDATE transactions SET status = 'failed', updated_at = ? \
+         WHERE transaction_id IN (SELECT value FROM json_each(?)) AND status <> 'failed'",
+    )
+    .bind(now)
+    .bind(serde_json::to_string(&all)?)
+    .execute(&mut *conn)
+    .await?;
+    ended.dead = all.iter().chain(&before).copied().collect();
+    let shown = double_spends_of(conn, &before).await?;
+    before.retain(|id| !shown.contains(id));
+    let closing: Vec<i64> = ending.iter().chain(&before).copied().collect();
+    if !closing.is_empty() {
+        close_on(conn, &closing, now).await?;
+    }
+    for id in &all {
+        if let Some(member) = line.members.get_mut(id) {
+            member.status = "failed".to_string();
+        }
+    }
+    super::contested_change::record_ended_with(conn, line, &all, now).await?;
+
+    let txid_of = |id: &i64| line.members.get(id).and_then(|m| m.txid.clone());
+    let txids = ended.dead.iter().filter_map(txid_of);
+    ended.dead_txids = txids.map(|txid| txid.to_ascii_lowercase()).collect();
+    let named = |ids: &[i64]| ids.iter().map(|id| (*id, txid_of(id))).collect();
+    ended.with_it = named(&ending);
+    ended.before = named(&before);
+    Ok(ended)
+}
+
+/// The free outputs of `ids` closed and their requests ended, one while no row
+/// of its txid stands.
+async fn close_on(conn: &mut SqliteConnection, ids: &[i64], now: DateTime<Utc>) -> Result<()> {
+    let ids = serde_json::to_string(ids)?;
+    sqlx::query(
+        "UPDATE outputs SET spendable = 0, updated_at = ? \
+         WHERE transaction_id IN (SELECT value FROM json_each(?)) AND spendable = 1",
+    )
+    .bind(now)
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
+         WHERE txid IN (SELECT t.txid FROM json_each(?) j \
+                        CROSS JOIN transactions t ON t.transaction_id = j.value) \
+           AND status NOT IN ('completed', 'doubleSpend') \
+           AND NOT EXISTS (SELECT 1 FROM transactions s \
+                           WHERE s.txid = proven_tx_reqs.txid AND s.status <> 'failed')",
+    )
+    .bind(now)
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Those of `ids`, which read `failed`, that a checked double spend ended:
+/// with a `spent-proven` verdict at a coin they spend.
+pub(crate) async fn double_spends_of(
+    conn: &mut SqliteConnection,
+    ids: &[i64],
+) -> Result<HashSet<i64>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT o.spent_by FROM json_each(?) j \
+         CROSS JOIN outputs o ON o.spent_by = j.value \
+         JOIN locked_input_checks c ON c.output_id = o.output_id AND c.last_verdict = ?",
+    )
+    .bind(serde_json::to_string(ids)?)
+    .bind(LOCKED_VERDICT_SPENT_PROVEN)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+impl StorageSqlx {
+    /// AFTER THE COMMIT of an end: no provider skips an ended transaction
+    /// again, and each coin one held from outside the line is asked after. It
+    /// is given back where an explorer lists it unspent, and else stays locked
+    /// and is asked again (`locked_inputs`); without `services` every one is.
+    ///
+    /// The end is written, so no fault here is the caller's: it is logged, and
+    /// the re-check adopts a coin left out.
+    pub(crate) async fn settle_ended(
+        &self,
+        services: Option<&dyn WalletServices>,
+        ended: &Ended,
+    ) -> Settled {
+        let mut settled = Settled::default();
+        for (id, txid) in ended.with_it.iter().chain(&ended.before) {
+            // An action not signed yet has no txid.
+            if let Some(txid) = txid.as_deref().filter(|txid| !txid.is_empty()) {
+                self.mark_broadcast_rejected_quiet(txid).await;
+            }
+            if let Err(e) = self
+                .settle_coins_of(services, *id, ended, &mut settled)
+                .await
+            {
+                not_settled(*id, &e);
+            }
+        }
+        settled
+    }
+
+    /// The coins `id`, ended, still holds from outside the line.
+    async fn settle_coins_of(
+        &self,
+        services: Option<&dyn WalletServices>,
+        id: i64,
+        ended: &Ended,
+        settled: &mut Settled,
+    ) -> Result<()> {
+        let inputs = sqlx::query(
+            "SELECT o.output_id, o.transaction_id AS maker, t.txid AS source_txid, \
+                    o.vout, o.locking_script, o.satoshis \
+             FROM outputs o JOIN transactions t ON o.transaction_id = t.transaction_id \
+             WHERE o.spent_by = ?",
+        )
+        .bind(id)
+        .fetch_all(self.pool())
+        .await?;
+        let mut unspent: Vec<(i64, i64)> = Vec::new();
+        let mut scripts = KeptScripts::default();
+        for input in &inputs {
+            let source: String = input
+                .get::<Option<String>, _>("source_txid")
+                .unwrap_or_default();
+            if ended.dead.contains(&input.get("maker"))
+                || ended.dead_txids.contains(&source.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let output_id: i64 = input.get("output_id");
+            let vout: i64 = input.get("vout");
+            // With no services there is no one to ask, and no script to read.
+            let script = match services {
+                Some(_) => {
+                    self.script_to_ask_with(&mut scripts, output_id, input.get("locking_script"))
+                        .await?
+                }
+                None => None,
+            };
+            let verdict = coin_verdict(services, &source, vout as u32, script.as_deref()).await;
+            if verdict == UtxoVerdict::UnspentHint {
+                unspent.push((output_id, input.get("satoshis")));
+                continue;
+            }
+            settled.kept += 1;
+            // Only a proven spend is written as terminal; a hint and an
+            // unknown are asked again.
+            self.schedule_locked_input_check(output_id, locked_verdict_label(verdict))
+                .await;
+        }
+        if unspent.is_empty() {
+            return Ok(());
+        }
+        let given = match self.give_back(id, &unspent).await {
+            Ok(given) => given,
+            Err(e) => {
+                not_settled(id, &e);
+                for (output_id, _) in &unspent {
+                    self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_UNKNOWN)
+                        .await;
+                }
+                HashSet::new()
+            }
+        };
+        for (output_id, satoshis) in &unspent {
+            if given.contains(output_id) {
+                settled.restored += 1;
+                settled.restored_sats += (*satoshis).max(0);
+            } else {
+                settled.kept += 1;
+            }
+        }
+        tracing::warn!(
+            transaction_id = id,
+            unspent = unspent.len(),
+            restored = given.len(),
+            "ended: coins in an explorer's unspent set (a hint), given back unless a proof or another transaction that stands spends them"
+        );
+        Ok(())
+    }
+
+    /// Gives back each coin of `unspent` that `id` still holds, `failed` in
+    /// this write too, but one a checked proof showed spent or another
+    /// standing transaction spends. Those given back.
+    async fn give_back(&self, id: i64, unspent: &[(i64, i64)]) -> Result<HashSet<i64>> {
+        let mut write = self.write_tx().await?;
+        let mut released = Vec::new();
+        for (output_id, _) in unspent {
+            let freed = sqlx::query(
+                "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ?1 \
+                 WHERE output_id = ?2 AND spent_by = ?3 \
+                   AND EXISTS (SELECT 1 FROM transactions t \
+                               WHERE t.transaction_id = ?3 AND t.status = 'failed') \
+                   AND NOT EXISTS (SELECT 1 FROM locked_input_checks c \
+                                   WHERE c.output_id = outputs.output_id AND c.last_verdict = ?4)",
+            )
+            .bind(Utc::now())
+            .bind(output_id)
+            .bind(id)
+            .bind(LOCKED_VERDICT_SPENT_PROVEN)
+            .execute(&mut *write)
+            .await?
+            .rows_affected();
+            if freed > 0 {
+                released.push(*output_id);
+            }
+        }
+        let spent =
+            super::stored_spenders::close_if_spent_here(&mut write, &released, Some(id)).await?;
+        super::storage_sqlx::commit(write).await?;
+        released.retain(|output_id| !spent.contains(output_id));
+        Ok(released.into_iter().collect())
+    }
+}
+
+fn not_settled(id: i64, error: &crate::Error) {
+    tracing::warn!(
+        transaction_id = id,
+        error = %error,
+        marker = "ended_coins_not_settled",
+        "ended: the coins it held were not all asked after; the locked-input re-check adopts them"
+    );
+}

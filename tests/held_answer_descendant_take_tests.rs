@@ -88,7 +88,7 @@ enum Posted {
     OwnPostNote,
     /// Send-waiting's post's note on its history.
     SendWaitingNote,
-    /// A take recorded for D's txid.
+    /// A take recorded for D's txid after the abort.
     Seen,
 }
 
@@ -192,16 +192,6 @@ async fn scene(posted: Posted, grand: bool) -> Scene {
         .await
         .unwrap();
     }
-    if posted == Posted::Seen {
-        sqlx::query(
-            "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arc', 'seen')",
-        )
-        .bind(&d_txid)
-        .execute(store.writer())
-        .await
-        .unwrap();
-    }
-
     // The host aborts R; the abort ends D with it.
     abort_now(&f, Cause::AbortFree).await;
     if posted == Posted::NeverSigned {
@@ -221,6 +211,16 @@ async fn scene(posted: Posted, grand: bool) -> Scene {
             .await
             .unwrap();
     assert_eq!(d_word.as_deref(), Some("failed"));
+    // Heard after the abort: one taken before it is held, and R with it.
+    if posted == Posted::Seen {
+        sqlx::query(
+            "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arc', 'seen')",
+        )
+        .bind(&d_txid)
+        .execute(store.writer())
+        .await
+        .unwrap();
+    }
     if posted == Posted::PurgedAfterPost {
         // D's ended request ages past the purge's 30 days; the real purge
         // deletes it, and with it the note of D's post.

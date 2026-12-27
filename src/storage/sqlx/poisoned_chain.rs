@@ -36,18 +36,24 @@
 //! backoff when the chain cannot say, see `locked_inputs`), the set's own
 //! outputs go unspendable, the transactions turn `failed` with their reqs
 //! `invalid`, and the broadcast memory forgets them (`rejected`). A
-//! descendant not signed yet ends too: it can never be valid. An input is
-//! released only in the write that ends the transaction it was held for. A chain
+//! descendant not signed yet ends too: it can never be valid. All of the
+//! chain ends in one write (`ended_line`), and its outside inputs are asked
+//! after once it is committed. A chain
 //! that reaches a proven transaction is refused: a proven descendant means
 //! the root is on chain and the verdict was wrong.
+//!
+//! WHAT A BROADCASTER MAY HOLD IS NOT RETIRED (`held.rs`, the rule
+//! `abortAction` reads): not a root that is held, itself or through one built
+//! on it ([`PoisonOutcome::Held`]), and not a held one built on a root that
+//! ended before. The report names each one left and why
+//! ([`PoisonReport::left`]), on a dry run too. A checked proof settles them.
 
 use super::storage_sqlx::history_when_taken;
-use super::storage_sqlx::WriteOne;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
-use sqlx::Row;
+use chrono::Utc;
+use sqlx::{Row, SqliteConnection};
 
 use crate::error::Result;
 use crate::services::broadcast_memory::{
@@ -55,8 +61,9 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::WalletServices;
 
-use super::kept_script::KeptScripts;
-use super::locked_inputs::locked_verdict_label;
+use super::ended_line::{double_spends_of, end_rows_on, end_these_on, ending_of, With};
+use super::held::Held;
+use super::spends::Line;
 use super::storage_sqlx::StorageSqlx;
 
 /// Statuses a parent may be in for the upward climb to pass through it (not
@@ -92,9 +99,10 @@ pub struct PoisonedTx {
 }
 
 impl PoisonedTx {
-    /// Whether the retire ends this transaction: every one that stands, one
-    /// not signed yet too, since what it spends can never exist. A
-    /// `completed` one refuses the whole retire.
+    /// Whether a retire can end a transaction of this status: every one that
+    /// stands, one not signed yet too, since what it spends can never exist. A
+    /// `completed` one refuses the whole retire, and one a broadcaster may
+    /// hold is left ([`PoisonReport::left`]).
     pub fn is_retirable(&self) -> bool {
         !matches!(self.status.as_str(), "completed" | "failed")
     }
@@ -126,8 +134,25 @@ pub enum PoisonOutcome {
         /// The proven transaction that stopped the retire.
         proven_txid: String,
     },
-    /// The chain was retired (or, on a dry run, would be).
+    /// A broadcaster may hold the root, itself or through a transaction built
+    /// on it: nothing is touched, as `abortAction` refuses it.
+    /// [`PoisonReport::left`] says who is held and why.
+    Held,
+    /// The chain was retired (or, on a dry run, would be), but those of
+    /// [`PoisonReport::left`].
     Retired,
+}
+
+/// A transaction of a chain that a retire leaves as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftTx {
+    /// Transaction id.
+    pub txid: String,
+    /// `transactions.transaction_id`.
+    pub transaction_id: i64,
+    /// Why a broadcaster may hold it: its own record, or that of one built on
+    /// it, which is named.
+    pub why: String,
 }
 
 /// The result of one poison retirement (or dry run).
@@ -164,6 +189,10 @@ pub struct PoisonReport {
     pub invalidated_sats: i64,
     /// Internalized payments among the set's outputs.
     pub internalized: Vec<InternalizedPhantom>,
+    /// Those of `chain` a broadcaster may hold, in its order: none is retired.
+    /// Read where the outcome is [`PoisonOutcome::Held`] or
+    /// [`PoisonOutcome::Retired`].
+    pub left: Vec<LeftTx>,
 }
 
 impl PoisonReport {
@@ -182,14 +211,20 @@ impl PoisonReport {
             invalidated: 0,
             invalidated_sats: 0,
             internalized: Vec::new(),
+            left: Vec::new(),
         }
     }
 
-    /// The txids of the chain that the retire touches (retirable statuses).
+    /// The txids of the chain that the retire touches: those of a retirable
+    /// status, but the ones it leaves, and none under a root that is held.
     pub fn retirable_txids(&self) -> Vec<String> {
+        if self.outcome == PoisonOutcome::Held {
+            return Vec::new();
+        }
+        let left: HashSet<i64> = self.left.iter().map(|t| t.transaction_id).collect();
         self.chain
             .iter()
-            .filter(|t| t.is_retirable())
+            .filter(|t| t.is_retirable() && !left.contains(&t.transaction_id))
             .map(|t| t.txid.clone())
             .collect()
     }
@@ -277,83 +312,8 @@ impl StorageSqlx {
     /// `completed` one, in walk order (depth 1 first). The root itself is not
     /// included. Read-only.
     pub async fn poisoned_descendants(&self, root_txid: &str) -> Result<Vec<PoisonedTx>> {
-        self.poisoned_descendants_with(root_txid, &[]).await
-    }
-
-    /// [`StorageSqlx::poisoned_descendants`], walked also from each of
-    /// `also` (rows of the root's txid ended with it): every row a checked
-    /// proof ended has its own descendants walked.
-    async fn poisoned_descendants_with(
-        &self,
-        root_txid: &str,
-        also: &[i64],
-    ) -> Result<Vec<PoisonedTx>> {
         let mut conn = self.pool().acquire().await?;
-        let mut roots: Vec<i64> =
-            sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ? LIMIT 1")
-                .bind(root_txid)
-                .fetch_all(&mut *conn)
-                .await?;
-        // A root this wallet holds no row of (a coin received from a
-        // transaction it never recorded) is found by its own outputs, and
-        // what spends them is the walk's first step.
-        let held = !roots.is_empty();
-        roots.extend(also);
-        if !held {
-            roots.extend(super::spends::spenders_of(&mut conn, root_txid).await?);
-        }
-        let line = super::spends::built_on(&mut conn, &roots).await?;
-        let mut walked = line.walk(&roots);
-        if !held {
-            let first = roots.iter().filter(|id| !also.contains(id));
-            walked = first
-                .map(|id| (*id, 1))
-                .chain(walked.iter().map(|(id, depth)| (*id, depth + 1)))
-                .collect();
-        }
-
-        let mut chain: Vec<PoisonedTx> = Vec::new();
-        for (id, depth) in walked {
-            // One ended and given its coins back is walked through and has
-            // nothing left to retire.
-            let row = sqlx::query(
-                "SELECT txid, status, is_outgoing FROM transactions t WHERE transaction_id = ? \
-                 AND (status <> 'failed' OR EXISTS \
-                      (SELECT 1 FROM outputs o WHERE o.spent_by = t.transaction_id))",
-            )
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?;
-            let Some(row) = row else {
-                continue;
-            };
-            let is_outgoing: i64 = row.get("is_outgoing");
-            chain.push(PoisonedTx {
-                txid: row.get::<Option<String>, _>("txid").unwrap_or_default(),
-                transaction_id: id,
-                status: row.get("status"),
-                is_outgoing: is_outgoing != 0,
-                depth,
-            });
-        }
-        Ok(chain)
-    }
-
-    /// Is `transaction_id` ended on a checked double spend: `failed`, with
-    /// a `spent-proven` verdict at an input it spends?
-    async fn ended_on_checked_double_spend(&self, transaction_id: i64) -> Result<bool> {
-        let ended: Option<(i64,)> = sqlx::query_as(
-            "SELECT 1 FROM transactions t \
-             WHERE t.transaction_id = ?1 AND t.status = 'failed' \
-               AND EXISTS (SELECT 1 FROM outputs o \
-                           JOIN locked_input_checks c ON c.output_id = o.output_id \
-                           WHERE o.spent_by = ?1 AND c.last_verdict = ?2)",
-        )
-        .bind(transaction_id)
-        .bind(super::LOCKED_VERDICT_SPENT_PROVEN)
-        .fetch_optional(self.pool())
-        .await?;
-        Ok(ended.is_some())
+        Ok(chain_on(&mut conn, root_txid).await?.built)
     }
 
     /// The unproven (or failed) transactions of this wallet whose outputs
@@ -503,7 +463,8 @@ impl StorageSqlx {
 
     /// Retire `root_txid` and every unproven descendant (see the module
     /// docs). `req_status` is the root's proven_tx_req status (`"invalid"`
-    /// for a phantom, `"doubleSpend"` for a named competitor); descendants
+    /// for a phantom, `"doubleSpend"` for a named competitor), but one that
+    /// reads `doubleSpend` keeps it; descendants
     /// always get `"invalid"`. With `execute == false` nothing is written:
     /// the report says what would happen (the root's alive check still runs,
     /// so a dry run never proposes retiring a live transaction).
@@ -514,113 +475,191 @@ impl StorageSqlx {
         req_status: &str,
         execute: bool,
     ) -> Result<PoisonReport> {
-        let now = Utc::now();
-        let root_row = sqlx::query(
-            "SELECT transaction_id, status, is_outgoing FROM transactions WHERE txid = ?",
-        )
-        .bind(root_txid)
-        .fetch_optional(self.pool())
-        .await?;
-        let root = root_row.map(|row| {
-            let is_outgoing: i64 = row.get("is_outgoing");
-            PoisonedTx {
-                txid: root_txid.to_string(),
-                transaction_id: row.get("transaction_id"),
-                status: row.get("status"),
-                is_outgoing: is_outgoing != 0,
-                depth: 0,
-            }
-        });
-        let descendants = self.poisoned_descendants(root_txid).await?;
-        if root.is_none() && descendants.is_empty() {
-            return Ok(PoisonReport::new(root_txid, PoisonOutcome::NotFound));
-        }
+        self.retire_chain(services, root_txid, req_status, execute, None)
+            .await
+    }
 
-        // A proven transaction anywhere in the chain means the root is on
-        // chain: refuse, loudly.
-        if let Some(proven) = root
-            .iter()
-            .chain(descendants.iter())
-            .find(|t| t.status == "completed")
-        {
-            tracing::error!(
-                root = %root_txid,
-                proven = %proven.txid,
-                "poisoned chain: a transaction of the chain is PROVEN; the verdict on the root is wrong, nothing retired"
-            );
-            let mut report = PoisonReport::new(
-                root_txid,
-                PoisonOutcome::Refused {
-                    proven_txid: proven.txid.clone(),
-                },
-            );
-            report.chain = root.into_iter().chain(descendants).collect();
-            return Ok(report);
-        }
+    /// [`StorageSqlx::retire_poisoned_chain`] of exactly the set the caller
+    /// judged (#1027). `judged` is the `chain` of a report made with
+    /// `execute == false`. The set is read again in the write that retires it,
+    /// and where that write would end a transaction `judged` does not name,
+    /// one built since, nothing is retired and the answer is
+    /// [`crate::Error::ChainNotJudged`], which names the others: list again,
+    /// judge again.
+    pub async fn retire_judged_chain(
+        &self,
+        services: &dyn WalletServices,
+        root_txid: &str,
+        req_status: &str,
+        judged: &[PoisonedTx],
+    ) -> Result<PoisonReport> {
+        self.retire_chain(services, root_txid, req_status, true, Some(judged))
+            .await
+    }
 
-        // The alive check: the status service knowing the root promotes it
-        // (mempool or chain) and ends the retire.
-        let answer =
-            super::process_action::reconcile_tx_status_via_services(services, root_txid).await;
+    /// Asks the status source about `txid` and, where it holds it (mempool or
+    /// chain), writes what a retire's real run writes for such a root: the
+    /// request `unmined`, a `sending` row `unproven`, the source on record.
+    /// Answers whether it holds it. Retires nothing, whatever the answer
+    /// (#1027); an error where the source could not look.
+    pub async fn raise_if_held(&self, services: &dyn WalletServices, txid: &str) -> Result<bool> {
+        self.held_by_a_source(services, txid, true).await
+    }
+
+    /// The alive check of a root: whether the status source holds it, on
+    /// record then, and `raise`d.
+    async fn held_by_a_source(
+        &self,
+        services: &dyn WalletServices,
+        txid: &str,
+        raise: bool,
+    ) -> Result<bool> {
+        let answer = super::process_action::reconcile_tx_status_via_services(services, txid).await;
         // A question that could not be asked is not an answer, and an orphan
         // is held: nothing of the chain is retired; the caller asks again.
-        answer.refuse_unless_answered(root_txid)?;
-        if answer.is_alive() {
-            // The status service knows it: chain evidence, so no reconciler
-            // re-examines the same root every pass.
-            self.record_broadcast_status_quiet(
-                root_txid,
-                BROADCAST_PROVIDER_CHAIN,
-                BROADCAST_STATUS_SEEN,
-            )
+        answer.refuse_unless_answered(txid)?;
+        if !answer.is_alive() {
+            return Ok(false);
+        }
+        // Chain evidence, so no reconciler re-examines the same root every
+        // pass.
+        self.record_broadcast_status_quiet(txid, BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)
             .await;
-            if execute {
-                sqlx::query(
-                    concat!(
-                        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ?, history = ",
-                        history_when_taken!(),
-                        " WHERE txid = ? AND status IN ('unsent', 'sending', 'unknown', 'callback', 'unconfirmed', 'invalid')"
-                    ),
-                )
-                .bind(now)
-                .bind(root_txid)
-                .write_on(self)
-                .await?;
-                sqlx::query(
-                    "UPDATE transactions SET status = 'unproven', updated_at = ? \
-                     WHERE txid = ? AND status IN ('sending', 'unproven')",
-                )
-                .bind(now)
-                .bind(root_txid)
-                .write_on(self)
-                .await?;
-            }
-            let mut report = PoisonReport::new(root_txid, PoisonOutcome::Alive);
-            report.chain = root.into_iter().chain(descendants).collect();
-            return Ok(report);
-        }
-
-        let mut report = PoisonReport::new(root_txid, PoisonOutcome::Retired);
-        report.chain = root.into_iter().chain(descendants).collect();
-        if !execute {
-            return Ok(report);
-        }
-
-        let poisoned_ids: HashSet<i64> = report.chain.iter().map(|t| t.transaction_id).collect();
-        let chain = report.chain.clone();
-        for tx in &chain {
-            let status = if tx.depth == 0 { req_status } else { "invalid" };
-            self.retire_one_poisoned(
-                Some(services),
-                tx,
-                &poisoned_ids,
-                root_txid,
-                status,
-                now,
-                &mut report,
+        if raise {
+            let now = Utc::now();
+            let mut write = self.write_tx().await?;
+            sqlx::query(
+                concat!(
+                    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ?, history = ",
+                    history_when_taken!(),
+                    " WHERE txid = ? AND status IN ('unsent', 'sending', 'unknown', 'callback', 'unconfirmed', 'invalid')"
+                ),
             )
+            .bind(now)
+            .bind(txid)
+            .execute(&mut *write)
+            .await?;
+            sqlx::query(
+                "UPDATE transactions SET status = 'unproven', updated_at = ? \
+                 WHERE txid = ? AND status IN ('sending', 'unproven')",
+            )
+            .bind(now)
+            .bind(txid)
+            .execute(&mut *write)
+            .await?;
+            super::storage_sqlx::commit(write).await?;
+        }
+        Ok(true)
+    }
+
+    /// The retire of a chain, of the set `judged` alone where one is given.
+    async fn retire_chain(
+        &self,
+        services: &dyn WalletServices,
+        root_txid: &str,
+        req_status: &str,
+        execute: bool,
+        judged: Option<&[PoisonedTx]>,
+    ) -> Result<PoisonReport> {
+        let (chain, held) = {
+            let mut conn = self.pool().acquire().await?;
+            let chain = chain_on(&mut conn, root_txid).await?;
+            if let Some(report) = chain.not_to_retire(root_txid) {
+                return Ok(report);
+            }
+            let held = chain.held_on(self, &mut conn).await?;
+            (chain, held)
+        };
+        // The alive check: the status service knowing the root promotes it
+        // (mempool or chain) and ends the retire.
+        if self.held_by_a_source(services, root_txid, execute).await? {
+            return Ok(chain.report(root_txid, PoisonOutcome::Alive));
+        }
+        if !execute {
+            let outcome = match chain.root_is_held(&held) {
+                true => PoisonOutcome::Held,
+                false => PoisonOutcome::Retired,
+            };
+            return Ok(chain.report_with(root_txid, outcome, &held));
+        }
+
+        // The set as this write finds it: one built on it since the read
+        // above ends with it, or refuses the retire of a set judged without it.
+        let now = Utc::now();
+        let mut write = self.write_tx().await?;
+        let mut chain = chain_on(&mut write, root_txid).await?;
+        if let Some(report) = chain.not_to_retire(root_txid) {
+            write.rollback().await?;
+            return Ok(report);
+        }
+        let held = chain.held_on(self, &mut write).await?;
+        if chain.root_is_held(&held) {
+            write.rollback().await?;
+            let report = chain.report_with(root_txid, PoisonOutcome::Held, &held);
+            tracing::warn!(
+                root = %root_txid,
+                left = ?report.left,
+                marker = "held_payment_not_ended",
+                "poisoned chain: a broadcaster may hold the root, itself or through one built on it; nothing retired"
+            );
+            return Ok(report);
+        }
+        if let Some(judged) = judged {
+            let others = chain.not_named_in(judged, &held);
+            if !others.is_empty() {
+                write.rollback().await?;
+                return Err(crate::Error::ChainNotJudged {
+                    root: root_txid.to_string(),
+                    others,
+                });
+            }
+        }
+        let mut report = chain.report_with(root_txid, PoisonOutcome::Retired, &held);
+        // One ended on a checked double spend keeps every mark and word that
+        // proof wrote.
+        let over = report.chain.iter().filter(|tx| tx.status == "failed");
+        let over: Vec<i64> = over.map(|tx| tx.transaction_id).collect();
+        let shown = double_spends_of(&mut write, &over).await?;
+        let mut touched = report.chain.clone();
+        touched.retain(|tx| {
+            !shown.contains(&tx.transaction_id) && !held.contains_key(&tx.transaction_id)
+        });
+        report.failed = touched.iter().filter(|tx| tx.is_retirable()).count() as u32;
+        invalidated_on(&mut write, &touched, root_txid, &mut report).await?;
+        let root = touched.iter().find(|tx| tx.depth == 0);
+        let roots: Vec<i64> = root.map(|tx| tx.transaction_id).into_iter().collect();
+        if let Some(root) = root {
+            sqlx::query(
+                "UPDATE outputs SET spendable = 0, updated_at = ? \
+                 WHERE transaction_id = ? AND spendable = 1",
+            )
+            .bind(now)
+            .bind(root.transaction_id)
+            .execute(&mut *write)
+            .await?;
+            sqlx::query(
+                "UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? \
+                 WHERE txid = ? AND status NOT IN ('completed', 'doubleSpend')",
+            )
+            .bind(req_status)
+            .bind(now)
+            .bind(root_txid)
+            .execute(&mut *write)
             .await?;
         }
+        let (line, with) = (&mut chain.line, With::WhatNobodyHolds);
+        let mut ended =
+            end_these_on(self, &mut write, line, &roots, &chain.walked, with, now).await?;
+        super::storage_sqlx::commit(write).await?;
+
+        ended.and_dead(root_txid);
+        if let Some(root) = root {
+            ended.and_itself(root.transaction_id, root_txid);
+        }
+        let settled = self.settle_ended(Some(services), &ended).await;
+        report.restored = settled.restored;
+        report.restored_sats = settled.restored_sats;
+        report.kept = settled.kept;
         report.executed = true;
         tracing::warn!(
             root = %root_txid,
@@ -637,198 +676,220 @@ impl StorageSqlx {
         Ok(report)
     }
 
-    /// The descendant half of [`StorageSqlx::retire_poisoned_chain`], for a
-    /// caller that has just retired the root itself
-    /// (`retire_undeliverable_tx`, the broadcast abort). Returns
-    /// `(restored, kept)` over the descendants' outside inputs; nothing
-    /// happens when a descendant is proven. Without `services` no chain
-    /// oracle is available: every outside input stays locked and is
-    /// scheduled for the re-checks (an unknown never releases money).
+    /// Ends what is built on the transaction `root`, which ended before (an
+    /// older store's, or one whose descendants a sync brought), in one write,
+    /// but what a broadcaster may hold (`held.rs`), whose change is withheld
+    /// from here on; how many ended. The outside inputs are asked after its
+    /// commit: without `services` every one stays locked and is scheduled for
+    /// the re-checks. Nothing where one built on it is `completed`, or where
+    /// `root` no longer reads `failed`.
     pub(crate) async fn retire_poisoned_descendants(
         &self,
         services: Option<&dyn WalletServices>,
-        root_txid: &str,
-        root_transaction_id: i64,
-        now: DateTime<Utc>,
-    ) -> Result<(u32, u32)> {
-        self.retire_poisoned_descendants_of(services, root_txid, root_transaction_id, &[], now)
-            .await
-    }
-
-    /// [`StorageSqlx::retire_poisoned_descendants`] walked also from each
-    /// row of `ended` (every row of the root's txid a competitor's checked
-    /// proof ended, the received ones included), so each one's own
-    /// descendants are retired with it.
-    pub(crate) async fn retire_poisoned_descendants_of(
-        &self,
-        services: Option<&dyn WalletServices>,
-        root_txid: &str,
-        root_transaction_id: i64,
-        ended: &[i64],
-        now: DateTime<Utc>,
-    ) -> Result<(u32, u32)> {
-        let descendants = self.poisoned_descendants_with(root_txid, ended).await?;
-        if descendants.is_empty() {
-            return Ok((0, 0));
+        root: i64,
+    ) -> Result<usize> {
+        let mut write = self.write_tx().await?;
+        let mut line = super::spends::built_on(&mut write, &[root]).await?;
+        let word = line.members.get(&root).map(|m| m.status.as_str());
+        if word != Some("failed") {
+            write.rollback().await?;
+            return Ok(0);
         }
-        if let Some(proven) = descendants.iter().find(|t| t.status == "completed") {
-            tracing::error!(
-                root = %root_txid,
-                proven = %proven.txid,
-                "poisoned chain: a descendant is PROVEN; descendants left untouched"
-            );
-            return Ok((0, 0));
+        let now = Utc::now();
+        let built: Vec<i64> = line.walk(&[root]).into_iter().map(|(id, _)| id).collect();
+        let with = With::WhatNobodyHolds;
+        let ending = ending_of(self, &mut write, &line, &[root], &built, with).await?;
+        if ending.standing.is_empty() {
+            // Met at every pass until a proof settles what is held: nothing
+            // is written again.
+            super::contested_change::record_ended_with(&mut write, &line, &[root], now).await?;
+            super::storage_sqlx::commit(write).await?;
+            return Ok(0);
         }
-        #[cfg(test)]
-        if self.take_busy_next_descendant_retire() {
-            return Err(crate::error::Error::StoreBusy {
-                reason: crate::error::StoreBusyReason::SqliteBusy { code: 5 },
-            });
-        }
-        let mut poisoned_ids: HashSet<i64> = descendants.iter().map(|t| t.transaction_id).collect();
-        poisoned_ids.insert(root_transaction_id);
-        poisoned_ids.extend(ended.iter().copied());
-        let mut report = PoisonReport::new(root_txid, PoisonOutcome::Retired);
-        for tx in &descendants {
-            self.retire_one_poisoned(
-                services,
-                tx,
-                &poisoned_ids,
-                root_txid,
-                "invalid",
-                now,
-                &mut report,
-            )
-            .await?;
-        }
+        let ended = end_rows_on(&mut write, &mut line, &[root], ending, now).await?;
+        super::storage_sqlx::commit(write).await?;
+        let settled = self.settle_ended(services, &ended).await;
         tracing::warn!(
-            root = %root_txid,
-            descendants = descendants.len(),
-            failed = report.failed,
-            restored = report.restored,
-            kept_locked = report.kept,
-            invalidated = report.invalidated,
-            "poisoned chain: descendants of the retired transaction retired too"
+            root,
+            descendants = ended.with_it.len(),
+            restored = settled.restored,
+            kept_locked = settled.kept,
+            "poisoned chain: descendants of an ended transaction ended too"
         );
-        Ok((report.restored, report.kept))
+        Ok(ended.with_it.len())
+    }
+}
+
+/// A transaction and what is built on it, as one read finds them.
+struct Chain {
+    line: Line,
+    /// Its row, where the store holds one.
+    root: Option<PoisonedTx>,
+    /// Every transaction built on it, the nearest first.
+    walked: Vec<i64>,
+    /// Those of `walked` a retire has something to do with: one that ended and
+    /// holds no coin is walked through and has nothing left to retire.
+    built: Vec<PoisonedTx>,
+}
+
+impl Chain {
+    fn report(&self, root_txid: &str, outcome: PoisonOutcome) -> PoisonReport {
+        let mut report = PoisonReport::new(root_txid, outcome);
+        report.chain = self.root.iter().chain(&self.built).cloned().collect();
+        report
     }
 
-    /// Retire one transaction of a poisoned set: outside inputs released on
-    /// verification (kept ones scheduled for re-checks), own outputs
-    /// invalidated, `failed`, req at `req_status`, memory `rejected`. A
-    /// non-retirable status (already `failed`) still gets its outputs
-    /// invalidated and its locked inputs re-examined. Without `services`
-    /// every outside input is kept and scheduled.
-    ///
-    /// "Not in the unspent set" is a real spend only when the coin's source
-    /// is on chain (proven in this wallet, or known to the status service);
-    /// a source the index has not seen yet makes the answer `Unknown`, so
-    /// the coin is re-checked instead of being written off as spent.
-    #[allow(clippy::too_many_arguments)]
-    async fn retire_one_poisoned(
+    /// [`Self::report`], with those of `held` it leaves.
+    fn report_with(
         &self,
-        services: Option<&dyn WalletServices>,
-        tx: &PoisonedTx,
-        poisoned_ids: &HashSet<i64>,
         root_txid: &str,
-        req_status: &str,
-        now: DateTime<Utc>,
-        report: &mut PoisonReport,
-    ) -> Result<()> {
-        // A transaction already ended on a checked double spend (`failed`,
-        // a `spent-proven` verdict at one of its inputs) keeps every mark
-        // and word that proof wrote: none of its inputs' verdicts and no
-        // word of its request is rewritten by a walk that merely does not
-        // know. Read now, not from the walk's snapshot, so a row ended
-        // after the walk began is kept too. Its own descendants were
-        // walked when it was ended; the walk reaches them through it and
-        // writes them the same `invalid` word.
-        if self
-            .ended_on_checked_double_spend(tx.transaction_id)
-            .await?
-        {
-            tracing::info!(
-                txid = %tx.txid,
-                root = %root_txid,
-                marker = "poisoned_walk_kept_checked_double_spend",
-                "poisoned chain: a descendant already ended on a checked double spend keeps its marks and its word"
-            );
-            return Ok(());
-        }
-        // Inputs: each asked of the chain first, with no lock held, and only
-        // a coin from OUTSIDE the poisoned set. What the answers release is
-        // written below, in the write that ends the transaction.
-        let inputs = sqlx::query(
-            "SELECT o.output_id, o.transaction_id AS parent_id, t.txid AS source_txid, \
-                    o.vout, o.locking_script, o.satoshis \
-             FROM outputs o JOIN transactions t ON o.transaction_id = t.transaction_id \
-             WHERE o.spent_by = ?",
-        )
-        .bind(tx.transaction_id)
-        .fetch_all(self.pool())
-        .await?;
-        // (output, its source, vout, satoshis) an explorer lists unspent.
-        let mut unspent: Vec<(i64, String, i64, i64)> = Vec::new();
-        let mut scripts = KeptScripts::default();
-        for input in &inputs {
-            let output_id: i64 = input.get("output_id");
-            let parent_id: i64 = input.get("parent_id");
-            let source_txid: Option<String> = input.get("source_txid");
-            let source_txid = source_txid.unwrap_or_default();
-            let vout: i64 = input.get("vout");
-            let satoshis: i64 = input.get("satoshis");
-            if poisoned_ids.contains(&parent_id) || source_txid == root_txid {
-                tracing::debug!(
-                    txid = %tx.txid,
-                    source = %source_txid,
-                    vout,
-                    "poisoned chain: input comes from the poisoned set, stays dead"
-                );
-                continue;
-            }
-            let script = self
-                .script_to_ask_with(&mut scripts, output_id, input.get("locking_script"))
-                .await?;
-            let verdict =
-                coin_verdict(services, &source_txid, vout as u32, script.as_deref()).await;
-            match verdict {
-                UtxoVerdict::UnspentHint => {
-                    unspent.push((output_id, source_txid, vout, satoshis));
-                }
-                verdict @ (UtxoVerdict::Spent | UtxoVerdict::SpentHint | UtxoVerdict::Unknown) => {
-                    report.kept += 1;
-                    // Only a proven spend is written as terminal; a hint
-                    // and an unknown are asked again on the cadence.
-                    let label = locked_verdict_label(verdict);
-                    tracing::info!(
-                        txid = %tx.txid,
-                        source = %source_txid,
-                        vout,
-                        satoshis,
-                        verdict = label,
-                        "poisoned chain: outside input in no unspent set, stays LOCKED and is re-checked later"
-                    );
-                    self.schedule_locked_input_check(output_id, label).await;
-                }
-            }
-        }
+        outcome: PoisonOutcome,
+        held: &HashMap<i64, Held>,
+    ) -> PoisonReport {
+        let mut report = self.report(root_txid, outcome);
+        let left = report.chain.iter().filter_map(|tx| {
+            Some(LeftTx {
+                txid: tx.txid.clone(),
+                transaction_id: tx.transaction_id,
+                why: held.get(&tx.transaction_id)?.why(),
+            })
+        });
+        report.left = left.collect();
+        report
+    }
 
-        // Own outputs never fund anything again. A received transaction's
-        // outputs are internalized payments: every one of them traces to a
-        // phantom source, whether still spendable (the balance overstated
-        // by it) or already spent by a poisoned child.
-        let outputs = sqlx::query(
-            "SELECT output_id, vout, satoshis, spendable, spent_by FROM outputs \
-             WHERE transaction_id = ? ORDER BY vout",
+    /// Those of the chain a broadcaster may hold.
+    async fn held_on(
+        &self,
+        storage: &StorageSqlx,
+        conn: &mut SqliteConnection,
+    ) -> Result<HashMap<i64, Held>> {
+        let root = self.root.iter().map(|root| root.transaction_id);
+        let ids: Vec<i64> = root.chain(self.walked.iter().copied()).collect();
+        storage.held_on(conn, &self.line, &ids).await
+    }
+
+    /// Whether the root stands and is held. One that ended before does not
+    /// stand, whatever holds what is built on it.
+    fn root_is_held(&self, held: &HashMap<i64, Held>) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| root.status != "failed" && held.contains_key(&root.transaction_id))
+    }
+
+    /// The report of a chain no retire may end: there is none, or one of it
+    /// is proven, so that the verdict on the root is wrong.
+    fn not_to_retire(&self, root_txid: &str) -> Option<PoisonReport> {
+        if self.root.is_none() && self.built.is_empty() {
+            return Some(PoisonReport::new(root_txid, PoisonOutcome::NotFound));
+        }
+        let mut chain = self.root.iter().chain(&self.built);
+        let proven_txid = chain.find(|t| t.status == "completed")?.txid.clone();
+        tracing::error!(
+            root = %root_txid,
+            proven = %proven_txid,
+            "poisoned chain: a transaction of the chain is PROVEN; the verdict on the root is wrong, nothing retired"
+        );
+        Some(self.report(root_txid, PoisonOutcome::Refused { proven_txid }))
+    }
+
+    /// Those a retire would end that `judged` does not name: by txid, or by
+    /// row for an action not signed yet.
+    fn not_named_in(&self, judged: &[PoisonedTx], held: &HashMap<i64, Held>) -> Vec<String> {
+        let judged: HashSet<i64> = judged.iter().map(|t| t.transaction_id).collect();
+        let chain = self.root.iter().chain(&self.built);
+        chain
+            .filter(|t| t.is_retirable() && !judged.contains(&t.transaction_id))
+            .filter(|t| !held.contains_key(&t.transaction_id))
+            .map(|t| match t.txid.as_str() {
+                "" => format!("unsigned action (transaction_id {})", t.transaction_id),
+                txid => txid.to_string(),
+            })
+            .collect()
+    }
+}
+
+/// [`Chain`] of `root_txid`, read on `conn`.
+async fn chain_on(conn: &mut SqliteConnection, root_txid: &str) -> Result<Chain> {
+    let root: Option<i64> =
+        sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ? LIMIT 1")
+            .bind(root_txid)
+            .fetch_optional(&mut *conn)
+            .await?;
+    // A root this wallet holds no row of (a coin received from a transaction
+    // it never recorded) is found by its own outputs, and what spends them is
+    // the walk's first step.
+    let from = match root {
+        Some(root) => vec![root],
+        None => super::spends::spenders_of(conn, root_txid).await?,
+    };
+    let line = super::spends::built_on(conn, &from).await?;
+    let mut walked = line.walk(&from);
+    if root.is_none() {
+        let first = from.iter().map(|id| (*id, 1));
+        walked = first
+            .chain(walked.iter().map(|(id, depth)| (*id, depth + 1)))
+            .collect();
+    }
+    let mut built = Vec::new();
+    for (id, depth) in &walked {
+        built.extend(poisoned_on(conn, *id, *depth).await?);
+    }
+    let root = match root {
+        Some(id) => poisoned_on(conn, id, 0).await?,
+        None => None,
+    };
+    Ok(Chain {
+        line,
+        root,
+        walked: walked.into_iter().map(|(id, _)| id).collect(),
+        built,
+    })
+}
+
+/// The row `id` as one of a chain at `depth`; `None` for one built on the root
+/// that ended and holds no coin.
+async fn poisoned_on(
+    conn: &mut SqliteConnection,
+    id: i64,
+    depth: u32,
+) -> Result<Option<PoisonedTx>> {
+    let row = sqlx::query(
+        "SELECT txid, status, is_outgoing FROM transactions t WHERE transaction_id = ?1 \
+         AND (?2 = 0 OR status <> 'failed' OR EXISTS \
+              (SELECT 1 FROM outputs o WHERE o.spent_by = t.transaction_id))",
+    )
+    .bind(id)
+    .bind(depth)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|row| PoisonedTx {
+        txid: row.get::<Option<String>, _>("txid").unwrap_or_default(),
+        transaction_id: id,
+        status: row.get("status"),
+        is_outgoing: row.get::<i64, _>("is_outgoing") != 0,
+        depth,
+    }))
+}
+
+/// What the retire of `chain` closes, into `report`, read ahead of its writes.
+/// A received transaction's outputs are internalized payments: every one of
+/// them traces to a phantom source, whether still spendable (the balance
+/// overstated by it) or already spent by a poisoned child.
+async fn invalidated_on(
+    conn: &mut SqliteConnection,
+    chain: &[PoisonedTx],
+    root_txid: &str,
+    report: &mut PoisonReport,
+) -> Result<()> {
+    for tx in chain {
+        let outputs: Vec<(i64, i64, bool)> = sqlx::query_as(
+            "SELECT vout, satoshis, spendable FROM outputs WHERE transaction_id = ? ORDER BY vout",
         )
         .bind(tx.transaction_id)
-        .fetch_all(self.pool())
+        .fetch_all(&mut *conn)
         .await?;
-        for output in &outputs {
-            let vout: i64 = output.get("vout");
-            let satoshis: i64 = output.get("satoshis");
-            let spendable: bool = output.get("spendable");
-            let spent_by: Option<i64> = output.get("spent_by");
+        for (vout, satoshis, spendable) in outputs {
             if spendable {
                 report.invalidated += 1;
                 report.invalidated_sats += satoshis.max(0);
@@ -840,7 +901,6 @@ impl StorageSqlx {
                     satoshis,
                     root = %root_txid,
                     was_spendable = spendable,
-                    spent_by = ?spent_by,
                     "internalized payment traces to a phantom source transaction; unspendable (the balance overstated by this amount)"
                 );
                 report.internalized.push(InternalizedPhantom {
@@ -850,152 +910,6 @@ impl StorageSqlx {
                 });
             }
         }
-
-        // The req, then the transaction: a retire interrupted between the
-        // two leaves an `invalid` req on a live row, which review_status's
-        // first check fails and its descendants check then retires from. One
-        // proven since the walk, itself or by one built on it, is left whole.
-        let mut write = self.write_tx().await?;
-        if !self.may_end_on(&mut write, tx).await? {
-            write.rollback().await?;
-            return Ok(());
-        }
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? \
-             WHERE txid = ? AND status NOT IN ('completed')",
-        )
-        .bind(req_status)
-        .bind(now)
-        .bind(&tx.txid)
-        .execute(&mut *write)
-        .await?;
-        super::storage_sqlx::commit(write).await?;
-        #[cfg(test)]
-        if self.take_cut_next_retirement() {
-            return Err(crate::error::Error::StoreBusy {
-                reason: crate::error::StoreBusyReason::SqliteBusy { code: 5 },
-            });
-        }
-        let ended = self.end_poisoned(tx, &unspent, now, report).await?;
-        if !ended {
-            return Ok(());
-        }
-
-        // No provider ever skips it again. (An action not signed has no txid.)
-        if !tx.txid.is_empty() {
-            self.mark_broadcast_rejected_quiet(&tx.txid).await;
-        }
-
-        tracing::warn!(
-            txid = %tx.txid,
-            depth = tx.depth,
-            root = %root_txid,
-            was = %tx.status,
-            "poisoned chain: transaction retired"
-        );
-        Ok(())
     }
-
-    /// Whether the walk may still end `tx`: its row is there, not
-    /// `completed`, and no transaction built on it shows it in the chain.
-    async fn may_end_on(&self, conn: &mut sqlx::SqliteConnection, tx: &PoisonedTx) -> Result<bool> {
-        let word: Option<String> =
-            sqlx::query_scalar("SELECT status FROM transactions WHERE transaction_id = ?")
-                .bind(tx.transaction_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        let proven = word.is_none_or(|word| word == "completed")
-            || !super::contested_change::shown_mined_on(conn, &[tx.transaction_id])
-                .await?
-                .is_empty();
-        if proven {
-            tracing::warn!(
-                txid = %tx.txid,
-                "poisoned chain: proven since the walk, left as it is"
-            );
-        }
-        Ok(!proven)
-    }
-
-    /// THE WRITE THAT ENDS ONE OF THE CHAIN, all of it or none: a coin is
-    /// freed only in the write that ends the transaction it was held for.
-    /// `tx` `failed` (one ended already stays so), its own outputs
-    /// unspendable, and each of `unspent` it still holds given back, but one
-    /// a checked proof showed spent or another standing transaction spends.
-    /// A row `completed` since the walk read it is left whole: `false`.
-    async fn end_poisoned(
-        &self,
-        tx: &PoisonedTx,
-        unspent: &[(i64, String, i64, i64)],
-        now: DateTime<Utc>,
-        report: &mut PoisonReport,
-    ) -> Result<bool> {
-        let mut write = self.write_tx().await?;
-        if !self.may_end_on(&mut write, tx).await? {
-            write.rollback().await?;
-            return Ok(false);
-        }
-        let failed = sqlx::query(
-            "UPDATE transactions SET status = 'failed', updated_at = ? \
-             WHERE transaction_id = ? AND status <> 'failed'",
-        )
-        .bind(now)
-        .bind(tx.transaction_id)
-        .execute(&mut *write)
-        .await?
-        .rows_affected();
-        sqlx::query("UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ?")
-            .bind(now)
-            .bind(tx.transaction_id)
-            .execute(&mut *write)
-            .await?;
-        let mut released = Vec::new();
-        for (output_id, ..) in unspent {
-            // A coin a checked proof showed spent stays locked: an
-            // explorer's unspent set never releases it.
-            let freed = sqlx::query(
-                "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? \
-                 WHERE output_id = ? AND spent_by = ? \
-                   AND NOT EXISTS (SELECT 1 FROM locked_input_checks c \
-                                   WHERE c.output_id = outputs.output_id AND c.last_verdict = ?)",
-            )
-            .bind(now)
-            .bind(output_id)
-            .bind(tx.transaction_id)
-            .bind(super::LOCKED_VERDICT_SPENT_PROVEN)
-            .execute(&mut *write)
-            .await?
-            .rows_affected();
-            if freed > 0 {
-                released.push(*output_id);
-            }
-        }
-        let spent = super::stored_spenders::close_if_spent_here(
-            &mut write,
-            &released,
-            Some(tx.transaction_id),
-        )
-        .await?;
-        super::contested_change::record_ended_on(&mut write, tx.transaction_id, now).await?;
-        super::storage_sqlx::commit(write).await?;
-        report.failed += failed as u32;
-        for (output_id, source_txid, vout, satoshis) in unspent {
-            let restored = released.contains(output_id) && !spent.contains(output_id);
-            if restored {
-                report.restored += 1;
-                report.restored_sats += (*satoshis).max(0);
-            } else {
-                report.kept += 1;
-            }
-            tracing::warn!(
-                txid = %tx.txid,
-                source = %source_txid,
-                vout,
-                satoshis,
-                restored,
-                "poisoned chain: outside input in an explorer's unspent set (a hint), restored to coin selection unless a proof or another transaction that stands spends it"
-            );
-        }
-        Ok(true)
-    }
+    Ok(())
 }

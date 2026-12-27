@@ -1866,7 +1866,18 @@ async fn a_grandparent_is_held_from_the_start() -> bool {
     let pass = s.store.send_waiting_transactions(Duration::from_secs(30));
     pass.await.unwrap();
     assert_eq!(s.calls.load(SeqCst), posted + 1, "its own next post");
-    // Nothing is in flight and every broadcaster refused it.
+    // Nothing is in flight and every broadcaster refused it; its child reads
+    // as taken, and holds it until it does not.
+    assert_eq!(
+        s.abort_holding(&grandparent, &coins).await,
+        ("refused", false)
+    );
+    s.reads(&parent, "sending").await;
+    // Each one built on it posted alone, refused, and it again.
+    let child = s.newest().await;
+    for txid in [&child, &parent, &grandparent] {
+        passes_over(&s, txid, REFUSED).await;
+    }
     assert_eq!(
         s.abort_holding(&grandparent, &coins).await,
         ("aborted", true)
@@ -2406,12 +2417,20 @@ async fn a_carrying_post_reports_on_the_payment_whatever_started_since() {
     println!("R6 (c) a post alone that reaches one of the two: {one_reached:?}");
     assert_eq!(one_reached, ("refused", false), "the other is not known");
     passes_over(&s, &t, REFUSED).await;
+    assert_eq!(
+        s.abort_holding(&t, &coins).await,
+        ("refused", false),
+        "the receipt's own posts carried it, one broadcaster silent about them"
+    );
+    passes_over(&s, &receipt, REFUSED).await;
+    passes_over(&s, &t, REFUSED).await;
     assert_eq!(s.abort_holding(&t, &coins).await, ("aborted", true));
 }
 
 /// (d) A STORED `sendWith` WITH NOTHING LEFT TO SEND WRITES NO START: its one
 /// handle moved on between the read and the write, so no post follows, and
-/// the payment its bundle carried has no mark and is still abortable.
+/// the payment its bundle carried has no mark. The child reads as taken, and
+/// holds it; with no take of the child it is abortable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_send_with_nothing_left_to_send_leaves_no_mark() {
     let (s, lands) = landing_scene().await;
@@ -2438,6 +2457,13 @@ async fn a_stored_send_with_nothing_left_to_send_leaves_no_mark() {
         println!("R6 (d) {record:?}");
         assert!(!record.written_as_leaving && !record.unanswered);
     }
+    assert_eq!(s.abort_holding(&t, &coins).await, ("refused", false));
+    s.reads(&child, "sending").await;
+    sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?")
+        .bind(&child)
+        .execute(s.store.writer())
+        .await
+        .unwrap();
     assert_eq!(s.abort_holding(&t, &coins).await, ("aborted", true));
 }
 
@@ -2561,7 +2587,8 @@ async fn one_out(
 /// (1) AN UNGUARDED START LEAVES NO OTHER POST ALONE. While a post of the
 /// payment is out, a host starts one whose bundle carries the payment, with
 /// no guard. In both orders of report, every broadcaster refusing in each:
-/// the abort is refused until a post of the payment, alone, is refused.
+/// the abort is refused until a post of the payment, alone, is refused, and
+/// one of the child, which carried it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_with_no_guard_leaves_no_other_post_alone() {
     let mut wrong = Vec::new();
@@ -2588,9 +2615,14 @@ async fn a_start_with_no_guard_leaves_no_other_post_alone() {
             }
             let alone = s.abort_holding(&t, &coins).await;
             let name = format!("{door:?}, the host reports first {host_first}");
-            println!("R7 (1) {name}: both out {both:?}; one reported {one:?}; both {other:?}; a post alone {alone:?}");
-            let held = [both, one, other] == [("refused", false); 3];
-            if !held || alone != ("aborted", true) {
+            // The host's post of the child was under no guard: a post of the
+            // child alone, refused, lets both go.
+            passes_over(&s, &child, REFUSED).await;
+            passes_over(&s, &t, REFUSED).await;
+            let settled = s.abort_holding(&t, &coins).await;
+            let held = [both, one, other, alone] == [("refused", false); 4];
+            println!("R7 (1) {name}: both out {both:?}; one reported {one:?}; both {other:?}; a post alone {alone:?}; and one of the child {settled:?}");
+            if !held || settled != ("aborted", true) {
                 wrong.push(name);
             }
         }

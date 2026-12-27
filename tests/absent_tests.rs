@@ -382,6 +382,54 @@ async fn a_payment_is_offered_again_only_when_every_source_answers_that_it_is_ab
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// No post of `txid` is on record: no broadcaster may hold it.
+async fn never_posted(store: &StorageSqlx, txid: &str) {
+    for forget in [
+        "DELETE FROM action_records WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET history = '{}' WHERE txid = ?",
+    ] {
+        let write = sqlx::query(forget).bind(txid);
+        write.execute(store.writer()).await.unwrap();
+    }
+}
+
+/// A payment whose post no broadcaster answered may be with one: no answer
+/// of a status source, `unknown` from every one among them, lets a host
+/// retire it.
+#[tokio::test]
+async fn a_payment_a_broadcaster_may_hold_is_not_ended_by_its_absence() {
+    let mut wrong = Vec::new();
+    for n in 0..cases("").len() {
+        for poisoned in [false, true] {
+            let (wallet, t) = paid(false).await;
+            let (name, says, word) = cases(&t).swap_remove(n);
+            let (_table, services) = ladder(&t, says);
+            let store = wallet.storage();
+            let answer = if poisoned {
+                let call = store.retire_poisoned_chain(&*services, &t, "invalid", true);
+                format!("{:?}", call.await.map_err(|e| e.to_string()))
+            } else {
+                let call = store.retire_undeliverable_txid(&*services, &t, "invalid");
+                format!("{:?}", call.await.map_err(|e| e.to_string()))
+            };
+            let row: String = sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
+                .bind(&t)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            let expected = if word == "known" {
+                "unproven"
+            } else {
+                "sending"
+            };
+            if row != expected {
+                wrong.push(format!("{name}, poisoned {poisoned}: {row}, {answer}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The retire of a payment nobody took frees its coins on `unknown` alone;
 /// short of it, an orphan included, the call ends nothing.
 #[tokio::test]
@@ -393,6 +441,7 @@ async fn a_payment_is_retired_only_when_every_source_answers_that_it_is_absent()
             let (name, says, word) = cases(&t).swap_remove(n);
             let (_table, services) = ladder(&t, says);
             let store = wallet.storage();
+            never_posted(store, &t).await;
             let answer = if poisoned {
                 let call = store.retire_poisoned_chain(&*services, &t, "invalid", true);
                 format!("{:?}", call.await.map_err(|e| e.to_string()))
@@ -429,6 +478,7 @@ async fn a_received_payment_ends_only_when_every_source_answers_that_it_is_absen
     for n in 0..cases("").len() {
         let (wallet, t) = paid(false).await;
         let store = wallet.storage();
+        never_posted(store, &t).await;
         let long_ago = (chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339();
         let offers = json!({"posts": 9, "lastAt": long_ago, "triedAt": long_ago});
         for sql in [

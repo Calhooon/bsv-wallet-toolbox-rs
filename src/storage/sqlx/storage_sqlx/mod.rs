@@ -346,18 +346,10 @@ pub struct StorageSqlx {
     /// before writing.
     #[cfg(test)]
     busy_next_status_write: Arc<std::sync::atomic::AtomicBool>,
-    /// Tests only: the next descendants' retirement answers busy before
-    /// writing.
-    #[cfg(test)]
-    busy_next_descendant_retire: Arc<std::sync::atomic::AtomicBool>,
     /// Tests only: the next certificate field insert answers busy, inside
     /// its write transaction.
     #[cfg(test)]
     busy_next_certificate_field: Arc<std::sync::atomic::AtomicU32>,
-    /// Tests only: the next poisoned retirement is cut between its req
-    /// write and its status write.
-    #[cfg(test)]
-    cut_next_retirement: Arc<std::sync::atomic::AtomicBool>,
     /// Tests only: every handout of the writer connection, counted by the
     /// writer pool's hooks (a fresh connection and an idle one both).
     #[cfg(test)]
@@ -397,11 +389,7 @@ impl Clone for StorageSqlx {
             #[cfg(test)]
             busy_next_status_write: Arc::clone(&self.busy_next_status_write),
             #[cfg(test)]
-            busy_next_descendant_retire: Arc::clone(&self.busy_next_descendant_retire),
-            #[cfg(test)]
             busy_next_certificate_field: Arc::clone(&self.busy_next_certificate_field),
-            #[cfg(test)]
-            cut_next_retirement: Arc::clone(&self.cut_next_retirement),
             #[cfg(test)]
             writer_acquires: Arc::clone(&self.writer_acquires),
         }
@@ -568,11 +556,7 @@ impl StorageSqlx {
             #[cfg(test)]
             busy_next_status_write: Default::default(),
             #[cfg(test)]
-            busy_next_descendant_retire: Default::default(),
-            #[cfg(test)]
             busy_next_certificate_field: Default::default(),
-            #[cfg(test)]
-            cut_next_retirement: Default::default(),
             #[cfg(test)]
             writer_acquires,
         };
@@ -695,21 +679,6 @@ impl StorageSqlx {
         Ok(())
     }
 
-    /// Tests only: the next `retire_poisoned_descendants` answers busy
-    /// before its first write, as a store held by another process would.
-    #[cfg(test)]
-    pub(crate) fn busy_next_descendant_retire(&self) {
-        self.busy_next_descendant_retire
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Tests only: takes the busy `busy_next_descendant_retire` armed.
-    #[cfg(test)]
-    pub(crate) fn take_busy_next_descendant_retire(&self) -> bool {
-        self.busy_next_descendant_retire
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-    }
-
     /// Tests only: the next certificate field insert
     /// (`insert_certificate_with_fields`) answers busy, inside the write
     /// transaction that inserted the certificate, which rolls back.
@@ -747,22 +716,6 @@ impl StorageSqlx {
                 Err(now) => n = now,
             }
         }
-    }
-
-    /// Tests only: the next `retire_one_poisoned` stops between its first
-    /// write (the req) and its second (the transaction's status) with a
-    /// busy, as a process dying there would leave it.
-    #[cfg(test)]
-    pub(crate) fn cut_next_retirement(&self) {
-        self.cut_next_retirement
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Tests only: takes the cut `cut_next_retirement` armed.
-    #[cfg(test)]
-    pub(crate) fn take_cut_next_retirement(&self) -> bool {
-        self.cut_next_retirement
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The in-flight pre-check picks of this process (`createAction`).
