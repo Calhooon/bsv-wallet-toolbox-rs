@@ -319,7 +319,8 @@ impl StorageSqlx {
     /// If a status source holds `txid` (known or mined), promote it: the
     /// request `unmined`, the transaction `unproven`. Returns the alive
     /// check's answer, [`AliveCheck::Alive`] only where the take was applied
-    /// (a competitor's checked proof standing raises nothing: not alive).
+    /// (a competitor's checked proof standing raises nothing, nor does one
+    /// that has beaten what it is built on: not alive).
     pub(super) async fn promote_if_alive(
         &self,
         services: &dyn WalletServices,

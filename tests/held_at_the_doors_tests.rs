@@ -11,11 +11,15 @@ mod standing;
 
 use async_trait::async_trait;
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::transaction::ChainTracker;
-use bsv_rs::transaction::{MerklePath, Transaction, TransactionInput, TransactionOutput};
+use bsv_rs::transaction::{
+    ChainTracker, ChainTrackerError, MerklePath, Transaction, TransactionInput, TransactionOutput,
+};
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::*;
-use bsv_wallet_toolbox_rs::{MonitorStorage, Result as ToolboxResult, StorageSqlx};
+use bsv_wallet_toolbox_rs::storage::sqlx::PoisonOutcome;
+use bsv_wallet_toolbox_rs::{
+    MonitorStorage, Result as ToolboxResult, StorageSqlx, WalletStorageProvider,
+};
 use standing::*;
 
 struct Line {
@@ -457,6 +461,8 @@ async fn an_old_word_of_a_status_source_keeps_no_beaten_line() {
         for gate in [HEIGHT - 1, HEIGHT] {
             let line = beaten("unproven").await;
             let of = if of_the_root { &line.p } else { &line.h };
+            // Heard before the proof was at the depth.
+            at_the_gate(&line.store, HEIGHT - 1).await;
             line.store
                 .mark_transaction_seen_on_network_by(of, "chain")
                 .await
@@ -531,4 +537,248 @@ async fn an_explorers_unspent_word_gives_back_no_coin_a_proof_shows_lost() {
     let want = "P failed/invalid H failed/invalid coins [\"P\", \"free,nobody\"]";
     assert_eq!(after, want);
     assert_eq!((report.restored, report.kept), (1, 1));
+}
+
+/// Every status source answers `status` of `txid`, and every coin reads
+/// `unspent`.
+fn says(txid: &str, status: &str, unspent: bool) -> MockWalletServices {
+    MockWalletServices::builder()
+        .is_utxo_response(MockResponse::Success(unspent))
+        .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            name: "status".into(),
+            status: "success".into(),
+            error: None,
+            results: vec![TxStatusDetail::new(txid, status, Some(0))],
+        }))
+        .build()
+}
+
+/// Headers whose service answers nobody.
+struct NoHeaders;
+
+#[async_trait]
+impl ChainTracker for NoHeaders {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, ChainTrackerError> {
+        Err(ChainTrackerError::NetworkError("down".into()))
+    }
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        Err(ChainTrackerError::NetworkError("down".into()))
+    }
+}
+
+/// What keeps a source's word of P from being applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Against {
+    /// X, which another device of the wallet's recorded, is proven short of
+    /// the depth.
+    ShortOfTheGate,
+    /// The same, its root on no record and confirmed when asked.
+    ConfirmedWhenAsked,
+    /// The same, and no header service answers.
+    NobodyAnswers,
+    /// P ended on X's proof, and the depth asked was raised since.
+    EndedOnEvidence,
+    /// P was given up and no copy of its bytes hashes to its txid.
+    NoBytes,
+}
+
+async fn against(what: Against) -> Line {
+    let line = line().await;
+    let store = &line.store;
+    set_words(store, &line.h, "failed", "invalid").await;
+    by_bytes_alone(&line).await;
+    set_words(store, &line.p, "sending", "unsent").await;
+    let x = spending(&line.funds[0]);
+    match what {
+        Against::EndedOnEvidence => {
+            proof_row(store, &x, true).await;
+            aborted_or_retired(&line, "retire", &line.p).await.unwrap();
+        }
+        Against::NoBytes => {
+            abort(&line.w, &line.p).await;
+            let row = "UPDATE transactions SET raw_tx = NULL WHERE txid = ?";
+            sql(store, row, &line.p).await;
+            let request = "UPDATE proven_tx_reqs SET raw_tx = x'00' WHERE txid = ?";
+            sql(store, request, &line.p).await;
+        }
+        _ => {
+            proof_row(store, &x, what == Against::ShortOfTheGate).await;
+            sqlx::query(
+                "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
+                 version, lock_time, description, txid, raw_tx) \
+                 SELECT user_id, 'unproven', 'x', 1, 777, 1, 0, 'another device', ?1, ?2 \
+                 FROM transactions WHERE txid = ?3",
+            )
+            .bind(x.id())
+            .bind(x.to_binary())
+            .bind(&line.p)
+            .execute(store.writer())
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE outputs SET spendable = 0, spent_by = \
+                 (SELECT transaction_id FROM transactions WHERE txid = ?1) WHERE txid = ?2",
+            )
+            .bind(x.id())
+            .bind(&line.funds[0])
+            .execute(store.writer())
+            .await
+            .unwrap();
+            store.index_inputs_again().await.unwrap();
+        }
+    }
+    at_the_gate(store, HEIGHT - 1).await;
+    if what == Against::NobodyAnswers {
+        store
+            .set_chain_tracker(std::sync::Arc::new(NoHeaders))
+            .await;
+    }
+    line
+}
+
+/// The words the memory of broadcasts holds of `txid`.
+async fn memory(store: &StorageSqlx, txid: &str) -> Vec<String> {
+    let rows = "SELECT provider || ' ' || status FROM broadcast_seen WHERE txid = ? ORDER BY 1";
+    let rows = sqlx::query_scalar(rows).bind(txid);
+    rows.fetch_all(store.pool()).await.unwrap()
+}
+
+/// A status source holds P and its word cannot be applied: the raise answers
+/// no, the retire of the chain retires nothing and says why, nothing is
+/// recorded, and each later call answers as if the source had not been asked.
+#[tokio::test]
+async fn a_sources_word_that_is_not_applied_is_not_recorded_and_changes_no_later_answer() {
+    let mut wrong = Vec::new();
+    for what in [
+        Against::ShortOfTheGate,
+        Against::ConfirmedWhenAsked,
+        Against::NobodyAnswers,
+        Against::EndedOnEvidence,
+        Against::NoBytes,
+    ] {
+        for then in ["abort", "retire", "chain"] {
+            let mut answers = Vec::new();
+            for call in ["none", "raise", "chain", "dry run"] {
+                let line = against(what).await;
+                let (store, p) = (&line.store, &line.p);
+                let before = (read(&line).await, memory(store, p).await);
+                let known = says(p, "known", false);
+                let right = match call {
+                    "none" => true,
+                    "raise" => !store.raise_if_held(&known, p).await.unwrap(),
+                    _ => {
+                        let real = call == "chain";
+                        let done = store.retire_poisoned_chain(&known, p, "invalid", real);
+                        let report = done.await.unwrap();
+                        match real {
+                            true => {
+                                report.outcome == PoisonOutcome::Held
+                                    && !report.executed
+                                    && report.left.len() == 1
+                                    && report.left[0].txid == *p
+                            }
+                            false => report.outcome == PoisonOutcome::Alive,
+                        }
+                    }
+                };
+                let after = (read(&line).await, memory(store, p).await);
+                if !right || after != before {
+                    wrong.push(format!("{what:?} {call}: {right} {before:?} -> {after:?}"));
+                }
+                let later = match then {
+                    "chain" => {
+                        let gone = absent(p);
+                        let done = store.retire_poisoned_chain(&gone, p, "invalid", true);
+                        format!("{:?}", done.await.map(|r| (r.outcome, r.failed)))
+                    }
+                    road => format!("{:?}", aborted_or_retired(&line, road, p).await),
+                };
+                let later = later.replace(p.as_str(), "P");
+                answers.push((call, format!("{later} -> {}", read(&line).await)));
+            }
+            for (call, answer) in &answers[1..] {
+                if *answer != answers[0].1 {
+                    let without = &answers[0].1;
+                    wrong.push(format!(
+                        "{what:?} {call}, {then}: {answer}\n  not {without}"
+                    ));
+                }
+            }
+        }
+    }
+    told(&wrong);
+}
+
+/// The climb of a chain passes a parent a source holds: its word is on record
+/// only where it could be applied.
+#[tokio::test]
+async fn the_climb_records_no_word_that_could_not_be_applied() {
+    for (stands_against, recorded) in [(true, false), (false, true)] {
+        let line = match stands_against {
+            true => against(Against::ShortOfTheGate).await,
+            false => line().await,
+        };
+        let (store, p) = (&line.store, &line.p);
+        let row = "UPDATE outputs SET spent_by = \
+            (SELECT transaction_id FROM transactions WHERE reference <> 'x' ORDER BY transaction_id DESC LIMIT 1) \
+            WHERE txid = ? AND change = 1";
+        sql(store, row, p).await;
+        set_words(store, p, "sending", "unsent").await;
+        set_words(store, &line.h, "sending", "unsent").await;
+        let known = says(p, "known", false);
+        let (root, climbed) = store.poisoned_root_of(&known, &line.h, 60).await.unwrap();
+        assert_eq!((&root, climbed.len()), (&line.h, 0));
+        let heard = memory(store, p).await == ["chain seen"];
+        assert_eq!(heard, recorded, "{:?}", memory(store, p).await);
+    }
+}
+
+/// A status source's word raises no payment a checked proof has beaten,
+/// itself or through what it is built on, whichever door hears it.
+#[tokio::test]
+async fn a_status_sources_word_raises_no_beaten_payment() {
+    let mut wrong = Vec::new();
+    for of_p in [true, false] {
+        for row in ["sending", "failed"] {
+            for door in ["retire", "raise", "chain", "unfail"] {
+                let line = beaten("sending").await;
+                let store = &line.store;
+                sql(store, "DELETE FROM broadcast_seen WHERE txid <> ?", "").await;
+                let (txid, other) = match of_p {
+                    true => (&line.p, &line.h),
+                    false => (&line.h, &line.p),
+                };
+                set_words(store, other, "sending", "unsent").await;
+                let asks = if row == "failed" { "invalid" } else { "unsent" };
+                set_words(store, txid, row, asks).await;
+                let known = says(txid, "known", false);
+                let said = match door {
+                    "retire" => {
+                        let done = store.retire_undeliverable_txid(&known, txid, "invalid");
+                        format!("{:?}", done.await.unwrap())
+                    }
+                    "raise" => format!("{}", store.raise_if_held(&known, txid).await.unwrap()),
+                    "chain" => {
+                        let done = store.retire_poisoned_chain(&known, txid, "invalid", true);
+                        format!("{:?}", done.await.unwrap().outcome)
+                    }
+                    _ => {
+                        store.set_services(std::sync::Arc::new(known));
+                        MonitorStorage::un_fail(store).await.unwrap();
+                        String::new()
+                    }
+                };
+                let heard = memory(store, txid).await;
+                let heard = heard.iter().any(|word| word.starts_with("chain"));
+                let raised = ["unproven", "completed"].contains(&&*word(store, txid).await);
+                if heard || raised || said.contains("Alive") || said == "true" {
+                    let after = read(&line).await;
+                    wrong.push(format!(
+                        "of P {of_p}, {row}, {door}: {said} {heard} {after}"
+                    ));
+                }
+            }
+        }
+    }
+    told(&wrong);
 }

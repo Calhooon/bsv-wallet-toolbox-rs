@@ -51,7 +51,9 @@
 //! a `failed` row of the txid (`abort_recovery::FailedState::Evidence`). A
 //! take heard while one stands raises nothing: no word moves, no row is
 //! lifted and no take is recorded, the note alone (`takeNotCounted`) goes
-//! on the request's history. Inside the write the lookup's indexed read is run
+//! on the request's history. A status source's word alone is refused so too
+//! where a checked proof at the proof gate has beaten the transaction or
+//! something it is built on (`held::beaten_at_depth_on`). Inside the write the lookup's indexed read is run
 //! again, so a competitor stored after the header read refuses the take
 //! too; a root a reorg has taken away stands no more, and a take heard
 //! after that counts.
@@ -60,6 +62,7 @@ use super::storage_sqlx::{history_when_taken, record_last_take_on};
 use sqlx::SqliteConnection;
 
 use super::StorageSqlx;
+use crate::services::broadcast_memory::BROADCAST_PROVIDER_CHAIN;
 use crate::storage::traits::WalletStorageReader;
 use crate::Result;
 
@@ -494,6 +497,9 @@ pub(crate) async fn apply_take_on(
     if let Some(refused) = standing_refusal_on(conn, check, takers, now).await? {
         return Ok(refused);
     }
+    if let Some(refused) = beaten_refusal_on(conn, txid, takers, now).await? {
+        return Ok(refused);
+    }
     // THE RULE BY STATE (`abort_recovery`): each `failed` outgoing row of
     // the txid is read in this write. Released on no evidence, a row is
     // recovered here; its inputs still locked, it stays ended with its free
@@ -590,6 +596,32 @@ async fn standing_refusal_on(
     Ok(Some(TakeApplied::Refused {
         competitor: Some(competitor),
     }))
+}
+
+/// A status source's word alone, refused where a checked proof at the depth
+/// this store asks has beaten the transaction, itself or through what it is
+/// built on (`held.rs`). A broadcaster's own take is recorded as ever: what is
+/// held on it ends on the same evidence.
+async fn beaten_refusal_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    takers: &[(&str, &str)],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<TakeApplied>> {
+    let from_a_source = |(provider, _): &(&str, &str)| *provider == BROADCAST_PROVIDER_CHAIN;
+    if takers.is_empty() || !takers.iter().all(from_a_source) {
+        return Ok(None);
+    }
+    if !super::held::beaten_at_depth_on(conn, txid).await? {
+        return Ok(None);
+    }
+    note_take_refused(conn, txid, None, &[], takers, now).await?;
+    tracing::warn!(
+        txid = %txid,
+        marker = "take_refused_beaten",
+        "a status source holds a transaction a checked proof has beaten: nothing raised"
+    );
+    Ok(Some(TakeApplied::Refused { competitor: None }))
 }
 
 /// The take refused by the txid's `failed` outgoing rows: a competitor's

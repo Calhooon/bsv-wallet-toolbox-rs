@@ -60,7 +60,7 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::WalletServices;
 
-use super::competitor_proof::TakeRows;
+use super::competitor_proof::{apply_take_on, TakeRows};
 use super::ended_line::{double_spends_of, end_rows_on, end_these_on, ending_of, With};
 use super::held::{beaten_at_depth_on, Held};
 use super::spends::Line;
@@ -124,7 +124,7 @@ pub struct InternalizedPhantom {
 pub enum PoisonOutcome {
     /// The status service knows the root (mempool or chain): nothing is
     /// poisoned. The root is promoted exactly as `retire_undeliverable_tx`
-    /// does; nothing else is touched.
+    /// does (not on a dry run, which writes nothing); nothing else is touched.
     Alive,
     /// Neither the root nor a spender of its outputs exists in this wallet.
     NotFound,
@@ -135,7 +135,8 @@ pub enum PoisonOutcome {
         proven_txid: String,
     },
     /// A broadcaster may hold the root, itself or through a transaction built
-    /// on it: nothing is touched, as `abortAction` refuses it.
+    /// on it: nothing is touched, as `abortAction` refuses it. Also where the
+    /// status service knows it and that word could not be applied.
     /// [`PoisonReport::left`] says who is held and why.
     Held,
     /// The chain was retired (or, on a dry run, would be), but those of
@@ -355,7 +356,7 @@ impl StorageSqlx {
     /// the current transaction is in this wallet, not proven, older than
     /// `absence_minutes`, and unknown to the status service, the poison
     /// starts above. The climb stops at the first parent the chain knows
-    /// (recorded as chain evidence), at a parent younger than the threshold
+    /// (recorded as chain evidence where the word can be applied), at a parent younger than the threshold
     /// (not yet indexed is not absent; the verdict was about the child),
     /// when the status service cannot answer (never climb on silence), or
     /// after `CLIMB_LIMIT` steps. Returns `(root, climbed)`: the root and
@@ -381,12 +382,11 @@ impl StorageSqlx {
                         } else {
                             BROADCAST_STATUS_SEEN
                         };
-                        self.record_broadcast_status_quiet(
-                            parent,
-                            BROADCAST_PROVIDER_CHAIN,
-                            status,
-                        )
-                        .await;
+                        if self.would_take(parent).await? {
+                            let chain = BROADCAST_PROVIDER_CHAIN;
+                            self.record_broadcast_status_quiet(parent, chain, status)
+                                .await;
+                        }
                         tracing::debug!(
                             child = %current,
                             parent = %parent,
@@ -437,6 +437,17 @@ impl StorageSqlx {
             }
         }
         Ok((current, climbed))
+    }
+
+    /// Whether a source's word of `txid` would be applied: the write that
+    /// applies a take, undone. Only then is the word recorded.
+    async fn would_take(&self, txid: &str) -> Result<bool> {
+        let check = self.competitor_check(txid, None).await?;
+        let word = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
+        let mut write = self.write_tx().await?;
+        let taken = apply_take_on(&mut write, &check, &word, TakeRows::Held, Utc::now()).await?;
+        write.rollback().await?;
+        Ok(taken.applied())
     }
 
     /// [`StorageSqlx::retire_poisoned_chain`] from the topmost absent
@@ -498,47 +509,45 @@ impl StorageSqlx {
     }
 
     /// Asks the status source about `txid` and, where it holds it (mempool or
-    /// chain), writes what a retire's real run writes for such a root: its
-    /// word, as every take is applied (`competitor_proof::apply_take_on`): the
-    /// request `unmined`, the row `unproven`, one the wallet gave up taken back
-    /// with its coins, the source on record. Answers whether it holds it:
-    /// `false`, nothing written, where another transaction's checked proof has
-    /// beaten it (`held.rs`). Retires nothing, whatever the answer (#1027); an
-    /// error where the source could not look.
+    /// chain), applies its word as every take is applied
+    /// (`competitor_proof::apply_take_on`): the request `unmined`, the row
+    /// `unproven`, one the wallet gave up taken back with its coins, the
+    /// source on record. Answers whether that was done. `false`: the source
+    /// does not hold it, or its word was not applied (another transaction's
+    /// checked proof stands against it, or could not be read against the
+    /// chain, or the store holds no bytes of one given up); no word is
+    /// recorded then, and the request's history says why. Retires nothing,
+    /// whatever the answer (#1027); an error where the source could not look.
     pub async fn raise_if_held(&self, services: &dyn WalletServices, txid: &str) -> Result<bool> {
-        self.held_by_a_source(services, txid, true).await
+        Ok(self.held_by_a_source(services, txid, true).await? == SourceWord::Holds)
     }
 
-    /// The alive check of a root: whether the status source holds it, on
-    /// record then, and `raise`d.
+    /// The alive check of a root: what the status source says of it, its word
+    /// applied where `raise`. Without `raise` nothing is written.
     async fn held_by_a_source(
         &self,
         services: &dyn WalletServices,
         txid: &str,
         raise: bool,
-    ) -> Result<bool> {
+    ) -> Result<SourceWord> {
         let answer = super::process_action::reconcile_tx_status_via_services(services, txid).await;
         // A question that could not be asked is not an answer, and an orphan
         // is held: nothing of the chain is retired; the caller asks again.
         answer.refuse_unless_answered(txid)?;
         if !answer.is_alive() {
-            return Ok(false);
+            return Ok(SourceWord::DoesNotHold);
         }
         // A source's word is none against the proof that has beaten it.
         let mut conn = self.pool().acquire().await?;
         if beaten_at_depth_on(&mut conn, txid).await? {
-            return Ok(false);
+            return Ok(SourceWord::DoesNotHold);
         }
         drop(conn);
-        // Chain evidence, so no reconciler re-examines the same root every
-        // pass.
-        let (chain, seen) = (BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN);
-        self.record_broadcast_status_quiet(txid, chain, seen).await;
-        if raise {
-            self.apply_take(txid, &[(chain, seen)], TakeRows::Held)
-                .await?;
+        let word = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
+        if raise && !self.apply_take(txid, &word, TakeRows::Held).await? {
+            return Ok(SourceWord::NotApplied);
         }
-        Ok(true)
+        Ok(SourceWord::Holds)
     }
 
     /// The retire of a chain, of the set `judged` alone where one is given.
@@ -561,8 +570,10 @@ impl StorageSqlx {
         };
         // The alive check: the status service knowing the root promotes it
         // (mempool or chain) and ends the retire.
-        if self.held_by_a_source(services, root_txid, execute).await? {
-            return Ok(chain.report(root_txid, PoisonOutcome::Alive));
+        match self.held_by_a_source(services, root_txid, execute).await? {
+            SourceWord::Holds => return Ok(chain.report(root_txid, PoisonOutcome::Alive)),
+            SourceWord::NotApplied => return Ok(chain.report_not_applied(root_txid)),
+            SourceWord::DoesNotHold => {}
         }
         if !execute {
             let outcome = match chain.root_is_held(&held) {
@@ -709,6 +720,17 @@ impl StorageSqlx {
     }
 }
 
+/// What a status source's word came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceWord {
+    /// It holds the transaction, and its word is applied.
+    Holds,
+    /// It holds the transaction, and its word was refused or withheld.
+    NotApplied,
+    /// It does not hold it, or a checked proof has beaten it.
+    DoesNotHold,
+}
+
 /// A transaction and what is built on it, as one read finds them.
 struct Chain {
     line: Line,
@@ -725,6 +747,21 @@ impl Chain {
     fn report(&self, root_txid: &str, outcome: PoisonOutcome) -> PoisonReport {
         let mut report = PoisonReport::new(root_txid, outcome);
         report.chain = self.root.iter().chain(&self.built).cloned().collect();
+        report
+    }
+
+    /// The report of a chain whose root a status source holds, where its word
+    /// was not applied: nothing is retired, and nothing is recorded that would
+    /// hold the root.
+    fn report_not_applied(&self, root_txid: &str) -> PoisonReport {
+        let mut report = self.report(root_txid, PoisonOutcome::Held);
+        let root = report.chain.iter().filter(|tx| tx.depth == 0);
+        let left = root.map(|root| LeftTx {
+            txid: root.txid.clone(),
+            transaction_id: root.transaction_id,
+            why: "a status source holds it, and its word could not be applied: the request's history says why".to_string(),
+        });
+        report.left = left.collect();
         report
     }
 
