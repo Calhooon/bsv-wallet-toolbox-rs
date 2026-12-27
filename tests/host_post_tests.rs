@@ -191,12 +191,19 @@ async fn a_bundle_that_carries_an_ended_payment_is_not_posted_by_the_host() {
     let p = payment(LADDERS[0], true, &|_| Says::Silent).await;
     let (beef, child) = child_of(&p).await;
     // While the payment stands, the post holds it: it is carried whole.
-    let post = p.store.host_post(&beef, &[child.clone()]).await.unwrap();
+    let post = p
+        .store
+        .host_post(&beef, std::slice::from_ref(&child))
+        .await
+        .unwrap();
     assert!(p.read().await.in_flight);
     assert_eq!(p.abort().await, HELD);
     // A word about the child alone says nothing of the payment.
     let (services, _) = services(LADDERS[0], &|_| Says::Refuses, &child);
-    let words = services.post_beef(&beef, &[child.clone()]).await.unwrap();
+    let words = services
+        .post_beef(&beef, std::slice::from_ref(&child))
+        .await
+        .unwrap();
     post.report(&words).await.unwrap();
     let record = p.read().await;
     assert!(!record.in_flight && record.unanswered, "{record:?}");
@@ -204,7 +211,7 @@ async fn a_bundle_that_carries_an_ended_payment_is_not_posted_by_the_host() {
     assert_eq!(p.abort().await, FREED);
     let refused = p
         .store
-        .host_post(&beef, &[child.clone()])
+        .host_post(&beef, std::slice::from_ref(&child))
         .await
         .unwrap_err();
     assert!(
