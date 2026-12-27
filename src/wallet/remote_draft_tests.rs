@@ -139,12 +139,15 @@ async fn a_draft_that_states_less_than_the_callers_input_holds_is_refused() {
     .await;
 }
 
+/// The source of the coin the caller names is asked for and answered
+/// (#1025; `reference_server_tests.rs` has the one that is not); the source
+/// of a coin the store adds is not asked for.
 #[tokio::test]
-async fn a_draft_with_no_bytes_of_the_callers_source_is_refused() {
+async fn a_draft_whose_beef_holds_no_source_is_refused_by_the_coin_the_store_added() {
     refused(
         |remote| naming(remote, 150_000),
         |draft| draft["inputBeef"] = json!(Beef::new().to_binary().unwrap()),
-        "the source transaction of input 0 is not in hand",
+        "the source transaction of input 1 is not in hand",
     )
     .await;
 }

@@ -74,6 +74,7 @@ async fn expired_sign_reference_uses_the_missing_session_class() {
             },
             storage_inputs: HashSet::new(),
             unlocking_script_lengths: vec![],
+            left_out: Default::default(),
         },
     );
     let before = store_snapshot(&wallet).await;

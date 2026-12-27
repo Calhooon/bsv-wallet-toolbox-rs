@@ -335,6 +335,76 @@ struct PendingSignAction {
     storage_inputs: HashSet<u32>,
     /// Caller-declared byte lengths in `create_action` input (vin) order.
     unlocking_script_lengths: Vec<Option<u32>>,
+    /// What `create_action`'s caller asked to be left out of the BEEFs it is
+    /// answered. The post carries them whole.
+    left_out: LeftOut,
+}
+
+/// What a caller asks to be left out of the BEEF it is answered. A store may
+/// answer the wallet more than that: the wallet checks and posts with it, and
+/// trims what it hands on.
+#[derive(Debug, Clone, Default)]
+struct LeftOut {
+    /// `returnTXIDOnly`: no BEEF at all.
+    all: bool,
+    /// `knownTxids`: each by its txid alone.
+    known: Vec<bsv_rs::Txid>,
+}
+
+impl LeftOut {
+    fn of(args: &CreateActionArgs) -> Self {
+        let options = args.options.as_ref();
+        Self {
+            all: options.and_then(|o| o.return_txid_only).unwrap_or(false),
+            known: options
+                .and_then(|o| o.known_txids.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Makes each known transaction the BEEF holds whole an entry by txid
+    /// alone. Whether there was one.
+    fn trim_known(&self, beef: &mut bsv_rs::transaction::Beef) -> bool {
+        let mut trimmed = false;
+        for txid in &self.known {
+            if beef.find_txid(*txid).is_some_and(|t| !t.is_txid_only()) {
+                beef.make_txid_only(*txid);
+                trimmed = true;
+            }
+        }
+        trimmed
+    }
+
+    /// The store's BEEF of a deferred action's inputs as its caller asked
+    /// it; an empty one where there is none.
+    fn of_inputs(&self, input_beef: Option<&[u8]>) -> Result<bsv_rs::transaction::Beef> {
+        let mut beef = match input_beef {
+            Some(bytes) if !bytes.is_empty() => bsv_rs::transaction::Beef::from_binary(bytes)?,
+            _ => bsv_rs::transaction::Beef::new(),
+        };
+        if self.all {
+            return Ok(bsv_rs::transaction::Beef::new());
+        }
+        self.trim_known(&mut beef);
+        Ok(beef)
+    }
+
+    /// The posted BEEF of `txid` trimmed for its caller; `None` where the
+    /// caller gets it as it was posted, or gets none.
+    fn of_posted(&self, txid: &str, mut beef: bsv_rs::transaction::Beef) -> Option<Vec<u8>> {
+        if self.all || !self.trim_known(&mut beef) {
+            return None;
+        }
+        // What only a known transaction needed goes with its bytes, and an
+        // entry by txid alone is BEEF V2's.
+        super::send_set::keep_ancestor_closure(&mut beef, &[txid.to_string()]);
+        beef.version = bsv_rs::transaction::BEEF_V2;
+        beef.to_binary()
+            .inspect_err(|e| {
+                tracing::error!(txid = %txid, error = %e, "The answer's BEEF was not trimmed of the known transactions");
+            })
+            .ok()
+    }
 }
 
 // =============================================================================
@@ -1618,11 +1688,10 @@ where
             .and_then(|o| o.accept_delayed_broadcast)
             .unwrap_or(false);
 
-        let return_txid_only = args
-            .options
-            .as_ref()
-            .and_then(|o| o.return_txid_only)
-            .unwrap_or(false);
+        // The store may answer more than the caller asked back: the wallet
+        // checks and posts with it, and trims its own answer.
+        let left_out = LeftOut::of(&args);
+        let return_txid_only = left_out.all;
 
         let send_with: Vec<String> = args
             .options
@@ -1758,10 +1827,11 @@ where
                 "processAction returned"
             );
 
-            // Under returnTXIDOnly the response has no BEEF. processAction
-            // moved the untrimmed input BEEF to the committed proof request.
-            // Read it only when this call must post immediately.
-            let stored_input_beef = if return_txid_only && !no_send && !accept_delayed_broadcast {
+            // Under returnTXIDOnly this crate's own store answers no BEEF.
+            // processAction moved the untrimmed input BEEF to the committed
+            // proof request. Read it only when this call must post at once.
+            let unanswered = return_txid_only && storage_result.input_beef.is_none();
+            let stored_input_beef = if unanswered && !no_send && !accept_delayed_broadcast {
                 self.storage
                     .find_proven_tx_reqs(crate::storage::FindProvenTxReqsArgs {
                         txids: Some(vec![txid.clone()]),
@@ -1778,7 +1848,9 @@ where
                 .as_ref()
                 .or(storage_result.input_beef.as_ref());
 
-            // Build the full BEEF (signed tx + ancestor proofs) for broadcasting and returning to caller
+            // Build the full BEEF (signed tx + ancestor proofs) for broadcasting and returning to caller,
+            // trimmed for the caller where it knows a transaction the store answered whole
+            let mut trimmed_beef = None;
             let full_beef_bytes = if let Some(input_beef_bytes) = input_beef {
                 match bsv_rs::transaction::Beef::from_binary(input_beef_bytes) {
                     Ok(mut beef) => 'build: {
@@ -1820,7 +1892,10 @@ where
                         }
 
                         match beef.to_binary() {
-                            Ok(bytes) => Some(bytes),
+                            Ok(bytes) => {
+                                trimmed_beef = left_out.of_posted(&txid, beef);
+                                Some(bytes)
+                            }
                             Err(e) => {
                                 tracing::error!(txid = %txid, error = %e, "Failed to write the broadcast BEEF");
                                 None
@@ -1941,7 +2016,9 @@ where
                 input_type: None,
                 inputs: None,
                 reference_number: None,
-                beef: full_beef_bytes.filter(|_| !return_txid_only),
+                beef: trimmed_beef
+                    .or(full_beef_bytes)
+                    .filter(|_| !return_txid_only),
             });
         }
 
@@ -1970,10 +2047,11 @@ where
         // What is handed back is made before anything is kept: where it
         // cannot be made the action is released, as for every other failure
         // to build.
-        let (reference_bytes, atomic_beef) = match signable_parts(&storage_result, &unsigned_tx) {
-            Ok(parts) => parts,
-            Err(e) => return Err(self.refuse_deferred(&auth, &reference, e).await),
-        };
+        let (reference_bytes, atomic_beef) =
+            match signable_parts(&storage_result, &unsigned_tx, &left_out) {
+                Ok(parts) => parts,
+                Err(e) => return Err(self.refuse_deferred(&auth, &reference, e).await),
+            };
 
         // The request's inputs are the first of the draft and remain the
         // caller's even if their stored outputs carry derivation. What
@@ -2022,6 +2100,7 @@ where
                     transaction: pending_tx,
                     storage_inputs,
                     unlocking_script_lengths,
+                    left_out,
                 },
             );
         }
@@ -2350,6 +2429,7 @@ where
             transaction: pending_tx,
             storage_inputs,
             unlocking_script_lengths,
+            left_out,
         } = pending_tx.ok_or_else(|| bsv_rs::Error::WalletRefusal {
             class: bsv_rs::WalletRefusalClass::NotImplemented,
             message: format!("No pending transaction found for reference: {}", reference),
@@ -2639,17 +2719,12 @@ where
         // create_action's inline branch: the cached input_beef plus the signed
         // subject merged in.
         let atomic_tx = {
-            let mut beef = match pending_tx.input_beef.as_deref() {
-                Some(input_beef) if !input_beef.is_empty() => {
-                    bsv_rs::transaction::Beef::from_binary(input_beef).map_err(|e| {
-                        internal_fault(format!(
-                            "sign_action: failed to parse cached input_beef: {}",
-                            e
-                        ))
-                    })?
-                }
-                _ => bsv_rs::transaction::Beef::new(),
-            };
+            let input_beef = pending_tx.input_beef.as_deref();
+            let mut beef = left_out.of_inputs(input_beef).map_err(|e| {
+                internal_fault(format!(
+                    "sign_action: failed to parse cached input_beef: {e}"
+                ))
+            })?;
             beef.merge_raw_tx(signed_tx.clone(), None).map_err(|e| {
                 internal_fault(format!(
                     "sign_action: failed to merge the signed transaction into input_beef: {e}"
@@ -3764,6 +3839,7 @@ fn build_unsigned_transaction(
 fn signable_parts(
     draft: &crate::storage::StorageCreateActionResult,
     unsigned_tx: &[u8],
+    left_out: &LeftOut,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let fault = |what: &str, e: &dyn std::fmt::Display| {
         Error::TransactionError(format!("create_action: {what}: {e}"))
@@ -3772,13 +3848,9 @@ fn signable_parts(
     // decoded bytes, as does the reference's binary wallet wire.
     let reference = bsv_rs::primitives::from_base64(&draft.reference)
         .map_err(|e| Error::TransactionError(format!("Invalid storage reference: {e}")))?;
-    let mut beef = match draft.input_beef.as_deref() {
-        Some(input_beef) if !input_beef.is_empty() => {
-            bsv_rs::transaction::Beef::from_binary(input_beef)
-                .map_err(|e| fault("failed to parse input_beef", &e))?
-        }
-        _ => bsv_rs::transaction::Beef::new(),
-    };
+    let mut beef = left_out
+        .of_inputs(draft.input_beef.as_deref())
+        .map_err(|e| fault("failed to parse input_beef", &e))?;
     beef.merge_raw_tx(unsigned_tx.to_vec(), None).map_err(|e| {
         fault(
             "failed to merge the unsigned transaction into input_beef",

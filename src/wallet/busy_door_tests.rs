@@ -424,6 +424,7 @@ async fn pending(wallet: &Wallet<StorageSqlx, MockWalletServices>, reference: &s
             },
             storage_inputs: HashSet::new(),
             unlocking_script_lengths: vec![],
+            left_out: Default::default(),
         },
     );
 }

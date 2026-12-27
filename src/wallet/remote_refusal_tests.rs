@@ -82,6 +82,8 @@ pub(super) struct Server {
     pub(super) as_reference: Mutex<bool>,
     /// The fee the server adds to each action, as the reference's does.
     pub(super) fee: Mutex<Option<u64>>,
+    /// Each call's params as sent and its answer, by method.
+    pub(super) wire: Mutex<Vec<(String, Value, Value)>>,
 }
 
 /// What the server's fee pays: a script that is not the wallet's.
@@ -361,6 +363,12 @@ impl Server {
             Meets::Store(form) => {
                 let params = request["params"].as_array().unwrap();
                 let mut answer = self.answer(method, params, form).await;
+                let seen = (
+                    method.to_string(),
+                    request["params"].clone(),
+                    answer.clone(),
+                );
+                self.wire.lock().unwrap().push(seen);
                 answer["jsonrpc"] = json!("2.0");
                 answer["id"] = request["id"].clone();
                 ("200 OK", serde_json::to_vec(&answer).unwrap())
@@ -400,6 +408,7 @@ pub(super) async fn served(
         aborts_nothing: Mutex::default(),
         as_reference: Mutex::default(),
         fee: Mutex::default(),
+        wire: Mutex::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
