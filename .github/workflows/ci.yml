@@ -301,6 +301,20 @@ jobs:
         if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
         run: cargo clippy --all-targets --no-default-features --features remote -- -D warnings
 
+      # The committed dependency rules (deny.toml, #1034): a crate the rules ban,
+      # a licence they do not allow, a source that is not the registry. The
+      # advisory list is not read here: it changes by the day, and a pull
+      # request must not turn red for a notice about a crate it did not touch.
+      - name: Install cargo-deny
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Dependency rules, the bans, the licences and the sources
+        if: ${{ !cancelled() && steps.scope.outputs.docs_only != 'true' }}
+        run: cargo deny --locked check bans licenses sources
+
   # The cross-SDK vectors, the golden fixtures and the mysql-alone build. The
   # vectors and the fixtures build the same `sqlite` test set, so they compile
   # it once.
