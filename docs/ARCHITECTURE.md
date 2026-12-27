@@ -115,7 +115,9 @@ started. No rule reads a time.
 A host that posts by the chain services alone makes that post one the store
 knows (#1020): `WalletStorageProvider::host_post(&beef, &[txid])` before it,
 which writes the start and is refused where a payment has ended, and
-`HostPost::report(&words)` after it.
+`HostPost::report(&words)` after it. The post is about the payments the store
+held at its start, named or carried whole, and its report writes about no
+other; an error of the report leaves each of them held.
 
 The pre-check and the step can disagree: a coin taken, or a root unread,
 between them rolls the step back and the pre-check runs once more; the second

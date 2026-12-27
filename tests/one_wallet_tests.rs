@@ -310,6 +310,7 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.update_transaction_status_after_broadcast(txid, outcome),
         s.update_transaction_status_after_post(txid, outcome, word, None),
         s.host_post(&internalize.tx, txids),
+        s.report_host_post(txids, &[], word),
         WalletStorageWriter::review_status(s, auth, Utc::now()),
         WalletStorageWriter::purge_data(s, auth, purge()),
     );

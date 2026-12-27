@@ -98,8 +98,13 @@
 //! three steps and is counted as the store's own:
 //! `WalletStorageProvider::host_post` takes the guard over what the bytes
 //! carry whole and writes the start, and `storage::HostPost::report` writes
-//! the words as after the wallet's post
-//! (`update_transaction_status_after_post`), presenting that guard.
+//! the words, presenting that guard. IT IS ABOUT the payments the store held
+//! in the write of its start: it is a post OF those the host named, and it
+//! carried the others that write marked. That set is the handle's and does
+//! not grow: a named transaction the store did not hold is none of it, also
+//! where it has entered since, and what the post carried is reported on
+//! whatever the named one is. Its report lets a payment go in a last write of
+//! its own (`write_host_report`), so one that answers an error frees none.
 //!
 //! THE WORDS, in the write that records what a post was answered: for every
 //! transaction the start marked, each broadcaster the words name is kept

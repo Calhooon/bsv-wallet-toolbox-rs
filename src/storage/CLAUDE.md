@@ -103,7 +103,7 @@ Full provider interface (extends `WalletStorageSync`):
 | `storage_identity_key()` | Get storage's identity key |
 | `storage_name()` | Get storage's display name |
 | `checks_received_beef_in_process()` | Whether this storage's own `internalize_action` checks a received BEEF in the wallet's process (default false: the wallet checks it first; `StorageSqlx` true; `WalletStorageManager` answers for its active store) |
-| `host_post()` | The start of a post the host makes itself by the chain services alone (#1020): the guard and the start over what its bytes carry whole, refused (`FailedAncestor`) where a payment it names or carries has ended; answers a `HostPost`, whose `report(&words)` writes what the store's own post writes. `StorageSqlx` real, the manager its active store's, a remote store and the default a refusal (`InvalidOperation`) |
+| `host_post()` | The start of a post the host makes itself by the chain services alone (#1020): the guard and the start over what its bytes carry whole, refused (`FailedAncestor`) where a payment it names or carries has ended; answers a `HostPost`, whose `report(&words)` writes what the store's own post writes, about the payments the store held at the start and no other (by `report_host_post()`, which a host does not call). `StorageSqlx` real, the manager its active store's, a remote store and the default a refusal (`InvalidOperation`) |
 | `set_services()` | Set `WalletServices` instance (required before blockchain operations) |
 
 ### MonitorStorage
