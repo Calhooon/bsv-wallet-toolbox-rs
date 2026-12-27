@@ -6,7 +6,6 @@ authors = ["John Calhoun <dev@calhounjohn.com>"]
 description = "Storage and services for BSV wallets - Rust implementation of @bsv/wallet-toolbox"
 license = "MIT"
 repository = "https://github.com/Calhooon/bsv-wallet-toolbox-rs"
-homepage = "https://github.com/Calhooon/bsv-wallet-toolbox-rs"
 keywords = ["bitcoin", "bsv", "wallet", "blockchain"]
 categories = ["cryptography::cryptocurrencies"]
 include = [

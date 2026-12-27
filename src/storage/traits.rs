@@ -1127,10 +1127,10 @@ pub trait WalletStorageProvider: WalletStorageSync {
     /// the payment it posts, before it asks the storage to write that post's
     /// start (`process_action`, the create door), holds it across the post
     /// and the report of its words, and drops it; it makes the calls that
-    /// write the start and the words inside [`PostInFlight::present`], by
+    /// write the start and the words inside [`PostInFlight::present`](crate::storage::PostInFlight::present), by
     /// which the storage knows whose post they are. The storage's write of the
     /// start extends it to every transaction the bundle carries whole;
-    /// [`PostInFlight::cover`] adds any other. While it lives a `StorageSqlx` refuses the abort
+    /// [`PostInFlight::cover`](crate::storage::PostInFlight::cover) adds any other. While it lives a `StorageSqlx` refuses the abort
     /// of each and reads its post record `unanswered`. A post that
     /// presents no guard is not known to have been the only one out: no
     /// refusal of it makes the payment abortable, and its start leaves no

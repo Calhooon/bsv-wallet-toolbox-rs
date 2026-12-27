@@ -12,10 +12,10 @@
 //! fault too.
 //!
 //! WhatsOnChain with no API key serves three requests a second. Its gate
-//! gives each request a turn ([`RateGate::turn`]): at most three leave in any
-//! [`PACE_WINDOW`], in the order they came, and a call beyond them waits for
+//! gives each request a turn (`RateGate::turn`): at most three leave in any
+//! `PACE_WINDOW`, in the order they came, and a call beyond them waits for
 //! its turn, since the wait is a second or so and the answer worth it. A
-//! call whose turn is more than [`MAX_TURN_WAIT`] away is the rate-limit
+//! call whose turn is more than `MAX_TURN_WAIT` away is the rate-limit
 //! fault at once, so the ladder goes to the next explorer.
 //!
 //! A gate is the process's, not a `Services`'s: [`RateGate::shared`] hands
