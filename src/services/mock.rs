@@ -185,6 +185,10 @@ pub struct MockWalletServices {
     /// Response for post_beef calls.
     post_beef_response: Mutex<MockResponse<Vec<PostBeefResult>>>,
 
+    /// The BEEF of each post_beef call.
+    #[cfg(test)]
+    posted: Mutex<Vec<Vec<u8>>>,
+
     /// Response for get_raw_tx calls.
     get_raw_tx_response: Mutex<MockResponse<GetRawTxResult>>,
 
@@ -280,6 +284,12 @@ impl MockWalletServices {
     /// Create a new builder for MockWalletServices.
     pub fn builder() -> MockWalletServicesBuilder {
         MockWalletServicesBuilder::default()
+    }
+
+    /// The BEEF of each post so far.
+    #[cfg(all(test, feature = "sqlite", feature = "remote"))]
+    pub(crate) fn posted(&self) -> Vec<Vec<u8>> {
+        self.posted.lock().unwrap().clone()
     }
 
     /// Set the chain tip header (`get_chain_tip_header`).
@@ -625,6 +635,8 @@ impl MockWalletServicesBuilder {
             },
             height: self.height,
             post_beef_response: Mutex::new(self.post_beef_response),
+            #[cfg(test)]
+            posted: Mutex::default(),
             get_raw_tx_response: Mutex::new(self.get_raw_tx_response),
             get_merkle_path_response: Mutex::new(self.get_merkle_path_response),
             get_utxo_status_response: Mutex::new(self.get_utxo_status_response),
@@ -823,6 +835,8 @@ impl WalletServices for MockWalletServices {
             }
             words
         });
+        #[cfg(test)]
+        self.posted.lock().unwrap().push(beef.to_vec());
         let args = vec![
             format!("beef_len={}", beef.len()),
             format!("txids={:?}", txids),

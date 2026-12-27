@@ -192,7 +192,8 @@ pub enum Error {
 
     /// `createAction`: the store's draft is not what the wallet can derive
     /// again from the request, or is above one of its limits
-    /// (`WalletOptions::max_fee_rate`, `max_fee_extra`, `max_change_outputs`).
+    /// (`WalletOptions::max_fee_rate`, `max_fee_extra`, `max_change_outputs`,
+    /// `max_server_fee`).
     /// Nothing is signed. The Display begins exactly `Draft refused: `, then
     /// the check with its figures, then whether the action is released; the
     /// boundary carries it as `WalletRefusalClass::InvalidOperation`, and

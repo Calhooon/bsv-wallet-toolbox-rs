@@ -31,6 +31,9 @@
 //! - an abort of a transaction written as leaving for a broadcaster, with no
 //!   answer on record, is refused (#945): the two cells of `one_user/inputs.rs`
 //!   that abort after a plain send.
+//! - an action signed later is posted with the bytes of the transactions its
+//!   caller knows, and `signAction` answers what its own `returnTXIDOnly`
+//!   asks (#1025).
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -1304,7 +1307,14 @@ const NAMED: [(&str, &str); 13] = [
         "the store holds no transaction of the txid",
     ),
     (": a refusal", "the store holds no transaction of the txid"),
+    ("Sign, knownTxids", WHOLE),
+    ("SignAgain, knownTxids", WHOLE),
+    ("Sign, returnTXIDOnly", OWN_OPTION),
+    ("SignAgain, returnTXIDOnly", OWN_OPTION),
 ];
+
+const WHOLE: &str = "a deferred action is posted whole, whatever its caller knows";
+const OWN_OPTION: &str = "signAction reads its own returnTXIDOnly";
 
 /// `all` held to the kept file `name` and to the differences `named` keeps,
 /// or written in the folder `UPDATE_ONE_USER` names.
@@ -1364,13 +1374,8 @@ fn held_to_past(all: &Outcomes) {
 }
 
 fn held_to_doors(all: &Outcomes) {
-    let none_named = written(&Outcomes::new());
-    held_to(
-        "one_user_signing",
-        kept!("one_user_signing"),
-        &none_named,
-        all,
-    );
+    let (kept, named) = (kept!("one_user_signing"), kept!("one_user_signing_named"));
+    held_to("one_user_signing", kept, named, all);
 }
 
 #[tokio::test(flavor = "multi_thread")]
