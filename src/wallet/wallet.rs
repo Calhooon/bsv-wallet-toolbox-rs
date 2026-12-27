@@ -339,8 +339,8 @@ struct PendingSignAction {
     storage_inputs: HashSet<u32>,
     /// Caller-declared byte lengths in `create_action` input (vin) order.
     unlocking_script_lengths: Vec<Option<u32>>,
-    /// What `create_action`'s caller asked to be left out of the BEEFs it is
-    /// answered. The post carries them whole.
+    /// What the caller asked to be left out of the BEEFs it is answered. The
+    /// post carries them whole.
     left_out: LeftOut,
 }
 
@@ -2441,7 +2441,7 @@ where
             transaction: pending_tx,
             storage_inputs,
             unlocking_script_lengths,
-            left_out,
+            mut left_out,
         } = pending_tx.ok_or_else(|| bsv_rs::Error::WalletRefusal {
             class: bsv_rs::WalletRefusalClass::NotImplemented,
             message: format!("No pending transaction found for reference: {}", reference),
@@ -2471,6 +2471,10 @@ where
             .as_ref()
             .and_then(|o| o.accept_delayed_broadcast)
             .unwrap_or(pending_tx.is_delayed);
+
+        if let Some(all) = args.options.as_ref().and_then(|o| o.return_txid_only) {
+            left_out.all = all;
+        }
 
         let send_with = args
             .options
