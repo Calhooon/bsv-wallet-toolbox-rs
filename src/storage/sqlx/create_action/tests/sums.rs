@@ -42,11 +42,22 @@ fn named(amounts: &[u64]) -> Vec<ExtendedInput> {
 /// `plan_change` over a store with no coin. `sighash` of the inputs' scripts,
 /// `None` where the wallet signs them.
 async fn plan(inputs: &[u64], outputs: &[u64], sighash: Option<u8>) -> Result<Vec<u64>> {
+    plan_wanting(6, inputs, outputs, sighash).await
+}
+
+/// The same, the basket wanting `change` coins of change.
+async fn plan_wanting(
+    change: i32,
+    inputs: &[u64],
+    outputs: &[u64],
+    sighash: Option<u8>,
+) -> Result<Vec<u64>> {
     let (storage, user_id) = caller_complete_storage().await;
-    let basket = storage
+    let mut basket = storage
         .find_or_create_default_basket(user_id)
         .await
         .unwrap();
+    basket.number_of_desired_utxos = change;
     let one = |_| {
         let mut input = covenant_input(&"11".repeat(32), Vec::new());
         input.unlocking_script = sighash.map(p2pkh_unlock);
@@ -84,9 +95,12 @@ async fn plan(inputs: &[u64], outputs: &[u64], sighash: Option<u8>) -> Result<Ve
 /// wallet does.
 const SIGNED: [Option<u8>; 3] = [Some(0xc3), Some(0x41), None];
 
-fn is_refusal(planned: &Result<Vec<u64>>) -> bool {
-    matches!(planned, Err(Error::ValidationError(text)) if text.contains("satoshis"))
+/// Refused for the sum `what` names, and for no other.
+fn is_refusal(planned: &Result<Vec<u64>>, what: &str) -> bool {
+    let words = format!("{what}: more satoshis than an amount can hold");
+    matches!(planned, Err(Error::ValidationError(text)) if *text == words)
 }
+const DIFFERENCE: &str = "what the action has over or lacks";
 
 #[tokio::test]
 async fn outputs_that_total_more_than_can_be_held_are_refused() {
@@ -95,7 +109,10 @@ async fn outputs_that_total_more_than_can_be_held_are_refused() {
     for inputs in [vec![], vec![1]] {
         for sighash in SIGNED {
             let planned = plan(&inputs, &whole, sighash).await;
-            assert!(is_refusal(&planned), "{inputs:?} {sighash:?}: {planned:?}");
+            assert!(
+                is_refusal(&planned, OUTPUTS),
+                "{inputs:?} {sighash:?}: {planned:?}"
+            );
         }
     }
 }
@@ -108,7 +125,10 @@ async fn a_shortfall_that_cannot_be_held_is_refused() {
     let half = vec![SUPPLY; 4_393];
     for (inputs, sighash) in [(vec![], None), (vec![1], None), (vec![1], Some(0xc3))] {
         let planned = plan(&inputs, &half, sighash).await;
-        assert!(is_refusal(&planned), "{inputs:?} {sighash:?}: {planned:?}");
+        assert!(
+            is_refusal(&planned, DIFFERENCE),
+            "{inputs:?} {sighash:?}: {planned:?}"
+        );
     }
     let planned = plan(&[1], &half, Some(0x41)).await;
     let Err(Error::InsufficientFunds { needed, available }) = planned else {
@@ -122,7 +142,7 @@ async fn inputs_that_total_more_than_can_be_held_are_refused() {
     for inputs in [vec![u64::MAX, 1], vec![1 << 53; 2_048]] {
         for sighash in SIGNED {
             let planned = plan(&inputs, &[1_000], sighash).await;
-            assert!(is_refusal(&planned), "{sighash:?}: {planned:?}");
+            assert!(is_refusal(&planned, INPUTS), "{sighash:?}: {planned:?}");
         }
     }
 }
@@ -132,7 +152,7 @@ async fn inputs_that_total_more_than_can_be_held_are_refused() {
 #[tokio::test]
 async fn an_excess_that_cannot_be_held_is_refused() {
     let planned = plan(&[u64::MAX], &[1], None).await;
-    assert!(is_refusal(&planned), "{planned:?}");
+    assert!(is_refusal(&planned, DIFFERENCE), "{planned:?}");
     let change = plan(&[1 << 63], &[1], None).await.unwrap();
     let fee = fee_with(change.len());
     assert_eq!(change.iter().sum::<u64>(), (1 << 63) - 1 - fee);
@@ -152,7 +172,8 @@ async fn large_totals_near_each_other_are_exact() {
     assert_eq!(change.iter().sum::<u64>(), 5_000 - fee, "{change:?}");
 }
 
-/// The figure a refusal names is a sum too.
+/// The figure a refusal names is a sum too. No change is wanted, so none is
+/// added to the outputs ahead of it.
 #[tokio::test]
 async fn the_figure_of_a_refusal_is_a_checked_sum() {
     let planned = plan(&[(1 << 63) + 10], &[u64::MAX / 2 + 11, 1], None).await;
@@ -160,8 +181,11 @@ async fn the_figure_of_a_refusal_is_a_checked_sum() {
         matches!(planned, Err(Error::InsufficientFunds { needed, .. }) if needed > 1 << 63),
         "{planned:?}"
     );
-    let planned = plan(&[u64::MAX - 5], &[u64::MAX - 3], None).await;
-    assert!(is_refusal(&planned), "{planned:?}");
+    let planned = plan_wanting(0, &[u64::MAX - 5], &[u64::MAX - 3], None).await;
+    assert!(
+        is_refusal(&planned, "the outputs and the fee"),
+        "{planned:?}"
+    );
 }
 
 /// What `createAction` says over one coin whose row holds `satoshis`, by
