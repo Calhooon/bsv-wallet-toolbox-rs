@@ -342,6 +342,28 @@ async fn an_output_resting_on_a_pre_genesis_coin_is_dropped() {
     assert_eq!(answer, vec![0, 1]);
 }
 
+/// #1076: an unproven transaction in the confiscation form (its first output's
+/// script begins `00 6a 04 63 66 74 78`) is valid only on a node's whitelist,
+/// so bsv-rs's reader declines it since 0.12 and the output is dropped. One
+/// byte away from the form, the same output is kept.
+#[tokio::test]
+async fn an_unproven_confiscation_form_is_no_evidence() {
+    let parent = transaction(LockingScript::from_hex("87").unwrap());
+    let mut answer = Vec::new();
+    for marker in ["006a0463667478", "006a0463667479"] {
+        let mut child = transaction(LockingScript::from_hex(marker).unwrap());
+        child.outputs_mut()[0].satoshis = Some(0);
+        let token = transaction(alices_token(&alice(2).await));
+        child.outputs_mut().push(token.outputs()[0].clone());
+        *child.inputs_mut() = vec![equal_input(&parent, 0)];
+        let mut beef = Beef::from_binary(&proven(&parent, HEIGHT)).unwrap();
+        beef.merge_raw_tx(child.to_binary(), None).unwrap();
+        let output = at(beef.to_binary().unwrap(), 1);
+        answer.push(kept(vec![output], &tracker()).await.len());
+    }
+    assert_eq!(answer, vec![0, 1]);
+}
+
 /// #1076: the pre-Genesis coin is heard in its place among the inputs, as it
 /// was when bsv-rs answered it: behind an input past the work budget the
 /// answer is refused by the budget; ahead of it the output is dropped.
