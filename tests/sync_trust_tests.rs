@@ -218,6 +218,38 @@ async fn an_unfinished_answer_to_an_empty_chunk_is_refused() {
     assert_eq!(writer.chunks.load(Ordering::SeqCst), 2);
 }
 
+/// The counts of a sync are the sums of the writer's own: one past what a count
+/// holds is an error that names the chunk, not a smaller number.
+#[tokio::test]
+async fn a_count_past_what_one_holds_names_its_chunk() {
+    for (inserts, updates, what) in [(u32::MAX, 0, "inserts"), (1, u32::MAX, "updates")] {
+        let active = store(SRC).await;
+        active.find_or_insert_user(ALICE).await.unwrap();
+        // More rows than one chunk carries.
+        exec(
+            &active,
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) \
+             INSERT INTO tx_labels (user_id, label) SELECT 1, 'label ' || i FROM n",
+        )
+        .await;
+        let writer = Double::new((*store(DST).await).clone());
+        *writer.answer.lock().unwrap() = Some(ProcessSyncChunkResult {
+            done: false,
+            max_updated_at: None,
+            updates,
+            inserts,
+            error: None,
+        });
+        let writer = Arc::new(writer);
+        let active = Some(active as Arc<dyn MonitorStorage>);
+        let mgr = WalletStorageManager::new(ALICE.to_string(), active, None);
+        let said = refusal(&mgr.sync_to_writer(ALICE, writer.clone()).await);
+        let named = format!("Sync error: chunk 2 of the sync: the {what} its answer counts, ");
+        assert!(said.starts_with(&named), "{said}");
+        assert_eq!(writer.chunks.load(Ordering::SeqCst), 2);
+    }
+}
+
 /// A writer's answer that carries an error is a failed sync, whatever its
 /// `done` and its counts say.
 #[tokio::test]
