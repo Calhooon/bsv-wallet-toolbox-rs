@@ -187,6 +187,26 @@ mod tests {
         assert_eq!(mp.block_height, 937800);
     }
 
+    /// An `index` the proof's levels cannot hold is no proof (bsv-rs 0.12,
+    /// #1076). Before, the BUMP was built and only its reader refused it.
+    #[test]
+    fn an_index_outside_the_proofs_tree_is_no_proof() {
+        for (index, converts) in [(1u64, true), (2, false), (1 << 40, false)] {
+            let json = serde_json::json!({
+                "index": index,
+                "txOrId": "ab".repeat(32),
+                "nodes": ["cd".repeat(32)],
+            })
+            .to_string();
+            assert_eq!(
+                tsc_json_to_bump_binary(&json, 100).is_some(),
+                converts,
+                "{index}"
+            );
+            assert_eq!(tsc_json_to_bump_hex(&json, 100).is_some(), converts);
+        }
+    }
+
     #[test]
     fn test_invalid_json() {
         assert!(tsc_json_to_bump_binary("not json", 100).is_none());
