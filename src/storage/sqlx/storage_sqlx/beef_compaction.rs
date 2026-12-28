@@ -106,7 +106,7 @@ impl StorageSqlx {
                         if crate::txid_text::txid_of(txid)
                             .is_some_and(|t| beef.set_bump_index(t, Some(bump_index)).is_ok())
                         {
-                            upgraded += 1;
+                            upgraded = upgraded.saturating_add(1);
                         }
                     }
                 }
@@ -158,12 +158,15 @@ impl StorageSqlx {
                 .write_on(self)
                 .await?;
 
-                compacted += 1;
+                compacted = compacted.saturating_add(1);
                 tracing::debug!(
                     req_id = req_id,
                     original_kb = original_size / 1024,
                     new_kb = new_size / 1024,
-                    savings_pct = ((original_size - new_size) * 100) / original_size,
+                    savings_pct = original_size
+                        .saturating_sub(new_size)
+                        .saturating_mul(100)
+                        .checked_div(original_size),
                     "Compacted input_beef"
                 );
             }

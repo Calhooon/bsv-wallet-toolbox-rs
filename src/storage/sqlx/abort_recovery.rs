@@ -605,7 +605,7 @@ pub(crate) async fn recover_released_on(
         .filter(|r| r.state == FailedState::Evidence)
         .map(|r| r.transaction_id)
         .collect();
-    let mut recovered = 0;
+    let mut recovered = 0usize;
     for row in rows.iter().filter(|r| r.state == FailedState::Released) {
         let transaction_id = row.transaction_id;
         // The outputs the release closed: the abort's mark names them;
@@ -655,7 +655,7 @@ pub(crate) async fn recover_released_on(
             marker = "taken_after_release",
             "a release made on no evidence is undone: the transaction unproven, its free inputs marked again"
         );
-        recovered += 1;
+        recovered = recovered.saturating_add(1);
     }
     Ok(recovered)
 }

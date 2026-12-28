@@ -907,3 +907,12 @@ pub(crate) fn same_proof_anchor(
 /// evidence and writes no word.
 pub(crate) const PROOF_ATTEMPTS_LIMIT_MAIN: i64 = 144;
 pub(crate) const PROOF_ATTEMPTS_LIMIT_TEST: i64 = 100;
+
+/// The time `age` before `now`; the earliest there is where that is no time.
+fn before(
+    now: chrono::DateTime<chrono::Utc>,
+    age: chrono::Duration,
+) -> chrono::DateTime<chrono::Utc> {
+    now.checked_sub_signed(age)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC)
+}

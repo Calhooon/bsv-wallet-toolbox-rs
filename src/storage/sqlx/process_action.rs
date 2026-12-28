@@ -1009,13 +1009,14 @@ async fn finish_stored_posts(
 /// result is its own word for the txid, as `classify_broadcast_results`
 /// reads it: an acceptance, or else a service fault.
 fn post_note_counts(words: &[PostBeefResult], txid: &str) -> [(&'static str, u32); 4] {
-    let (mut success, mut double_spend, mut status_error, mut service_error) = (0, 0, 0, 0);
+    let (mut success, mut double_spend, mut status_error, mut service_error) =
+        (0u32, 0u32, 0u32, 0u32);
     for word in words {
         if word.txid_results.is_empty() {
             if word.is_success() {
-                success += 1;
+                success = success.saturating_add(1);
             } else {
-                service_error += 1;
+                service_error = service_error.saturating_add(1);
             }
             continue;
         }
@@ -1023,13 +1024,13 @@ fn post_note_counts(words: &[PostBeefResult], txid: &str) -> [(&'static str, u32
             continue;
         };
         if result.is_success() {
-            success += 1;
+            success = success.saturating_add(1);
         } else if result.double_spend {
-            double_spend += 1;
+            double_spend = double_spend.saturating_add(1);
         } else if result.service_error {
-            service_error += 1;
+            service_error = service_error.saturating_add(1);
         } else {
-            status_error += 1;
+            status_error = status_error.saturating_add(1);
         }
     }
     [

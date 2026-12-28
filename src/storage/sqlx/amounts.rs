@@ -83,6 +83,16 @@ pub(super) fn signed(what: &str, amount: impl Into<i128>) -> Result<i64> {
     i64::try_from(amount.into()).map_err(|_| cannot_be_held(what))
 }
 
+/// `sum` less each of `sums`, for [`signed`].
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "three numbers of 64 bits at most, in 128"
+)]
+pub(super) fn less<const N: usize>(sum: u64, sums: [u64; N]) -> i128 {
+    sums.iter()
+        .fold(i128::from(sum), |left, sum| left - i128::from(*sum))
+}
+
 /// The amount the row holds, which `what` names.
 pub(super) fn of_row(what: impl std::fmt::Display, row: &SqliteRow) -> Result<u64> {
     let stored = whole(row, "satoshis")?;

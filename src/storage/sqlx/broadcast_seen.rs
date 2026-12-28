@@ -145,6 +145,10 @@ pub(crate) fn data_statement_guard(statement: &str) -> Option<String> {
 }
 
 /// The text after the earliest whole word `WHERE` of `statement`, trimmed.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "places in a statement of this crate, each inside it"
+)]
 fn where_condition(statement: &str) -> Option<&str> {
     let upper = statement.to_ascii_uppercase();
     let bytes = upper.as_bytes();

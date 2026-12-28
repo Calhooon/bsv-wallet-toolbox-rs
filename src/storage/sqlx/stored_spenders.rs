@@ -173,7 +173,7 @@ pub(crate) async fn stored_spenders_of_output(
         } else if readings.contains(&None) {
             // Carries the outpoint's bytes and does not parse: it cannot be
             // ruled out.
-            answer.unreadable += 1;
+            answer.unreadable = answer.unreadable.saturating_add(1);
         }
     }
 

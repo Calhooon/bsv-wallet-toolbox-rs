@@ -100,8 +100,9 @@ impl Line {
             let children: BTreeSet<i64> = self.children(id).map(|(_, by)| by).collect();
             for child in children {
                 if seen.insert(child) {
-                    walked.push((child, depth + 1));
-                    next.push_back((child, depth + 1));
+                    let further = depth.saturating_add(1);
+                    walked.push((child, further));
+                    next.push_back((child, further));
                 }
             }
         }

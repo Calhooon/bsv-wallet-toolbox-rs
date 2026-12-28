@@ -295,8 +295,12 @@ impl StorageSqlx {
         complete_on_proof(&mut tx, &proof, now).await?;
         complete_request_on(&mut tx, &read, now).await?;
         commit(tx).await?;
-        done.completed += read.rows.iter().filter(|(_, s)| s != "completed").count();
-        done.invalid_stood += usize::from(read.kind == Kind::Invalid);
+        done.completed = done
+            .completed
+            .saturating_add(read.rows.iter().filter(|(_, s)| s != "completed").count());
+        done.invalid_stood = done
+            .invalid_stood
+            .saturating_add(usize::from(read.kind == Kind::Invalid));
         Ok(())
     }
 
@@ -330,7 +334,7 @@ impl StorageSqlx {
                         return Ok(done);
                     }
                     after = proven_tx_id;
-                    looked += 1;
+                    looked = looked.saturating_add(1);
                     let Some(asked) = self.read_and_ask(tracker.as_deref(), proven_tx_id).await?
                     else {
                         continue;
@@ -339,11 +343,12 @@ impl StorageSqlx {
                     let judged = match verdict {
                         ReadCheck::AlreadyChecked => !read.is_the_unfail_tasks(),
                         ReadCheck::Confirmed | ReadCheck::Demoted => {
-                            headers += 1;
+                            headers = headers.saturating_add(1);
                             true
                         }
                         ReadCheck::Undecided => {
-                            headers += usize::from(tracker.is_some() && root.is_some());
+                            headers = headers
+                                .saturating_add(usize::from(tracker.is_some() && root.is_some()));
                             false
                         }
                         ReadCheck::ProvesNothing => false,

@@ -486,7 +486,10 @@ impl StorageSqlx {
 
     pub(super) async fn abort_abandoned_impl(&self, timeout: Duration) -> Result<()> {
         // Calculate cutoff time
-        let cutoff = Utc::now() - chrono::Duration::from_std(timeout).unwrap_or_default();
+        let cutoff = super::before(
+            Utc::now(),
+            chrono::Duration::from_std(timeout).unwrap_or_default(),
+        );
 
         // Find abandoned transactions (unsigned or unprocessed older than cutoff)
         // Note: This is a cross-user admin operation which requires special handling.

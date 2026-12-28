@@ -242,8 +242,9 @@ pub(crate) async fn rows_a_word_ends_on(
             at
         } else {
             let read = word_evidence_on(&mut *conn, txid, ask).await?;
+            let at = evidence.len();
             evidence.push((txid.clone(), read, Vec::new()));
-            evidence.len() - 1
+            at
         };
         if evidence[at].1.is_some() {
             ended.push(*transaction_id);

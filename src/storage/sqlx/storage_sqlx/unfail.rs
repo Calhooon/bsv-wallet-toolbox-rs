@@ -53,8 +53,10 @@ impl StorageSqlx {
         // transaction (and its inputs) forever. Past the window only the
         // live read below decides. That a block which left the chain held it
         // is no word of now.
-        let fresh_after =
-            chrono::Utc::now() - chrono::Duration::seconds(MEMORY_EVIDENCE_MAX_AGE_SECS);
+        let fresh_after = super::before(
+            chrono::Utc::now(),
+            chrono::Duration::seconds(MEMORY_EVIDENCE_MAX_AGE_SECS),
+        );
         records.into_iter().find_map(|r| {
             if Some(r.provider.as_str()) == refusing
                 || r.provider == REPLACED_BLOCK
@@ -418,8 +420,8 @@ impl StorageSqlx {
              ORDER BY r.updated_at ASC \
              LIMIT 20",
         )
-        .bind(now - chrono::Duration::hours(1))
-        .bind(now - chrono::Duration::days(1))
+        .bind(super::before(now, chrono::Duration::hours(1)))
+        .bind(super::before(now, chrono::Duration::days(1)))
         .fetch_all(self.pool())
         .await?;
 

@@ -386,7 +386,7 @@ impl StorageSqlx {
                 unspent.push((output_id, satoshis));
                 continue;
             }
-            settled.kept += 1;
+            settled.kept = settled.kept.saturating_add(1);
             // Only a proven spend is written as terminal; a hint and an
             // unknown are asked again.
             self.schedule_locked_input_check(output_id, locked_verdict_label(verdict))
@@ -408,10 +408,10 @@ impl StorageSqlx {
         };
         for (output_id, satoshis) in &unspent {
             if given.contains(output_id) {
-                settled.restored += 1;
+                settled.restored = settled.restored.saturating_add(1);
                 settled.restored_sats = and_held(settled.restored_sats, *satoshis);
             } else {
-                settled.kept += 1;
+                settled.kept = settled.kept.saturating_add(1);
             }
         }
         tracing::warn!(

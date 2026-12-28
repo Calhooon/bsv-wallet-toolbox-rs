@@ -42,10 +42,10 @@ fn read_tx(raw: &[u8]) -> Result<(Hash32, TxBody)> {
         } = element.map_err(stream_error)?
         {
             for input in &mut body.inputs {
-                input.at -= offset;
+                input.at = input.at.saturating_sub(offset);
             }
             for output in &mut body.outputs {
-                output.at -= offset;
+                output.at = output.at.saturating_sub(offset);
             }
             return Ok((txid, body));
         }

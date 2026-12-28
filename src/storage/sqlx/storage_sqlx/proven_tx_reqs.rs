@@ -222,7 +222,7 @@ impl StorageSqlx {
                 .execute(&mut *wtx)
                 .await?
                 .rows_affected();
-                out.linked_from_proven_txs += linked;
+                out.linked_from_proven_txs = out.linked_from_proven_txs.saturating_add(linked);
                 if linked > 0 {
                     crate::storage::sqlx::contested_change::record_standing_on(&mut wtx, txid, now)
                         .await?;
@@ -318,7 +318,7 @@ impl StorageSqlx {
             .await?
             .rows_affected();
             if created > 0 {
-                out.reqs_created += 1;
+                out.reqs_created = out.reqs_created.saturating_add(1);
                 tracing::debug!(
                     txid = %txid,
                     "adopt_unproven_transactions: created 'unmined' proven_tx_req for a proof-less transaction"

@@ -350,7 +350,7 @@ impl StorageSqlx {
             if CLIMBABLE_STATUSES.contains(&status.as_str()) {
                 let created_at: String = get(&detail, "created_at")?;
                 let created_at = super::broadcast_seen::parse_db_timestamp(&created_at);
-                let age_minutes = (now - created_at).num_minutes().max(0);
+                let age_minutes = now.signed_duration_since(created_at).num_minutes().max(0);
                 parents.push((parent, age_minutes));
             }
         }
@@ -876,7 +876,11 @@ async fn chain_on(conn: &mut SqliteConnection, root_txid: &str) -> Result<Chain>
     if root.is_none() {
         let first = from.iter().map(|id| (*id, 1));
         walked = first
-            .chain(walked.iter().map(|(id, depth)| (*id, depth + 1)))
+            .chain(
+                walked
+                    .iter()
+                    .map(|(id, depth)| (*id, depth.saturating_add(1))),
+            )
             .collect();
     }
     let mut built = Vec::new();
@@ -948,7 +952,7 @@ async fn invalidated_on(
             let satoshis = amounts::signed("an output", satoshis)?;
             let spendable: bool = get(row, "spendable")?;
             if spendable {
-                report.invalidated += 1;
+                report.invalidated = report.invalidated.saturating_add(1);
                 report.invalidated_sats = and_held(report.invalidated_sats, satoshis);
             }
             if !tx.is_outgoing {

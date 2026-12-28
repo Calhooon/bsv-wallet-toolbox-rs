@@ -380,7 +380,7 @@ impl StorageSqlx {
             let live_lock = row.spender_status.as_deref().is_some_and(|s| s != "failed");
             if row.spendable || row.spent_by.is_none() || live_lock {
                 check.verdict = LockedInputVerdict::Released;
-                report.dropped += 1;
+                report.dropped = report.dropped.saturating_add(1);
                 if execute {
                     self.drop_locked_input_check(row.output_id).await?;
                 }
@@ -394,7 +394,7 @@ impl StorageSqlx {
             }
             if row.source_status == "failed" {
                 check.verdict = LockedInputVerdict::Phantom;
-                report.dropped += 1;
+                report.dropped = report.dropped.saturating_add(1);
                 if execute {
                     self.drop_locked_input_check(row.output_id).await?;
                 }
@@ -433,7 +433,7 @@ impl StorageSqlx {
             match verdict {
                 UtxoVerdict::UnspentHint if returns => {
                     check.verdict = LockedInputVerdict::Restored;
-                    report.restored += 1;
+                    report.restored = report.restored.saturating_add(1);
                     report.restored_sats = and_held(report.restored_sats, row.satoshis);
                     if execute {
                         self.drop_locked_input_check(row.output_id).await?;
@@ -450,7 +450,7 @@ impl StorageSqlx {
                 }
                 UtxoVerdict::Spent => {
                     check.verdict = LockedInputVerdict::Spent;
-                    report.spent += 1;
+                    report.spent = report.spent.saturating_add(1);
                     if execute {
                         sqlx::query(
                             "UPDATE locked_input_checks SET attempts = MAX(attempts, ?), \
@@ -479,11 +479,11 @@ impl StorageSqlx {
                     let minutes = locked_input_backoff_minutes(check.attempts);
                     let label = if undecided == UtxoVerdict::SpentHint {
                         check.verdict = LockedInputVerdict::SpentHint;
-                        report.spent_hints += 1;
+                        report.spent_hints = report.spent_hints.saturating_add(1);
                         LOCKED_VERDICT_SPENT_HINT
                     } else {
                         check.verdict = LockedInputVerdict::Unknown;
-                        report.unknown += 1;
+                        report.unknown = report.unknown.saturating_add(1);
                         LOCKED_VERDICT_UNKNOWN
                     };
                     check.next_check_minutes = Some(minutes);

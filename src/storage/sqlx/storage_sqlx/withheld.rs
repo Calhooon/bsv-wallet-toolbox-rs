@@ -68,7 +68,7 @@ impl Changes {
             "proof_root_checks" => Table::ProofRootChecks,
             _ => return,
         };
-        self.told += 1;
+        self.told = self.told.saturating_add(1);
         if self.last.len() == LOOKED_AT {
             self.last.pop_front();
         }
@@ -79,7 +79,7 @@ impl Changes {
     /// The rows told of after the first `told`; `None` where they are not all
     /// here, or one was deleted that can no longer be looked at.
     fn since(&self, told: u64) -> Option<Written> {
-        let new = usize::try_from(self.told - told).ok()?;
+        let new = usize::try_from(self.told.checked_sub(told)?).ok()?;
         let mut written = Written::default();
         for (table, deleted, id) in self.last.range(self.last.len().checked_sub(new)?..) {
             if *deleted && !matches!(table, Table::Transactions) {
@@ -108,7 +108,10 @@ pub(super) async fn tell_changes(
     conn: &mut SqliteConnection,
     changes: Arc<Mutex<Changes>>,
 ) -> std::result::Result<(), sqlx::Error> {
-    open(&changes).connection += 1;
+    {
+        let mut changes = open(&changes);
+        changes.connection = changes.connection.saturating_add(1);
+    }
     let mut handle = conn.lock_handle().await?;
     handle.set_update_hook(move |row| open(&changes).tell(&row));
     Ok(())

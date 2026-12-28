@@ -217,7 +217,7 @@ impl StorageSqlx {
                 .fix_mismatch(*tx_id, txid, tx_status, req_status, *proven_tx_id)
                 .await?
             {
-                fixed += 1;
+                fixed = fixed.saturating_add(1);
                 log.push_str(&line);
             }
         }
@@ -308,7 +308,10 @@ impl StorageSqlx {
         let mut count = 0u32;
         let mut log = String::new();
 
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(params.max_age_days));
+        let cutoff = super::before(
+            chrono::Utc::now(),
+            chrono::Duration::days(i64::from(params.max_age_days)),
+        );
 
         // Build status list based on params
         let mut statuses = Vec::new();
@@ -349,7 +352,7 @@ impl StorageSqlx {
                     "Cleared raw_tx from {} completed transactions.\n",
                     rows
                 ));
-                count += rows;
+                count = count.saturating_add(rows);
             }
         }
 
@@ -368,7 +371,7 @@ impl StorageSqlx {
             let rows = counted(result.rows_affected());
             if rows > 0 {
                 log.push_str(&format!("Deleted {} failed proven_tx_reqs.\n", rows));
-                count += rows;
+                count = count.saturating_add(rows);
             }
         }
 
@@ -384,7 +387,7 @@ impl StorageSqlx {
         let rows = counted(result.rows_affected());
         if rows > 0 {
             log.push_str(&format!("Deleted {} old monitor events.\n", rows));
-            count += rows;
+            count = count.saturating_add(rows);
         }
 
         if log.is_empty() {
@@ -587,7 +590,7 @@ impl StorageSqlx {
                 let ended = self
                     .retire_poisoned_descendants(services.as_deref(), *transaction_id)
                     .await?;
-                retired += usize::from(ended > 0);
+                retired = retired.saturating_add(usize::from(ended > 0));
             }
             if retired > 0 {
                 log.push_str(&format!(
@@ -608,7 +611,7 @@ impl StorageSqlx {
         let mut count = 0u32;
         let mut log = String::new();
         let now = chrono::Utc::now();
-        let cutoff = now - chrono::Duration::days(i64::from(params.max_age_days));
+        let cutoff = super::before(now, chrono::Duration::days(i64::from(params.max_age_days)));
 
         if params.purge_failed {
             // Delete old failed/invalid proven_tx_reqs
@@ -624,7 +627,7 @@ impl StorageSqlx {
             .await?;
 
             let deleted = counted(result.rows_affected());
-            count += deleted;
+            count = count.saturating_add(deleted);
             log.push_str(&format!(
                 "Purged {} failed/invalid proven_tx_reqs\n",
                 deleted
@@ -648,7 +651,7 @@ impl StorageSqlx {
             .await?;
 
             let deleted = counted(result.rows_affected());
-            count += deleted;
+            count = count.saturating_add(deleted);
             if deleted > 0 {
                 log.push_str(&format!("Deleted {} completed proven_tx_reqs\n", deleted));
             }
@@ -671,7 +674,7 @@ impl StorageSqlx {
             .await?;
 
             let cleaned = counted(result.rows_affected());
-            count += cleaned;
+            count = count.saturating_add(cleaned);
             if cleaned > 0 {
                 log.push_str(&format!(
                     "Cleaned raw data from {} completed transactions\n",

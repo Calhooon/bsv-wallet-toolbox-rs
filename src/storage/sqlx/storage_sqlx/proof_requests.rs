@@ -221,19 +221,19 @@ impl StorageSqlx {
                             "mined" => {
                                 let depth = detail.depth.unwrap_or(0);
                                 if depth >= 1 {
-                                    confirmed += 1;
+                                    confirmed = confirmed.saturating_add(1);
                                     Some(detail.txid.clone())
                                 } else {
-                                    mempool += 1;
+                                    mempool = mempool.saturating_add(1);
                                     None
                                 }
                             }
                             "known" => {
-                                mempool += 1;
+                                mempool = mempool.saturating_add(1);
                                 None // In mempool, no proof yet
                             }
                             _ => {
-                                missing += 1;
+                                missing = missing.saturating_add(1);
                                 None // Unknown / not found
                             }
                         }
@@ -706,7 +706,7 @@ impl StorageSqlx {
                         .bind(proven_tx_id)
                         .write_on(self)
                         .await?;
-                    repaired_count += 1;
+                    repaired_count = repaired_count.saturating_add(1);
                 }
                 None => {
                     tracing::warn!(

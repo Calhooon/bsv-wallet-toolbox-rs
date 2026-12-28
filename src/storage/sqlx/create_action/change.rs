@@ -71,7 +71,7 @@ fn next_vout(params: &GenerateChangeParams, made: &[ChangeOutput]) -> u32 {
 /// How many coins of change are wanted beside the `held` ones by a basket that
 /// asks `desired`; a count below nothing asks for none.
 fn change_wanted(desired: i32, held: usize) -> i64 {
-    i64::from(desired.max(0)) - count(held)
+    i64::from(desired.max(0)).saturating_sub(count(held))
 }
 
 /// Result of change generation.
@@ -315,8 +315,8 @@ fn caller_complete_plan(
     fee_required: u64,
     fundable: bool,
 ) -> CallerCompletePlan {
-    let covers_outputs = in_sats >= out_sats;
-    let self_sufficient = covers_outputs && (!fundable || in_sats - out_sats >= fee_required);
+    let left = in_sats.checked_sub(out_sats);
+    let self_sufficient = left.is_some_and(|left| !fundable || left >= fee_required);
     if self_sufficient {
         CallerCompletePlan::Verbatim
     } else if fundable {
@@ -390,8 +390,7 @@ async fn generate_change(
         let size = calculate_transaction_size(&input_script_lengths, &output_script_lengths);
         let fee_required = fee_at_rate(size, params.fee_rate);
 
-        let fee_excess =
-            i128::from(input_sats) - i128::from(output_sats) - i128::from(fee_required);
+        let fee_excess = amounts::less(input_sats, [output_sats, fee_required]);
         let fee_excess = amounts::signed("what the action has over or lacks", fee_excess)?;
 
         Ok((input_sats, output_sats, fee_required, fee_excess))
@@ -402,7 +401,7 @@ async fn generate_change(
 
     // Calculate current net change (outputs created - inputs consumed)
     let net_change_count = |outputs: &[ChangeOutput], inputs: &[AllocatedChangeInput]| -> i64 {
-        count(outputs.len()) - count(inputs.len())
+        count(outputs.len()).saturating_sub(count(inputs.len()))
     };
     // Whether an action of that net change and `made` change outputs wants
     // one more.
@@ -460,7 +459,7 @@ async fn generate_change(
         loop {
             // Check if we should add an output to balance a new input
             let add_output = wants_more(
-                net_change_count(&change_outputs, &allocated_inputs) - 1,
+                net_change_count(&change_outputs, &allocated_inputs).saturating_sub(1),
                 change_outputs.len(),
             );
 
@@ -589,28 +588,11 @@ async fn generate_change(
         });
     }
 
-    // Step 3: Distribute excess fee across change outputs. The outputs, the
-    // fee and the excess are the inputs' total, so no output passes it.
-    let mut excess = fee_excess.unsigned_abs();
-    while !change_outputs.is_empty() && excess > 0 {
-        if change_outputs.len() == 1 {
-            // Give all excess to the single change output
-            change_outputs[0].satoshis += excess;
-            excess = 0;
-        } else if change_outputs[0].satoshis < params.change_initial_satoshis {
-            // Fill first output up to initial amount
-            let add = std::cmp::min(
-                excess,
-                params.change_initial_satoshis - change_outputs[0].satoshis,
-            );
-            change_outputs[0].satoshis += add;
-            excess -= add;
-        } else {
-            // Distribute randomly (simplified: just add to first output)
-            let add = std::cmp::max(1, excess / 2);
-            change_outputs[0].satoshis += add;
-            excess -= add;
-        }
+    // Step 3: Distribute excess fee across change outputs. All of it goes to
+    // the first one.
+    if let Some(first) = change_outputs.first_mut() {
+        let whole = [first.satoshis, fee_excess.unsigned_abs()];
+        first.satoshis = amounts::total("the first change output", whole)?;
     }
 
     Ok(GenerateChangeResult {

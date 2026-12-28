@@ -466,7 +466,7 @@ impl Door<'_> {
         let received = amounts::total("the change outputs", received)?;
         let coins = change_result.allocated_change_inputs.iter();
         let spent = amounts::total("the coins picked", coins.map(|i| i.satoshis))?;
-        let satoshis = i128::from(received) - i128::from(spent);
+        let satoshis = amounts::less(received, [spent]);
         let satoshis = amounts::signed("the change less the coins picked", satoshis)?;
 
         // Update transaction with calculated satoshis

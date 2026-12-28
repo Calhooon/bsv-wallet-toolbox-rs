@@ -98,8 +98,8 @@ pub(in crate::storage::sqlx) fn keep_newest_notes(notes: &mut Vec<serde_json::Va
     let mut at = 0;
     notes.retain(|_| {
         let stays = excess == 0 || read.contains(&Some(at));
-        excess -= usize::from(!stays);
-        at += 1;
+        excess = excess.saturating_sub(usize::from(!stays));
+        at = at.saturating_add(1);
         stays
     });
 }
@@ -414,8 +414,10 @@ impl StorageSqlx {
         }
 
         // Filter by min_transaction_age
-        let cutoff = chrono::Utc::now()
-            - chrono::Duration::from_std(min_transaction_age).unwrap_or_default();
+        let cutoff = super::before(
+            chrono::Utc::now(),
+            chrono::Duration::from_std(min_transaction_age).unwrap_or_default(),
+        );
         let reqs: Vec<_> = reqs.into_iter().filter(|r| r.created_at < cutoff).collect();
 
         // Only the payments due by their schedule, and none while the

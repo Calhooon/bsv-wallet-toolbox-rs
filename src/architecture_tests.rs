@@ -132,6 +132,25 @@ fn sql_stays_in_storage_sqlx() {
     enforce("SQL outside storage/sqlx", sites, &[]);
 }
 
+/// `row.get(`, of any name a row goes by: a column its type cannot hold panics.
+fn row_get_sites(t: &[Token<'_>]) -> Vec<usize> {
+    (0..t.len())
+        .filter(|&i| {
+            let row = t[i].text == "row" || t[i].text == "r" || t[i].text.ends_with("_row");
+            row && sequence(t, i + 1, &[".", "get"]) || (sequence(t, i, &[".", "get", "::", "<"]))
+        })
+        .map(|i| t[i].line)
+        .collect()
+}
+
+#[test]
+fn a_stored_row_is_read_by_a_call_that_can_fail() {
+    let sample = "row.get(\"a\");\nlet v = o_row\n.get::<i64, _>(\"a\");\nmap.get(\"a\");\nrow.try_get(\"a\");\nget::<i64>(&row, \"a\")?;";
+    assert_eq!(row_get_sites(&lex(sample)), [1, 2, 3]);
+    let sites = scan(row_get_sites, |p| !p.starts_with("src/storage/sqlx/"));
+    enforce("rows read by stored_rows::get", sites, &[]);
+}
+
 fn env_sites(t: &[Token<'_>]) -> Vec<usize> {
     (0..t.len())
         .filter(|&i| {
