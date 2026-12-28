@@ -6,7 +6,7 @@ use super::{
     Result, StorageSqlx, TxSynchronizedStatus,
 };
 use crate::storage::sqlx::recovery_records;
-use crate::storage::sqlx::stored_rows::{get, whole};
+use crate::storage::sqlx::stored_rows::{get, readable, whole};
 use bsv_rs::transaction::ChainTracker;
 
 /// The level-0 leaf offset of `txid` inside `bump` (the `proven_txs.idx`
@@ -717,7 +717,7 @@ impl StorageSqlx {
         .bind(block_hash)
         .fetch_all(self.pool())
         .await?;
-        rows.iter().map(anchor_from_row).collect()
+        readable(&rows, anchor_from_row)
     }
 
     pub(super) async fn find_proven_txs_in_heights_impl(
@@ -732,7 +732,7 @@ impl StorageSqlx {
         .bind(i64::from(max_height))
         .fetch_all(self.pool())
         .await?;
-        rows.iter().map(anchor_from_row).collect()
+        readable(&rows, anchor_from_row)
     }
 
     pub(super) async fn ingest_push_proof_impl(

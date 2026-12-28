@@ -41,6 +41,61 @@ pub(super) fn read_rows<T>(
         .collect()
 }
 
+/// `read` of each of `rows`, for a pass or a listing that is about no one row:
+/// one it cannot read is left out and stays in the store as it is, named in
+/// the one warning the call gives. A fault that is not a row's ends the call.
+pub(super) fn readable<T>(
+    rows: &[SqliteRow],
+    read: impl Fn(&SqliteRow) -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut left = Unreadable::default();
+    let mut held = Vec::with_capacity(rows.len());
+    for row in rows {
+        held.extend(left.or_left(read(row))?);
+    }
+    left.warn();
+    Ok(held)
+}
+
+/// The rows a pass leaves as they are, for its one warning ([`Self::warn`]).
+#[derive(Default)]
+pub(super) struct Unreadable {
+    rows: usize,
+    first: Vec<String>,
+}
+
+impl Unreadable {
+    /// The most rows one warning names; it says how many there are.
+    const NAMED: usize = 10;
+
+    /// What was read; `None`, noted, where the error is about a row's own
+    /// words, and any other error as it is.
+    pub(super) fn or_left<T>(&mut self, read: Result<T>) -> Result<Option<T>> {
+        match read {
+            Ok(held) => Ok(Some(held)),
+            Err(Error::StorageError(said) | Error::ValidationError(said)) => {
+                self.rows = self.rows.saturating_add(1);
+                if self.first.len() < Self::NAMED {
+                    self.first.push(said);
+                }
+                Ok(None)
+            }
+            Err(fault) => Err(fault),
+        }
+    }
+
+    /// The one warning, where a row was left.
+    pub(super) fn warn(self) {
+        if self.rows > 0 {
+            tracing::warn!(
+                left = self.rows,
+                rows = %self.first.join("; "),
+                "stored rows that cannot be read are left as they are, and the others go on"
+            );
+        }
+    }
+}
+
 /// The number columns that say which row one is, a row's own ahead of the
 /// ones it refers to.
 const NUMBERS: [&str; 9] = [

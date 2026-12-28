@@ -10,6 +10,10 @@ use super::{monitor_state, stored_spenders, StorageSqlx};
 use crate::services::mock::MockWalletServices;
 use crate::storage::{MonitorStorage, WalletStorageProvider, WalletStorageWriter};
 
+#[path = "../../../tests/common/warnings.rs"]
+mod warnings;
+use warnings::Warnings;
+
 /// What a column of an index or a height may hold that is none.
 const NONE: [&str; 5] = ["-1", "-9223372036854775808", "4294967296", "0.5", "'x'"];
 
@@ -137,27 +141,32 @@ async fn a_stored_height_that_is_none_is_named() {
     }
 }
 
-/// A proof row whose height is no block's: named where its block is asked for,
-/// in no range of heights, and never a proof at another height.
+/// A proof row whose height is no block's: named in one warning where its block
+/// is asked for, which answers the others, in no range of heights, and never a
+/// proof at another height.
 #[tokio::test]
-async fn a_proof_of_no_height_is_named_and_is_in_no_range() {
+async fn a_proof_of_no_height_is_named_and_holds_up_no_other_of_its_block() {
+    let (heard, _guard) = Warnings::heard();
     for held in NONE {
         let s = storage().await;
-        insert_proven(&s, &"c3".repeat(32), 50, &"d4".repeat(32), &[1], &[1]).await;
-        insert_proven(&s, &"c5".repeat(32), 51, &"d6".repeat(32), &[1], &[1]).await;
-        write(
-            &s,
-            &format!("UPDATE proven_txs SET height = {held} WHERE proven_tx_id = 1"),
-        )
-        .await;
-        let of = s.find_proven_txs_by_block_hash(&"d4".repeat(32)).await;
-        let said = of.map_err(|e| e.to_string()).expect_err(held);
+        let block = "d4".repeat(32);
+        for (txid, height) in [("c3", 50), ("c5", 51), ("c7", 51)] {
+            insert_proven(&s, &txid.repeat(32), height, &block, &[1], &[1]).await;
+        }
+        let change = format!("UPDATE proven_txs SET height = {held} WHERE proven_tx_id = 1");
+        write(&s, &change).await;
+        let of = s.find_proven_txs_by_block_hash(&block).await;
+        let of = of.unwrap_or_else(|e| panic!("{held}: {e}"));
+        let of: Vec<_> = of.into_iter().map(|p| p.txid).collect();
+        assert_eq!(of, ["c5".repeat(32), "c7".repeat(32)], "{held}");
+        let said = heard.with("the row of ");
+        assert_eq!(said.len(), 1, "{held}: {said:?}");
         assert!(
-            said.contains("the row of provenTx 1 cannot be read"),
-            "{held}: {said}"
+            said[0].contains("the row of provenTx 1 cannot be read"),
+            "{held}: {said:?}"
         );
         let within = s.find_proven_txs_in_heights(0, u32::MAX).await.unwrap();
         let within: Vec<_> = within.iter().map(|p| p.height).collect();
-        assert_eq!(within, [51], "{held}");
+        assert_eq!(within, [51, 51], "{held}");
     }
 }
