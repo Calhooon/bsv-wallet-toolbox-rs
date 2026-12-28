@@ -11,6 +11,7 @@ use super::{
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
+use crate::storage::sqlx::stored_rows::{counted, get};
 
 impl StorageSqlx {
     // =========================================================================
@@ -82,17 +83,17 @@ impl StorageSqlx {
         let mut certificates = Vec::new();
         for row in rows {
             certificates.push(TableCertificate {
-                certificate_id: row.get("certificate_id"),
-                user_id: row.get("user_id"),
-                cert_type: row.get("type"),
-                serial_number: row.get("serial_number"),
-                certifier: row.get("certifier"),
-                subject: row.get("subject"),
-                verifier: row.get("verifier"),
-                revocation_outpoint: row.get("revocation_outpoint"),
-                signature: row.get("signature"),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
+                certificate_id: get(&row, "certificate_id")?,
+                user_id: get(&row, "user_id")?,
+                cert_type: get(&row, "type")?,
+                serial_number: get(&row, "serial_number")?,
+                certifier: get(&row, "certifier")?,
+                subject: get(&row, "subject")?,
+                verifier: get(&row, "verifier")?,
+                revocation_outpoint: get(&row, "revocation_outpoint")?,
+                signature: get(&row, "signature")?,
+                created_at: get(&row, "created_at")?,
+                updated_at: get(&row, "updated_at")?,
             });
         }
 
@@ -119,18 +120,18 @@ impl StorageSqlx {
             .iter()
             .map(|row| {
                 let now = chrono::Utc::now();
-                TableCertificateField {
-                    certificate_field_id: row.get("certificate_field_id"),
-                    certificate_id: row.get("certificate_id"),
-                    user_id: row.get("user_id"),
-                    field_name: row.get("field_name"),
-                    field_value: row.get("field_value"),
-                    master_key: row.get("master_key"),
+                Ok(TableCertificateField {
+                    certificate_field_id: get(row, "certificate_field_id")?,
+                    certificate_id: get(row, "certificate_id")?,
+                    user_id: get(row, "user_id")?,
+                    field_name: get(row, "field_name")?,
+                    field_value: get(row, "field_value")?,
+                    master_key: get(row, "master_key")?,
                     created_at: row.try_get("created_at").unwrap_or(now),
                     updated_at: row.try_get("updated_at").unwrap_or(now),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
         Ok(fields)
     }
@@ -226,20 +227,20 @@ impl StorageSqlx {
         }
 
         let count_row = count_query.fetch_one(&self.reader).await?;
-        let total: i64 = count_row.get("total");
+        let total: i64 = get(&count_row, "total")?;
 
         // Build certificate results with fields
         let mut certificates: Vec<CertificateResult> = Vec::new();
 
         for row in rows {
-            let certificate_id: i64 = row.get("certificate_id");
-            let cert_type: String = row.get("type");
-            let serial_number: String = row.get("serial_number");
-            let certifier: String = row.get("certifier");
-            let subject: String = row.get("subject");
-            let verifier: Option<String> = row.get("verifier");
-            let revocation_outpoint: String = row.get("revocation_outpoint");
-            let signature: String = row.get("signature");
+            let certificate_id: i64 = get(&row, "certificate_id")?;
+            let cert_type: String = get(&row, "type")?;
+            let serial_number: String = get(&row, "serial_number")?;
+            let certifier: String = get(&row, "certifier")?;
+            let subject: String = get(&row, "subject")?;
+            let verifier: Option<String> = get(&row, "verifier")?;
+            let revocation_outpoint: String = get(&row, "revocation_outpoint")?;
+            let signature: String = get(&row, "signature")?;
 
             // Get certificate fields
             let fields_sql = r#"
@@ -257,9 +258,9 @@ impl StorageSqlx {
             let mut keyring: IndexMap<String, String> = IndexMap::new();
 
             for f_row in field_rows {
-                let field_name: String = f_row.get("field_name");
-                let field_value: String = f_row.get("field_value");
-                let master_key: String = f_row.get("master_key");
+                let field_name: String = get(&f_row, "field_name")?;
+                let field_value: String = get(&f_row, "field_value")?;
+                let master_key: String = get(&f_row, "master_key")?;
 
                 fields.insert(field_name.clone(), field_value);
                 if !master_key.is_empty() {
@@ -297,9 +298,9 @@ impl StorageSqlx {
         // wallet's door refuses limit 0 (#226), so only a direct storage call
         // reaches this.
         let total_certificates = if limit == 0 {
-            total as u32
+            counted(total)
         } else {
-            short_page_total(certificates.len() as u32, limit, offset).unwrap_or(total as u32)
+            short_page_total(counted(certificates.len()), limit, offset).unwrap_or(counted(total))
         };
 
         Ok(ListCertificatesResult {
@@ -492,6 +493,6 @@ impl StorageSqlx {
         .await?;
         commit(tx).await?;
 
-        Ok(result.rows_affected() as i64)
+        Ok(counted(result.rows_affected()).into())
     }
 }

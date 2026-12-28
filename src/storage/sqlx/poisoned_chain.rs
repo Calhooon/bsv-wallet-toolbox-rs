@@ -48,13 +48,13 @@
 //! ended before. The report names each one left and why
 //! ([`PoisonReport::left`]), on a dry run too. A checked proof settles them.
 
-use crate::storage::sqlx::amounts::and_held;
-use crate::storage::sqlx::stored_rows::one_more_attempt;
+use crate::storage::sqlx::amounts::{self, and_held, NotAmounts};
+use crate::storage::sqlx::stored_rows::{counted, get, one_more_attempt};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 use crate::error::Result;
 use crate::services::broadcast_memory::{
@@ -338,17 +338,17 @@ impl StorageSqlx {
         let now = Utc::now();
         let mut parents = Vec::new();
         for row in &rows {
-            let parent: String = row.get("txid");
+            let parent: String = get(row, "txid")?;
             let detail = sqlx::query(
                 "SELECT status, CAST(created_at AS TEXT) AS created_at \
                  FROM transactions WHERE transaction_id = ?",
             )
-            .bind(row.get::<i64, _>("transaction_id"))
+            .bind(get::<i64>(row, "transaction_id")?)
             .fetch_one(self.pool())
             .await?;
-            let status: String = detail.get("status");
+            let status: String = get(&detail, "status")?;
             if CLIMBABLE_STATUSES.contains(&status.as_str()) {
-                let created_at: String = detail.get("created_at");
+                let created_at: String = get(&detail, "created_at")?;
                 let created_at = super::broadcast_seen::parse_db_timestamp(&created_at);
                 let age_minutes = (now - created_at).num_minutes().max(0);
                 parents.push((parent, age_minutes));
@@ -643,7 +643,7 @@ impl StorageSqlx {
         touched.retain(|tx| {
             !shown.contains(&tx.transaction_id) && !held.contains_key(&tx.transaction_id)
         });
-        report.failed = touched.iter().filter(|tx| tx.is_retirable()).count() as u32;
+        report.failed = counted(touched.iter().filter(|tx| tx.is_retirable()).count());
         invalidated_on(&mut write, &touched, root_txid, &mut report).await?;
         let root = touched.iter().find(|tx| tx.depth == 0);
         let roots: Vec<i64> = root.map(|tx| tx.transaction_id).into_iter().collect();
@@ -911,11 +911,14 @@ async fn poisoned_on(
     .bind(depth)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.map(|row| PoisonedTx {
-        txid: row.get::<Option<String>, _>("txid").unwrap_or_default(),
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(PoisonedTx {
+        txid: get::<Option<String>>(&row, "txid")?.unwrap_or_default(),
         transaction_id: id,
-        status: row.get("status"),
-        is_outgoing: row.get::<i64, _>("is_outgoing") != 0,
+        status: get(&row, "status")?,
+        is_outgoing: get::<i64>(&row, "is_outgoing")? != 0,
         depth,
     }))
 }
@@ -930,14 +933,20 @@ async fn invalidated_on(
     root_txid: &str,
     report: &mut PoisonReport,
 ) -> Result<()> {
+    let mut no_amounts = NotAmounts::default();
     for tx in chain {
-        let outputs: Vec<(i64, i64, bool)> = sqlx::query_as(
-            "SELECT vout, satoshis, spendable FROM outputs WHERE transaction_id = ? ORDER BY vout",
+        let outputs = sqlx::query(
+            "SELECT output_id, vout, satoshis, spendable FROM outputs WHERE transaction_id = ? ORDER BY vout",
         )
         .bind(tx.transaction_id)
         .fetch_all(&mut *conn)
         .await?;
-        for (vout, satoshis, spendable) in outputs {
+        for row in &outputs {
+            let Some((vout, satoshis)) = no_amounts.read(row)? else {
+                continue;
+            };
+            let satoshis = amounts::signed("an output", satoshis)?;
+            let spendable: bool = get(row, "spendable")?;
             if spendable {
                 report.invalidated += 1;
                 report.invalidated_sats = and_held(report.invalidated_sats, satoshis);
@@ -953,11 +962,12 @@ async fn invalidated_on(
                 );
                 report.internalized.push(InternalizedPhantom {
                     txid: tx.txid.clone(),
-                    vout: vout as u32,
+                    vout,
                     satoshis,
                 });
             }
         }
     }
+    no_amounts.warn("retire of a chain");
     Ok(())
 }

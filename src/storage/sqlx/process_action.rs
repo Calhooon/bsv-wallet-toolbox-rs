@@ -19,7 +19,7 @@
 
 use crate::error::{Error, Result};
 use crate::storage::entities::TransactionStatus;
-use crate::storage::sqlx::stored_rows::{one_more_attempt, read_rows};
+use crate::storage::sqlx::stored_rows::{get, one_more_attempt, read_rows};
 use crate::storage::sqlx::sync::entity_names;
 use crate::storage::traits::{
     SendWithResult, StorageCreateTransactionInput, StorageProcessActionArgs,
@@ -196,12 +196,12 @@ async fn find_transaction_by_reference(
 
     match row {
         Some(row) => Ok(Some(TransactionRecord {
-            transaction_id: row.get("transaction_id"),
-            user_id: row.get("user_id"),
-            status: row.get("status"),
-            is_outgoing: row.get("is_outgoing"),
-            input_beef: row.get("input_beef"),
-            txid: row.get("txid"),
+            transaction_id: get(&row, "transaction_id")?,
+            user_id: get(&row, "user_id")?,
+            status: get(&row, "status")?,
+            is_outgoing: get(&row, "is_outgoing")?,
+            input_beef: get(&row, "input_beef")?,
+            txid: get(&row, "txid")?,
         })),
         None => Ok(None),
     }
@@ -221,12 +221,12 @@ async fn find_transaction_by_txid(
 
     match row {
         Some(row) => Ok(Some(TransactionRecord {
-            transaction_id: row.get("transaction_id"),
-            user_id: row.get("user_id"),
-            status: row.get("status"),
-            is_outgoing: row.get("is_outgoing"),
-            input_beef: row.get("input_beef"),
-            txid: row.get("txid"),
+            transaction_id: get(&row, "transaction_id")?,
+            user_id: get(&row, "user_id")?,
+            status: get(&row, "status")?,
+            is_outgoing: get(&row, "is_outgoing")?,
+            input_beef: get(&row, "input_beef")?,
+            txid: get(&row, "txid")?,
         })),
         None => Ok(None),
     }
@@ -358,7 +358,7 @@ async fn create_or_update_proven_tx_req(
         .await?;
 
     if let Some(row) = existing {
-        let id: i64 = row.get("proven_tx_req_id");
+        let id: i64 = get(&row, "proven_tx_req_id")?;
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = ?, notify = ?, updated_at = ? WHERE proven_tx_req_id = ?",
         )

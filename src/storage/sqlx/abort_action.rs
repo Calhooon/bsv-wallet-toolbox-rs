@@ -55,10 +55,9 @@
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BroadcastStatus, BROADCAST_PROVIDER_CHAIN};
 use crate::storage::entities::TransactionStatus;
-use crate::storage::sqlx::stored_rows::one_more_attempt;
+use crate::storage::sqlx::stored_rows::{get, one_more_attempt};
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
-use sqlx::Row;
 
 use bsv_rs::wallet::{AbortActionArgs, AbortActionResult};
 
@@ -628,10 +627,10 @@ async fn find_transaction_by_reference(
 
     match row {
         Some(row) => Ok(Some(TransactionRecord {
-            transaction_id: row.get("transaction_id"),
-            status: row.get("status"),
-            is_outgoing: row.get("is_outgoing"),
-            txid: row.get("txid"),
+            transaction_id: get(&row, "transaction_id")?,
+            status: get(&row, "status")?,
+            is_outgoing: get(&row, "is_outgoing")?,
+            txid: get(&row, "txid")?,
         })),
         None => Ok(None),
     }
@@ -657,10 +656,10 @@ async fn find_transaction_by_txid(
 
     match row {
         Some(row) => Ok(Some(TransactionRecord {
-            transaction_id: row.get("transaction_id"),
-            status: row.get("status"),
-            is_outgoing: row.get("is_outgoing"),
-            txid: row.get("txid"),
+            transaction_id: get(&row, "transaction_id")?,
+            status: get(&row, "status")?,
+            is_outgoing: get(&row, "is_outgoing")?,
+            txid: get(&row, "txid")?,
         })),
         None => Ok(None),
     }
@@ -766,7 +765,7 @@ async fn check_outputs_not_spent(conn: &mut SqliteConnection, transaction_id: i6
     .fetch_one(&mut *conn)
     .await?;
 
-    let count: i64 = row.get("count");
+    let count: i64 = get(&row, "count")?;
 
     if count > 0 {
         return Err(Error::InvalidTransactionStatus(
@@ -849,6 +848,7 @@ mod tests {
     };
     use crate::storage::traits::AuthId;
     use crate::storage::WalletStorageWriter;
+    use sqlx::Row;
 
     /// The message of an `InvalidParameter` refusal: a reference guard's
     /// `WalletRefusal`, or the unproven-status guard's typed acceptance

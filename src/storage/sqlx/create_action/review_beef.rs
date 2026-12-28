@@ -5,10 +5,11 @@ use super::beef_storage::parse_input_txids;
 use super::StorageSqlx;
 use crate::error::Result;
 use crate::storage::sqlx::storage_sqlx::RAW_TX_REQ_STATUSES;
+use crate::storage::sqlx::stored_rows::get;
 use crate::txid_text::BeefText;
 use bsv_rs::transaction::{Beef, BeefTx, MerklePath, Transaction};
 use bsv_rs::wallet::{CreateActionArgs, ReviewActionsRefusal};
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 /// Review BEEFs read before the door acquires its writer. Assembly faults
@@ -137,10 +138,10 @@ async fn stored_fragment(conn: &mut SqliteConnection, txid: &str) -> Result<Opti
     let Some(row) = row else {
         return Ok(None);
     };
-    let raw: Vec<u8> = row.get("raw_tx");
+    let raw: Vec<u8> = get(&row, "raw_tx")?;
     Transaction::from_binary(&raw)?;
-    let proof: Option<Vec<u8>> = row.get("merkle_path");
-    let ancestry: Option<Vec<u8>> = row.get("input_beef");
+    let proof: Option<Vec<u8>> = get(&row, "merkle_path")?;
+    let ancestry: Option<Vec<u8>> = get(&row, "input_beef")?;
     let mut beef = Beef::new();
     if let Some(proof) = proof {
         let index = beef.merge_bump(MerklePath::from_binary(&proof)?);

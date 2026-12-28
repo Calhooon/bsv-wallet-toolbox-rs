@@ -32,6 +32,7 @@ use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 
 use super::kept_script::KeptScripts;
+use super::stored_rows::counted;
 use super::{amounts, beef_verification, proof_root_checks, StorageSqlx};
 #[cfg(test)]
 use beef::build_input_beef;
@@ -489,7 +490,7 @@ impl Door<'_> {
                 user_id,
                 transaction_id,
                 basket_id,
-                xo.vout as i32,
+                xo.vout,
                 amounts::signed("an output", xo.satoshis)?,
                 &xo.locking_script,
                 &xo.output_description,
@@ -538,16 +539,14 @@ impl Door<'_> {
         // Note: Change outputs are created with empty locking scripts here.
         // The locking scripts are derived during transaction signing and stored
         // in process_action when the signed transaction is processed.
-        let base_vout = extended_outputs.len() as u32;
-        for (i, co) in change_result.change_outputs.iter().enumerate() {
-            let vout = base_vout + i as u32;
-
+        let vouts = counted(extended_outputs.len())..;
+        for (vout, co) in vouts.zip(&change_result.change_outputs) {
             let _output_id = insert_output(
                 &mut tx,
                 user_id,
                 transaction_id,
                 Some(change_basket.basket_id),
-                vout as i32,
+                vout,
                 amounts::signed("a change output", co.satoshis)?,
                 &[], // Locking script stored in process_action after signing
                 "",
@@ -624,12 +623,12 @@ impl Door<'_> {
         }
 
         // Then, allocated change inputs
-        let base_vin = extended_inputs.len() as u32;
-        for (i, aci) in change_result.allocated_change_inputs.iter().enumerate() {
+        let vins = counted(extended_inputs.len())..;
+        for (vin, aci) in vins.zip(&change_result.allocated_change_inputs) {
             result_inputs.push(StorageCreateTransactionInput {
-                vin: base_vin + i as u32,
+                vin,
                 source_txid: aci.txid.clone(),
-                source_vout: aci.vout as u32,
+                source_vout: aci.vout,
                 source_satoshis: aci.satoshis,
                 source_locking_script: hex::encode(&aci.locking_script),
                 source_transaction: None,

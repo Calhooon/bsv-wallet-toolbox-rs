@@ -1,6 +1,5 @@
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
-use super::super::stored_rows;
 use super::history_off_schedule;
 use super::list_outputs::{bind_all, push_page};
 use super::WriteOne;
@@ -8,6 +7,7 @@ use super::{
     commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, StorageSqlx,
     TableProvenTxReq,
 };
+use crate::storage::sqlx::stored_rows;
 
 /// Upper bound on the proof-less `transactions` rows ONE
 /// [`StorageSqlx::adopt_unproven_transactions`] pass turns into

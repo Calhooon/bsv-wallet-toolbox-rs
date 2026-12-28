@@ -13,10 +13,9 @@ use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::contested_change::withheld_change_on;
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::KeptScripts;
-use crate::storage::sqlx::stored_rows;
+use crate::storage::sqlx::stored_rows::{self, get};
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
-use sqlx::Row;
 
 fn refusal(index: usize, coin: impl std::fmt::Display, why: impl std::fmt::Display) -> Error {
     Error::ValidationError(format!("mustSpend[{index}]: output {coin} {why}"))
@@ -134,29 +133,32 @@ impl NamedCoin {
             .fetch_optional(&mut *conn)
             .await?;
         let index = self.index;
-        let Some(row) = row.filter(|row| row.get::<i64, _>("user_id") == self.user_id) else {
+        let Some(row) = row else {
             return Err(refusal(index, self.output_id, "is not this user's"));
         };
-        let txid: String = row.get("txid");
+        if get::<i64>(&row, "user_id")? != self.user_id {
+            return Err(refusal(index, self.output_id, "is not this user's"));
+        }
+        let txid: String = get(&row, "txid")?;
         let vout = stored_rows::vout(&row)?;
         let outpoint = format!("{txid}.{vout}");
-        if !row.get::<bool, _>("managed") {
+        if !get::<bool>(&row, "managed")? {
             return Err(refusal(index, outpoint, "is not wallet-managed change"));
         }
-        let spent_by: Option<i64> = row.get("spent_by");
-        if spent_by.is_some() || !row.get::<bool, _>("spendable") {
+        let spent_by: Option<i64> = get(&row, "spent_by")?;
+        if spent_by.is_some() || !get::<bool>(&row, "spendable")? {
             return Err(refusal(index, outpoint, "is spent or reserved"));
         }
-        let status: String = row.get("tx_status");
+        let status: String = get(&row, "tx_status")?;
         // R1 (d): the list names a coin; it does not bypass the received rule.
-        let received: bool = row.get("received");
+        let received: bool = get(&row, "received")?;
         // A payment to the wallet, not one merged into its own action.
-        let paid = received && !row.get::<bool, _>("is_outgoing");
+        let paid = received && !get::<bool>(&row, "is_outgoing")?;
         if paid && (status == "unproven" || status == "sending") {
             // Below a node's word no action reaches it, whatever it names.
             refuse_unreachable(conn, &txid).await?;
         }
-        if !row.get::<bool, _>("offered") && !self.allow_received {
+        if !get::<bool>(&row, "offered")? && !self.allow_received {
             let what = if received {
                 "is a received coin whose transaction is"
             } else {
@@ -190,20 +192,18 @@ impl NamedCoin {
                 "is not spendable: another action of the wallet spends an input its transaction spends, or its transaction is built on one that ended",
             ));
         }
-        let satoshis = amounts::of_row(
-            format_args!("mustSpend[{index}]: output {outpoint}"),
-            row.get("satoshis"),
-        )?;
-        let locking_script: Option<Vec<u8>> = row.get("locking_script");
+        let satoshis =
+            amounts::of_row(format_args!("mustSpend[{index}]: output {outpoint}"), &row)?;
+        let locking_script: Option<Vec<u8>> = get(&row, "locking_script")?;
         Ok(AllocatedChangeInput {
             output_id: self.output_id,
             satoshis,
             txid,
             vout,
             locking_script: coin_script(conn, self.output_id, locking_script, scripts).await?,
-            derivation_prefix: row.get("derivation_prefix"),
-            derivation_suffix: row.get("derivation_suffix"),
-            sender_identity_key: row.get("sender_identity_key"),
+            derivation_prefix: get(&row, "derivation_prefix")?,
+            derivation_suffix: get(&row, "derivation_suffix")?,
+            sender_identity_key: get(&row, "sender_identity_key")?,
         })
     }
 }

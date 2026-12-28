@@ -1,6 +1,6 @@
 use super::list_outputs::{bind_all, push_page};
 use super::{FindOutputBasketsArgs, Result, StorageSqlx, TableOutputBasket, Utc};
-use crate::storage::sqlx::stored_rows;
+use crate::storage::sqlx::stored_rows::{self, DESIRED_UTXOS, LEAST_UTXO};
 
 /// Writes the user's default basket on the caller's connection: its id.
 pub(super) async fn insert_default_basket_on(
@@ -11,10 +11,12 @@ pub(super) async fn insert_default_basket_on(
     let result = sqlx::query(
         r#"
         INSERT INTO output_baskets (user_id, name, number_of_desired_utxos, minimum_desired_utxo_value, created_at, updated_at)
-        VALUES (?, 'default', 6, 10000, ?, ?)
+        VALUES (?, 'default', ?, ?, ?, ?)
         "#,
     )
     .bind(user_id)
+    .bind(DESIRED_UTXOS)
+    .bind(LEAST_UTXO)
     .bind(now)
     .bind(now)
     .execute(&mut *conn)
@@ -100,8 +102,8 @@ impl StorageSqlx {
             basket_id,
             user_id,
             name: "default".to_string(),
-            number_of_desired_utxos: 6,
-            minimum_desired_utxo_value: 10000,
+            number_of_desired_utxos: DESIRED_UTXOS,
+            minimum_desired_utxo_value: LEAST_UTXO,
             created_at: now,
             updated_at: now,
         })

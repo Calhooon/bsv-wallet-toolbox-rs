@@ -9,8 +9,28 @@ use crate::storage::StorageProvidedBy;
 
 const SUPPLY: u64 = 2_100_000_000_000_000;
 
-/// What a row may hold that is not an amount.
-const NONE: [i64; 4] = [-1, i64::MIN, SUPPLY as i64 + 1, i64::MAX];
+/// What a row may hold that is not an amount, as SQL.
+const NONE: [&str; 9] = [
+    "-1",
+    "-9223372036854775808",
+    "2100000000000001",
+    "9223372036854775807",
+    "0.5",
+    "-0.5",
+    "100000.5",
+    "2100000000000000.5",
+    "'many'",
+];
+
+/// What a row may hold that is no output's index, as SQL.
+const NO_INDEX: [&str; 5] = ["-1", "-9223372036854775808", "4294967296", "1.5", "'x'"];
+
+async fn write(storage: &StorageSqlx, sql: &str) {
+    ::sqlx::query(::sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(storage.writer())
+        .await
+        .unwrap();
+}
 
 fn asked(amounts: &[u64]) -> Vec<ExtendedOutput> {
     let output = |(vout, satoshis): (usize, &u64)| ExtendedOutput {
@@ -192,9 +212,9 @@ async fn the_figure_of_a_refusal_is_a_checked_sum() {
 }
 
 /// What `createAction` says over one coin whose row holds `satoshis`, by
-/// `offer`: picked, named in the offering call, or an input of the request's;
+/// `how`: picked, named in the offering call, or an input of the request's;
 /// and the coin's outpoint.
-async fn over_a_row(satoshis: i64, how: &str) -> (Result<StorageCreateActionResult>, String) {
+async fn over_a_row(satoshis: &str, how: &str) -> (Result<StorageCreateActionResult>, String) {
     let (storage, user_id) = caller_complete_storage().await;
     let mut inputs = None;
     if how == "input" {
@@ -203,11 +223,11 @@ async fn over_a_row(satoshis: i64, how: &str) -> (Result<StorageCreateActionResu
     } else {
         seed_change_output(&storage, user_id, 5_000).await;
     }
-    ::sqlx::query("UPDATE outputs SET satoshis = ?")
-        .bind(satoshis)
-        .execute(storage.writer())
-        .await
-        .unwrap();
+    write(
+        &storage,
+        &format!("UPDATE outputs SET satoshis = {satoshis}"),
+    )
+    .await;
     let (id, coin): (i64, String) = ::sqlx::query_as("SELECT output_id, txid FROM outputs")
         .fetch_one(storage.pool())
         .await
@@ -254,16 +274,17 @@ async fn a_row_that_holds_no_amount_is_refused_by_name() {
         );
     }
     for (how, name) in [("named", "mustSpend[0]: output"), ("input", "inputs[0]:")] {
-        over_a_row(5_000, how).await.0.expect(how);
+        over_a_row("5000", how).await.0.expect(how);
         for satoshis in NONE {
             let (said, coin) = over_a_row(satoshis, how).await;
             let Err(Error::ValidationError(text)) = &said else {
                 panic!("{how} {satoshis}: {said:?}");
             };
             let words = "satoshis, which is not an amount";
+            let held = satoshis.replace('\'', "\"");
             assert_eq!(
                 *text,
-                format!("{name} {coin} is stored with {satoshis} {words}")
+                format!("{name} {coin} is stored with {held} {words}")
             );
         }
     }
@@ -325,8 +346,8 @@ fn first_target(pay: u64) -> i64 {
     (pay + fee) as i64
 }
 
-/// One row among the wallet's coins that holds no amount: every payment is
-/// built as over the store without it, and the row is in none.
+/// One row among the wallet's coins that holds no amount, or no index: every
+/// payment is built as over the store without it, and the row is in none.
 #[tokio::test]
 async fn a_row_that_holds_no_amount_stops_no_payment() {
     let mut wrong = Vec::new();
@@ -334,14 +355,18 @@ async fn a_row_that_holds_no_amount_stops_no_payment() {
         for pay in [1_000, 150_000, 250_000] {
             let (control, user_id) = ten_coins(status).await;
             let expected = pay_once(&control, user_id, pay).await.unwrap();
-            for held in NONE.into_iter().chain([i64::MIN + first_target(pay)]) {
+            let far_below = (i64::MIN + first_target(pay)).to_string();
+            let amounts = NONE.into_iter().chain([far_below.as_str()]);
+            let amounts = amounts.map(|held| format!("satoshis = {held}"));
+            let indexes = NO_INDEX.map(|held| format!("satoshis = 100005, vout = {held}"));
+            for held in amounts.chain(indexes) {
                 let (storage, user_id) = ten_coins(status).await;
                 seed_another(&storage, user_id, 99_999).await;
-                ::sqlx::query("UPDATE outputs SET satoshis = ? WHERE satoshis = 99999")
-                    .bind(held)
-                    .execute(storage.writer())
-                    .await
-                    .unwrap();
+                write(
+                    &storage,
+                    &format!("UPDATE outputs SET {held} WHERE satoshis = 99999"),
+                )
+                .await;
                 let mut built = 0;
                 let mut said = String::new();
                 for _ in 0..10 {
@@ -358,7 +383,7 @@ async fn a_row_that_holds_no_amount_stops_no_payment() {
                 }
                 println!("{status} pay {pay} beside {held}: {built} of 10 {said}");
                 if built != 10 {
-                    wrong.push((status, pay, held, built));
+                    wrong.push((status, pay, held.clone(), built));
                 }
             }
         }
@@ -397,23 +422,27 @@ async fn no_amount_asked_for_meets_a_row_that_holds_none() {
 }
 
 /// What a payment of 1,000 is built of over ten coins and a basket that asks
-/// `wanted` coins of at least `minimum`; an answer within 20 seconds.
+/// `wanted` coins of at least `minimum`.
 fn over_a_wish(wanted: i32, minimum: i64) -> Built {
+    over_a_stored_wish(&wanted.to_string(), &minimum.to_string())
+}
+
+/// The same, each figure the SQL of what the basket's row holds; an answer
+/// within 20 seconds.
+fn over_a_stored_wish(wanted: &str, minimum: &str) -> Built {
     let (send, answer) = std::sync::mpsc::channel();
+    let asks = format!("{wanted} of {minimum}");
+    let basket = format!(
+        "UPDATE output_baskets SET number_of_desired_utxos = {wanted}, \
+         minimum_desired_utxo_value = {minimum}"
+    );
     let payment = async move {
         let (storage, user_id) = ten_coins("completed").await;
-        ::sqlx::query(
-            "UPDATE output_baskets SET number_of_desired_utxos = ?, minimum_desired_utxo_value = ?",
-        )
-        .bind(wanted)
-        .bind(minimum)
-        .execute(storage.writer())
-        .await
-        .unwrap();
+        write(&storage, &basket).await;
         let start = std::time::Instant::now();
         let built = pay_once(&storage, user_id, 1_000).await.unwrap();
         println!(
-            "{wanted} of {minimum}: {} coins, {} outputs, {:?}",
+            "{asks}: {} coins, {} outputs, {:?}",
             built.0.len(),
             built.1.len(),
             start.elapsed()
@@ -426,7 +455,7 @@ fn over_a_wish(wanted: i32, minimum: i64) -> Built {
     });
     let within = std::time::Duration::from_secs(20);
     let built = answer.recv_timeout(within);
-    built.unwrap_or_else(|e| panic!("a basket that asks {wanted} of {minimum}: {e}"))
+    built.unwrap_or_else(|e| panic!("{wanted} of {minimum}: {e}"))
 }
 
 /// The change an action makes ends where its coins do: a basket that asks far
@@ -455,20 +484,29 @@ fn an_action_makes_a_bounded_number_of_change_outputs() {
     assert_eq!((under.0.len(), under.1.len() - 1), (1, 900 - 10 + 1));
 }
 
-/// A stored count below nothing asks for no more change.
+/// A stored figure of a basket that is none is read as the one a new basket is
+/// given, never as 0: 6 coins of at least 10,000 satoshis.
 #[test]
-fn a_basket_that_asks_less_than_nothing_asks_for_no_change() {
-    let none = over_a_wish(0, 10_000);
-    for wanted in [-1, -5, i32::MIN + 9, i32::MIN] {
-        assert_eq!(over_a_wish(wanted, 10_000), none, "{wanted}");
+fn a_figure_of_a_basket_that_is_none_reads_as_a_new_baskets() {
+    let default = over_a_wish(6, 10_000);
+    for wanted in ["-1", "-9223372036854775808", "4294967296", "0.5", "'x'"] {
+        assert_eq!(over_a_stored_wish(wanted, "10000"), default, "{wanted}");
+    }
+    let twenty = over_a_wish(20, 10_000);
+    for least in NONE {
+        assert_eq!(over_a_stored_wish("20", least), twenty, "{least}");
     }
 }
 
-/// A stored least coin that is no amount asks for none.
+/// Every change output holds a satoshi or more, whatever its basket asks and
+/// however little is left for it.
 #[test]
-fn a_basket_whose_least_coin_is_no_amount_asks_nothing_of_it() {
-    let nothing = over_a_wish(20, 0);
-    for least in NONE {
-        assert_eq!(over_a_wish(20, least), nothing, "{least}");
+fn no_change_output_is_made_of_nothing() {
+    for wanted in ["0", "1", "20", "900", "2000000000", "-1", "0.5"] {
+        for least in ["0", "1", "2", "3", "4", "10000"].into_iter().chain(NONE) {
+            let (_, outputs) = over_a_stored_wish(wanted, least);
+            assert_eq!(outputs[0], 1_000);
+            assert!(outputs[1..].iter().all(|o| *o > 0), "{wanted} of {least}");
+        }
     }
 }

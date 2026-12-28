@@ -1,10 +1,10 @@
 use super::WriteOne;
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
-use crate::storage::sqlx::amounts::IS_AMOUNT;
+use crate::storage::sqlx::amounts::IS_COIN;
 use crate::storage::sqlx::contested_change::leaving_out;
 use crate::storage::sqlx::create_action::{received_coin_clause, MANAGED_CHANGE_CLAUSE};
 use crate::storage::sqlx::kept_script::KeptScripts;
-use crate::storage::sqlx::stored_rows;
+use crate::storage::sqlx::stored_rows::get;
 
 /// The received rule (R1 (d)) the public allocator binds: off. Its signature
 /// names no rule, so a received coin of a parent not `completed` is held, as
@@ -46,7 +46,7 @@ impl StorageSqlx {
         // or the largest output if none meet the target. The filters are the
         // reference's (#295): its managed-change WHERE and its parent statuses
         // (`StorageKnex.allocateChangeInput` 2230-2231, 2241-2250, 2256).
-        // A row's amount is never below 0 there (IS_AMOUNT), so `-o.satoshis`
+        // A row's amount is never below 0 there (IS_COIN), so `-o.satoshis`
         // is held.
         let statuses = if exclude_sending {
             "('completed', 'unproven')"
@@ -57,7 +57,11 @@ impl StorageSqlx {
         let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
         let base_query = format!(
             r#"
-            SELECT o.output_id, o.satoshis, o.vout, o.txid, o.locking_script
+            SELECT o.output_id, o.user_id, o.transaction_id, o.basket_id, o.txid, o.vout,
+                   o.satoshis, o.locking_script, o.script_length, o.script_offset,
+                   o.type, o.provided_by, o.purpose, o.output_description, o.sequence_number,
+                   o.spending_description, o.change, o.derivation_prefix, o.derivation_suffix,
+                   o.sender_identity_key, o.custom_instructions, o.created_at, o.updated_at
             FROM outputs o
             JOIN transactions t ON o.transaction_id = t.transaction_id
             WHERE o.user_id = ?
@@ -68,7 +72,7 @@ impl StorageSqlx {
               AND o.transaction_id != ?
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
-              AND {IS_AMOUNT}
+              AND {IS_COIN}
               {received}
               {not_withheld}
             ORDER BY
@@ -79,25 +83,57 @@ impl StorageSqlx {
         );
 
         loop {
-            #[allow(clippy::type_complexity)]
-            let row: Option<(i64, i64, i64, Option<String>, Option<Vec<u8>>)> =
-                sqlx::query_as(sqlx::AssertSqlSafe(base_query.as_str()))
-                    .bind(user_id)
-                    .bind(basket_id)
-                    .bind(transaction_id)
-                    .bind(ALLOW_RECEIVED)
-                    .bind(target_satoshis)
-                    .bind(target_satoshis)
-                    .fetch_optional(&self.reader)
-                    .await?;
-
-            let Some((output_id, _satoshis, _vout, _txid, locking_script)) = row else {
+            let Some(row) = sqlx::query(sqlx::AssertSqlSafe(base_query.as_str()))
+                .bind(user_id)
+                .bind(basket_id)
+                .bind(transaction_id)
+                .bind(ALLOW_RECEIVED)
+                .bind(target_satoshis)
+                .bind(target_satoshis)
+                .fetch_optional(&self.reader)
+                .await?
+            else {
                 return Ok(None);
             };
-            // Ahead of the claim: a coin whose script is not held is not taken.
+            // Read whole ahead of the claim: a coin whose row cannot be read,
+            // or whose script is not held, is not taken.
+            let output_id: i64 = get(&row, "output_id")?;
             let locking_script = self
-                .whole_script(&mut KeptScripts::default(), output_id, locking_script)
+                .whole_script(
+                    &mut KeptScripts::default(),
+                    output_id,
+                    get(&row, "locking_script")?,
+                )
                 .await?;
+            let now = chrono::Utc::now();
+            let output = TableOutput {
+                output_id,
+                user_id: get(&row, "user_id")?,
+                transaction_id: get(&row, "transaction_id")?,
+                basket_id: row.try_get("basket_id").ok(),
+                txid: get(&row, "txid")?,
+                vout: get(&row, "vout")?,
+                satoshis: get(&row, "satoshis")?,
+                locking_script,
+                script_length: row.try_get("script_length").unwrap_or(0),
+                script_offset: row.try_get("script_offset").unwrap_or(0),
+                output_type: get(&row, "type")?,
+                provided_by: row.try_get("provided_by").unwrap_or_default(),
+                purpose: row.try_get("purpose").ok(),
+                output_description: row.try_get("output_description").ok(),
+                // As the claim writes them.
+                spent_by: Some(transaction_id),
+                spendable: false,
+                sequence_number: sequence_number_from_row(&row).ok().flatten(),
+                spending_description: row.try_get("spending_description").ok(),
+                change: row.try_get::<bool, _>("change").unwrap_or(false),
+                derivation_prefix: row.try_get("derivation_prefix").ok(),
+                derivation_suffix: row.try_get("derivation_suffix").ok(),
+                sender_identity_key: row.try_get("sender_identity_key").ok(),
+                custom_instructions: row.try_get("custom_instructions").ok(),
+                created_at: row.try_get("created_at").unwrap_or(now),
+                updated_at: row.try_get("updated_at").unwrap_or(now),
+            };
 
             // Claim the output (allocated to this transaction) only if it is
             // still free: the read above holds no lock.
@@ -113,50 +149,6 @@ impl StorageSqlx {
             if claimed == 0 {
                 continue;
             }
-
-            // Fetch the full output record
-            let full_row = sqlx::query(
-                r#"
-                SELECT output_id, user_id, transaction_id, basket_id, txid, vout,
-                       satoshis, script_length, script_offset,
-                       type, provided_by, purpose, output_description, spent_by, sequence_number,
-                       spending_description, spendable, change, derivation_prefix, derivation_suffix,
-                       sender_identity_key, custom_instructions, created_at, updated_at
-                FROM outputs WHERE output_id = ?
-                "#,
-            )
-            .bind(output_id)
-            .fetch_one(&self.reader)
-            .await?;
-
-            let now = chrono::Utc::now();
-            let output = TableOutput {
-                output_id: full_row.get("output_id"),
-                user_id: full_row.get("user_id"),
-                transaction_id: full_row.get("transaction_id"),
-                basket_id: full_row.try_get("basket_id").ok(),
-                txid: full_row.get("txid"),
-                vout: stored_rows::vout(&full_row)?,
-                satoshis: full_row.get("satoshis"),
-                locking_script,
-                script_length: full_row.try_get("script_length").unwrap_or(0),
-                script_offset: full_row.try_get("script_offset").unwrap_or(0),
-                output_type: full_row.get("type"),
-                provided_by: full_row.try_get("provided_by").unwrap_or_default(),
-                purpose: full_row.try_get("purpose").ok(),
-                output_description: full_row.try_get("output_description").ok(),
-                spent_by: full_row.try_get("spent_by").ok().flatten(),
-                sequence_number: sequence_number_from_row(&full_row).ok().flatten(),
-                spending_description: full_row.try_get("spending_description").ok(),
-                spendable: full_row.try_get::<bool, _>("spendable").unwrap_or(false),
-                change: full_row.try_get::<bool, _>("change").unwrap_or(false),
-                derivation_prefix: full_row.try_get("derivation_prefix").ok(),
-                derivation_suffix: full_row.try_get("derivation_suffix").ok(),
-                sender_identity_key: full_row.try_get("sender_identity_key").ok(),
-                custom_instructions: full_row.try_get("custom_instructions").ok(),
-                created_at: full_row.try_get("created_at").unwrap_or(now),
-                updated_at: full_row.try_get("updated_at").unwrap_or(now),
-            };
 
             return Ok(Some(output));
         }
@@ -194,7 +186,7 @@ impl StorageSqlx {
               AND o.spent_by IS NULL
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
-              AND {IS_AMOUNT}
+              AND {IS_COIN}
               {received}
               {not_withheld}
             "#

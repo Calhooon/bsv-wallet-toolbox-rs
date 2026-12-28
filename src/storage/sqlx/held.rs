@@ -332,8 +332,8 @@ pub(super) async fn lost_on(
         .collect();
     let mut lost = Vec::new();
     let mut dead: HashMap<&str, bool> = HashMap::new();
-    for (at, (output, maker, _, status)) in coins.iter().enumerate() {
-        if spent.contains(&(at as i64)) {
+    for (at, (output, maker, _, status)) in (0i64..).zip(&coins) {
+        if spent.contains(&at) {
             lost.push((*output, Lost::ToAnother));
             continue;
         }

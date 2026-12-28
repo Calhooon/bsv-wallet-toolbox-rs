@@ -5,7 +5,7 @@ use super::{
     StorageSqlx, TxSynchronizedStatus, WalletStorageReader,
 };
 use super::{PROOF_ATTEMPTS_LIMIT_MAIN, PROOF_ATTEMPTS_LIMIT_TEST};
-use crate::storage::sqlx::stored_rows::one_more_attempt;
+use crate::storage::sqlx::stored_rows::{get, one_more_attempt, whole};
 
 /// The note the proof pass leaves on a request it asks no proof for.
 pub(crate) const NOTE_PATH_PROVES_NOTHING: &str = "pathProvesNothing";
@@ -640,27 +640,31 @@ impl StorageSqlx {
         // Repair existing proven_txs that have JSON merkle_paths instead of BUMP binary.
         // This fixes records created before the TSC→BUMP conversion was added in services.rs.
         // Detection: JSON starts with 0x7B ('{'), BUMP binary starts with a varint block height.
-        let repair_txs: Vec<(i64, Vec<u8>, i64, String)> = sqlx::query_as(
+        let repair_txs = sqlx::query(
             "SELECT proven_tx_id, merkle_path, height, txid FROM proven_txs WHERE merkle_path IS NOT NULL AND substr(hex(merkle_path), 1, 2) = '7B' LIMIT 200"
         )
             .fetch_all(self.pool())
             .await?;
 
         let mut repaired_count = 0u32;
-        for (proven_tx_id, merkle_path_bytes, height, txid) in &repair_txs {
+        for row in &repair_txs {
+            let proven_tx_id: i64 = get(row, "proven_tx_id")?;
+            let merkle_path_bytes: Vec<u8> = get(row, "merkle_path")?;
+            let txid: String = get(row, "txid")?;
+            let height = whole(row, "height")?.and_then(|height| u32::try_from(height).ok());
             // Check if merkle_path is JSON (starts with '{') — needs conversion
             if merkle_path_bytes.first() != Some(&0x7B) {
                 continue; // Already BUMP binary, skip
             }
 
-            let merkle_path_str = match std::str::from_utf8(merkle_path_bytes) {
+            let merkle_path_str = match std::str::from_utf8(&merkle_path_bytes) {
                 Ok(s) => s,
                 Err(_) => continue,
             };
 
-            // Use stored height if available, otherwise resolve from target
-            let block_height = if *height > 0 {
-                *height as u32
+            // The stored height where it is a block's, otherwise the target's.
+            let block_height = if let Some(height) = height.filter(|height| *height > 0) {
+                height
             } else {
                 // Fall back to resolving header from target
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(merkle_path_str) {
@@ -671,7 +675,7 @@ impl StorageSqlx {
                                 sqlx::query(
                                     "UPDATE proven_txs SET height = ?, block_hash = ?, merkle_root = ?, updated_at = ? WHERE proven_tx_id = ?"
                                 )
-                                    .bind(header.height as i64)
+                                    .bind(i64::from(header.height))
                                     .bind(&header.hash)
                                     .bind(&header.merkle_root)
                                     .bind(now)

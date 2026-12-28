@@ -12,12 +12,12 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
-use super::amounts::{self, IS_AMOUNT};
+use super::amounts::{self, IS_AMOUNT, IS_PROOF};
 use super::kept_script::{KeptScript, KeptScripts};
 use super::left_out;
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::output_from_row;
-use super::stored_rows::{self, read_rows};
+use super::stored_rows::{self, get, read_row, read_rows, whole};
 use super::StorageSqlx;
 
 #[cfg(test)]
@@ -539,9 +539,10 @@ fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedC
 
 /// The figures of a chunk's rows that a later call adds to or pays with: the
 /// amount of an output, of a commission and of a basket's least coin is an
-/// amount ([`amounts::held`]), an action's net amount is one either way, and a
-/// count or an output's index is not below 0. The first row that differs is named and the chunk
-/// refused.
+/// amount ([`amounts::held`]), an action's net amount is one either way, a
+/// count, an output's index or a transaction's place in its block is not below
+/// 0, and a block's height or a lock time is one a transaction can hold. The
+/// first row that differs is named and the chunk refused.
 fn check_amounts(chunk: &SyncChunk) -> Result<()> {
     let judge = |holds: bool, entity: &str, id: i64, held: String| {
         if holds {
@@ -567,7 +568,28 @@ fn check_amounts(chunk: &SyncChunk) -> Result<()> {
             format!("{least} as minimumDesiredUtxoValue, which is not an amount"),
         )?;
     }
+    for proof in chunk.proven_txs.iter().flatten() {
+        let (id, height, index) = (proof.proven_tx_id, proof.height, proof.index);
+        judge(
+            u32::try_from(height).is_ok(),
+            entity_names::PROVEN_TX,
+            id,
+            format!("{height} as height, which is no block's"),
+        )?;
+        judge(
+            index >= 0,
+            entity_names::PROVEN_TX,
+            id,
+            format!("{index} as index, which is below nothing"),
+        )?;
+    }
     for tx in chunk.transactions.iter().flatten() {
+        judge(
+            u32::try_from(tx.lock_time).is_ok(),
+            entity_names::TRANSACTION,
+            tx.transaction_id,
+            format!("{} as lockTime, which is no lock time", tx.lock_time),
+        )?;
         judge(
             amounts::net_held(tx.satoshis).is_some(),
             entity_names::TRANSACTION,
@@ -605,6 +627,16 @@ fn check_amounts(chunk: &SyncChunk) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// One more row of the chunk stored, a new one or not.
+fn count(result: &mut ProcessSyncChunkResult, is_new: bool) {
+    let rows = if is_new {
+        &mut result.inserts
+    } else {
+        &mut result.updates
+    };
+    *rows = rows.saturating_add(1);
 }
 
 /// Records that the source's row `from` of `entity` is this store's row `to`.
@@ -658,7 +690,7 @@ async fn apply_chunk(
     if let Some(ref chunk_user) = chunk.user {
         let merge_result = merge_user(&mut *conn, user_id, chunk_user).await?;
         if merge_result.updated {
-            result.updates += 1;
+            count(&mut result, false);
         }
         update_max_updated_at(&mut result.max_updated_at, chunk_user.updated_at);
     }
@@ -678,11 +710,7 @@ async fn apply_chunk(
                 basket.basket_id,
                 upsert_result.local_id,
             )?;
-            if upsert_result.is_new {
-                result.inserts += 1;
-            } else {
-                result.updates += 1;
-            }
+            count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, basket.updated_at);
         }
     }
@@ -698,11 +726,7 @@ async fn apply_chunk(
                     ptx.proven_tx_id,
                     upsert_result.local_id,
                 )?;
-                if upsert_result.is_new {
-                    result.inserts += 1;
-                } else {
-                    result.updates += 1;
-                }
+                count(&mut result, upsert_result.is_new);
             }
             update_max_updated_at(&mut result.max_updated_at, ptx.updated_at);
         }
@@ -718,11 +742,7 @@ async fn apply_chunk(
                 label.label_id,
                 upsert_result.local_id,
             )?;
-            if upsert_result.is_new {
-                result.inserts += 1;
-            } else {
-                result.updates += 1;
-            }
+            count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, label.updated_at);
         }
     }
@@ -737,11 +757,7 @@ async fn apply_chunk(
                 tag.tag_id,
                 upsert_result.local_id,
             )?;
-            if upsert_result.is_new {
-                result.inserts += 1;
-            } else {
-                result.updates += 1;
-            }
+            count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, tag.updated_at);
         }
     }
@@ -776,11 +792,7 @@ async fn apply_chunk(
                 tx.transaction_id,
                 upsert_result.local_id,
             )?;
-            if upsert_result.is_new {
-                result.inserts += 1;
-            } else {
-                result.updates += 1;
-            }
+            count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, tx.updated_at);
         }
     }
@@ -848,11 +860,7 @@ async fn apply_chunk(
                 output.output_id,
                 upsert_result.local_id,
             )?;
-            if upsert_result.is_new {
-                result.inserts += 1;
-            } else {
-                result.updates += 1;
-            }
+            count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, output.updated_at);
         }
     }
@@ -864,11 +872,7 @@ async fn apply_chunk(
             let local_label_id = label_id_map.get(&map.label_id).copied();
             if let (Some(tx_id), Some(label_id)) = (local_tx_id, local_label_id) {
                 let upsert_result = upsert_tx_label_map(&mut *conn, map, tx_id, label_id).await?;
-                if upsert_result.is_new {
-                    result.inserts += 1;
-                } else {
-                    result.updates += 1;
-                }
+                count(&mut result, upsert_result.is_new);
                 update_max_updated_at(&mut result.max_updated_at, map.updated_at);
             }
         }
@@ -882,11 +886,7 @@ async fn apply_chunk(
             if let (Some(output_id), Some(tag_id)) = (local_output_id, local_tag_id) {
                 let upsert_result =
                     upsert_output_tag_map(&mut *conn, map, output_id, tag_id).await?;
-                if upsert_result.is_new {
-                    result.inserts += 1;
-                } else {
-                    result.updates += 1;
-                }
+                count(&mut result, upsert_result.is_new);
                 update_max_updated_at(&mut result.max_updated_at, map.updated_at);
             }
         }
@@ -902,11 +902,7 @@ async fn apply_chunk(
                 cert.certificate_id,
                 upsert_result.local_id,
             )?;
-            if upsert_result.is_new {
-                result.inserts += 1;
-            } else {
-                result.updates += 1;
-            }
+            count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, cert.updated_at);
         }
     }
@@ -918,11 +914,7 @@ async fn apply_chunk(
             if let Some(cert_id) = local_cert_id {
                 let upsert_result =
                     upsert_certificate_field(&mut *conn, user_id, field, cert_id).await?;
-                if upsert_result.is_new {
-                    result.inserts += 1;
-                } else {
-                    result.updates += 1;
-                }
+                count(&mut result, upsert_result.is_new);
                 update_max_updated_at(&mut result.max_updated_at, field.updated_at);
             }
         }
@@ -934,11 +926,7 @@ async fn apply_chunk(
             let local_tx_id = transaction_id_map.get(&comm.transaction_id).copied();
             if let Some(tx_id) = local_tx_id {
                 let upsert_result = upsert_commission(&mut *conn, user_id, comm, tx_id).await?;
-                if upsert_result.is_new {
-                    result.inserts += 1;
-                } else {
-                    result.updates += 1;
-                }
+                count(&mut result, upsert_result.is_new);
                 update_max_updated_at(&mut result.max_updated_at, comm.updated_at);
             }
         }
@@ -963,11 +951,7 @@ async fn apply_chunk(
                 req.notify = notify;
             }
             let upsert_result = upsert_proven_tx_req(&mut *conn, &req).await?;
-            if upsert_result.is_new {
-                result.inserts += 1;
-            } else {
-                result.updates += 1;
-            }
+            count(&mut result, upsert_result.is_new);
             update_max_updated_at(&mut result.max_updated_at, req.updated_at);
         }
         moved.extend(standing_by_requests(&mut *conn, user_id, reqs).await?);
@@ -1150,7 +1134,8 @@ fn sent_block_hash(held: String) -> String {
     }
 }
 
-/// The proofs the user's transactions are linked to, and no other's.
+/// The proofs the user's transactions are linked to, and no other's; none
+/// whose height or place in its block is none ([`IS_PROOF`]).
 async fn fetch_proven_txs_for_sync(
     storage: &StorageSqlx,
     user_id: i64,
@@ -1158,20 +1143,21 @@ async fn fetch_proven_txs_for_sync(
     offset: u32,
     limit: u32,
 ) -> Result<Vec<TableProvenTx>> {
-    let mut sql = String::from(
+    let mut sql = format!(
         r#"
-        SELECT proven_tx_id, txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx,
-               created_at, updated_at
-        FROM proven_txs
-        WHERE proven_tx_id IN (SELECT proven_tx_id FROM transactions WHERE user_id = ?)
+        SELECT p.proven_tx_id, p.txid, p.height, p.idx, p.block_hash, p.merkle_root,
+               p.merkle_path, p.raw_tx, p.created_at, p.updated_at
+        FROM proven_txs p
+        WHERE p.proven_tx_id IN (SELECT proven_tx_id FROM transactions WHERE user_id = ?)
+          AND {IS_PROOF}
         "#,
     );
 
     if since.is_some() {
-        sql.push_str(" AND updated_at > ?");
+        sql.push_str(" AND p.updated_at > ?");
     }
 
-    sql.push_str(" ORDER BY updated_at ASC LIMIT ? OFFSET ?");
+    sql.push_str(" ORDER BY p.updated_at ASC LIMIT ? OFFSET ?");
 
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
     if let Some(s) = since {
@@ -1318,13 +1304,13 @@ async fn fetch_transactions_for_sync(
     offset: u32,
     limit: u32,
 ) -> Result<Vec<TableTransaction>> {
-    let mut sql = String::from(
+    let mut sql = format!(
         r#"
         SELECT t.transaction_id, t.user_id, t.txid, t.status, t.reference, t.description,
                t.satoshis, t.version, t.lock_time, t.raw_tx, t.input_beef, t.is_outgoing,
                p.txid AS proof_txid, t.created_at, t.updated_at
         FROM transactions t
-        LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id
+        LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id AND {IS_PROOF}
         WHERE t.user_id = ?
         "#,
     );
@@ -1343,43 +1329,49 @@ async fn fetch_transactions_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    read_rows(&rows, entity_names::TRANSACTION, "transaction_id", |row| {
-        let status_str: String = row.try_get("status")?;
-        let status = match status_str.as_str() {
-            "completed" => TransactionStatus::Completed,
-            "unprocessed" => TransactionStatus::Unprocessed,
-            "sending" => TransactionStatus::Sending,
-            "unproven" => TransactionStatus::Unproven,
-            "unsigned" => TransactionStatus::Unsigned,
-            "nosend" => TransactionStatus::NoSend,
-            "nonfinal" => TransactionStatus::NonFinal,
-            "failed" => TransactionStatus::Failed,
-            "unfail" => TransactionStatus::Unfail,
-            _ => TransactionStatus::Unprocessed,
-        };
+    let transaction = |row| {
+        // A figure that is none is sent as one not set: the action goes with
+        // it, and the coins it made with the action.
+        let net = whole(row, "satoshis")?.and_then(amounts::net_held);
+        let version = whole(row, "version")?.and_then(|held| i32::try_from(held).ok());
+        let lock_time = whole(row, "lock_time")?.filter(|held| u32::try_from(*held).is_ok());
+        read_row(row, entity_names::TRANSACTION, "transaction_id", |row| {
+            let status_str: String = row.try_get("status")?;
+            let status = match status_str.as_str() {
+                "completed" => TransactionStatus::Completed,
+                "unprocessed" => TransactionStatus::Unprocessed,
+                "sending" => TransactionStatus::Sending,
+                "unproven" => TransactionStatus::Unproven,
+                "unsigned" => TransactionStatus::Unsigned,
+                "nosend" => TransactionStatus::NoSend,
+                "nonfinal" => TransactionStatus::NonFinal,
+                "failed" => TransactionStatus::Failed,
+                "unfail" => TransactionStatus::Unfail,
+                _ => TransactionStatus::Unprocessed,
+            };
 
-        Ok(TableTransaction {
-            transaction_id: row.try_get("transaction_id")?,
-            user_id: row.try_get("user_id")?,
-            txid: row.try_get("txid")?,
-            status,
-            reference: row.try_get("reference")?,
-            description: row.try_get("description")?,
-            // A net amount that is none is sent as 0: the action goes
-            // with it, and the coins it made with the action.
-            satoshis: amounts::net_held(row.try_get("satoshis")?).unwrap_or(0),
-            version: row.try_get("version")?,
-            lock_time: row.try_get("lock_time")?,
-            raw_tx: row.try_get("raw_tx")?,
-            input_beef: row.try_get("input_beef")?,
-            is_outgoing: row.try_get("is_outgoing")?,
-            // The link is this store's own row id; it travels as the
-            // proof's txid, by which any store finds its own row.
-            proof_txid: row.try_get("proof_txid")?,
-            created_at: row.try_get("created_at")?,
-            updated_at: row.try_get("updated_at")?,
+            Ok(TableTransaction {
+                transaction_id: row.try_get("transaction_id")?,
+                user_id: row.try_get("user_id")?,
+                txid: row.try_get("txid")?,
+                status,
+                reference: row.try_get("reference")?,
+                description: row.try_get("description")?,
+                satoshis: net.unwrap_or(0),
+                version: version.unwrap_or(1),
+                lock_time: lock_time.unwrap_or(0),
+                raw_tx: row.try_get("raw_tx")?,
+                input_beef: row.try_get("input_beef")?,
+                is_outgoing: row.try_get("is_outgoing")?,
+                // The link is this store's own row id; it travels as the
+                // proof's txid, by which any store finds its own row.
+                proof_txid: row.try_get("proof_txid")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
         })
-    })
+    };
+    rows.iter().map(transaction).collect()
 }
 
 async fn fetch_outputs_for_sync(
@@ -1402,7 +1394,7 @@ async fn fetch_outputs_for_sync(
     );
     // Left out in the read, so a peer's offset counts the rows it was sent.
     sql.push_str(" AND ");
-    sql.push_str(&left_out::sent());
+    sql.push_str(amounts::IS_COIN);
 
     if since.is_some() {
         sql.push_str(" AND updated_at > ?");
@@ -1506,7 +1498,7 @@ async fn fetch_output_tag_maps_for_sync(
     );
     // A tag of an output that is not sent is not sent.
     sql.push_str(" AND ");
-    sql.push_str(&left_out::sent());
+    sql.push_str(amounts::IS_COIN);
 
     if since.is_some() {
         sql.push_str(" AND m.updated_at > ?");
@@ -1727,8 +1719,8 @@ async fn upsert_basket(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("basket_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "basket_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if basket.updated_at > local_updated {
@@ -1862,13 +1854,13 @@ async fn upsert_proven_tx(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("proven_tx_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "proven_tx_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if ptx.updated_at > local_updated {
-            let root: String = row.get("merkle_root");
-            if row.get::<i64, _>("height") != ptx.height
+            let root: String = get(&row, "merkle_root")?;
+            if stored_rows::whole(&row, "height")? != Some(ptx.height)
                 || !root.eq_ignore_ascii_case(&ptx.merkle_root)
             {
                 record_posted_of_proof_on(conn, &ptx.txid).await?;
@@ -1957,8 +1949,8 @@ async fn upsert_proven_tx_req(
     let status_str = super::request_words::stored(req.status);
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("proven_tx_req_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "proven_tx_req_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer. Mirror the INSERT column set: canonical
         // process_action can mutate notify / raw_tx / input_beef / batch
@@ -2053,8 +2045,8 @@ async fn upsert_tx_label(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("tx_label_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "tx_label_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if label.updated_at > local_updated {
@@ -2113,8 +2105,8 @@ async fn upsert_output_tag(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("output_tag_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "output_tag_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if tag.updated_at > local_updated {
@@ -2175,8 +2167,8 @@ async fn upsert_transaction(
     let status_str = tx.status.as_str();
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("transaction_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "transaction_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if tx.updated_at > local_updated {
@@ -2275,7 +2267,7 @@ async fn find_transaction_id_for_sync(
     .bind(txid)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.map(|r| r.get::<i64, _>("transaction_id")))
+    row.map(|r| get(&r, "transaction_id")).transpose()
 }
 
 async fn upsert_output(
@@ -2322,8 +2314,8 @@ async fn upsert_output(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("output_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "output_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer. EntityOutput.mergeExisting (ts-stack
         // edf6e03, :340-357) assigns these columns and no others: it leaves
@@ -2369,14 +2361,15 @@ async fn upsert_output(
             .await?;
             // The spender the row named is not named any more, and spends
             // the coin still.
-            let named: Option<i64> = row.get("spent_by");
+            let named: Option<i64> = get(&row, "spent_by")?;
             if let Some(named) = named.filter(|_| named != local_spent_by) {
                 super::contested_change::record_displaced_on(conn, named, local_id, Utc::now())
                     .await?;
             }
-        } else if let Some(holder) =
-            local_spent_by.filter(|by| Some(*by) != row.get::<Option<i64>, _>("spent_by"))
-        {
+        } else if let Some(holder) = {
+            let named: Option<i64> = get(&row, "spent_by")?;
+            local_spent_by.filter(|by| Some(*by) != named)
+        } {
             // The row held here is the newer and does not name the spender
             // the chunk's does.
             super::contested_change::record_displaced_on(conn, holder, local_id, Utc::now())
@@ -2457,8 +2450,8 @@ async fn upsert_tx_label_map(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("tx_label_map_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "tx_label_map_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if map.updated_at > local_updated {
@@ -2518,8 +2511,8 @@ async fn upsert_output_tag_map(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("output_tag_map_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "output_tag_map_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if map.updated_at > local_updated {
@@ -2580,8 +2573,8 @@ async fn upsert_certificate(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("certificate_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "certificate_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if cert.updated_at > local_updated {
@@ -2653,8 +2646,8 @@ async fn upsert_certificate_field(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("certificate_field_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "certificate_field_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if field.updated_at > local_updated {
@@ -2721,8 +2714,8 @@ async fn upsert_commission(
     .await?;
 
     if let Some(row) = existing {
-        let local_id: i64 = row.get("commission_id");
-        let local_updated: DateTime<Utc> = row.get("updated_at");
+        let local_id: i64 = get(&row, "commission_id")?;
+        let local_updated: DateTime<Utc> = get(&row, "updated_at")?;
 
         // Update if chunk is newer
         if comm.updated_at > local_updated {

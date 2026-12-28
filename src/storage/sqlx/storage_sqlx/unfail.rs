@@ -1,11 +1,11 @@
 use super::WriteOne;
 use super::{
-    FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, UtxoVerdict, WalletServices,
+    FindProvenTxReqsArgs, ProvenTxReqStatus, Result, StorageSqlx, UtxoVerdict, WalletServices,
     WalletStorageReader,
 };
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::storage::sqlx::kept_script::KeptScripts;
-use crate::storage::sqlx::stored_rows::{self, one_more_attempt};
+use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt};
 use crate::storage::sqlx::stored_spenders::{
     drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_to_try,
     ClosedOutput, Opening, StoredSpenders,
@@ -217,11 +217,19 @@ impl StorageSqlx {
                 self.drop_withheld(*event_id).await?;
                 continue;
             };
-            let txid: Option<String> = row.get("txid");
-            let vout = stored_rows::vout(&row)?;
-            let spendable: bool = row.get("spendable");
-            let spent_by: Option<i64> = row.get("spent_by");
-            let status: String = row.get("status");
+            let txid: Option<String> = get(&row, "txid")?;
+            let vout = match stored_rows::vout(&row) {
+                Ok(vout) => vout,
+                // Asked of nobody and not opened; tried again in its turn.
+                Err(e) => {
+                    tracing::warn!(output_id, error = %e, "unfail: an output stays closed");
+                    self.renew_withheld(*event_id, now).await?;
+                    continue;
+                }
+            };
+            let spendable: bool = get(&row, "spendable")?;
+            let spent_by: Option<i64> = get(&row, "spent_by")?;
+            let status: String = get(&row, "status")?;
             let Some(txid) = txid.filter(|t| !t.is_empty()) else {
                 self.drop_withheld(*event_id).await?;
                 continue;
@@ -233,7 +241,7 @@ impl StorageSqlx {
             let output = ClosedOutput {
                 output_id,
                 txid: &txid,
-                vout: vout as u32,
+                vout,
                 spent_by: None,
             };
             let held = self.stored_spenders_of(&output).await?;
@@ -242,7 +250,7 @@ impl StorageSqlx {
                 continue;
             }
             let script = self
-                .script_to_ask_with(&mut scripts, output_id, row.get("locking_script"))
+                .script_to_ask_with(&mut scripts, output_id, get(&row, "locking_script")?)
                 .await?;
             let Some(script) = script else {
                 self.renew_withheld(*event_id, now).await?;
@@ -252,7 +260,7 @@ impl StorageSqlx {
                 tokio::time::sleep(STRANGER_SPEND_LOOKUP_PACE).await;
             }
             asked = true;
-            match services.is_utxo(&txid, vout as u32, &script).await {
+            match services.is_utxo(&txid, vout, &script).await {
                 UtxoVerdict::UnspentHint => {
                     match self.open_if_unspent_here(&output, Some(*event_id)).await? {
                         // The record went in the opening's write.
@@ -430,8 +438,8 @@ impl StorageSqlx {
         let services = self.get_services()?;
 
         for row in &candidates {
-            let req_id: i64 = row.get("proven_tx_req_id");
-            let txid: String = row.get("txid");
+            let req_id: i64 = get(row, "proven_tx_req_id")?;
+            let txid: String = get(row, "txid")?;
             if txid.is_empty() {
                 continue;
             }

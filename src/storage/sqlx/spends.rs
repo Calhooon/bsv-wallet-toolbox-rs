@@ -15,13 +15,13 @@
 //! the store is used (`whole_index`). Bytes that could not be read are noted
 //! there (`unread_bytes`).
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 use crate::error::Result;
-use crate::storage::sqlx::stored_rows::read_row;
-use crate::storage::sqlx::sync::entity_names;
+use crate::storage::sqlx::stored_rows::{fits, get, whole};
 
 /// A coin: its transaction's txid in lower case, and its output's number.
 pub(crate) type Outpoint = (String, u32);
@@ -39,15 +39,16 @@ pub(crate) struct Member {
 #[derive(Debug, Default)]
 pub(crate) struct Line {
     pub members: HashMap<i64, Member>,
-    /// `(maker, vout, spender)`, in order.
-    pub spends: BTreeSet<(i64, u32, i64)>,
+    /// `(maker, vout, spender)`, in order; the coin of a row whose index is
+    /// none is held by its spender all the same.
+    pub spends: BTreeSet<(i64, Option<u32>, i64)>,
 }
 
 impl Line {
     /// The transactions built on `id` itself.
-    pub fn children(&self, id: i64) -> impl Iterator<Item = (u32, i64)> + '_ {
+    pub fn children(&self, id: i64) -> impl Iterator<Item = (Option<u32>, i64)> + '_ {
         self.spends
-            .range((id, 0, i64::MIN)..=(id, u32::MAX, i64::MAX))
+            .range((id, None, i64::MIN)..=(id, Some(u32::MAX), i64::MAX))
             .map(|(_, vout, spender)| (*vout, *spender))
     }
 
@@ -272,7 +273,7 @@ pub(crate) async fn named_at(
         .fetch_all(&mut *conn)
         .await?;
     for (at, id, signed) in rows {
-        found[at as usize].push((id, signed));
+        found[fits::<usize>("the coins asked for", "key", at)?].push((id, signed));
     }
     Ok(found)
 }
@@ -364,18 +365,18 @@ async fn line_of(
         .fetch_all(&mut *conn)
         .await?;
     for row in &rows {
-        let id: i64 = row.get("id");
-        if let Some(maker) = row.get("maker") {
-            let vout = read_row(row, entity_names::TRANSACTION, "id", |row| {
-                row.try_get("vout")
-            })?;
+        let id: i64 = get(row, "id")?;
+        if let Some(maker) = get(row, "maker")? {
+            let vout = whole(row, "vout")?.and_then(|vout| u32::try_from(vout).ok());
             line.spends.insert((maker, vout, id));
         }
-        line.members.entry(id).or_insert_with(|| Member {
-            txid: row.get("txid"),
-            status: row.get("status"),
-            proven: row.get("proven"),
-        });
+        if let Entry::Vacant(member) = line.members.entry(id) {
+            member.insert(Member {
+                txid: get(row, "txid")?,
+                status: get(row, "status")?,
+                proven: get(row, "proven")?,
+            });
+        }
     }
     Ok(line)
 }

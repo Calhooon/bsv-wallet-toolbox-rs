@@ -13,6 +13,7 @@ use crate::storage::fees::{
 };
 use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::kept_script::KeptScripts;
+use crate::storage::sqlx::stored_rows::{counted, fits};
 use sqlx::sqlite::SqliteConnection;
 
 /// What a sum that cannot be held is named by.
@@ -61,8 +62,14 @@ fn count(things: usize) -> i64 {
     i64::try_from(things).unwrap_or(i64::MAX)
 }
 
+/// The index of the output of change after `made`, which come after the ones
+/// the caller asked for.
+fn next_vout(params: &GenerateChangeParams, made: &[ChangeOutput]) -> u32 {
+    counted(params.fixed_outputs.len().saturating_add(made.len()))
+}
+
 /// How many coins of change are wanted beside the `held` ones by a basket that
-/// asks `desired`; a stored count below nothing asks for none.
+/// asks `desired`; a count below nothing asks for none.
 fn change_wanted(desired: i32, held: usize) -> i64 {
     i64::from(desired.max(0)) - count(held)
 }
@@ -102,7 +109,11 @@ pub(super) async fn plan_change(
 ) -> Result<(GenerateChangeResult, String)> {
     let fee_rate = DEFAULT_FEE_RATE_SAT_PER_KB;
     let minimum = change_basket.minimum_desired_utxo_value;
-    let minimum = amounts::of_row("the change basket's minimum output", minimum)?;
+    let minimum: u64 = fits(
+        format_args!("outputBasket {}", change_basket.basket_id),
+        "minimum_desired_utxo_value",
+        minimum,
+    )?;
 
     let params = GenerateChangeParams {
         fixed_inputs: extended_inputs
@@ -116,10 +127,11 @@ pub(super) async fn plan_change(
             .iter()
             .map(|o| FixedOutput {
                 satoshis: o.satoshis,
-                locking_script_length: o.locking_script.len() as u32,
+                locking_script_length: counted(o.locking_script.len()),
             })
             .collect(),
         fee_rate,
+        // An output of change holds something, whatever its basket asks.
         change_initial_satoshis: minimum,
         change_first_satoshis: std::cmp::max(1, minimum / 4),
         change_locking_script_length: P2PKH_LOCKING_SCRIPT_LENGTH,
@@ -417,7 +429,7 @@ async fn generate_change(
 
         change_outputs.push(ChangeOutput {
             satoshis,
-            vout: (params.fixed_outputs.len() + change_outputs.len()) as u32,
+            vout: next_vout(params, &change_outputs),
             derivation_prefix: derivation_prefix.to_string(),
             derivation_suffix: rng.base64(16),
         });
@@ -512,7 +524,7 @@ async fn generate_change(
                     );
                     change_outputs.push(ChangeOutput {
                         satoshis,
-                        vout: (params.fixed_outputs.len() + change_outputs.len()) as u32,
+                        vout: next_vout(params, &change_outputs),
                         derivation_prefix: derivation_prefix.to_string(),
                         derivation_suffix: rng.base64(16),
                     });
@@ -550,7 +562,7 @@ async fn generate_change(
         if change_outputs.is_empty() && fee_excess > 0 {
             change_outputs.push(ChangeOutput {
                 satoshis: 1, // Minimum; Step 3 will distribute the real excess
-                vout: params.fixed_outputs.len() as u32,
+                vout: next_vout(params, &[]),
                 derivation_prefix: derivation_prefix.to_string(),
                 derivation_suffix: rng.base64(16),
             });

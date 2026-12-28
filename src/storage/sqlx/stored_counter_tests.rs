@@ -155,8 +155,9 @@ async fn a_count_at_its_end_stops_no_abort() {
     }
 }
 
-/// A value its field cannot hold is an error that names the row; a copy leaves
-/// out an output whose index is below 0.
+/// A value its field cannot hold is an error that names the row; but an output
+/// of no index is left out, and an action's version or lock time that is none
+/// is one not set, by a copy and by the listing of actions both.
 #[tokio::test]
 async fn a_row_that_cannot_be_read_is_named() {
     for (change, row) in [
@@ -184,14 +185,17 @@ async fn a_row_that_cannot_be_read_is_named() {
         set(&s, change).await;
         let words = format!("the row of {row} cannot be read");
         let copied = s.get_sync_chunk(asked_for(&auth.identity_key)).await;
-        if change.contains("vout = -") {
-            // An index below 0 is left out of a copy, which goes on without it.
-            let sent = copied.unwrap().outputs.unwrap();
-            assert!(sent.iter().all(|o| o.output_id != 2), "{change}");
-            assert!(sent.iter().any(|o| o.output_id == 1), "{change}");
-        } else {
+        if row.starts_with("proven") {
             let said = copied.unwrap_err().to_string();
             assert!(said.contains(&words), "{change}: {said}");
+        } else {
+            let sent = copied.unwrap();
+            let outputs: Vec<_> = sent.outputs.unwrap().iter().map(|o| o.output_id).collect();
+            assert_eq!(outputs.contains(&2), !row.starts_with("output"), "{change}");
+            assert!(outputs.contains(&1), "{change}");
+            let actions = sent.transactions.unwrap();
+            let action = actions.iter().find(|t| t.transaction_id == 2).unwrap();
+            assert_eq!((action.version, action.lock_time), (1, 0), "{change}");
         }
         let args = serde_json::json!({"labels": [], "includeOutputs": true, "includeInputs": true});
         let args = serde_json::from_value(args).unwrap();
@@ -206,13 +210,11 @@ async fn a_row_that_cannot_be_read_is_named() {
         );
         // Every other call that reads the row answers too, whatever it says.
         let _ = outputs.await;
-        let said = if row.starts_with("proven") {
-            reqs.map(|_| ())
-        } else {
-            listed
-        };
-        let said = said.unwrap_err().to_string();
-        assert!(said.contains(&words), "{change}: {said}");
+        listed.unwrap_or_else(|e| panic!("{change}: {e}"));
+        if row.starts_with("proven") {
+            let said = reqs.unwrap_err().to_string();
+            assert!(said.contains(&words), "{change}: {said}");
+        }
         let _ = s
             .abort_action(
                 &auth,

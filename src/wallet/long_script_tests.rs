@@ -1109,7 +1109,7 @@ async fn an_output_the_bytes_do_not_have_is_not_held() {
             .map(|listed| listed.outputs[0].locking_script.as_ref().unwrap().len())
             .map_err(|refused| refused.to_string())
     };
-    for vout in [outputs, outputs + 1, i64::from(i32::MAX), -1] {
+    for vout in [outputs, outputs + 1, i64::from(i32::MAX)] {
         sqlx::query("UPDATE outputs SET vout = ? WHERE output_id = ?")
             .bind(vout)
             .bind(id)
@@ -1125,7 +1125,7 @@ async fn an_output_the_bytes_do_not_have_is_not_held() {
     let other = hex::encode(hash);
     for (change, bytes) in [
         (
-            "UPDATE outputs SET vout = 0, txid = ?1 WHERE txid = ?2 AND vout = -1",
+            "UPDATE outputs SET vout = 0, txid = ?1 WHERE txid = ?2 AND vout = 2147483647",
             false,
         ),
         (

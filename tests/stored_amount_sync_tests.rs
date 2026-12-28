@@ -146,8 +146,8 @@ async fn a_store_with_an_output_that_holds_no_amount_is_copied_without_it() {
 }
 
 /// Each other row whose figure is not one: a commission is left out as an
-/// output is; an action and a basket are sent with their figure read as 0, for
-/// the coins they hold are.
+/// output is, and so is a proof; an action is sent with its figure read as 0
+/// and a basket with a new basket's, for the coins they hold are.
 #[tokio::test]
 async fn a_store_with_any_figure_that_is_not_one_is_copied() {
     let all = [31, 31, 31, 31, 31, 31];
@@ -178,19 +178,79 @@ async fn a_store_with_any_figure_that_is_not_one_is_copied() {
             "SUM(satoshis) - 3000000 FROM transactions",
         ),
         (
+            "transactions SET satoshis = 0.5 WHERE transaction_id = 2",
+            all,
+            "SUM(satoshis) - 3000000 FROM transactions",
+        ),
+        (
+            "transactions SET lock_time = -1 WHERE transaction_id = 2",
+            all,
+            "SUM(lock_time) FROM transactions",
+        ),
+        (
+            "transactions SET lock_time = 4294967296 WHERE transaction_id = 2",
+            all,
+            "SUM(lock_time) FROM transactions",
+        ),
+        (
+            "transactions SET version = 4294967296 WHERE transaction_id = 2",
+            all,
+            "SUM(version) - 31 FROM transactions",
+        ),
+        (
+            "outputs SET satoshis = 0.5 WHERE output_id = 2",
+            [31, 30, 30, 31, 31, 31],
+            "SUM(satoshis) - 3000000 FROM outputs",
+        ),
+        (
+            "outputs SET vout = 2147483648 WHERE output_id = 2",
+            [31, 30, 30, 31, 31, 31],
+            "SUM(vout) FROM outputs",
+        ),
+        (
+            "commissions SET satoshis = 0.5 WHERE commission_id = 2",
+            [31, 31, 31, 31, 30, 31],
+            "COUNT(*) FROM commissions WHERE satoshis <> 500",
+        ),
+        (
             "output_baskets SET number_of_desired_utxos = -1",
             all,
-            "number_of_desired_utxos FROM output_baskets",
+            "number_of_desired_utxos - 6 FROM output_baskets",
+        ),
+        (
+            "output_baskets SET number_of_desired_utxos = 2147483648",
+            all,
+            "number_of_desired_utxos - 6 FROM output_baskets",
+        ),
+        (
+            "output_baskets SET number_of_desired_utxos = 0.5",
+            all,
+            "number_of_desired_utxos - 6 FROM output_baskets",
         ),
         (
             "output_baskets SET minimum_desired_utxo_value = -5",
             all,
-            "minimum_desired_utxo_value FROM output_baskets",
+            "minimum_desired_utxo_value - 10000 FROM output_baskets",
         ),
         (
             "output_baskets SET minimum_desired_utxo_value = 2100000000000001",
             all,
-            "minimum_desired_utxo_value FROM output_baskets",
+            "minimum_desired_utxo_value - 10000 FROM output_baskets",
+        ),
+        (
+            "output_baskets SET minimum_desired_utxo_value = 'x'",
+            all,
+            "minimum_desired_utxo_value - 10000 FROM output_baskets",
+        ),
+        (
+            "output_baskets SET number_of_desired_utxos = 0, minimum_desired_utxo_value = 0",
+            all,
+            "number_of_desired_utxos + minimum_desired_utxo_value FROM output_baskets",
+        ),
+        (
+            "proven_tx_reqs SET attempts = 0.5 WHERE proven_tx_req_id = 2",
+            all,
+            "SUM(attempts) FROM proven_tx_reqs",
         ),
         (
             "proven_tx_reqs SET attempts = -1 WHERE proven_tx_req_id = 2",
@@ -221,6 +281,58 @@ async fn a_store_with_any_figure_that_is_not_one_is_copied() {
                 0,
                 "{change} {call}"
             );
+        }
+    }
+}
+
+/// A proof whose height or place in its block is none is not sent: its
+/// transaction goes without it, and the receiving store asks for its own.
+#[tokio::test]
+async fn a_proof_of_no_height_is_left_out_of_a_copy() {
+    for figure in [
+        "height = -1",
+        "height = 4294967296",
+        "height = 0.5",
+        "idx = -1",
+    ] {
+        for call in CALLS {
+            let s = holding(31).await;
+            for (at, tag) in [(1, 'p'), (2, 'q')] {
+                let proven = proof(at, tag);
+                hold(&s, &proven).await;
+                for table in ["transactions", "outputs", "proven_tx_reqs"] {
+                    let id = ["transaction_id", "proven_tx_req_id"]
+                        [usize::from(table == "proven_tx_reqs")];
+                    let txid = &proven.txid;
+                    exec(
+                        &s,
+                        &format!("UPDATE {table} SET txid = '{txid}' WHERE {id} = {at}"),
+                    )
+                    .await;
+                }
+                exec(&s, &format!("UPDATE transactions SET status = 'completed', proven_tx_id = {at} WHERE transaction_id = {at}")).await;
+                exec(&s, &format!("UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = {at} WHERE proven_tx_req_id = {at}")).await;
+            }
+            exec(
+                &s,
+                &format!("UPDATE proven_txs SET {figure} WHERE proven_tx_id = 1"),
+            )
+            .await;
+            let (said, to) = copied(&s, call).await;
+            assert_eq!(said, "ok", "{figure} {call}");
+            assert_eq!(
+                held_rows(&to).await,
+                [31, 31, 31, 31, 31, 31],
+                "{figure} {call}"
+            );
+            let sent = "SELECT COUNT(*) * 100 + SUM(txid = (SELECT txid FROM transactions WHERE reference = 'r2')) FROM proven_txs";
+            assert_eq!(count(&to, sent).await, 101, "{figure} {call}");
+            let none =
+                "SELECT COUNT(*) FROM transactions WHERE reference = 'r1' AND proven_tx_id IS NULL";
+            assert_eq!(count(&to, none).await, 1, "{figure} {call}");
+            to.adopt_unproven_transactions().await.unwrap();
+            let asks = "SELECT COUNT(*) FROM transactions t JOIN proven_tx_reqs r USING (txid) WHERE t.reference = 'r1' AND r.status = 'unmined'";
+            assert_eq!(count(&to, asks).await, 1, "{figure} {call}");
         }
     }
 }
@@ -264,7 +376,7 @@ async fn a_copy_says_once_what_it_leaves_out() {
             }
         }
     }
-    // The figures read as 0 are said in the same warning.
+    // The figures sent as another are said in the same warning.
     let s = holding(31).await;
     exec(&s, "UPDATE outputs SET satoshis = -1 WHERE output_id = 2").await;
     exec(
@@ -288,7 +400,7 @@ async fn a_copy_says_once_what_it_leaves_out() {
     assert_eq!(said.len(), 1, "{said:?}");
     for words in [
         "rows=outputs 1, output_tags_map 1, commissions 2 ",
-        "read_as_0=transactions 1, output_baskets 1 ",
+        "figures=transactions 1, output_baskets 1 ",
     ] {
         assert!(said[0].contains(words), "{said:?}");
     }

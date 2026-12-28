@@ -22,7 +22,7 @@ use sqlx::{Sqlite, SqliteConnection};
 use super::list_outputs::READ;
 use super::StorageSqlx;
 use crate::error::Result;
-use crate::storage::sqlx::amounts::IS_AMOUNT;
+use crate::storage::sqlx::amounts::IS_COIN;
 use crate::storage::sqlx::contested_change::{
     said_on, withheld_from_on, ReadFrom, Written, ANY_RECORD,
 };
@@ -138,7 +138,7 @@ impl Withheld {
             "SELECT o.basket_id, COUNT(*) FROM json_each(?1) w \
              CROSS JOIN outputs o ON o.output_id = w.value \
              CROSS JOIN transactions t ON t.transaction_id = o.transaction_id \
-             WHERE {READ} AND {IS_AMOUNT} GROUP BY o.basket_id"
+             WHERE {READ} AND {IS_COIN} GROUP BY o.basket_id"
         )))
         .bind(serde_json::to_string(&ids)?)
         .fetch_all(&mut *conn)

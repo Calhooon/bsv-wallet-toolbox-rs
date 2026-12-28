@@ -280,6 +280,7 @@ async fn rows(s: &StorageSqlx) -> i64 {
         "tx_labels",
         "commissions",
         "proven_tx_reqs",
+        "proven_txs",
     ] {
         rows += count(s, &format!("SELECT COUNT(*) FROM {table}")).await;
     }
@@ -377,6 +378,39 @@ async fn a_chunk_with_a_row_that_holds_no_amount_is_refused_whole() {
             format!("Sync error: sync chunk output 9 holds {held} as vout, which is below nothing");
         assert_eq!((said.0, said.2), (words, said.1));
     }
+    // A block's height, a transaction's place in it and a lock time.
+    for held in [-1, i64::MIN, 4_294_967_296, i64::MAX] {
+        let said = sent(|c| {
+            let mut proven = proof(6, 'p');
+            proven.height = held;
+            c.proven_txs = Some(vec![proven]);
+        });
+        let said = said.await;
+        println!("{}", said.0);
+        let words = format!(
+            "Sync error: sync chunk provenTx 6 holds {held} as height, which is no block's"
+        );
+        assert_eq!((said.0, said.2), (words, said.1));
+        let said = sent(|c| c.transactions.as_mut().unwrap()[0].lock_time = held).await;
+        println!("{}", said.0);
+        let words = format!(
+            "Sync error: sync chunk transaction 5 holds {held} as lockTime, which is no lock time"
+        );
+        assert_eq!((said.0, said.2), (words, said.1));
+    }
+    for held in [-1, i64::MIN] {
+        let said = sent(|c| {
+            let mut proven = proof(6, 'p');
+            proven.index = held;
+            c.proven_txs = Some(vec![proven]);
+        });
+        let said = said.await;
+        println!("{}", said.0);
+        let words = format!(
+            "Sync error: sync chunk provenTx 6 holds {held} as index, which is below nothing"
+        );
+        assert_eq!((said.0, said.2), (words, said.1));
+    }
     // An action's amount is a net one: refused for its size alone.
     for held in [-SUPPLY - 1, i64::MIN, SUPPLY + 1, i64::MAX] {
         let said = sent(|c| c.transactions.as_mut().unwrap()[0].satoshis = held).await;
@@ -386,8 +420,8 @@ async fn a_chunk_with_a_row_that_holds_no_amount_is_refused_whole() {
     }
 }
 
-/// The ends of what a row may hold are stored: a basket, an action, an output
-/// and the sync's own row.
+/// The ends of what a row may hold are stored: a basket, an action, an output,
+/// a commission, a request, a proof and the sync's own row.
 #[tokio::test]
 async fn a_chunk_whose_rows_hold_amounts_is_stored() {
     for held in [0, 1, SUPPLY] {
@@ -401,9 +435,14 @@ async fn a_chunk_whose_rows_hold_amounts_is_stored() {
                 c.commissions = Some(vec![commission(3, held)]);
                 let attempts = i32::try_from(held).unwrap_or(i32::MAX);
                 c.proven_tx_reqs = Some(vec![request(4, attempts)]);
+                let mut proven = proof(6, 'p');
+                proven.height = held.min(i64::from(u32::MAX));
+                proven.index = held;
+                c.transactions.as_mut().unwrap()[0].lock_time = proven.height;
+                c.proven_txs = Some(vec![proven]);
             })
             .await;
-            assert_eq!((said.as_str(), after - before), ("ok", 6), "{held} {net}");
+            assert_eq!((said.as_str(), after - before), ("ok", 7), "{held} {net}");
         }
     }
 }
