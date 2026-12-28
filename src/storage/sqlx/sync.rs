@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
+use crate::wallet::create_args::MAX_SATOSHIS;
 
 use super::kept_script::{KeptScript, KeptScripts};
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
@@ -505,6 +506,7 @@ fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedC
             "sync chunk user row names an identity other than the chunk's".to_string(),
         ));
     }
+    check_amounts(&chunk)?;
     let proves = chunk
         .proven_txs
         .iter()
@@ -524,6 +526,48 @@ fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedC
         })
         .collect();
     Ok(CheckedChunk { chunk, proves })
+}
+
+/// The amounts and the counts the funding reads of a chunk's rows: an output's
+/// amount is 0 to the whole supply, a basket's two figures are not below 0,
+/// and an action's net amount is no further from 0 than the supply, either
+/// way. The first row that differs is named and the chunk refused.
+fn check_amounts(chunk: &SyncChunk) -> Result<()> {
+    let refused =
+        |row: String, held: String| Err(Error::SyncError(format!("sync chunk {row} holds {held}")));
+    for basket in chunk.output_baskets.iter().flatten() {
+        for (name, held) in [
+            (
+                "numberOfDesiredUtxos",
+                i64::from(basket.number_of_desired_utxos),
+            ),
+            ("minimumDesiredUtxoValue", basket.minimum_desired_utxo_value),
+        ] {
+            if held < 0 {
+                return refused(
+                    format!("{} {}", entity_names::OUTPUT_BASKET, basket.basket_id),
+                    format!("{held} as {name}, which is below nothing"),
+                );
+            }
+        }
+    }
+    for tx in chunk.transactions.iter().flatten() {
+        if tx.satoshis.unsigned_abs() > MAX_SATOSHIS {
+            return refused(
+                format!("{} {}", entity_names::TRANSACTION, tx.transaction_id),
+                format!("{} satoshis, more than an amount can be", tx.satoshis),
+            );
+        }
+    }
+    for output in chunk.outputs.iter().flatten() {
+        if !u64::try_from(output.satoshis).is_ok_and(|held| held <= MAX_SATOSHIS) {
+            return refused(
+                format!("{} {}", entity_names::OUTPUT, output.output_id),
+                format!("{} satoshis, which is not an amount", output.satoshis),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Records that the source's row `from` of `entity` is this store's row `to`.

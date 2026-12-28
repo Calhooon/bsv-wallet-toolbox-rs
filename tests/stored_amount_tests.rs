@@ -1,5 +1,6 @@
 //! A stored output row that holds no amount (a negative one): it is never
-//! shown as money, no listing fails for it and the store names it.
+//! shown as money, no listing fails for it and the store names it; and
+//! `process_sync_chunk` stores no such row, nor a basket that asks for one.
 #![cfg(feature = "sqlite")]
 
 mod sync_support;
@@ -12,6 +13,8 @@ use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{StorageSqlx, Wallet};
 use sync_support::*;
+
+const SUPPLY: i64 = 2_100_000_000_000_000;
 
 /// Every warning of this thread while the guard lives, its fields as
 /// `name=value` text.
@@ -215,6 +218,92 @@ async fn a_row_that_holds_no_amount_is_named_once_a_call() {
             if let Some(words) = words {
                 assert!(warned[0].contains(words), "{call}: {warned:?}");
             }
+        }
+    }
+}
+
+/// Every row of every table, but for the user's.
+async fn rows(s: &StorageSqlx) -> i64 {
+    let mut rows = 0;
+    for table in [
+        "output_baskets",
+        "transactions",
+        "outputs",
+        "sync_states",
+        "tx_labels",
+    ] {
+        rows += count(s, &format!("SELECT COUNT(*) FROM {table}")).await;
+    }
+    rows
+}
+
+/// A chunk of one basket, a label, one action and one output of it, changed
+/// by `change`.
+async fn sent(change: impl FnOnce(&mut SyncChunk)) -> (String, i64, i64) {
+    let s = store(DST).await;
+    s.find_or_insert_user(ALICE).await.unwrap();
+    let before = rows(&s).await;
+    let txid = "a".repeat(64);
+    let mut chunk = chunk_for(ALICE);
+    chunk.output_baskets = Some(vec![basket(7, "coins")]);
+    chunk.transactions = Some(vec![transaction(5, "r1", Some(&txid))]);
+    let mut output = output_row(9, 5, &txid);
+    output.basket_id = Some(7);
+    chunk.outputs = Some(vec![output]);
+    change(&mut chunk);
+    let said = s.process_sync_chunk(args_for(ALICE), chunk).await;
+    (refusal(&said), before, rows(&s).await)
+}
+
+#[tokio::test]
+async fn a_chunk_with_a_row_that_holds_no_amount_is_refused_whole() {
+    for held in [-1, i64::MIN, SUPPLY + 1, i64::MAX] {
+        let said = sent(|c| c.outputs.as_mut().unwrap()[0].satoshis = held).await;
+        println!("{}", said.0);
+        let words = format!(
+            "Sync error: sync chunk output 9 holds {held} satoshis, which is not an amount"
+        );
+        assert_eq!((said.0, said.2), (words, said.1));
+    }
+    for held in [-1, i32::MIN] {
+        let said = sent(|c| c.output_baskets.as_mut().unwrap()[0].number_of_desired_utxos = held);
+        let said = said.await;
+        println!("{}", said.0);
+        let words = format!("Sync error: sync chunk outputBasket 7 holds {held} as numberOfDesiredUtxos, which is below nothing");
+        assert_eq!((said.0, said.2), (words, said.1));
+    }
+    for held in [-1, i64::MIN] {
+        let said =
+            sent(|c| c.output_baskets.as_mut().unwrap()[0].minimum_desired_utxo_value = held);
+        let said = said.await;
+        println!("{}", said.0);
+        let words = format!("Sync error: sync chunk outputBasket 7 holds {held} as minimumDesiredUtxoValue, which is below nothing");
+        assert_eq!((said.0, said.2), (words, said.1));
+    }
+    // An action's amount is a net one: refused for its size alone.
+    for held in [-SUPPLY - 1, i64::MIN, SUPPLY + 1, i64::MAX] {
+        let said = sent(|c| c.transactions.as_mut().unwrap()[0].satoshis = held).await;
+        println!("{}", said.0);
+        let words = format!("Sync error: sync chunk transaction 5 holds {held} satoshis, more than an amount can be");
+        assert_eq!((said.0, said.2), (words, said.1));
+    }
+}
+
+/// The ends of what a row may hold are stored: a basket, an action, an output
+/// and the sync's own row.
+#[tokio::test]
+async fn a_chunk_whose_rows_hold_amounts_is_stored() {
+    for held in [0, 1, SUPPLY] {
+        for net in [held, -held] {
+            let (said, before, after) = sent(|c| {
+                c.outputs.as_mut().unwrap()[0].satoshis = held;
+                c.transactions.as_mut().unwrap()[0].satoshis = net;
+                let basket = &mut c.output_baskets.as_mut().unwrap()[0];
+                basket.number_of_desired_utxos = i32::try_from(held).unwrap_or(i32::MAX);
+                basket.minimum_desired_utxo_value = held;
+            })
+            .await;
+            assert_eq!((said.as_str(), after - before), ("ok", 4), "{held} {net}");
         }
     }
 }
