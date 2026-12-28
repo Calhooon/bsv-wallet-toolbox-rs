@@ -5,9 +5,7 @@ use super::{
 };
 use bsv_rs::transaction::Transaction;
 
-use crate::services::broadcast_memory::{
-    BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
-};
+use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 
 use super::super::abort_action::history_has_acceptance;
 use super::super::abort_recovery::records_a_post;
@@ -698,10 +696,8 @@ impl StorageSqlx {
                     // the door and the wallet's own post read them (an
                     // instance whose answer says success for another txid
                     // took nothing of this one).
-                    let takers = super::super::internalize_answer::accepting_instances(
-                        &results_vec,
-                        &req.txid,
-                    );
+                    let takers =
+                        super::super::internalize_answer::takes_of(&results_vec, &req.txid);
                     let taken = !takers.is_empty();
                     if taken {
                         // Update to unmined, and record each instance's
@@ -709,9 +705,7 @@ impl StorageSqlx {
                         // record none).
                         // Nothing raised while a competitor's checked proof
                         // stands: the result stays `sending`.
-                        let applied = self
-                            .promote_taken(&req.txid, &takers, BROADCAST_STATUS_ACCEPTED)
-                            .await?;
+                        let applied = self.promote_taken(&req.txid, &takers).await?;
 
                         send_with_results
                             .push(self.after_take(req, applied, &results_vec, now).await?);
@@ -763,8 +757,7 @@ impl StorageSqlx {
                                 let applied = self
                                     .promote_taken(
                                         &req.txid,
-                                        &[BROADCAST_PROVIDER_CHAIN],
-                                        BROADCAST_STATUS_SEEN,
+                                        &[(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)],
                                     )
                                     .await?;
                                 tracing::info!(

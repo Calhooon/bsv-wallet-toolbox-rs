@@ -311,7 +311,7 @@ async fn the_door_records_its_own_take() {
         status_of(&wallet, &root, &txid).await
     );
     assert_eq!(status_of(&wallet, &root, &txid).await, "unproven");
-    assert_eq!(written, vec![("arc".to_string(), "accepted".to_string())]);
+    assert_eq!(written, vec![("arc".to_string(), "seen".to_string())]);
 }
 
 /// Witness 6. Migration 006's own rule on legacy rows (written `unproven`,

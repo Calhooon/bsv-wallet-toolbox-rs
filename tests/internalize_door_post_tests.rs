@@ -57,6 +57,7 @@ fn refused(name: &str, txid: &str) -> PostBeefResult {
             competing_txs: None,
             data: Some(format!("{name} says no")),
             service_error: false,
+            taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
             holding: bsv_wallet_toolbox_rs::Holding::DoesNotHold,
             block_hash: None,
             block_height: None,
@@ -176,7 +177,7 @@ async fn cell(request: Option<&str>, outcome: Outcome) -> Reading {
         notes: history.matches("\"doorPost\"").count(),
         taken: scalar(
             &wallet,
-            "SELECT status FROM broadcast_seen WHERE txid = ? AND status = 'accepted'",
+            "SELECT status FROM broadcast_seen WHERE txid = ? AND status = 'seen'",
             &txid,
         )
         .await

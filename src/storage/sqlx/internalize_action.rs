@@ -9,9 +9,7 @@
 //! - "basket insertion" - Custom output in specified basket, no effect on balance
 
 use crate::error::{Error, Result};
-use crate::services::broadcast_memory::{
-    BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
-};
+use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::storage::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
 pub(super) use crate::wallet::internalize_args::{
@@ -1609,7 +1607,7 @@ async fn broadcast_new_internalized_req(
 
     // A take is read per txid (`internalize_answer::accepting_instances`):
     // an instance whose success names another txid did not take this one.
-    let accepting = internalize_answer::accepting_instances(&results_vec, txid);
+    let accepting = internalize_answer::takes_of(&results_vec, txid);
     let success = !accepting.is_empty();
 
     if !success {
@@ -1661,9 +1659,6 @@ async fn broadcast_new_internalized_req(
     // Success (accepted, already known, or reconciled-alive).
     let takers: Vec<(&str, &str)> = if success {
         accepting
-            .iter()
-            .map(|name| (*name, BROADCAST_STATUS_ACCEPTED))
-            .collect()
     } else {
         vec![(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)]
     };

@@ -947,6 +947,16 @@ impl PostBeefResult {
         self.status == "success"
     }
 
+    /// Whose word this result's take of `txid` is: the strongest of its
+    /// accepting entries that name it. `None` where none does.
+    pub fn taken_by(&self, txid: &str) -> Option<TakenBy> {
+        self.txid_results
+            .iter()
+            .filter(|r| r.txid == txid && r.is_success())
+            .map(|r| r.taken_by)
+            .max()
+    }
+
     /// Did the post hand nothing over ([`POST_BEEF_NOTHING_SENT`])? Neither
     /// an acceptance nor a refusal: no broadcaster was asked.
     pub fn sent_nothing(&self) -> bool {
@@ -973,6 +983,38 @@ pub enum Holding {
     /// answer a provider does not classify.
     #[default]
     NotKnown,
+}
+
+/// Whose word a broadcaster's success about a transaction is. As with
+/// [`Holding`], only the provider knows what its service's answer means, so
+/// each provider says it beside the success. Read on a success alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TakenBy {
+    /// The broadcaster has the bytes: its own receipt of them, before any
+    /// node has answered. So is every success a provider does not place.
+    #[default]
+    Broadcaster,
+    /// A node validated the transaction and holds it.
+    Node,
+    /// The transaction is in a block.
+    Block,
+}
+
+impl TakenBy {
+    /// The word `broadcast_seen` keeps for it.
+    pub fn memory_word(self) -> &'static str {
+        match self {
+            Self::Broadcaster => crate::services::broadcast_memory::BROADCAST_STATUS_ACCEPTED,
+            Self::Node => crate::services::broadcast_memory::BROADCAST_STATUS_SEEN,
+            Self::Block => crate::services::broadcast_memory::BROADCAST_STATUS_MINED,
+        }
+    }
+
+    /// Does the word follow a node's own validation?
+    pub fn is_a_nodes(self) -> bool {
+        self >= Self::Node
+    }
 }
 
 /// Result for a single transaction in a BEEF post.
@@ -1010,6 +1052,11 @@ pub struct PostTxResultForTxid {
     /// leaves it [`Holding::NotKnown`] never frees a payment to be aborted.
     #[serde(default)]
     pub holding: Holding,
+
+    /// On a success, whose word it is: the broadcaster's receipt of the
+    /// bytes, a node's, or a block's.
+    #[serde(default)]
+    pub taken_by: TakenBy,
 
     /// Block hash (if mined).
     #[serde(skip_serializing_if = "Option::is_none")]

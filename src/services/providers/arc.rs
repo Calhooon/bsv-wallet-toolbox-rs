@@ -20,7 +20,7 @@ use crate::services::providers::arcade::{
     beef_to_ef_batch_skipping, missing_parent_hint, EfBatchEntry,
 };
 use crate::services::traits::{
-    GetMerklePathResult, Holding, PostBeefDelivery, PostBeefResult, PostTxResultForTxid,
+    GetMerklePathResult, Holding, PostBeefDelivery, PostBeefResult, PostTxResultForTxid, TakenBy,
 };
 use crate::{Error, Result};
 
@@ -123,6 +123,21 @@ impl ArcStatusVerdict {
             Self::Rejected => Holding::DoesNotHold,
             Self::Stale | Self::Invalid => Holding::NotKnown,
         }
+    }
+}
+
+/// Whose word an accepted ARC or Arcade status word is, for both clients.
+/// `SEEN_ON_NETWORK` and `SEEN_MULTIPLE_NODES` are a node's, given once a
+/// node has the transaction in its own pool; `STUMP_PROCESSING`, `MINED` and
+/// `IMMUTABLE` a block's. Every other word is the broadcaster's receipt of
+/// the bytes: `UNKNOWN`, `QUEUED`, `RECEIVED`, `STORED`, `PENDING_RETRY`,
+/// and the words of handing it on, `ANNOUNCED_TO_NETWORK`,
+/// `REQUESTED_BY_NETWORK`, `SENT_TO_NETWORK`, `ACCEPTED_BY_NETWORK`.
+pub(crate) fn taken_by_word(tx_status: &str) -> TakenBy {
+    match tx_status.trim().to_ascii_uppercase().as_str() {
+        "SEEN_ON_NETWORK" | "SEEN_MULTIPLE_NODES" => TakenBy::Node,
+        "STUMP_PROCESSING" | "MINED" | "IMMUTABLE" => TakenBy::Block,
+        _ => TakenBy::Broadcaster,
     }
 }
 
@@ -395,6 +410,7 @@ impl Arc {
             competing_txs: None,
             data: Some(detail),
             service_error: false,
+            taken_by: TakenBy::Broadcaster,
             holding: Holding::NotKnown,
             block_hash: None,
             block_height: None,
@@ -411,6 +427,7 @@ impl Arc {
         // responsibility, NOT this classifier.
         let verdict = arc_status_verdict(&data.tx_status);
         r.holding = verdict.holding();
+        r.taken_by = taken_by_word(&data.tx_status);
         let what = match verdict {
             ArcStatusVerdict::Accepted => {
                 r.status = "success".to_string();
@@ -499,6 +516,7 @@ impl Arc {
                     code, body
                 )),
                 service_error: true,
+                taken_by: TakenBy::Broadcaster,
                 holding: Holding::NotKnown,
                 block_hash: None,
                 block_height: None,
@@ -533,6 +551,7 @@ impl Arc {
                     code, body
                 )),
                 service_error: true,
+                taken_by: TakenBy::Broadcaster,
                 holding: Holding::NotKnown,
                 block_hash: None,
                 block_height: None,
@@ -562,6 +581,7 @@ impl Arc {
                 competing_txs: None,
                 data: Some(error_msg),
                 service_error: false,
+                taken_by: TakenBy::Broadcaster,
                 holding: Holding::DoesNotHold,
                 block_hash: None,
                 block_height: None,
@@ -577,6 +597,7 @@ impl Arc {
             competing_txs: None,
             data: Some(error_msg),
             service_error: true,
+            taken_by: TakenBy::Broadcaster,
             holding: Holding::NotKnown,
             block_hash: None,
             block_height: None,
@@ -604,6 +625,7 @@ impl Arc {
             competing_txs: None,
             data: Some(detail),
             service_error: true,
+            taken_by: TakenBy::Broadcaster,
             holding: Holding::NotKnown,
             block_hash: None,
             block_height: None,
@@ -1049,6 +1071,7 @@ impl Arc {
                         result.status = "error".to_string();
                     }
 
+                    let taken_by = taken_by_word(&data.tx_status);
                     result.txid_results.push(PostTxResultForTxid {
                         txid: txid.clone(),
                         status: status.to_string(),
@@ -1060,6 +1083,7 @@ impl Arc {
                             verdict,
                             ArcStatusVerdict::Stale | ArcStatusVerdict::Invalid
                         ),
+                        taken_by,
                         holding: verdict.holding(),
                         block_hash: data.block_hash,
                         block_height: data.block_height,
@@ -1083,6 +1107,7 @@ impl Arc {
                         competing_txs: None,
                         data: Some("Transaction not found".to_string()),
                         service_error: true,
+                        taken_by: TakenBy::Broadcaster,
                         holding: Holding::NotKnown,
                         block_hash: None,
                         block_height: None,
@@ -1099,6 +1124,7 @@ impl Arc {
                         competing_txs: None,
                         data: Some(format!("Query failed: {}", e)),
                         service_error: true,
+                        taken_by: TakenBy::Broadcaster,
                         holding: Holding::NotKnown,
                         block_hash: None,
                         block_height: None,

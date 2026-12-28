@@ -49,7 +49,7 @@
       },
       "rows": {
         "broadcast_prefs": [],
-        "broadcast_seen": [{"provider":"fixture","status":"accepted","txid":"<txid:1>"}],
+        "broadcast_seen": [{"provider":"fixture","status":"seen","txid":"<txid:1>"}],
         "commissions": [],
         "locked_input_checks": [],
         "monitor_state": [
@@ -94,7 +94,7 @@
       },
       "rows": {
         "broadcast_prefs": [],
-        "broadcast_seen": [{"provider":"fixture","status":"accepted","txid":"<txid:1>"}],
+        "broadcast_seen": [{"provider":"fixture","status":"seen","txid":"<txid:1>"}],
         "commissions": [],
         "locked_input_checks": [],
         "monitor_state": [

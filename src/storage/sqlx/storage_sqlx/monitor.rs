@@ -214,8 +214,13 @@ impl MonitorStorage for StorageSqlx {
                     BROADCAST_STATUS_SEEN,
                 )
                 .await?;
-                super::record_last_take_on(&mut tx, txid, &[(provider, BROADCAST_STATUS_SEEN)])
-                    .await?;
+                super::record_last_take_on(
+                    &mut tx,
+                    txid,
+                    &[(provider, BROADCAST_STATUS_SEEN)],
+                    true,
+                )
+                .await?;
             }
             super::commit(tx).await?;
             return Ok(false);
@@ -224,7 +229,7 @@ impl MonitorStorage for StorageSqlx {
             &mut tx,
             &check,
             &[(provider, BROADCAST_STATUS_SEEN)],
-            super::super::competitor_proof::TakeRows::Held,
+            super::super::competitor_proof::TakeRows::Pushed,
             now,
         )
         .await?;

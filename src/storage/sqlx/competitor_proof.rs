@@ -449,6 +449,10 @@ pub(crate) enum TakeRows {
     /// unfail), and a `failed` outgoing row released on no evidence
     /// (`abort_recovery`).
     Held,
+    /// [`Self::Held`]'s rows, on a broadcaster's push rather than its answer
+    /// to a post: the last take on record is told so
+    /// (`record_last_take_on`).
+    Pushed,
     /// Every row but `completed` and but a `failed` outgoing row with
     /// evidence on record against it: the unfail task's recovery of a
     /// transaction failed on a false word, its free inputs marked spent
@@ -531,7 +535,7 @@ pub(crate) async fn apply_take_on(
     for (provider, word) in takers {
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
     }
-    record_last_take_on(conn, txid, takers).await?;
+    record_last_take_on(conn, txid, takers, rows == TakeRows::Pushed).await?;
     if !failed.is_empty() || rows == TakeRows::LiftFailed {
         super::contested_change::record_standing_on(conn, txid, now).await?;
     }
@@ -728,7 +732,7 @@ async fn lift_rows_on(
         rows
     };
     let rows_sql = match rows {
-        TakeRows::Held | TakeRows::HeldAndOpen => {
+        TakeRows::Held | TakeRows::Pushed | TakeRows::HeldAndOpen => {
             "UPDATE transactions SET status = 'unproven', updated_at = ? \
              WHERE txid = ? AND status NOT IN ('failed', 'completed')"
         }

@@ -342,8 +342,8 @@ impl StorageSqlx {
         // where a competitor's proof keeps the take from being applied.
         let alive = reconcile_tx_status_via_services(services, txid).await;
         if alive.is_alive() {
-            let chain = [BROADCAST_PROVIDER_CHAIN];
-            let taken = self.promote_taken(txid, &chain, BROADCAST_STATUS_SEEN);
+            let chain = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
+            let taken = self.promote_taken(txid, &chain);
             if taken.await? {
                 return Ok("unproven");
             }

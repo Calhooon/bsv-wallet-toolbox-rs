@@ -56,6 +56,7 @@ fn refused(name: &str, txid: &str) -> PostBeefResult {
             competing_txs: None,
             data: Some(format!("{name} answered 465")),
             service_error: false,
+            taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
             holding: bsv_wallet_toolbox_rs::Holding::DoesNotHold,
             block_hash: None,
             block_height: None,

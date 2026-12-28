@@ -67,6 +67,11 @@ fn word(
             competing_txs: competitor.map(|c| vec![c.to_string()]),
             data: Some(data.to_string()),
             service_error: status == "serviceError",
+            taken_by: if status == "success" {
+                bsv_wallet_toolbox_rs::services::TakenBy::Node
+            } else {
+                bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster
+            },
             holding: bsv_wallet_toolbox_rs::Holding::NotKnown,
             block_hash: None,
             block_height: None,

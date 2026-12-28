@@ -132,7 +132,7 @@ pub use services::{
     FallbackChainTracker, FiatCurrency, FiatExchangeRates, GetMerklePathResult, GetRawTxResult,
     GetScriptHashHistoryResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
     GetUtxoStatusResult, Holding, NLockTimeInput, PostBeefResult, PostTxResultForTxid,
-    ScriptHistoryItem, ServiceCallHistory, ServiceCollection, Services, ServicesOptions,
+    ScriptHistoryItem, ServiceCallHistory, ServiceCollection, Services, ServicesOptions, TakenBy,
     TxStatusDetail, UtxoDetail, UtxoLead, UtxoLeads, WalletServices, WhatsOnChain,
     WhatsOnChainConfig, ARCADE_V2_MAINNET, TX_STATUS_ORPHAN,
 };

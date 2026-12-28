@@ -15,8 +15,8 @@ use bsv_rs::transaction::{
 use bsv_wallet_toolbox_rs::services::{
     beef_to_ef_batch, beef_to_ef_batch_skipping, Arc as ArcProvider, ArcConfig, Arcade,
     ArcadeConfig, BroadcastMemory, InMemoryBroadcastMemory, Services, ServicesOptions,
-    WalletServices, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_HANDED, BROADCAST_STATUS_SEEN,
-    PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
+    WalletServices, BROADCAST_STATUS_HANDED, BROADCAST_STATUS_SEEN, PREF_LAST_ACCEPTED_PROVIDER,
+    PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
 };
 use bsv_wallet_toolbox_rs::{classify_broadcast_results, BroadcastOutcome, Chain};
 
@@ -906,8 +906,8 @@ mod services_memory {
         assert_eq!(results[1].name, "arcGorillaPool");
         assert!(classify_broadcast_results(&results).is_success());
 
-        // The acceptance was remembered: the sticky provider, the subject
-        // its answer names `accepted`, the package's other transactions
+        // The take was remembered: the sticky provider, the subject under
+        // the word its answer is (a node holds it), the package's other transactions
         // `handed`.
         assert_eq!(
             memory
@@ -918,7 +918,7 @@ mod services_memory {
             Some(PROVIDER_GORILLAPOOL_ARC)
         );
         for (txid, word) in [
-            (&c.subject, BROADCAST_STATUS_ACCEPTED),
+            (&c.subject, BROADCAST_STATUS_SEEN),
             (&c.a, BROADCAST_STATUS_HANDED),
             (&c.b, BROADCAST_STATUS_HANDED),
         ] {

@@ -33,7 +33,9 @@
 //!   that abort after a plain send.
 //! - an action signed later is posted with the bytes of the transactions its
 //!   caller knows, and `signAction` answers what its own `returnTXIDOnly`
-//!   asks (#1025).
+//!   asks (#1025);
+//! - a received payment presented again with its checked proof is proven by
+//!   that call (without its proof stored, where the proof gate defers it).
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -75,8 +77,8 @@ use bsv_rs::wallet::{
 use bsv_wallet_toolbox_rs::services::mock::{error_post_beef_result, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{
     BlockHeader, BroadcastStatus, FiatCurrency, GetBeefResult, GetMerklePathResult, GetRawTxResult,
-    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult, UtxoVerdict,
-    WalletServices,
+    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult, TakenBy,
+    UtxoVerdict, WalletServices,
 };
 use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
 use bsv_wallet_toolbox_rs::storage::sqlx::StorageSqlxOptions;
@@ -199,7 +201,7 @@ impl WalletServices for Net {
         let post = (txids.to_vec(), beef.to_vec());
         self.posts.lock().unwrap().push(post);
         match self.asked("post").post {
-            Post::Taken => self.inner.post_beef(beef, txids).await,
+            Post::Taken => Ok(on_its_bytes(self.inner.post_beef(beef, txids).await?)),
             Post::Down => Ok(vec![error_post_beef_result("down", "503 unavailable")]),
             Post::Refused => Ok(txids.iter().map(|txid| refusal(txid)).collect()),
         }
@@ -308,6 +310,15 @@ impl WalletServices for Net {
 /// A block of one transaction, `txid`.
 fn mined(txid: &str) -> MerklePath {
     MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), MINED_AT)
+}
+
+/// `words` as a broadcaster gives them once it has the bytes: the word the
+/// kept answers were taken on.
+fn on_its_bytes(mut words: Vec<PostBeefResult>) -> Vec<PostBeefResult> {
+    for entry in words.iter_mut().flat_map(|word| &mut word.txid_results) {
+        entry.taken_by = TakenBy::Broadcaster;
+    }
+    words
 }
 
 /// A broadcaster's refusal of `txid`.
@@ -1047,7 +1058,7 @@ async fn host_word(store: &StorageSqlx, txid: &str, door: Door) -> Result<()> {
     let success = BroadcastOutcome::Success;
     match door {
         Door::Taken => {
-            let words = [common::accepted(txid)];
+            let words = on_its_bytes(vec![common::accepted(txid)]);
             after_post(store, txid, &success, &words).await
         }
         Door::Refused => {
@@ -1307,6 +1318,10 @@ const NAMED: &[(&str, &str)] = &[
         "the store holds no transaction of the txid",
     ),
     (": a refusal", "the store holds no transaction of the txid"),
+    (
+        ": received proven",
+        "a received payment presented again with its checked proof is proven by that call",
+    ),
     ("Sign, knownTxids", WHOLE),
     ("SignAgain, knownTxids", WHOLE),
     ("Sign, returnTXIDOnly", OWN_OPTION),

@@ -85,6 +85,11 @@ fn entry(txid: &str, status: &str) -> PostTxResultForTxid {
         competing_txs: None,
         data: None,
         service_error: false,
+        taken_by: if status == "success" {
+            bsv_wallet_toolbox_rs::services::TakenBy::Node
+        } else {
+            bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster
+        },
         holding: bsv_wallet_toolbox_rs::Holding::NotKnown,
         block_hash: None,
         block_height: None,

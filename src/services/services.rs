@@ -12,11 +12,10 @@ use crate::lock_utils::{lock_read, lock_write};
 #[cfg(test)]
 use crate::services::arcade_test_options;
 use crate::services::broadcast_memory::{
-    accepted_and_handed, accepted_by, apply_sticky_provider_order, unproven_ancestors_in_beef,
-    BroadcastMemory, BroadcastSeenRecord, BroadcastStatus, HeldAncestors,
-    BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_HANDED, PREF_LAST_ACCEPTED_PROVIDER,
-    PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
-    PROVIDER_WHATSONCHAIN,
+    accepted_by, apply_sticky_provider_order, unproven_ancestors_in_beef, words_of_delivery,
+    BroadcastMemory, BroadcastSeenRecord, BroadcastStatus, HeldAncestors, BROADCAST_STATUS_HANDED,
+    PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC,
+    PROVIDER_TAAL_ARC, PROVIDER_WHATSONCHAIN,
 };
 use crate::services::providers::http_client::{configured_header, AnswerRead};
 #[cfg(feature = "break-glass-script-history")]
@@ -936,7 +935,8 @@ impl Services {
     }
 
     /// Record what `provider_name` just took and make it the sticky
-    /// provider for the next broadcast: `accepted` for a txid only from an
+    /// provider for the next broadcast: a take, under the word the provider
+    /// gives it (`accepted`, `seen` or `mined`), for a txid only from an
     /// accepting entry of `result` that names it, with none of `beside` (the
     /// same post's other results) naming it a double spend; `handed` for
     /// every other transaction of the delivery. Memory faults are logged, never
@@ -951,16 +951,9 @@ impl Services {
         delivery: &PostBeefDelivery,
         sticky: Option<&str>,
     ) {
-        let (accepted, handed) = accepted_and_handed(result, beside, &delivery.accepted_txids);
-        for (status, txids) in [
-            (BROADCAST_STATUS_ACCEPTED, &accepted),
-            (BROADCAST_STATUS_HANDED, &handed),
-        ] {
-            if txids.is_empty() {
-                continue;
-            }
+        for (status, txids) in words_of_delivery(result, beside, &delivery.accepted_txids) {
             if let Err(e) = memory
-                .record_broadcast_seen_many(provider_name, status, txids)
+                .record_broadcast_seen_many(provider_name, status, &txids)
                 .await
             {
                 // A refused `handed` loses no take (it is none): the
@@ -969,7 +962,7 @@ impl Services {
                 let meaning = if status == BROADCAST_STATUS_HANDED {
                     "handed refused: no take lost; no record that the bytes went to this provider"
                 } else {
-                    "accepted not recorded: a later reader of this memory does not see the take"
+                    "take not recorded: a later reader of this memory does not see the take"
                 };
                 tracing::warn!(
                     name = %provider_name,
