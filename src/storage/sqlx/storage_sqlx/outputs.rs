@@ -14,7 +14,7 @@ impl StorageSqlx {
     // =========================================================================
 
     /// Find outputs matching the given criteria. One that is no coin
-    /// ([`IS_COIN`]) is left out, and named with the first page.
+    /// (`amounts::IS_COIN`) is left out, and named with the first page.
     pub async fn find_outputs_internal(
         &self,
         user_id: i64,
