@@ -187,6 +187,8 @@ pub trait WalletServices: Send + Sync {
     async fn hash_to_header(&self, hash: &str) -> Result<BlockHeader>;
     async fn get_raw_tx(&self, txid: &str, use_next: bool) -> Result<GetRawTxResult>;
     async fn get_merkle_path(&self, txid: &str, use_next: bool) -> Result<GetMerklePathResult>;
+    // The served path's root asked of the caller's tracker; default: get_merkle_path
+    async fn get_merkle_path_checked_by(&self, txid: &str, use_next: bool, tracker: &dyn ChainTracker) -> Result<GetMerklePathResult>;
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>>;
     async fn get_utxo_status(&self, output: &str, format: Option<GetUtxoStatusOutputFormat>,
                              outpoint: Option<&str>, use_next: bool) -> Result<GetUtxoStatusResult>;
