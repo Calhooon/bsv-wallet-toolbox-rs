@@ -1,6 +1,7 @@
 use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
+use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::{KeptScript, KeptScripts};
 use crate::storage::sqlx::storage_sqlx::output_from_row;
 use crate::txid_text::BeefText;
@@ -55,6 +56,21 @@ pub(super) async fn validate_and_extend_inputs(
             let output_row = storage
                 .find_output_row_by_outpoint(user_id, &txid, vout)
                 .await?;
+
+            // A received payment's coin, below a node's word: reached by no
+            // action.
+            if let Some(ref row) = output_row {
+                let waits: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM transactions WHERE transaction_id = ? \
+                     AND is_outgoing = 0 AND status IN ('unproven', 'sending'))",
+                )
+                .bind(row.get::<i64, _>("transaction_id"))
+                .fetch_one(&mut *conn)
+                .await?;
+                if waits && row.get::<Option<String>, _>("purpose").as_deref() == Some("receive") {
+                    refuse_unreachable(conn, &txid).await?;
+                }
+            }
 
             let (satoshis, locking_script, output) = if let Some(ref row) = output_row {
                 let (out, script) =

@@ -129,13 +129,11 @@ async fn a_recorded_take_beside_an_unmined_request_is_accepted_with_no_post() {
     let (args, _, txid) = pay(&root, "Yg==");
     let wallet = common::wallet_posting("cells", &root, no_answer()).await;
     standing_request(&wallet, &txid, "unmined").await;
-    sqlx::query(
-        "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arcade', 'accepted')",
-    )
-    .bind(&txid)
-    .execute(wallet.storage().writer())
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arcade', 'seen')")
+        .bind(&txid)
+        .execute(wallet.storage().writer())
+        .await
+        .unwrap();
     let answer = common::read_answer(wallet.internalize_action(args, Some(ORIGIN)).await);
     let posts = wallet.services().call_count("post_beef");
     let row = mine(&wallet, &txid).await;
@@ -188,6 +186,7 @@ async fn a_take_beats_a_refusal_but_no_double_spend_word() {
                 competing_txs: double_spend.then(|| vec!["cc".repeat(32)]),
                 data: Some("refused".into()),
                 service_error: false,
+                taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
                 holding: if double_spend {
                     bsv_wallet_toolbox_rs::Holding::Holds
                 } else {

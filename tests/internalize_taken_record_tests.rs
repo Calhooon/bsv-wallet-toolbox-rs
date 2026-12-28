@@ -2,9 +2,10 @@
 //! owner's ruling of 2026-11-17, DECISIONS 29.1).
 //!
 //! At the internalize door a new received row with no checked proof is
-//! taken when the door's own post drew an acceptance, when the store holds
-//! a record of a take for the txid (`broadcast_seen` `accepted`, `seen` or
-//! `mined`), or when a stored proof whose root was checked is held for it.
+//! taken when the door's own post drew a node's word, when the store holds
+//! one for the txid (`broadcast_seen` `seen` or `mined`), or when a stored
+//! proof whose root was checked is held for it. A broadcaster's receipt of
+//! the bytes (`accepted`) is on record and takes nothing received.
 //! A request's word alone does not make it taken, nor does a stored proof
 //! whose root no chain tracker checked (a row a sync chunk wrote); the door
 //! records its own take whichever services a host built; the per-user
@@ -277,8 +278,8 @@ async fn a_request_word_a_sync_chunk_wrote_does_not_make_a_receipt_taken() {
     }
 }
 
-/// Witness 4. A recorded take for T, then B's internalize: `unproven`,
-/// counted, offered under the label.
+/// Witness 4. A node's word on record for T, then B's internalize:
+/// `unproven`, counted, offered under the label.
 #[tokio::test]
 async fn a_recorded_take_makes_a_receipt_taken() {
     let root = PrivateKey::random();
@@ -286,7 +287,7 @@ async fn a_recorded_take_makes_a_receipt_taken() {
     let wallet = common::wallet_posting("taken-record", &root, no_answer()).await;
     sql(
         &wallet,
-        "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arc', 'accepted')",
+        "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arc', 'seen')",
         &txid,
     )
     .await;
@@ -311,7 +312,7 @@ async fn the_door_records_its_own_take() {
         status_of(&wallet, &root, &txid).await
     );
     assert_eq!(status_of(&wallet, &root, &txid).await, "unproven");
-    assert_eq!(written, vec![("arc".to_string(), "accepted".to_string())]);
+    assert_eq!(written, vec![("arc".to_string(), "seen".to_string())]);
 }
 
 /// Witness 6. Migration 006's own rule on legacy rows (written `unproven`,

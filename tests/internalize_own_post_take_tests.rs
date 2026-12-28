@@ -92,7 +92,7 @@ async fn the_wallets_own_post_records_its_take() {
     println!("A's own post recorded {recorded:?}");
     assert_eq!(
         recorded,
-        vec![("MockProvider".to_string(), "accepted".to_string())],
+        vec![("MockProvider".to_string(), "seen".to_string())],
         "the take of A's own post, recorded in its write"
     );
 }

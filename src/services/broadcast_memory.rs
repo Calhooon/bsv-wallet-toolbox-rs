@@ -64,9 +64,9 @@ fn held<T>(map: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// `broadcast_seen.status`: the provider's answer carried an accepting entry
-/// that names the txid (any non-error ARC `txStatus`, an Arcade `/tx` 2xx
-/// naming it, an explorer's own answer for it). A word about that
-/// transaction; a member of a bundle the answer does not name is
+/// that names the txid and says no more than that the provider has its bytes
+/// (`services::TakenBy::Broadcaster`: an ARC or Arcade word short of a
+/// node's). A word about that transaction; a member of a bundle the answer does not name is
 /// [`BROADCAST_STATUS_HANDED`]. NEVER a reason to skip an ancestor.
 pub const BROADCAST_STATUS_ACCEPTED: &str = "accepted";
 
@@ -81,7 +81,9 @@ pub const BROADCAST_STATUS_ACCEPTED: &str = "accepted";
 pub const BROADCAST_STATUS_HANDED: &str = "handed";
 
 /// `broadcast_seen.status`: a push channel (SSE / webhook), a status probe or
-/// a presence probe reported the txid `SEEN_ON_NETWORK` (or further along).
+/// a presence probe reported the txid `SEEN_ON_NETWORK` (or further along),
+/// or the provider's answer to a post said that a node holds it
+/// (`services::TakenBy::Node`; an explorer's success is its node's).
 /// Network evidence: qualifies for a reduced send.
 pub const BROADCAST_STATUS_SEEN: &str = "seen";
 
@@ -101,24 +103,36 @@ pub const BROADCAST_STATUS_REJECTED: &str = "rejected";
 pub const BROADCAST_STATUS_UNKNOWN: &str = "unknown";
 
 /// `delivered` (the transactions a provider was handed in a post it took)
-/// split by `result`'s entries: those an accepting entry names and no
-/// result of the same post, `result` or one of `beside`, names a double
-/// spend ([`BROADCAST_STATUS_ACCEPTED`]), and the rest
-/// ([`BROADCAST_STATUS_HANDED`]), each in `delivered`'s order.
-pub(crate) fn accepted_and_handed(
+/// by the word `result` gives each, in `delivered`'s order: a txid an
+/// accepting entry names and no result of the same post, `result` or one of
+/// `beside`, names a double spend goes under that entry's own word
+/// ([`TakenBy::memory_word`](crate::services::TakenBy::memory_word)), every
+/// other under [`BROADCAST_STATUS_HANDED`].
+pub(crate) fn words_of_delivery(
     result: &crate::services::PostBeefResult,
     beside: &[crate::services::PostBeefResult],
     delivered: &[String],
-) -> (Vec<String>, Vec<String>) {
+) -> Vec<(&'static str, Vec<String>)> {
     use crate::storage::broadcast::named_double_spend;
-    delivered.iter().cloned().partition(|txid| {
+    let word = |txid: &str| {
+        if named_double_spend(std::slice::from_ref(result), txid)
+            || named_double_spend(beside, txid)
+        {
+            return BROADCAST_STATUS_HANDED;
+        }
         result
-            .txid_results
-            .iter()
-            .any(|r| r.txid == *txid && r.is_success())
-            && !named_double_spend(std::slice::from_ref(result), txid)
-            && !named_double_spend(beside, txid)
-    })
+            .taken_by(txid)
+            .map_or(BROADCAST_STATUS_HANDED, |by| by.memory_word())
+    };
+    let mut words: Vec<(&'static str, Vec<String>)> = Vec::new();
+    for txid in delivered {
+        let word = word(txid);
+        match words.iter_mut().find(|(w, _)| *w == word) {
+            Some((_, txids)) => txids.push(txid.clone()),
+            None => words.push((word, vec![txid.clone()])),
+        }
+    }
+    words
 }
 
 /// What the memory holds, for one provider, of a send's unproven ancestors.
@@ -127,11 +141,13 @@ pub(crate) struct HeldAncestors {
     /// On network evidence: left out of the send
     /// ([`seen_set_from_records`]).
     pub seen: HashSet<String>,
-    /// On this provider's own `accepted`: sent, and not asked about again.
+    /// On this provider's own word that it took them: sent, and not asked
+    /// about again.
     pub accepted: HashSet<String>,
 }
 
-/// The transactions `provider` itself accepted by name in `records`.
+/// The transactions `provider` itself took by name in `records` and has not
+/// shown to be on the network ([`HeldAncestors::accepted`]).
 pub(crate) fn accepted_by(provider: &str, records: &[BroadcastSeenRecord]) -> HashSet<String> {
     records
         .iter()
@@ -238,14 +254,15 @@ impl BroadcastStatus {
     }
 
     /// The ladder status an Arcade V2 `txStatus` maps to: `SEEN_ON_NETWORK` /
-    /// `SEEN_MULTIPLE_NODES` are `Seen`, `MINED` is `Mined`, `REJECTED` /
+    /// `SEEN_MULTIPLE_NODES` are `Seen`, `STUMP_PROCESSING`, `MINED` and
+    /// `IMMUTABLE` are `Mined`, `REJECTED` /
     /// `DOUBLE_SPEND_ATTEMPTED` are `Rejected`, everything else (`RECEIVED`,
     /// `SENT_TO_NETWORK`, `ACCEPTED_BY_NETWORK`, ...) is `Accepted`: the
     /// broadcaster holds it, the network has not vouched for it.
     pub fn from_arcade_status(tx_status: &str) -> Self {
         match tx_status {
             "SEEN_ON_NETWORK" | "SEEN_MULTIPLE_NODES" => Self::Seen,
-            "MINED" | "IMMUTABLE" => Self::Mined,
+            "STUMP_PROCESSING" | "MINED" | "IMMUTABLE" => Self::Mined,
             "REJECTED" | "DOUBLE_SPEND_ATTEMPTED" => Self::Rejected,
             _ => Self::Accepted,
         }

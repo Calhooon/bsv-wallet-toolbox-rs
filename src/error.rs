@@ -177,6 +177,25 @@ pub enum Error {
         txid: String,
     },
 
+    /// `createAction` named a coin of a received payment that no node holds
+    /// yet and whose proof is not checked. The payment is valid and held, and
+    /// its coin can be spent once a node holds it: ask again then. Nothing was
+    /// written. The Display begins exactly `Payment held: `, then the
+    /// payment's txid; the boundary carries `WalletRefusalClass::InvalidOperation`.
+    #[error(
+        "Payment held: {txid} is valid and held: {}. Its coin can be spent once {}",
+        .word.said(),
+        if *.word < crate::storage::ReceivedWord::Node { "a node holds it" } else { "its proof is checked" }
+    )]
+    PaymentHeld {
+        /// The payment's txid.
+        txid: String,
+        /// The word it stands on: below a node's, or a node's where the
+        /// store holds the checked proof of another transaction that spends
+        /// a coin it spends.
+        word: crate::storage::ReceivedWord,
+    },
+
     /// `StorageSqlx::retire_judged_chain`: the write that retires a chain
     /// found transactions built on `root` that the caller did not name, made
     /// since it judged the chain. Nothing is retired: list the chain again and
@@ -513,6 +532,7 @@ impl From<Error> for bsv_rs::Error {
             | Error::InvalidTransactionStatus(_)
             | Error::UnspendableCoin { .. }
             | Error::FailedAncestor { .. }
+            | Error::PaymentHeld { .. }
             | Error::ChainNotJudged { .. }
             | Error::DraftRefused { .. }
             | Error::SharedStore { .. }

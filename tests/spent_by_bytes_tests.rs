@@ -273,6 +273,8 @@ async fn two_devices() -> (StorageSqlx, W, StorageSqlx, W, String, String) {
     let (b, wb) = open(&root, "2").await;
     let fund = fund(&root, &wa, SUFFIXES[0]).await;
     sync(&a, &b, &who).await;
+    // A node's word is this store's own: a sync carries none.
+    seen(&b, &fund).await;
     pass(&a, 30).await;
     pass(&b, 30).await;
     (a, wa, b, wb, who, fund)

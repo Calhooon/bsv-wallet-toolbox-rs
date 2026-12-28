@@ -201,6 +201,8 @@ async fn a_payment_a_sync_brings_is_recorded_beside_the_one_held_here() {
         let (b, wb) = open(&root, "2").await;
         let fund = fund(&root, &wa, SUFFIXES[0]).await;
         sync(&a, &b, &identity).await;
+        // A node's word is this store's own: a sync carries none.
+        seen(&b, &fund).await;
         let (x, e);
         if theirs_newer {
             e = pay(&wa, 5000).await;

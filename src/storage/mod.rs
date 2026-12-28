@@ -25,8 +25,12 @@
 pub(crate) mod draft_sources;
 pub mod entities;
 pub mod fees;
+// The one door that waits so is a local store's.
+#[cfg_attr(not(any(feature = "sqlite", feature = "mysql")), allow(dead_code))]
+pub(crate) mod door_wait;
 mod host_post;
 mod in_flight;
+mod received;
 mod traits;
 
 // Broadcast classification + BEEF validation (feature-independent)
@@ -61,6 +65,7 @@ pub use host_post::HostPost;
 pub use in_flight::PostInFlight;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use in_flight::{Own, PostsInFlight};
+pub use received::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
 pub use traits::*;
 
 // Re-export storage implementations

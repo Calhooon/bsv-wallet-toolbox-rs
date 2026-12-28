@@ -175,9 +175,9 @@ pub use traits::{
     BlockHeader, BoundSpender, BsvExchangeRate, FiatCurrency, FiatExchangeRates, GetBeefResult,
     GetMerklePathResult, GetRawTxResult, GetScriptHashHistoryResult, GetStatusForTxidsResult,
     GetUtxoStatusOutputFormat, GetUtxoStatusResult, Holding, NLockTimeInput, PostBeefDelivery,
-    PostBeefResult, PostTxResultForTxid, ScriptHistoryItem, ServicesCallHistory, TxStatusDetail,
-    UnspentPages, UtxoDetail, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices, LEAD_PAGES_MAX,
-    TX_STATUS_ORPHAN,
+    PostBeefResult, PostTxResultForTxid, ScriptHistoryItem, ServicesCallHistory, TakenBy,
+    TxStatusDetail, UnspentPages, UtxoDetail, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices,
+    LEAD_PAGES_MAX, TX_STATUS_ORPHAN,
 };
 
 pub use collection::{

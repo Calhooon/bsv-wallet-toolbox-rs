@@ -63,7 +63,8 @@ pub async fn open(root: &PrivateKey, key: &str) -> (StorageSqlx, W) {
 /// One received coin of 9500 satoshis.
 pub async fn fund(root: &PrivateKey, w: &W, suffix: &str) -> String {
     let sender = PrivateKey::random().public_key();
-    let (tx, txid) = paying_derived(root, &sender, PREFIX, suffix);
+    // Payments of one wallet stand beside each other: each has its own coins.
+    let (tx, txid) = paying_derived_apart(root, &sender, PREFIX, suffix);
     let args = InternalizeActionArgs {
         tx,
         outputs: vec![payment(0, PREFIX, suffix, &sender.to_hex())],

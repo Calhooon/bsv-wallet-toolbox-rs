@@ -1,6 +1,7 @@
 use super::history_off_schedule;
 use super::{commit, Error, Result, StorageSqlx, WalletStorageReader};
 use crate::storage::entities::ProvenTxReqStatus as Word;
+use crate::storage::sqlx::held_receipts::{keep_block_word_on, settle_received_on};
 use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::recovery_records::record_posted_of_proof_on;
 use crate::storage::sqlx::request_words;
@@ -35,11 +36,17 @@ pub(super) use may_be_taken;
 ///    had cleared it. Any other linked row, `failed` or never broadcast,
 ///    keeps its word and loses the link alone.
 ///    `unproven` is in every spendable set (coin selection, `list_outputs`,
-///    `list_actions`, the adoption pass), so the coins stay visible.
+///    `list_actions`, the adoption pass), so the coins stay visible. That is
+///    the wallet's own payment: a received row is then written by what a
+///    received payment is taken on (step 4).
 /// 3. `broadcast_seen`: the terminal `mined` rows are forgotten
 ///    ([`super::broadcast_seen::forget_mined_on`], the one sanctioned
-///    downgrade), so reduced sends carry the transaction again.
-/// 4. the `proven_txs` row is deleted.
+///    downgrade), so reduced sends carry the transaction again. Of a checked
+///    proof of a received payment the store keeps that a block held it, under
+///    a name no send reads (`held_receipts::keep_block_word_on`).
+/// 4. the `proven_txs` row is deleted, and the received rows of the txid read
+///    `unproven` or, held, `sending`, by the one definition
+///    (`held_receipts::settle_received_on`).
 /// 5. a `failed` row of the txid stays `failed`, its outputs closed: a
 ///    refuted proof is no evidence that the transaction lives. Its request
 ///    reads `unmined` only for a live row of the txid ([`live_rows_on`]);
@@ -55,8 +62,8 @@ pub(super) use may_be_taken;
 /// tracker refutes (`check_unchecked_stored_proof_on`); a checked row's
 /// refuted bump is skipped there and demoted by the reorg or review task
 /// when the local header read finds its root gone (ruling 5 of 2026-10-20).
-/// No input is released and no status is failed: the action is `unproven`
-/// ("confirming") until its transaction is proven again.
+/// No input is released and no status is failed: the wallet's own action is
+/// `unproven` ("confirming") until its transaction is proven again.
 pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
@@ -184,20 +191,24 @@ async fn remove_request_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Res
 
 /// Forget the mined memory of `txid` (the one sanctioned downgrade), then
 /// delete its proof row, whose links are cleared, and its root-check record.
-/// What the proof said of a post is recorded first. Returns how many memory
-/// rows were forgotten.
+/// What the proof said of a post, and that a block held a received payment,
+/// is recorded first; the received rows are then written by what is left
+/// ([`settle_received_on`]). The one step of every demotion that ends a proof.
+/// Returns how many memory rows were forgotten.
 async fn remove_proof_row_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     proven_tx_id: i64,
 ) -> Result<u64> {
     record_posted_of_proof_on(&mut *conn, txid).await?;
+    keep_block_word_on(&mut *conn, txid).await?;
     let forgotten = super::broadcast_seen::forget_mined_on(&mut *conn, txid).await?;
     sqlx::query("DELETE FROM proven_txs WHERE proven_tx_id = ?")
         .bind(proven_tx_id)
         .execute(&mut *conn)
         .await?;
     super::proof_root_checks::forget_root_check_on(&mut *conn, txid).await?;
+    settle_received_on(&mut *conn, txid).await?;
     Ok(forgotten)
 }
 
@@ -246,7 +257,8 @@ const fn gives_way_to_unfail(word: Word) -> bool {
 /// `review_proofs`), in the caller's write. The proof row and its record go,
 /// as in [`demote_stale_proof_on`], and the link of every row that named it
 /// is cleared; what differs is the words. A row keeps its status (a
-/// `completed` one reads `unproven`: its proof is gone). For a live row of
+/// `completed` one reads `unproven`: its proof is gone), but a received one
+/// is written by what it is taken on. For a live row of
 /// the txid ([`live_rows_on`]) an `invalid` request asks again (`unmined`),
 /// and one that asks is made where the txid holds none; a request of any
 /// other word keeps it. The wallet's own `failed` row stays `failed`; released on

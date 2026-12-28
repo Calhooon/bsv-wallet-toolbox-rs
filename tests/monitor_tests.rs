@@ -1249,6 +1249,11 @@ mod monitor_integration {
                 orphan_mempool: orphan,
                 service_error: false,
                 // A 466 keeps nothing of it.
+                taken_by: if status == "success" {
+                    bsv_wallet_toolbox_rs::services::TakenBy::Node
+                } else {
+                    bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster
+                },
                 holding: if status == "466" {
                     bsv_wallet_toolbox_rs::Holding::DoesNotHold
                 } else {
@@ -1507,6 +1512,7 @@ mod monitor_integration {
                         data: Some("400".to_string()),
                         orphan_mempool: false,
                         service_error: true,
+                        taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
                         holding: bsv_wallet_toolbox_rs::Holding::NotKnown,
                         block_hash: None,
                         block_height: None,

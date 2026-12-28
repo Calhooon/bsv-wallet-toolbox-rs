@@ -15,8 +15,8 @@ use bsv_rs::transaction::{
 use bsv_wallet_toolbox_rs::services::{
     beef_to_ef_batch, beef_to_ef_batch_skipping, Arc as ArcProvider, ArcConfig, Arcade,
     ArcadeConfig, BroadcastMemory, InMemoryBroadcastMemory, Services, ServicesOptions,
-    WalletServices, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_HANDED, BROADCAST_STATUS_SEEN,
-    PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
+    WalletServices, BROADCAST_STATUS_HANDED, BROADCAST_STATUS_SEEN, PREF_LAST_ACCEPTED_PROVIDER,
+    PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
 };
 use bsv_wallet_toolbox_rs::{classify_broadcast_results, BroadcastOutcome, Chain};
 
@@ -906,8 +906,8 @@ mod services_memory {
         assert_eq!(results[1].name, "arcGorillaPool");
         assert!(classify_broadcast_results(&results).is_success());
 
-        // The acceptance was remembered: the sticky provider, the subject
-        // its answer names `accepted`, the package's other transactions
+        // The take was remembered: the sticky provider, the subject under
+        // the word its answer is (a node holds it), the package's other transactions
         // `handed`.
         assert_eq!(
             memory
@@ -918,7 +918,7 @@ mod services_memory {
             Some(PROVIDER_GORILLAPOOL_ARC)
         );
         for (txid, word) in [
-            (&c.subject, BROADCAST_STATUS_ACCEPTED),
+            (&c.subject, BROADCAST_STATUS_SEEN),
             (&c.a, BROADCAST_STATUS_HANDED),
             (&c.b, BROADCAST_STATUS_HANDED),
         ] {
@@ -975,6 +975,101 @@ mod services_memory {
         taal_mock.assert_async().await;
         gp_full.assert_async().await;
         gp_ef.assert_async().await;
+    }
+
+    /// The first broadcaster has seen the parent and is sent the child
+    /// without it. Where it then refuses the child, gives no answer or says it
+    /// misses the parent, the parent goes with the child: to the next
+    /// broadcaster, which has seen nothing, or to the first again.
+    #[tokio::test]
+    async fn a_child_goes_with_its_parent_to_every_broadcaster_that_has_not_seen_it() {
+        let c = build_chain();
+        let whole = Beef::from_binary(&c.beef).unwrap();
+        let mut parent = Beef::with_version(BEEF_V1);
+        let mined = parent.merge_bump(whole.bumps()[0].clone());
+        for (at, tx) in whole.txs().iter().take(3).enumerate() {
+            let raw = tx.raw_tx().unwrap().to_vec();
+            parent
+                .merge_raw_tx(raw, (at == 0).then_some(mined))
+                .unwrap();
+        }
+        let parent = parent.to_binary().unwrap();
+        let first_says = [
+            (465, r#"{"status":465,"title":"Fee too low"}"#),
+            (503, "{}"),
+            (
+                462,
+                r#"{"title":"Invalid inputs","status":462,"detail":"Transaction is invalid because the inputs are non-existent or spent"}"#,
+            ),
+        ];
+        for (status, body) in first_says {
+            let mut taal = mockito::Server::new_async().await;
+            let mut gp = mockito::Server::new_async().await;
+            let services = two_arc_services(&taal.url(), &gp.url());
+            let memory = StdArc::new(InMemoryBroadcastMemory::new());
+            services.set_broadcast_memory(memory.clone());
+            let takes = |txid: &str| arc_response(txid, "SEEN_ON_NETWORK");
+            let of_the_parent = taal
+                .mock("POST", "/v1/tx")
+                .match_body(parent.clone())
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(takes(&c.b))
+                .expect(1)
+                .create_async()
+                .await;
+            let posted = services
+                .post_beef(&parent, std::slice::from_ref(&c.b))
+                .await;
+            assert!(posted.unwrap()[0].is_success(), "{status}");
+            assert_eq!(
+                memory.status_of(&c.b, PROVIDER_TAAL_ARC).as_deref(),
+                Some(BROADCAST_STATUS_SEEN)
+            );
+            // Its own parent the first broadcaster has seen as well.
+            memory
+                .record_broadcast_status(&c.a, PROVIDER_TAAL_ARC, BROADCAST_STATUS_SEEN)
+                .await
+                .unwrap();
+
+            let alone = taal
+                .mock("POST", "/v1/tx")
+                .match_body(mockito::Matcher::Regex(format!(
+                    r#""rawTx":"{EF_HEX_PREFIX}"#
+                )))
+                .with_status(status)
+                .with_header("content-type", "application/json")
+                .with_body(body)
+                .expect_at_least(1)
+                .create_async()
+                .await;
+            let again = taal
+                .mock("POST", "/v1/tx")
+                .match_body(c.beef.clone())
+                .with_status(status)
+                .with_body(body)
+                .expect(usize::from(status == 462))
+                .create_async()
+                .await;
+            let next = gp
+                .mock("POST", "/v1/tx")
+                .match_body(c.beef.clone())
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(takes(&c.subject))
+                .expect(1)
+                .create_async()
+                .await;
+            let posted = services
+                .post_beef(&c.beef, std::slice::from_ref(&c.subject))
+                .await
+                .unwrap();
+            assert!(classify_broadcast_results(&posted).is_success(), "{status}");
+            assert_eq!(posted.last().unwrap().name, "arcGorillaPool");
+            for mock in [&of_the_parent, &alone, &again, &next] {
+                mock.assert_async().await;
+            }
+        }
     }
 
     #[tokio::test]

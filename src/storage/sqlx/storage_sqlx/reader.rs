@@ -64,6 +64,16 @@ impl WalletStorageReader for StorageSqlx {
         self.post_record_of(user_id, of).await
     }
 
+    async fn received_standing(
+        &self,
+        auth: &AuthId,
+        txid: &str,
+    ) -> Result<Option<crate::storage::ReceivedStanding>> {
+        let user_id = self.user_id_of(auth).await?;
+        let mut conn = self.pool().acquire().await?;
+        super::super::held_receipts::standing_on(&mut conn, user_id, txid).await
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,

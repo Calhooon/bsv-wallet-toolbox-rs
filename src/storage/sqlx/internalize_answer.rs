@@ -130,6 +130,22 @@ pub(crate) fn accepting_instances<'a>(words: &'a [PostBeefResult], txid: &str) -
         .collect()
 }
 
+/// The takes of `txid` in `words`, `(instance, word)` as `broadcast_seen`
+/// keeps them: each of [`accepting_instances`] with the word its own answer
+/// is (`accepted`, `seen` or `mined`).
+pub(crate) fn takes_of<'a>(
+    words: &'a [PostBeefResult],
+    txid: &str,
+) -> Vec<(&'a str, &'static str)> {
+    if named_double_spend(words, txid) {
+        return Vec::new();
+    }
+    words
+        .iter()
+        .filter_map(|w| Some((w.name.as_str(), w.taken_by(txid)?.memory_word())))
+        .collect()
+}
+
 /// Did `result` take `txid` ([`accepting_instances`]'s rule)?
 fn takes(result: &PostBeefResult, txid: &str) -> bool {
     result
