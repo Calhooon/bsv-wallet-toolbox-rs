@@ -132,7 +132,7 @@ pub(super) async fn plan_change(
             .collect(),
         fee_rate,
         // An output of change holds something, whatever its basket asks.
-        change_initial_satoshis: minimum,
+        change_initial_satoshis: std::cmp::max(1, minimum),
         change_first_satoshis: std::cmp::max(1, minimum / 4),
         change_locking_script_length: P2PKH_LOCKING_SCRIPT_LENGTH,
         change_unlocking_script_length: P2PKH_UNLOCKING_SCRIPT_LENGTH,

@@ -219,8 +219,8 @@ pub(super) fn basket(row: &SqliteRow) -> Result<TableOutputBasket> {
             basket_id: row.try_get("basket_id")?,
             user_id: row.try_get("user_id")?,
             name: row.try_get("name")?,
-            number_of_desired_utxos: desired.unwrap_or(0),
-            minimum_desired_utxo_value: least.unwrap_or(0),
+            number_of_desired_utxos: desired.unwrap_or(DESIRED_UTXOS),
+            minimum_desired_utxo_value: least.unwrap_or(LEAST_UTXO),
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
