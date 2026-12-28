@@ -88,7 +88,7 @@ impl std::fmt::Debug for dyn SpendVerifier {
 /// per byte written onto either stack, charged only under a limit): 2^31 per input, the keeper's word of 2026-10-30 on #487, anchored
 /// on the node's 1 s validation limit, and the same 2^31 per transaction (the
 /// keeper's amendment on #487, the node's limit being per transaction). The
-/// signer reads `per_input` alone. At bsv-rs 0.10.0 the
+/// signer reads `per_input` alone. At bsv-rs 0.12.0 the
 /// costliest input the corpus accepts spends 99,901,997 units (999 stack
 /// elements of 100,000 bytes), 4.7% of the figure; a P2PKH input of a 10 MB
 /// transaction 10,000,681. Defined here, outside the storage's feature gate, so every reader shares it.
