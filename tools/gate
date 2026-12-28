@@ -105,12 +105,14 @@ case "${1:-}" in
     ;;
   all)
     [ "$#" -eq 1 ] || { echo "gate: all takes no arguments" >&2; exit 2; }
+    NOT_RUN=""
     for p in $PARTS; do
       case "$p" in
         build-*) continue ;; # the parts that run the tests build them
         secrets)
           command -v "${GITLEAKS:-gitleaks}" >/dev/null 2>&1 || {
             echo "gate: secrets NOT RUN here (no gitleaks on the PATH); the checks job runs it"
+            NOT_RUN="$NOT_RUN secrets"
             continue
           }
           ;;
@@ -118,7 +120,12 @@ case "${1:-}" in
       echo "gate: $p"
       part "$p"
     done
-    echo "gate: every part passed"
+    # The last line is what a hand-over quotes: it names a part that did not run.
+    if [ -n "$NOT_RUN" ]; then
+      echo "gate: every part that ran passed; NOT RUN here:$NOT_RUN"
+    else
+      echo "gate: every part passed"
+    fi
     ;;
   *)
     name="$1"
