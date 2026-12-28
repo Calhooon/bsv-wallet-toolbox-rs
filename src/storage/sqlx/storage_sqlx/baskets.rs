@@ -29,7 +29,8 @@ impl StorageSqlx {
     // Output Basket Repository
     // =========================================================================
 
-    /// Find output baskets for a user.
+    /// Find output baskets for a user. One is deleted where `is_deleted` is 1,
+    /// whatever else it holds.
     pub async fn find_output_baskets_internal(
         &self,
         user_id: i64,
@@ -40,7 +41,7 @@ impl StorageSqlx {
             SELECT basket_id, user_id, name, number_of_desired_utxos, minimum_desired_utxo_value,
                    created_at, updated_at
             FROM output_baskets
-            WHERE user_id = ? AND is_deleted = 0
+            WHERE user_id = ? AND is_deleted <> 1
             "#,
         );
 
@@ -73,7 +74,10 @@ impl StorageSqlx {
         }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
-        rows.iter().map(stored_rows::basket).collect()
+        match args.name {
+            Some(_) => rows.iter().map(stored_rows::basket).collect(),
+            None => stored_rows::readable(&rows, stored_rows::basket),
+        }
     }
 
     /// Find or create a default basket for a user.

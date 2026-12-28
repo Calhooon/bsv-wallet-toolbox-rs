@@ -200,7 +200,7 @@ pub(in crate::storage::sqlx) async fn find_or_insert_output_basket(
         SELECT basket_id, user_id, name, number_of_desired_utxos, minimum_desired_utxo_value,
                created_at, updated_at
         FROM output_baskets
-        WHERE user_id = ? AND name = ? AND is_deleted = 0
+        WHERE user_id = ? AND name = ? AND is_deleted <> 1
         ORDER BY updated_at ASC
         LIMIT 1
         "#,

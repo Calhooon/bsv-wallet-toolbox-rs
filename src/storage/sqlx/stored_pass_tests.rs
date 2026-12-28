@@ -12,7 +12,8 @@ use super::stored_index_tests::{free, two_coins, unspent, write};
 use super::{monitor_state, stored_spenders, StorageSqlx};
 use crate::services::mock::MockWalletServices;
 use crate::storage::{
-    FindProvenTxReqsArgs, MonitorStorage, WalletStorageProvider, WalletStorageReader,
+    AuthId, FindOutputBasketsArgs, FindProvenTxReqsArgs, MonitorStorage, WalletStorageProvider,
+    WalletStorageReader, WalletStorageWriter,
 };
 
 /// Each column of a coin's row that a pass over closed coins reads, holding
@@ -247,5 +248,62 @@ async fn a_commission_that_cannot_be_read_is_left_out_of_what_is_owed() {
         let owed: Vec<_> = owed.iter().map(|c| c.satoshis).collect();
         assert_eq!(owed, [6], "{held}");
         named(&heard, "commission 1", held);
+    }
+}
+
+/// The certificates, the baskets and the monitor's events, one row of each with
+/// a column that cannot be read, a certificate's field among them: the others
+/// are listed.
+#[tokio::test]
+async fn a_listing_answers_every_row_but_the_one_that_cannot_be_read() {
+    let (heard, _guard) = Warnings::heard();
+    for (change, row) in [
+        (
+            "certificates SET signature = X'01' WHERE certificate_id = 2",
+            "certificate 2",
+        ),
+        (
+            "certificate_fields SET field_value = X'01' WHERE certificate_id = 2",
+            "certificate 2",
+        ),
+        (
+            "output_baskets SET updated_at = 'no date' WHERE basket_id = 2",
+            "outputBasket 2",
+        ),
+        (
+            "monitor_events SET details = X'01' WHERE event_id = 2",
+            "event 2",
+        ),
+    ] {
+        let s = storage().await;
+        let (user, _) = s.find_or_insert_user("02aa").await.unwrap();
+        let (user, auth) = (user.user_id, AuthId::with_user_id("02aa", user.user_id));
+        for i in 1..=3 {
+            for sql in [
+                format!("INSERT INTO certificates (user_id, type, serial_number, certifier, subject, revocation_outpoint, signature) VALUES ({user}, 't', 's{i}', 'c', 'j', 'o', 'g')"),
+                format!("INSERT INTO certificate_fields (user_id, certificate_id, field_name, field_value, master_key) VALUES ({user}, {i}, 'n', 'v', 'k')"),
+                format!("INSERT INTO output_baskets (basket_id, user_id, name) VALUES ({i}, {user}, 'b{i}') ON CONFLICT DO UPDATE SET name = 'b{i}'"),
+                format!("INSERT INTO monitor_events (event, details) VALUES ('e{i}', 'd')"),
+            ] {
+                write(&s, &sql).await;
+            }
+        }
+        write(&s, &format!("UPDATE {change}")).await;
+        let args = serde_json::from_str(r#"{"certifiers": [], "types": []}"#).unwrap();
+        let listed = s.list_certificates(&auth, args).await.unwrap().certificates;
+        let baskets = s
+            .find_output_baskets(&auth, FindOutputBasketsArgs::default())
+            .await
+            .unwrap();
+        let events = s.get_monitor_events(10, None).await.unwrap();
+        let left = |table: &str| 3 - usize::from(change.starts_with(table));
+        let read = (listed.len(), baskets.len(), events.len());
+        let all = (
+            left("certificate"),
+            left("output_baskets"),
+            left("monitor_events"),
+        );
+        assert_eq!(read, all, "{change}");
+        named(&heard, row, change);
     }
 }

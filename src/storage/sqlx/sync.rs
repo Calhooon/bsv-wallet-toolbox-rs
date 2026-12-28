@@ -1103,7 +1103,7 @@ async fn fetch_baskets_for_sync(
         SELECT basket_id, user_id, name, number_of_desired_utxos, minimum_desired_utxo_value,
                created_at, updated_at
         FROM output_baskets
-        WHERE user_id = ? AND is_deleted = 0
+        WHERE user_id = ? AND is_deleted <> 1
         "#,
     );
 
@@ -1385,7 +1385,7 @@ async fn fetch_outputs_for_sync(
     let mut sql = format!(
         r#"
         SELECT output_id, user_id, transaction_id,
-               IIF(typeof(basket_id) = 'integer', basket_id, NULL) AS basket_id, txid, vout,
+               IIF({basket}, basket_id, NULL) AS basket_id, txid, vout,
                satoshis, locking_script, script_length, script_offset, type, provided_by, purpose, spendable, change,
                derivation_prefix, derivation_suffix, sender_identity_key, custom_instructions,
                output_description,
@@ -1394,6 +1394,7 @@ async fn fetch_outputs_for_sync(
         FROM outputs o
         WHERE user_id = ?
         "#,
+        basket = left_out::HAS_BASKET,
         sequence = left_out::HAS_SEQUENCE,
     );
     // Left out in the read, so a peer's offset counts the rows it was sent.

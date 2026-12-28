@@ -108,7 +108,7 @@ impl Unreadable {
 
 /// The number columns that say which row one is, a row's own ahead of the
 /// ones it refers to.
-const NUMBERS: [&str; 9] = [
+const NUMBERS: [&str; 10] = [
     "output_id",
     "commission_id",
     "certificate_id",
@@ -117,6 +117,7 @@ const NUMBERS: [&str; 9] = [
     "proven_tx_id",
     "basket_id",
     "sync_state_id",
+    "event_id",
     "user_id",
 ];
 

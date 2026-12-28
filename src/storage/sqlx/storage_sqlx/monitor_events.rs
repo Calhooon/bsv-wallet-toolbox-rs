@@ -1,6 +1,6 @@
 use super::WriteOne;
 use super::{Error, Result, StorageSqlx, TableMonitorEvent};
-use crate::storage::sqlx::stored_rows::get;
+use crate::storage::sqlx::stored_rows::{get, readable};
 
 impl StorageSqlx {
     /// Log a monitor event.
@@ -67,19 +67,14 @@ impl StorageSqlx {
             .await?
         };
 
-        let events = rows
-            .iter()
-            .map(|row| {
-                Ok(TableMonitorEvent {
-                    event_id: get(row, "event_id")?,
-                    event_type: get(row, "event")?,
-                    event_data: get::<Option<String>>(row, "details")?.unwrap_or_default(),
-                    created_at: get(row, "created_at")?,
-                })
+        readable(&rows, |row| {
+            Ok(TableMonitorEvent {
+                event_id: get(row, "event_id")?,
+                event_type: get(row, "event")?,
+                event_data: get::<Option<String>>(row, "details")?.unwrap_or_default(),
+                created_at: get(row, "created_at")?,
             })
-            .collect::<Result<_>>()?;
-
-        Ok(events)
+        })
     }
 
     /// Clear old monitor events.

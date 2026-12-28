@@ -11,7 +11,7 @@ use super::{
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
-use crate::storage::sqlx::stored_rows::{counted, get};
+use crate::storage::sqlx::stored_rows::{counted, get, readable, Unreadable};
 
 impl StorageSqlx {
     // =========================================================================
@@ -80,24 +80,21 @@ impl StorageSqlx {
         }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
-        let mut certificates = Vec::new();
-        for row in rows {
-            certificates.push(TableCertificate {
-                certificate_id: get(&row, "certificate_id")?,
-                user_id: get(&row, "user_id")?,
-                cert_type: get(&row, "type")?,
-                serial_number: get(&row, "serial_number")?,
-                certifier: get(&row, "certifier")?,
-                subject: get(&row, "subject")?,
-                verifier: get(&row, "verifier")?,
-                revocation_outpoint: get(&row, "revocation_outpoint")?,
-                signature: get(&row, "signature")?,
-                created_at: get(&row, "created_at")?,
-                updated_at: get(&row, "updated_at")?,
-            });
-        }
-
-        Ok(certificates)
+        readable(&rows, |row| {
+            Ok(TableCertificate {
+                certificate_id: get(row, "certificate_id")?,
+                user_id: get(row, "user_id")?,
+                cert_type: get(row, "type")?,
+                serial_number: get(row, "serial_number")?,
+                certifier: get(row, "certifier")?,
+                subject: get(row, "subject")?,
+                verifier: get(row, "verifier")?,
+                revocation_outpoint: get(row, "revocation_outpoint")?,
+                signature: get(row, "signature")?,
+                created_at: get(row, "created_at")?,
+                updated_at: get(row, "updated_at")?,
+            })
+        })
     }
 
     /// Find certificate fields for a given certificate.
@@ -232,19 +229,29 @@ impl StorageSqlx {
         // Build certificate results with fields
         let mut certificates: Vec<CertificateResult> = Vec::new();
 
-        for row in rows {
-            let certificate_id: i64 = get(&row, "certificate_id")?;
-            let cert_type: String = get(&row, "type")?;
-            let serial_number: String = get(&row, "serial_number")?;
-            let certifier: String = get(&row, "certifier")?;
-            let subject: String = get(&row, "subject")?;
-            let verifier: Option<String> = get(&row, "verifier")?;
-            let revocation_outpoint: String = get(&row, "revocation_outpoint")?;
-            let signature: String = get(&row, "signature")?;
+        // One that cannot be read, or a field of it, is left out whole.
+        let mut left = Unreadable::default();
+        for row in &rows {
+            let read = || -> Result<_> {
+                let certificate = bsv_rs::wallet::WalletCertificate {
+                    certificate_type: get(row, "type")?,
+                    subject: get(row, "subject")?,
+                    serial_number: get(row, "serial_number")?,
+                    certifier: get(row, "certifier")?,
+                    revocation_outpoint: get(row, "revocation_outpoint")?,
+                    signature: get(row, "signature")?,
+                    fields: Default::default(),
+                };
+                let verifier: Option<String> = get(row, "verifier")?;
+                Ok((get::<i64>(row, "certificate_id")?, certificate, verifier))
+            };
+            let Some((certificate_id, mut certificate, verifier)) = left.or_left(read())? else {
+                continue;
+            };
 
             // Get certificate fields
             let fields_sql = r#"
-                SELECT field_name, field_value, master_key
+                SELECT certificate_id, field_name, field_value, master_key
                 FROM certificate_fields
                 WHERE certificate_id = ? AND user_id = ?
             "#;
@@ -254,32 +261,30 @@ impl StorageSqlx {
                 .fetch_all(&self.reader)
                 .await?;
 
+            let read = |row| -> Result<(String, String, String)> {
+                Ok((
+                    get(row, "field_name")?,
+                    get(row, "field_value")?,
+                    get(row, "master_key")?,
+                ))
+            };
+            let held: Result<Vec<_>> = field_rows.iter().map(read).collect();
+            let Some(held) = left.or_left(held)? else {
+                continue;
+            };
+
             let mut fields: IndexMap<String, String> = IndexMap::new();
             let mut keyring: IndexMap<String, String> = IndexMap::new();
-
-            for f_row in field_rows {
-                let field_name: String = get(&f_row, "field_name")?;
-                let field_value: String = get(&f_row, "field_value")?;
-                let master_key: String = get(&f_row, "master_key")?;
-
+            for (field_name, field_value, master_key) in held {
                 fields.insert(field_name.clone(), field_value);
                 if !master_key.is_empty() {
                     keyring.insert(field_name, master_key);
                 }
             }
-
-            let wallet_cert = bsv_rs::wallet::WalletCertificate {
-                certificate_type: cert_type,
-                subject,
-                serial_number,
-                certifier,
-                revocation_outpoint,
-                signature,
-                fields: crate::seeded::seeded(&fields),
-            };
+            certificate.fields = crate::seeded::seeded(&fields);
 
             certificates.push(CertificateResult {
-                certificate: wallet_cert,
+                certificate,
                 keyring: if keyring.is_empty() {
                     None
                 } else {
@@ -288,6 +293,7 @@ impl StorageSqlx {
                 verifier,
             });
         }
+        left.warn();
 
         // BRC-100's total, the certificates matching the criteria (BRCs@5119a9b
         // wallet/0100.md:2294), by listOutputs' three branches (#686). The

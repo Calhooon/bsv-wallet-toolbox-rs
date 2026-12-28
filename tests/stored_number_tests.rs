@@ -260,6 +260,18 @@ async fn every_call(h: &Held) -> Vec<(&'static str, String)> {
         args.to_storage_identity_key = DST.to_string();
         async move { s.get_sync_chunk(args).await }
     });
+    // The whole copy, and a payment's own first read of its basket.
+    call!("copy", |s, a| {
+        let mut args = args_for(&a.identity_key);
+        args.to_storage_identity_key = DST.to_string();
+        async move {
+            let chunk = s.get_sync_chunk(args.clone()).await?;
+            let copy = store(DST).await;
+            copy.find_or_insert_user(&a.identity_key).await?;
+            copy.process_sync_chunk(args, chunk).await
+        }
+    });
+    call!("default basket", |s, _a| s.find_or_create_default_basket(1));
     call!("review", |s, _a| MonitorStorage::review_status(&*s));
     call!("proofs pass", |s, _a| s.synchronize_transaction_statuses());
     call!("send pass", |s, _a| s

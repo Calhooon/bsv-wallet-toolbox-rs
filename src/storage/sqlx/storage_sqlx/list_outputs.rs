@@ -116,7 +116,7 @@ impl StorageSqlx {
         let basket_id: Option<i64> = if !args.basket.is_empty() {
             let basket_row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT basket_id, {ANY_RECORD} AS may_withhold FROM output_baskets \
-                 WHERE user_id = ? AND name = ? AND is_deleted = 0"
+                 WHERE user_id = ? AND name = ? AND is_deleted <> 1"
             )))
             .bind(user_id)
             .bind(&args.basket)

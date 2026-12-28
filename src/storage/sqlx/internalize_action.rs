@@ -1051,7 +1051,7 @@ async fn find_basket_id(
     name: &str,
 ) -> Result<Option<i64>> {
     Ok(sqlx::query_scalar(
-        "SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = ? AND is_deleted = 0",
+        "SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = ? AND is_deleted <> 1",
     )
     .bind(user_id)
     .bind(name)

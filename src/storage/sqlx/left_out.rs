@@ -5,8 +5,8 @@
 //! their actions and baskets, so a figure of those that is none is sent as
 //! another: an action's as one not set (its net amount and its lock time 0, its
 //! version 1), a basket's as a new basket's; so are a coin's other figures (a
-//! yes or no as no, where its script stands as 0, its basket, its spender and
-//! the sequence of its spend as none) and a request's, its proof as none and it
+//! yes or no as no, where its script stands as 0, a basket the copy does not
+//! send, its spender and the sequence of its spend as none) and a request's, its proof as none and it
 //! as not notified. The rows stay in this store as
 //! they are.
 
@@ -22,9 +22,15 @@ pub(super) const HAS_SEQUENCE: &str = "(o.sequence_number IS NULL OR \
      (typeof(o.sequence_number) = 'integer' \
       AND o.sequence_number BETWEEN -2147483648 AND 4294967295))";
 
+/// Whether an output's row `o` names no basket, or one of its user's that the
+/// copy sends: the other store takes no output of a basket it was not sent.
+pub(super) const HAS_BASKET: &str = "(o.basket_id IS NULL OR EXISTS \
+     (SELECT 1 FROM output_baskets b WHERE b.basket_id = o.basket_id \
+        AND b.user_id = o.user_id AND b.is_deleted <> 1))";
+
 /// Whether the other figures of a coin's row `o` are sent as they are.
 const AS_HELD: &str = "(typeof(o.spendable) = 'integer' AND typeof(o.change) = 'integer' \
-     AND typeof(o.basket_id) IN ('integer', 'null') AND typeof(o.spent_by) IN ('integer', 'null') \
+     AND typeof(o.spent_by) IN ('integer', 'null') \
      AND typeof(o.script_length) IN ('integer', 'null') \
      AND typeof(o.script_offset) IN ('integer', 'null') \
      AND o.script_length BETWEEN -2147483648 AND 2147483647 \
@@ -64,10 +70,10 @@ pub(super) async fn warn(
            (SELECT COUNT(*) FROM
               (SELECT number_of_desired_utxos AS desired, minimum_desired_utxo_value AS satoshis,
                       updated_at
-                 FROM output_baskets WHERE user_id = ?1 AND is_deleted = 0) o
+                 FROM output_baskets WHERE user_id = ?1 AND is_deleted <> 1) o
              WHERE NOT ({ASKS} AND {IS_AMOUNT}) AND {row}),
            (SELECT COUNT(*) FROM outputs o
-             WHERE o.user_id = ?1 AND {IS_COIN} AND NOT ({AS_HELD} AND {HAS_SEQUENCE}) AND {row}),
+             WHERE o.user_id = ?1 AND {IS_COIN} AND NOT ({AS_HELD} AND {HAS_BASKET} AND {HAS_SEQUENCE}) AND {row}),
            (SELECT COUNT(*) FROM proven_tx_reqs o
              WHERE o.txid IN (SELECT txid FROM transactions WHERE user_id = ?1)
                AND NOT (typeof(o.notified) = 'integer'
