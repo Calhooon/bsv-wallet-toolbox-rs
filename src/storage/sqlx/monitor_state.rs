@@ -44,6 +44,12 @@ pub const MONITOR_STATE_KEY_HEADER_TRACKER: &str = "header_tracker";
 /// starts after it and comes round. The key is the stable line's.
 pub(crate) const MONITOR_STATE_KEY_REVIEW_CURSOR: &str = "invalid_beside_proof_cursor";
 
+/// A proof the proof pass wrote on a root it did not ask about again, the
+/// rest of the key its txid and `value` its proof row's number: written with
+/// the proof, gone once the header service confirmed the root after it
+/// (`storage_sqlx/pass_roots.rs`). It is a question owed, never an answer.
+const MONITOR_STATE_PREFIX_PROOF_TO_CONFIRM: &str = "proof_to_confirm:";
+
 /// Make sure the `monitor_state` table exists (migration 004; idempotent).
 pub(crate) async fn ensure_monitor_state_schema(pool: &Pool<Sqlite>) -> Result<()> {
     super::broadcast_seen::apply_migration_sql(
@@ -112,6 +118,49 @@ pub(crate) async fn write_review_cursor_on(
     .bind(proven_tx_id)
     .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+/// The proof row of `txid` is to be confirmed, in the write that stores it.
+pub(crate) async fn owe_proof_check_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO monitor_state (key, value, updated_at) \
+         SELECT ? || txid, proven_tx_id, CURRENT_TIMESTAMP FROM proven_txs WHERE txid = ? \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(MONITOR_STATE_PREFIX_PROOF_TO_CONFIRM)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The proofs to confirm: each one's txid and proof row number.
+pub(crate) async fn owed_proof_checks_on(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<(String, i64)>> {
+    // `;` is the character after `:`.
+    Ok(sqlx::query_as(
+        "SELECT substr(key, length(?1) + 1), value FROM monitor_state \
+         WHERE key > ?1 AND key < 'proof_to_confirm;' ORDER BY key",
+    )
+    .bind(MONITOR_STATE_PREFIX_PROOF_TO_CONFIRM)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// The proof row `proven_tx_id` of `txid` is confirmed, or gone.
+pub(crate) async fn settle_proof_check_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    proven_tx_id: i64,
+) -> Result<()> {
+    sqlx::query("DELETE FROM monitor_state WHERE key = ? || ? AND value = ?")
+        .bind(MONITOR_STATE_PREFIX_PROOF_TO_CONFIRM)
+        .bind(txid)
+        .bind(proven_tx_id)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 

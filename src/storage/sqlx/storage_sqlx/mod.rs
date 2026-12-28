@@ -31,6 +31,7 @@ mod offers;
 pub(in crate::storage::sqlx) use offers::Met;
 mod output_selection;
 mod outputs;
+mod pass_roots;
 #[cfg(test)]
 mod proof_request_tests;
 mod proof_requests;

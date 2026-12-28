@@ -55,9 +55,9 @@ builder remain crate-private. It gives BananaBlocks a large local token
 budget, retaining the token-bucket code without exhausting a remote-service
 budget during a local benchmark. Ladders reuse connections, retain their
 rotating provider start, and clear call history between iterations. Each call
-checks its verdict and request count. Counts are 3 or 4 for unspent, 6 or 7 for
-proved spent, 7 for spent hint, 5 for could not look, and 1 or 3 for raw 200 or
-404 respectively. Rotation and the header cache account for the alternatives.
+checks its verdict and request count. Counts are 3 or 4 for unspent, by the
+provider the rotation starts at, 7 for proved spent, 7 for spent hint, 5 for
+could not look, and 1 or 3 for raw 200 or 404 respectively.
 Unmatched GETs and every POST fail fixture assertions. Fixture construction
 is outside the timer.
 

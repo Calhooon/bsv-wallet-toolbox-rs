@@ -1,5 +1,6 @@
-//! The chain tracker the wallet checks merkle roots with: a ChainTracks
-//! header service and an in-memory cache of confirmed roots.
+//! The chain tracker the wallet checks merkle roots with, over a ChainTracks
+//! header service. Every question is asked of the service, and no answer is
+//! kept: the block at a height can be replaced, and its root with it.
 //!
 //! No explorer in the proof path (P0-1c, bsv-stack-lean #48; the owner's
 //! rule of 2026-09-15, "nothing routine through WhatsOnChain"). By default
@@ -21,17 +22,14 @@
 //! One explorer's word is never a verified root: `true` needs both
 //! explorers naming the asked root, `false` needs both naming one other
 //! root, and anything else (one fault, a disagreement) is an error, unable
-//! to verify. Only a root both named, or the header service confirmed, is
-//! cached. No proof of work or difficulty rule is checked on an explorer's
-//! header here: two words agreeing is the whole of the check, which is why
-//! the setting is break-glass.
+//! to verify. No proof of work or difficulty rule is checked on an
+//! explorer's header here: two words agreeing is the whole of the check,
+//! which is why the setting is break-glass.
 
 use crate::services::providers::http_client::{self, Client};
 use async_trait::async_trait;
 use bsv_rs::transaction::{ChainTracker, ChainTrackerError};
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::RwLock;
 
 use super::chaintracks_client::ChaintracksServiceClient;
 
@@ -76,56 +74,20 @@ fn merkle_root_of_header(header: &[u8], claimed_hash: &str) -> Result<String, St
     Ok(hex::encode(root))
 }
 
-/// Thread-safe in-memory cache for verified merkle roots.
-///
-/// Maps block height to lowercase merkle root hex. Evicts the lowest
-/// height when at capacity (oldest blocks are least likely to be re-queried).
-struct RootCache {
-    inner: RwLock<HashMap<u32, String>>,
-    max_entries: usize,
-}
-
-impl RootCache {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            inner: RwLock::new(HashMap::new()),
-            max_entries,
-        }
-    }
-
-    fn get(&self, height: u32) -> Option<String> {
-        self.inner.read().ok()?.get(&height).cloned()
-    }
-
-    fn insert(&self, height: u32, root: String) {
-        if let Ok(mut map) = self.inner.write() {
-            if map.len() >= self.max_entries && !map.contains_key(&height) {
-                if let Some(&min_height) = map.keys().min() {
-                    map.remove(&min_height);
-                }
-            }
-            map.insert(height, root);
-        }
-    }
-}
-
 /// Chain tracker over a ChainTracks header service.
 ///
 /// Logic for `is_valid_root_for_height`:
-/// 1. Check the cache (positives only): on a hit, compare and return.
-/// 2. Ask the header service. `Ok(true)`: cache and return true. `Ok(false)`:
-///    return false.
-/// 3. The header service gave no answer: `Err(ChainTrackerError::NetworkError)`,
+/// 1. Ask the header service. `Ok(true)` and `Ok(false)` are the answer.
+/// 2. The header service gave no answer: `Err(ChainTrackerError::NetworkError)`,
 ///    unless break-glass is on, when WhatsOnChain and Bitails are both asked
-///    (logged at warn): both name the asked root, true (cached); both name
-///    one other root, false; one fails or they disagree, `Err`.
+///    (logged at warn): both name the asked root, true; both name one other
+///    root, false; one fails or they disagree, `Err`.
 pub struct FallbackChainTracker {
     primary: ChaintracksServiceClient,
     /// The API bases of WhatsOnChain and Bitails, present only under
     /// break-glass.
     break_glass_explorers: Option<(String, String)>,
     client: Client,
-    cache: RootCache,
 }
 
 impl FallbackChainTracker {
@@ -173,7 +135,6 @@ impl FallbackChainTracker {
             primary,
             break_glass_explorers,
             client,
-            cache: RootCache::new(1000),
         }
     }
 
@@ -262,27 +223,17 @@ impl ChainTracker for FallbackChainTracker {
         root: &str,
         height: u32,
     ) -> Result<bool, ChainTrackerError> {
-        // 1. Check cache
-        if let Some(cached_root) = self.cache.get(height) {
-            return Ok(cached_root.eq_ignore_ascii_case(root));
-        }
-
-        // 2. The header service.
+        // 1. The header service. Its definite answer stands; no explorer is
+        // asked to overrule it.
         let primary_error =
             match ChaintracksServiceClient::is_valid_root_for_height(&self.primary, root, height)
                 .await
             {
-                Ok(true) => {
-                    self.cache.insert(height, root.to_lowercase());
-                    return Ok(true);
-                }
-                // A definite answer from the header service stands; no
-                // explorer is asked to overrule it.
-                Ok(false) => return Ok(false),
+                Ok(valid) => return Ok(valid),
                 Err(e) => e,
             };
 
-        // 3. No answer. Without break-glass that is the answer: unable to
+        // 2. No answer. Without break-glass that is the answer: unable to
         // verify, never an explorer's verdict.
         let Some((woc_base_url, bitails_base_url)) = self.break_glass_explorers.as_ref() else {
             return Err(ChainTrackerError::NetworkError(format!(
@@ -333,11 +284,7 @@ impl ChainTracker for FallbackChainTracker {
                 woc_root, bitails_root
             )));
         }
-        let valid = woc_root.eq_ignore_ascii_case(root);
-        if valid {
-            self.cache.insert(height, root.to_lowercase());
-        }
-        Ok(valid)
+        Ok(woc_root.eq_ignore_ascii_case(root))
     }
 
     async fn current_height(&self) -> Result<u32, ChainTrackerError> {
@@ -516,8 +463,8 @@ mod tests {
 
     /// Rule 28 witness (T5): under break-glass, with the header service
     /// giving no answer, one explorer naming the asked root is not a
-    /// verified root. It is not `true`, and it is not cached: when the
-    /// header service is back, its answer is the answer.
+    /// verified root. When the header service is back, its answer is the
+    /// answer.
     #[tokio::test]
     async fn one_explorers_root_is_never_a_verified_root() {
         let mut ct_server = crate::services::mock_server().await;
@@ -556,7 +503,7 @@ mod tests {
         let back = tracker.is_valid_root_for_height(&asked, 700).await;
         assert!(
             matches!(back, Ok(false)),
-            "nothing was cached from the explorer: {back:?}"
+            "the header service's answer, not the explorer's: {back:?}"
         );
     }
 
@@ -782,79 +729,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Test 6: Cache hit — no provider calls on second request
-    // =========================================================================
-
-    #[tokio::test]
-    async fn test_cache_hit_skips_providers() {
-        let mut ct_server = crate::services::mock_server().await;
-        let woc_server = crate::services::mock_server().await;
-        let root = "cached_root_123";
-
-        // Only allow one hit on ChainTracks
-        let _ct = ct_server
-            .mock("GET", format!("/findHeaderHexForHeight?height={}", 800000).as_str())
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(format!(
-                r#"{{"status":"success","value":{{"version":536870912,"previousHash":"{}","merkleRoot":"{}","time":1700000000,"bits":402917821,"nonce":12345,"height":{},"hash":"{}"}}}}"#,
-                "0".repeat(64), root, 800000, "0".repeat(64)
-            ))
-            .expect_at_most(1)
-            .create_async()
-            .await;
-
-        let tracker = make_tracker(&ct_server.url(), &woc_server.url());
-
-        // First call: hits ChainTracks, caches result
-        let r1 = tracker.is_valid_root_for_height(root, 800000).await;
-        assert!(r1.unwrap());
-
-        // Second call: served from cache, no HTTP call
-        let r2 = tracker.is_valid_root_for_height(root, 800000).await;
-        assert!(r2.unwrap());
-    }
-
-    // =========================================================================
-    // Test 7: Cache stores fallback results
-    // =========================================================================
-
-    #[tokio::test]
-    async fn test_cache_stores_fallback_results() {
-        let mut ct_server = crate::services::mock_server().await;
-        let mut woc_server = crate::services::mock_server().await;
-        let root = r("fallback_root");
-
-        // ChainTracks has a gap; both explorers have the header
-        let _ct = mock_ct_not_found(&mut ct_server, 943495).await;
-        let _woc = woc_server
-            .mock("GET", format!("/block/height/{}", 943495).as_str())
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(format!(
-                r#"{{"merkleroot":"{}","hash":"{}","height":{},"confirmations":100}}"#,
-                root,
-                "0".repeat(64),
-                943495
-            ))
-            .expect_at_most(1)
-            .create_async()
-            .await;
-        let _bitails = mock_bitails_header(&mut woc_server, 943495, &root).await;
-
-        let tracker = make_tracker(&ct_server.url(), &woc_server.url());
-
-        // First call: CT fails, both explorers name the root, result cached
-        let r1 = tracker.is_valid_root_for_height(&root, 943495).await;
-        assert!(r1.unwrap());
-
-        // Second call: served from cache
-        let r2 = tracker.is_valid_root_for_height(&root, 943495).await;
-        assert!(r2.unwrap());
-    }
-
-    // =========================================================================
-    // Test 8: Primary returns not-found (sync gap) triggers fallback
+    // Test 6: Primary returns not-found (sync gap) triggers fallback
     // =========================================================================
 
     #[tokio::test]
@@ -875,7 +750,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Test 9: WoC rate limited (429) behind a primary error: an error
+    // Test 7: WoC rate limited (429) behind a primary error: an error
     // =========================================================================
 
     #[tokio::test]
@@ -894,26 +769,54 @@ mod tests {
     }
 
     // =========================================================================
-    // Test 10: Cache miss for different root at same height
+    // The block at a height is replaced
     // =========================================================================
 
+    /// The header service names OLD at a height, then NEW: the same tracker
+    /// answers each question as the service answers it then.
     #[tokio::test]
-    async fn test_cache_mismatch_different_root() {
+    async fn a_replaced_block_is_answered_by_its_new_root_at_the_next_question() {
         let mut ct_server = crate::services::mock_server().await;
-        let woc_server = crate::services::mock_server().await;
-        let real_root = "real_root_abc";
+        let (old, new) = (r("the replaced block"), r("the block in its place"));
+        let tracker = default_tracker(&ct_server.url(), "");
 
-        let _ct = mock_ct_header(&mut ct_server, 800000, real_root).await;
+        let before = mock_ct_header(&mut ct_server, 700, &old).await;
+        assert!(tracker.is_valid_root_for_height(&old, 700).await.unwrap());
+        before.remove_async().await;
+        let _after = mock_ct_header(&mut ct_server, 700, &new).await;
 
-        let tracker = make_tracker(&ct_server.url(), &woc_server.url());
+        let new_root = tracker.is_valid_root_for_height(&new, 700).await.unwrap();
+        let old_root = tracker.is_valid_root_for_height(&old, 700).await.unwrap();
+        assert_eq!(
+            (new_root, old_root),
+            (true, false),
+            "(the new block's root, the replaced block's root)"
+        );
+    }
 
-        // Cache the real root
-        let r1 = tracker.is_valid_root_for_height(real_root, 800000).await;
-        assert!(r1.unwrap());
+    /// The same under break-glass with the header service unreachable: the
+    /// two explorers agree on OLD, then on NEW.
+    #[tokio::test]
+    async fn a_replaced_block_is_answered_by_the_explorers_at_the_next_question() {
+        let mut explorers = crate::services::mock_server().await;
+        let (old, new) = (r("the replaced block"), r("the block in its place"));
+        let tracker = make_tracker("http://127.0.0.1:9", &explorers.url());
 
-        // Query with wrong root — cache returns false without hitting providers
-        let r2 = tracker.is_valid_root_for_height("wrong_root", 800000).await;
-        assert!(!r2.unwrap());
+        let woc = mock_woc_header(&mut explorers, 700, &old).await;
+        let bitails = mock_bitails_header(&mut explorers, 700, &old).await;
+        assert!(tracker.is_valid_root_for_height(&old, 700).await.unwrap());
+        woc.remove_async().await;
+        bitails.remove_async().await;
+        let _woc = mock_woc_header(&mut explorers, 700, &new).await;
+        let _bitails = mock_bitails_header(&mut explorers, 700, &new).await;
+
+        let new_root = tracker.is_valid_root_for_height(&new, 700).await.unwrap();
+        let old_root = tracker.is_valid_root_for_height(&old, 700).await.unwrap();
+        assert_eq!(
+            (new_root, old_root),
+            (true, false),
+            "(the new block's root, the replaced block's root)"
+        );
     }
 
     // =========================================================================
@@ -936,48 +839,5 @@ mod tests {
         let tracker = make_tracker(&ct_server.url(), &woc_server.url());
         let height = tracker.current_height().await.unwrap();
         assert_eq!(height, 943500);
-    }
-
-    // =========================================================================
-    // Test: RootCache eviction
-    // =========================================================================
-
-    #[test]
-    fn test_root_cache_eviction() {
-        let cache = RootCache::new(3);
-        cache.insert(100, "root_100".to_string());
-        cache.insert(200, "root_200".to_string());
-        cache.insert(300, "root_300".to_string());
-
-        // At capacity — inserting height 400 should evict height 100 (lowest)
-        cache.insert(400, "root_400".to_string());
-
-        assert!(cache.get(100).is_none());
-        assert_eq!(cache.get(200), Some("root_200".to_string()));
-        assert_eq!(cache.get(400), Some("root_400".to_string()));
-    }
-
-    // =========================================================================
-    // Test: cache is case-insensitive
-    // =========================================================================
-
-    #[tokio::test]
-    async fn test_cache_case_insensitive() {
-        let mut ct_server = crate::services::mock_server().await;
-        let woc_server = crate::services::mock_server().await;
-        let root = "AbCdEf123456";
-
-        // First call with exact case — primary succeeds, caches lowercase
-        let _ct = mock_ct_header(&mut ct_server, 800000, root).await;
-
-        let tracker = make_tracker(&ct_server.url(), &woc_server.url());
-        let r1 = tracker.is_valid_root_for_height(root, 800000).await;
-        assert!(r1.unwrap());
-
-        // Second call with different case — cache hit, case-insensitive match
-        let r2 = tracker
-            .is_valid_root_for_height("abcdef123456", 800000)
-            .await;
-        assert!(r2.unwrap());
     }
 }

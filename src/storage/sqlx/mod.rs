@@ -92,6 +92,8 @@ mod proof_fetch_tests;
 mod proof_leaf_tests;
 #[cfg(test)]
 mod proof_leaf_walk_tests;
+#[cfg(test)]
+mod proof_pass_root_tests;
 mod proof_root_checks;
 #[cfg(test)]
 mod proof_root_tests;
@@ -106,6 +108,8 @@ mod refuted_recovery;
 mod reorg_below_the_user_tests;
 #[cfg(test)]
 mod reorg_tests;
+#[cfg(test)]
+mod replaced_block_tests;
 mod request_words;
 #[cfg(test)]
 mod review_checked_tests;
