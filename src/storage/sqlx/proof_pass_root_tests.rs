@@ -295,7 +295,7 @@ async fn the_next_pass_asks_for_the_same_root_again() {
 
     for txid in &txids {
         p.chain.proves(txid, &b);
-        assert_eq!(p.run().await, [txid.clone()]);
+        assert_eq!(p.run().await, std::slice::from_ref(txid));
         assert_eq!(p.chain.heard(), [H]);
     }
 }
