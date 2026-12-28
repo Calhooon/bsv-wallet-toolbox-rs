@@ -1,3 +1,4 @@
+use super::pass_roots::PassRoots;
 use super::WriteOne;
 use super::{
     commit, FindProvenTxReqsArgs, MonitorStorage, ProofIngestOutcome, ProvenTxReqStatus, Result,
@@ -134,8 +135,9 @@ impl StorageSqlx {
         let txids: Vec<String> = reqs.iter().map(|r| r.txid.clone()).collect();
         let triage_result = services.get_status_for_txids(&txids, false).await;
 
+        let roots = self.get_chain_tracker().await.map(PassRoots::new);
         let results = self
-            .prove_triaged(&reqs, &triage_result, services.as_ref())
+            .prove_triaged(&reqs, &triage_result, services.as_ref(), roots.as_ref())
             .await?;
         // After the proofs, so an offer never keeps one waiting, and never
         // an error of theirs: what is not offered now stays due.
@@ -167,6 +169,7 @@ impl StorageSqlx {
         reqs: &[crate::storage::entities::TableProvenTxReq],
         triage_result: &Result<crate::services::GetStatusForTxidsResult>,
         services: &dyn crate::services::WalletServices,
+        roots: Option<&PassRoots>,
     ) -> Result<Vec<TxSynchronizedStatus>> {
         // Build txid -> status lookup from triage results, plus the proofs
         // the triage answer already carried (Arcade's MINED document does;
@@ -411,7 +414,14 @@ impl StorageSqlx {
                 triage_proofs.get(txid.as_str())
             {
                 match self
-                    .ingest_merkle_proof(txid, merkle_path_bytes, *block_height, block_hash, None)
+                    .ingest_checked_by(
+                        txid,
+                        merkle_path_bytes,
+                        *block_height,
+                        block_hash,
+                        None,
+                        roots,
+                    )
                     .await?
                 {
                     ProofIngestOutcome::Ingested(status) => {
@@ -456,7 +466,15 @@ impl StorageSqlx {
             }
 
             // Attempt to get merkle path from services
-            match services.get_merkle_path(txid, false).await {
+            let served = match roots {
+                Some(roots) => {
+                    services
+                        .get_merkle_path_checked_by(txid, false, roots)
+                        .await
+                }
+                None => services.get_merkle_path(txid, false).await,
+            };
+            match served {
                 Ok(proof_result) => {
                     if let Some(ref merkle_path) = proof_result.merkle_path {
                         // Proof found - update proven_tx_req to completed
@@ -483,12 +501,13 @@ impl StorageSqlx {
                         // SSE-MINED delivery converge on. Bad proofs (e.g. from
                         // WoC rate limiting) are rejected instead of stored.
                         match self
-                            .ingest_merkle_proof(
+                            .ingest_checked_by(
                                 txid,
                                 &merkle_path_bytes,
                                 block_height,
                                 &block_hash,
                                 header_merkle_root.as_deref(),
+                                roots,
                             )
                             .await?
                         {
