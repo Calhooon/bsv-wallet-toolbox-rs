@@ -15,11 +15,13 @@ use std::time::{Duration, Instant};
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::LockingScript;
 use bsv_rs::transaction::{Beef, MockChainTracker};
-use bsv_rs::wallet::WalletInterface;
+use bsv_rs::wallet::{CreateActionArgs, CreateActionOutput, WalletInterface};
 use bsv_wallet_toolbox_rs::benchmark_support::local_explorer_services;
 use bsv_wallet_toolbox_rs::services::services::PostBeefMode;
 use bsv_wallet_toolbox_rs::services::{Services, ServicesOptions, WalletServices};
-use bsv_wallet_toolbox_rs::{StorageSqlx, Wallet, WalletStorageWriter};
+use bsv_wallet_toolbox_rs::{
+    StorageSqlx, Wallet, WalletStorageManager, WalletStorageProvider, WalletStorageWriter,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -80,8 +82,15 @@ impl Server {
 
     fn posts(&self) -> usize {
         let heads = self.heads.lock().unwrap();
-        heads.iter().filter(|h| h.starts_with("post ")).count()
+        heads.iter().filter(|h| is_a_post(h)).count()
     }
+}
+
+/// Whether a request posts a transaction. WhatsOnChain's status read is a
+/// `POST` too.
+fn is_a_post(head: &str) -> bool {
+    let line = head.lines().next().unwrap_or_default();
+    line.starts_with("post ") && !line.contains("status")
 }
 
 /// One request a connection.
@@ -106,8 +115,8 @@ async fn serve(mut stream: TcpStream, says: Says, txid: String, heads: Arc<Mutex
     };
     let (ms, status, body) = {
         let mut heads = heads.lock().unwrap();
-        let reads = heads.iter().filter(|h| !h.starts_with("post ")).count();
-        let post = head.starts_with("post ");
+        let reads = heads.iter().filter(|h| !is_a_post(h)).count();
+        let post = is_a_post(&head);
         heads.push(head);
         match post {
             true => says.post,
@@ -124,9 +133,14 @@ async fn serve(mut stream: TcpStream, says: Says, txid: String, heads: Arc<Mutex
     let _ = stream.write_all(answer.as_bytes()).await;
 }
 
-/// A payment to `root`'s wallet, not mined, and three servers for it.
-struct World {
-    wallet: Wallet<StorageSqlx, Services>,
+/// A payment to `root`'s wallet, not mined, and three servers for it. The
+/// wallet's storage is the store itself, or a manager over it.
+struct World<S = StorageSqlx>
+where
+    S: WalletStorageProvider + 'static,
+{
+    wallet: Wallet<S, Services>,
+    store: StorageSqlx,
     args: bsv_rs::wallet::InternalizeActionArgs,
     txid: String,
     arcade: Server,
@@ -135,8 +149,19 @@ struct World {
 }
 
 impl World {
-    #[allow(deprecated)] // the classic mode is named by its deprecated option
     async fn of(classic: bool, mode: PostBeefMode, says: [Says; 3]) -> Self {
+        Self::over(classic, mode, says, |store, _| store).await
+    }
+}
+
+impl<S: WalletStorageProvider + 'static> World<S> {
+    #[allow(deprecated)] // the classic mode is named by its deprecated option
+    async fn over(
+        classic: bool,
+        mode: PostBeefMode,
+        says: [Says; 3],
+        storage: impl FnOnce(StorageSqlx, String) -> S,
+    ) -> Self {
         let root = PrivateKey::random();
         let sender = PrivateKey::random().public_key();
         let key = common::derived_key(&root, &sender, "cHJlZml4", SUFFIX);
@@ -164,8 +189,10 @@ impl World {
         let root_of = proof.compute_root(None).unwrap().to_string();
         tracker.add_root(proof.block_height, root_of);
         store.set_chain_tracker(Arc::new(tracker)).await;
-        let wallet = Wallet::new(Some(root), store, services).await.unwrap();
+        let storage = storage(store.clone(), root.public_key().to_hex());
+        let wallet = Wallet::new(Some(root), storage, services).await.unwrap();
         Self {
+            store,
             args: common::args(beef, common::payment(&sender, "cHJlZml4", SUFFIX)),
             wallet,
             txid,
@@ -186,7 +213,7 @@ impl World {
         let answer = common::answer_word(answer, "the payment");
         let row = sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
             .bind(&self.txid)
-            .fetch_one(self.wallet.storage().pool())
+            .fetch_one(self.store.pool())
             .await
             .unwrap();
         println!("RECEIVED {answer} {row} in {} ms", took.as_millis());
@@ -197,8 +224,7 @@ impl World {
     async fn memory(&self, provider: &str) -> Vec<(String, String)> {
         for _ in 0..200 {
             let held = self
-                .wallet
-                .storage()
+                .store
                 .broadcast_records(None, std::slice::from_ref(&self.txid))
                 .await
                 .unwrap();
@@ -293,4 +319,114 @@ async fn arc_is_asked_for_a_nodes_word_of_a_received_payment_alone() {
     let own = w.wallet.services().post_beef(&w.args.tx, txid).await;
     assert!(own.unwrap().iter().any(|r| r.is_success()));
     assert!(!asked(&w));
+}
+
+/// Accepts a connection and never answers.
+const NO_ANSWER: (u64, u16, &str) = (600_000, 503, "{}");
+const HANGS: Says = Says {
+    post: NO_ANSWER,
+    read: &[NO_ANSWER],
+};
+const HANGS_ON_A_READ: Says = Says {
+    post: DOWN.post,
+    read: &[NO_ANSWER],
+};
+
+impl<S: WalletStorageProvider + 'static> World<S> {
+    /// The payment presented while an explorer or both answer nothing, and
+    /// an action of the wallet asked for a second later: the door's answer,
+    /// the row's word, and the time each call took.
+    async fn received_beside_an_action(&self) -> (&'static str, String, Duration, Duration) {
+        let action = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let start = Instant::now();
+            let output = CreateActionOutput {
+                locking_script: common::other_lock().to_binary(),
+                satoshis: 100,
+                output_description: "a payment".into(),
+                basket: None,
+                custom_instructions: None,
+                tags: None,
+            };
+            let args = CreateActionArgs {
+                description: "another payment".into(),
+                input_beef: None,
+                inputs: None,
+                outputs: Some(vec![output]),
+                lock_time: None,
+                version: None,
+                labels: None,
+                options: None,
+            };
+            let made = self.wallet.create_action(args, Some("test.local")).await;
+            // The wallet holds no other coin: that is its answer.
+            assert!(made.unwrap_err().to_string().contains("Insufficient funds"));
+            start.elapsed()
+        };
+        let ((answer, row, took), action) = tokio::join!(self.received(), action);
+        println!("A createAction meanwhile: {} ms", action.as_millis());
+        (answer, row, took, action)
+    }
+}
+
+/// Where only a broadcaster has the bytes the door waits for a node's word
+/// for five seconds in all, whatever the explorers do: refuse the post, or
+/// answer neither a post nor a read. An action asked for meanwhile is
+/// answered in its usual time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wait_for_a_nodes_word_has_one_limit_and_holds_no_other_call() {
+    let explorers = [
+        [HANGS_ON_A_READ, HANGS_ON_A_READ],
+        [HANGS, DOWN],
+        [DOWN, HANGS],
+        [HANGS, HANGS],
+    ];
+    let modes = [PostBeefMode::PromiseAll, PostBeefMode::UntilSuccess];
+    let cells = modes.map(|mode| explorers.map(|[woc, bitails]| (mode, woc, bitails)));
+    let runs = cells.iter().flatten().map(|(mode, woc, bitails)| async {
+        let w = World::of(false, *mode, [HAS_THE_BYTES, *woc, *bitails]).await;
+        w.received_beside_an_action().await
+    });
+    for (answer, row, took, action) in futures::future::join_all(runs).await {
+        assert_eq!((answer, &*row), ("held", "sending"));
+        assert!(took < Duration::from_millis(6_500), "{took:?}");
+        assert!(action < Duration::from_millis(1_000), "{action:?}");
+    }
+}
+
+/// The same of a wallet whose storage is a manager, whose own queues a call
+/// waits in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wait_for_a_nodes_word_leaves_a_managers_queues() {
+    let says = [HAS_THE_BYTES, HANGS, HANGS];
+    let manager = |store: StorageSqlx, identity: String| {
+        WalletStorageManager::new(identity, Some(Arc::new(store)), None)
+    };
+    let w = World::over(false, PostBeefMode::PromiseAll, says, manager).await;
+    let (answer, row, took, action) = w.received_beside_an_action().await;
+    assert_eq!((answer, &*row), ("held", "sending"));
+    assert!(took < Duration::from_millis(6_500), "{took:?}");
+    assert!(action < Duration::from_millis(1_000), "{action:?}");
+    assert_eq!(
+        w.memory("ArcadeV2").await,
+        [("ArcadeV2".into(), "accepted".into())]
+    );
+}
+
+/// An explorer that never answers the post does not keep the door from
+/// reading what the others hold.
+#[tokio::test]
+async fn a_source_is_read_while_an_explorer_has_not_answered_the_post() {
+    let mut arcade = HAS_THE_BYTES;
+    arcade.read = &[(0, 200, r#"{"txid":"TXID","txStatus":"SEEN_ON_NETWORK"}"#)];
+    let hangs_on_a_post = Says {
+        post: NO_ANSWER,
+        read: DOWN.read,
+    };
+    for mode in [PostBeefMode::PromiseAll, PostBeefMode::UntilSuccess] {
+        let w = World::of(false, mode, [arcade, hangs_on_a_post, hangs_on_a_post]).await;
+        let (answer, row, took) = w.received().await;
+        assert_eq!((answer, &*row), ("accepted", "unproven"));
+        assert!(took < Duration::from_millis(3_000), "{took:?}");
+    }
 }

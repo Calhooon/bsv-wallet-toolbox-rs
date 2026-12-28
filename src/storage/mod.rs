@@ -25,6 +25,9 @@
 pub(crate) mod draft_sources;
 pub mod entities;
 pub mod fees;
+// The one door that waits so is a local store's.
+#[cfg_attr(not(any(feature = "sqlite", feature = "mysql")), allow(dead_code))]
+pub(crate) mod door_wait;
 mod host_post;
 mod in_flight;
 mod received;

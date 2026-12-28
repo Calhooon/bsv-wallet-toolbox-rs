@@ -2855,8 +2855,9 @@ where
             (args, senders)
         };
 
-        // Serialize spending operations (creates new spendable outputs).
-        let _spend_guard = self.spend_lock.lock().await;
+        // No `spend_lock`: the door picks no coin, the store takes its writes
+        // one at a time, and the post it waits for is nobody else's to wait
+        // for.
 
         // Validate derivation metadata matches locking scripts (death spiral prevention).
         // If the derived key doesn't match the script, this UTXO can never be signed.

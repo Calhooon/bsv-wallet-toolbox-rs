@@ -147,10 +147,14 @@ enum PostEnds {
     AtANode,
 }
 
-/// The waits ahead of each read of the status sources once a post for a
-/// received payment ended with a broadcaster's receipt of the bytes alone:
-/// five seconds in all.
-const NODE_WORD_WAITS_MS: [u64; 5] = [250, 500, 1_000, 1_500, 1_750];
+/// How long a post for a received payment waits for a node's word once a
+/// broadcaster has the bytes: one limit over the other broadcasters' answers
+/// and every read of the status sources.
+const NODE_WORD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// When within [`NODE_WORD_WAIT`] each read of the status sources begins, in
+/// milliseconds.
+const NODE_WORD_READS_AT_MS: [u64; 5] = [250, 750, 1_750, 3_000, 4_250];
 
 /// One provider's answer to a post.
 type PostAnswer = Result<(PostBeefResult, PostBeefDelivery)>;
@@ -219,14 +223,14 @@ struct ParallelPost {
 }
 
 impl ParallelPost {
-    /// Counts and keeps the answer at `place`. Whether it is a node's word
-    /// for the post's subject.
-    fn heard(&mut self, place: usize, answer: PostAnswer) -> Result<bool> {
+    /// Counts and keeps the answer at `place`, and is whose word it is for the
+    /// post's subject, where it is one that took it.
+    fn heard(&mut self, place: usize, answer: PostAnswer) -> Result<Option<TakenBy>> {
         let result = count_post(&self.providers, &self.names[place], answer)?;
         let subject = self.txids.last().map(String::as_str).unwrap_or_default();
-        let node = result.taken_by(subject).is_some_and(TakenBy::is_a_nodes);
+        let word = result.taken_by(subject);
         self.answers[place] = Some(result);
-        Ok(node)
+        Ok(word)
     }
 
     /// The answers so far, in the order the broadcasters are named.
@@ -1087,6 +1091,30 @@ impl Services {
         self
     }
 
+    /// Whether a status source says within [`NODE_WORD_WAIT`] that a node or a
+    /// block holds `txid`. The time runs from the first poll; a source that
+    /// does not answer is waited for no longer than that.
+    async fn a_source_holds(&self, txid: &str) -> bool {
+        let since = tokio::time::Instant::now();
+        let asked = [txid.to_string()];
+        let reads = async {
+            for at in NODE_WORD_READS_AT_MS {
+                tokio::time::sleep_until(since + std::time::Duration::from_millis(at)).await;
+                let holds = |status: &TxStatusDetail| {
+                    status.txid == txid && matches!(status.status.as_str(), "known" | "mined")
+                };
+                match self.get_status_for_txids(&asked, false).await {
+                    Ok(said) if said.results.iter().any(holds) => return true,
+                    _ => {}
+                }
+            }
+            false
+        };
+        tokio::time::timeout_at(since + NODE_WORD_WAIT, reads)
+            .await
+            .unwrap_or(false)
+    }
+
     /// [`WalletServices::post_beef`] and `post_beef_to_a_node`: one post, over
     /// when `ends` says.
     async fn post_beef_until(
@@ -1137,6 +1165,12 @@ impl Services {
         };
 
         let mut results = Vec::new();
+        // From the first receipt of the bytes on, the status sources are read
+        // beside the broadcasters still to answer: the wait for a node's word
+        // ends at the first, or with these reads (`PostEnds::AtANode`).
+        let mut reads = std::pin::pin!(self.a_source_holds(&subject));
+        let mut received = false;
+        let mut held = None;
 
         match self.post_beef_mode {
             PostBeefMode::UntilSuccess => {
@@ -1144,7 +1178,7 @@ impl Services {
                     // One record query per provider actually tried (usually
                     // one per broadcast), plus at most one Arcade status
                     // probe when the oldest evidence is stale.
-                    let held = match &memory {
+                    let ancestors = match &memory {
                         Some(memory) if !unproven_ancestors.is_empty() => {
                             self.held_ancestors(
                                 memory.as_ref(),
@@ -1159,8 +1193,15 @@ impl Services {
                     let mut call = ServiceCall::new();
                     let started = std::time::Instant::now();
                     let answer = match ends {
-                        PostEnds::ByMode => service.post_beef_held(beef, txids, &held).await,
-                        PostEnds::AtANode => service.post_beef_to_a_node(beef, txids, &held).await,
+                        PostEnds::ByMode => service.post_beef_held(beef, txids, &ancestors).await,
+                        PostEnds::AtANode => tokio::select! {
+                            biased;
+                            answer = service.post_beef_to_a_node(beef, txids, &ancestors) => answer,
+                            found = &mut reads, if received => {
+                                held = Some(found);
+                                break;
+                            }
+                        },
                     };
                     match answer {
                         Ok((result, mut delivery)) => {
@@ -1178,7 +1219,7 @@ impl Services {
                                     reduced = delivery.reduced,
                                     bytes = delivery.bytes_sent,
                                     fallback_full = delivery.fallback_full,
-                                    seen = held.seen.len(),
+                                    seen = ancestors.seen.len(),
                                     unproven_ancestors = unproven_ancestors.len(),
                                     ms = started.elapsed().as_millis(),
                                     "broadcast accepted"
@@ -1206,13 +1247,15 @@ impl Services {
                                 }
                             }
                             // Nothing to send is nothing to send elsewhere.
-                            let enough = ends == PostEnds::ByMode
-                                || result.taken_by(&subject).is_some_and(TakenBy::is_a_nodes);
+                            let word = result.taken_by(&subject);
+                            let node = word.is_some_and(TakenBy::is_a_nodes);
+                            let enough = ends == PostEnds::ByMode || node;
                             let done = (is_success && enough) || result.sent_nothing();
                             results.push(result);
                             if done {
-                                break;
+                                return Ok(results);
                             }
+                            received |= ends == PostEnds::AtANode && word.is_some();
                         }
                         Err(e) => {
                             call.mark_error(&e.to_string(), call_error_code(&e));
@@ -1285,9 +1328,24 @@ impl Services {
                     });
                 }
                 drop(tell);
-                while let Some((place, answer)) = told.recv().await {
-                    if pass.heard(place, answer)? {
-                        break;
+                let mut open = true;
+                while open || received {
+                    tokio::select! {
+                        biased;
+                        answer = told.recv(), if open => match answer {
+                            Some((place, answer)) => match pass.heard(place, answer)? {
+                                Some(word) if word.is_a_nodes() => {
+                                    received = false;
+                                    break;
+                                }
+                                word => received |= word.is_some(),
+                            },
+                            None => open = false,
+                        },
+                        found = &mut reads, if received => {
+                            held = Some(found);
+                            break;
+                        }
                     }
                 }
                 let remembered = pass.remember(&[]).await;
@@ -1304,7 +1362,13 @@ impl Services {
                 });
             }
         }
-
+        let held = match held {
+            None if received => reads.await,
+            held => held.unwrap_or(false),
+        };
+        if held {
+            results.push(held_by_a_status_source(&subject));
+        }
         Ok(results)
     }
 
@@ -2797,38 +2861,16 @@ impl WalletServices for Services {
     /// success, ARC's `SEEN_ON_NETWORK` (asked for with its wait-for header)
     /// or a later word. In the parallel mode the other broadcasters' posts go
     /// on behind the answer; one after another, the walk goes past a
-    /// broadcaster that has only received the bytes. Where no broadcaster
-    /// gives a node's word and one has the bytes, the status sources are read
-    /// for up to five seconds (`NODE_WORD_WAITS_MS`), and the first that
-    /// holds it is the word.
+    /// broadcaster that has only received the bytes. From that receipt on the
+    /// status sources are read too, and a word that one holds it is a node's.
+    /// Five seconds after it (`NODE_WORD_WAIT`), whoever has not answered, the
+    /// post is over with what is known.
     async fn post_beef_to_a_node(
         &self,
         beef: &[u8],
         txids: &[String],
     ) -> Result<Vec<PostBeefResult>> {
-        let mut results = self.post_beef_until(beef, txids, PostEnds::AtANode).await?;
-        let subject = txids.last().map(String::as_str).unwrap_or_default();
-        let takes: Vec<_> = results.iter().filter_map(|r| r.taken_by(subject)).collect();
-        if takes.is_empty() || takes.iter().any(|word| word.is_a_nodes()) {
-            return Ok(results);
-        }
-        for wait in NODE_WORD_WAITS_MS {
-            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-            let held = match self
-                .get_status_for_txids(&[subject.to_string()], false)
-                .await
-            {
-                Ok(statuses) => statuses.results.iter().any(|status| {
-                    status.txid == subject && matches!(status.status.as_str(), "known" | "mined")
-                }),
-                Err(_) => false,
-            };
-            if held {
-                results.push(held_by_a_status_source(subject));
-                break;
-            }
-        }
-        Ok(results)
+        self.post_beef_until(beef, txids, PostEnds::AtANode).await
     }
 
     /// Break-glass (Rule 28, T10): is an output unspent. Headers and proofs

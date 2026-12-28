@@ -11,6 +11,7 @@ This module provides the storage layer for the wallet toolbox, defining traits f
 |------|---------|
 | `mod.rs` | Module root; exports traits and conditionally compiles storage backends |
 | `beef_verification.rs` | BEEF verification; `beef_verification/received.rs` is the one check of a received BEEF both `internalizeAction` doors call |
+| `door_wait.rs` | The receive door's wait for a broadcaster (`apart`) holds none of a manager's queues: they are left for the wait and taken again after it; a switch of the active waits for the doors |
 | `received.rs` | What a received payment is taken on (`ReceivedTake`) and the typed read of one (`ReceivedStanding`: `ReceivedState`, `ReceivedWord`) |
 | `fees.rs` | The size of a transaction and the fee this build charges for it, under every feature set: the store's change, the wallet's draft check and a host's read (#1014) |
 | `in_flight.rs`, `host_post.rs` | The guard of a post in flight (`PostInFlight`), and the handle of a host's own post (`HostPost`) |

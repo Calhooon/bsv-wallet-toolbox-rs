@@ -1613,7 +1613,30 @@ async fn broadcast_new_internalized_req(
     };
 
     let txids = [txid.to_string()];
-    let results_vec = match services.post_beef_to_a_node(atomic_beef, &txids).await {
+    // Everything that waits on others is asked here, with no queue of a
+    // manager held, and no write is open.
+    let asked = async {
+        let answer = services.post_beef_to_a_node(atomic_beef, &txids).await;
+        // A refusal: the payer may have already broadcast this tx; a status
+        // source that holds it makes it a success. An acceptance that
+        // carries no entry for this transaction (a bundle accepted with no
+        // word about it) is read the same way.
+        let ask = answer.as_ref().is_ok_and(|results| {
+            internalize_answer::takes_of(results, txid).is_empty()
+                && (internalize_answer::any_refusal(results, txid)
+                    || internalize_answer::unnamed_success(results, txid))
+        });
+        let alive = ask
+            && super::process_action::reconcile_tx_status_via_services(&*services, txid)
+                .await
+                .is_alive();
+        (answer, alive)
+    };
+    let ((answer, alive), back) = crate::storage::door_wait::apart(asked).await;
+    if let Err(e) = back {
+        return (DoorAnswer::no_answer(), Err(e));
+    }
+    let results_vec = match answer {
         Ok(r) => r,
         Err(e) => {
             let written = storage
@@ -1647,50 +1670,38 @@ async fn broadcast_new_internalized_req(
     let accepting = internalize_answer::takes_of(&results_vec, txid);
     let success = !accepting.is_empty();
 
-    if !success {
-        // A refusal: the payer may have already broadcast this tx; a status
-        // source that holds it makes it a success.
-        // An acceptance that carries no entry for this transaction (a
-        // bundle accepted with no word about it) is read the same way.
-        let alive = (internalize_answer::any_refusal(&results_vec, txid)
-            || internalize_answer::unnamed_success(&results_vec, txid))
-            && super::process_action::reconcile_tx_status_via_services(&*services, txid)
-                .await
-                .is_alive();
-
-        if !alive {
-            let status = internalize_answer::held_status(&results_vec, txid);
-            let competitors = internalize_answer::named_competitors(&results_vec);
-            // The history's word is the answer's status (one rule,
-            // `internalize_answer::held_status`).
-            let word = internalize_answer::status_word(status);
-            let instances: Vec<InstanceNote> =
-                results_vec.iter().map(|r| instance_note(r, txid)).collect();
-            let written = storage
-                .record_door_post_note(
-                    txid,
-                    user,
-                    own_request,
-                    internalize_answer::answered(&results_vec, txid),
-                    word,
-                    &instances,
-                    &competitors,
-                )
-                .await;
-            tracing::warn!(
-                txid = %txid,
-                outcome = word,
-                "internalize: broadcast drew no accepting word: a hint; the transaction stays held"
-            );
-            return (
-                DoorAnswer::Held {
-                    status,
-                    competitors,
-                },
-                written,
-            );
-        }
-        // Refused but held by a status source: fall through to success.
+    // Refused but held by a status source is a success.
+    if !success && !alive {
+        let status = internalize_answer::held_status(&results_vec, txid);
+        let competitors = internalize_answer::named_competitors(&results_vec);
+        // The history's word is the answer's status (one rule,
+        // `internalize_answer::held_status`).
+        let word = internalize_answer::status_word(status);
+        let instances: Vec<InstanceNote> =
+            results_vec.iter().map(|r| instance_note(r, txid)).collect();
+        let written = storage
+            .record_door_post_note(
+                txid,
+                user,
+                own_request,
+                internalize_answer::answered(&results_vec, txid),
+                word,
+                &instances,
+                &competitors,
+            )
+            .await;
+        tracing::warn!(
+            txid = %txid,
+            outcome = word,
+            "internalize: broadcast drew no accepting word: a hint; the transaction stays held"
+        );
+        return (
+            DoorAnswer::Held {
+                status,
+                competitors,
+            },
+            written,
+        );
     }
 
     // Success (accepted, already known, or reconciled-alive).

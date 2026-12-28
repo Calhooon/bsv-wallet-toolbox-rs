@@ -741,9 +741,12 @@ received one on a node's or a block's alone.
 
 `WalletServices::post_beef_to_a_node`, which the internalize door calls, posts
 to every broadcaster at once and answers at the first node's word, the other
-posts going on behind it. ARC is asked to wait for `SEEN_ON_NETWORK`. Where
-only a broadcaster has the bytes the status sources are read for up to five
-seconds (`NODE_WORD_WAITS_MS`). The default is `post_beef`. Witnesses:
+posts going on behind it. ARC is asked to wait for `SEEN_ON_NETWORK`. From the
+first receipt of the bytes on, the status sources are read beside the posts
+still out, and five seconds after it (`NODE_WORD_WAIT`, one limit over the
+posts and every read) the post is over with what is known. While no
+broadcaster has the bytes each post has its own time. The default is
+`post_beef`. Witnesses:
 `tests/taken_by_tests.rs`, `tests/node_word_post_tests.rs`.
 
 ## The already-known answers
