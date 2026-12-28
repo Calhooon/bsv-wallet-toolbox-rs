@@ -96,15 +96,27 @@ pub(crate) fn refuse_no_send_beside_send_with(no_send: bool, named: usize) -> Re
 /// reference's `validationHelpers.ts`.
 pub(crate) fn outputs_total(args: &bsv_rs::wallet::CreateActionArgs) -> Result<u64> {
     let outputs = args.outputs.as_deref().unwrap_or_default();
-    outputs
-        .iter()
-        .try_fold(0u64, |total, output| total.checked_add(output.satoshis))
+    total_of_outputs(outputs.iter().map(|output| output.satoshis))
+}
+
+/// The total of outputs of `amounts`, at most [`MAX_SATOSHIS`].
+pub(crate) fn total_of_outputs(amounts: impl IntoIterator<Item = u64>) -> Result<u64> {
+    amounts
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
         .filter(|total| *total <= MAX_SATOSHIS)
         .ok_or_else(|| {
             Error::ValidationError(format!(
                 "The outputs parameter must be outputs that total at most {MAX_SATOSHIS} satoshis"
             ))
         })
+}
+
+/// The refusal of output `at`, of more than [`MAX_SATOSHIS`].
+pub(crate) fn past_the_supply(at: impl std::fmt::Display) -> Error {
+    Error::ValidationError(format!(
+        "outputs[{at}]: satoshis exceeds maximum value of {MAX_SATOSHIS}"
+    ))
 }
 
 /// Validates create action arguments.
@@ -173,10 +185,7 @@ pub(crate) fn validate_create_action_args(args: &bsv_rs::wallet::CreateActionArg
 
             // Validate satoshis
             if output.satoshis > MAX_SATOSHIS && output.satoshis != MAX_POSSIBLE_SATOSHIS {
-                return Err(Error::ValidationError(format!(
-                    "outputs[{}]: satoshis exceeds maximum value of {}",
-                    i, MAX_SATOSHIS
-                )));
+                return Err(past_the_supply(i));
             }
 
             // Validate output description

@@ -239,7 +239,7 @@ impl<'a> WordPass<'a> {
     fn wake(&mut self, txid: Hash32) {
         for offset in self.waiting.remove(&txid).unwrap_or_default() {
             if let Some(pending) = self.held.get_mut(&offset) {
-                pending.missing -= 1;
+                pending.missing = pending.missing.saturating_sub(1);
                 if pending.missing == 0 {
                     self.ready.insert(offset);
                 }
@@ -417,7 +417,7 @@ impl<'a> WordPass<'a> {
     fn sources(&self, txid: Hash32, body: &TxBody) -> Result<(Vec<&Coin>, u64)> {
         // BeefIndex::check_spends_of resolves every input before script execution.
         const MAX_MONEY: u64 = 2_100_000_000_000_000;
-        let mut total = 0;
+        let mut total = 0u64;
         let mut sources = Vec::with_capacity(body.inputs.len());
         for (vin, input) in body.inputs.iter().enumerate() {
             let refusal = |why| refused(input.at, txid, u32::try_from(vin).ok(), why);
@@ -445,10 +445,10 @@ impl<'a> WordPass<'a> {
                     return Err(refusal(SpendRefusal::PrematureCoinbase { height }));
                 }
             }
-            if source.satoshis > MAX_MONEY || source.satoshis > MAX_MONEY - total {
-                return Err(refusal(SpendRefusal::InputValueOutOfRange));
-            }
-            total += source.satoshis;
+            total = total
+                .checked_add(source.satoshis)
+                .filter(|total| *total <= MAX_MONEY)
+                .ok_or_else(|| refusal(SpendRefusal::InputValueOutOfRange))?;
             sources.push(source);
         }
         Ok((sources, total))
@@ -465,7 +465,9 @@ impl<'a> WordPass<'a> {
             judgements.judge(word, vin, source, proven)?;
         }
         self.selected.extend(judgements.into_selected());
-        if body.outputs.iter().map(|o| o.satoshis).sum::<u64>() > input_total {
+        let mut made = body.outputs.iter().map(|o| o.satoshis);
+        let made = made.try_fold(0u64, u64::checked_add);
+        if made.is_none_or(|made| made > input_total) {
             return Err(refused(offset, txid, None, SpendRefusal::CreatesValue));
         }
         Ok(())
