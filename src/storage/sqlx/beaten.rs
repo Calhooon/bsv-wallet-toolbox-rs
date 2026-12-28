@@ -16,9 +16,10 @@
 //!
 //! WHERE IT IS WRITTEN. One row of `action_relations` ([`BEATEN_BY`]) for the
 //! payment and the other: in the write that records the other's checked proof
-//! ([`proven_on`]), in the write that stores the payment ([`withhold_on`]),
-//! and, for rows a sync or an earlier version wrote, ahead of the proof pass
-//! and of a change of the word the store asks.
+//! ([`proven_on`]), in the write that stores the payment ([`withhold_on`]) or
+//! takes its own proof back ([`withhold_held_on`]), and, for rows a sync or an
+//! earlier version wrote, ahead of the proof pass and of a change of the word
+//! the store asks.
 //! The row says only that the two spend one coin, which stays true; whether
 //! the other's proof stands is read beside it each time, so a proof taken
 //! away withholds nothing any more.
@@ -29,7 +30,7 @@
 use chrono::Utc;
 use sqlx::SqliteConnection;
 
-use super::held_receipts::{checked_proof_condition, CHECKED_PROOF_JOIN};
+use super::held_receipts::{checked_proof_condition, write_by_definition_on, CHECKED_PROOF_JOIN};
 use super::spends::Outpoint;
 use super::storage_sqlx::competitors::CheckedCompetitorProof;
 use super::storage_sqlx::{commit, RetireBasis, RetireOutcome};
@@ -119,6 +120,12 @@ pub(crate) async fn withhold_on(
     hold_on(conn, &rivals).await
 }
 
+/// [`withhold_on`] of a payment whose bytes the store holds.
+pub(crate) async fn withhold_held_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    let coins = coins_held_on(conn, txid).await?;
+    withhold_on(conn, txid, &coins).await
+}
+
 /// Writes down each payment of `rivals` with who has beaten it, and holds it.
 async fn hold_on(conn: &mut SqliteConnection, rivals: &[(String, String)]) -> Result<()> {
     if rivals.is_empty() {
@@ -135,17 +142,13 @@ async fn hold_on(conn: &mut SqliteConnection, rivals: &[(String, String)]) -> Re
     .bind(&rivals)
     .execute(&mut *conn)
     .await?;
-    let held = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE transactions SET status = 'sending', updated_at = ?2 WHERE transaction_id IN \
-         (SELECT t.transaction_id FROM {live} \
-          WHERE {LIVE_RECEIVED} AND t.status = 'unproven' AND NOT {})",
-        checked_proof_condition("t.txid")
+    let counted: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT t.transaction_id FROM {live} WHERE {LIVE_RECEIVED} AND t.status = 'unproven'"
     )))
     .bind(&rivals)
-    .bind(Utc::now())
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
+    .fetch_all(&mut *conn)
+    .await?;
+    let held = write_by_definition_on(conn, &counted).await?;
     if held > 0 {
         tracing::warn!(
             rivals = %rivals,

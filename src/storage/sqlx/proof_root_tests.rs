@@ -295,6 +295,61 @@ async fn an_unchecked_stored_proof_is_demoted_on_read_when_its_root_is_not_activ
     assert_eq!(req_raw, child_raw, "the bytes survive");
 }
 
+/// The same of a received payment: a proof nobody checked says of no block
+/// that it held the payment, so it is held where the store knows no other
+/// word of it, and counted where it knows a node's.
+#[tokio::test]
+async fn an_unchecked_proof_refuted_on_read_leaves_a_received_payment_to_its_other_words() {
+    use crate::storage::{ReceivedState, ReceivedWord, WalletStorageReader};
+    for (word, status, state, stands_on) in [
+        (
+            None,
+            "sending",
+            ReceivedState::Held,
+            ReceivedWord::NoBroadcaster,
+        ),
+        (
+            Some("seen"),
+            "unproven",
+            ReceivedState::Taken,
+            ReceivedWord::Node,
+        ),
+    ] {
+        let s = storage().await;
+        let (user_id, auth) = seed_user(&s).await;
+        let raw = child_spending(COINBASE_TXID);
+        let txid = txid_of(&raw);
+        open_gate(&s, 1000).await;
+        let parent = hex::decode(COINBASE_HEX).unwrap();
+        ingest_checked(&s, COINBASE_TXID, &parent, 1).await;
+        let path = single_leaf_bump(500, &txid);
+        let proof = insert_proven(&s, &txid, 500, &"o".repeat(64), &raw, &path).await;
+        seed_completed_tx(&s, user_id, &txid, Some(proof), Some(&raw)).await;
+        sqlx::query("UPDATE transactions SET is_outgoing = 0 WHERE txid = ?")
+            .bind(&txid)
+            .execute(s.writer())
+            .await
+            .unwrap();
+        s.record_broadcast_seen(&txid, "chain", "mined")
+            .await
+            .unwrap();
+        if let Some(word) = word {
+            s.record_broadcast_seen(&txid, "arc", word).await.unwrap();
+        }
+        let tracker = tracker_with(&[(1, COINBASE_TXID)]);
+        s.set_chain_tracker(Arc::new(tracker_with(&[(1, COINBASE_TXID)])))
+            .await;
+
+        walk(&s, &txid, Some(&tracker)).await;
+
+        assert!(proven_row(&s, &txid).await.is_none());
+        assert_eq!(tx_state(&s, &txid).await.0, status, "{word:?}");
+        assert_eq!(req_state(&s, &txid).await.unwrap().0, "unmined");
+        let standing = s.received_standing(&auth, &txid).await.unwrap().unwrap();
+        assert_eq!((standing.state, standing.word), (state, stands_on));
+    }
+}
+
 /// The same read with no tracker anywhere cannot decide: the row is kept
 /// and the bump attached as before (the recipient verifies the BEEF), and
 /// it stays unchecked for the next read that has a tracker.

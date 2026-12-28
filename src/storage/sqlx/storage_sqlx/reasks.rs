@@ -33,7 +33,9 @@ use crate::services::broadcast_memory::{
 use crate::services::cadence::{next_act, NextAct, OfferPace, Standing, Whose};
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
 use crate::storage::sqlx::beaten::beaten_condition;
-use crate::storage::sqlx::held_receipts::{node_or_proof_condition, taken_condition};
+use crate::storage::sqlx::held_receipts::{
+    node_or_proof_condition, taken_condition, REPLACED_BLOCK,
+};
 use crate::storage::sqlx::internalize_answer::{answered, named_competitors, takes_of};
 use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::process_action::AliveCheck;
@@ -331,22 +333,23 @@ impl StorageSqlx {
     /// of their request: when one last said it holds the payment, and those
     /// whose word here is that it is seen, a line each. One no broadcaster
     /// has taken is the send-waiting pass's. A received payment a node holds
-    /// that waits, held, for its proof is among them. Grouped in the order of the
-    /// status index, so SQLite sorts nothing.
+    /// that waits, held, for its proof is among them. What the store kept of a
+    /// block that left the chain is nobody's word of now. Grouped in the order
+    /// of the status index, so SQLite sorts nothing.
     async fn taken_and_unproven(
         &self,
     ) -> Result<HashMap<i64, (Option<DateTime<Utc>>, Option<String>)>> {
-        let rows: Vec<(i64, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(i64, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT r.proven_tx_req_id, MAX(s.seen_at), \
                GROUP_CONCAT(s.provider, char(10)) FILTER (WHERE s.status = 'seen' AND s.provider <> 'chain') \
              FROM proven_tx_reqs r \
              LEFT JOIN broadcast_seen s ON s.txid = r.txid \
-               AND s.status IN ('accepted', 'seen', 'mined') AND s.provider <> 'network' \
+               AND s.status IN ('accepted', 'seen', 'mined') AND s.provider NOT IN ('network', '{REPLACED_BLOCK}') \
              WHERE r.status IN ('unmined', 'unknown', 'callback', 'unconfirmed') \
                AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid \
                  AND (t.status = 'unproven' OR (t.status = 'sending' AND t.is_outgoing = 0))) \
              GROUP BY r.status, r.proven_tx_req_id",
-        )
+        )))
         .fetch_all(self.pool())
         .await?;
         Ok(rows

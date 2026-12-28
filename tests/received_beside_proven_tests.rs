@@ -165,6 +165,18 @@ async fn counted_and_spent(w: &World) -> (bool, bool) {
     (counted, spent.flatten().is_some())
 }
 
+/// The headers the store checks a proof it is handed against.
+async fn headers_of(w: &World, q: &Other) {
+    let mut headers = MockChainTracker::new(Q_HEIGHT + 10);
+    for call in [&w.paid.mined, &q.mined, &q.unmined] {
+        for path in Beef::from_binary(&call.tx).unwrap().bumps() {
+            let root = path.compute_root(None).unwrap().to_string();
+            headers.add_root(path.block_height, root);
+        }
+    }
+    w.store().set_chain_tracker(Arc::new(headers)).await;
+}
+
 async fn cell(pays: Pays, depth: Depth, when: When, least: ReceivedTake) {
     let cell = format!("{pays:?} {depth:?} {when:?} {least:?}");
     let posts = match when {
@@ -175,15 +187,7 @@ async fn cell(pays: Pays, depth: Depth, when: When, least: ReceivedTake) {
     let w = World::asking(&posts, &["unknown"], least).await;
     let store = w.store();
     let q = other_of(&w);
-    // The headers a store checks a proof it is handed against.
-    let mut headers = MockChainTracker::new(Q_HEIGHT + 10);
-    for call in [&q.mined, &q.unmined] {
-        for path in Beef::from_binary(&call.tx).unwrap().bumps() {
-            let root = path.compute_root(None).unwrap().to_string();
-            headers.add_root(path.block_height, root);
-        }
-    }
-    store.set_chain_tracker(Arc::new(headers)).await;
+    headers_of(&w, &q).await;
     let gate = Q_HEIGHT - u32::from(depth == Depth::Below);
     store.set_max_acceptable_proof_height(gate).await.unwrap();
     if when != When::BeforeThePayment {
@@ -345,4 +349,57 @@ async fn its_own_checked_proof_takes_it_beside_one_that_waits() {
     assert_eq!((standing.state, standing.word), proven);
     let coins = w.wallet.balance_and_utxos().await.unwrap().utxos;
     assert!(coins.iter().any(|c| c.satoshis == WORTH));
+}
+
+/// P's own proof is taken back, its block replaced by one that holds Q. The
+/// word kept of the block that held P does not stand against Q's checked
+/// proof, whichever of the two writes comes first: P is held in the second,
+/// and ends at the first proof pass at the depth the store asks.
+#[tokio::test]
+async fn a_payment_whose_proof_is_taken_back_is_held_and_ended_beside_a_proven_one() {
+    for (pays, q_first) in [
+        (Pays::Us, false),
+        (Pays::Us, true),
+        (Pays::Others, false),
+        (Pays::Others, true),
+    ] {
+        let cell = format!("{pays:?}, Q first {q_first}");
+        let w = World::new(&[NODE], &["unknown"]).await;
+        let store = w.store();
+        let gate = Q_HEIGHT - u32::from(!q_first);
+        store.set_max_acceptable_proof_height(gate).await.unwrap();
+        let q = other_of(&w);
+        headers_of(&w, &q).await;
+        assert_eq!(w.presented_mined().await, "accepted", "{cell}");
+        if pays == Pays::Others {
+            sent(&w, &q).await;
+        }
+        if q_first {
+            proven(&w, &q, pays).await;
+        }
+        assert!(store.demote_stale_proof(&w.paid.txid).await.unwrap());
+        if !q_first {
+            assert_eq!(w.standing().await.state, ReceivedState::Taken, "{cell}");
+            assert_eq!(w.standing().await.word, ReceivedWord::Node, "{cell}");
+            proven(&w, &q, pays).await;
+        }
+        let standing = w.standing().await;
+        assert_eq!(standing.state, ReceivedState::Held, "{cell}");
+        assert_eq!(standing.taken_on, ReceivedTake::CheckedProof, "{cell}");
+        assert_eq!(counted_and_spent(&w).await, (false, false), "{cell}");
+
+        if !q_first {
+            store.synchronize_transaction_statuses().await.unwrap();
+            assert_eq!(w.standing().await.state, ReceivedState::Held, "{cell}");
+            store
+                .set_max_acceptable_proof_height(Q_HEIGHT)
+                .await
+                .unwrap();
+            proven(&w, &q, pays).await;
+        }
+        store.synchronize_transaction_statuses().await.unwrap();
+        assert_eq!(w.standing().await.state, ReceivedState::Ended, "{cell}");
+        assert_eq!(w.words().await.0, "failed", "{cell}");
+        assert_eq!(counted_and_spent(&w).await, (false, false), "{cell}");
+    }
 }
