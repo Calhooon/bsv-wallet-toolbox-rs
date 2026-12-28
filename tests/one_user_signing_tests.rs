@@ -18,8 +18,9 @@
 //! note: `abort_post_record_tests.rs` holds it).
 //!
 //! THE KEPT ANSWERS, `tests/fixtures/data/one_user_*.json`, are that
-//! version's. Where this one must differ, its own answer is kept beside them
-//! (`*_named.json`), and the cell is of a row [`NAMED`] gives the reason of:
+//! version's; those of an ancestor whose coin is lost are `a6f1547b`'s. Where
+//! this one must differ, its own answer is kept beside them (`*_named.json`), and
+//! the cell is of a row [`NAMED`] gives the reason of:
 //!
 //! - an abort ends the request whatever word it read, and the monitor's pass
 //!   that ages out old actions leaves one that waits to be sent (#975);
@@ -39,14 +40,16 @@
 //!   its root was checked is on record), and without its proof the status
 //!   sources are asked about it while no node's word of it is on record;
 //! - a received payment is taken on the word of a node, and on a broadcaster's
-//!   receipt of its bytes it is held, and answered so.
+//!   receipt of its bytes it is held, and answered so;
+//! - a received payment whose proof is taken back is counted or held on what
+//!   else is known of it.
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
 //!
 //! `UPDATE_ONE_USER=<folder>` writes the answers of the version under test
 //! there, and those that differ from the kept ones: a change meant to move one
-//! is read there first. The three whole sweeps (21,562 cells) are ignored tests
+//! is read there first. The three whole sweeps (22,962 cells) are ignored tests
 //! with a sample beside each, its size set by [`EVERY_DOOR`], [`EVERY_STATE`]
 //! and [`EVERY_PAST`]; `ONE_USER_PART=<i>/<n>` runs a part of a sweep.
 //!
@@ -1327,6 +1330,8 @@ const NAMED: &[(&str, &str)] = &[
         "a received payment presented again with its checked proof is proven by that call",
     ),
     (": received", NODE_WORD),
+    (": its proof's block gone", PROOF_GONE),
+    (": its proof refuted at the review", PROOF_GONE),
     (" proof found", NODE_WORD),
     ("Sign, knownTxids", WHOLE),
     ("SignAgain, knownTxids", WHOLE),
@@ -1335,6 +1340,8 @@ const NAMED: &[(&str, &str)] = &[
 ];
 
 const NODE_WORD: &str = "a received payment is taken on the word of a node";
+const PROOF_GONE: &str =
+    "a received payment whose proof is taken back reads what else is known of it";
 const WHOLE: &str = "a deferred action is posted whole, whatever its caller knows";
 const OWN_OPTION: &str = "signAction reads its own returnTXIDOnly";
 

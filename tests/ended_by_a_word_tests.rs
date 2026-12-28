@@ -10,6 +10,7 @@ mod standing;
 use std::sync::Arc;
 
 use bsv_rs::primitives::{to_base64, PrivateKey};
+use bsv_rs::wallet::WalletInterface;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::{
     MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter,
@@ -163,5 +164,94 @@ async fn a_store_that_had_no_broadcast_memory_opens_and_aborts() {
     }
     for source in &coins {
         assert_eq!(coin(&store, source).await, (true, None));
+    }
+}
+
+/// Two devices of one wallet. P spends the first coin and A is built on it
+/// with a second; C, made on the other device with the first coin, is mined,
+/// so neither P nor A ever is. A is refused, B takes the second coin, and B
+/// is given up. A `doubled` word on A keeps that coin A's, to be asked of
+/// before it opens; any other word leaves it free, whenever C's proof comes
+/// and whether P was refused with A or not.
+#[tokio::test]
+async fn an_ancestor_that_lost_its_coin_opens_no_coin_of_a_payment_ended_by_a_word() {
+    for proof_comes in ["before the refusal", "before B", "after B", "after B's end"] {
+        for doubled in [true, false] {
+            for refused_too in [true, false] {
+                let root = PrivateKey::random();
+                let who = root.public_key().to_hex();
+                let (d1, w1) = open(&root, "1").await;
+                let (d2, w2) = open(&root, "2").await;
+                let first = fund(&root, &w1, SUFFIXES[0]).await;
+                sync(&d1, &d2, &who).await;
+                seen(&d2, &first).await;
+                let send = |n: u64| w1.create_action(payment_of(n, false, true), APP);
+                let p = send(1000).await.unwrap().txid.unwrap().to_string();
+                seen(&d1, &p).await;
+                let second = fund(&root, &w1, SUFFIXES[1]).await;
+                let a = send(12000).await.unwrap().txid.unwrap().to_string();
+                let c = pay(&w2, 100).await;
+                mined(&d2, &c).await;
+                let bring = |now: &'static str| {
+                    let (d1, d2, who) = (d1.clone(), d2.clone(), who.clone());
+                    async move {
+                        if now == proof_comes {
+                            sync(&d2, &d1, &who).await;
+                            pass(&d1, 5).await;
+                        }
+                    }
+                };
+
+                bring("before the refusal").await;
+                let refuse = |txid: &str| {
+                    let (store, txid) = (d1.clone(), txid.to_string());
+                    async move {
+                        MonitorStorage::mark_transaction_rejected(&store, &txid, doubled).await
+                    }
+                };
+                refuse(&a).await.unwrap();
+                if refused_too {
+                    let _ = refuse(&p).await;
+                }
+                for _ in 0..2 {
+                    let due = "UPDATE locked_input_checks SET next_check_at = ?";
+                    sql(&d1, due, "2000-01-01T00:00:00+00:00").await;
+                    MonitorStorage::un_fail(&d1).await.unwrap();
+                }
+                bring("before B").await;
+                let b = to_base64(&unsigned(&w1, 100).await);
+                assert_eq!(coin(&d1, &second).await, (false, None), "B holds it");
+                bring("after B").await;
+                let lost_to = coin(&d1, &first).await.1;
+                abort(&w1, &b).await;
+                bring("after B's end").await;
+
+                let cell = format!("{proof_comes}, doubled {doubled}, refused too {refused_too}");
+                let ended_as = if doubled { "doubleSpend" } else { "invalid" };
+                assert_eq!(word(&d1, &a).await, "failed", "{cell}");
+                assert_eq!(request(&d1, &a).await.unwrap(), ended_as, "{cell}");
+                // P was seen: it ends on a word only beside C's proof.
+                let ends = refused_too && proof_comes == "before the refusal";
+                let of_p = if ends {
+                    ("failed", ended_as)
+                } else {
+                    ("unproven", "unmined")
+                };
+                let read = (word(&d1, &p).await, request(&d1, &p).await.unwrap());
+                assert_eq!((read.0.as_str(), read.1.as_str()), of_p, "{cell}");
+                assert_eq!(word(&d1, &c).await, "completed", "{cell}");
+                let winner = if proof_comes == "after B's end" {
+                    &p
+                } else {
+                    &c
+                };
+                assert_eq!(lost_to.as_ref(), Some(winner), "{cell}");
+
+                let held_by = doubled.then_some(a);
+                assert_eq!(coin(&d1, &second).await, (!doubled, held_by), "{cell}");
+                assert_eq!(offered(&d1, &w1, &second).await, !doubled, "{cell}");
+                assert_eq!(listed(&w1).await.contains(&second), !doubled, "{cell}");
+            }
+        }
     }
 }
