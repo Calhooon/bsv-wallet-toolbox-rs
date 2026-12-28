@@ -304,7 +304,11 @@ async fn an_unproven_output_is_kept_only_when_its_spend_verifies() {
 /// Alice's token in a transaction spending outputs 0 to `inputs - 1` of
 /// `parent` (each `OP_EQUAL`) with `1 1`, unproven, beside its proven parent.
 async fn spending(parent: &bsv_rs::transaction::Transaction, inputs: u32) -> OutputListItem {
-    spending_at(parent, inputs, HEIGHT).await
+    let mut child = transaction(alices_token(&alice(2).await));
+    *child.inputs_mut() = (0..inputs).map(|vout| equal_input(parent, vout)).collect();
+    let mut beef = Beef::from_binary(&proven(parent, HEIGHT)).unwrap();
+    beef.merge_raw_tx(child.to_binary(), None).unwrap();
+    at(beef.to_binary().unwrap(), 0)
 }
 
 /// `1 1` spending output `vout` of `parent`.
@@ -312,34 +316,6 @@ fn equal_input(parent: &bsv_rs::transaction::Transaction, vout: u32) -> Transact
     let mut input = TransactionInput::new(crate::tid(&parent.id()), vout);
     input.set_unlocking_script(bsv_rs::script::UnlockingScript::from_hex("5151").unwrap());
     input
-}
-
-/// [`spending`] with `parent` proven at `height`.
-async fn spending_at(
-    parent: &bsv_rs::transaction::Transaction,
-    inputs: u32,
-    height: u32,
-) -> OutputListItem {
-    let mut child = transaction(alices_token(&alice(2).await));
-    *child.inputs_mut() = (0..inputs).map(|vout| equal_input(parent, vout)).collect();
-    let mut beef = Beef::from_binary(&proven(parent, height)).unwrap();
-    beef.merge_raw_tx(child.to_binary(), None).unwrap();
-    at(beef.to_binary().unwrap(), 0)
-}
-
-/// #1076: a coin proven below Genesis is held back at this door by its height
-/// alone: bsv-rs 0.12 answers that its spend is valid, and the output is
-/// dropped as it was when bsv-rs judged none. At the Genesis height it is kept.
-#[tokio::test]
-async fn an_output_resting_on_a_pre_genesis_coin_is_dropped() {
-    let genesis = ChainParams::mainnet().genesis_height;
-    let parent = transaction(LockingScript::from_hex("87").unwrap());
-    let mut answer = Vec::new();
-    for height in [genesis - 1, genesis] {
-        let output = spending_at(&parent, 1, height).await;
-        answer.push(kept(vec![output], &tracker()).await.len());
-    }
-    assert_eq!(answer, vec![0, 1]);
 }
 
 /// #1076: an unproven transaction in the confiscation form (its first output's
@@ -362,34 +338,6 @@ async fn an_unproven_confiscation_form_is_no_evidence() {
         answer.push(kept(vec![output], &tracker()).await.len());
     }
     assert_eq!(answer, vec![0, 1]);
-}
-
-/// #1076: the pre-Genesis coin is heard in its place among the inputs, as it
-/// was when bsv-rs answered it: behind an input past the work budget the
-/// answer is refused by the budget; ahead of it the output is dropped.
-#[tokio::test]
-async fn a_pre_genesis_coin_is_heard_in_its_inputs_order() {
-    let early = transaction(LockingScript::from_hex("87").unwrap());
-    let mut late = early.clone();
-    late.set_lock_time(1);
-    let genesis = ChainParams::mainnet().genesis_height;
-    for (early_ahead, refused) in [(true, false), (false, true)] {
-        let mut child = transaction(alices_token(&alice(2).await));
-        let mut parents = [&early, &late];
-        if !early_ahead {
-            parents.reverse();
-        }
-        *child.inputs_mut() = parents.map(|parent| equal_input(parent, 0)).to_vec();
-        let mut beef = Beef::from_binary(&proven(&early, genesis - 1)).unwrap();
-        beef.merge_beef(&Beef::from_binary(&proven(&late, HEIGHT)).unwrap())
-            .unwrap();
-        beef.merge_raw_tx(child.to_binary(), None).unwrap();
-        let answer = answer_under(at(beef.to_binary().unwrap(), 0), 0).await;
-        match answer {
-            Ok(kept) => assert!(!refused && kept == 0, "early ahead: {early_ahead}"),
-            Err(error) => assert!(refused && error.to_string().contains(EVIDENCE_LIMIT)),
-        }
-    }
 }
 
 /// The door's answer on `output` with the doors' policy's per-transaction
@@ -541,3 +489,6 @@ async fn an_outputs_txid_is_read_as_the_reference_reads_it() {
         assert_eq!(answer.len(), usize::from(keeps), "txid {txid:?}");
     }
 }
+
+#[path = "lookup_pre_genesis_tests.rs"]
+mod pre_genesis; // no output that rests on a coin made before Genesis (#1076)
