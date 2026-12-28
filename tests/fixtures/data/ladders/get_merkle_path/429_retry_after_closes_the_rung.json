@@ -186,7 +186,7 @@
       },
       "Chaintracks": {
         "GET /findHeaderHexForBlockHash?hash=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc": 2,
-        "GET /findHeaderHexForHeight?height=900000": 1
+        "GET /findHeaderHexForHeight?height=900000": 2
       },
       "WhatsOnChain": {
         "GET /tx/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/proof/tsc": 1

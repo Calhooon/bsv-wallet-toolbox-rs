@@ -154,6 +154,23 @@ pub trait WalletServices: Send + Sync {
     /// * `use_next` - If true, skip to next service before starting service requests cycle
     async fn get_merkle_path(&self, txid: &str, use_next: bool) -> Result<GetMerklePathResult>;
 
+    /// [`get_merkle_path`](Self::get_merkle_path) for a caller that checks
+    /// the path it is served against `tracker`: the served path's root is
+    /// asked of that tracker, so one that has the answer is not a second
+    /// question to the header service.
+    ///
+    /// The default ignores `tracker` and is `get_merkle_path`: the caller
+    /// checks the path itself whatever this answers.
+    async fn get_merkle_path_checked_by(
+        &self,
+        txid: &str,
+        use_next: bool,
+        tracker: &dyn bsv_rs::transaction::ChainTracker,
+    ) -> Result<GetMerklePathResult> {
+        let _ = tracker;
+        self.get_merkle_path(txid, use_next).await
+    }
+
     /// Post BEEF transaction to miners.
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>>;
 

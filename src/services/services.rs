@@ -2548,7 +2548,7 @@ impl WalletServices for Services {
     /// bytes): the storage's proof-row funnel and stored-proof read check,
     /// and here `bind_spender` and `get_beef` (`served_path_proves`).
     async fn get_merkle_path(&self, txid: &str, use_next: bool) -> Result<GetMerklePathResult> {
-        if self.chaintracks.is_none() {
+        let Some(own) = &self.chaintracks else {
             let error = "no header service configured (chaintracks_url): a merkle proof cannot be checked, so none is fetched or returned";
             return Ok(GetMerklePathResult {
                 name: Some("Services".to_string()),
@@ -2561,6 +2561,20 @@ impl WalletServices for Services {
                     Some(error),
                 )],
             });
+        };
+        self.get_merkle_path_checked_by(txid, use_next, own.as_ref())
+            .await
+    }
+
+    async fn get_merkle_path_checked_by(
+        &self,
+        txid: &str,
+        use_next: bool,
+        tracker: &dyn ChainTracker,
+    ) -> Result<GetMerklePathResult> {
+        if self.chaintracks.is_none() {
+            // The fault above: nothing is fetched.
+            return self.get_merkle_path(txid, use_next).await;
         }
 
         // Get owned copies of services to avoid holding lock across await
@@ -2693,116 +2707,110 @@ impl WalletServices for Services {
                         // tracker's definite false is a REFUTATION (retained and
                         // retried by the re-prove), everything else a FAULT.
                         if let Some(ref mp_hex) = result.merkle_path {
-                            if let Some(ref ct) = self.chaintracks {
-                                if let Some(ref header) = result.header {
-                                    let failure: Option<(&str, String)> = match hex::decode(mp_hex)
-                                    {
-                                        Ok(mp_bytes) => {
-                                            match bsv_rs::transaction::MerklePath::from_binary(
-                                                &mp_bytes,
-                                            ) {
-                                                Ok(bump) => match bsv_rs::Txid::from_hex(txid)
-                                                    .and_then(|t| bump.compute_root(Some(t)))
-                                                {
-                                                    Ok(computed_root) => {
-                                                        match ct
-                                                            .is_valid_root_for_height(
-                                                                &computed_root.to_string(),
-                                                                header.height,
-                                                            )
-                                                            .await
-                                                        {
-                                                            Ok(true) => None,
-                                                            Ok(false) => {
-                                                                tracing::warn!(
-                                                                    txid = %txid,
-                                                                    provider = %provider_name,
-                                                                    height = header.height,
-                                                                    computed_root = %computed_root,
-                                                                    "Service-layer merkle root validation failed: \
-                                                                     computed root does not match ChainTracker. \
-                                                                     Trying next provider."
-                                                                );
-                                                                Some((
-                                                                    NOTE_REFUTED,
-                                                                    format!(
-                                                                        "root {} refuted at height {}",
-                                                                        computed_root, header.height
-                                                                    ),
-                                                                ))
-                                                            }
-                                                            Err(e) => {
-                                                                tracing::warn!(
-                                                                    txid = %txid,
-                                                                    provider = %provider_name,
-                                                                    error = %e,
-                                                                    "ChainTracker error during service-layer \
-                                                                     merkle root validation. Trying next provider."
-                                                                );
-                                                                Some((
-                                                                    "getMerklePathTrackerError",
-                                                                    e.to_string(),
-                                                                ))
-                                                            }
+                            if let Some(ref header) = result.header {
+                                let failure: Option<(&str, String)> = match hex::decode(mp_hex) {
+                                    Ok(mp_bytes) => {
+                                        match bsv_rs::transaction::MerklePath::from_binary(
+                                            &mp_bytes,
+                                        ) {
+                                            Ok(bump) => match bsv_rs::Txid::from_hex(txid)
+                                                .and_then(|t| bump.compute_root(Some(t)))
+                                            {
+                                                Ok(computed_root) => {
+                                                    match tracker
+                                                        .is_valid_root_for_height(
+                                                            &computed_root.to_string(),
+                                                            header.height,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(true) => None,
+                                                        Ok(false) => {
+                                                            tracing::warn!(
+                                                                txid = %txid,
+                                                                provider = %provider_name,
+                                                                height = header.height,
+                                                                computed_root = %computed_root,
+                                                                "Service-layer merkle root validation failed: \
+                                                                 computed root does not match ChainTracker. \
+                                                                 Trying next provider."
+                                                            );
+                                                            Some((
+                                                                NOTE_REFUTED,
+                                                                format!(
+                                                                    "root {} refuted at height {}",
+                                                                    computed_root, header.height
+                                                                ),
+                                                            ))
+                                                        }
+                                                        Err(e) => {
+                                                            tracing::warn!(
+                                                                txid = %txid,
+                                                                provider = %provider_name,
+                                                                error = %e,
+                                                                "ChainTracker error during service-layer \
+                                                                 merkle root validation. Trying next provider."
+                                                            );
+                                                            Some((
+                                                                "getMerklePathTrackerError",
+                                                                e.to_string(),
+                                                            ))
                                                         }
                                                     }
-                                                    Err(e) => {
-                                                        tracing::warn!(
-                                                            txid = %txid,
-                                                            provider = %provider_name,
-                                                            error = %e,
-                                                            "Failed to compute merkle root from BUMP. \
-                                                             Trying next provider."
-                                                        );
-                                                        Some((
-                                                            "getMerklePathBadProof",
-                                                            e.to_string(),
-                                                        ))
-                                                    }
-                                                },
+                                                }
                                                 Err(e) => {
                                                     tracing::warn!(
                                                         txid = %txid,
                                                         provider = %provider_name,
                                                         error = %e,
-                                                        "Failed to parse BUMP binary for validation. \
+                                                        "Failed to compute merkle root from BUMP. \
                                                          Trying next provider."
                                                     );
                                                     Some(("getMerklePathBadProof", e.to_string()))
                                                 }
+                                            },
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    txid = %txid,
+                                                    provider = %provider_name,
+                                                    error = %e,
+                                                    "Failed to parse BUMP binary for validation. \
+                                                     Trying next provider."
+                                                );
+                                                Some(("getMerklePathBadProof", e.to_string()))
                                             }
                                         }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                txid = %txid,
-                                                provider = %provider_name,
-                                                error = %e,
-                                                "Failed to decode merkle path hex for validation. \
-                                                 Trying next provider."
-                                            );
-                                            Some(("getMerklePathBadProof", e.to_string()))
-                                        }
-                                    };
-
-                                    if let Some((what, error)) = failure {
-                                        let mut fail_call = ServiceCall::new();
-                                        fail_call.mark_failure(Some(format!(
-                                            "invalid merkle root for txid {} at height {}",
-                                            txid, header.height
-                                        )));
-                                        lock_write(&self.get_merkle_path_services)?
-                                            .add_call_failure(&provider_name, fail_call);
-                                        last_error = Some(format!(
-                                            "Provider {} returned invalid merkle proof for txid {}",
-                                            provider_name, txid
-                                        ));
-                                        notes.push(merkle_path_note(
-                                            &provider_name,
-                                            what,
-                                            Some(&error),
-                                        ));
-                                        continue;
                                     }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            txid = %txid,
+                                            provider = %provider_name,
+                                            error = %e,
+                                            "Failed to decode merkle path hex for validation. \
+                                             Trying next provider."
+                                        );
+                                        Some(("getMerklePathBadProof", e.to_string()))
+                                    }
+                                };
+
+                                if let Some((what, error)) = failure {
+                                    let mut fail_call = ServiceCall::new();
+                                    fail_call.mark_failure(Some(format!(
+                                        "invalid merkle root for txid {} at height {}",
+                                        txid, header.height
+                                    )));
+                                    lock_write(&self.get_merkle_path_services)?
+                                        .add_call_failure(&provider_name, fail_call);
+                                    last_error = Some(format!(
+                                        "Provider {} returned invalid merkle proof for txid {}",
+                                        provider_name, txid
+                                    ));
+                                    notes.push(merkle_path_note(
+                                        &provider_name,
+                                        what,
+                                        Some(&error),
+                                    ));
+                                    continue;
                                 }
                             }
                         }

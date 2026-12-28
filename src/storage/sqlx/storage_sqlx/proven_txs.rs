@@ -1,3 +1,4 @@
+use super::pass_roots::PassRoots;
 use super::same_proof_anchor;
 use super::WriteOne;
 use super::{
@@ -5,6 +6,7 @@ use super::{
     Result, StorageSqlx, TxSynchronizedStatus,
 };
 use crate::storage::sqlx::recovery_records;
+use bsv_rs::transaction::ChainTracker;
 
 /// The level-0 leaf offset of `txid` inside `bump` (the `proven_txs.idx`
 /// column); 0 when the leaf cannot be found (a proof whose root computed
@@ -429,6 +431,29 @@ impl StorageSqlx {
         block_hash: &str,
         header_merkle_root: Option<&str>,
     ) -> Result<ProofIngestOutcome> {
+        self.ingest_checked_by(
+            txid,
+            merkle_path_bytes,
+            block_height,
+            block_hash,
+            header_merkle_root,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::ingest_merkle_proof`], the root asked of `pass` where one
+    /// call of the proof pass brings the roots confirmed during it, else of
+    /// the storage's own tracker.
+    pub(super) async fn ingest_checked_by(
+        &self,
+        txid: &str,
+        merkle_path_bytes: &[u8],
+        block_height: u32,
+        block_hash: &str,
+        header_merkle_root: Option<&str>,
+        pass: Option<&PassRoots>,
+    ) -> Result<ProofIngestOutcome> {
         let bump = match MerklePath::from_binary(merkle_path_bytes) {
             Ok(b) => b,
             Err(e) => {
@@ -489,7 +514,14 @@ impl StorageSqlx {
         // reach a store without one, its `getChainTracker` throws when none
         // is configured (ts-stack@fb1b2da
         // packages/wallet/wallet-toolbox/src/services/Services.ts:267-275).
-        let Some(tracker) = self.get_chain_tracker().await else {
+        // A deferred proof leaves a record and no proof row, which the pass's
+        // last question does not reach: its root is asked for afresh.
+        let own = self.get_chain_tracker().await;
+        let Some(tracker) = pass
+            .filter(|_| !early)
+            .map(|roots| roots as &dyn ChainTracker)
+            .or(own.as_deref().map(|own| own as &dyn ChainTracker))
+        else {
             if early {
                 return Ok(deferred);
             }
@@ -619,7 +651,16 @@ impl StorageSqlx {
             )));
         };
         super::super::proof_completion::complete_on_proof(&mut tx, &proof, now).await?;
+        let checked_root = computed_root.to_string();
+        if let Some(roots) = pass {
+            for owed in roots.owed_with(txid, &checked_root, block_height) {
+                super::monitor_state::owe_proof_check_on(&mut tx, &owed).await?;
+            }
+        }
         commit(tx).await?;
+        if let Some(roots) = pass {
+            roots.wrote(txid, &checked_root, block_height);
+        }
 
         Ok(ProofIngestOutcome::Ingested(TxSynchronizedStatus {
             txid: txid.to_string(),
