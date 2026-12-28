@@ -32,16 +32,27 @@ macro_rules! is_amount {
     };
 }
 
+macro_rules! is_index {
+    () => {
+        "(typeof(o.vout) = 'integer' AND o.vout BETWEEN 0 AND 2147483647)"
+    };
+}
+
+/// [`index`] in SQL, of a row `o`: where it holds none, no other output is
+/// asked about in its place.
+pub(super) const IS_INDEX: &str = is_index!();
+
 /// [`held`] in SQL, of a row `o`.
 pub(super) const IS_AMOUNT: &str = is_amount!();
 
 /// Whether an output's row `o` is a coin, in SQL: it holds an amount, and an
 /// index as [`index`] reads it.
-pub(super) const IS_COIN: &str = concat!(
-    "(",
-    is_amount!(),
-    " AND typeof(o.vout) = 'integer' AND o.vout BETWEEN 0 AND 2147483647)"
-);
+pub(super) const IS_COIN: &str = concat!("(", is_amount!(), " AND ", is_index!(), ")");
+
+/// Whether a commission's row `o` is one, in SQL: it holds an amount, and
+/// whether it is redeemed.
+pub(super) const IS_OWED: &str =
+    concat!("(", is_amount!(), " AND typeof(o.is_redeemed) = 'integer')");
 
 /// Whether a proof's row `p` holds a block's height and a place in the block,
 /// in SQL.

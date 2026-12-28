@@ -99,7 +99,7 @@ impl StorageSqlx {
         }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
-        rows.iter().map(stored_rows::request).collect()
+        stored_rows::readable(&rows, stored_rows::request)
     }
     /// Bring every proof-less spendable transaction back into the
     /// `CheckForProofs` eligible set (the bsv-wallet-cli receive-proof

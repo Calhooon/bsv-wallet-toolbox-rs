@@ -63,6 +63,7 @@
 //!
 //! A caller that would free a coin frees none while a counted row is held.
 
+use super::amounts::IS_INDEX;
 use super::storage_sqlx::WriteOne;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -306,13 +307,13 @@ async fn close_spent_on(
     if outputs.is_empty() {
         return Ok(closed);
     }
-    let open: Vec<(i64, i64, String, u32)> = sqlx::query_as(
+    let open: Vec<(i64, i64, String, u32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.output_id, o.user_id, \
                 lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
          FROM json_each(?) asked CROSS JOIN outputs o ON o.output_id = asked.value \
          CROSS JOIN transactions t ON t.transaction_id = o.transaction_id \
-         WHERE o.spendable = 1 AND source IS NOT NULL",
-    )
+         WHERE o.spendable = 1 AND source IS NOT NULL AND {IS_INDEX}",
+    )))
     .bind(serde_json::to_string(outputs)?)
     .fetch_all(&mut *conn)
     .await?;

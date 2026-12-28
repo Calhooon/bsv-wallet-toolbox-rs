@@ -4,7 +4,7 @@ use super::{
     Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus, WalletServices,
     WalletStorageReader,
 };
-use crate::storage::sqlx::stored_rows;
+use crate::storage::sqlx::stored_rows::{self, attempts_of, get, readable};
 
 /// The key of a request's history that holds the competitors queued for a
 /// proof ask (bsv-stack-lean #66).
@@ -245,7 +245,7 @@ impl StorageSqlx {
     /// however many users hold a row of its txid (the retire ends every
     /// row of it).
     pub(super) async fn ask_queued_competitor_proofs(&self) -> Result<Vec<TxSynchronizedStatus>> {
-        let rows: Vec<QueuedCompetitorRow> = sqlx::query_as(
+        let rows = sqlx::query(
             "SELECT r.proven_tx_req_id, r.txid, r.attempts, r.history \
              FROM proven_tx_reqs r \
              WHERE r.status IN ('unsent', 'sending', 'unmined', 'unknown', 'callback', 'unconfirmed') \
@@ -263,6 +263,11 @@ impl StorageSqlx {
         if gate == 0 {
             return Ok(Vec::new());
         }
+        let rows: Vec<QueuedCompetitorRow> = readable(&rows, |row| {
+            let id = get(row, "proven_tx_req_id")?;
+            let attempts = attempts_of(row)?.into();
+            Ok((id, get(row, "txid")?, attempts, get(row, "history")?))
+        })?;
         let mut results = Vec::new();
         for (proven_tx_req_id, txid, attempts, history) in rows {
             // Our bytes (the request's or a row's) bound to the txid by

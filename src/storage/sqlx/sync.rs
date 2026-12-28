@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
-use super::amounts::{self, IS_AMOUNT, IS_PROOF};
+use super::amounts::{self, IS_INDEX, IS_PROOF};
 use super::kept_script::{KeptScript, KeptScripts};
 use super::left_out;
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
@@ -1010,12 +1010,12 @@ async fn record_moved(
     coins: &[i64],
 ) -> Result<Moved> {
     super::stored_spenders::close_if_spent_here(conn, coins, None).await?;
-    let outpoints: Vec<(String, u32)> = sqlx::query_as(
+    let outpoints: Vec<(String, u32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
          FROM json_each(?) brought CROSS JOIN outputs o ON o.output_id = brought.value \
          CROSS JOIN transactions t ON t.transaction_id = o.transaction_id \
-         WHERE source IS NOT NULL",
-    )
+         WHERE source IS NOT NULL AND {IS_INDEX}",
+    )))
     .bind(serde_json::to_string(coins)?)
     .fetch_all(&mut *conn)
     .await?;
@@ -1193,8 +1193,9 @@ async fn fetch_proven_tx_reqs_for_sync(
 ) -> Result<Vec<TableProvenTxReq>> {
     let mut sql = String::from(
         r#"
-        SELECT proven_tx_req_id, proven_tx_id, txid, status, attempts, history, notified,
-               notify, batch, raw_tx, input_beef, created_at, updated_at
+        SELECT proven_tx_req_id, IIF(typeof(proven_tx_id) = 'integer', proven_tx_id, NULL)
+               AS proven_tx_id, txid, status, attempts, history,
+               IIF(typeof(notified) = 'integer', notified, 0) AS notified, notify, batch, raw_tx, input_beef, created_at, updated_at
         FROM proven_tx_reqs
         WHERE txid IN (SELECT txid FROM transactions WHERE user_id = ?)
         "#,
@@ -1362,7 +1363,7 @@ async fn fetch_transactions_for_sync(
                 lock_time: lock_time.unwrap_or(0),
                 raw_tx: row.try_get("raw_tx")?,
                 input_beef: row.try_get("input_beef")?,
-                is_outgoing: row.try_get("is_outgoing")?,
+                is_outgoing: stored_rows::flag(row, "is_outgoing")?,
                 // The link is this store's own row id; it travels as the
                 // proof's txid, by which any store finds its own row.
                 proof_txid: row.try_get("proof_txid")?,
@@ -1381,16 +1382,19 @@ async fn fetch_outputs_for_sync(
     offset: u32,
     limit: u32,
 ) -> Result<Vec<TableOutput>> {
-    let mut sql = String::from(
+    let mut sql = format!(
         r#"
-        SELECT output_id, user_id, transaction_id, basket_id, txid, vout, satoshis,
-               locking_script, script_length, script_offset, type, provided_by, purpose, spendable, change,
+        SELECT output_id, user_id, transaction_id,
+               IIF(typeof(basket_id) = 'integer', basket_id, NULL) AS basket_id, txid, vout,
+               satoshis, locking_script, script_length, script_offset, type, provided_by, purpose, spendable, change,
                derivation_prefix, derivation_suffix, sender_identity_key, custom_instructions,
-               output_description, spent_by, sequence_number, spending_description,
-               created_at, updated_at
+               output_description,
+               IIF(typeof(spent_by) = 'integer', spent_by, NULL) AS spent_by, IIF({sequence}, sequence_number, NULL)
+               AS sequence_number, spending_description, created_at, updated_at
         FROM outputs o
         WHERE user_id = ?
         "#,
+        sequence = left_out::HAS_SEQUENCE,
     );
     // Left out in the read, so a peer's offset counts the rows it was sent.
     sql.push_str(" AND ");
@@ -1642,7 +1646,7 @@ async fn fetch_commissions_for_sync(
         "#,
     );
     sql.push_str(" AND ");
-    sql.push_str(IS_AMOUNT);
+    sql.push_str(amounts::IS_OWED);
 
     if since.is_some() {
         sql.push_str(" AND updated_at > ?");

@@ -37,6 +37,7 @@ use super::held_receipts::{checked_proof_condition, write_by_definition_on, CHEC
 use super::spends::Outpoint;
 use super::storage_sqlx::competitors::CheckedCompetitorProof;
 use super::storage_sqlx::{commit, RetireBasis, RetireOutcome};
+use super::stored_rows::{attempts_of, get, readable};
 use super::StorageSqlx;
 use crate::storage::entities::ProvenTxReqStatus;
 use crate::storage::traits::{MonitorStorage, TxSynchronizedStatus, WalletStorageReader};
@@ -284,7 +285,7 @@ impl StorageSqlx {
     pub(super) async fn end_beaten_received(&self) -> Result<Vec<TxSynchronizedStatus>> {
         self.hold_beaten_received().await?;
         let gate = self.max_acceptable_proof_height().await?;
-        let beaten: Vec<Beaten> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let beaten = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT DISTINCT r.proven_tx_req_id, r.attempts, t.txid, b.other_txid \
              FROM transactions t \
                CROSS JOIN action_relations b ON b.transaction_id = t.transaction_id \
@@ -301,6 +302,11 @@ impl StorageSqlx {
             return Ok(Vec::new());
         }
         let services = self.get_services()?;
+        let beaten: Vec<Beaten> = readable(&beaten, |row| {
+            let id = get(row, "proven_tx_req_id")?;
+            let attempts = attempts_of(row)?.into();
+            Ok((id, attempts, get(row, "txid")?, get(row, "other_txid")?))
+        })?;
         let mut ended: Vec<TxSynchronizedStatus> = Vec::new();
         let mut judged: HashSet<String> = HashSet::new();
         for (request, attempts, txid, competitor) in beaten {

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::storage::sqlx::amounts::{NotAmounts, IS_COIN};
 use crate::storage::sqlx::kept_script::KeptScripts;
-use crate::storage::sqlx::stored_rows::{counted, read_row};
+use crate::storage::sqlx::stored_rows::{counted, flag, read_row, readable, script_figure};
 use crate::storage::sqlx::sync::entity_names;
 
 impl StorageSqlx {
@@ -89,8 +89,7 @@ impl StorageSqlx {
 
         let mut scripts = KeptScripts::default();
         let mut outputs = Vec::new();
-        for row in rows {
-            let mut output = whole_output(&row)?;
+        for mut output in readable(&rows, whole_output)? {
             if args.no_script.unwrap_or(false) {
                 output.locking_script = None;
             } else {
@@ -209,8 +208,8 @@ pub(crate) fn output_from_row(
         vout: row.try_get("vout")?,
         satoshis: row.try_get("satoshis")?,
         locking_script: row.try_get("locking_script")?,
-        script_length: row.try_get("script_length")?,
-        script_offset: row.try_get("script_offset")?,
+        script_length: script_figure(row, "script_length")?,
+        script_offset: script_figure(row, "script_offset")?,
         output_type: row.try_get("type")?,
         provided_by: row.try_get("provided_by")?,
         purpose: row.try_get("purpose")?,
@@ -218,8 +217,8 @@ pub(crate) fn output_from_row(
         spent_by: row.try_get("spent_by")?,
         sequence_number: sequence_number_from_row(row)?,
         spending_description: row.try_get("spending_description")?,
-        spendable: row.try_get("spendable")?,
-        change: row.try_get("change")?,
+        spendable: flag(row, "spendable")?,
+        change: flag(row, "change")?,
         derivation_prefix: row.try_get("derivation_prefix")?,
         derivation_suffix: row.try_get("derivation_suffix")?,
         sender_identity_key: row.try_get("sender_identity_key")?,

@@ -1101,7 +1101,7 @@ pub(super) async fn note_post_on(
     fault: Option<&str>,
 ) -> Result<()> {
     let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
-        "SELECT proven_tx_req_id, history, status, attempts FROM proven_tx_reqs \
+        "SELECT proven_tx_req_id, history, status, CAST(attempts AS INTEGER) FROM proven_tx_reqs \
          WHERE txid IN (?1, upper(?1))",
     )
     .bind(txid)

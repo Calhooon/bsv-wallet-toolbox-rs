@@ -52,8 +52,9 @@
 //! meets no bound looked at every candidate and leaves the cursor.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
-use bsv_rs::transaction::MerklePath;
+use bsv_rs::transaction::{ChainTracker, MerklePath};
 
 use super::super::super::abort_recovery::note_request_on;
 use super::super::super::monitor_state::{read_review_cursor_on, write_review_cursor_on};
@@ -62,7 +63,7 @@ use super::super::super::proof_root_checks::{
     check_unchecked_stored_proof_on, record_root_checked_on, ReadCheck,
 };
 use super::super::{commit, demote_linked_proof_on, demote_stale_proof_on, Result, StorageSqlx};
-use crate::storage::sqlx::stored_rows::get;
+use crate::storage::sqlx::stored_rows::{get, Unreadable};
 
 /// At most this many header reads a pass.
 const HEADERS_PER_PASS: usize = 100;
@@ -134,8 +135,8 @@ pub(in crate::storage::sqlx::storage_sqlx) struct ProofPass {
     pub(in crate::storage::sqlx::storage_sqlx) invalid_stood: usize,
 }
 
-/// The candidate `proven_tx_id` as it reads now, on `conn`; `None`, and named,
-/// where its height is no block's.
+/// The candidate `proven_tx_id` as it reads now, on `conn`; where a column of
+/// it cannot be read, an error that names the row.
 async fn read_candidate(
     conn: &mut sqlx::SqliteConnection,
     proven_tx_id: i64,
@@ -149,21 +150,19 @@ async fn read_candidate(
     let Some(row) = read else {
         return Ok(None);
     };
-    let height = match get(&row, "height") {
-        Ok(height) => height,
-        Err(e) => {
-            tracing::warn!(proven_tx_id, error = %e, "review_status: a proof row is left out");
-            return Ok(None);
-        }
-    };
+    let height = get(&row, "height")?;
     let txid: String = get(&row, "txid")?;
     let kind: String = get(&row, "kind")?;
-    let rows: Vec<(i64, String)> = sqlx::query_as(
+    let rows = sqlx::query(
         "SELECT transaction_id, status FROM transactions WHERE txid = ? ORDER BY transaction_id",
     )
     .bind(&txid)
     .fetch_all(&mut *conn)
     .await?;
+    let rows: Vec<(i64, String)> = rows
+        .iter()
+        .map(|row| Ok((get(row, "transaction_id")?, get(row, "status")?)))
+        .collect::<Result<_>>()?;
     Ok(Some(Candidate {
         kind: match kind.as_str() {
             "invalid" => Kind::Invalid,
@@ -237,9 +236,11 @@ impl StorageSqlx {
         &self,
         tracker: Option<&dyn bsv_rs::transaction::ChainTracker>,
         proven_tx_id: i64,
+        left: &mut Unreadable,
     ) -> Result<Option<Asked>> {
         let mut conn = self.pool().acquire().await?;
-        let Some(read) = read_candidate(&mut conn, proven_tx_id).await? else {
+        let read = left.or_left(read_candidate(&mut conn, proven_tx_id).await)?;
+        let Some(read) = read.flatten() else {
             return Ok(None);
         };
         let Ok(path) = MerklePath::from_binary(&read.path) else {
@@ -315,12 +316,29 @@ impl StorageSqlx {
             "SELECT proven_tx_id FROM ({CANDIDATES}) \
              WHERE proven_tx_id > ? AND proven_tx_id <= ? ORDER BY proven_tx_id LIMIT {PAGE}"
         );
+        let mut left = Unreadable::default();
+        let done = self.judge_held_proofs(&page_sql, tracker, cursor, &mut left, log);
+        let done = done.await;
+        left.warn();
+        done
+    }
+
+    /// The candidates of the pass, from `cursor` on; a row that cannot be read
+    /// is one of `left`.
+    async fn judge_held_proofs(
+        &self,
+        page_sql: &str,
+        tracker: Option<Arc<dyn ChainTracker>>,
+        cursor: i64,
+        left: &mut Unreadable,
+        log: &mut String,
+    ) -> Result<ProofPass> {
         let mut done = ProofPass::default();
         let (mut headers, mut looked) = (0, 0);
         // From the cursor to the end, then from the start to the cursor.
         for (mut after, end) in [(cursor, i64::MAX), (i64::MIN, cursor)] {
             loop {
-                let page: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(page_sql.as_str()))
+                let page: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(page_sql))
                     .bind(after)
                     .bind(end)
                     .fetch_all(self.pool())
@@ -335,8 +353,8 @@ impl StorageSqlx {
                     }
                     after = proven_tx_id;
                     looked = looked.saturating_add(1);
-                    let Some(asked) = self.read_and_ask(tracker.as_deref(), proven_tx_id).await?
-                    else {
+                    let asked = self.read_and_ask(tracker.as_deref(), proven_tx_id, left);
+                    let Some(asked) = asked.await? else {
                         continue;
                     };
                     let (read, verdict, root) = &asked;

@@ -60,7 +60,7 @@
 use sqlx::SqliteConnection;
 
 use super::storage_sqlx::StorageSqlx;
-use crate::storage::sqlx::stored_rows::{counted, get};
+use crate::storage::sqlx::stored_rows::{counted, flag, get};
 use crate::Result;
 
 /// The request's history key of the abort's mark.
@@ -740,7 +740,7 @@ async fn remark_outpoint(
     .fetch_all(&mut *conn)
     .await?;
     for row in rows {
-        let spendable: bool = get(&row, "spendable")?;
+        let spendable = flag(&row, "spendable")?;
         let spent_by: Option<i64> = get(&row, "spent_by")?;
         // The owner's own row for the spending txid (none for a user
         // without one: `spent_by` names the owner's own scope).

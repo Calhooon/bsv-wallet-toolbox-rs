@@ -40,7 +40,7 @@ async fn invalid_word_candidates_on(
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<Vec<(i64, String, bool)>> {
     let candidates: Vec<(i64, String, bool)> = sqlx::query_as(concat!(
-        "SELECT transaction_id, txid, is_outgoing FROM transactions WHERE ",
+        "SELECT transaction_id, txid, is_outgoing = 1 FROM transactions WHERE ",
         may_be_taken!(),
         " AND txid IN ( \
                 SELECT ptr.txid FROM proven_tx_reqs ptr \

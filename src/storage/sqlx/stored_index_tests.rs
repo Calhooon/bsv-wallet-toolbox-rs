@@ -17,7 +17,7 @@ use warnings::Warnings;
 /// What a column of an index or a height may hold that is none.
 const NONE: [&str; 5] = ["-1", "-9223372036854775808", "4294967296", "0.5", "'x'"];
 
-async fn write(s: &StorageSqlx, sql: &str) {
+pub(super) async fn write(s: &StorageSqlx, sql: &str) {
     sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
         .execute(s.writer())
         .await
@@ -25,7 +25,7 @@ async fn write(s: &StorageSqlx, sql: &str) {
 }
 
 /// Which of the two coins are free.
-async fn free(s: &StorageSqlx) -> Vec<i64> {
+pub(super) async fn free(s: &StorageSqlx) -> Vec<i64> {
     sqlx::query_scalar(
         "SELECT output_id FROM outputs WHERE spendable = 1 AND spent_by IS NULL ORDER BY 1",
     )
@@ -36,7 +36,7 @@ async fn free(s: &StorageSqlx) -> Vec<i64> {
 
 /// Two closed coins of one transaction, output 1 at the index `held` and output
 /// 2 at index 7, spent by transaction 2 where `spent`, which reads `failed`.
-async fn two_coins(held: &str, spent: bool) -> StorageSqlx {
+pub(super) async fn two_coins(held: &str, spent: bool) -> StorageSqlx {
     let s = storage().await;
     let (user, _) = s.find_or_insert_user(&"02".repeat(33)).await.unwrap();
     let user = user.user_id;
@@ -57,7 +57,7 @@ async fn two_coins(held: &str, spent: bool) -> StorageSqlx {
 }
 
 /// Every coin asked about is unspent, by the services' word.
-fn unspent(s: &StorageSqlx) -> Arc<MockWalletServices> {
+pub(super) fn unspent(s: &StorageSqlx) -> Arc<MockWalletServices> {
     let services = Arc::new(
         MockWalletServices::builder()
             .is_utxo_response(crate::services::mock::MockResponse::Success(true))

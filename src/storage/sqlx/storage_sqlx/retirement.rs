@@ -432,7 +432,7 @@ async fn retired_rows_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
     let candidates: Vec<(i64, String, bool)> = sqlx::query_as(
-        "SELECT transaction_id, txid, is_outgoing FROM transactions \
+        "SELECT transaction_id, txid, is_outgoing = 1 FROM transactions \
          WHERE txid = ? AND status IN ('sending', 'unproven') \
          ORDER BY is_outgoing DESC, transaction_id",
     )

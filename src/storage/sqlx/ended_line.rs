@@ -354,9 +354,11 @@ impl StorageSqlx {
             let output_id: i64 = get(input, "output_id")?;
             let coin = stored_rows::vout(input).and_then(|vout| {
                 let satoshis: i64 = get(input, "satoshis")?;
-                Ok((vout, satoshis))
+                let source: Option<String> = get(input, "source_txid")?;
+                let script: Option<Vec<u8>> = get(input, "locking_script")?;
+                Ok((vout, satoshis, source.unwrap_or_default(), script))
             });
-            let (vout, satoshis) = match coin {
+            let (vout, satoshis, source, script) = match coin {
                 Ok(coin) => coin,
                 // Asked of nobody and given back by nothing.
                 Err(e) => {
@@ -367,7 +369,6 @@ impl StorageSqlx {
                     continue;
                 }
             };
-            let source: String = get::<Option<String>>(input, "source_txid")?.unwrap_or_default();
             if ended.dead.contains(&get(input, "maker")?)
                 || ended.dead_txids.contains(&source.to_ascii_lowercase())
             {
@@ -376,7 +377,7 @@ impl StorageSqlx {
             // With no services there is no one to ask, and no script to read.
             let script = match services {
                 Some(_) => {
-                    self.script_to_ask_with(&mut scripts, output_id, get(input, "locking_script")?)
+                    self.script_to_ask_with(&mut scripts, output_id, script)
                         .await?
                 }
                 None => None,

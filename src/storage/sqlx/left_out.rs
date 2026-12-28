@@ -1,20 +1,37 @@
 //! What a copy of a store does not carry as it is stored, said once a copy.
 //! An output that is no coin ([`IS_COIN`]) is not sent, nor the links to its
-//! tags, nor a commission of no amount ([`IS_AMOUNT`]), nor a proof of no
+//! tags, nor a commission of no amount ([`IS_OWED`]), nor a proof of no
 //! height ([`IS_PROOF`]), without which its transaction goes. The coins go with
 //! their actions and baskets, so a figure of those that is none is sent as
 //! another: an action's as one not set (its net amount and its lock time 0, its
-//! version 1), a basket's as a new basket's. The rows stay in this store as
+//! version 1), a basket's as a new basket's; so are a coin's other figures (a
+//! yes or no as no, where its script stands as 0, its basket, its spender and
+//! the sequence of its spend as none) and a request's, its proof as none and it
+//! as not notified. The rows stay in this store as
 //! they are.
 
 use chrono::{DateTime, Utc};
 
-use super::amounts::{IS_AMOUNT, IS_COIN, IS_NET, IS_PROOF};
+use super::amounts::{IS_AMOUNT, IS_COIN, IS_NET, IS_OWED, IS_PROOF};
 use super::StorageSqlx;
 use crate::error::Result;
 
+/// Whether an output's row `o` holds the sequence number of its spend, or none
+/// yet, as `sequence_number_from_row` reads it.
+pub(super) const HAS_SEQUENCE: &str = "(o.sequence_number IS NULL OR \
+     (typeof(o.sequence_number) = 'integer' \
+      AND o.sequence_number BETWEEN -2147483648 AND 4294967295))";
+
+/// Whether the other figures of a coin's row `o` are sent as they are.
+const AS_HELD: &str = "(typeof(o.spendable) = 'integer' AND typeof(o.change) = 'integer' \
+     AND typeof(o.basket_id) IN ('integer', 'null') AND typeof(o.spent_by) IN ('integer', 'null') \
+     AND typeof(o.script_length) IN ('integer', 'null') \
+     AND typeof(o.script_offset) IN ('integer', 'null') \
+     AND o.script_length BETWEEN -2147483648 AND 2147483647 \
+     AND o.script_offset BETWEEN -2147483648 AND 2147483647)";
+
 /// Whether the other figures of an action's row `o` are sent as they are.
-const IS_SET: &str = "((o.version IS NULL OR \
+const IS_SET: &str = "(typeof(o.is_outgoing) = 'integer' AND (o.version IS NULL OR \
        (typeof(o.version) = 'integer' AND o.version BETWEEN -2147483648 AND 2147483647)) \
      AND (o.lock_time IS NULL OR \
        (typeof(o.lock_time) = 'integer' AND o.lock_time BETWEEN 0 AND 4294967295)))";
@@ -38,7 +55,7 @@ pub(super) async fn warn(
            (SELECT COUNT(*) FROM output_tags_map m JOIN outputs o ON o.output_id = m.output_id
              WHERE o.user_id = ?1 AND NOT {IS_COIN} AND m.is_deleted = 0 AND {map}),
            (SELECT COUNT(*) FROM commissions o
-             WHERE o.user_id = ?1 AND NOT {IS_AMOUNT} AND {row}),
+             WHERE o.user_id = ?1 AND NOT {IS_OWED} AND {row}),
            (SELECT COUNT(*) FROM proven_txs p
              WHERE p.proven_tx_id IN (SELECT proven_tx_id FROM transactions WHERE user_id = ?1)
                AND NOT {IS_PROOF} AND {proof}),
@@ -48,35 +65,41 @@ pub(super) async fn warn(
               (SELECT number_of_desired_utxos AS desired, minimum_desired_utxo_value AS satoshis,
                       updated_at
                  FROM output_baskets WHERE user_id = ?1 AND is_deleted = 0) o
-             WHERE NOT ({ASKS} AND {IS_AMOUNT}) AND {row})",
+             WHERE NOT ({ASKS} AND {IS_AMOUNT}) AND {row}),
+           (SELECT COUNT(*) FROM outputs o
+             WHERE o.user_id = ?1 AND {IS_COIN} AND NOT ({AS_HELD} AND {HAS_SEQUENCE}) AND {row}),
+           (SELECT COUNT(*) FROM proven_tx_reqs o
+             WHERE o.txid IN (SELECT txid FROM transactions WHERE user_id = ?1)
+               AND NOT (typeof(o.notified) = 'integer'
+                        AND typeof(o.proven_tx_id) IN ('integer', 'null')) AND {row})",
         row = since_of("o"),
         map = since_of("m"),
         proof = since_of("p"),
     );
-    let (outputs, tags, commissions, proofs, transactions, baskets): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(user_id)
-        .bind(since)
-        .fetch_one(storage.pool())
-        .await?;
+    type Counts = (i64, i64, i64, i64, i64, i64, i64, i64);
+    let (outputs, tags, commissions, proofs, transactions, baskets, coins, requests): Counts =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .bind(since)
+            .fetch_one(storage.pool())
+            .await?;
     let rows = counted(&[
         ("outputs", outputs),
         ("output_tags_map", tags),
         ("commissions", commissions),
         ("proven_txs", proofs),
     ]);
-    let figures = counted(&[("transactions", transactions), ("output_baskets", baskets)]);
+    let figures = counted(&[
+        ("transactions", transactions),
+        ("output_baskets", baskets),
+        ("outputs", coins),
+        ("proven_tx_reqs", requests),
+    ]);
     if !(rows.is_empty() && figures.is_empty()) {
         tracing::warn!(
             %rows,
             %figures,
-            "a stored row that holds no amount of satoshis, an output of no index or a proof of no height is left out of a sync; an action's or a basket's figure that is none is sent as one not set"
+            "a stored row that holds no amount of satoshis, an output of no index or a proof of no height is left out of a sync; another figure that is none is sent as one not set"
         );
     }
     Ok(())

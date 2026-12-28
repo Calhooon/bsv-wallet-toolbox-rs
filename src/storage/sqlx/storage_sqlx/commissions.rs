@@ -1,6 +1,6 @@
 use super::WriteOne;
 use super::{Result, StorageSqlx, TableCommission};
-use crate::storage::sqlx::stored_rows;
+use crate::storage::sqlx::{amounts, stored_rows};
 
 impl StorageSqlx {
     /// Insert a commission record for a transaction.
@@ -75,6 +75,16 @@ impl StorageSqlx {
         .fetch_all(&self.reader)
         .await?;
 
-        rows.iter().map(stored_rows::commission).collect()
+        // One of no amount is owed to nobody.
+        stored_rows::readable(&rows, |row| {
+            let owed = stored_rows::commission(row)?;
+            amounts::held(owed.satoshis).ok_or_else(|| {
+                crate::Error::StorageError(format!(
+                    "the row of commission {} cannot be read: it holds {} as satoshis",
+                    owed.commission_id, owed.satoshis
+                ))
+            })?;
+            Ok(owed)
+        })
     }
 }

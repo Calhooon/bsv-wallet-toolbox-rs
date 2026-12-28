@@ -47,6 +47,7 @@ use crate::storage::sqlx::held_receipts::{
 use crate::storage::sqlx::internalize_answer::{answered, named_competitors, takes_of};
 use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::process_action::AliveCheck;
+use crate::storage::sqlx::stored_rows::{get, readable};
 
 /// The key of a request's history that holds its [`Reasks`].
 pub(super) const REASKS_KEY: &str = "reasks";
@@ -390,11 +391,15 @@ impl StorageSqlx {
     /// The requests, not taken by a node yet, of received payments that are
     /// held: txid, history, and when each was made.
     async fn held_and_not_taken(&self) -> Result<Vec<(String, String, DateTime<Utc>)>> {
-        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT txid, history, created_at FROM proven_tx_reqs WHERE {HELD_AND_NOT_TAKEN}"
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT proven_tx_req_id, txid, history, created_at FROM proven_tx_reqs WHERE {HELD_AND_NOT_TAKEN}"
         )))
         .fetch_all(self.pool())
-        .await?)
+        .await?;
+        readable(&rows, |row| {
+            let txid = get(row, "txid")?;
+            Ok((txid, get(row, "history")?, get(row, "created_at")?))
+        })
     }
 
     /// The payments a broadcaster took that wait for their proof, by the id
@@ -407,9 +412,9 @@ impl StorageSqlx {
     async fn taken_and_unproven(
         &self,
     ) -> Result<HashMap<i64, (Option<DateTime<Utc>>, Option<String>)>> {
-        let rows: Vec<(i64, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT r.proven_tx_req_id, MAX(s.seen_at), \
-               GROUP_CONCAT(s.provider, char(10)) FILTER (WHERE s.status = 'seen' AND s.provider <> 'chain') \
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT r.proven_tx_req_id, MAX(s.seen_at) AS seen_at, \
+               GROUP_CONCAT(s.provider, char(10)) FILTER (WHERE s.status = 'seen' AND s.provider <> 'chain') AS seen_by \
              FROM proven_tx_reqs r \
              LEFT JOIN broadcast_seen s ON s.txid = r.txid \
                AND s.status IN ('accepted', 'seen', 'mined') AND s.provider NOT IN ('network', '{REPLACED_BLOCK}') \
@@ -420,10 +425,11 @@ impl StorageSqlx {
         )))
         .fetch_all(self.pool())
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, at, by)| (id, (at, by)))
-            .collect())
+        let taken = readable(&rows, |row| {
+            let id = get(row, "proven_tx_req_id")?;
+            Ok((id, (get(row, "seen_at")?, get(row, "seen_by")?)))
+        })?;
+        Ok(taken.into_iter().collect())
     }
 
     /// What `answer` said of the payments asked after, written down, and the

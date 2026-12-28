@@ -5,7 +5,7 @@ use super::{
 };
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::storage::sqlx::kept_script::KeptScripts;
-use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt};
+use crate::storage::sqlx::stored_rows::{self, flag, get, one_more_attempt, readable, Unreadable};
 use crate::storage::sqlx::stored_spenders::{
     drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_to_try,
     ClosedOutput, Opening, StoredSpenders,
@@ -208,7 +208,7 @@ impl StorageSqlx {
                 continue;
             };
             let row = sqlx::query(
-                "SELECT o.txid, o.vout, o.locking_script, o.spendable, o.spent_by, t.status \
+                "SELECT o.output_id, o.txid, o.vout, o.locking_script, o.spendable, o.spent_by, t.status \
                  FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
                  WHERE o.output_id = ?",
             )
@@ -219,19 +219,22 @@ impl StorageSqlx {
                 self.drop_withheld(*event_id).await?;
                 continue;
             };
-            let txid: Option<String> = get(&row, "txid")?;
-            let vout = match stored_rows::vout(&row) {
-                Ok(vout) => vout,
-                // Asked of nobody and not opened; tried again in its turn.
-                Err(e) => {
-                    tracing::warn!(output_id, error = %e, "unfail: an output stays closed");
-                    self.renew_withheld(*event_id, now).await?;
-                    continue;
-                }
+            let read = stored_rows::vout(&row).and_then(|vout| {
+                let txid: Option<String> = get(&row, "txid")?;
+                let spent_by: Option<i64> = get(&row, "spent_by")?;
+                let status: String = get(&row, "status")?;
+                let script: Option<Vec<u8>> = get(&row, "locking_script")?;
+                let spendable = flag(&row, "spendable")?;
+                Ok((vout, txid, spendable, spent_by, status, script))
+            });
+            // Asked of nobody and not opened; tried again in its turn.
+            let mut left = Unreadable::default();
+            let Some((vout, txid, spendable, spent_by, status, script)) = left.or_left(read)?
+            else {
+                left.warn();
+                self.renew_withheld(*event_id, now).await?;
+                continue;
             };
-            let spendable: bool = get(&row, "spendable")?;
-            let spent_by: Option<i64> = get(&row, "spent_by")?;
-            let status: String = get(&row, "status")?;
             let Some(txid) = txid.filter(|t| !t.is_empty()) else {
                 self.drop_withheld(*event_id).await?;
                 continue;
@@ -246,13 +249,18 @@ impl StorageSqlx {
                 vout,
                 spent_by: None,
             };
-            let held = self.stored_spenders_of(&output).await?;
+            let held = left.or_left(self.stored_spenders_of(&output).await)?;
+            let Some(held) = held else {
+                left.warn();
+                self.renew_withheld(*event_id, now).await?;
+                continue;
+            };
             if !held.none_held() {
                 self.keep_withheld(*event_id, &output, &held, now).await?;
                 continue;
             }
             let script = self
-                .script_to_ask_with(&mut scripts, output_id, get(&row, "locking_script")?)
+                .script_to_ask_with(&mut scripts, output_id, script)
                 .await?;
             let Some(script) = script else {
                 self.renew_withheld(*event_id, now).await?;
@@ -439,9 +447,10 @@ impl StorageSqlx {
         }
         let services = self.get_services()?;
 
-        for row in &candidates {
-            let req_id: i64 = get(row, "proven_tx_req_id")?;
-            let txid: String = get(row, "txid")?;
+        let candidates: Vec<(i64, String)> = readable(&candidates, |row| {
+            Ok((get(row, "proven_tx_req_id")?, get(row, "txid")?))
+        })?;
+        for (req_id, txid) in candidates {
             if txid.is_empty() {
                 continue;
             }

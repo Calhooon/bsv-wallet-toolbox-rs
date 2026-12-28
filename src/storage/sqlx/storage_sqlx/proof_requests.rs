@@ -5,7 +5,7 @@ use super::{
     StorageSqlx, TxSynchronizedStatus, WalletStorageReader,
 };
 use super::{PROOF_ATTEMPTS_LIMIT_MAIN, PROOF_ATTEMPTS_LIMIT_TEST};
-use crate::storage::sqlx::stored_rows::{get, one_more_attempt, whole};
+use crate::storage::sqlx::stored_rows::{get, one_more_attempt, readable, whole};
 
 /// The note the proof pass leaves on a request it asks no proof for.
 pub(crate) const NOTE_PATH_PROVES_NOTHING: &str = "pathProvesNothing";
@@ -647,17 +647,23 @@ impl StorageSqlx {
             .await?;
 
         let mut repaired_count = 0u32;
-        for row in &repair_txs {
-            let proven_tx_id: i64 = get(row, "proven_tx_id")?;
-            let merkle_path_bytes: Vec<u8> = get(row, "merkle_path")?;
-            let txid: String = get(row, "txid")?;
+        let repair_txs = readable(&repair_txs, |row| {
             let height = whole(row, "height")?.and_then(|height| u32::try_from(height).ok());
+            let path: Vec<u8> = get(row, "merkle_path")?;
+            Ok((
+                get::<i64>(row, "proven_tx_id")?,
+                path,
+                get::<String>(row, "txid")?,
+                height,
+            ))
+        })?;
+        for (proven_tx_id, merkle_path_bytes, txid, height) in &repair_txs {
             // Check if merkle_path is JSON (starts with '{') — needs conversion
             if merkle_path_bytes.first() != Some(&0x7B) {
                 continue; // Already BUMP binary, skip
             }
 
-            let merkle_path_str = match std::str::from_utf8(&merkle_path_bytes) {
+            let merkle_path_str = match std::str::from_utf8(merkle_path_bytes) {
                 Ok(s) => s,
                 Err(_) => continue,
             };

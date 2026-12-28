@@ -13,7 +13,7 @@ use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STAT
 use crate::storage::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::stored_rows::{
-    counted, get, read_row, read_rows, DESIRED_UTXOS, LEAST_UTXO,
+    counted, flag, get, read_row, read_rows, DESIRED_UTXOS, LEAST_UTXO,
 };
 use crate::storage::sqlx::sync::entity_names;
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
@@ -1496,7 +1496,7 @@ async fn mark_user_inputs_spent(
         for row in rows {
             let output_id: i64 = get(&row, "output_id")?;
             let row_user_id: i64 = get(&row, "user_id")?;
-            let spendable: bool = get(&row, "spendable")?;
+            let spendable = flag(&row, "spendable")?;
             let spent_by: Option<i64> = get(&row, "spent_by")?;
 
             // Only currently-spendable rows not claimed by a COMPETING

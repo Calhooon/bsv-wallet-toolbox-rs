@@ -21,7 +21,7 @@
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
 use crate::error::{Error, Result};
-use crate::storage::sqlx::stored_rows::{shown, whole};
+use crate::storage::sqlx::stored_rows::{get, readable, shown, whole};
 use crate::storage::traits::HeaderTrackerState;
 
 /// Migration `004_monitor_state` (additive, idempotent).
@@ -152,13 +152,14 @@ pub(crate) async fn owed_proof_checks_on(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<(String, i64)>> {
     // `;` is the character after `:`.
-    Ok(sqlx::query_as(
-        "SELECT substr(key, length(?1) + 1), value FROM monitor_state \
+    let rows = sqlx::query(
+        "SELECT substr(key, length(?1) + 1) AS txid, value FROM monitor_state \
          WHERE key > ?1 AND key < 'proof_to_confirm;' ORDER BY key",
     )
     .bind(MONITOR_STATE_PREFIX_PROOF_TO_CONFIRM)
     .fetch_all(&mut *conn)
-    .await?)
+    .await?;
+    readable(&rows, |row| Ok((get(row, "txid")?, get(row, "value")?)))
 }
 
 /// The proof row `proven_tx_id` of `txid` is confirmed, or gone.

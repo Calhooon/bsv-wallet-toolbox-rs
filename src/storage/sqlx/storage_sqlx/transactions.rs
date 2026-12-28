@@ -8,7 +8,7 @@ use crate::storage::sqlx::internalize_action::{
 };
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::label::normalize_label;
-use crate::storage::sqlx::stored_rows::{counted, get, whole};
+use crate::storage::sqlx::stored_rows::{counted, flag, get, whole, Unreadable};
 use crate::wallet::internalize_args::validate_label;
 
 #[cfg(test)]
@@ -250,12 +250,18 @@ impl StorageSqlx {
         // asks an amount, and any figure in its place, 0 among them, would
         // read as one.
         let mut no_amounts = NotAmounts::default();
+        let mut left = Unreadable::default();
         for row in &transactions {
             let transaction_id: i64 = get(row, "transaction_id")?;
-            let txid_str: Option<String> = get(row, "txid")?;
-            let status_str: String = get(row, "status")?;
-            let description: String = get(row, "description")?;
-            let is_outgoing: bool = get(row, "is_outgoing")?;
+            let words = get(row, "txid").and_then(|txid| {
+                let status: String = get(row, "status")?;
+                Ok((txid, status, get(row, "description")?))
+            });
+            let words: Option<(Option<String>, String, String)> = left.or_left(words)?;
+            let Some((txid_str, status_str, description)) = words else {
+                continue;
+            };
+            let is_outgoing = flag(row, "is_outgoing")?;
             // A figure that is none reads as one not set.
             let version = whole(row, "version")?.and_then(|v| i32::try_from(v).ok());
             let lock_time = whole(row, "lock_time")?.and_then(|v| u32::try_from(v).ok());
@@ -311,8 +317,7 @@ impl StorageSqlx {
                     .bind(transaction_id)
                     .fetch_all(&self.reader)
                     .await?;
-                let labels = label_rows.iter().map(|r| get(r, "label"));
-                action.labels = Some(labels.collect::<Result<_>>()?);
+                action.labels = Some(left.each(&label_rows, |r| get(r, "label"))?);
             }
 
             // Fetch outputs if requested
@@ -336,16 +341,23 @@ impl StorageSqlx {
                     let Some((vout, o_satoshis)) = no_amounts.read(&o_row)? else {
                         continue;
                     };
-                    let spendable: bool = get(&o_row, "spendable")?;
+                    let spendable = flag(&o_row, "spendable")?;
+                    let words = get(&o_row, "locking_script").and_then(|script| {
+                        let instructions: Option<String> = get(&o_row, "custom_instructions")?;
+                        let described: Option<String> = get(&o_row, "output_description")?;
+                        let basket: Option<String> = get(&o_row, "basket_name")?;
+                        Ok((script, instructions, described, basket))
+                    });
+                    let Some((script, custom_instructions, output_description, basket_name)) =
+                        left.or_left(words)?
+                    else {
+                        continue;
+                    };
                     let locking_script: Option<Vec<u8>> = if include_output_locking_scripts {
-                        self.whole_script(&mut scripts, output_id, get(&o_row, "locking_script")?)
-                            .await?
+                        self.whole_script(&mut scripts, output_id, script).await?
                     } else {
                         None
                     };
-                    let custom_instructions: Option<String> = get(&o_row, "custom_instructions")?;
-                    let output_description: Option<String> = get(&o_row, "output_description")?;
-                    let basket_name: Option<String> = get(&o_row, "basket_name")?;
 
                     // Get tags for this output
                     let tags_sql = r#"
@@ -357,8 +369,7 @@ impl StorageSqlx {
                         .bind(output_id)
                         .fetch_all(&self.reader)
                         .await?;
-                    let tags = tag_rows.iter().map(|r| get(r, "tag"));
-                    let tags = tags.collect::<Result<_>>()?;
+                    let tags = left.each(&tag_rows, |r| get(r, "tag"))?;
 
                     wallet_outputs.push(WalletActionOutput {
                         satoshis: o_satoshis,
@@ -413,22 +424,25 @@ impl StorageSqlx {
                 };
 
                 for i_row in input_rows.iter() {
-                    let source_txid: Option<String> = get(i_row, "txid")?;
+                    let words = get(i_row, "txid").and_then(|txid| {
+                        let described: Option<String> = get(i_row, "output_description")?;
+                        Ok((txid, get(i_row, "locking_script")?, described))
+                    });
                     let Some((source_vout, source_satoshis)) = no_amounts.read(i_row)? else {
+                        continue;
+                    };
+                    let words: Option<(Option<String>, Option<Vec<u8>>, Option<String>)> =
+                        left.or_left(words)?;
+                    let Some((source_txid, script, input_description)) = words else {
                         continue;
                     };
                     let source_locking_script: Option<Vec<u8>> =
                         if include_input_source_locking_scripts {
-                            self.whole_script(
-                                &mut scripts,
-                                get(i_row, "output_id")?,
-                                get(i_row, "locking_script")?,
-                            )
-                            .await?
+                            self.whole_script(&mut scripts, get(i_row, "output_id")?, script)
+                                .await?
                         } else {
                             None
                         };
-                    let input_description: Option<String> = get(i_row, "output_description")?;
                     // The raw input spending this outpoint (:84).
                     let raw_input = raw_inputs.iter().find(|input| {
                         input.source_txid.map(|t| t.to_string()) == source_txid
@@ -475,6 +489,7 @@ impl StorageSqlx {
             actions.push(action);
         }
         no_amounts.warn("listActions");
+        left.warn();
 
         let total_actions = list_actions_total(counted(actions.len()), limit, offset, total_count);
 

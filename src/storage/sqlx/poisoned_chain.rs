@@ -49,7 +49,7 @@
 //! ([`PoisonReport::left`]), on a dry run too. A checked proof settles them.
 
 use crate::storage::sqlx::amounts::{self, and_held, NotAmounts};
-use crate::storage::sqlx::stored_rows::{counted, get, one_more_attempt};
+use crate::storage::sqlx::stored_rows::{counted, flag, get, one_more_attempt};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -922,7 +922,7 @@ async fn poisoned_on(
         txid: get::<Option<String>>(&row, "txid")?.unwrap_or_default(),
         transaction_id: id,
         status: get(&row, "status")?,
-        is_outgoing: get::<i64>(&row, "is_outgoing")? != 0,
+        is_outgoing: flag(&row, "is_outgoing")?,
         depth,
     }))
 }
@@ -950,7 +950,7 @@ async fn invalidated_on(
                 continue;
             };
             let satoshis = amounts::signed("an output", satoshis)?;
-            let spendable: bool = get(row, "spendable")?;
+            let spendable = flag(row, "spendable")?;
             if spendable {
                 report.invalidated = report.invalidated.saturating_add(1);
                 report.invalidated_sats = and_held(report.invalidated_sats, satoshis);

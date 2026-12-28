@@ -24,6 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use sqlx::SqliteConnection;
 
 use super::abort_action::stored_accepting_word;
+use super::amounts::IS_INDEX;
 use super::contested_change::shown_mined_txid_on;
 use super::spends::Line;
 use super::storage_sqlx::StorageSqlx;
@@ -312,12 +313,12 @@ pub(super) async fn lost_on(
     if gate == 0 || outputs.is_empty() {
         return Ok(Vec::new());
     }
-    let coins: Vec<(i64, String, i64, String)> = sqlx::query_as(
+    let coins: Vec<(i64, String, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.output_id, lower(COALESCE(NULLIF(o.txid, ''), m.txid)), o.vout, m.status \
          FROM json_each(?) asked CROSS JOIN outputs o ON o.output_id = asked.value \
          CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
-         WHERE m.txid IS NOT NULL",
-    )
+         WHERE m.txid IS NOT NULL AND {IS_INDEX}",
+    )))
     .bind(serde_json::to_string(outputs)?)
     .fetch_all(&mut *conn)
     .await?;

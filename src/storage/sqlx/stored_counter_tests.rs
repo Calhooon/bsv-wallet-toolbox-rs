@@ -1,6 +1,6 @@
 //! A stored number at the end of its type, or past it: every pass and every
 //! read goes on, a count ends where its field does, and a row that cannot be
-//! read is an error that names it.
+//! read stops no call but one about it.
 
 use std::time::Duration;
 
@@ -155,11 +155,13 @@ async fn a_count_at_its_end_stops_no_abort() {
     }
 }
 
-/// A value its field cannot hold is an error that names the row; but an output
-/// of no index is left out, and an action's version or lock time that is none
-/// is one not set, by a copy and by the listing of actions both.
+/// A value its field cannot hold stops no call that is not about its row: an
+/// output of no index is left out, and an action's version or lock time that is
+/// none is one not set, by a copy and by the listing of actions both; so is
+/// whether a request was notified, by a copy, and a listing leaves that request
+/// out.
 #[tokio::test]
-async fn a_row_that_cannot_be_read_is_named() {
+async fn a_row_that_cannot_be_read_stops_no_call() {
     for (change, row) in [
         (
             "outputs SET vout = 4294967296 WHERE output_id = 2",
@@ -183,13 +185,12 @@ async fn a_row_that_cannot_be_read_is_named() {
         seed_broadcast(&s, "c4", 0).await;
         let (user, auth) = seed_user(&s).await;
         set(&s, change).await;
-        let words = format!("the row of {row} cannot be read");
         let copied = s.get_sync_chunk(asked_for(&auth.identity_key)).await;
+        let sent = copied.unwrap_or_else(|e| panic!("{change}: {e}"));
         if row.starts_with("proven") {
-            let said = copied.unwrap_err().to_string();
-            assert!(said.contains(&words), "{change}: {said}");
+            let sent = sent.proven_tx_reqs.unwrap();
+            assert_eq!((sent.len(), sent[0].notified), (1, false), "{change}");
         } else {
-            let sent = copied.unwrap();
             let outputs: Vec<_> = sent.outputs.unwrap().iter().map(|o| o.output_id).collect();
             assert_eq!(outputs.contains(&2), !row.starts_with("output"), "{change}");
             assert!(outputs.contains(&1), "{change}");
@@ -209,12 +210,10 @@ async fn a_row_that_cannot_be_read_is_named() {
             },
         );
         // Every other call that reads the row answers too, whatever it says.
-        let _ = outputs.await;
+        outputs.await.unwrap_or_else(|e| panic!("{change}: {e}"));
         listed.unwrap_or_else(|e| panic!("{change}: {e}"));
-        if row.starts_with("proven") {
-            let said = reqs.unwrap_err().to_string();
-            assert!(said.contains(&words), "{change}: {said}");
-        }
+        let reqs = reqs.unwrap_or_else(|e| panic!("{change}: {e}"));
+        assert_eq!(reqs.is_empty(), row.starts_with("proven"), "{change}");
         let _ = s
             .abort_action(
                 &auth,

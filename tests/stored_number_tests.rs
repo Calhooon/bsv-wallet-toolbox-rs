@@ -1,8 +1,8 @@
 //! A stored row may hold, in a column of whole numbers, a number that is none
 //! of the column's: a fraction, one past its end, a text. An output whose
 //! amount or index is such a one is no coin: it is in no listing, no total and
-//! no copy, and one warning names it. No call ends in a panic for any of them:
-//! what a call cannot read it names.
+//! no copy, and one warning names it. No call that is not about the row ends
+//! for any of them.
 #![cfg(feature = "sqlite")]
 
 mod sync_support;
@@ -270,9 +270,10 @@ async fn every_call(h: &Held) -> Vec<(&'static str, String)> {
 }
 
 /// Every whole-number column of every table a wallet's rows are in, at each
-/// value that is not one of its own.
+/// value that is not one of its own: none of these calls is about that row, so
+/// each answers.
 #[tokio::test]
-async fn no_call_ends_in_a_panic_whatever_a_number_of_a_row_holds() {
+async fn every_call_answers_whatever_a_number_of_a_row_holds() {
     let mut wrong = Vec::new();
     for (table, id, columns) in [
         (
@@ -306,8 +307,7 @@ async fn no_call_ends_in_a_panic_whatever_a_number_of_a_row_holds() {
                 let change = format!("UPDATE {table} SET {column} = {value} WHERE {id}");
                 exec(&h.store, &change).await;
                 for (call, words) in every_call(&h).await {
-                    let named = words.contains("the row of ") && words.contains("cannot be read");
-                    if words != "ok" && !named {
+                    if words != "ok" {
                         wrong.push(format!("{table}.{column} = {value}, {call}: {words}"));
                     }
                 }

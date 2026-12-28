@@ -1,5 +1,6 @@
 use super::WriteOne;
 use super::{parse_input_txids, prune_beef_to_roots, Result, StorageSqlx};
+use crate::storage::sqlx::stored_rows::{get, readable};
 
 impl StorageSqlx {
     pub(super) async fn compact_input_beefs_impl(&self) -> Result<u32> {
@@ -7,7 +8,7 @@ impl StorageSqlx {
 
         // Find completed proven_tx_reqs with non-null input_beef.
         // Process in batches of 50 to avoid holding the connection too long.
-        let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        let rows = sqlx::query(
             r#"
             SELECT proven_tx_req_id, input_beef, raw_tx
             FROM proven_tx_reqs
@@ -26,6 +27,10 @@ impl StorageSqlx {
         }
 
         let mut compacted = 0u32;
+        let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = readable(&rows, |row| {
+            let id = get(row, "proven_tx_req_id")?;
+            Ok((id, get(row, "input_beef")?, get(row, "raw_tx")?))
+        })?;
 
         for (req_id, beef_bytes, raw_tx) in &rows {
             let mut beef = match Beef::from_binary(beef_bytes) {
@@ -62,16 +67,10 @@ impl StorageSqlx {
                     query = query.bind(txid);
                 }
 
-                let proof_rows: Vec<(String, Vec<u8>)> = query
-                    .fetch_all(self.pool())
-                    .await?
-                    .into_iter()
-                    .map(|row| {
-                        let txid: String = sqlx::Row::get(&row, "txid");
-                        let mp: Vec<u8> = sqlx::Row::get(&row, "merkle_path");
-                        (txid, mp)
-                    })
-                    .collect();
+                let proof_rows = query.fetch_all(self.pool()).await?;
+                let proof_rows: Vec<(String, Vec<u8>)> = readable(&proof_rows, |row| {
+                    Ok((get(row, "txid")?, get(row, "merkle_path")?))
+                })?;
 
                 let mut conn = self.pool().acquire().await?;
                 let tracker = self.get_chain_tracker().await;

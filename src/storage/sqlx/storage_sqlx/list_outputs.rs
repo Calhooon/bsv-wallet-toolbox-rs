@@ -8,7 +8,8 @@ use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
-use crate::storage::sqlx::stored_rows::{self, counted, get};
+use crate::storage::sqlx::stored_rows::{self, counted, flag, get, Unreadable};
+use sqlx::sqlite::SqliteRow;
 
 /// The outputs `o` a listing reads, by the word of their transaction `t`: one
 /// that is `sending` is read where the wallet sends it. The word is asked once
@@ -30,6 +31,41 @@ fn totals() -> String {
 struct Tagged {
     ids: Vec<i64>,
     needed: i64,
+}
+
+/// What a row of the page holds, but its tags and labels.
+struct Coin {
+    output_id: i64,
+    transaction_id: i64,
+    txid: Option<String>,
+    vout: u32,
+    satoshis: u64,
+    spendable: bool,
+    script: Option<Vec<u8>>,
+    custom_instructions: Option<String>,
+}
+
+impl Coin {
+    /// Reads the row, its script and its instructions where they are asked.
+    fn read(row: &SqliteRow, scripts: bool, instructions: bool) -> Result<Self> {
+        let output_id: i64 = get(row, "output_id")?;
+        Ok(Self {
+            output_id,
+            transaction_id: get(row, "transaction_id")?,
+            txid: get(row, "txid")?,
+            vout: stored_rows::vout(row)?,
+            satoshis: of_row(format_args!("output {output_id}"), row)?,
+            spendable: flag(row, "spendable")?,
+            script: match scripts {
+                true => get(row, "locking_script")?,
+                false => None,
+            },
+            custom_instructions: match instructions {
+                true => get(row, "custom_instructions")?,
+                false => None,
+            },
+        })
+    }
 }
 
 impl StorageSqlx {
@@ -309,23 +345,25 @@ impl StorageSqlx {
         let mut txids_for_beef: Vec<String> = Vec::new();
         let mut scripts = KeptScripts::default();
 
+        let mut left = Unreadable::default();
         for row in &output_rows {
-            let output_id: i64 = get(row, "output_id")?;
-            let transaction_id: i64 = get(row, "transaction_id")?;
-            let txid_str: Option<String> = get(row, "txid")?;
-            let vout = stored_rows::vout(row)?;
-            let satoshis = of_row(format_args!("output {output_id}"), row)?;
-            let spendable: bool = get(row, "spendable")?;
-            let locking_script: Option<Vec<u8>> = if include_locking_scripts {
-                let script = self
-                    .whole_script(&mut scripts, output_id, get(row, "locking_script")?)
-                    .await?;
-                Some(script.ok_or_else(|| not_held(&output_id.to_string()))?)
-            } else {
-                None
+            let read = Coin::read(row, include_locking_scripts, include_custom_instructions);
+            let Some(coin) = left.or_left(read)? else {
+                continue;
             };
-            let custom_instructions: Option<String> = if include_custom_instructions {
-                get(row, "custom_instructions")?
+            let Coin {
+                output_id,
+                transaction_id,
+                txid: txid_str,
+                vout,
+                satoshis,
+                spendable,
+                script,
+                custom_instructions,
+            } = coin;
+            let locking_script: Option<Vec<u8>> = if include_locking_scripts {
+                let script = self.whole_script(&mut scripts, output_id, script).await?;
+                Some(script.ok_or_else(|| not_held(&output_id.to_string()))?)
             } else {
                 None
             };
@@ -357,12 +395,7 @@ impl StorageSqlx {
                     .bind(output_id)
                     .fetch_all(&self.reader)
                     .await?;
-                Some(
-                    tag_rows
-                        .iter()
-                        .map(|r| get(r, "tag"))
-                        .collect::<Result<_>>()?,
-                )
+                Some(left.each(&tag_rows, |r| get(r, "tag"))?)
             } else {
                 None
             };
@@ -378,12 +411,7 @@ impl StorageSqlx {
                     .bind(transaction_id)
                     .fetch_all(&self.reader)
                     .await?;
-                Some(
-                    label_rows
-                        .iter()
-                        .map(|r| get(r, "label"))
-                        .collect::<Result<_>>()?,
-                )
+                Some(left.each(&label_rows, |r| get(r, "label"))?)
             } else {
                 None
             };
@@ -398,6 +426,8 @@ impl StorageSqlx {
                 labels,
             });
         }
+
+        left.warn();
 
         // Build BEEF if requested
         // When include_transactions is true (OutputInclude::EntireTransactions),

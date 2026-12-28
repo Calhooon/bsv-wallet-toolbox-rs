@@ -127,6 +127,8 @@ mod storage_sqlx;
 mod stored_counter_tests;
 #[cfg(test)]
 mod stored_index_tests;
+#[cfg(test)]
+mod stored_pass_tests;
 mod stored_rows;
 mod stored_spenders;
 mod sync;

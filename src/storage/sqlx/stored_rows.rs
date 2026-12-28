@@ -49,10 +49,7 @@ pub(super) fn readable<T>(
     read: impl Fn(&SqliteRow) -> Result<T>,
 ) -> Result<Vec<T>> {
     let mut left = Unreadable::default();
-    let mut held = Vec::with_capacity(rows.len());
-    for row in rows {
-        held.extend(left.or_left(read(row))?);
-    }
+    let held = left.each(rows, read)?;
     left.warn();
     Ok(held)
 }
@@ -67,6 +64,19 @@ pub(super) struct Unreadable {
 impl Unreadable {
     /// The most rows one warning names; it says how many there are.
     const NAMED: usize = 10;
+
+    /// `read` of each of `rows` but those it leaves.
+    pub(super) fn each<T>(
+        &mut self,
+        rows: &[SqliteRow],
+        read: impl Fn(&SqliteRow) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut held = Vec::with_capacity(rows.len());
+        for row in rows {
+            held.extend(self.or_left(read(row))?);
+        }
+        Ok(held)
+    }
 
     /// What was read; `None`, noted, where the error is about a row's own
     /// words, and any other error as it is.
@@ -155,12 +165,31 @@ fn entity_of(column: &str) -> &str {
 }
 
 /// The whole number a column holds; `None` where it holds anything else.
-pub(super) fn whole(row: &SqliteRow, column: &str) -> Result<Option<i64>> {
+pub(super) fn whole(
+    row: &SqliteRow,
+    column: &str,
+) -> std::result::Result<Option<i64>, sqlx::Error> {
     match row.try_get(column) {
         Ok(number) => Ok(Some(number)),
         Err(sqlx::Error::ColumnDecode { .. }) => Ok(None),
-        Err(absent) => Err(absent.into()),
+        Err(absent) => Err(absent),
     }
+}
+
+/// A yes or no of a row; one that is no whole number is no, as the SQL that
+/// asks for a yes (`= 1`) reads it.
+pub(super) fn flag(row: &SqliteRow, column: &str) -> std::result::Result<bool, sqlx::Error> {
+    Ok(whole(row, column)?.is_some_and(|held| held != 0))
+}
+
+/// Where a script stands in its transaction's bytes, or how long it is; 0, as
+/// one not set, where it is none. No reader finds a script by it.
+pub(super) fn script_figure(
+    row: &SqliteRow,
+    column: &str,
+) -> std::result::Result<i32, sqlx::Error> {
+    let held = whole(row, column)?;
+    Ok(held.and_then(|held| i32::try_from(held).ok()).unwrap_or(0))
 }
 
 /// What a column holds, for a text about it.

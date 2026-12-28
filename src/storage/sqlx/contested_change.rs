@@ -34,7 +34,7 @@ use sqlx::SqliteConnection;
 use super::competitor_proof::inputs_of;
 use super::spends::{self, Line, Outpoint};
 use crate::error::{Error, Result};
-use crate::storage::sqlx::stored_rows::{fits, get, whole};
+use crate::storage::sqlx::stored_rows::{fits, flag, get, whole};
 
 /// The `monitor_events` name of the record. Its details:
 /// `{"transactionId":<a transaction that stands>,"outputId":<a coin it
@@ -399,7 +399,7 @@ async fn inputs_on(
         inputs[of[at]].push(Input {
             output_id: get(&row, "output_id")?,
             outpoint: outpoints[at].clone(),
-            spendable: get(&row, "spendable")?,
+            spendable: flag(&row, "spendable")?,
             spent_by: get(&row, "spent_by")?,
             held: get(&row, "held")?,
             maker: get(&row, "maker")?,
