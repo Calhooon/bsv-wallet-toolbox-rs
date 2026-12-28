@@ -3,6 +3,7 @@ use super::{
     AbortActionArgs, AuthId, Duration, ListActionsArgs, ListActionsResult, Result, Row,
     StorageSqlx, Utc,
 };
+use crate::storage::sqlx::amounts::NotAmounts;
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
@@ -245,6 +246,11 @@ impl StorageSqlx {
         // Convert rows to WalletAction
         let mut actions: Vec<WalletAction> = Vec::new();
         let mut scripts = KeptScripts::default();
+        // An output or an input whose row holds no amount is left out of its
+        // action, as one the store has no row of is: the shape of an entry
+        // asks an amount, and any figure in its place, 0 among them, would
+        // read as one.
+        let mut no_amounts = NotAmounts::default();
         for row in &transactions {
             let transaction_id: i64 = row.get("transaction_id");
             let txid_str: Option<String> = row.get("txid");
@@ -328,7 +334,9 @@ impl StorageSqlx {
                 for o_row in output_rows {
                     let output_id: i64 = o_row.get("output_id");
                     let vout: i32 = o_row.get("vout");
-                    let o_satoshis: i64 = o_row.get("satoshis");
+                    let Some(o_satoshis) = no_amounts.read(output_id, o_row.get("satoshis")) else {
+                        continue;
+                    };
                     let spendable: i32 = o_row.get("spendable");
                     let locking_script: Option<Vec<u8>> = if include_output_locking_scripts {
                         self.whole_script(&mut scripts, output_id, o_row.get("locking_script"))
@@ -353,7 +361,7 @@ impl StorageSqlx {
                     let tags: Vec<String> = tag_rows.iter().map(|r| r.get("tag")).collect();
 
                     wallet_outputs.push(WalletActionOutput {
-                        satoshis: o_satoshis as u64,
+                        satoshis: o_satoshis,
                         locking_script,
                         spendable: spendable != 0,
                         custom_instructions,
@@ -407,7 +415,11 @@ impl StorageSqlx {
                 for i_row in input_rows.iter() {
                     let source_txid: Option<String> = i_row.get("txid");
                     let source_vout = i_row.get::<i32, _>("vout") as u32;
-                    let source_satoshis: i64 = i_row.get("satoshis");
+                    let source_satoshis =
+                        no_amounts.read(i_row.get("output_id"), i_row.get("satoshis"));
+                    let Some(source_satoshis) = source_satoshis else {
+                        continue;
+                    };
                     let source_locking_script: Option<Vec<u8>> =
                         if include_input_source_locking_scripts {
                             self.whole_script(
@@ -452,7 +464,7 @@ impl StorageSqlx {
                             txid: bsv_rs::Txid::from_display_bytes(source_txid_bytes),
                             vout: source_vout,
                         },
-                        source_satoshis: source_satoshis as u64,
+                        source_satoshis,
                         source_locking_script,
                         unlocking_script,
                         input_description: input_description.unwrap_or_default(),
@@ -465,6 +477,7 @@ impl StorageSqlx {
 
             actions.push(action);
         }
+        no_amounts.warn("listActions");
 
         let total_actions = list_actions_total(actions.len() as u32, limit, offset, total_count);
 

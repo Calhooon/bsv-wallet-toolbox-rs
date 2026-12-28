@@ -2,15 +2,31 @@ use super::{
     beef_bfs_walk, prune_beef_to_roots, AuthId, Beef, HashSet, ListOutputsArgs, ListOutputsResult,
     Paged, Result, Row, StorageSqlx,
 };
+use crate::storage::sqlx::amounts::{of_row, NotAmounts};
 use crate::storage::sqlx::contested_change::{leaving_out, ANY_RECORD};
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 
-/// The outputs `o` a listing counts, by the word of their transaction `t`.
-pub(super) const COUNTED: &str = "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
-     AND NOT (t.status = 'sending' AND t.is_outgoing = 0)";
+macro_rules! read {
+    () => {
+        "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
+         AND NOT (t.status = 'sending' AND t.is_outgoing = 0)"
+    };
+}
+
+/// The outputs `o` a listing reads, by the word of their transaction `t`.
+const READ: &str = read!();
+
+/// Those of them it counts and lists: a row whose stored amount is negative
+/// holds none, and is no money.
+pub(super) const COUNTED: &str = concat!(read!(), " AND o.satoshis >= 0");
+
+/// How many are counted and how many hold no amount, of those read: both in
+/// the one pass a listing's total takes.
+const TOTALS: &str = "COUNT(*) FILTER (WHERE o.satoshis >= 0) AS total, \
+     COUNT(*) FILTER (WHERE o.satoshis < 0) AS no_amount";
 
 impl StorageSqlx {
     pub(super) async fn list_outputs_impl(
@@ -149,13 +165,13 @@ impl StorageSqlx {
         // read after it, on the connection it left warm.
         let count = async {
             if !tag_ids.is_empty() {
-                return Ok(0);
+                return Ok((0, 0));
             }
             let mut count_sql = format!(
                 r#"
-                SELECT COUNT(*) as total FROM outputs o
+                SELECT {TOTALS} FROM outputs o
                 JOIN transactions t ON o.transaction_id = t.transaction_id
-                WHERE o.user_id = ? AND o.spendable = 1 AND {COUNTED}
+                WHERE o.user_id = ? AND o.spendable = 1 AND {READ}
                 "#
             );
             if basket_id.is_some() {
@@ -165,9 +181,9 @@ impl StorageSqlx {
             let row = bind_all(count_query, basket_id)
                 .fetch_one(&self.reader)
                 .await?;
-            Result::Ok(row.get::<i64, _>("total"))
+            Result::Ok((row.get::<i64, _>("total"), row.get::<i64, _>("no_amount")))
         };
-        let (withheld, all) = tokio::try_join!(withheld, count)?;
+        let (withheld, (all, mut no_amount)) = tokio::try_join!(withheld, count)?;
 
         let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
             let page = |leaving_out: &str| {
@@ -196,7 +212,9 @@ impl StorageSqlx {
             (rows, total as u32)
         } else {
             // Tag filtering with CTE
-            let listed = format!("{COUNTED} {}", leaving_out(&withheld.ids));
+            let leaving_out = leaving_out(&withheld.ids);
+            let listed = format!("{COUNTED} {leaving_out}");
+            let read = format!("{READ} {leaving_out}");
             let tag_id_list = vec!["?"; tag_ids.len()].join(",");
 
             let required_count = if tag_query_mode == QueryMode::All {
@@ -242,7 +260,7 @@ impl StorageSqlx {
             let count_sql = format!(
                 r#"
                 WITH outputs_with_tags AS (
-                    SELECT o.output_id,
+                    SELECT o.satoshis,
                            (SELECT COUNT(*) FROM output_tags_map m
                             WHERE m.output_id = o.output_id
                             AND m.output_tag_id IN ({})
@@ -251,9 +269,9 @@ impl StorageSqlx {
                     JOIN transactions t ON o.transaction_id = t.transaction_id
                     WHERE o.user_id = ? AND o.spendable = 1 AND {}{}
                 )
-                SELECT COUNT(*) as total FROM outputs_with_tags WHERE tag_count >= ?
+                SELECT {TOTALS} FROM outputs_with_tags o WHERE tag_count >= ?
                 "#,
-                tag_id_list, listed, basket_filter
+                tag_id_list, read, basket_filter
             );
 
             let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), tag_ids);
@@ -262,9 +280,13 @@ impl StorageSqlx {
                 .fetch_one(&self.reader)
                 .await?;
             let total: i64 = count_row.get("total");
+            no_amount = count_row.get("no_amount");
 
             (rows, total as u32)
         };
+        if no_amount > 0 {
+            self.name_no_amounts(user_id, basket_id).await?;
+        }
 
         // Convert rows to WalletOutput
         let mut outputs: Vec<WalletOutput> = Vec::new();
@@ -341,7 +363,7 @@ impl StorageSqlx {
             };
 
             outputs.push(WalletOutput {
-                satoshis: satoshis as u64,
+                satoshis: of_row(format_args!("output {output_id}"), satoshis)?,
                 locking_script,
                 spendable: spendable != 0,
                 custom_instructions,
@@ -414,6 +436,25 @@ impl StorageSqlx {
             beef,
             outputs,
         })
+    }
+
+    /// Says which spendable outputs of the user's hold no amount, of `basket_id`
+    /// where one is listed. Read only where a listing's count met one.
+    async fn name_no_amounts(&self, user_id: i64, basket_id: Option<i64>) -> Result<()> {
+        let basket = basket_id.map_or("", |_| "AND o.basket_id = ?");
+        let sql = format!(
+            "SELECT o.output_id, o.satoshis FROM outputs o \
+             JOIN transactions t ON o.transaction_id = t.transaction_id \
+             WHERE o.user_id = ? AND o.spendable = 1 AND {READ} AND o.satoshis < 0 {basket}"
+        );
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
+        let rows = bind_all(query, basket_id).fetch_all(&self.reader).await?;
+        let mut no_amounts = NotAmounts::default();
+        for row in &rows {
+            no_amounts.read(row.get("output_id"), row.get("satoshis"));
+        }
+        no_amounts.warn("listOutputs");
+        Ok(())
     }
 }
 
