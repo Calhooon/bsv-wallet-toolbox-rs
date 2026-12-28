@@ -143,6 +143,10 @@ pub(crate) async fn word_evidence_on(
             return Ok(Some(WordEvidence::Checked));
         }
     }
+    // What a retire's guard reads: one it does not hold for this is ended.
+    if super::held::beaten_at_depth_on(conn, txid).await? {
+        return Ok(Some(WordEvidence::Checked));
+    }
     Ok(unchecked)
 }
 

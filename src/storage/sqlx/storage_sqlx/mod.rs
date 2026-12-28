@@ -330,6 +330,8 @@ pub struct StorageSqlx {
     /// The transactions a BEEF walk asked the providers a proof of a moment
     /// ago: no walk asks again until the interval has passed.
     proof_asks: Arc<super::create_action::ProofAsks>,
+    /// What the status sources last said of a held payment presented again.
+    repeat_asks: Arc<super::repeat_asks::RepeatAsks>,
     /// The posts in flight in this process (`post_record.rs`, #945).
     pub(in crate::storage::sqlx) posts_in_flight: Arc<crate::storage::PostsInFlight>,
     /// The host's pace for offering a payment again, and when the next
@@ -381,6 +383,7 @@ impl Clone for StorageSqlx {
             broadcast_memory: Arc::clone(&self.broadcast_memory),
             in_flight_picks: Arc::clone(&self.in_flight_picks),
             proof_asks: Arc::clone(&self.proof_asks),
+            repeat_asks: Arc::clone(&self.repeat_asks),
             posts_in_flight: Arc::clone(&self.posts_in_flight),
             offer_clock: Arc::clone(&self.offer_clock),
             withheld: Arc::clone(&self.withheld),
@@ -548,6 +551,7 @@ impl StorageSqlx {
             broadcast_memory,
             in_flight_picks: Default::default(),
             proof_asks: Default::default(),
+            repeat_asks: Default::default(),
             posts_in_flight: Default::default(),
             offer_clock: Default::default(),
             withheld: Default::default(),
@@ -727,6 +731,11 @@ impl StorageSqlx {
     /// The proofs the BEEF walks of this store asked for a moment ago.
     pub(crate) fn proof_asks(&self) -> &super::create_action::ProofAsks {
         &self.proof_asks
+    }
+
+    /// What the status sources last said of a held payment presented again.
+    pub(super) fn repeat_asks(&self) -> &super::repeat_asks::RepeatAsks {
+        &self.repeat_asks
     }
 
     /// The writer pool, exactly one connection. A statement run on it asks

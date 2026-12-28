@@ -9,9 +9,7 @@
 //! - "basket insertion" - Custom output in specified basket, no effect on balance
 
 use crate::error::{Error, Result};
-use crate::services::broadcast_memory::{
-    BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
-};
+use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::storage::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
 pub(super) use crate::wallet::internalize_args::{
@@ -36,7 +34,8 @@ use super::internalize_answer::{self, DoorAnswer};
 use super::post_record::PostStart;
 use super::recovery_records;
 use super::storage_sqlx::{
-    store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
+    history_when_taken, store_validated_proof_on, InstanceNote, StoreProofOutcome,
+    ValidatedProofRow,
 };
 use super::StorageSqlx;
 
@@ -166,6 +165,8 @@ pub async fn internalize_action_internal(
     if let Some(ref etx) = existing_tx {
         validate_merge_status(&etx.status)?;
     }
+
+    let is_refuted = competitor.as_ref().is_some_and(|c| c.standing.is_some());
 
     // A presentation a competitor's checked proof refutes (reading 11's
     // second case): reading 7's answer, the competitor and `failed`; no
@@ -320,6 +321,11 @@ pub async fn internalize_action_internal(
     // new row of this user written held (no checked proof, no recorded
     // take), whatever request the store already holds for the txid.
     let mut door_posts = false;
+    // Whether this is a repeat of a received payment that is held still, and
+    // whether the status sources are asked about it: no node's word of it is
+    // on record.
+    let mut held_again = false;
+    let mut door_asks = false;
 
     let transaction_id = if is_merge {
         let etx = existing_tx
@@ -416,6 +422,39 @@ pub async fn internalize_action_internal(
                         .await?;
                 }
             }
+        } else if !etx.is_outgoing
+            && matches!(
+                etx.status,
+                TransactionStatus::Sending | TransactionStatus::Unproven
+            )
+        {
+            // A received payment presented again with its checked proof: the
+            // proof is taken in this write, whatever word the payment stood
+            // on. The reference moves a `nosend` target alone
+            // (`storage/methods/internalizeAction.ts:547-556`).
+            if let Some(vb) = &validated_bump {
+                proof_stored = take_repeated_proof(&mut tx, &txid, &raw_tx, vb, now).await?;
+            } else if etx.status == TransactionStatus::Sending {
+                // Answered by what is known now: a word on record that takes
+                // it lifts it in this write. Short of a node's word the
+                // status sources are asked about it below, and it is taken by
+                // this call where one holds it. Nothing is posted for a
+                // repeat: the send-waiting pass offers it at its own pace.
+                let lifted = super::held_receipts::was_taken(&mut tx, &txid).await?
+                    && super::competitor_proof::apply_take_on(
+                        &mut tx,
+                        &competitor.clone().unwrap_or_default(),
+                        &[],
+                        super::competitor_proof::TakeRows::Held,
+                        now,
+                    )
+                    .await?
+                        == super::competitor_proof::TakeApplied::Applied;
+                held_again = !lifted;
+                door_asks = held_again
+                    && !is_refuted
+                    && !super::held_receipts::a_node_holds(&mut tx, &txid).await?;
+            }
         }
 
         tx_id
@@ -449,9 +488,9 @@ pub async fn internalize_action_internal(
         // proof and no broadcaster's take the transaction is HELD, written
         // `sending`, the word the wallet's own untaken transaction carries:
         // the balance and `listOutputs` leave its received outputs out and
-        // no allocator offers them. Taken is a recorded take or a stored
+        // no allocator offers them. Taken is a node's word or a stored
         // proof whose root was checked (`held_receipts::was_taken`):
-        // `broadcast_seen` holds `accepted`, `seen` or `mined` for the txid,
+        // `broadcast_seen` holds `seen` or `mined` for the txid,
         // or a `proven_txs` row is stored for it that `proof_root_checks`
         // records (`checked_proof_condition`); a request's word alone is
         // not read. The door's own post records its take when it draws one
@@ -466,6 +505,9 @@ pub async fn internalize_action_internal(
             "unproven"
         };
         door_posts = status == "sending";
+        if has_proof && !proof_stored {
+            record_deferred_proof(&mut tx, &txid).await?;
+        }
 
         let result = sqlx::query(
             r#"
@@ -738,6 +780,7 @@ pub async fn internalize_action_internal(
     }
 
     recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
+    super::beaten::withhold_on(&mut tx, &txid, &input_outpoints).await?;
     // A payment that stands may have spent one of them before it came here.
     super::stored_spenders::close_inserted_if_spent(&mut tx, &inserted).await?;
     super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
@@ -748,11 +791,12 @@ pub async fn internalize_action_internal(
     // Step 11: Synchronous broadcast of a held presentation.
     // The door posts once to each named instance for EACH USER'S
     // presentation of a transaction the store holds no checked proof of
-    // and no recorded take for (DECISIONS 29.1 and 30, reading 11),
+    // and no node's word for (DECISIONS 29.1 and 30, reading 11),
     // whatever request already stands for the txid: another user's
     // `nosend`, `unsent`, `sending` or `unmined` request, or an `invalid` or
     // `doubleSpend` word, is no verdict for this user. A merge (a repeat by
-    // this user) posts nothing. Before this the door posted only a request
+    // this user) posts nothing: one held short of a node's word is asked
+    // about (`ask_of_held`). Before this the door posted only a request
     // this call created.
     // TS parity: wallet-toolbox storage/methods/internalizeAction.ts:598-623
     // (newInternalize), which calls shareReqsWithWorld inline when `pr.isNew`
@@ -784,6 +828,19 @@ pub async fn internalize_action_internal(
             crate::storage::broadcast::post_broadcast_status_write_failed(&txid, &e);
         }
         answer.results(&txid)
+    } else if let (true, Some(services)) = (door_asks, &services) {
+        let check = competitor.unwrap_or_default();
+        ask_of_held(storage, &**services, &txid, &check)
+            .await
+            .results(&txid)
+    } else if held_again {
+        match competitor.and_then(|c| c.standing) {
+            Some(standing) => DoorAnswer::Refuted {
+                competitor: Some(standing.txid),
+            },
+            None => DoorAnswer::no_answer(),
+        }
+        .results(&txid)
     } else {
         (None, None)
     };
@@ -1238,6 +1295,71 @@ async fn insert_proven_tx_from_bump(
     }
 }
 
+/// Take the checked proof a received payment is presented again with, on the
+/// call's own write: the proof stored, every row of the txid `completed` with
+/// it linked and the request with them. Returns whether it is stored. One the
+/// proof gate defers is not: its root was checked all the same, so the payment
+/// is `unproven` and its request `unmined`, as a payment first presented with
+/// it is, and the proof pass stores the proof once the header has aged.
+async fn take_repeated_proof(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    raw_tx: &[u8],
+    vb: &ValidatedBump,
+    now: chrono::DateTime<Utc>,
+) -> Result<bool> {
+    use super::proof_completion::{complete_on_proof, CheckedProof};
+    let checked = match insert_proven_tx_from_bump(conn, txid, raw_tx, vb).await? {
+        Some(id) => CheckedProof::read_on(conn, txid, id)
+            .await?
+            .map(|p| (id, p)),
+        None => None,
+    };
+    if let Some((proven_tx_id, proof)) = checked {
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
+        )
+        .bind(proven_tx_id)
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+        complete_on_proof(conn, &proof, now).await?;
+        return Ok(true);
+    }
+    sqlx::query(
+        "UPDATE transactions SET status = 'unproven', updated_at = ? \
+         WHERE txid = ? AND is_outgoing = 0 AND status = 'sending'",
+    )
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(concat!(
+        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ?, history = ",
+        history_when_taken!(),
+        " WHERE txid = ? AND status <> 'completed'"
+    ))
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    record_deferred_proof(conn, txid).await?;
+    Ok(false)
+}
+
+/// The word a checked proof the proof gate defers is until it is stored: a
+/// block holds it, so a node does (`chain`, `seen`).
+async fn record_deferred_proof(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    super::held_receipts::record_take_on(
+        conn,
+        txid,
+        BROADCAST_PROVIDER_CHAIN,
+        BROADCAST_STATUS_SEEN,
+    )
+    .await
+}
+
 /// Creates a proven transaction request for an internalized transaction.
 ///
 /// On the non-merge path the req is created `'unsent'` and then immediately
@@ -1460,9 +1582,11 @@ async fn restore_inputs_to_spendable(
 /// the already validated atomic beef", ts-stack@edf6e03
 /// `storage/methods/internalizeAction.ts:700-720`).
 ///
-/// - TAKEN: an instance accepted it (an "already known" ack included), or
-///   a refusal the status sources contradict. The take is written as
+/// - TAKEN: an instance's answer is a node's word (an "already known" ack of
+///   an explorer included), or the status sources hold it after a refusal. The take is written as
 ///   [`record_door_take`] writes it; the answer is `DoorAnswer::Taken`.
+/// - RECEIVED BY A BROADCASTER, no node's word beside it: recorded, and the
+///   payment is held (`TakeApplied::Short`), the answer `DoorAnswer::Held`.
 /// - TAKEN BY NOBODY (every refusal, a double-spend word named or not, an
 ///   orphan-mempool hold, a transient word, no broadcaster reached, no
 ///   services configured): a hint (bsv-stack-lean #66). Each instance's
@@ -1512,7 +1636,30 @@ async fn broadcast_new_internalized_req(
     };
 
     let txids = [txid.to_string()];
-    let results_vec = match services.post_beef(atomic_beef, &txids).await {
+    // Everything that waits on others is asked here, with no queue of a
+    // manager held, and no write is open.
+    let asked = async {
+        let answer = services.post_beef_to_a_node(atomic_beef, &txids).await;
+        // A refusal: the payer may have already broadcast this tx; a status
+        // source that holds it makes it a success. An acceptance that
+        // carries no entry for this transaction (a bundle accepted with no
+        // word about it) is read the same way.
+        let ask = answer.as_ref().is_ok_and(|results| {
+            internalize_answer::takes_of(results, txid).is_empty()
+                && (internalize_answer::any_refusal(results, txid)
+                    || internalize_answer::unnamed_success(results, txid))
+        });
+        let alive = ask
+            && super::process_action::reconcile_tx_status_via_services(&*services, txid)
+                .await
+                .is_alive();
+        (answer, alive)
+    };
+    let ((answer, alive), back) = crate::storage::door_wait::apart(asked).await;
+    if let Err(e) = back {
+        return (DoorAnswer::no_answer(), Err(e));
+    }
+    let results_vec = match answer {
         Ok(r) => r,
         Err(e) => {
             let written = storage
@@ -1543,26 +1690,53 @@ async fn broadcast_new_internalized_req(
 
     // A take is read per txid (`internalize_answer::accepting_instances`):
     // an instance whose success names another txid did not take this one.
-    let accepting = internalize_answer::accepting_instances(&results_vec, txid);
+    let accepting = internalize_answer::takes_of(&results_vec, txid);
     let success = !accepting.is_empty();
 
-    if !success {
-        // A refusal: the payer may have already broadcast this tx; a status
-        // source that holds it makes it a success.
-        // An acceptance that carries no entry for this transaction (a
-        // bundle accepted with no word about it) is read the same way.
-        let alive = (internalize_answer::any_refusal(&results_vec, txid)
-            || internalize_answer::unnamed_success(&results_vec, txid))
-            && super::process_action::reconcile_tx_status_via_services(&*services, txid)
-                .await
-                .is_alive();
+    // Refused but held by a status source is a success.
+    if !success && !alive {
+        let status = internalize_answer::held_status(&results_vec, txid);
+        let competitors = internalize_answer::named_competitors(&results_vec);
+        // The history's word is the answer's status (one rule,
+        // `internalize_answer::held_status`).
+        let word = internalize_answer::status_word(status);
+        let instances: Vec<InstanceNote> =
+            results_vec.iter().map(|r| instance_note(r, txid)).collect();
+        let written = storage
+            .record_door_post_note(
+                txid,
+                user,
+                own_request,
+                internalize_answer::answered(&results_vec, txid),
+                word,
+                &instances,
+                &competitors,
+            )
+            .await;
+        tracing::warn!(
+            txid = %txid,
+            outcome = word,
+            "internalize: broadcast drew no accepting word: a hint; the transaction stays held"
+        );
+        return (
+            DoorAnswer::Held {
+                status,
+                competitors,
+            },
+            written,
+        );
+    }
 
-        if !alive {
-            let status = internalize_answer::held_status(&results_vec, txid);
-            let competitors = internalize_answer::named_competitors(&results_vec);
-            // The history's word is the answer's status (one rule,
-            // `internalize_answer::held_status`).
-            let word = internalize_answer::status_word(status);
+    // Success (accepted, already known, or reconciled-alive).
+    let takers: Vec<(&str, &str)> = if success {
+        accepting
+    } else {
+        vec![(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)]
+    };
+    match record_door_take(storage, check, &takers).await {
+        Ok(super::competitor_proof::TakeApplied::Short) => {
+            // A broadcaster has the bytes, or a node holds it where the host
+            // asks for the proof: valid, held, and asked after.
             let instances: Vec<InstanceNote> =
                 results_vec.iter().map(|r| instance_note(r, txid)).collect();
             let written = storage
@@ -1570,44 +1744,61 @@ async fn broadcast_new_internalized_req(
                     txid,
                     user,
                     own_request,
-                    internalize_answer::answered(&results_vec, txid),
-                    word,
+                    true,
+                    "serviceError",
                     &instances,
-                    &competitors,
+                    &[],
                 )
                 .await;
-            tracing::warn!(
-                txid = %txid,
-                outcome = word,
-                "internalize: broadcast drew no accepting word: a hint; the transaction stays held"
-            );
-            return (
-                DoorAnswer::Held {
-                    status,
-                    competitors,
-                },
-                written,
-            );
+            (DoorAnswer::no_answer(), written)
         }
-        // Refused but held by a status source: fall through to success.
-    }
-
-    // Success (accepted, already known, or reconciled-alive).
-    let takers: Vec<(&str, &str)> = if success {
-        accepting
-            .iter()
-            .map(|name| (*name, BROADCAST_STATUS_ACCEPTED))
-            .collect()
-    } else {
-        vec![(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)]
-    };
-    match record_door_take(storage, check, &takers).await {
         Ok(super::competitor_proof::TakeApplied::Refused { competitor }) => {
             (DoorAnswer::Refuted { competitor }, Ok(()))
         }
         Ok(super::competitor_proof::TakeApplied::Applied) => (DoorAnswer::Taken, Ok(())),
         Ok(super::competitor_proof::TakeApplied::Withheld) => (DoorAnswer::no_answer(), Ok(())),
         Err(e) => (DoorAnswer::Taken, Err(e)),
+    }
+}
+
+/// Ask the status sources about a held payment presented again, by its id:
+/// one read, or the answer of the last one while that is young
+/// (`repeat_asks.rs`), over within the door's wait for a node's word, with no
+/// write open and no queue of a manager held. Where one holds it the payment is
+/// taken as a take of the door's post is; any other answer, and none in time,
+/// leaves it held. No broadcaster is handed anything.
+async fn ask_of_held(
+    storage: &StorageSqlx,
+    services: &dyn crate::services::WalletServices,
+    txid: &str,
+    check: &super::competitor_proof::CompetitorCheck,
+) -> DoorAnswer {
+    let read = super::process_action::reconcile_tx_status_via_services(services, txid);
+    let asked = storage.repeat_asks().said_of(txid, read);
+    let (said, back) = crate::storage::door_wait::apart(asked).await;
+    if !said.is_alive() {
+        return DoorAnswer::no_answer();
+    }
+    let source = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
+    let taken = match back {
+        Ok(()) => record_door_take(storage, check, &source).await,
+        Err(e) => Err(e),
+    };
+    use super::competitor_proof::TakeApplied;
+    match taken {
+        Ok(TakeApplied::Applied) => DoorAnswer::Taken,
+        Ok(TakeApplied::Refused { competitor }) => DoorAnswer::Refuted { competitor },
+        Ok(TakeApplied::Short | TakeApplied::Withheld) => DoorAnswer::no_answer(),
+        Err(e) => {
+            // Not counted, and answered so: a later word takes it.
+            tracing::warn!(
+                txid = %txid,
+                error = %e,
+                marker = "held_payment_take_not_written",
+                "internalize: a status source holds the payment and the take was not written: it is held"
+            );
+            DoorAnswer::no_answer()
+        }
     }
 }
 

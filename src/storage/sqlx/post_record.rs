@@ -858,6 +858,11 @@ mod tests {
             data: None,
             orphan_mempool: false,
             service_error: false,
+            taken_by: if status == "success" {
+                crate::services::TakenBy::Node
+            } else {
+                crate::services::TakenBy::Broadcaster
+            },
             holding: match status {
                 "success" => Holding::Holds,
                 "465" | "rejected" | "invalid" => Holding::DoesNotHold,

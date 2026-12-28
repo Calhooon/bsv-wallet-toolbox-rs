@@ -11,6 +11,8 @@ This module provides the storage layer for the wallet toolbox, defining traits f
 |------|---------|
 | `mod.rs` | Module root; exports traits and conditionally compiles storage backends |
 | `beef_verification.rs` | BEEF verification; `beef_verification/received.rs` is the one check of a received BEEF both `internalizeAction` doors call |
+| `door_wait.rs` | The receive door's wait for a broadcaster (`apart`) holds none of a manager's queues: they are left for the wait and taken again after it; a switch of the active waits for the doors |
+| `received.rs` | What a received payment is taken on (`ReceivedTake`) and the typed read of one (`ReceivedStanding`: `ReceivedState`, `ReceivedWord`) |
 | `fees.rs` | The size of a transaction and the fee this build charges for it, under every feature set: the store's change, the wallet's draft check and a host's read (#1014) |
 | `in_flight.rs`, `host_post.rs` | The guard of a post in flight (`PostInFlight`), and the handle of a host's own post (`HostPost`) |
 | `traits.rs` | Core trait definitions, associated types, and `TrxToken` (921 lines) |
@@ -52,6 +54,7 @@ Read-only operations for querying wallet state:
 | `find_output_baskets()` | Query output baskets |
 | `find_outputs()` | Query UTXOs with filters |
 | `find_proven_tx_reqs()` | Query proof requests |
+| `received_standing()` | Where a received payment stands (held, taken, ended), on which word, and on which it is taken (`received.rs`); a remote store refuses |
 | `list_actions()` | List transactions for a user |
 | `list_certificates()` | List certificates for a user |
 | `list_outputs()` | List outputs for a user |
@@ -105,6 +108,7 @@ Full provider interface (extends `WalletStorageSync`):
 | `checks_received_beef_in_process()` | Whether this storage's own `internalize_action` checks a received BEEF in the wallet's process (default false: the wallet checks it first; `StorageSqlx` true; `WalletStorageManager` answers for its active store) |
 | `host_post()` | The start of a post the host makes itself by the chain services alone (#1020): the guard and the start over what its bytes carry whole, refused (`FailedAncestor`) where a payment it names or carries has ended; answers a `HostPost`, whose `report(&words)` writes what the store's own post writes, about the payments the store held at the start and no other (by `report_host_post()`, which a host does not call). `StorageSqlx` real, the manager its active store's, a remote store and the default a refusal (`InvalidOperation`) |
 | `set_services()` | Set `WalletServices` instance (required before blockchain operations) |
+| `set_received_take()` | The least word a received payment is taken on (`WalletOptions::received_take`); a remote store takes the default alone |
 
 ### MonitorStorage
 

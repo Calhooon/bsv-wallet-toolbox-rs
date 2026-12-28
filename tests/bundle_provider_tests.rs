@@ -222,7 +222,7 @@ async fn nothing_sent_is_said_and_nothing_is_recorded() {
 /// The receive door, Arcade the broadcaster, a payment whose path checks
 /// and whose proof row the store does not take yet (its block above the
 /// proof gate): counted at once, on the path's root the tracker confirmed;
-/// nothing is posted and no take is recorded.
+/// nothing is posted, and what is recorded is that a node holds it.
 #[tokio::test]
 async fn a_payment_whose_proof_waits_is_counted_on_its_checked_root() {
     let root = PrivateKey::random();
@@ -262,5 +262,6 @@ async fn a_payment_whose_proof_waits_is_counted_on_its_checked_root() {
         .broadcast_records(None, std::slice::from_ref(&t))
         .await
         .unwrap();
-    assert!(takes.is_empty(), "{takes:?}");
+    let takes: Vec<_> = takes.iter().map(|t| (&*t.provider, &*t.status)).collect();
+    assert_eq!(takes, [("chain", "seen")]);
 }

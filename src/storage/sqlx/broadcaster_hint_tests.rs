@@ -133,6 +133,7 @@ fn word(txid: &str, status: &str, double_spend: bool, competitor: Option<&str>) 
             data: Some(status.to_string()),
             orphan_mempool: false,
             service_error: false,
+            taken_by: crate::services::TakenBy::Broadcaster,
             holding: crate::services::Holding::NotKnown,
             block_hash: None,
             block_height: None,

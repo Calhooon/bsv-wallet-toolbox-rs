@@ -89,6 +89,11 @@ fn entry(txid: &str, status: &str, data: &str) -> PostTxResultForTxid {
         data: Some(data.to_string()),
         orphan_mempool: false,
         service_error: false,
+        taken_by: if status == "success" {
+            bsv_wallet_toolbox_rs::services::TakenBy::Node
+        } else {
+            bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster
+        },
         holding: match status {
             "success" => Holding::Holds,
             "465" => Holding::DoesNotHold,
@@ -116,6 +121,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
             None,
             each(&|t| PostTxResultForTxid {
                 double_spend: true,
+                taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
                 holding: Holding::Holds,
                 ..entry(t, "error", "DOUBLE_SPEND_ATTEMPTED")
             }),
@@ -125,6 +131,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
             None,
             each(&|t| PostTxResultForTxid {
                 orphan_mempool: true,
+                taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
                 holding: Holding::Holds,
                 ..entry(t, "error", "SEEN_IN_ORPHAN_MEMPOOL")
             }),
@@ -136,6 +143,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
             None,
             each(&|t| PostTxResultForTxid {
                 service_error: true,
+                taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
                 holding: Holding::NotKnown,
                 ..entry(t, "error", "the service failed")
             }),

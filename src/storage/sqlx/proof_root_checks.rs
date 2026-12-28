@@ -62,6 +62,7 @@ pub(crate) async fn confirm_held_root_on(
     merkle_root: &str,
 ) -> Result<()> {
     record_root_checked_on(conn, txid, height, merkle_root).await?;
+    super::beaten::proven_on(conn, txid, None).await?;
     super::contested_change::record_standing_on(conn, txid, chrono::Utc::now()).await
 }
 

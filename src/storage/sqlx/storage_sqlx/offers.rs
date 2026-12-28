@@ -212,13 +212,16 @@ pub(super) async fn whose_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> R
 pub(super) enum WaitingAct {
     Offer(TableProvenTxReq),
     EndHold(TableProvenTxReq),
+    /// Its status alone: a broadcaster has its bytes, and no node's word is
+    /// known.
+    ReadStatus(TableProvenTxReq),
 }
 
 impl WaitingAct {
     /// The payment it is about.
     pub(super) fn txid(&self) -> &str {
         match self {
-            Self::Offer(req) | Self::EndHold(req) => &req.txid,
+            Self::Offer(req) | Self::EndHold(req) | Self::ReadStatus(req) => &req.txid,
         }
     }
 }
@@ -273,7 +276,9 @@ impl StorageSqlx {
 
     /// Of `reqs`, the payments no broadcaster has taken, what is due at
     /// `now`: the ends to ask for, whether or not the broadcasters are left
-    /// alone, then the offers, least recently tried first. One never
+    /// alone, then the offers, least recently tried first, then the received
+    /// payments held on a broadcaster's receipt of their bytes, whose status
+    /// is read at every pass for the pace's threshold after each post. One never
     /// tried by this pass is due a minute after a door last wrote it (its own
     /// post may still be out), also while the broadcasters are left alone.
     pub(super) async fn waiting_due(
@@ -285,6 +290,7 @@ impl StorageSqlx {
         let pace = self.offer_pace()?;
         let mut ended = Vec::new();
         let mut due = Vec::new();
+        let mut read = Vec::new();
         for req in reqs {
             let offers = Offers::read(&req.history);
             let is_due = if offers.tried.is_none() {
@@ -312,11 +318,31 @@ impl StorageSqlx {
             if is_due {
                 // Least recently tried first.
                 due.push((offers.tried.unwrap_or(req.updated_at), req));
+            } else if offers
+                .last
+                .is_some_and(|last| !has_waited(last, pace.threshold, now))
+                && self.waits_for_a_nodes_word(&req.txid).await?
+            {
+                read.push(WaitingAct::ReadStatus(req));
             }
         }
         due.sort_by_key(|(turn, _)| *turn);
         ended.extend(due.into_iter().map(|(_, req)| WaitingAct::Offer(req)));
+        ended.extend(read);
         Ok(ended)
+    }
+
+    /// Is every live row of `txid` a held receipt?
+    pub(super) async fn held_receipt(&self, txid: &str) -> Result<bool> {
+        let mut conn = self.pool().acquire().await?;
+        super::super::held_receipts::only_held_receipts(&mut conn, txid).await
+    }
+
+    /// Is `txid` a received payment held on a broadcaster's receipt of its
+    /// bytes?
+    async fn waits_for_a_nodes_word(&self, txid: &str) -> Result<bool> {
+        let mut conn = self.pool().acquire().await?;
+        super::super::held_receipts::held_on_its_bytes(&mut conn, txid).await
     }
 
     /// Every offer of the received payment `txid` was made. Its hold ends
@@ -342,9 +368,9 @@ impl StorageSqlx {
         // where a competitor's proof keeps the take from being applied.
         let alive = reconcile_tx_status_via_services(services, txid).await;
         if alive.is_alive() {
-            let chain = [BROADCAST_PROVIDER_CHAIN];
-            let taken = self.promote_taken(txid, &chain, BROADCAST_STATUS_SEEN);
-            if taken.await? {
+            let chain = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
+            let taken = self.promote_taken(txid, &chain);
+            if taken.await? && !self.held_receipt(txid).await? {
                 return Ok("unproven");
             }
         }

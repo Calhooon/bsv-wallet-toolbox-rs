@@ -1242,19 +1242,10 @@ async fn review_status_leaves_the_descendants_of_a_failed_root_with_chain_eviden
     );
 }
 
-/// Review 3 F3 of bsv-wallet-cli #44: internalizeAction's post-broadcast
-/// site. The payment is committed and posted; the req's advance to
-/// `unmined` after the post answers busy. The call answers its success, the
-/// marker `post_broadcast_status_write_failed` is logged with the txid, the
-/// req stays `unsent`, and the monitor's send-waiting pass re-posts it and
-/// writes `unmined`.
-#[tokio::test]
-async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_send_waiting_heals_it(
-) {
-    let (_dir, wallet) = wallet().await;
-    wallet
-        .storage()
-        .set_services(std::sync::Arc::new(MockWalletServices::new()));
+/// A payment to the wallet, not mined, and its txid.
+fn a_received_payment(
+    wallet: &Wallet<StorageSqlx, MockWalletServices>,
+) -> (InternalizeActionArgs, String) {
     let mut parent = Transaction::new();
     let mut parent_input = TransactionInput::new(crate::tid(&"33".repeat(32)), 0);
     parent_input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
@@ -1276,7 +1267,7 @@ async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_s
     });
     let txid = tx.id();
     let mut beef = Beef::new();
-    let parent_height = above_genesis(&wallet, 1);
+    let parent_height = above_genesis(wallet, 1);
     let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
         crate::tid(&parent_txid),
         parent_height,
@@ -1284,30 +1275,86 @@ async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_s
     beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
     beef.merge_transaction(tx);
     let atomic = beef.to_binary_atomic(crate::tid(&txid)).unwrap();
+    let args = InternalizeActionArgs {
+        tx: atomic,
+        outputs: vec![InternalizeOutput {
+            output_index: 0,
+            protocol: "basket insertion".to_string(),
+            payment_remittance: None,
+            insertion_remittance: Some(BasketInsertion {
+                basket: "post-broadcast".to_string(),
+                custom_instructions: None,
+                tags: None,
+            }),
+        }],
+        description: "a busy door test".to_string(),
+        labels: None,
+        seek_permission: None,
+    };
+    (args, txid)
+}
+
+/// A held payment presented again, a status source holding it, while the
+/// write of the take answers busy: it is held still, and the next repeat is
+/// taken on what was heard, with no second read.
+#[tokio::test]
+async fn a_word_heard_beside_a_busy_store_takes_the_payment_at_the_next_repeat() {
+    use crate::services::mock::MockResponse;
+    let (_dir, wallet) = wallet().await;
+    let (args, txid) = a_received_payment(&wallet);
+    let known = crate::services::TxStatusDetail {
+        txid: txid.clone(),
+        status: "known".to_string(),
+        ..Default::default()
+    };
+    let services = MockWalletServices::builder()
+        .post_beef_response(MockResponse::Success(vec![]))
+        .get_status_for_txids_response(MockResponse::Success(crate::GetStatusForTxidsResult {
+            name: "a source".to_string(),
+            status: "success".to_string(),
+            error: None,
+            results: vec![known],
+        }))
+        .build();
+    let services = std::sync::Arc::new(services);
+    wallet.storage().set_services(services.clone());
+    let presented = || wallet.internalize_action(args.clone(), Some(ORIGINATOR));
+    let is_held = |answer| matches!(answer, Err(bsv_rs::Error::WalletReviewActions(_)));
+    let calls = || ["post_beef", "get_status_for_txids"].map(|m| services.call_count(m));
+
+    assert!(is_held(presented().await));
+    wallet.storage().busy_next_status_write();
+    assert!(is_held(presented().await));
+    assert!(!wallet.storage().take_busy_next_status_write(), "reached");
+    let words = tx_and_req(&wallet, &txid).await;
+    assert_eq!(words, ("sending".to_string(), "unsent".to_string()));
+
+    assert!(presented().await.unwrap().accepted);
+    let words = tx_and_req(&wallet, &txid).await;
+    assert_eq!(words, ("unproven".to_string(), "unmined".to_string()));
+    assert_eq!(calls(), [1, 1]);
+}
+
+/// Review 3 F3 of bsv-wallet-cli #44: internalizeAction's post-broadcast
+/// site. The payment is committed and posted; the req's advance to
+/// `unmined` after the post answers busy. The call answers its success, the
+/// marker `post_broadcast_status_write_failed` is logged with the txid, the
+/// req stays `unsent`, and the monitor's send-waiting pass re-posts it and
+/// writes `unmined`.
+#[tokio::test]
+async fn a_busy_status_write_after_an_internalize_broadcast_is_its_success_and_send_waiting_heals_it(
+) {
+    let (_dir, wallet) = wallet().await;
+    wallet
+        .storage()
+        .set_services(std::sync::Arc::new(MockWalletServices::new()));
+    let (args, txid) = a_received_payment(&wallet);
 
     let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let _capture = tracing::subscriber::set_default(LogCapture(logs.clone()));
     wallet.storage().busy_next_status_write();
     let result = wallet
-        .internalize_action(
-            InternalizeActionArgs {
-                tx: atomic,
-                outputs: vec![InternalizeOutput {
-                    output_index: 0,
-                    protocol: "basket insertion".to_string(),
-                    payment_remittance: None,
-                    insertion_remittance: Some(BasketInsertion {
-                        basket: "post-broadcast".to_string(),
-                        custom_instructions: None,
-                        tags: None,
-                    }),
-                }],
-                description: "a busy door test".to_string(),
-                labels: None,
-                seek_permission: None,
-            },
-            Some(ORIGINATOR),
-        )
+        .internalize_action(args, Some(ORIGINATOR))
         .await
         .expect("the payment is committed and posted: the call succeeds");
     assert!(result.accepted);

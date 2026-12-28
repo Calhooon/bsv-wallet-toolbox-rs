@@ -96,8 +96,9 @@ pub use error::{Error, Result, StoreBusyReason};
 
 // Re-export storage types
 pub use storage::{
-    AuthId, MonitorStorage, ProofIngestOutcome, WalletStorageProvider, WalletStorageReader,
-    WalletStorageSync, WalletStorageWriter,
+    AuthId, MonitorStorage, ProofIngestOutcome, ReceivedStanding, ReceivedState, ReceivedTake,
+    ReceivedWord, WalletStorageProvider, WalletStorageReader, WalletStorageSync,
+    WalletStorageWriter,
 };
 
 // Broadcast classification is feature-independent
@@ -132,7 +133,7 @@ pub use services::{
     FallbackChainTracker, FiatCurrency, FiatExchangeRates, GetMerklePathResult, GetRawTxResult,
     GetScriptHashHistoryResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
     GetUtxoStatusResult, Holding, NLockTimeInput, PostBeefResult, PostTxResultForTxid,
-    ScriptHistoryItem, ServiceCallHistory, ServiceCollection, Services, ServicesOptions,
+    ScriptHistoryItem, ServiceCallHistory, ServiceCollection, Services, ServicesOptions, TakenBy,
     TxStatusDetail, UtxoDetail, UtxoLead, UtxoLeads, WalletServices, WhatsOnChain,
     WhatsOnChainConfig, ARCADE_V2_MAINNET, TX_STATUS_ORPHAN,
 };

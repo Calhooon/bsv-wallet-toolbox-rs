@@ -35,6 +35,7 @@ mod abort_action;
 mod abort_recovery;
 #[cfg(test)]
 mod alive_check_tests;
+mod beaten;
 mod broadcast_seen;
 #[cfg(test)]
 mod broadcaster_hint_tests;
@@ -108,6 +109,7 @@ mod refuted_recovery;
 mod reorg_below_the_user_tests;
 #[cfg(test)]
 mod reorg_tests;
+mod repeat_asks;
 #[cfg(test)]
 mod replaced_block_tests;
 mod request_words;

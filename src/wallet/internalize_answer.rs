@@ -9,14 +9,17 @@
 //! (`Error::ReviewActions`, bsv-rs's `WalletReviewActions`, wire code 5)
 //! with the results and the txid, as the reference's
 //! `throwIfUnsuccessfulInternalizeAction` does (ts-stack@11faa7d1
-//! `Wallet.ts:1604-1612`). The message is the reference's sentence, then
+//! `Wallet.ts:1604-1612`). The message is the reference's sentence, then,
+//! for a payment that is held, this crate's own ([`held_sentence`]: valid
+//! and held, on which word, nothing asked of the payer), then
 //! each instance's words as the door recorded them, bounded: each
 //! instance's words to [`MAX_INSTANCE_WORDS_BYTES`], the message to
 //! [`MAX_MESSAGE_BYTES`]. A host reads the class and the statuses, never
 //! the message.
 
 use crate::storage::{
-    ReviewActionResult, ReviewActionResultStatus, SendWithResult, StorageInternalizeActionResult,
+    ReceivedTake, ReceivedWord, ReviewActionResult, ReviewActionResultStatus, SendWithResult,
+    StorageInternalizeActionResult,
 };
 
 /// The bound on one instance's words in the refusal's message, in bytes.
@@ -137,7 +140,8 @@ pub(crate) fn door_words_for(history: &str, user: i64) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The refusal's message: the reference's sentence, then each instance's
+/// The refusal's message: `sentence` (the reference's, and a held
+/// payment's own after it), then each instance's
 /// line ([`instance_line`], already bounded), the whole bounded to
 /// [`MAX_MESSAGE_BYTES`].
 pub(crate) fn message(sentence: &str, lines: &[String]) -> String {
@@ -147,6 +151,33 @@ pub(crate) fn message(sentence: &str, lines: &[String]) -> String {
         message.push_str(line);
     }
     cut(&message, MAX_MESSAGE_BYTES).to_string()
+}
+
+/// What a held payment's answer says beside the reference's sentence: that it
+/// is valid and held, on which word it stands (left out where the store does
+/// not say), what takes it (`least`, the host's), and that nothing is left to
+/// the payer.
+pub(crate) fn held_sentence(word: Option<ReceivedWord>, least: ReceivedTake) -> String {
+    let on = word.map_or(String::new(), |word| format!(": {}", word.said()));
+    let sending = match word {
+        Some(ReceivedWord::Node | ReceivedWord::CheckedProof) => "",
+        _ => "is still being sent and ",
+    };
+    let until = match least {
+        ReceivedTake::Node => "a node holds it",
+        ReceivedTake::CheckedProof => "its proof is checked",
+    };
+    format!(
+        "The payment is valid and held{on}. It {sending}will be counted once {until}; \
+         the payer has nothing more to do."
+    )
+}
+
+/// Is the payment held: every send result that is not `unproven` is
+/// `sending`? One a competitor's checked proof beat reads `failed`.
+pub(crate) fn is_held(result: &StorageInternalizeActionResult) -> bool {
+    let mut sends = result.send_with_results.iter().flatten();
+    needs_review(result) && sends.all(|r| matches!(r.status.as_str(), "sending" | "unproven"))
 }
 
 /// Does the storage result need review: is any send result not
@@ -160,9 +191,11 @@ pub(crate) fn needs_review(result: &StorageInternalizeActionResult) -> bool {
 }
 
 /// The review-actions refusal for a storage result whose send results are
-/// not all `unproven`, else `None` (the call answers `accepted: true`).
+/// not all `unproven`, else `None` (the call answers `accepted: true`);
+/// `held` is [`held_sentence`] for a payment that is held.
 pub(crate) fn held_refusal(
     result: &StorageInternalizeActionResult,
+    held: Option<String>,
     words: &[String],
 ) -> Option<bsv_rs::wallet::ReviewActionsRefusal> {
     if !needs_review(result) {
@@ -181,6 +214,9 @@ pub(crate) fn held_refusal(
         None,
         None,
     );
+    if let Some(held) = held {
+        refusal.message = format!("{} {held}", refusal.message);
+    }
     refusal.message = message(&refusal.message, words);
     Some(refusal)
 }

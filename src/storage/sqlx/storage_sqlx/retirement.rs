@@ -333,17 +333,11 @@ impl StorageSqlx {
     /// applies a take (`competitor_proof::apply_take_on`): the request
     /// `unmined` from every word but `completed` (and from no word that
     /// ended it beside rows none of which is live), every row of the txid
-    /// neither `failed` nor `completed` `unproven`, each `provider` recorded
-    /// with `word`. Returns whether it was applied (a competitor's checked
+    /// neither `failed` nor `completed` `unproven`, each of `takers`
+    /// recorded with its word. Returns whether it was applied (a competitor's checked
     /// proof standing raises nothing).
-    pub(super) async fn promote_taken(
-        &self,
-        txid: &str,
-        providers: &[&str],
-        word: &str,
-    ) -> Result<bool> {
-        let takers: Vec<(&str, &str)> = providers.iter().map(|p| (*p, word)).collect();
-        self.apply_take(txid, &takers, TakeRows::HeldAndOpen).await
+    pub(super) async fn promote_taken(&self, txid: &str, takers: &[(&str, &str)]) -> Result<bool> {
+        self.apply_take(txid, takers, TakeRows::HeldAndOpen).await
     }
 
     /// The competitor lookup, then the one write that applies a take.

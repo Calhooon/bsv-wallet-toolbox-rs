@@ -275,6 +275,7 @@ impl State {
             orphan_mempool: false,
             service_error: false,
             // It keeps both spends, and an orphan until its parent comes.
+            taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
             holding: bsv_wallet_toolbox_rs::Holding::Holds,
             block_hash: None,
             block_height: None,
@@ -611,6 +612,7 @@ impl WalletServices for Net {
                     data: Some("Fee too low".into()),
                     orphan_mempool: false,
                     service_error: false,
+                    taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
                     holding: bsv_wallet_toolbox_rs::Holding::DoesNotHold,
                     block_hash: None,
                     block_height: None,
@@ -658,6 +660,7 @@ impl WalletServices for Net {
                         data: Some("SEEN_ON_NETWORK".into()),
                         orphan_mempool: false,
                         service_error: false,
+                        taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Node,
                         holding: bsv_wallet_toolbox_rs::Holding::Holds,
                         block_hash: None,
                         block_height: None,

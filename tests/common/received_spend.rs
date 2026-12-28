@@ -46,6 +46,18 @@ pub fn paying_derived(
     )
 }
 
+/// [`paying_derived`], of coins no other such payment spends.
+pub fn paying_derived_apart(
+    root: &PrivateKey,
+    sender: &PublicKey,
+    prefix: &str,
+    suffix: &str,
+) -> (Vec<u8>, String) {
+    let derived = derived_key(root, sender, prefix, suffix);
+    let lock = LockingScript::from_binary(&p2pkh_bytes(&derived)).unwrap();
+    base::spend_beef_apart(10, lock)
+}
+
 /// A wallet of `root` on `manager` with `services`.
 pub async fn wallet_on_manager<V>(
     root: &PrivateKey,
