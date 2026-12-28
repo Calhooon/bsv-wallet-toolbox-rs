@@ -84,6 +84,11 @@ impl Server {
         let heads = self.heads.lock().unwrap();
         heads.iter().filter(|h| is_a_post(h)).count()
     }
+
+    fn reads(&self) -> usize {
+        let heads = self.heads.lock().unwrap();
+        heads.iter().filter(|h| !is_a_post(h)).count()
+    }
 }
 
 /// Whether a request posts a transaction. WhatsOnChain's status read is a
@@ -429,4 +434,61 @@ async fn a_source_is_read_while_an_explorer_has_not_answered_the_post() {
         assert_eq!((answer, &*row), ("accepted", "unproven"));
         assert!(took < Duration::from_millis(3_000), "{took:?}");
     }
+}
+
+/// The post not answered with a word of the payment, and no source knows it.
+const fn knows_nothing(read: &'static [(u64, u16, &'static str)]) -> Says {
+    Says {
+        post: DOWN.post,
+        read,
+    }
+}
+const NOT_FOUND: Says = knows_nothing(&[(0, 404, "")]);
+const NOT_KNOWN_TO_WOC: Says = knows_nothing(&[(0, 200, r#"[{"txid":"TXID","error":"unknown"}]"#)]);
+
+/// A held payment presented again a hundred times: each source is asked for
+/// its status once, and no broadcaster is handed it.
+#[tokio::test]
+async fn a_hundred_repeats_are_one_read_of_each_source_and_no_post() {
+    let says = [NOT_FOUND, NOT_KNOWN_TO_WOC, NOT_FOUND];
+    let w = World::of(false, PostBeefMode::PromiseAll, says).await;
+    assert_eq!(w.received().await.0, "held");
+    let servers = [&w.arcade, &w.woc, &w.bitails];
+    let received = || servers.map(|s| (s.posts(), s.reads()));
+    let before = received();
+    let start = Instant::now();
+    for _ in 0..100 {
+        let again = w.wallet.internalize_action(w.args.clone(), None).await;
+        assert_eq!(common::answer_word(again, "the payment"), "held");
+    }
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let asked = before.map(|(posts, reads)| (posts, reads + 1));
+    println!("(posts, reads) before {before:?} after {:?}", received());
+    assert_eq!(received(), asked);
+}
+
+/// Sources that never answer: the repeat is answered inside the door's five
+/// seconds, held, and an action asked for meanwhile in its usual time; the
+/// next repeat asks nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeat_waits_five_seconds_at_most_and_holds_no_other_call() {
+    async fn told<S: WalletStorageProvider + 'static>(w: World<S>) {
+        assert_eq!(w.received().await.0, "held");
+        let (answer, row, took, action) = w.received_beside_an_action().await;
+        assert_eq!((answer, &*row), ("held", "sending"));
+        assert!(took < Duration::from_millis(6_500), "{took:?}");
+        assert!(action < Duration::from_millis(1_000), "{action:?}");
+        let (answer, _, took) = w.received().await;
+        assert_eq!(answer, "held");
+        assert!(took < Duration::from_millis(1_000), "{took:?}");
+    }
+    let says = [HANGS_ON_A_READ; 3];
+    let manager = |store: StorageSqlx, identity: String| {
+        WalletStorageManager::new(identity, Some(Arc::new(store)), None)
+    };
+    let mode = PostBeefMode::PromiseAll;
+    tokio::join!(
+        async { told(World::of(false, mode, says).await).await },
+        async { told(World::over(false, mode, says, manager).await).await }
+    );
 }

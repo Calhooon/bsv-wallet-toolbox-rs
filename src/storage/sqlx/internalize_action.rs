@@ -10,7 +10,6 @@
 
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
-use crate::services::services::NODE_WORD_WAIT;
 use crate::storage::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
 pub(super) use crate::wallet::internalize_args::{
@@ -1763,8 +1762,9 @@ async fn broadcast_new_internalized_req(
 }
 
 /// Ask the status sources about a held payment presented again, by its id:
-/// one read, over within the door's wait ([`NODE_WORD_WAIT`]), with no write
-/// open and no queue of a manager held. Where one holds it the payment is
+/// one read, or the answer of the last one while that is young
+/// (`repeat_asks.rs`), over within the door's wait for a node's word, with no
+/// write open and no queue of a manager held. Where one holds it the payment is
 /// taken as a take of the door's post is; any other answer, and none in time,
 /// leaves it held. No broadcaster is handed anything.
 async fn ask_of_held(
@@ -1774,9 +1774,9 @@ async fn ask_of_held(
     check: &super::competitor_proof::CompetitorCheck,
 ) -> DoorAnswer {
     let read = super::process_action::reconcile_tx_status_via_services(services, txid);
-    let asked = tokio::time::timeout(NODE_WORD_WAIT, read);
+    let asked = storage.repeat_asks().said_of(txid, read);
     let (said, back) = crate::storage::door_wait::apart(asked).await;
-    if !said.is_ok_and(|said| said.is_alive()) {
+    if !said.is_alive() {
         return DoorAnswer::no_answer();
     }
     let source = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
