@@ -9,7 +9,8 @@ mod common;
 
 use bsv_wallet_toolbox_rs::services::TakenBy;
 use bsv_wallet_toolbox_rs::{
-    MonitorStorage, ReceivedState, ReceivedWord, WalletStorageManager, WalletStorageReader,
+    MonitorStorage, ReceivedState, ReceivedTake, ReceivedWord, WalletStorageManager,
+    WalletStorageReader,
 };
 use common::{held, taken, Post, World};
 use ReceivedWord::{Broadcaster, CheckedProof, NoBroadcaster, Node};
@@ -77,8 +78,8 @@ async fn a_later_word_of_a_node_takes_a_held_payment() {
     assert_eq!(w.posts(), 1);
 }
 
-/// Presented again, a payment is answered by what is known then, and nothing
-/// is posted for it.
+/// Presented again, a payment is answered by what is known then. It is posted
+/// again only while no node's word of it is on record.
 #[tokio::test]
 async fn presented_again_it_is_answered_by_what_is_known_then() {
     let w = World::new(&[BYTES], &["unknown"]).await;
@@ -93,7 +94,7 @@ async fn presented_again_it_is_answered_by_what_is_known_then() {
     assert_eq!(w.presented().await, "accepted");
     assert_eq!(w.seen().await, taken(Node));
     assert_eq!(w.words().await, ("unproven".into(), "unmined".into()));
-    assert_eq!(w.posts(), 1);
+    assert_eq!(w.posts(), 2);
 }
 
 /// The typed read: `None` for what is no received payment of the wallet's,
@@ -127,4 +128,50 @@ async fn the_read_answers_for_received_payments_alone_and_through_a_manager() {
         .unwrap();
     let own = w.store().received_standing(&auth, &w.paid.txid).await;
     assert_eq!(own.unwrap(), None, "the wallet's own payment");
+}
+
+/// No broadcaster takes it, and a status source holds it: the proof pass's
+/// status read takes a held payment, and counts it in that pass.
+#[tokio::test]
+async fn the_proof_pass_takes_a_held_payment_a_status_source_holds() {
+    for post in [Post::Silent, BYTES] {
+        let w = World::new(&[post], &["unknown", "known"]).await;
+        assert_eq!(w.presented().await, "held", "{post:?}");
+        let status = w.wallet.services().call_count("get_status_for_txids");
+        let posts = w.posts();
+        for _ in status..2 {
+            let pass = w.store().synchronize_transaction_statuses();
+            pass.await.unwrap();
+        }
+        assert_eq!(w.seen().await, taken(Node), "{post:?}");
+        assert_eq!(w.words().await, ("unproven".into(), "unmined".into()));
+        assert_eq!(w.posts(), posts, "{post:?}: nothing was posted");
+    }
+}
+
+/// The same of a held payment a sync brought, which has no word on record.
+#[tokio::test]
+async fn the_proof_pass_takes_a_held_payment_a_sync_brought() {
+    let from = World::asking(&[NODE], &["known"], ReceivedTake::CheckedProof).await;
+    assert_eq!(from.presented().await, "held");
+    let w = World::synced(&from, &[Post::Silent], &["known"]).await;
+    assert_eq!(w.seen().await, held(NoBroadcaster));
+    assert_eq!(w.words().await, ("sending".into(), "unmined".into()));
+    w.store().synchronize_transaction_statuses().await.unwrap();
+    assert_eq!(w.seen().await, taken(Node));
+    assert_eq!(w.posts(), 0);
+}
+
+/// Presented again with no proof, a held payment is posted again, and is
+/// taken by that call where a node takes it.
+#[tokio::test]
+async fn presented_again_it_is_taken_where_a_node_takes_it_then() {
+    let w = World::new(&[BYTES, BYTES, NODE], &["unknown"]).await;
+    assert_eq!(w.presented().await, "held");
+    assert_eq!(w.presented().await, "held");
+    assert_eq!(w.presented().await, "accepted");
+    assert_eq!(w.seen().await, taken(Node));
+    assert_eq!(w.words().await, ("unproven".into(), "unmined".into()));
+    assert_eq!(w.presented().await, "accepted");
+    assert_eq!(w.posts(), 3, "a node's word is on record");
 }

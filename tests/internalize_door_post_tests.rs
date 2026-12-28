@@ -259,10 +259,10 @@ async fn door_posts_each_presentation_whatever_request_stands_no_instance_answer
     matrix(Outcome::NoAnswer).await;
 }
 
-/// THE LOAD (28.11): one post per presentation and none per repeat. The
-/// same user presenting the same body again is a merge, posting nothing.
+/// THE LOAD (28.11): one post per presentation, a repeat included while no
+/// node's word of the payment is on record, and none once one is.
 #[tokio::test]
-async fn one_post_per_presentation_none_per_repeat() {
+async fn one_post_per_presentation_and_none_once_a_node_holds_it() {
     let root = PrivateKey::random();
     let sender = PrivateKey::random().public_key();
     let key = common::derived_key(&root, &sender, PREFIX, "bG9hZA==");
@@ -273,8 +273,14 @@ async fn one_post_per_presentation_none_per_repeat() {
     let args = common::args(beef, common::payment(&sender, PREFIX, "bG9hZA=="));
     let _ = wallet.internalize_action(args.clone(), Some(ORIGIN)).await;
     let presented = wallet.services().call_count("post_beef");
-    let _ = wallet.internalize_action(args, Some(ORIGIN)).await;
+    let _ = wallet.internalize_action(args.clone(), Some(ORIGIN)).await;
     let repeated = wallet.services().call_count("post_beef");
-    println!("LOAD posts after the presentation {presented}, after the repeat {repeated}");
-    assert_eq!((presented, repeated), (1, 1));
+    let known = wallet
+        .storage()
+        .record_broadcast_status(&txid, "a host", "seen");
+    known.await.unwrap();
+    let _ = wallet.internalize_action(args, Some(ORIGIN)).await;
+    let held_by_a_node = wallet.services().call_count("post_beef");
+    println!("LOAD posts: presented {presented}, repeated {repeated}, then {held_by_a_node}");
+    assert_eq!((presented, repeated, held_by_a_node), (1, 2, 2));
 }

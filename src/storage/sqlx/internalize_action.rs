@@ -431,8 +431,9 @@ pub async fn internalize_action_internal(
                 proof_stored = take_repeated_proof(&mut tx, &txid, &raw_tx, vb, now).await?;
             } else if etx.status == TransactionStatus::Sending {
                 // Answered by what is known now: a word on record that takes
-                // it lifts it in this write, and short of one it is held as
-                // it was. Nothing is posted for a repeat.
+                // it lifts it in this write. Short of a node's word it is
+                // posted again, as when it was new, and is taken by this call
+                // where a node takes it.
                 let lifted = super::held_receipts::was_taken(&mut tx, &txid).await?
                     && super::competitor_proof::apply_take_on(
                         &mut tx,
@@ -444,6 +445,8 @@ pub async fn internalize_action_internal(
                     .await?
                         == super::competitor_proof::TakeApplied::Applied;
                 held_again = !lifted;
+                door_posts =
+                    held_again && !super::held_receipts::a_node_holds(&mut tx, &txid).await?;
             }
         }
 
@@ -769,6 +772,10 @@ pub async fn internalize_action_internal(
         }
     }
 
+    if let (true, Some(mark)) = (is_merge, &mark) {
+        storage.mark_on(&mut tx, mark).await?;
+    }
+
     recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
     // A payment that stands may have spent one of them before it came here.
     super::stored_spenders::close_inserted_if_spent(&mut tx, &inserted).await?;
@@ -780,12 +787,12 @@ pub async fn internalize_action_internal(
     // Step 11: Synchronous broadcast of a held presentation.
     // The door posts once to each named instance for EACH USER'S
     // presentation of a transaction the store holds no checked proof of
-    // and no recorded take for (DECISIONS 29.1 and 30, reading 11),
+    // and no node's word for (DECISIONS 29.1 and 30, reading 11),
     // whatever request already stands for the txid: another user's
     // `nosend`, `unsent`, `sending` or `unmined` request, or an `invalid` or
-    // `doubleSpend` word, is no verdict for this user. A merge (a repeat by
-    // this user) posts nothing. Before this the door posted only a request
-    // this call created.
+    // `doubleSpend` word, is no verdict for this user. A merge posts where the
+    // payment is held short of a node's word, and nothing else. Before this
+    // the door posted only a request this call created.
     // TS parity: wallet-toolbox storage/methods/internalizeAction.ts:598-623
     // (newInternalize), which calls shareReqsWithWorld inline when `pr.isNew`
     // and aborts the internalize on hard rejection. Deferring the broadcast

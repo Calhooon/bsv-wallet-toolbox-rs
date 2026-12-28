@@ -1033,8 +1033,9 @@
   starts it is a user's presentation of a received transaction the store
   holds no checked proof of and no recorded take for; the act is one POST
   to each named instance, once per presentation; a repeat by the same
-  user (the merge path) posts nothing; asserted by
-  `one_post_per_presentation_none_per_repeat`. The door adds no clock and
+  user (the merge path) posts once more while the payment is held with no
+  node's word on record, and nothing after; asserted by
+  `one_post_per_presentation_and_none_once_a_node_holds_it`. The door adds no clock and
   no act of the send-waiting task: a post nobody took moves the request's
   re-ask clock only for a request the presentation created (no test
   counts the send-waiting task's later posts).

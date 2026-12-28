@@ -101,7 +101,8 @@ impl StorageSqlx {
             ..Default::default()
         };
 
-        let reqs = self.find_proven_tx_reqs(args).await?;
+        let mut reqs = self.find_proven_tx_reqs(args).await?;
+        reqs.extend(self.held_and_not_taken().await?);
         let gate = self.max_acceptable_proof_height().await?;
         let new_block = {
             let mut conn = self.pool().acquire().await?;
@@ -146,6 +147,27 @@ impl StorageSqlx {
             tracing::warn!(error = %e, "synchronize_transaction_statuses: the re-asks of taken payments ended early");
         }
         Ok(results)
+    }
+
+    /// The requests, not taken by a node yet, of received payments that are
+    /// held: the send-waiting pass posts them, and a status source that holds
+    /// one takes it here, whether or not a broadcaster answers.
+    async fn held_and_not_taken(&self) -> Result<Vec<crate::storage::entities::TableProvenTxReq>> {
+        let txids: Vec<String> = sqlx::query_scalar(
+            "SELECT r.txid FROM proven_tx_reqs r WHERE r.status = 'unsent' \
+             AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid \
+               AND t.status = 'sending' AND t.is_outgoing = 0)",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        if txids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.find_proven_tx_reqs(FindProvenTxReqsArgs {
+            txids: Some(txids),
+            ..Default::default()
+        })
+        .await
     }
 
     /// The pass asked at the processed height `gate`: whether it was the
@@ -321,14 +343,14 @@ impl StorageSqlx {
         // proof only by the host's explicit act
         // (`StorageSqlx::retire_undeliverable_txid`).
         //
-        // A `sending` req is not counted: `send_waiting_transactions` owns
-        // its attempts (the re-broadcast budget) until it leaves `sending`.
+        // A `sending` or `unsent` req is not counted: `send_waiting_transactions`
+        // owns its attempts (the re-broadcast budget) until it leaves them.
         // Read from the column: `find_proven_tx_reqs` does not carry these
         // statuses through (`TableProvenTxReq.status` is `Pending` for them).
         // =====================================================================
         let attempts_limit = self.proof_attempts_limit();
         let sending_ids: std::collections::HashSet<i64> = sqlx::query_scalar(
-            "SELECT proven_tx_req_id FROM proven_tx_reqs WHERE status = 'sending'",
+            "SELECT proven_tx_req_id FROM proven_tx_reqs WHERE status IN ('sending', 'unsent')",
         )
         .fetch_all(self.pool())
         .await?

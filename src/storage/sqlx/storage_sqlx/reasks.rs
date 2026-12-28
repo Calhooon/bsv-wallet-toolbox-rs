@@ -32,7 +32,7 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::cadence::{next_act, NextAct, OfferPace, Standing, Whose};
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
-use crate::storage::sqlx::held_receipts::node_or_proof_condition;
+use crate::storage::sqlx::held_receipts::{node_or_proof_condition, taken_condition};
 use crate::storage::sqlx::internalize_answer::{answered, named_competitors, takes_of};
 use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::process_action::AliveCheck;
@@ -374,11 +374,15 @@ impl StorageSqlx {
         let mut alive = Vec::new();
         let mut absent = Vec::new();
         for req in asked {
+            let detail = details.get(req.txid.as_str()).copied();
+            let said = AliveCheck::from_detail(answer, detail);
             let Some(payment) = pass.scheduled.get_mut(&req.txid) else {
+                if said == AliveCheck::Alive {
+                    alive.push(req.txid.as_str());
+                }
                 continue;
             };
-            let detail = details.get(req.txid.as_str()).copied();
-            match AliveCheck::from_detail(answer, detail) {
+            match said {
                 AliveCheck::CouldNotLook => {}
                 AliveCheck::Alive => {
                     alive.push(req.txid.as_str());
@@ -406,18 +410,21 @@ impl StorageSqlx {
         offered
     }
 
-    /// A status source holds each of `alive`: the word of a node, recorded
-    /// once for a received payment that has none on record (one an earlier
-    /// version took, or that came by a sync), through the one write that
-    /// applies a take.
+    /// A status source holds each of `alive`: the word of a node, for a
+    /// received payment that has none on record (held on a broadcaster's
+    /// receipt, taken by an earlier version, or come by a sync), or that is
+    /// held though a word on record takes it. Through the one write that
+    /// applies a take, so a held one is counted from this pass on.
     async fn record_first_node_word(&self, alive: &[&str]) -> Result<()> {
         if alive.is_empty() {
             return Ok(());
         }
         let wanting: HashSet<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT t.txid FROM transactions t WHERE t.status = 'unproven' \
-             AND t.is_outgoing = 0 AND t.txid IS NOT NULL AND NOT {}",
-            node_or_proof_condition("t.txid")
+            "SELECT t.txid FROM transactions t WHERE t.status IN ('unproven', 'sending') \
+             AND t.is_outgoing = 0 AND t.txid IS NOT NULL \
+             AND (NOT {} OR (t.status = 'sending' AND {}))",
+            node_or_proof_condition("t.txid"),
+            taken_condition("t.txid")
         )))
         .fetch_all(self.pool())
         .await?

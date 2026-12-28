@@ -19,9 +19,11 @@ use bsv_rs::wallet::{
 };
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{PostBeefResult, TakenBy, TxStatusDetail};
+use bsv_wallet_toolbox_rs::storage::{RequestSyncChunkArgs, SyncOffset};
 use bsv_wallet_toolbox_rs::{
     AuthId, GetStatusForTxidsResult, MonitorStorage, ReceivedStanding, ReceivedState, ReceivedTake,
-    ReceivedWord, StorageSqlx, Wallet, WalletOptions, WalletStorageReader, WalletStorageWriter,
+    ReceivedWord, StorageSqlx, Wallet, WalletOptions, WalletStorageProvider, WalletStorageReader,
+    WalletStorageSync, WalletStorageWriter,
 };
 
 pub const ORIGIN: &str = "test.local";
@@ -56,6 +58,7 @@ impl Post {
 }
 
 /// A payment to the wallet: not mined, and the same with its proof.
+#[derive(Clone)]
 pub struct Payment {
     pub txid: String,
     pub unmined: InternalizeActionArgs,
@@ -77,6 +80,33 @@ impl Payment {
             mined: args(mined, output),
         }
     }
+}
+
+/// Services whose broadcaster says each of `posts` of `paid` in turn, and
+/// whose status source each of `statuses`.
+pub fn services(paid: &Payment, posts: &[Post], statuses: &[&str]) -> MockWalletServices {
+    let posts = posts
+        .iter()
+        .map(|p| MockResponse::Success(p.words(&paid.txid)))
+        .collect();
+    let status = |status: &&str| {
+        MockResponse::Success(GetStatusForTxidsResult {
+            name: "a source".to_string(),
+            status: "success".to_string(),
+            error: None,
+            results: vec![TxStatusDetail {
+                txid: paid.txid.clone(),
+                status: status.to_string(),
+                ..Default::default()
+            }],
+        })
+    };
+    MockWalletServices::builder()
+        .post_beef_response(MockResponse::Sequence(posts))
+        .get_status_for_txids_response(MockResponse::Sequence(
+            statuses.iter().map(status).collect(),
+        ))
+        .build()
 }
 
 /// A wallet and a payment to it, its broadcaster and status source as said.
@@ -110,33 +140,52 @@ impl World {
     pub async fn asking(posts: &[Post], statuses: &[&str], least: ReceivedTake) -> Self {
         let root = PrivateKey::random();
         let paid = Payment::to(&root);
-        let posts = posts
-            .iter()
-            .map(|p| MockResponse::Success(p.words(&paid.txid)))
-            .collect();
-        let status = |status: &&str| {
-            MockResponse::Success(GetStatusForTxidsResult {
-                name: "a source".to_string(),
-                status: "success".to_string(),
-                error: None,
-                results: vec![TxStatusDetail {
-                    txid: paid.txid.clone(),
-                    status: status.to_string(),
-                    ..Default::default()
-                }],
-            })
+        let store = root.public_key().to_hex();
+        Self::over(&store, root, paid, posts, statuses, least).await
+    }
+
+    /// The wallet and the payment of `from` over another store, which a sync
+    /// brought what the store of `from` holds.
+    pub async fn synced(from: &Self, posts: &[Post], statuses: &[&str]) -> Self {
+        let (root, paid) = (from.root.clone(), from.paid.clone());
+        let least = ReceivedTake::Node;
+        let to = Self::over(&"2".repeat(64), root, paid, posts, statuses, least).await;
+        let names = "provenTx outputBasket outputTag txLabel transaction output txLabelMap \
+                     outputTagMap certificate certificateField commission provenTxReq";
+        let args = RequestSyncChunkArgs {
+            from_storage_identity_key: from.store().storage_identity_key().to_string(),
+            to_storage_identity_key: to.store().storage_identity_key().to_string(),
+            identity_key: from.root.public_key().to_hex(),
+            since: None,
+            max_rough_size: 10_000_000,
+            max_items: 1_000,
+            offsets: names
+                .split_whitespace()
+                .map(|name| SyncOffset {
+                    name: name.into(),
+                    offset: 0,
+                })
+                .collect(),
         };
-        let services = MockWalletServices::builder()
-            .post_beef_response(MockResponse::Sequence(posts))
-            .get_status_for_txids_response(MockResponse::Sequence(
-                statuses.iter().map(status).collect(),
-            ))
-            .build();
+        let chunk = from.store().get_sync_chunk(args.clone()).await.unwrap();
+        to.store().process_sync_chunk(args, chunk).await.unwrap();
+        to
+    }
+
+    /// The payment `paid` to `root`'s wallet over a store of the identity
+    /// `store`.
+    async fn over(
+        store: &str,
+        root: PrivateKey,
+        paid: Payment,
+        posts: &[Post],
+        statuses: &[&str],
+        least: ReceivedTake,
+    ) -> Self {
+        let services = services(&paid, posts, statuses);
+        let identity = store;
         let store = StorageSqlx::in_memory().await.unwrap();
-        store
-            .migrate("received", &root.public_key().to_hex())
-            .await
-            .unwrap();
+        store.migrate("received", identity).await.unwrap();
         store.make_available().await.unwrap();
         store
             .set_max_acceptable_proof_height(u32::MAX)
