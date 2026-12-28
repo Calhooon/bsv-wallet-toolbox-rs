@@ -5,9 +5,12 @@
 //! refuses it by name. A named coin is allocated as a picked coin is, so the
 //! signer sees one path: storage-provided change, the wallet's derivation.
 
-use super::allocation::{coin_script, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
+use super::allocation::{
+    coin_script, received_coin_clause, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE,
+};
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::contested_change::withheld_change_on;
+use crate::storage::sqlx::held_receipts::refuse_unheld_by_a_node;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -90,14 +93,18 @@ struct NamedCoin {
 
 impl NamedCoin {
     /// The coin's row, its parent's status and whether it is managed change
-    /// of the default basket (#295's clause).
+    /// of the default basket (#295's clause) that this action's received rule
+    /// offers.
     fn sql() -> String {
+        let received = received_coin_clause();
         format!(
             r"
             SELECT o.user_id, o.satoshis, o.txid, o.vout, o.locking_script,
                    o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
                    o.spendable, o.spent_by, t.status AS tx_status,
-                   COALESCE(o.purpose, '') AS purpose,
+                   COALESCE(o.purpose, '') = 'receive' AS received,
+                   t.is_outgoing,
+                   (1 = 1 {received}) AS offered,
                    COALESCE((o.change = 1 AND o.basket_id = ? {MANAGED_CHANGE_CLAUSE}), 0) AS managed
             FROM outputs o
             JOIN transactions t ON o.transaction_id = t.transaction_id
@@ -108,15 +115,18 @@ impl NamedCoin {
 
     /// Reads the coin, refusing by name one that is not this user's, not
     /// wallet-managed change of the default basket, spent or reserved, a
-    /// received coin whose transaction is not `completed` when the action
-    /// does not name the rule, one whose transaction is neither
-    /// `completed` nor `unproven`, or withheld change (the pick's own set).
+    /// received coin whose transaction no node holds yet
+    /// (`Error::PaymentHeld`), one whose transaction is not `completed`, or
+    /// change that stands on one, when the action does not name the rule, one
+    /// whose transaction is neither `completed` nor `unproven` (nor a held
+    /// receipt a node holds), or withheld change (the pick's own set).
     async fn read(
         &self,
         conn: &mut SqliteConnection,
         scripts: &mut KeptScripts,
     ) -> Result<AllocatedChangeInput> {
         let row = sqlx::query(sqlx::AssertSqlSafe(Self::sql()))
+            .bind(self.allow_received)
             .bind(self.basket_id)
             .bind(self.output_id)
             .fetch_optional(&mut *conn)
@@ -136,19 +146,32 @@ impl NamedCoin {
             return Err(refusal(index, outpoint, "is spent or reserved"));
         }
         let status: String = row.get("tx_status");
-        let purpose: String = row.get("purpose");
         // R1 (d): the list names a coin; it does not bypass the received rule.
-        if purpose == "receive" && status != "completed" && !self.allow_received {
+        let received: bool = row.get("received");
+        // A payment to the wallet, not one merged into its own action.
+        let paid = received && !row.get::<bool, _>("is_outgoing");
+        if paid && (status == "unproven" || status == "sending") {
+            // Below a node's word no action reaches it, whatever it names.
+            refuse_unheld_by_a_node(conn, &txid).await?;
+        }
+        if !row.get::<bool, _>("offered") && !self.allow_received {
+            let what = if received {
+                "is a received coin whose transaction is"
+            } else {
+                "stands on a received coin not yet proven, its own transaction"
+            };
             return Err(refusal(
                 index,
                 outpoint,
                 format!(
-                    "is a received coin whose transaction is {status}, not completed; \
+                    "{what} {status}, not completed; \
                      the action does not name underReceivedRule"
                 ),
             ));
         }
-        if status != "completed" && status != "unproven" {
+        // A received payment a node holds is spent by the action that names
+        // it while the host still waits for its proof (`sending`).
+        if status != "completed" && status != "unproven" && !(paid && status == "sending") {
             return Err(refusal(
                 index,
                 outpoint,

@@ -83,18 +83,47 @@ pub(crate) fn taken_condition(txid_expr: &str) -> String {
     )
 }
 
-/// Is a node's word of `txid`, or a checked proof, on record, whatever this
-/// store asks for?
+/// The SQL condition "a node's word of `txid_expr`, or a checked proof, is on
+/// record", whatever this store takes a payment on: from there its coin can
+/// be spent by an action that names the received rule.
+pub(crate) fn node_or_proof_condition(txid_expr: &str) -> String {
+    format!(
+        "({} OR {})",
+        node_condition(txid_expr),
+        checked_proof_condition(txid_expr)
+    )
+}
+
+/// [`node_or_proof_condition`], asked of one `txid`.
 pub(crate) async fn a_node_holds(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
-    let sql = format!(
-        "SELECT ({} OR {})",
-        node_condition("?1"),
-        checked_proof_condition("?1")
-    );
+    let sql = format!("SELECT {}", node_or_proof_condition("?1"));
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(txid)
         .fetch_one(&mut *conn)
         .await?)
+}
+
+/// Refuses the coin of a received payment `txid` that no node holds yet and
+/// whose proof is not checked: [`crate::Error::PaymentHeld`], with the word
+/// the payment stands on.
+pub(crate) async fn refuse_unheld_by_a_node(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    if a_node_holds(conn, txid).await? {
+        return Ok(());
+    }
+    let broadcaster: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = ? AND status = 'accepted')",
+    )
+    .bind(txid)
+    .fetch_one(&mut *conn)
+    .await?;
+    Err(crate::Error::PaymentHeld {
+        txid: txid.to_string(),
+        word: if broadcaster {
+            ReceivedWord::Broadcaster
+        } else {
+            ReceivedWord::NoBroadcaster
+        },
+    })
 }
 
 /// Is every live row of `txid` a held receipt (`sending`, received)? False

@@ -16,7 +16,9 @@
 //! - the wallet's own change restored by internalizing it again is a
 //!   received coin;
 //! - a row that came by sync is stored as its source row is: a received coin
-//!   is held there as here, the wallet's own change is taken; a row an
+//!   is held there as here, and is taken under the label once a node's word
+//!   is heard there; the wallet's own change is taken, under the label while
+//!   it stands on a received coin not yet proven; a row an
 //!   earlier sync stored as change is left so by a second sync, and takes
 //!   the source's columns when the source row is newer;
 //! - a received coin the caller names by outpoint is refused as change
@@ -44,7 +46,7 @@ use bsv_rs::wallet::{
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::storage::{RequestSyncChunkArgs, SyncOffset, WalletStorageSync};
 use bsv_wallet_toolbox_rs::{
-    AuthId, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter,
+    AuthId, MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter,
 };
 
 use common::{derived_key, other_lock, p2pkh_bytes, paying_derived, payment};
@@ -607,6 +609,15 @@ async fn sync_into(source: &TestWallet, target: &TestWallet, root: &PrivateKey) 
     (done.inserts, done.updates)
 }
 
+/// `wallet`'s store hears that a node holds `txid`.
+async fn a_node_holds(wallet: &TestWallet, txid: &str) {
+    let store = wallet.storage();
+    store
+        .mark_transaction_seen_on_network_by(txid, "arcade")
+        .await
+        .unwrap();
+}
+
 /// The columns of output `txid`.`vout` that tell who made it: `provided_by`,
 /// `purpose`, `change`, the sender's key, the derivation.
 type Origin = (
@@ -656,6 +667,10 @@ async fn a_received_coin_that_came_by_sync_is_a_received_coin_there() {
         assert_eq!(answer, Err(HELD.to_string()));
         assert_eq!(actions(&target).await, 0, "nothing is recorded");
     }
+    // A sync carries no broadcaster's word: the label waits for a node's.
+    let early = spend(&target, action(1_000, &[RULE], true)).await;
+    assert_eq!(early, Err(HELD.to_string()));
+    a_node_holds(&target, &txid).await;
     let signed = spend(&target, action(1_000, &[RULE], true)).await;
     println!(
         "synced received coin, the label: {:?}",
@@ -771,6 +786,7 @@ async fn a_newer_received_coin_synced_over_a_change_row_is_a_received_coin_there
     let answer = spend(&target, action(1_000, &[], false)).await.map(|_| ());
     println!("no label: {answer:?}");
     assert_eq!(answer, Err(HELD.to_string()));
+    a_node_holds(&target, &txid).await;
     let signed = spend(&target, action(1_000, &[RULE], false)).await;
     println!("the label: {:?}", signed.as_ref().map(|_| "signed"));
     assert_eq!(spends(&signed.unwrap(), &txid, 0, 9_500, &lock), Some(true));
