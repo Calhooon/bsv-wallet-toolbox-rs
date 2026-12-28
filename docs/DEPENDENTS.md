@@ -198,6 +198,11 @@ to a floor of `"0.11.1"`, then `"0.11.2"`, then `"0.11.3"`, each the day that pa
 both workspaces, and a dependent moves its own requirement with it;
 `tools/dependents-check.sh` was not run at the move.
 
+It then moves from `"0.11.3"` to `"0.12"` (0.12.0 resolved at the move, #1076), in
+both workspaces. A caret on 0.11 does not take 0.12, so a dependent moves its own
+requirement with this crate, and builds with Rust 1.89 or later, the library's
+minimum; `tools/dependents-check.sh` was not run at the move.
+
 ### Re-pin plan
 
 The toolbox's #419 pin moves this tree to `bsv-rs =0.9.0-beta.3` in both
