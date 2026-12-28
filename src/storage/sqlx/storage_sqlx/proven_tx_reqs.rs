@@ -1,10 +1,11 @@
 use super::super::proof_completion::CheckedProof;
 use super::super::request_words::{self, spellings};
+use super::super::stored_rows;
 use super::history_off_schedule;
 use super::list_outputs::{bind_all, push_page};
 use super::WriteOne;
 use super::{
-    commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, Row, StorageSqlx,
+    commit, FindProvenTxReqsArgs, MerklePath, ProvenTxReqStatus, Result, StorageSqlx,
     TableProvenTxReq,
 };
 
@@ -98,30 +99,7 @@ impl StorageSqlx {
         }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
-        let mut reqs = Vec::new();
-        for row in rows {
-            let word: String = row.get("status");
-
-            let notified_val: i32 = row.get("notified");
-
-            reqs.push(TableProvenTxReq {
-                proven_tx_req_id: row.get("proven_tx_req_id"),
-                txid: row.get("txid"),
-                status: request_words::read(&word),
-                attempts: row.get("attempts"),
-                history: row.get("history"),
-                notified: notified_val != 0,
-                notify: row.try_get::<String, _>("notify").unwrap_or_default(),
-                raw_tx: row.try_get("raw_tx").ok().flatten(),
-                input_beef: row.try_get("input_beef").ok().flatten(),
-                proven_tx_id: row.get("proven_tx_id"),
-                batch: row.try_get("batch").ok(),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            });
-        }
-
-        Ok(reqs)
+        rows.iter().map(stored_rows::request).collect()
     }
     /// Bring every proof-less spendable transaction back into the
     /// `CheckForProofs` eligible set (the bsv-wallet-cli receive-proof

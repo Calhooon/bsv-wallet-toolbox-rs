@@ -12,10 +12,11 @@ use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
 
-use super::amounts;
+use super::amounts::{self, IS_AMOUNT};
 use super::kept_script::{KeptScript, KeptScripts};
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::output_from_row;
+use super::stored_rows::{self, read_rows};
 use super::StorageSqlx;
 
 #[cfg(test)]
@@ -160,6 +161,11 @@ pub async fn get_sync_chunk_internal(
     // Early return if no offsets provided
     if offsets.is_empty() {
         return Ok(chunk);
+    }
+
+    // A copy's first ask is the one with nothing sent yet.
+    if offsets.values().all(|sent| *sent == 0) {
+        super::left_out::warn(storage, user_id, args.since).await?;
     }
 
     // Initialize chunking state
@@ -1122,20 +1128,7 @@ async fn fetch_baskets_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let baskets = rows
-        .iter()
-        .map(|row| TableOutputBasket {
-            basket_id: row.get("basket_id"),
-            user_id: row.get("user_id"),
-            name: row.get("name"),
-            number_of_desired_utxos: row.get("number_of_desired_utxos"),
-            minimum_desired_utxo_value: row.get("minimum_desired_utxo_value"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        })
-        .collect();
-
-    Ok(baskets)
+    rows.iter().map(stored_rows::basket).collect()
 }
 
 /// A proof row's block hash as it is sent, in lower case: one that is not 64
@@ -1179,23 +1172,20 @@ async fn fetch_proven_txs_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let proven_txs = rows
-        .iter()
-        .map(|row| TableProvenTx {
-            proven_tx_id: row.get("proven_tx_id"),
-            txid: row.get("txid"),
-            height: row.get("height"),
-            index: row.get("idx"),
-            block_hash: sent_block_hash(row.get("block_hash")),
-            merkle_root: row.get("merkle_root"),
-            merkle_path: row.get("merkle_path"),
-            raw_tx: row.get("raw_tx"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
+    read_rows(&rows, entity_names::PROVEN_TX, "proven_tx_id", |row| {
+        Ok(TableProvenTx {
+            proven_tx_id: row.try_get("proven_tx_id")?,
+            txid: row.try_get("txid")?,
+            height: row.try_get("height")?,
+            index: row.try_get("idx")?,
+            block_hash: sent_block_hash(row.try_get("block_hash")?),
+            merkle_root: row.try_get("merkle_root")?,
+            merkle_path: row.try_get("merkle_path")?,
+            raw_tx: row.try_get("raw_tx")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
         })
-        .collect();
-
-    Ok(proven_txs)
+    })
 }
 
 /// The requests of the user's transactions, and no other's.
@@ -1229,32 +1219,7 @@ async fn fetch_proven_tx_reqs_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let reqs = rows
-        .iter()
-        .map(|row| {
-            let status_str: String = row.get("status");
-            let status = super::request_words::read(&status_str);
-            let notified_val: i32 = row.get("notified");
-
-            TableProvenTxReq {
-                proven_tx_req_id: row.get("proven_tx_req_id"),
-                txid: row.get("txid"),
-                status,
-                attempts: row.get("attempts"),
-                history: row.get("history"),
-                notified: notified_val != 0,
-                notify: row.try_get::<String, _>("notify").unwrap_or_default(),
-                raw_tx: row.try_get("raw_tx").ok().flatten(),
-                input_beef: row.try_get("input_beef").ok().flatten(),
-                proven_tx_id: row.get("proven_tx_id"),
-                batch: row.try_get("batch").ok(),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            }
-        })
-        .collect();
-
-    Ok(reqs)
+    rows.iter().map(stored_rows::request).collect()
 }
 
 async fn fetch_tx_labels_for_sync(
@@ -1286,18 +1251,15 @@ async fn fetch_tx_labels_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let labels = rows
-        .iter()
-        .map(|row| TableTxLabel {
-            label_id: row.get("tx_label_id"),
-            user_id: row.get("user_id"),
-            label: row.get("label"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
+    read_rows(&rows, entity_names::TX_LABEL, "tx_label_id", |row| {
+        Ok(TableTxLabel {
+            label_id: row.try_get("tx_label_id")?,
+            user_id: row.try_get("user_id")?,
+            label: row.try_get("label")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
         })
-        .collect();
-
-    Ok(labels)
+    })
 }
 
 async fn fetch_output_tags_for_sync(
@@ -1329,18 +1291,15 @@ async fn fetch_output_tags_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let tags = rows
-        .iter()
-        .map(|row| TableOutputTag {
-            tag_id: row.get("output_tag_id"),
-            user_id: row.get("user_id"),
-            tag: row.get("tag"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
+    read_rows(&rows, entity_names::OUTPUT_TAG, "output_tag_id", |row| {
+        Ok(TableOutputTag {
+            tag_id: row.try_get("output_tag_id")?,
+            user_id: row.try_get("user_id")?,
+            tag: row.try_get("tag")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
         })
-        .collect();
-
-    Ok(tags)
+    })
 }
 
 async fn fetch_transactions_for_sync(
@@ -1375,46 +1334,43 @@ async fn fetch_transactions_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let transactions = rows
-        .iter()
-        .map(|row| {
-            let status_str: String = row.get("status");
-            let status = match status_str.as_str() {
-                "completed" => TransactionStatus::Completed,
-                "unprocessed" => TransactionStatus::Unprocessed,
-                "sending" => TransactionStatus::Sending,
-                "unproven" => TransactionStatus::Unproven,
-                "unsigned" => TransactionStatus::Unsigned,
-                "nosend" => TransactionStatus::NoSend,
-                "nonfinal" => TransactionStatus::NonFinal,
-                "failed" => TransactionStatus::Failed,
-                "unfail" => TransactionStatus::Unfail,
-                _ => TransactionStatus::Unprocessed,
-            };
+    read_rows(&rows, entity_names::TRANSACTION, "transaction_id", |row| {
+        let status_str: String = row.try_get("status")?;
+        let status = match status_str.as_str() {
+            "completed" => TransactionStatus::Completed,
+            "unprocessed" => TransactionStatus::Unprocessed,
+            "sending" => TransactionStatus::Sending,
+            "unproven" => TransactionStatus::Unproven,
+            "unsigned" => TransactionStatus::Unsigned,
+            "nosend" => TransactionStatus::NoSend,
+            "nonfinal" => TransactionStatus::NonFinal,
+            "failed" => TransactionStatus::Failed,
+            "unfail" => TransactionStatus::Unfail,
+            _ => TransactionStatus::Unprocessed,
+        };
 
-            TableTransaction {
-                transaction_id: row.get("transaction_id"),
-                user_id: row.get("user_id"),
-                txid: row.get("txid"),
-                status,
-                reference: row.get("reference"),
-                description: row.get("description"),
-                satoshis: row.get("satoshis"),
-                version: row.get("version"),
-                lock_time: row.get("lock_time"),
-                raw_tx: row.get("raw_tx"),
-                input_beef: row.get("input_beef"),
-                is_outgoing: row.get("is_outgoing"),
-                // The link is this store's own row id; it travels as the
-                // proof's txid, by which any store finds its own row.
-                proof_txid: row.get("proof_txid"),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            }
+        Ok(TableTransaction {
+            transaction_id: row.try_get("transaction_id")?,
+            user_id: row.try_get("user_id")?,
+            txid: row.try_get("txid")?,
+            status,
+            reference: row.try_get("reference")?,
+            description: row.try_get("description")?,
+            // A net amount that is none is sent as 0: the action goes
+            // with it, and the coins it made with the action.
+            satoshis: amounts::net_held(row.try_get("satoshis")?).unwrap_or(0),
+            version: row.try_get("version")?,
+            lock_time: row.try_get("lock_time")?,
+            raw_tx: row.try_get("raw_tx")?,
+            input_beef: row.try_get("input_beef")?,
+            is_outgoing: row.try_get("is_outgoing")?,
+            // The link is this store's own row id; it travels as the
+            // proof's txid, by which any store finds its own row.
+            proof_txid: row.try_get("proof_txid")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
         })
-        .collect();
-
-    Ok(transactions)
+    })
 }
 
 async fn fetch_outputs_for_sync(
@@ -1431,10 +1387,13 @@ async fn fetch_outputs_for_sync(
                derivation_prefix, derivation_suffix, sender_identity_key, custom_instructions,
                output_description, spent_by, sequence_number, spending_description,
                created_at, updated_at
-        FROM outputs
+        FROM outputs o
         WHERE user_id = ?
         "#,
     );
+    // Left out in the read, so a peer's offset counts the rows it was sent.
+    sql.push_str(" AND ");
+    sql.push_str(IS_AMOUNT);
 
     if since.is_some() {
         sql.push_str(" AND updated_at > ?");
@@ -1450,17 +1409,7 @@ async fn fetch_outputs_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let mut outputs = rows
-        .iter()
-        .map(|row| {
-            output_from_row(row).map_err(|unreadable| {
-                let id = row.try_get::<i64, _>("output_id").unwrap_or_default();
-                Error::StorageError(format!(
-                    "the row of output {id} cannot be read: {unreadable}"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut outputs = read_rows(&rows, entity_names::OUTPUT, "output_id", output_from_row)?;
 
     // The other store gets each script whole, as this one answers it. A row
     // whose script is not held goes as it is stored: one damaged output never
@@ -1515,18 +1464,20 @@ async fn fetch_tx_label_maps_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let maps = rows
-        .iter()
-        .map(|row| TableTxLabelMap {
-            tx_label_map_id: row.get("tx_label_map_id"),
-            transaction_id: row.get("transaction_id"),
-            label_id: row.get("tx_label_id"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        })
-        .collect();
-
-    Ok(maps)
+    read_rows(
+        &rows,
+        entity_names::TX_LABEL_MAP,
+        "tx_label_map_id",
+        |row| {
+            Ok(TableTxLabelMap {
+                tx_label_map_id: row.try_get("tx_label_map_id")?,
+                transaction_id: row.try_get("transaction_id")?,
+                label_id: row.try_get("tx_label_id")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
+        },
+    )
 }
 
 async fn fetch_output_tag_maps_for_sync(
@@ -1544,6 +1495,9 @@ async fn fetch_output_tag_maps_for_sync(
         WHERE o.user_id = ? AND m.is_deleted = 0
         "#,
     );
+    // A tag of an output that is not sent is not sent.
+    sql.push_str(" AND ");
+    sql.push_str(IS_AMOUNT);
 
     if since.is_some() {
         sql.push_str(" AND m.updated_at > ?");
@@ -1559,18 +1513,20 @@ async fn fetch_output_tag_maps_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let maps = rows
-        .iter()
-        .map(|row| TableOutputTagMap {
-            output_tag_map_id: row.get("output_tag_map_id"),
-            output_id: row.get("output_id"),
-            tag_id: row.get("output_tag_id"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        })
-        .collect();
-
-    Ok(maps)
+    read_rows(
+        &rows,
+        entity_names::OUTPUT_TAG_MAP,
+        "output_tag_map_id",
+        |row| {
+            Ok(TableOutputTagMap {
+                output_tag_map_id: row.try_get("output_tag_map_id")?,
+                output_id: row.try_get("output_id")?,
+                tag_id: row.try_get("output_tag_id")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
+        },
+    )
 }
 
 async fn fetch_certificates_for_sync(
@@ -1603,24 +1559,21 @@ async fn fetch_certificates_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let certs = rows
-        .iter()
-        .map(|row| TableCertificate {
-            certificate_id: row.get("certificate_id"),
-            user_id: row.get("user_id"),
-            cert_type: row.get("type"),
-            serial_number: row.get("serial_number"),
-            certifier: row.get("certifier"),
-            subject: row.get("subject"),
-            verifier: row.get("verifier"),
-            revocation_outpoint: row.get("revocation_outpoint"),
-            signature: row.get("signature"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
+    read_rows(&rows, entity_names::CERTIFICATE, "certificate_id", |row| {
+        Ok(TableCertificate {
+            certificate_id: row.try_get("certificate_id")?,
+            user_id: row.try_get("user_id")?,
+            cert_type: row.try_get("type")?,
+            serial_number: row.try_get("serial_number")?,
+            certifier: row.try_get("certifier")?,
+            subject: row.try_get("subject")?,
+            verifier: row.try_get("verifier")?,
+            revocation_outpoint: row.try_get("revocation_outpoint")?,
+            signature: row.try_get("signature")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
         })
-        .collect();
-
-    Ok(certs)
+    })
 }
 
 async fn fetch_certificate_fields_for_sync(
@@ -1653,21 +1606,23 @@ async fn fetch_certificate_fields_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let fields = rows
-        .iter()
-        .map(|row| TableCertificateField {
-            certificate_field_id: row.get("certificate_field_id"),
-            certificate_id: row.get("certificate_id"),
-            user_id: row.get("user_id"),
-            field_name: row.get("field_name"),
-            field_value: row.get("field_value"),
-            master_key: row.get("master_key"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        })
-        .collect();
-
-    Ok(fields)
+    read_rows(
+        &rows,
+        entity_names::CERTIFICATE_FIELD,
+        "certificate_field_id",
+        |row| {
+            Ok(TableCertificateField {
+                certificate_field_id: row.try_get("certificate_field_id")?,
+                certificate_id: row.try_get("certificate_id")?,
+                user_id: row.try_get("user_id")?,
+                field_name: row.try_get("field_name")?,
+                field_value: row.try_get("field_value")?,
+                master_key: row.try_get("master_key")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
+        },
+    )
 }
 
 async fn fetch_commissions_for_sync(
@@ -1681,10 +1636,12 @@ async fn fetch_commissions_for_sync(
         r#"
         SELECT commission_id, user_id, transaction_id, satoshis, locking_script,
                key_offset, is_redeemed, created_at, updated_at
-        FROM commissions
+        FROM commissions o
         WHERE user_id = ?
         "#,
     );
+    sql.push_str(" AND ");
+    sql.push_str(IS_AMOUNT);
 
     if since.is_some() {
         sql.push_str(" AND updated_at > ?");
@@ -1700,22 +1657,7 @@ async fn fetch_commissions_for_sync(
 
     let rows = query.fetch_all(storage.pool()).await?;
 
-    let commissions = rows
-        .iter()
-        .map(|row| TableCommission {
-            commission_id: row.get("commission_id"),
-            user_id: row.get("user_id"),
-            transaction_id: row.get("transaction_id"),
-            satoshis: row.get("satoshis"),
-            payer_locking_script: row.get("locking_script"),
-            key_offset: row.get("key_offset"),
-            is_redeemed: row.get("is_redeemed"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        })
-        .collect();
-
-    Ok(commissions)
+    rows.iter().map(stored_rows::commission).collect()
 }
 
 // =============================================================================

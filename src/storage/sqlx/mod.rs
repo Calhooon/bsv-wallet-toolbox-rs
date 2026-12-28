@@ -73,6 +73,7 @@ use crate::wallet::label;
 #[cfg(test)]
 mod beef_site_bytes_tests;
 pub(crate) mod kept_script;
+mod left_out;
 mod locked_inputs;
 #[cfg(test)]
 mod memory_decline;
