@@ -11,7 +11,7 @@ test_vectors/
 │   ├── create_action/           # CreateAction request/response test vectors
 │   ├── list_outputs/            # ListOutputs request/response test vectors
 │   └── list_actions/            # ListActions request/response test vectors
-├── transactions/                # Transaction-related test vectors (merkle paths, BEEF, etc.)
+├── transactions/                # Transaction-related test vectors (merkle paths, real spends of pre-Genesis coins)
 └── keys/                        # Key derivation and BRC29 test vectors
 ```
 
