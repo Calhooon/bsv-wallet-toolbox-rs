@@ -67,6 +67,11 @@ fn word(
             competing_txs: competitor.map(|c| vec![c.to_string()]),
             data: Some(data.to_string()),
             service_error: status == "serviceError",
+            taken_by: if status == "success" {
+                bsv_wallet_toolbox_rs::services::TakenBy::Node
+            } else {
+                bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster
+            },
             holding: bsv_wallet_toolbox_rs::Holding::NotKnown,
             block_hash: None,
             block_height: None,
@@ -387,7 +392,10 @@ async fn internalize_held_through_a_storage_client_is_the_same_answer() {
         r.review_action_results, r.message
     );
     assert_held(&r, &txid, Review::DoubleSpend);
-    assert_eq!(r.message, SENTENCE);
+    // The remote store says no word: the sentence names none.
+    let held = "The payment is valid and held. It is still being sent and will be counted once \
+                a node holds it; the payer has nothing more to do.";
+    assert_eq!(r.message, format!("{SENTENCE} {held}"));
 }
 
 fn spend_under_the_label() -> CreateActionArgs {
@@ -417,11 +425,10 @@ fn spend_under_the_label() -> CreateActionArgs {
 /// Item 2 of the piece: after the refusal everything the held word wrote
 /// stays true (the transaction `sending`, out of `listOutputs` and the
 /// balance, offered by no rule, `listActions` lists it `sending`). A caller
-/// that ignores the refusal and calls again makes a repeat: TODAY'S answer,
-/// pinned and not changed here (the repeat piece's to change), is the merge
-/// path's `accepted: true` with no post and the row still `sending`.
+/// that presents the same body again is answered by what is known then: held
+/// again, with no post, and the row still `sending`.
 #[tokio::test]
-async fn after_the_refusal_the_held_rows_read_as_held_and_a_repeat_answers_todays_merge() {
+async fn after_the_refusal_the_held_rows_read_as_held_and_a_repeat_is_held_again() {
     let root = PrivateKey::random();
     let (args, _, txid) = paying(&root, "cmVhZA==");
     let wallet = common::wallet_posting("held-answer", &root, no_answer()).await;
@@ -487,15 +494,11 @@ async fn after_the_refusal_the_held_rows_read_as_held_and_a_repeat_answers_today
 
     // The caller ignores the refusal and presents the same body again.
     let again = wallet.internalize_action(args, Some(ORIGIN)).await;
-    let again = common::answer_word(again, "the repeat");
+    assert_held(&refusal(again), &txid, Review::ServiceError);
     let posts = wallet.services().call_count("post_beef");
     println!(
-        "the repeat: answer {again} posts {posts} tx {}",
+        "the repeat: held again, posts {posts} tx {}",
         tx_status(&wallet, &txid).await
-    );
-    assert_eq!(
-        again, "accepted",
-        "today's merge path; the repeat piece's to change"
     );
     assert_eq!(posts, 1, "the repeat posts nothing");
     assert_eq!(tx_status(&wallet, &txid).await, "sending");

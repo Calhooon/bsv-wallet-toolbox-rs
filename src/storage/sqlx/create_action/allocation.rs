@@ -7,6 +7,7 @@ use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::amounts::{self, IS_AMOUNT};
 use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, ANY_RECORD};
+use crate::storage::sqlx::held_receipts::reachable_condition;
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use crate::storage::sqlx::stored_rows;
 use bsv_rs::transaction::ChainTracker;
@@ -28,11 +29,43 @@ pub(in crate::storage::sqlx) const MANAGED_CHANGE_CLAUSE: &str = "AND o.type = '
      AND COALESCE(o.derivation_prefix, '') <> '' \
      AND COALESCE(o.derivation_suffix, '') <> ''";
 
-// R1 (d): a received unproven coin needs this action's recorded rule. Its
-// one `?` binds the rule; the public allocator, whose signature names no
-// rule, binds it off (#304).
-pub(in crate::storage::sqlx) const RECEIVED_COIN_CLAUSE: &str =
-    "AND (t.status = 'completed' OR COALESCE(o.purpose, '') <> 'receive' OR ?)";
+/// Which received coins (`purpose` `receive`) of a transaction not
+/// `completed`, and which change that stands on one, the action may spend
+/// (R1 (d)). Its one `?` binds whether the action names the
+/// received rule; the public allocator, whose signature names no rule, binds
+/// it off (#304).
+///
+/// Without the rule: no such coin, and no change of the wallet's own that
+/// stands on one, itself or through what it is built on, back to the first
+/// `completed` transaction (`tx_inputs`: what each one spends).
+///
+/// With it: the change, and the coin once a node holds its transaction or
+/// its proof is checked ([`reachable_condition`]). A payment merged into
+/// the wallet's own action is that action's to answer for, and is taken as
+/// the action is.
+pub(in crate::storage::sqlx) fn received_coin_clause() -> String {
+    format!(
+        "AND (t.status = 'completed' OR CASE WHEN ? \
+         THEN COALESCE(o.purpose, '') <> 'receive' OR t.is_outgoing = 1 OR {} \
+         ELSE COALESCE(o.purpose, '') <> 'receive' \
+         AND lower(t.txid) NOT IN ({STANDS_ON_A_RECEIVED_COIN}) END)",
+        reachable_condition("t.txid")
+    )
+}
+
+/// The txids of what is built on a received coin whose transaction is not
+/// `completed`, to any depth and no further than a `completed` one.
+const STANDS_ON_A_RECEIVED_COIN: &str = "\
+    WITH RECURSIVE stands(txid) AS ( \
+        SELECT i.txid FROM transactions r \
+        JOIN outputs c ON c.transaction_id = r.transaction_id AND c.purpose = 'receive' \
+        JOIN tx_inputs i ON i.source_txid = lower(r.txid) AND i.source_vout = c.vout \
+        WHERE r.status IN ('unproven', 'sending') \
+        UNION \
+        SELECT i.txid FROM stands s JOIN tx_inputs i ON i.source_txid = s.txid \
+        WHERE NOT EXISTS (SELECT 1 FROM transactions d \
+                          WHERE d.txid = s.txid AND d.status = 'completed') \
+    ) SELECT txid FROM stands";
 
 /// An allocated change input.
 #[derive(Debug, Clone)]
@@ -70,6 +103,7 @@ pub(super) async fn count_change_inputs_under_rule(
     // The records of withheld change are asked in the count itself: a wallet
     // with none pays no query of its own for them.
     let mut not_withheld = String::new();
+    let received = received_coin_clause();
     loop {
         let sql = format!(
             r#"
@@ -83,7 +117,7 @@ pub(super) async fn count_change_inputs_under_rule(
           AND t.status IN ('completed', 'unproven')
           {MANAGED_CHANGE_CLAUSE}
           AND {IS_AMOUNT}
-          {RECEIVED_COIN_CLAUSE}
+          {received}
           {not_withheld}
         "#
         );
@@ -349,6 +383,7 @@ pub(super) async fn allocate_change_input_by(
     scripts: &mut KeptScripts,
 ) -> Result<Option<AllocatedChangeInput>> {
     let target = amounts::signed("the amount to pick coins for", target_satoshis)?;
+    let received = received_coin_clause();
     // A dry run reserves each coin it picks; a coin another call reserved
     // between the query and the reservation is passed over and the query
     // asked again (each pass over adds the coin to the unavailable set, so
@@ -413,7 +448,7 @@ pub(super) async fn allocate_change_input_by(
               AND t.status IN ('completed', 'unproven')
               {MANAGED_CHANGE_CLAUSE}
               AND {IS_AMOUNT}
-              {RECEIVED_COIN_CLAUSE}
+              {received}
               {withheld_clause}
               {pick_clause}
             ORDER BY
@@ -769,16 +804,21 @@ mod received_rule_tests {
     #[tokio::test]
     async fn received_rule_preserves_mined_and_own_change_eligibility() {
         let (storage, user_id, basket_id) = received_change().await;
-        for (status, purpose, allow_received, expected) in [
-            ("unproven", "receive", false, 0),
-            ("unproven", "receive", true, 1),
-            ("completed", "receive", false, 1),
-            ("completed", "receive", true, 1),
-            ("unproven", "change", false, 1),
-            ("unproven", "", false, 0),
-            ("completed", "change", false, 1),
-            ("nosend", "receive", true, 0),
-            ("failed", "receive", true, 0),
+        let txid: String = sqlx::query_scalar("SELECT txid FROM transactions")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        for (status, purpose, allow_received, word, expected) in [
+            ("unproven", "receive", true, "accepted", 0),
+            ("unproven", "receive", false, "seen", 0),
+            ("unproven", "receive", true, "seen", 1),
+            ("completed", "receive", false, "seen", 1),
+            ("completed", "receive", true, "seen", 1),
+            ("unproven", "change", false, "seen", 1),
+            ("unproven", "", false, "seen", 0),
+            ("completed", "change", false, "seen", 1),
+            ("nosend", "receive", true, "seen", 0),
+            ("failed", "receive", true, "seen", 0),
         ] {
             sqlx::query("UPDATE transactions SET status = ?")
                 .bind(status)
@@ -788,6 +828,10 @@ mod received_rule_tests {
             sqlx::query("UPDATE outputs SET purpose = ?")
                 .bind(purpose)
                 .execute(storage.writer())
+                .await
+                .unwrap();
+            storage
+                .record_broadcast_seen(&txid, "arcade", word)
                 .await
                 .unwrap();
             let mut conn = storage.pool().acquire().await.unwrap();

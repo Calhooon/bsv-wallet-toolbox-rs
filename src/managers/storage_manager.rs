@@ -218,6 +218,12 @@ pub struct WalletStorageManager {
     /// One `set_active` transition at a time; no other operation waits on it.
     set_active_lock: tokio::sync::Mutex<()>,
 
+    /// The receive doors share it and a switch of the active holds it alone:
+    /// a door leaves the queues while it waits for a broadcaster
+    /// (`storage/door_wait.rs`) and writes its answer on the store it began
+    /// on. Taken ahead of the queues.
+    doors: tokio::sync::RwLock<()>,
+
     /// One open (`make_available` past its answer when every store is
     /// open) at a time: a second open waits for the one running and then
     /// finds the stores it opened open. Never taken while a state lock is
@@ -230,6 +236,11 @@ pub struct WalletStorageManager {
     /// manager answers its active as not enabled, and a row that names the
     /// switch's other side is no conflict (`partition`).
     switch_unfinished: std::sync::atomic::AtomicBool,
+
+    /// The least word a received payment is taken on, once a wallet has
+    /// named it (`set_received_take`): handed to each store as it opens, so
+    /// it holds on whichever becomes the active.
+    received_take: std::sync::Mutex<Option<crate::storage::ReceivedTake>>,
 }
 
 /// The stores the services go to, and the one whose broadcast memory they
@@ -472,8 +483,10 @@ impl WalletStorageManager {
             sync_locks: Arc::new(tokio::sync::Semaphore::new(1)),
             provider_locks: Arc::new(tokio::sync::Semaphore::new(1)),
             set_active_lock: tokio::sync::Mutex::new(()),
+            doors: tokio::sync::RwLock::new(()),
             open_lock: tokio::sync::Mutex::new(()),
             switch_unfinished: std::sync::atomic::AtomicBool::new(false),
+            received_take: std::sync::Mutex::new(None),
         }
     }
 
@@ -509,6 +522,14 @@ impl WalletStorageManager {
             &conflicting,
             self.switch_unfinished(),
         )
+    }
+
+    /// The least word a wallet has named, to hand to a store that opens.
+    fn named_received_take(&self) -> Option<crate::storage::ReceivedTake> {
+        *self
+            .received_take
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
     }
 
     fn switch_unfinished(&self) -> bool {
@@ -688,8 +709,15 @@ impl WalletStorageManager {
                     break;
                 }
             };
-            match storage.find_or_insert_user(&identity_key).await {
-                Ok((user, _)) => answered.push((storage, settings, user)),
+            let user = match storage.find_or_insert_user(&identity_key).await {
+                Ok((user, _)) => match self.named_received_take() {
+                    Some(least) => storage.set_received_take(least).await.map(|()| user),
+                    None => Ok(user),
+                },
+                Err(e) => Err(e),
+            };
+            match user {
+                Ok(user) => answered.push((storage, settings, user)),
                 Err(e) => {
                     outcome = Err(e);
                     break;
@@ -757,7 +785,8 @@ impl WalletStorageManager {
     /// the stores holds no other state lock while it waits.
     ///
     /// The manager's locks, in their one order: the transition lock
-    /// (`set_active_lock`, one `set_active` at a time), then the queues'
+    /// (`set_active_lock`, one `set_active` at a time), then `doors` (the
+    /// receive doors share it, a transition holds it alone), then the queues'
     /// permits (reader, then writer, then sync: `run_as_*`, and a transition
     /// from its backup to its partition), then the open lock (`open_lock`, one open of
     /// the stores at a time, taken by `make_available` only while the
@@ -977,6 +1006,17 @@ impl WalletStorageManager {
         }
     }
 
+    /// `lock`, had within `LOCK_TIMEOUT_SECS` seconds.
+    async fn in_time<L>(lock: impl Future<Output = L>, lock_name: &str) -> Result<L> {
+        tokio::time::timeout(Duration::from_secs(LOCK_TIMEOUT_SECS), lock)
+            .await
+            .map_err(|_elapsed| {
+                Error::LockTimeout(format!(
+                    "Timed out after {LOCK_TIMEOUT_SECS}s waiting for {lock_name} lock"
+                ))
+            })
+    }
+
     /// Runs a closure with reader lock.
     pub async fn run_as_reader<F, Fut, R>(&self, f: F) -> Result<R>
     where
@@ -1000,8 +1040,8 @@ impl WalletStorageManager {
         F: FnOnce(Arc<dyn MonitorStorage>) -> Fut,
         Fut: Future<Output = Result<R>>,
     {
-        let _reader_permit = Self::acquire_lock(&self.reader_locks, "reader").await?;
-        let _writer_permit = Self::acquire_lock(&self.writer_locks, "writer").await?;
+        let _permits =
+            Self::writer_permits(self.reader_locks.clone(), self.writer_locks.clone()).await?;
 
         if !*self.is_available.read().await {
             self.make_available().await?;
@@ -1010,6 +1050,16 @@ impl WalletStorageManager {
         let active = self.get_active().await?;
         f(active).await
         // permits drop here — locks released automatically, even on abort/panic
+    }
+
+    /// The two permits of the writer lock, in their order.
+    async fn writer_permits(
+        readers: LockQueue,
+        writers: LockQueue,
+    ) -> Result<Vec<tokio::sync::OwnedSemaphorePermit>> {
+        let reader = Self::acquire_lock(&readers, "reader").await?;
+        let writer = Self::acquire_lock(&writers, "writer").await?;
+        Ok(vec![reader, writer])
     }
 
     /// The three permits of the sync lock: while they are held no other call
@@ -1472,6 +1522,8 @@ impl WalletStorageManager {
             return Ok(format!("setActive to {} unchanged\n", storage_identity_key));
         }
 
+        // No receive door is between its writes.
+        let _doors = Self::in_time(self.doors.write(), "door").await?;
         // Held until the manager's active is decided, an error's reread and
         // partition included. A lock not had in time has begun nothing.
         let _permits = self.sync_permits().await?;
@@ -1769,6 +1821,18 @@ impl WalletStorageReader for WalletStorageManager {
         .await
     }
 
+    async fn received_standing(
+        &self,
+        auth: &AuthId,
+        txid: &str,
+    ) -> Result<Option<crate::storage::ReceivedStanding>> {
+        self.run_as_reader(|active| async move {
+            let on_active = self.auth_on(&active, auth).await?;
+            active.received_standing(&on_active, txid).await
+        })
+        .await
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,
@@ -1930,11 +1994,23 @@ impl WalletStorageWriter for WalletStorageManager {
         auth: &AuthId,
         args: InternalizeActionArgs,
     ) -> Result<StorageInternalizeActionResult> {
-        self.run_as_writer(|active| async move {
+        // Under the writer lock, as `run_as_writer`, but for the door's post:
+        // no other call waits for the network (`storage/door_wait.rs`).
+        let _door = Self::in_time(self.doors.read(), "door").await?;
+        let (readers, writers) = (self.reader_locks.clone(), self.writer_locks.clone());
+        let take = move || Self::writer_permits(readers.clone(), writers.clone());
+        let permits = take().await?;
+        if !*self.is_available.read().await {
+            self.make_available().await?;
+        }
+        let queues =
+            crate::storage::door_wait::Queues::new(Box::new(move || Box::pin(take())), permits);
+        let door = async {
+            let active = self.get_active().await?;
             let auth = &self.auth_on(&active, auth).await?;
             active.internalize_action(auth, args).await
-        })
-        .await
+        };
+        queues.around(door).await
     }
 
     async fn mark_internalized_tx_failed(&self, txid: &str) -> Result<()> {
@@ -2176,6 +2252,23 @@ impl WalletStorageProvider for WalletStorageManager {
             Ok(post.reporting_to(self))
         })
         .await
+    }
+
+    /// Every store's, not the active's alone: a backup that becomes the
+    /// active takes a received payment on the same word. A store that
+    /// refuses it (a remote one, for the stricter word) is the call's error.
+    async fn set_received_take(&self, least: crate::storage::ReceivedTake) -> Result<()> {
+        WalletStorageManager::make_available(self).await?;
+        // No store opens meanwhile, so none is passed over.
+        let _open = self.open_lock.lock().await;
+        for (_, storage) in self.open_storages().await {
+            storage.set_received_take(least).await?;
+        }
+        *self
+            .received_take
+            .lock()
+            .unwrap_or_else(|held| held.into_inner()) = Some(least);
+        Ok(())
     }
 
     async fn report_host_post(

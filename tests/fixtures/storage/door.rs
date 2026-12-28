@@ -291,7 +291,9 @@ async fn post_keeps_acceptance_and_refusal_words_per_instance() -> Result<()> {
     // is the post record's, under `posts` (`keepsNothing`).
     let mut noted = serde_json::to_value(words)?;
     let accepted = noted[0]["txid_results"][0].as_object_mut();
-    accepted.context("the acceptor's entry")?.remove("holding");
+    let accepted = accepted.context("the acceptor's entry")?;
+    accepted.remove("holding");
+    accepted.remove("taken_by");
     assert_eq!(
         history["notes"]
             .as_array()

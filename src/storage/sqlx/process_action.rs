@@ -1041,7 +1041,8 @@ fn post_note_counts(words: &[PostBeefResult], txid: &str) -> [(&'static str, u32
 }
 
 /// `words` as the note keeps them: without `holding`, which the post record
-/// beside the notes keeps as `keepsNothing` (`post_record.rs`).
+/// beside the notes keeps as `keepsNothing` (`post_record.rs`), and without
+/// `taken_by`, which `broadcast_seen` keeps as the take's word.
 fn noted_words(words: &[PostBeefResult]) -> Result<serde_json::Value> {
     let mut noted = serde_json::to_value(words)?;
     for word in noted.as_array_mut().into_iter().flatten() {
@@ -1049,6 +1050,7 @@ fn noted_words(words: &[PostBeefResult]) -> Result<serde_json::Value> {
         for entry in entries.into_iter().flatten() {
             if let Some(entry) = entry.as_object_mut() {
                 entry.remove("holding");
+                entry.remove("taken_by");
             }
         }
     }
@@ -1793,24 +1795,15 @@ pub(super) async fn status_after_post_words(
             // request `unmined` from every word but `completed`, every row of
             // the txid neither `failed` nor `completed` `unproven` (an abort
             // or a retire that landed earlier stands, 0.3.60), the take
-            // recorded in the same write: each accepting instance's name, or
-            // `chain` with `seen` when a status source holds a refused
+            // recorded in the same write: each accepting instance's name with
+            // its word, or `chain` with `seen` when a status source holds a refused
             // transaction. Never while a competitor's checked proof stands.
             let check = storage.competitor_check(txid, None).await?;
             let chain = [(
                 crate::services::broadcast_memory::BROADCAST_PROVIDER_CHAIN,
                 crate::services::broadcast_memory::BROADCAST_STATUS_SEEN,
             )];
-            let named: Vec<(&str, &str)> =
-                super::internalize_answer::accepting_instances(words, txid)
-                    .into_iter()
-                    .map(|p| {
-                        (
-                            p,
-                            crate::services::broadcast_memory::BROADCAST_STATUS_ACCEPTED,
-                        )
-                    })
-                    .collect();
+            let named = super::internalize_answer::takes_of(words, txid);
             let takers: &[(&str, &str)] = if reconciled { &chain } else { &named };
             let mut tx = storage.write_tx().await?;
             super::competitor_proof::apply_take_on(
@@ -3112,6 +3105,7 @@ mod tests {
                 competing_txs: None,
                 data: None,
                 service_error: false,
+                taken_by: crate::services::TakenBy::Broadcaster,
                 holding: crate::services::Holding::Holds,
                 block_hash: None,
                 block_height: None,
@@ -3143,6 +3137,7 @@ mod tests {
                 },
                 data: Some(format!("Error from {}", name)),
                 service_error,
+                taken_by: crate::services::TakenBy::Broadcaster,
                 holding: crate::services::Holding::NotKnown,
                 block_hash: None,
                 block_height: None,
@@ -3228,6 +3223,7 @@ mod tests {
                 competing_txs: None,
                 data: Some(format!("orphan mempool from {}", name)),
                 service_error: false,
+                taken_by: crate::services::TakenBy::Broadcaster,
                 holding: crate::services::Holding::Holds,
                 block_hash: None,
                 block_height: None,
@@ -3937,6 +3933,7 @@ mod tests {
                 competing_txs: None,
                 data: Some("orphan mempool: parent not found".to_string()),
                 service_error: false,
+                taken_by: crate::services::TakenBy::Broadcaster,
                 holding: crate::services::Holding::Holds,
                 block_hash: None,
                 block_height: None,
@@ -3963,6 +3960,7 @@ mod tests {
                 competing_txs: Some(vec!["competing_txid_1".to_string()]),
                 data: Some("double spend".to_string()),
                 service_error: false,
+                taken_by: crate::services::TakenBy::Broadcaster,
                 holding: crate::services::Holding::Holds,
                 block_hash: None,
                 block_height: None,
@@ -3990,6 +3988,7 @@ mod tests {
                     competing_txs: None,
                     data: Some("orphan mempool".to_string()),
                     service_error: false,
+                    taken_by: crate::services::TakenBy::Broadcaster,
                     holding: crate::services::Holding::Holds,
                     block_hash: None,
                     block_height: None,
@@ -4009,6 +4008,7 @@ mod tests {
                     competing_txs: Some(vec!["competing_txid_1".to_string()]),
                     data: Some("double spend".to_string()),
                     service_error: false,
+                    taken_by: crate::services::TakenBy::Broadcaster,
                     holding: crate::services::Holding::Holds,
                     block_hash: None,
                     block_height: None,
@@ -4040,6 +4040,7 @@ mod tests {
                     competing_txs: None,
                     data: Some("orphan mempool".to_string()),
                     service_error: false,
+                    taken_by: crate::services::TakenBy::Broadcaster,
                     holding: crate::services::Holding::Holds,
                     block_hash: None,
                     block_height: None,

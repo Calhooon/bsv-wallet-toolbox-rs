@@ -36,6 +36,7 @@ impl StorageSqlx {
         accepted_counts: bool,
     ) -> Option<String> {
         use crate::services::broadcast_memory::{is_global_provider, BroadcastStatus};
+        use crate::storage::sqlx::held_receipts::REPLACED_BLOCK;
         let records = match self
             .broadcast_records(None, std::slice::from_ref(&txid.to_string()))
             .await
@@ -50,11 +51,15 @@ impl StorageSqlx {
         // says nothing about a mempool that has since evicted the
         // transaction, and an unbounded row would hold an evicted
         // transaction (and its inputs) forever. Past the window only the
-        // live read below decides.
+        // live read below decides. That a block which left the chain held it
+        // is no word of now.
         let fresh_after =
             chrono::Utc::now() - chrono::Duration::seconds(MEMORY_EVIDENCE_MAX_AGE_SECS);
         records.into_iter().find_map(|r| {
-            if Some(r.provider.as_str()) == refusing || r.seen_at < fresh_after {
+            if Some(r.provider.as_str()) == refusing
+                || r.provider == REPLACED_BLOCK
+                || r.seen_at < fresh_after
+            {
                 return None;
             }
             let status = r.ladder_status()?;

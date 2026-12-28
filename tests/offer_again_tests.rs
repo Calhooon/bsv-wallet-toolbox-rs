@@ -92,6 +92,11 @@ fn post_answer(post: Post, txid: &str) -> MockResponse<Vec<PostBeefResult>> {
             competing_txs: (post == Post::NamesRival).then(|| vec![RIVAL.repeat(32)]),
             data: Some(format!("{post:?}")),
             service_error: post == Post::Unavailable,
+            taken_by: if post == Post::Takes {
+                bsv_wallet_toolbox_rs::services::TakenBy::Node
+            } else {
+                bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster
+            },
             holding: match post {
                 Post::Takes | Post::NamesRival | Post::Orphan => Holding::Holds,
                 Post::Refuses => Holding::DoesNotHold,
@@ -447,7 +452,7 @@ async fn an_offer_taken_names_the_taker() {
     w.after(60, &t[0]).await;
     assert_eq!(w.block(Post::Takes, Status::Absent, &t).await, 1);
     assert_eq!(w.words(&t[0]).await, taken());
-    let named = ("arcade".to_string(), "accepted".to_string());
+    let named = ("arcade".to_string(), "seen".to_string());
     assert_eq!(w.takers(&t[0]).await, [named]);
 }
 

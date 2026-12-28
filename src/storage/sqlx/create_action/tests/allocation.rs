@@ -514,7 +514,18 @@ mod sync_received {
         let basket_id = output.get("basket_id");
         let output_id = output.get("output_id");
         let mut conn = storage.pool().acquire().await.unwrap();
-        for allow_received in [false, true] {
+        // Under the rule, from a node's word on; a sync brings none.
+        sqlx::query("DELETE FROM broadcast_seen")
+            .execute(storage.writer())
+            .await
+            .unwrap();
+        for (allow_received, node) in [(false, false), (true, false), (false, true), (true, true)] {
+            if node {
+                storage
+                    .record_broadcast_seen(&"d".repeat(64), "arcade", "seen")
+                    .await
+                    .unwrap();
+            }
             let count =
                 count_change_inputs_under_rule(&mut conn, user_id, basket_id, allow_received)
                     .await
@@ -537,8 +548,8 @@ mod sync_received {
             )
             .await
             .unwrap();
-            assert_eq!(count, usize::from(allow_received));
-            assert_eq!(picked.is_some(), allow_received);
+            assert_eq!(count, usize::from(allow_received && node));
+            assert_eq!(picked.is_some(), allow_received && node);
         }
     }
 

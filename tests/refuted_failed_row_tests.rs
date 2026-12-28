@@ -318,7 +318,7 @@ async fn a_refuted_proof_leaves_the_row_failed_and_asks_of_a_released_one() {
 
 /// `n` `failed` as `row` beside its refuted proof as `kind`, and another
 /// user's row of the txid, `outgoing` or received, at `word`: the review
-/// leaves that row live beside a request that asks for the proof, its next
+/// leaves that row live (a received one held) beside a request that asks for the proof, its next
 /// pass moves nothing, and a proof the headers carry completes it.
 async fn a_live_row_is_asked_for(kind: Kind, row_kind: Row, word: &str, outgoing: i64, n: u8) {
     let cell = format!("{kind:?} {row_kind:?} live {word} outgoing {outgoing}");
@@ -336,11 +336,12 @@ async fn a_live_row_is_asked_for(kind: Kind, row_kind: Row, word: &str, outgoing
         )
         .await;
     }
-    // A row that read `completed` has lost its proof.
-    let left = if word == "completed" {
-        "unproven"
-    } else {
-        word
+    // A row that read `completed` has lost its proof. Nobody checked it and
+    // no node's word is on record: a received payment waits for one, held.
+    let left = match (word, outgoing) {
+        ("unproven" | "completed", 0) => "sending",
+        ("completed", _) => "unproven",
+        _ => word,
     };
     for pass in 1..=2 {
         MonitorStorage::review_status(&*w).await.unwrap();

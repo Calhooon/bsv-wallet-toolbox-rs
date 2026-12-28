@@ -218,7 +218,8 @@ async fn the_per_user_review_does_not_heal_a_held_receipt_on_a_handed_row() {
 /// A seen report for A replaces its handed row, and the next post to that
 /// provider (the send-waiting pass) leaves A's bytes out: T alone
 /// goes to `/tx`. The answer names
-/// T with an accepting word, so T is recorded `accepted` and lifted.
+/// T with a word that says Arcade has its bytes, so T is recorded `accepted`
+/// and is held still.
 #[tokio::test]
 async fn an_entry_naming_the_child_records_accepted_and_a_seen_ancestor_is_left_out() {
     let mut s = presented().await;
@@ -264,5 +265,5 @@ async fn an_entry_naming_the_child_records_accepted_and_a_seen_ancestor_is_left_
         memory_rows(&store, &s.a).await,
         vec![(ARCADE.to_string(), "seen".to_string())]
     );
-    assert_eq!(row_words(&store, &s.t).await, vec!["unproven".to_string()]);
+    assert_eq!(row_words(&store, &s.t).await, vec!["sending".to_string()]);
 }
