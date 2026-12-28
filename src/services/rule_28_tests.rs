@@ -1453,6 +1453,84 @@ async fn a_65_byte_spender_is_proven_by_its_path() {
     assert_eq!(spender_of_len(65).await, (UtxoVerdict::Spent, true, true));
 }
 
+/// What `get_beef` answers where an explorer serves the transaction's proof as
+/// JSON, at `index` of a block of two, and the header service holds the
+/// block's root: whether it says there is a proof, and whether the bundle
+/// carries one.
+async fn beef_of_a_json_proof(index: u64) -> (bool, bool) {
+    let (txid, hex) = a_spender_of(UTXO_TXID, 0);
+    let hash = "b".repeat(64);
+    let json = |index: u64| {
+        let nodes = ["22".repeat(32)];
+        serde_json::json!({"index": index, "txOrId": txid, "target": hash, "nodes": nodes})
+            .to_string()
+    };
+    let bump = crate::tsc_proof::tsc_json_to_bump_hex(&json(1), SPEND_HEIGHT).unwrap();
+    let path = bsv_rs::transaction::MerklePath::from_hex(&bump).unwrap();
+    let root = path.compute_root(Some(crate::tid(&txid))).unwrap();
+    let header = BlockHeader {
+        version: 1,
+        previous_hash: "0".repeat(64),
+        merkle_root: root.to_string(),
+        time: 1700000000,
+        bits: 486604799,
+        nonce: 12345,
+        hash: hash.clone(),
+        height: SPEND_HEIGHT,
+    };
+
+    let mut woc = crate::services::mock_server().await;
+    let bitails = crate::services::mock_server().await;
+    let mut ct = crate::services::mock_server().await;
+    let _raw = woc
+        .mock("GET", format!("/tx/{txid}/hex").as_str())
+        .with_body(hex)
+        .create_async()
+        .await;
+    let at_height = format!("/findHeaderHexForHeight?height={SPEND_HEIGHT}");
+    let value = serde_json::json!({
+        "version": 1,
+        "previousHash": header.previous_hash,
+        "merkleRoot": header.merkle_root,
+        "time": header.time,
+        "bits": header.bits,
+        "nonce": header.nonce,
+        "height": header.height,
+        "hash": hash,
+    });
+    let _header = ct
+        .mock("GET", at_height.as_str())
+        .with_body(serde_json::json!({"status": "success", "value": value}).to_string())
+        .create_async()
+        .await;
+    let options = arcade_test_options().with_chaintracks_url(ct.url());
+    let mut services = services_with_explorers(options, &woc.url(), &bitails.url());
+    let mut couriers = ServiceCollection::new("getMerklePath");
+    let courier: MerklePathProvider = StdArc::new(FixedProof(GetMerklePathResult {
+        name: Some("courier".to_string()),
+        merkle_path: Some(json(index)),
+        header: Some(header),
+        error: None,
+        notes: vec![],
+    }));
+    couriers.add("courier", courier);
+    services.get_merkle_path_services = RwLock::new(couriers);
+
+    let served = services.get_beef(&txid, &[]).await.unwrap();
+    let beef = bsv_rs::transaction::Beef::from_binary(&served.beef.unwrap()).unwrap();
+    let entry = beef.find_txid(crate::tid(&txid)).unwrap();
+    (served.has_proof, entry.bump_index().is_some())
+}
+
+/// An explorer's JSON proof reaches the bundle as the BUMP `get_merkle_path`
+/// made of it. One whose index lies outside its tree makes none: the answer
+/// says there is no proof, and the bundle carries none.
+#[tokio::test]
+async fn a_bundle_says_it_has_a_proof_only_where_it_carries_one() {
+    assert_eq!(beef_of_a_json_proof(1).await, (true, true));
+    assert_eq!(beef_of_a_json_proof(2).await, (false, false));
+}
+
 /// With no header service no proof can be checked, so nothing is `Spent`;
 /// the spender is still asked for and bound by its bytes, which need no
 /// header (#96).

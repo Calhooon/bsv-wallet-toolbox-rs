@@ -3261,76 +3261,8 @@ impl WalletServices for Services {
     }
 
     async fn get_beef(&self, txid: &str, known_txids: &[String]) -> Result<GetBeefResult> {
-        use bsv_rs::transaction::{Beef, MerklePath, MerklePathLeaf, Transaction};
+        use bsv_rs::transaction::{Beef, MerklePath, Transaction};
         use std::collections::HashSet;
-
-        /// TSC proof format returned by providers (WhatsOnChain, Bitails).
-        #[derive(Debug, serde::Deserialize)]
-        struct TscProof {
-            index: u64,
-            #[serde(rename = "txOrId")]
-            tx_or_id: String,
-            target: String,
-            nodes: Vec<String>,
-        }
-
-        /// Parse a JSON-serialized TSC proof string into a MerklePath.
-        fn parse_tsc_proof_to_merkle_path(
-            json_str: &str,
-            block_height: u32,
-        ) -> std::result::Result<MerklePath, String> {
-            let proof: TscProof = serde_json::from_str(json_str)
-                .map_err(|e| format!("Invalid TSC proof JSON: {}", e))?;
-
-            if proof.nodes.is_empty() {
-                return Err("empty nodes list".to_string());
-            }
-
-            let txid = &proof.tx_or_id;
-            if txid.len() != 64 || hex::decode(txid).is_err() {
-                return Err("invalid txid in TSC proof".to_string());
-            }
-
-            let mut path: Vec<Vec<MerklePathLeaf>> = Vec::new();
-            let mut current_offset = proof.index;
-
-            for (level, node) in proof.nodes.iter().enumerate() {
-                let mut leaves = Vec::new();
-
-                if level == 0 {
-                    let txid_leaf = MerklePathLeaf::new_txid(
-                        current_offset,
-                        bsv_rs::Txid::from_hex(txid).map_err(|e| e.to_string())?,
-                    );
-                    leaves.push(txid_leaf);
-                }
-
-                let sibling_offset = if current_offset.is_multiple_of(2) {
-                    current_offset + 1
-                } else {
-                    current_offset - 1
-                };
-
-                if node == "*" {
-                    leaves.push(MerklePathLeaf::new_duplicate(sibling_offset));
-                } else {
-                    if node.len() != 64 || hex::decode(node).is_err() {
-                        return Err("invalid node hash in TSC proof".to_string());
-                    }
-                    leaves.push(MerklePathLeaf::new(
-                        sibling_offset,
-                        bsv_rs::transaction::MerkleHash::from_hex(node)
-                            .map_err(|e| e.to_string())?,
-                    ));
-                }
-
-                leaves.sort_by_key(|l| l.offset);
-                path.push(leaves);
-                current_offset /= 2;
-            }
-
-            MerklePath::new(block_height, path).map_err(|e| format!("{}", e))
-        }
 
         // Build known txids lookup set for O(1) checking
         let known_set: HashSet<&str> = known_txids.iter().map(|s| s.as_str()).collect();
@@ -3372,59 +3304,17 @@ impl WalletServices for Services {
         // txid and are not 64 long. Otherwise the bundle carries the
         // transaction with no path.
         let merkle_result = self.get_merkle_path(txid, false).await?;
-        let offered = merkle_result
+        // `get_merkle_path` answers a BUMP's hex alone, an explorer's JSON
+        // proof converted or passed over.
+        let path = merkle_result
             .merkle_path
-            .as_ref()
-            .filter(|path| served_path_proves(&raw_tx, txid, Some(path.as_str())));
-        let has_proof = offered.is_some();
+            .filter(|path| served_path_proves(&raw_tx, txid, Some(path)))
+            .and_then(|path| MerklePath::from_hex(&path).ok());
 
         // Create BEEF
         let mut beef = Beef::new();
 
-        // If we have a merkle path, parse and add it.
-        // Providers may return BRC-74 hex or JSON-serialized TSC proof strings.
-        // Try hex first (backwards compatible), then fall back to JSON TSC proof parsing.
-        let bump_index = if let Some(merkle_path_str) = offered {
-            if let Ok(merkle_path) = MerklePath::from_hex(merkle_path_str) {
-                Some(beef.merge_bump(merkle_path))
-            } else {
-                // Try parsing as JSON TSC proof
-                let parsed = serde_json::from_str::<TscProof>(merkle_path_str).ok();
-                if let Some(proof) = parsed {
-                    // Get block height: prefer header from merkle_result, otherwise look up via target hash
-                    let block_height = if let Some(header) = &merkle_result.header {
-                        Some(header.height)
-                    } else {
-                        // Look up block header using the TSC proof's target (block hash)
-                        match self.hash_to_header(&proof.target).await {
-                            Ok(h) => Some(h.height),
-                            Err(e) => {
-                                tracing::warn!(
-                                    "hash_to_header failed for target {} during BEEF construction: {}",
-                                    proof.target, e
-                                );
-                                None
-                            }
-                        }
-                    };
-                    if let Some(height) = block_height {
-                        parse_tsc_proof_to_merkle_path(merkle_path_str, height)
-                            .ok()
-                            .map(|mp| beef.merge_bump(mp))
-                    } else {
-                        tracing::warn!(
-                            "Could not determine block height for TSC proof (target: {})",
-                            proof.target
-                        );
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let bump_index = path.map(|path| beef.merge_bump(path));
 
         // Add the main transaction to BEEF
         // Use merge_raw_tx with bump_index if we have a proof
@@ -3447,7 +3337,7 @@ impl WalletServices for Services {
             name: "Services".to_string(),
             txid: txid.to_string(),
             beef: Some(beef_bytes),
-            has_proof,
+            has_proof: bump_index.is_some(),
             error: None,
         })
     }
