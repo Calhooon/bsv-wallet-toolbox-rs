@@ -83,7 +83,8 @@ pub(crate) fn refuse_no_send_beside_send_with(no_send: bool, named: usize) -> Re
 
 /// The total of the request's outputs, at most [`MAX_SATOSHIS`]: the rule of
 /// the validation, and the amount a spending permission is asked for. This
-/// crate's own rule: the reference holds each output to it, not their total.
+/// crate holds the total to it beside each output, where it differs from the
+/// reference's `validationHelpers.ts`.
 pub(crate) fn outputs_total(args: &bsv_rs::wallet::CreateActionArgs) -> Result<u64> {
     let outputs = args.outputs.as_deref().unwrap_or_default();
     outputs

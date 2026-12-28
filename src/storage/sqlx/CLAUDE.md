@@ -32,8 +32,8 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `create_action/mod.rs` | Private door, write transaction, signing callback, and result assembly |
 | `create_action/allocation.rs` | Change-coin selection, reservations, and precheck |
 | `create_action/must_spend.rs` | The offering call's must-spend list: the listed checks and the named coin's allocation ahead of the pick (#353) |
-| `create_action/change.rs` | Change planning, funding, and starvation loop |
-| `amounts.rs` | Every sum of amounts in `create_action/`, checked (`total`), and the one conversion to a row's signed amount (`signed`) and back (`of_row`); what cannot be held is a `ValidationError`. The request's outputs are held to the whole supply ahead of it (`src/wallet/create_args.rs`, `outputs_total`). Witnesses `create_action/tests/sums.rs`, `tests/outputs_total_tests.rs` |
+| `create_action/change.rs` | Change planning, funding, and starvation loop; one action makes at most `MOST_CHANGE_OUTPUTS` |
+| `amounts.rs` | Every sum of amounts in `create_action/`, checked (`total`), and the one conversion to a row's signed amount (`signed`) and back (`of_row`); what cannot be held is a `ValidationError`. A row that holds no amount (a negative one) is in no pick and no count (`allocation.rs`, `AMOUNT_CLAUSE`), and in no `list_outputs` and no action's outputs or inputs, which name it in one warning a call (`NotAmounts`). The request's outputs are held to the whole supply ahead of it (`src/wallet/create_args.rs`, `outputs_total`). Witnesses `create_action/tests/sums.rs`, `tests/outputs_total_tests.rs`, `tests/stored_amount_tests.rs` |
 | `create_action/signing.rs` | Caller signature commitments and funding permission |
 | `create_action/validation.rs` | Calls the create-action argument validator, `src/wallet/create_args.rs` (#416), which the wallet runs ahead of storage |
 | `create_action/inputs.rs` | Caller input preparation and spent-input writes |
@@ -299,7 +299,8 @@ returns the claimed row's `type` column as `TableOutput.output_type`.
 The create door uses the separate allocator in `create_action/allocation.rs`,
 whose inputs are returned with the `P2PKH` type.
 
-Both allocators and both counts take only wallet-managed change, the
+Both allocators and both counts take only a row that holds an amount
+(`AMOUNT_CLAUSE`, `satoshis >= 0`) and only wallet-managed change, the
 reference's filters (`StorageKnex.allocateChangeInput` 2241-2250 at
 ts-stack edf6e03; `MANAGED_CHANGE_CLAUSE`, #295): `change = 1`,
 `type = 'P2PKH'`, `provided_by = 'storage'`, `purpose` `change` or
@@ -487,7 +488,7 @@ Constants for sync offsets (exported as `entity_names` module):
 
 ### Key Features
 - **get_sync_chunk**: the reference's order whatever order the offsets are listed in (proofs first, requests last, so a request's `notify` ids name transactions already sent), the user's own proofs and requests alone, a transaction's proof link sent as the proof's txid, a block hash that is not 64 hexadecimal characters sent empty; offset-based resumption, size/item limiting, since filtering (`tests/sync_rows_tests.rs`)
-- **process_sync_chunk**: `check_chunk` judges what needs no store (whatever asks a service or a tracker goes there, ahead of the writer), then `apply_chunk` writes the user row and every row on one `write_tx`, with the sync state and the id map: a chunk is stored whole or not at all. INSERT/UPDATE by `updated_at`, compared inside that write; requests last, their `notify` ids mapped. The user must exist (`find_or_insert_user` first). Refused: a chunk not bound to its request, a user row of another identity, an output whose basket is not mapped, one source id for two rows (`tests/sync_writer_tests.rs`)
+- **process_sync_chunk**: `check_chunk` judges what needs no store (whatever asks a service or a tracker goes there, ahead of the writer), then `apply_chunk` writes the user row and every row on one `write_tx`, with the sync state and the id map: a chunk is stored whole or not at all. INSERT/UPDATE by `updated_at`, compared inside that write; requests last, their `notify` ids mapped. The user must exist (`find_or_insert_user` first). Refused: a chunk not bound to its request, a user row of another identity, an output whose basket is not mapped, one source id for two rows (`tests/sync_writer_tests.rs`), an output, an action or a basket whose figure is out of its range (`check_amounts`, `tests/stored_amount_tests.rs`)
 - **The stored map** (`sync_map.rs`): each chunk starts with the ids the last one stored, so a peer that calls `process_sync_chunk` chunk by chunk finds its parents; a run with no `since` and every offset 0 starts with none. The counts are the offsets a peer asks next, 0 again when the run ends. `process_sync_chunk_mapped`'s own map is added to it
 
 Output sync preserves all 25 `TableOutput` columns, including
