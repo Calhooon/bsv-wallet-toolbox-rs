@@ -3,6 +3,11 @@
 //! status source knows any more. When is `services::cadence::next_act`'s to
 //! say; this module keeps what it is asked with.
 //!
+//! A received payment that is held and that no node has taken is asked about
+//! at the same pace, from the first new block the pass meets it at: a status
+//! source that holds it takes it. It is not offered here, the send-waiting
+//! pass posts it (`offers.rs`), and no answer here ends it.
+//!
 //! Kept on the payment's request, in its history under [`REASKS_KEY`]
 //! ([`Reasks`]). The request's own `attempts` and `updated_at` move at every
 //! pass and cannot say it.
@@ -25,7 +30,10 @@ use chrono::{DateTime, Utc};
 
 use super::offers::{has_waited, without_offer_note, OFFERED_AGAIN_NOTE};
 use super::send_waiting::{append_req_history_note, history_object, post_beef_words};
-use super::{commit, Result, StorageSqlx, TableProvenTxReq, WalletServices};
+use super::{
+    commit, FindProvenTxReqsArgs, Result, StorageSqlx, TableProvenTxReq, WalletServices,
+    WalletStorageReader,
+};
 use crate::lock_utils::{lock_read, lock_write};
 use crate::services::broadcast_memory::{
     is_global_provider, BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN,
@@ -45,6 +53,12 @@ pub(super) const REASKS_KEY: &str = "reasks";
 
 /// The key of a request's history that holds its [`LastTake`].
 const LAST_TAKE_KEY: &str = "lastTake";
+
+/// "The request is that of a received payment that is held and that no node
+/// has taken": an expression over `proven_tx_reqs`.
+const HELD_AND_NOT_TAKEN: &str = "proven_tx_reqs.status = 'unsent' \
+     AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = proven_tx_reqs.txid \
+       AND t.status = 'sending' AND t.is_outgoing = 0)";
 
 /// How long a re-ask that could not be made waits: a source or the
 /// broadcasters did not answer.
@@ -214,6 +228,8 @@ struct Scheduled {
     last: DateTime<Utc>,
     wait: std::time::Duration,
     reask_due: bool,
+    /// The send-waiting pass posts it: here it is asked about alone.
+    asked_alone: bool,
 }
 
 impl Scheduled {
@@ -233,6 +249,61 @@ impl Scheduled {
     fn unanswered(&mut self, now: DateTime<Utc>) {
         self.last = now;
         self.state.last_at = Some(now);
+    }
+}
+
+/// When one pass is made: what its schedule is asked with beside a payment.
+struct Turn {
+    pace: OfferPace,
+    now: DateTime<Utc>,
+    /// The processed height, and whether no pass has asked at it yet.
+    gate: u32,
+    new_block: bool,
+}
+
+impl Turn {
+    /// A payment kept as `before`, made at `created_at`, that a source last
+    /// said it holds at `hint`, by [`next_act`], and whether this pass asks
+    /// after it. `pushes`: its last taker tells this host of it by itself.
+    fn of(
+        &self,
+        before: Reasks,
+        pushes: bool,
+        hint: Option<DateTime<Utc>>,
+        created_at: DateTime<Utc>,
+    ) -> (Scheduled, bool) {
+        let mut state = before;
+        // The first new block of a payment met now: this one, or the next.
+        let first_block = self.gate.saturating_add(u32::from(!self.new_block));
+        let from = *state.from.get_or_insert(first_block);
+        let last = state.last_at.max(hint).unwrap_or(created_at);
+        let act = next_act(
+            &self.pace,
+            Whose::Own,
+            Standing::Taken {
+                pushes,
+                // Those before the one this pass may be made at.
+                blocks_since_take: self.gate.saturating_sub(from),
+                reasks_made: state.reasks,
+            },
+        );
+        let (wait, read_now) = match act {
+            NextAct::ReadStatusAtNextBlockOrReask { wait } => (wait, self.new_block),
+            NextAct::Reask { wait } | NextAct::OfferAgain { wait } => (wait, false),
+            // Never said of a payment with this standing.
+            NextAct::EndHold => (self.pace.cap, false),
+        };
+        let reask_due = has_waited(last, wait, self.now);
+        let is_asked = reask_due || read_now || state.in_block;
+        let payment = Scheduled {
+            before,
+            state,
+            last,
+            wait,
+            reask_due,
+            asked_alone: false,
+        };
+        (payment, is_asked)
     }
 }
 
@@ -261,24 +332,22 @@ impl StorageSqlx {
     }
 
     /// Of `reqs`, the ones this pass asks after: every request that is no
-    /// taken payment waiting for its proof, and of those the ones
-    /// [`next_act`] names. `gate` is the processed height, `new_block`
-    /// whether a pass has not asked at it yet.
+    /// taken payment waiting for its proof, and of those, and of the received
+    /// payments that are held, the ones [`next_act`] names. `gate` is the
+    /// processed height, `new_block` whether a pass has not asked at it yet.
     pub(super) async fn on_schedule(
         &self,
         reqs: Vec<TableProvenTxReq>,
         gate: u32,
         new_block: bool,
     ) -> Result<(Vec<TableProvenTxReq>, ReaskPass)> {
-        let now = Utc::now();
-        let pace = self.offer_pace()?;
-        let mut taken = self.taken_and_unproven().await?;
-        // The first new block of a payment met now: this one, or the next.
-        let first_block = if new_block {
-            gate
-        } else {
-            gate.saturating_add(1)
+        let turn = Turn {
+            pace: self.offer_pace()?,
+            now: Utc::now(),
+            gate,
+            new_block,
         };
+        let mut taken = self.taken_and_unproven().await?;
         let mut asked = Vec::with_capacity(reqs.len());
         let mut scheduled = HashMap::with_capacity(taken.len());
         for req in reqs {
@@ -292,41 +361,40 @@ impl StorageSqlx {
             let pushes = seen_by
                 .zip(kept.last_take.and_then(|take| take.pushed_by))
                 .is_some_and(|(seen_by, by)| seen_by.split('\n').any(|p| p == by));
-            let before = kept.reasks;
-            let mut state = before;
-            let from = *state.from.get_or_insert(first_block);
-            let last = state.last_at.max(hint).unwrap_or(req.created_at);
-            let act = next_act(
-                &pace,
-                Whose::Own,
-                Standing::Taken {
-                    pushes,
-                    // Those before the one this pass may be made at.
-                    blocks_since_take: gate.saturating_sub(from),
-                    reasks_made: state.reasks,
-                },
-            );
-            let (wait, read_now) = match act {
-                NextAct::ReadStatusAtNextBlockOrReask { wait } => (wait, new_block),
-                NextAct::Reask { wait } | NextAct::OfferAgain { wait } => (wait, false),
-                NextAct::EndHold => continue,
-            };
-            let reask_due = has_waited(last, wait, now);
-            if reask_due || read_now || state.in_block {
+            let (payment, is_asked) = turn.of(kept.reasks, pushes, hint, req.created_at);
+            if is_asked {
                 asked.push(req.clone());
             }
-            scheduled.insert(
-                req.txid,
-                Scheduled {
-                    before,
-                    state,
-                    last,
-                    wait,
-                    reask_due,
-                },
-            );
+            scheduled.insert(req.txid, payment);
+        }
+        let mut held = Vec::new();
+        for (txid, history, created_at) in self.held_and_not_taken().await? {
+            let kept = Kept::read(&history);
+            let (mut payment, is_asked) = turn.of(kept.reasks, false, None, created_at);
+            payment.asked_alone = true;
+            if is_asked {
+                held.push(txid.clone());
+            }
+            scheduled.insert(txid, payment);
+        }
+        if !held.is_empty() {
+            let of_these = FindProvenTxReqsArgs {
+                txids: Some(held),
+                ..Default::default()
+            };
+            asked.extend(self.find_proven_tx_reqs(of_these).await?);
         }
         Ok((asked, ReaskPass { scheduled }))
+    }
+
+    /// The requests, not taken by a node yet, of received payments that are
+    /// held: txid, history, and when each was made.
+    async fn held_and_not_taken(&self) -> Result<Vec<(String, String, DateTime<Utc>)>> {
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT txid, history, created_at FROM proven_tx_reqs WHERE {HELD_AND_NOT_TAKEN}"
+        )))
+        .fetch_all(self.pool())
+        .await?)
     }
 
     /// The payments a broadcaster took that wait for their proof, by the id
@@ -396,7 +464,9 @@ impl StorageSqlx {
                 // An orphan lacks its ancestors, which an offer carries.
                 AliveCheck::NotAlive | AliveCheck::Orphan => {
                     payment.state.in_block = false;
-                    if payment.reask_due {
+                    if payment.reask_due && payment.asked_alone {
+                        payment.heard(now);
+                    } else if payment.reask_due {
                         absent.push(req.txid.as_str());
                     }
                 }
@@ -643,19 +713,21 @@ async fn patch_reasks_on(
 }
 
 /// Merge `patch` into the history of `txid`'s request, where it waits for
-/// its proof. A history that is no JSON object is left as it is.
+/// its proof or is held ([`HELD_AND_NOT_TAKEN`]). A history that is no JSON
+/// object is left as it is.
 async fn patch_history_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     patch: &serde_json::Value,
 ) -> Result<()> {
-    sqlx::query(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE proven_tx_reqs \
-         SET history = json_patch(CASE WHEN history = '' THEN '{}' ELSE history END, ?) \
-         WHERE txid = ? AND status IN ('unmined', 'unknown', 'callback', 'unconfirmed') \
+         SET history = json_patch(CASE WHEN history = '' THEN '{{}}' ELSE history END, ?) \
+         WHERE txid = ? \
+           AND (status IN ('unmined', 'unknown', 'callback', 'unconfirmed') OR ({HELD_AND_NOT_TAKEN})) \
            AND CASE WHEN history = '' THEN 1 WHEN json_valid(history) \
-                 THEN json_type(history) = 'object' ELSE 0 END",
-    )
+                 THEN json_type(history) = 'object' ELSE 0 END"
+    )))
     .bind(patch.to_string())
     .bind(txid)
     .execute(&mut *conn)

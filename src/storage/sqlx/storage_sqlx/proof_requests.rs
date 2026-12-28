@@ -110,8 +110,7 @@ impl StorageSqlx {
             ..Default::default()
         };
 
-        let mut reqs = self.find_proven_tx_reqs(args).await?;
-        reqs.extend(self.held_and_not_taken().await?);
+        let reqs = self.find_proven_tx_reqs(args).await?;
         let gate = self.max_acceptable_proof_height().await?;
         let new_block = {
             let mut conn = self.pool().acquire().await?;
@@ -164,27 +163,6 @@ impl StorageSqlx {
             tracing::warn!(error = %e, "synchronize_transaction_statuses: the re-asks of taken payments ended early");
         }
         Ok(results)
-    }
-
-    /// The requests, not taken by a node yet, of received payments that are
-    /// held: the send-waiting pass posts them, and a status source that holds
-    /// one takes it here, whether or not a broadcaster answers.
-    async fn held_and_not_taken(&self) -> Result<Vec<crate::storage::entities::TableProvenTxReq>> {
-        let txids: Vec<String> = sqlx::query_scalar(
-            "SELECT r.txid FROM proven_tx_reqs r WHERE r.status = 'unsent' \
-             AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid \
-               AND t.status = 'sending' AND t.is_outgoing = 0)",
-        )
-        .fetch_all(self.pool())
-        .await?;
-        if txids.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.find_proven_tx_reqs(FindProvenTxReqsArgs {
-            txids: Some(txids),
-            ..Default::default()
-        })
-        .await
     }
 
     /// [`Self::put_owed_proof_checks`] to the header service itself, never

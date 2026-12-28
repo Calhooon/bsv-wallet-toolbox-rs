@@ -139,7 +139,11 @@ async fn the_proof_pass_takes_a_held_payment_a_status_source_holds() {
         assert_eq!(w.presented().await, "held", "{post:?}");
         let status = w.wallet.services().call_count("get_status_for_txids");
         let posts = w.posts();
-        for _ in status..2 {
+        for block in status..2 {
+            // A new block at each pass: that is when it is asked about.
+            let gate = 900_000 + u32::try_from(block).unwrap();
+            let processed = w.store().set_max_acceptable_proof_height(gate);
+            processed.await.unwrap();
             let pass = w.store().synchronize_transaction_statuses();
             pass.await.unwrap();
         }
@@ -160,4 +164,64 @@ async fn the_proof_pass_takes_a_held_payment_a_sync_brought() {
     w.store().synchronize_transaction_statuses().await.unwrap();
     assert_eq!(w.seen().await, taken(Node));
     assert_eq!(w.posts(), 0);
+}
+
+/// HOW OFTEN A HELD PAYMENT IS ASKED ABOUT, while no source ever knows it.
+/// A new block every ten minutes and the proof pass at each: it is read at
+/// the first six, then after an hour, two, four, eight and so on, a day at
+/// the longest, the pace of a payment a broadcaster took. The send-waiting
+/// pass, every five minutes, reads its status for an hour after each post
+/// that left it with a broadcaster, and between two posts not again. No ask
+/// ends it.
+#[tokio::test]
+async fn a_held_payment_no_source_knows_is_asked_about_less_and_less() {
+    const BLOCK_MINUTES: i64 = 10;
+    for post in [Post::Silent, BYTES] {
+        let w = World::new(&[post], &["unknown"]).await;
+        assert_eq!(w.presented().await, "held", "{post:?}");
+        let mut asked = Vec::new();
+        for block in 1..=2 * 144 {
+            w.after(BLOCK_MINUTES).await;
+            sqlx::query("UPDATE proven_tx_reqs SET created_at = ?")
+                .bind(chrono::Utc::now() - chrono::Duration::minutes(block * BLOCK_MINUTES))
+                .execute(w.store().writer())
+                .await
+                .unwrap();
+            let gate = 900_000 + u32::try_from(block).unwrap();
+            w.store()
+                .set_max_acceptable_proof_height(gate)
+                .await
+                .unwrap();
+            let before = w.reads();
+            w.store().synchronize_transaction_statuses().await.unwrap();
+            asked.extend((before..w.reads()).map(|_| block * BLOCK_MINUTES));
+        }
+        let hours = [3, 7, 15, 31].map(|hour| hour * 60);
+        let paced: Vec<i64> = (1..=6).map(|b| b * BLOCK_MINUTES).chain(hours).collect();
+        assert_eq!(asked, paced, "{post:?}");
+        assert_eq!(w.standing().await.state, ReceivedState::Held);
+        assert_eq!(w.posts(), 1, "{post:?}: the proof pass posts none");
+    }
+}
+
+/// The send-waiting pass beside it: see the test above.
+#[tokio::test]
+async fn the_send_waiting_pass_reads_a_held_payment_for_an_hour_after_each_post() {
+    let after_each_post = (5..60).chain(60..120).step_by(5);
+    let after_each_post: Vec<i64> = after_each_post.filter(|m| m % 60 != 0).collect();
+    for (post, paced) in [(Post::Silent, vec![]), (BYTES, after_each_post)] {
+        let w = World::new(&[post], &["unknown"]).await;
+        assert_eq!(w.presented().await, "held", "{post:?}");
+        let mut read = Vec::new();
+        for turn in 1..=2 * 12 {
+            w.after(5).await;
+            let before = (w.reads(), w.posts());
+            w.pass().await;
+            if w.posts() == before.1 {
+                read.extend((before.0..w.reads()).map(|_| turn * 5));
+            }
+        }
+        assert_eq!(w.posts(), 2, "{post:?}: offered again after an hour");
+        assert_eq!(read, paced, "{post:?}");
+    }
 }
