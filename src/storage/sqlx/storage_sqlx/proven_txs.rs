@@ -356,7 +356,7 @@ pub(crate) async fn store_validated_proof_on(
 fn anchor_from_row(row: (String, i64, String, String)) -> ProvenTxAnchor {
     ProvenTxAnchor {
         txid: row.0,
-        height: row.1.max(0) as u32,
+        height: u32::try_from(row.1.max(0)).unwrap_or(u32::MAX),
         block_hash: row.2,
         merkle_root: row.3,
     }

@@ -32,6 +32,8 @@ use sqlx::Row;
 
 use crate::error::Result;
 use crate::services::WalletServices;
+use crate::storage::sqlx::amounts::and_held;
+use crate::storage::sqlx::stored_rows::{self, one_more};
 
 use super::kept_script::KeptScripts;
 use super::poisoned_chain::{coin_verdict, UtxoVerdict};
@@ -207,7 +209,7 @@ impl StorageSqlx {
                 .bind(output_id)
                 .fetch_optional(self.pool())
                 .await?;
-        let attempts = existing.map(|(a,)| a as u32 + 1).unwrap_or(1);
+        let attempts = existing.map_or(1, |(stored,)| one_more(stored).unsigned_abs());
         let minutes = locked_input_backoff_minutes(attempts);
         sqlx::query(
             "INSERT INTO locked_input_checks (output_id, attempts, last_verdict, last_checked_at, next_check_at) \
@@ -296,22 +298,23 @@ impl StorageSqlx {
         .bind(limit as i64)
         .fetch_all(self.pool())
         .await?;
-        Ok(rows
-            .iter()
-            .map(|r| DueRow {
-                output_id: r.get("output_id"),
-                attempts: r.get::<i64, _>("attempts").max(0) as u32,
-                vout: r.get("vout"),
-                satoshis: r.get("satoshis"),
-                locking_script: r.get("locking_script"),
-                spendable: r.get("spendable"),
-                spent_by: r.get("spent_by"),
-                source_txid: r.get("source_txid"),
-                source_status: r.get("source_status"),
-                locked_by: r.get("locked_by"),
-                spender_status: r.get("spender_status"),
+        rows.iter()
+            .map(|r| {
+                Ok(DueRow {
+                    output_id: r.get("output_id"),
+                    attempts: stored_rows::attempts(r.get("attempts")).unsigned_abs(),
+                    vout: i64::from(stored_rows::vout(r)?),
+                    satoshis: r.get("satoshis"),
+                    locking_script: r.get("locking_script"),
+                    spendable: r.get("spendable"),
+                    spent_by: r.get("spent_by"),
+                    source_txid: r.get("source_txid"),
+                    source_status: r.get("source_status"),
+                    locked_by: r.get("locked_by"),
+                    spender_status: r.get("spender_status"),
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Number of rows still waiting for a decision (not terminal).
@@ -354,7 +357,7 @@ impl StorageSqlx {
                 satoshis: row.satoshis,
                 locked_by: locked_by.clone(),
                 verdict: LockedInputVerdict::Unknown,
-                attempts: row.attempts + 1,
+                attempts: row.attempts.saturating_add(1),
                 next_check_minutes: None,
             };
 
@@ -415,7 +418,7 @@ impl StorageSqlx {
                 UtxoVerdict::UnspentHint if returns => {
                     check.verdict = LockedInputVerdict::Restored;
                     report.restored += 1;
-                    report.restored_sats += row.satoshis.max(0);
+                    report.restored_sats = and_held(report.restored_sats, row.satoshis);
                     if execute {
                         self.drop_locked_input_check(row.output_id).await?;
                     }

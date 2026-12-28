@@ -1,4 +1,5 @@
 use super::{Result, Row, StorageSqlx, WalletServices, LOCKED_VERDICT_UNKNOWN};
+use crate::storage::sqlx::stored_rows::{self, one_more};
 
 use super::super::competitor_proof::TakeRows;
 use super::super::ended_line::{end_on, mark_lost_on, Ended, With};
@@ -415,7 +416,7 @@ impl StorageSqlx {
             services,
             txid,
             proven_tx_req_id,
-            attempts.saturating_add(1),
+            i64::from(one_more(attempts)),
             req_status,
             RetireBasis::Undelivered,
             Some(RETIRE_OPERATION),
@@ -459,7 +460,7 @@ async fn retire_inputs(
     conn: &mut sqlx::SqliteConnection,
     transaction_id: i64,
 ) -> Result<Vec<RetireInput>> {
-    Ok(sqlx::query(
+    sqlx::query(
         r#"
         SELECT o.output_id, t.txid AS source_txid, o.vout
         FROM outputs o
@@ -472,13 +473,13 @@ async fn retire_inputs(
     .await?
     .iter()
     .map(|row| {
-        (
+        Ok((
             row.get("output_id"),
             row.get("source_txid"),
-            row.get("vout"),
-        )
+            stored_rows::vout(row)?,
+        ))
     })
-    .collect())
+    .collect()
 }
 
 impl StorageSqlx {

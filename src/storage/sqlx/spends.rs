@@ -20,6 +20,8 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use sqlx::{Row, SqliteConnection};
 
 use crate::error::Result;
+use crate::storage::sqlx::stored_rows::read_row;
+use crate::storage::sqlx::sync::entity_names;
 
 /// A coin: its transaction's txid in lower case, and its output's number.
 pub(crate) type Outpoint = (String, u32);
@@ -364,7 +366,10 @@ async fn line_of(
     for row in &rows {
         let id: i64 = row.get("id");
         if let Some(maker) = row.get("maker") {
-            line.spends.insert((maker, row.get("vout"), id));
+            let vout = read_row(row, entity_names::TRANSACTION, "id", |row| {
+                row.try_get("vout")
+            })?;
+            line.spends.insert((maker, vout, id));
         }
         line.members.entry(id).or_insert_with(|| Member {
             txid: row.get("txid"),

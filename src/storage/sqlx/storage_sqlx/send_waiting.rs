@@ -8,6 +8,7 @@ use bsv_rs::transaction::Transaction;
 use crate::services::broadcast_memory::{
     BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
 };
+use crate::storage::sqlx::stored_rows::one_more;
 
 use super::super::abort_action::history_has_acceptance;
 use super::super::abort_recovery::records_a_post;
@@ -273,7 +274,7 @@ impl StorageSqlx {
         if !matches!(status.as_str(), "unsent" | "sending" | "unprocessed") {
             return Ok(());
         }
-        let attempts = attempts.saturating_add(1);
+        let attempts = one_more(attempts);
         let now = chrono::Utc::now();
         // No broadcaster answered: no word about the payment, and the
         // send-waiting pass tries it at its next run.

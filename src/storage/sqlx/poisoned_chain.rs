@@ -48,6 +48,8 @@
 //! ended before. The report names each one left and why
 //! ([`PoisonReport::left`]), on a dry run too. A checked proof settles them.
 
+use crate::storage::sqlx::amounts::and_held;
+use crate::storage::sqlx::stored_rows::one_more_attempt;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -654,10 +656,12 @@ impl StorageSqlx {
             .bind(root.transaction_id)
             .execute(&mut *write)
             .await?;
-            sqlx::query(
-                "UPDATE proven_tx_reqs SET status = ?, attempts = attempts + 1, updated_at = ? \
-                 WHERE txid = ? AND status NOT IN ('completed', 'doubleSpend')",
-            )
+            sqlx::query(concat!(
+                "UPDATE proven_tx_reqs SET status = ?, ",
+                one_more_attempt!(),
+                ", updated_at = ? \
+                 WHERE txid = ? AND status NOT IN ('completed', 'doubleSpend')"
+            ))
             .bind(req_status)
             .bind(now)
             .bind(root_txid)
@@ -936,7 +940,7 @@ async fn invalidated_on(
         for (vout, satoshis, spendable) in outputs {
             if spendable {
                 report.invalidated += 1;
-                report.invalidated_sats += satoshis.max(0);
+                report.invalidated_sats = and_held(report.invalidated_sats, satoshis);
             }
             if !tx.is_outgoing {
                 tracing::warn!(

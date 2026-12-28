@@ -16,6 +16,8 @@
 //! [`StorageSqlx::settle_ended`] asks once it is committed: a service is never
 //! asked while the write is held.
 
+use crate::storage::sqlx::amounts::and_held;
+use crate::storage::sqlx::stored_rows::one_more_attempt;
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -211,14 +213,16 @@ async fn close_on(conn: &mut SqliteConnection, ids: &[i64], now: DateTime<Utc>) 
     .bind(&ids)
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
+    sqlx::query(concat!(
+        "UPDATE proven_tx_reqs SET status = 'invalid', ",
+        one_more_attempt!(),
+        ", updated_at = ? \
          WHERE txid IN (SELECT t.txid FROM json_each(?) j \
                         CROSS JOIN transactions t ON t.transaction_id = j.value) \
            AND status NOT IN ('completed', 'doubleSpend') \
            AND NOT EXISTS (SELECT 1 FROM transactions s \
-                           WHERE s.txid = proven_tx_reqs.txid AND s.status <> 'failed')",
-    )
+                           WHERE s.txid = proven_tx_reqs.txid AND s.status <> 'failed')"
+    ))
     .bind(now)
     .bind(&ids)
     .execute(&mut *conn)
@@ -393,7 +397,7 @@ impl StorageSqlx {
         for (output_id, satoshis) in &unspent {
             if given.contains(output_id) {
                 settled.restored += 1;
-                settled.restored_sats += (*satoshis).max(0);
+                settled.restored_sats = and_held(settled.restored_sats, *satoshis);
             } else {
                 settled.kept += 1;
             }

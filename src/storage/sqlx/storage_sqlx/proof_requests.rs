@@ -4,6 +4,7 @@ use super::{
     StorageSqlx, TxSynchronizedStatus, WalletStorageReader,
 };
 use super::{PROOF_ATTEMPTS_LIMIT_MAIN, PROOF_ATTEMPTS_LIMIT_TEST};
+use crate::storage::sqlx::stored_rows::one_more_attempt;
 
 /// The note the proof pass leaves on a request it asks no proof for.
 pub(crate) const NOTE_PATH_PROVES_NOTHING: &str = "pathProvesNothing";
@@ -369,10 +370,12 @@ impl StorageSqlx {
             attempted.push(req.proven_tx_req_id);
         }
         if !attempted.is_empty() {
-            sqlx::query(
-                "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? \
-                 WHERE proven_tx_req_id IN (SELECT value FROM json_each(?))",
-            )
+            sqlx::query(concat!(
+                "UPDATE proven_tx_reqs SET ",
+                one_more_attempt!(),
+                ", updated_at = ? \
+                 WHERE proven_tx_req_id IN (SELECT value FROM json_each(?))"
+            ))
             .bind(chrono::Utc::now())
             .bind(serde_json::to_string(&attempted)?)
             .write_on(self)
@@ -540,11 +543,11 @@ impl StorageSqlx {
                                     }
                                     ProofIngestOutcome::Ingested(_) => unreachable!(),
                                 }
-                                let attempts = req.attempts + 1;
-                                sqlx::query(
-                                    "UPDATE proven_tx_reqs SET attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?"
-                                )
-                                .bind(attempts)
+                                sqlx::query(concat!(
+                                    "UPDATE proven_tx_reqs SET ",
+                                    one_more_attempt!(),
+                                    ", updated_at = ? WHERE proven_tx_req_id = ?"
+                                ))
                                 .bind(now)
                                 .bind(req.proven_tx_req_id)
                                 .write_on(self)
@@ -555,10 +558,11 @@ impl StorageSqlx {
                     } else if counts_as_attempt {
                         // No proof yet: an attempt. No count writes a word
                         // (#368; bsv-stack-lean #66).
-                        sqlx::query(
-                            "UPDATE proven_tx_reqs SET attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?"
-                        )
-                        .bind(req.attempts + 1)
+                        sqlx::query(concat!(
+                            "UPDATE proven_tx_reqs SET ",
+                            one_more_attempt!(),
+                            ", updated_at = ? WHERE proven_tx_req_id = ?"
+                        ))
                         .bind(chrono::Utc::now())
                         .bind(req.proven_tx_req_id)
                         .write_on(self)
@@ -569,9 +573,11 @@ impl StorageSqlx {
                     tracing::warn!("Failed to get merkle path for {}: {}", txid, e);
                     // Increment attempts on error
                     let now = chrono::Utc::now();
-                    sqlx::query(
-                        "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?"
-                    )
+                    sqlx::query(concat!(
+                        "UPDATE proven_tx_reqs SET ",
+                        one_more_attempt!(),
+                        ", updated_at = ? WHERE proven_tx_req_id = ?"
+                    ))
                     .bind(now)
                     .bind(req.proven_tx_req_id)
                     .write_on(self)

@@ -19,6 +19,8 @@
 
 use crate::error::{Error, Result};
 use crate::storage::entities::TransactionStatus;
+use crate::storage::sqlx::stored_rows::{one_more_attempt, read_rows};
+use crate::storage::sqlx::sync::entity_names;
 use crate::storage::traits::{
     SendWithResult, StorageCreateTransactionInput, StorageProcessActionArgs,
     StorageProcessActionResults, WalletStorageReader,
@@ -241,15 +243,14 @@ async fn find_outputs_for_transaction(
     .fetch_all(&mut *conn)
     .await?;
 
-    Ok(rows
-        .iter()
-        .map(|row| OutputRecord {
-            output_id: row.get("output_id"),
-            vout: row.get("vout"),
-            locking_script: row.get("locking_script"),
-            change: row.get("change"),
+    read_rows(&rows, entity_names::OUTPUT, "output_id", |row| {
+        Ok(OutputRecord {
+            output_id: row.try_get("output_id")?,
+            vout: row.try_get("vout")?,
+            locking_script: row.try_get("locking_script")?,
+            change: row.try_get("change")?,
         })
-        .collect())
+    })
 }
 
 async fn update_transaction_with_signed_data(
@@ -404,11 +405,13 @@ async fn update_proven_tx_req_status(
     batch: Option<&str>,
     history: Option<&str>,
 ) -> Result<()> {
-    sqlx::query(
+    sqlx::query(concat!(
         "UPDATE proven_tx_reqs SET status = ?1, batch = coalesce(?2, batch), \
-         history = coalesce(?3, history), attempts = attempts + 1, updated_at = ?4 \
-         WHERE proven_tx_req_id = ?5",
-    )
+         history = coalesce(?3, history), ",
+        one_more_attempt!(),
+        ", updated_at = ?4 \
+         WHERE proven_tx_req_id = ?5"
+    ))
     .bind(status)
     .bind(batch)
     .bind(history)

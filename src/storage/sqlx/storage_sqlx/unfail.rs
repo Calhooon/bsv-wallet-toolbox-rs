@@ -5,6 +5,7 @@ use super::{
 };
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::storage::sqlx::kept_script::KeptScripts;
+use crate::storage::sqlx::stored_rows::{self, one_more_attempt};
 use crate::storage::sqlx::stored_spenders::{
     drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_to_try,
     ClosedOutput, Opening, StoredSpenders,
@@ -212,7 +213,7 @@ impl StorageSqlx {
                 continue;
             };
             let txid: Option<String> = row.get("txid");
-            let vout: i32 = row.get("vout");
+            let vout = stored_rows::vout(&row)?;
             let spendable: bool = row.get("spendable");
             let spent_by: Option<i64> = row.get("spent_by");
             let status: String = row.get("status");
@@ -314,9 +315,11 @@ impl StorageSqlx {
         req_id: i64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?",
-        )
+        sqlx::query(concat!(
+            "UPDATE proven_tx_reqs SET ",
+            one_more_attempt!(),
+            ", updated_at = ? WHERE proven_tx_req_id = ?"
+        ))
         .bind(now)
         .bind(req_id)
         .write_on(self)

@@ -55,6 +55,7 @@
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BroadcastStatus, BROADCAST_PROVIDER_CHAIN};
 use crate::storage::entities::TransactionStatus;
+use crate::storage::sqlx::stored_rows::one_more_attempt;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::Row;
@@ -346,10 +347,12 @@ async fn abort_broadcast(
 
     // The req is invalid: nothing re-sends it, the proof fetcher stops
     // asking for it.
-    sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
-         WHERE txid = ? AND status NOT IN ('completed', 'doubleSpend')",
-    )
+    sqlx::query(concat!(
+        "UPDATE proven_tx_reqs SET status = 'invalid', ",
+        one_more_attempt!(),
+        ", updated_at = ? \
+         WHERE txid = ? AND status NOT IN ('completed', 'doubleSpend')"
+    ))
     .bind(now)
     .bind(txid)
     .execute(&mut *db_tx)
@@ -627,7 +630,7 @@ async fn find_transaction_by_reference(
         Some(row) => Ok(Some(TransactionRecord {
             transaction_id: row.get("transaction_id"),
             status: row.get("status"),
-            is_outgoing: row.get::<i32, _>("is_outgoing") != 0,
+            is_outgoing: row.get("is_outgoing"),
             txid: row.get("txid"),
         })),
         None => Ok(None),
@@ -656,7 +659,7 @@ async fn find_transaction_by_txid(
         Some(row) => Ok(Some(TransactionRecord {
             transaction_id: row.get("transaction_id"),
             status: row.get("status"),
-            is_outgoing: row.get::<i32, _>("is_outgoing") != 0,
+            is_outgoing: row.get("is_outgoing"),
             txid: row.get("txid"),
         })),
         None => Ok(None),

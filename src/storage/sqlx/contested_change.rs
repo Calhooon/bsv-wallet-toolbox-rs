@@ -34,6 +34,8 @@ use sqlx::{Row, SqliteConnection};
 use super::competitor_proof::inputs_of;
 use super::spends::{self, Line, Outpoint};
 use crate::error::{Error, Result};
+use crate::storage::sqlx::stored_rows::read_row;
+use crate::storage::sqlx::sync::entity_names;
 
 /// The `monitor_events` name of the record. Its details:
 /// `{"transactionId":<a transaction that stands>,"outputId":<a coin it
@@ -271,10 +273,13 @@ pub(crate) async fn withheld_from_on(
     let mut line_of: BTreeSet<i64> = BTreeSet::new();
     let mut coins: BTreeMap<i64, Coin> = BTreeMap::new();
     for row in &records {
+        let vout = read_row(row, entity_names::OUTPUT, "output_id", |row| {
+            row.try_get("vout")
+        })?;
         let coin = coins.entry(row.get("output_id")).or_insert_with(|| Coin {
             outpoint: (
                 row.get::<Option<String>, _>("source").unwrap_or_default(),
-                row.get("vout"),
+                vout,
             ),
             named: row.get("spent_by"),
             by: row.get::<Option<i64>, _>("spent_by").into_iter().collect(),

@@ -13,6 +13,8 @@ use crate::services::broadcast_memory::{
     BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
 };
 use crate::storage::entities::{TableOutput, TableTransaction, TransactionStatus};
+use crate::storage::sqlx::stored_rows::read_row;
+use crate::storage::sqlx::sync::entity_names;
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
 pub(super) use crate::wallet::internalize_args::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
@@ -827,28 +829,27 @@ async fn find_existing_transaction(
         Some(row) => {
             let status_str: String = row.get("status");
             let status = parse_transaction_status(&status_str);
-            // Note: proven_tx_id is a foreign key ID, but proof_txid in the struct
-            // represents a txid string. For this query we only need the transaction,
-            // not the proof details, so we set proof_txid to None.
-            let _proven_tx_id: Option<i64> = row.get("proven_tx_id");
-
-            Ok(Some(TableTransaction {
-                transaction_id: row.get("transaction_id"),
-                user_id: row.get("user_id"),
-                txid: row.get("txid"),
-                status,
-                reference: row.get("reference"),
-                description: row.get("description"),
-                satoshis: row.get("satoshis"),
-                version: row.get("version"),
-                lock_time: row.get("lock_time"),
-                raw_tx: row.get("raw_tx"),
-                input_beef: row.get("input_beef"),
-                is_outgoing: row.get("is_outgoing"),
-                proof_txid: None, // Would need to join with proven_txs table to get actual txid
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            }))
+            let read = read_row(&row, entity_names::TRANSACTION, "transaction_id", |row| {
+                Ok(TableTransaction {
+                    transaction_id: row.try_get("transaction_id")?,
+                    user_id: row.try_get("user_id")?,
+                    txid: row.try_get("txid")?,
+                    status,
+                    reference: row.try_get("reference")?,
+                    description: row.try_get("description")?,
+                    satoshis: row.try_get("satoshis")?,
+                    version: row.try_get("version")?,
+                    lock_time: row.try_get("lock_time")?,
+                    raw_tx: row.try_get("raw_tx")?,
+                    input_beef: row.try_get("input_beef")?,
+                    is_outgoing: row.try_get("is_outgoing")?,
+                    // The row links its proof by id, which this read does not follow.
+                    proof_txid: None,
+                    created_at: row.try_get("created_at")?,
+                    updated_at: row.try_get("updated_at")?,
+                })
+            })?;
+            Ok(Some(read))
         }
         None => Ok(None),
     }

@@ -4,6 +4,7 @@ use super::{
     Result, RetireBasis, RetireOutcome, StorageSqlx, TxSynchronizedStatus, WalletServices,
     WalletStorageReader,
 };
+use crate::storage::sqlx::stored_rows;
 
 /// The key of a request's history that holds the competitors queued for a
 /// proof ask (bsv-stack-lean #66).
@@ -294,7 +295,7 @@ impl StorageSqlx {
                         services.as_ref(),
                         &txid,
                         proven_tx_req_id,
-                        attempts,
+                        i64::from(stored_rows::attempts(attempts)),
                         "doubleSpend",
                         RetireBasis::CompetitorProven {
                             competitor: &competitor,

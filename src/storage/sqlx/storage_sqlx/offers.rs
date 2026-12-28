@@ -289,7 +289,10 @@ impl StorageSqlx {
             let offers = Offers::read(&req.history);
             let is_due = if offers.tried.is_none() {
                 let doors = send_waiting_reask_minutes(u32::from(req.attempts > 0));
-                req.updated_at + chrono::Duration::minutes(doors) <= now
+                // A wait past the last date there is never ends.
+                req.updated_at
+                    .checked_add_signed(chrono::Duration::minutes(doors))
+                    .is_some_and(|due| due <= now)
             } else {
                 let whose = {
                     let mut conn = self.pool().acquire().await?;
