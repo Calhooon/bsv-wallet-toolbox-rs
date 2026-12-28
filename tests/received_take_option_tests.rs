@@ -98,3 +98,26 @@ async fn a_manager_hands_the_word_to_each_of_its_stores() {
         .unwrap();
     assert_eq!(kept, Some(1));
 }
+
+/// A remote store keeps no word of its own to take a payment on: it serves
+/// the default alone, and says where no payment stands. Nothing is asked of
+/// it.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_remote_store_takes_the_default_alone() {
+    use bsv_wallet_toolbox_rs::{AuthId, StorageClient, WalletStorageReader};
+    let wallet = bsv_rs::wallet::ProtoWallet::new(None);
+    let client = StorageClient::new_unauthenticated(wallet, "http://127.0.0.1:9");
+    client.set_received_take(ReceivedTake::Node).await.unwrap();
+    let stricter = client.set_received_take(ReceivedTake::CheckedProof).await;
+    assert_eq!(
+        stricter.unwrap_err().to_string(),
+        "Invalid operation: a remote store does not keep the least word a received payment is \
+         taken on"
+    );
+    let read = client.received_standing(&AuthId::new("02aa"), "aa").await;
+    assert_eq!(
+        read.unwrap_err().to_string(),
+        "Invalid operation: a remote store does not answer where a received payment stands"
+    );
+}

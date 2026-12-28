@@ -35,7 +35,7 @@ Most integration tests require the `sqlite` feature (default). The `valid_create
 | `error_path_tests.rs` | 250 | 5 | none | Error variant construction, Display, conversions |
 | `arcade_status_vector_tests.rs` | 424 | 5 | none/`sqlite` | Arcade's status words through every toolbox surface (`tests/vectors/arcade_status_verdicts.json`: 59 recorded bodies and the latch sequence) |
 | `received_take_tests.rs` | 130 | 4 | `sqlite` | What a received payment is taken on: held on a broadcaster's receipt, taken by each later word of a node, and the typed read of each standing |
-| `received_take_option_tests.rs` | 100 | 3 | `sqlite` | `WalletOptions::received_take`: each value at the receive door, over a store, a manager and a remote store |
+| `received_take_option_tests.rs` | 123 | 4 | `sqlite` (one more with `remote`) | `WalletOptions::received_take`: each value at the receive door, over a store, a manager and a remote store |
 | `received_answer_tests.rs` | 91 | 1 | `sqlite` | The held answer word for word: on a broadcaster's receipt, a node's word, a checked proof, and presented again |
 | `received_spend_tests.rs` | 347 | 7 | `sqlite` | What may be done with a received coin at each word, and with the change of an action that spent it |
 | `taken_by_tests.rs` | 135 | 2 | `sqlite`, `bench-support` | Whose word each provider's success is, from recorded answers |
