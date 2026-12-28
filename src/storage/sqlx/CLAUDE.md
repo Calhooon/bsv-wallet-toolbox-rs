@@ -691,8 +691,10 @@ network's Genesis), `PreGenesisSpend` (a tip before it), `TipHeightOverflow`,
 `SourceHeightOverflow`, `ZeroActivationHeight`, and the work budget's
 `WorkBudgetExceeded`. Since the beta.5 re-pin bsv-rs composes the word and
 names the cause (`word_for_input`: a zero Genesis, a zero Chronicle, a
-pre-Genesis spend, a pre-Genesis coin); `input_word` keeps only the two
-conversions ahead of it, the tip's overflow then the coin height's. At beta.4
+pre-Genesis spend); `input_word` keeps the two conversions ahead of it, the
+tip's overflow then the coin height's, and one test after it, the coin's height
+against the network's Genesis: bsv-rs has a word for a pre-Genesis coin since
+0.12, and `PreGenesisCoin` is this crate's own answer (#1076). At beta.4
 bsv-rs's typed composition was crate-private and `input_word` named the cause
 from bsv-rs's era table in the same order (`refusal_cause`, retired with
 the same causes and texts). `NotJudgedCause` is non-exhaustive: every match carries a
@@ -719,7 +721,7 @@ transaction in a chain has one judging door. Bytes the wallet received are
 judged at internalize under the node's word (#422); bytes the wallet made are
 judged at their own signing (#450, the reference's `verifyUnlockScripts` on
 the transaction being signed, not its ancestry); the node judges each at
-broadcast. An input bsv-rs does not judge for its coin's era
+broadcast. An input not judged for its coin's era
 (`NotJudgedCause::PreGenesisCoin`) or for the work budget
 (`WorkBudgetExceeded`) is the one difference between the two kinds of door
 (the keeper's reading of #461 as amended at the beta.4 re-pin, CLAUDE.md rule
@@ -818,8 +820,8 @@ option (`knownTxids`, `returnTXIDOnly`, `noSend`, `noSendChange`,
 `sign_action_judges_a_supplied_source_named_known`). A source is read
 for its one output, so a mined coinbase without its BUMP still supplies the
 coin. An input with neither is skipped, as the reference skips it, and so
-is an input whose coin bsv-rs places before Genesis (the match is on
-`NotJudgedCause::PreGenesisCoin`, no height test of the port's own): under the
+is an input whose coin was made before Genesis (the match is on
+`NotJudgedCause::PreGenesisCoin`, which `input_word` answers by the height): under the
 keeper's reading of #461 (2026-10-29, amended at the beta.4 re-pin) the
 signer skips it and the node's verdict at broadcast is the backstop, as the
 reference skips what it cannot verify, while the doors refuse it (a skip

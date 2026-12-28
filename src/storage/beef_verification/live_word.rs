@@ -41,8 +41,11 @@ pub(crate) const NO_NETWORK_POLICY: &str = "The storage network has no script er
 /// (bsv-rs's no-tip rule, the keeper's clause of 2026-10-29); the coin's UTXO
 /// bits from its verified proof height, an unproven coin at the spend's. This
 /// is the one place the word is chosen; bsv-rs names the cause of a refusal
-/// (a zero activation, the spend's era, the coin's), and the port only the
-/// two conversions ahead of it: the tip's overflow, then the coin height's.
+/// (a zero activation, the spend's era), and the port the two conversions
+/// ahead of it (the tip's overflow, then the coin height's) and one rule after
+/// it: a coin proven below the network's Genesis height is not judged. Since
+/// 0.12 bsv-rs has a word for such a coin (#1076); a door here refuses it and
+/// the signer leaves it to the node, so the height is asked here.
 pub(crate) fn input_word(
     network: &str,
     tip: Option<ChainTip>,
@@ -65,9 +68,18 @@ pub(crate) fn input_word(
                 .map_err(|_| not_judged(NotJudgedCause::SourceHeightOverflow { height }))
         })
         .transpose()?;
-    chain
+    let word = chain
         .word_for_input(Word::Standard, spend, source)
-        .map_err(not_judged)
+        .map_err(not_judged)?;
+    match source {
+        Some(height) if height < chain.genesis_height => {
+            Err(not_judged(NotJudgedCause::PreGenesisCoin {
+                height,
+                genesis_height: chain.genesis_height,
+            }))
+        }
+        _ => Ok(word),
+    }
 }
 
 pub(super) struct Coin {

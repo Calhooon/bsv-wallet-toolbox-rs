@@ -1122,7 +1122,9 @@ unconfirmed graph is inside the BEEF, its inputs and scripts inside
 holds; a transaction at its block's offset 0 is 100 blocks deep; bsv-rs's
 stream verifier judges the structure, the proofs and each unproven input
 under the network's `ChainParams` with the doors' 2^31 work budget per
-input and the reference's 16 MiB of stack memory. A failure drops the
+input and the reference's 16 MiB of stack memory; a spend of a coin proven
+below the network's Genesis is a failure here, whatever bsv-rs answers
+(`pre_genesis_spend`, #1076). A failure drops the
 output; an answer past 512 outputs, 1 MiB of one BEEF or 16 MiB in all
 answers none, and so does one with a spend that stopped at the memory or the
 work budget, which was not judged (#972; `evidenceError`,

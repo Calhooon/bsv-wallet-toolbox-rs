@@ -196,7 +196,21 @@ async fn verify(
         .with_work_budget(budget.per_input)
         .with_transaction_work_budget(budget.per_transaction);
     verifier.set_memory_limit(Some(SCRIPT_MEMORY_BYTES));
-    match verifier.run() {
+    // A spend of a coin proven before Genesis ends the reading there, whatever
+    // the script answers: only a budget met ahead of it is heard first.
+    let held_back = pre_genesis_spend(bytes, chain.genesis_height)?;
+    let verdict = verifier.run();
+    if let Some(at) = held_back {
+        let declined_ahead = matches!(
+            &verdict,
+            Ok(Verdict::SpendRefused { offset, .. } | Verdict::NotJudged { offset, .. })
+                if *offset < at
+        );
+        if !declined_ahead {
+            return Err(Dropped("its BEEF refused"));
+        }
+    }
+    match verdict {
         Ok(Verdict::Valid { roots, .. }) if !roots.is_empty() => Ok(Verified {
             outpoint: format!("{}.{}", parsed.txid, output.output_index),
             locking_script: parsed.locking_script,
@@ -394,6 +408,45 @@ fn bump_roots(bytes: &[u8]) -> std::result::Result<Vec<(u64, Hash32)>, Refused> 
         }
     }
     Ok(roots)
+}
+
+/// The offset of the first input of an unproven transaction whose coin its
+/// parent's BUMP places below `genesis_height`. Since 0.12 bsv-rs judges such
+/// a spend (#1076); this door takes no output that rests on one. A
+/// transaction of exactly 64 bytes is read as unproven (BRC-237), as the
+/// verifier reads it.
+fn pre_genesis_spend(
+    bytes: &[u8],
+    genesis_height: u32,
+) -> std::result::Result<Option<u64>, Refused> {
+    let mut bumps = Vec::new();
+    let mut early = HashSet::new();
+    for element in BeefStream::new(bytes) {
+        match element.map_err(|_| Dropped("its BEEF refused"))? {
+            Element::Bump(bump) => bumps.push(bump.block_height),
+            Element::Tx {
+                txid,
+                bump_index: Some(index),
+                ..
+            } => {
+                let height = usize::try_from(index).ok().and_then(|i| bumps.get(i));
+                if height.is_some_and(|height| *height < u64::from(genesis_height)) {
+                    early.insert(txid);
+                }
+            }
+            Element::Tx {
+                bump_index: None,
+                body,
+                ..
+            } => {
+                if let Some(input) = body.inputs.iter().find(|i| early.contains(&i.prev)) {
+                    return Ok(Some(input.at));
+                }
+            }
+            Element::TxidOnly { .. } => {}
+        }
+    }
+    Ok(None)
 }
 
 /// The coordinator's second pass on the same bytes (`recheck`,
