@@ -268,7 +268,7 @@ pub fn benchmarks(criterion: &mut Criterion, directory: &Path, runtime: &Runtime
                 let requests = fixture.requests.load(Ordering::Relaxed);
                 let expected: &[u64] = match answer {
                     Answer::Unspent => &[3, 4],
-                    Answer::Spent => &[6, 7],
+                    Answer::Spent => &[7],
                     Answer::SpentHint => &[7],
                     Answer::Unknown => &[5],
                     Answer::Raw200 => &[1],
