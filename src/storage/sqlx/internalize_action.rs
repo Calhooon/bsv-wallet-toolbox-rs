@@ -36,7 +36,8 @@ use super::internalize_answer::{self, DoorAnswer};
 use super::post_record::PostStart;
 use super::recovery_records;
 use super::storage_sqlx::{
-    store_validated_proof_on, InstanceNote, StoreProofOutcome, ValidatedProofRow,
+    history_when_taken, store_validated_proof_on, InstanceNote, StoreProofOutcome,
+    ValidatedProofRow,
 };
 use super::StorageSqlx;
 
@@ -415,6 +416,19 @@ pub async fn internalize_action_internal(
                     create_proven_tx_req(&mut tx, &txid, (&raw_tx, &args.tx, None), "unmined")
                         .await?;
                 }
+            }
+        } else if !etx.is_outgoing
+            && matches!(
+                etx.status,
+                TransactionStatus::Sending | TransactionStatus::Unproven
+            )
+        {
+            // A received payment presented again with its checked proof: the
+            // proof is taken in this write, whatever word the payment stood
+            // on. The reference moves a `nosend` target alone
+            // (`storage/methods/internalizeAction.ts:547-556`).
+            if let Some(vb) = &validated_bump {
+                proof_stored = take_repeated_proof(&mut tx, &txid, &raw_tx, vb, now).await?;
             }
         }
 
@@ -1236,6 +1250,58 @@ async fn insert_proven_tx_from_bump(
             Ok(None)
         }
     }
+}
+
+/// Take the checked proof a received payment is presented again with, on the
+/// call's own write: the proof stored, every row of the txid `completed` with
+/// it linked and the request with them. Returns whether it is stored. One the
+/// proof gate defers is not: its root was checked all the same, so the payment
+/// is `unproven` and its request `unmined`, as a payment first presented with
+/// it is, and the proof pass stores the proof once the header has aged.
+async fn take_repeated_proof(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    raw_tx: &[u8],
+    vb: &ValidatedBump,
+    now: chrono::DateTime<Utc>,
+) -> Result<bool> {
+    use super::proof_completion::{complete_on_proof, CheckedProof};
+    let checked = match insert_proven_tx_from_bump(conn, txid, raw_tx, vb).await? {
+        Some(id) => CheckedProof::read_on(conn, txid, id)
+            .await?
+            .map(|p| (id, p)),
+        None => None,
+    };
+    if let Some((proven_tx_id, proof)) = checked {
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
+        )
+        .bind(proven_tx_id)
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+        complete_on_proof(conn, &proof, now).await?;
+        return Ok(true);
+    }
+    sqlx::query(
+        "UPDATE transactions SET status = 'unproven', updated_at = ? \
+         WHERE txid = ? AND is_outgoing = 0 AND status = 'sending'",
+    )
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(concat!(
+        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ?, history = ",
+        history_when_taken!(),
+        " WHERE txid = ? AND status <> 'completed'"
+    ))
+    .bind(now)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(false)
 }
 
 /// Creates a proven transaction request for an internalized transaction.

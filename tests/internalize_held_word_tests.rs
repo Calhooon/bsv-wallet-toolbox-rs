@@ -437,33 +437,53 @@ async fn own_sending_action_with_a_merged_payment_is_listed_and_counted() {
     assert_eq!(after, ("sending".into(), change + 1_000, 2));
 }
 
-/// THE REPEAT PIECE'S TO MOVE: a repeat `internalizeAction` of a held
-/// receipt that now carries a checked BUMP merges and leaves the row
-/// `sending`, no proof stored (the merge moves only a `nosend` target).
-/// Pinned as this piece leaves it; a proof arrives here by the monitor's
-/// proof path alone.
+/// The row of `txid`: its status, whether a proof is linked, its request's
+/// status, and the wallet's balance.
+async fn standing(wallet: &TestWallet, txid: &str) -> (String, bool, String, u64) {
+    let (status, proof, request): (String, Option<i64>, String) = sqlx::query_as(
+        "SELECT t.status, t.proven_tx_id, r.status FROM transactions t \
+         JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.txid = ?",
+    )
+    .bind(txid)
+    .fetch_one(wallet.storage().pool())
+    .await
+    .unwrap();
+    let balance = wallet.balance().await.unwrap().total;
+    (status, proof.is_some(), request, balance)
+}
+
+/// A received payment presented again with its checked proof stores the proof
+/// in that call and reads `completed`, whether it was held or taken before;
+/// a proof the gate defers leaves it `unproven`, its request asking for one.
 #[tokio::test]
-async fn repeat_piece_pin_a_repeat_call_with_a_proof_leaves_the_held_receipt_sending() {
-    let root = PrivateKey::random();
-    let (beef, proven, output, txid) = paying(&root, "cmVwZWF0");
-    let wallet = common::wallet_posting("held-word", &root, no_answer()).await;
-    internalize(&wallet, args(beef, output.clone()), "held").await;
-    assert_eq!(tx_status(&wallet, &txid).await, "sending");
-    let answer = wallet
-        .internalize_action(args(proven, output), Some(ORIGIN))
-        .await
-        .expect("the repeat call's answer");
-    let (status, proof): (String, Option<i64>) =
-        sqlx::query_as("SELECT status, proven_tx_id FROM transactions WHERE txid = ?")
-            .bind(&txid)
-            .fetch_one(wallet.storage().pool())
+async fn a_received_payment_presented_again_with_its_proof_is_proven() {
+    for (taken, gate_open) in [(false, true), (true, true), (false, false), (true, false)] {
+        let root = PrivateKey::random();
+        let (beef, proven, output, txid) = paying(&root, "cmVwZWF0");
+        let word = if taken {
+            MockResponse::Success(vec![common::accepted(&txid)])
+        } else {
+            no_answer()
+        };
+        let wallet = common::wallet_posting("held-word", &root, word).await;
+        let first = if taken { "accepted" } else { "held" };
+        internalize(&wallet, args(beef, output.clone()), first).await;
+        if gate_open {
+            bsv_wallet_toolbox_rs::MonitorStorage::set_max_acceptable_proof_height(
+                wallet.storage(),
+                u32::MAX,
+            )
             .await
             .unwrap();
-    let balance = wallet.balance().await.unwrap().total;
-    println!(
-        "repeat with a proof: accepted {} status {status} proof {proof:?} balance {balance}",
-        answer.accepted
-    );
-    assert!(answer.accepted);
-    assert_eq!((status.as_str(), proof, balance), ("sending", None, 0));
+        }
+        internalize(&wallet, args(proven, output), "accepted").await;
+        let after = standing(&wallet, &txid).await;
+        println!("CELL again with its proof: taken {taken} gate open {gate_open}: {after:?}");
+        let want = if gate_open {
+            ("completed".into(), true, "completed".into(), PAID)
+        } else {
+            ("unproven".into(), false, "unmined".into(), PAID)
+        };
+        assert_eq!(after, want, "taken {taken} gate open {gate_open}");
+    }
 }
