@@ -55,7 +55,9 @@ mod checked_word_route_tests;
 mod competitor_proof;
 mod contested_change;
 mod create_action;
+mod ended_line;
 mod handed_pass;
+mod held;
 #[cfg(test)]
 mod held_receipt_scope_tests;
 mod held_receipts;
@@ -156,7 +158,7 @@ pub use monitor_state::{
     MONITOR_STATE_KEY_HEADER_TRACKER, MONITOR_STATE_KEY_PROOF_GATE,
 };
 pub use poisoned_chain::{
-    chain_knowledge, utxo_verdict, ChainKnowledge, InternalizedPhantom, PoisonOutcome,
+    chain_knowledge, utxo_verdict, ChainKnowledge, InternalizedPhantom, LeftTx, PoisonOutcome,
     PoisonReport, PoisonedTx, UtxoVerdict, DEFAULT_ABSENCE_MINUTES,
 };
 pub use proof_root_checks::{

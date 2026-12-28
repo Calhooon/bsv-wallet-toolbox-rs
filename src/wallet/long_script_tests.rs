@@ -487,8 +487,13 @@ async fn the_monitors_reviews_ask_with_the_whole_script() {
         .fetch_one(store.pool())
         .await
         .unwrap();
+    sqlx::query("UPDATE transactions SET status = 'failed' WHERE txid = ?")
+        .bind(&root)
+        .execute(store.writer())
+        .await
+        .unwrap();
     store
-        .retire_poisoned_descendants(Some(wallet.services()), &root, root_id, Utc::now())
+        .retire_poisoned_descendants(Some(wallet.services()), root_id)
         .await
         .unwrap();
     assert_eq!(asked(wallet.services(), &coin), ["script_len=12000"]);
@@ -1383,8 +1388,13 @@ async fn the_other_reviews_ask_nobody_about_a_row_that_names_two_transactions() 
         .fetch_one(store.pool())
         .await
         .unwrap();
+    sqlx::query("UPDATE transactions SET status = 'failed' WHERE txid = ?")
+        .bind(&root)
+        .execute(store.writer())
+        .await
+        .unwrap();
     store
-        .retire_poisoned_descendants(Some(wallet.services()), &root, root_id, Utc::now())
+        .retire_poisoned_descendants(Some(wallet.services()), root_id)
         .await
         .unwrap();
     let dead_chain = [&first, &second].map(|txid| asked(wallet.services(), txid));

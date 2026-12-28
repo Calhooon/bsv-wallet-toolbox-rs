@@ -18,7 +18,7 @@
 use super::WriteOne;
 use chrono::{DateTime, Utc};
 
-use super::retirement::fail_rows_on;
+use super::super::ended_line::With;
 use super::send_waiting::{append_req_history_note, history_object};
 use super::{
     commit, parse_input_txids, rebuild_beef_for_broadcast, Error, Result, StorageSqlx,
@@ -29,7 +29,6 @@ use crate::services::cadence::{
     next_act, send_waiting_reask_minutes, NextAct, OfferPace, Standing, Whose,
 };
 use crate::storage::sqlx::contested_change::{ask_for_proof_on, shown_mined_txid_on};
-use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::process_action::{reconcile_tx_status_via_services, AliveCheck};
 use crate::storage::sqlx::recovery_records::carried_whole;
 
@@ -215,6 +214,15 @@ pub(super) enum WaitingAct {
     EndHold(TableProvenTxReq),
 }
 
+impl WaitingAct {
+    /// The payment it is about.
+    pub(super) fn txid(&self) -> &str {
+        match self {
+            Self::Offer(req) | Self::EndHold(req) => &req.txid,
+        }
+    }
+}
+
 /// The broadcasters' own back-off.
 impl StorageSqlx {
     /// How many tries in a row no broadcaster answered, and the last of them.
@@ -313,16 +321,17 @@ impl StorageSqlx {
 
     /// Every offer of the received payment `txid` was made. Its hold ends
     /// when, at this moment, every status source answers that it does not
-    /// know it and the store has no record that it was taken: its rows are
+    /// know it and no broadcaster may hold it (`held.rs`): its rows are
     /// `failed` and no longer listed, and its request is `invalid` with the
     /// reason on its history. Where a source holds it, it is taken. Else (a
     /// source could not look, a node holds it as an orphan, a take is on
-    /// record) nothing ends: it is asked again after its wait
+    /// record, a broadcaster was silent) nothing ends: it is asked again after its wait
     /// ([`Offers::end_is_due`]) and not offered meanwhile. Answers the
     /// payment's word then.
     ///
-    /// Nothing of the wallet's own is released: a received payment spends
-    /// none of its coins. Its bytes stay, so one that is mined after all is
+    /// What the wallet built on it ends in the same write, but what a
+    /// broadcaster may hold (`ended_line`). Nothing of the wallet's own is
+    /// released: a received payment spends none of its coins. Its bytes stay, so one that is mined after all is
     /// recovered as any `failed` transaction is.
     pub(super) async fn end_hold(
         &self,
@@ -357,7 +366,10 @@ impl StorageSqlx {
         if state.next(&self.offer_pace()?, whose) != NextAct::EndHold {
             return Ok("sending");
         }
-        if alive != AliveCheck::NotAlive || was_taken(&mut tx, txid).await? {
+        // A payment a broadcaster may hold, itself or through one built on it,
+        // has no end by absence (`held.rs`).
+        let held = self.held_txid_on(&mut tx, txid).await?;
+        if alive != AliveCheck::NotAlive || held.is_some() {
             state.end_asked = Some(now);
             sqlx::query("UPDATE proven_tx_reqs SET history = ?, updated_at = ? WHERE txid = ?")
                 .bind(state.write(&history))
@@ -366,7 +378,7 @@ impl StorageSqlx {
                 .execute(&mut *tx)
                 .await?;
             commit(tx).await?;
-            tracing::warn!(txid = %txid, ?alive, marker = "received_hold_not_ended", "a received payment no broadcaster took is not ended: not every status source answered that it is absent, or a take of it is on record; asked again later");
+            tracing::warn!(txid = %txid, ?alive, marker = "received_hold_not_ended", held = held.map(|held| held.why()), "a received payment is not ended: not every status source answered that it is absent, or a broadcaster may hold it; asked again later");
             return Ok("sending");
         }
         if shown_mined_txid_on(&mut tx, txid).await? {
@@ -383,7 +395,10 @@ impl StorageSqlx {
         .bind(txid)
         .fetch_all(&mut *tx)
         .await?;
-        fail_rows_on(&mut tx, &ids, "AND spent_by IS NULL", now).await?;
+        let unspent = "AND spent_by IS NULL";
+        let ended = self
+            .fail_rows_on(&mut tx, &ids, unspent, With::WhatNobodyHolds, now)
+            .await?;
         let history = append_req_history_note(
             &history,
             txid,
@@ -403,6 +418,7 @@ impl StorageSqlx {
         .execute(&mut *tx)
         .await?;
         commit(tx).await?;
+        self.settle_ended(None, &ended).await;
         tracing::warn!(txid = %txid, offers, marker = "received_hold_ended", "a received payment no broadcaster took: its hold is over and it is no longer listed");
         Ok("failed")
     }
