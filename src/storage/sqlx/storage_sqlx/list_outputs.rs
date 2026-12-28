@@ -11,21 +11,23 @@ use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 
 macro_rules! read {
     () => {
-        "t.status IN ('completed', 'unproven', 'nosend', 'sending') \
-         AND NOT (t.status = 'sending' AND t.is_outgoing = 0)"
+        "t.status IN ('completed', 'unproven', 'nosend', \
+                      IIF(t.is_outgoing = 0, NULL, 'sending'))"
     };
 }
 
-/// The outputs `o` a listing reads, by the word of their transaction `t`.
+/// The outputs `o` a listing reads, by the word of their transaction `t`: one
+/// that is `sending` is read where the wallet sends it. The word is asked once
+/// a row, since the total passes over every coin.
 const READ: &str = read!();
 
 /// Those of them it counts and lists: a row whose stored amount is negative
 /// holds none, and is no money.
 pub(super) const COUNTED: &str = concat!(read!(), " AND o.satoshis >= 0");
 
-/// How many are counted and how many hold no amount, of those read: both in
-/// the one pass a listing's total takes.
-const TOTALS: &str = "COUNT(*) FILTER (WHERE o.satoshis >= 0) AS total, \
+/// How many are read, and how many of them hold no amount and are not counted:
+/// both in the one pass a listing's total takes.
+const TOTALS: &str = "COUNT(*) AS all_read, \
      COUNT(*) FILTER (WHERE o.satoshis < 0) AS no_amount";
 
 impl StorageSqlx {
@@ -181,9 +183,12 @@ impl StorageSqlx {
             let row = bind_all(count_query, basket_id)
                 .fetch_one(&self.reader)
                 .await?;
-            Result::Ok((row.get::<i64, _>("total"), row.get::<i64, _>("no_amount")))
+            Result::Ok((
+                row.get::<i64, _>("all_read"),
+                row.get::<i64, _>("no_amount"),
+            ))
         };
-        let (withheld, (all, mut no_amount)) = tokio::try_join!(withheld, count)?;
+        let (withheld, (all_read, mut no_amount)) = tokio::try_join!(withheld, count)?;
 
         let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
             let page = |leaving_out: &str| {
@@ -208,8 +213,8 @@ impl StorageSqlx {
             if last.is_some_and(|last| withheld.any_up_to(last, order_by)) {
                 rows = page(&leaving_out(&withheld.ids)).await?;
             }
-            let total = (all - i64::from(withheld.counted(basket_id))).max(0);
-            (rows, total as u32)
+            let total = all_read - no_amount - i64::from(withheld.counted(basket_id));
+            (rows, total.max(0) as u32)
         } else {
             // Tag filtering with CTE
             let leaving_out = leaving_out(&withheld.ids);
@@ -279,8 +284,8 @@ impl StorageSqlx {
                 .bind(required_count as i32)
                 .fetch_one(&self.reader)
                 .await?;
-            let total: i64 = count_row.get("total");
             no_amount = count_row.get("no_amount");
+            let total = count_row.get::<i64, _>("all_read") - no_amount;
 
             (rows, total as u32)
         };
