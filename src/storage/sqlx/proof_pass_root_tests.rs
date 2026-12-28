@@ -8,13 +8,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use bsv_rs::primitives::sha256d;
-use bsv_rs::transaction::{MerkleHash, MerklePath, MerklePathLeaf};
+use bsv_rs::transaction::{
+    ChainTracker, ChainTrackerError, MerkleHash, MerklePath, MerklePathLeaf,
+};
 use chrono::Utc;
 
 use super::reorg_tests::{
-    child_spending, insert_req, open_gate, proven_row, req_state, storage, txid_of,
+    child_spending, insert_req, open_gate, proven_row, req_state, seed_completed_tx, seed_user,
+    storage, tx_state, txid_of,
 };
 use super::StorageSqlx;
+use crate::monitor::reorg_ops::reprove_block_hash;
 use crate::services::{
     arcade_test_options, mock_server, Chain, MockServer, Services, WalletServices,
 };
@@ -39,6 +43,8 @@ struct Chain0 {
     documents: Mutex<HashSet<String>>,
     /// The heights asked for, and every other header question.
     heights: Mutex<Vec<u32>>,
+    /// How many more questions the header service answers, when bounded.
+    answers_left: Mutex<Option<usize>>,
     others: Mutex<Vec<String>>,
 }
 
@@ -63,6 +69,12 @@ impl Chain0 {
         };
         let height: u32 = height.parse().unwrap();
         self.heights.lock().unwrap().push(height);
+        if let Some(left) = self.answers_left.lock().unwrap().as_mut() {
+            if *left == 0 {
+                return serde_json::json!({"status": "error", "description": "down"});
+            }
+            *left -= 1;
+        }
         let value = self.roots.lock().unwrap().get(&height).map(|root| {
             serde_json::json!({
                 "version": 1, "previousHash": "0".repeat(64), "merkleRoot": root,
@@ -159,6 +171,7 @@ impl Block {
 /// A store over the local server, its proof gate open.
 struct Pass {
     chain: Arc<Chain0>,
+    services: Arc<Services>,
     s: StorageSqlx,
     _server: MockServer,
 }
@@ -192,9 +205,10 @@ impl Pass {
         open_gate(&s, H + 10).await;
         s.set_chain_tracker(services.chaintracks.clone().unwrap())
             .await;
-        WalletStorageProvider::set_services(&s, services as Arc<dyn WalletServices>);
+        WalletStorageProvider::set_services(&s, services.clone() as Arc<dyn WalletServices>);
         Self {
             chain,
+            services,
             s,
             _server: server,
         }
@@ -245,7 +259,10 @@ async fn a_pass_over_200_requests_in_3_blocks_asks_once_for_each_block() {
 
     assert_eq!(p.run().await.len(), 200);
 
-    assert_eq!(p.chain.heard(), [H, H + 1, H + 2]);
+    // Each block once as its first proof is met, and once more at the end.
+    let mut heard = p.chain.heard();
+    heard[3..].sort_unstable();
+    assert_eq!(heard, [H, H + 1, H + 2, H, H + 1, H + 2]);
     assert!(
         p.chain.others.lock().unwrap().is_empty(),
         "the pass reads no tip and no network"
@@ -253,7 +270,7 @@ async fn a_pass_over_200_requests_in_3_blocks_asks_once_for_each_block() {
 }
 
 #[tokio::test]
-async fn a_path_the_pass_fetches_is_asked_about_once() {
+async fn the_paths_a_pass_fetches_into_one_block_are_asked_about_once() {
     let p = Pass::new(Chain0 {
         path_on_second_ask: true,
         ..Default::default()
@@ -266,7 +283,7 @@ async fn a_path_the_pass_fetches_is_asked_about_once() {
 
     assert_eq!(p.run().await.len(), 2);
 
-    assert_eq!(p.chain.heard(), [H]);
+    assert_eq!(p.chain.heard(), [H, H], "once, and once more at the end");
 }
 
 #[tokio::test]
@@ -301,4 +318,204 @@ async fn a_block_replaced_between_two_passes_proves_nothing_in_the_second() {
     assert_eq!(p.word(&t[1]).await, "unmined");
     assert_eq!(p.root(&t[1]).await, None);
     assert_eq!(p.root(&t[2]).await, Some(new.root));
+}
+
+type Meanwhile = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// The store's tracker, and what happens elsewhere as it is first asked
+/// about `root`, ahead of the answer.
+struct WhenAsked {
+    inner: Arc<dyn ChainTracker>,
+    root: String,
+    meanwhile: Mutex<Option<Meanwhile>>,
+}
+
+#[async_trait::async_trait]
+impl ChainTracker for WhenAsked {
+    async fn is_valid_root_for_height(
+        &self,
+        root: &str,
+        height: u32,
+    ) -> Result<bool, ChainTrackerError> {
+        if root == self.root {
+            let meanwhile = self.meanwhile.lock().unwrap().take();
+            if let Some(meanwhile) = meanwhile {
+                meanwhile.await;
+            }
+        }
+        self.inner.is_valid_root_for_height(root, height).await
+    }
+
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        self.inner.current_height().await
+    }
+}
+
+/// Three requests a pass meets in this order: the first proven by the old
+/// block, the second by the new one, the third by the old one.
+struct Replaced {
+    p: Pass,
+    t: Vec<String>,
+    old: Block,
+    new: Block,
+}
+
+impl Replaced {
+    async fn new() -> Self {
+        let p = Pass::new(Chain0::default()).await;
+        let t = p.asking(3).await;
+        let old = Block::of(H, &[&t[0], &t[2]]);
+        let new = Block::of(H, &[&t[0], &t[1]]);
+        p.chain.names(H, &old.root);
+        p.chain.proves(&t[0], &old);
+        p.chain.proves(&t[1], &new);
+        p.chain.proves(&t[2], &old);
+        Self { p, t, old, new }
+    }
+
+    async fn as_the_new_root_is_asked(&self, meanwhile: Meanwhile) {
+        self.p
+            .s
+            .set_chain_tracker(Arc::new(WhenAsked {
+                inner: self.p.services.chaintracks.clone().unwrap(),
+                root: self.new.root.clone(),
+                meanwhile: Mutex::new(Some(meanwhile)),
+            }))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_block_replaced_during_the_pass_leaves_only_the_new_blocks_proofs() {
+    let r = Replaced::new().await;
+    let (chain, new) = (r.p.chain.clone(), r.new.root.clone());
+    r.as_the_new_root_is_asked(Box::pin(async move { chain.names(H, &new) }))
+        .await;
+
+    assert_eq!(r.p.run().await, [r.t[1].clone()], "only what stands");
+
+    assert_eq!(r.p.root(&r.t[1]).await, Some(r.new.root.clone()));
+    for lost in [&r.t[0], &r.t[2]] {
+        assert_eq!(r.p.word(lost).await, "unmined");
+        assert_eq!(r.p.root(lost).await, None);
+    }
+    // The old root, the new one, and at the end the old one again: the new
+    // one was asked for its one proof.
+    assert_eq!(r.p.chain.heard().len(), 3);
+}
+
+/// The reorganisation's own task runs before the last proof into the old
+/// block is written, so it never sees that one: the pass takes it back.
+#[tokio::test]
+async fn a_proof_written_after_the_reorganisation_task_ran_is_taken_back_by_the_pass() {
+    let r = Replaced::new().await;
+    let (user_id, _) = seed_user(&r.p.s).await;
+    for txid in &r.t {
+        seed_completed_tx(&r.p.s, user_id, txid, None, None).await;
+    }
+    sqlx::query("UPDATE transactions SET status = 'unproven'")
+        .execute(r.p.s.writer())
+        .await
+        .unwrap();
+    let (chain, services, s) = (r.p.chain.clone(), r.p.services.clone(), r.p.s.clone());
+    let (new, moved) = (Block::of(H, &[&r.t[0], &r.t[1]]), r.t[0].clone());
+    let old_hash = hash_of(H, &r.old.root);
+    let replaced = Arc::new(Mutex::new(0));
+    let tally = replaced.clone();
+    r.as_the_new_root_is_asked(Box::pin(async move {
+        chain.names(H, &new.root);
+        chain.proves(&moved, &new);
+        let done = reprove_block_hash(&s, services.as_ref(), &old_hash, H).await;
+        *tally.lock().unwrap() = done.replaced;
+    }))
+    .await;
+
+    r.p.run().await;
+
+    assert_eq!(*replaced.lock().unwrap(), 1, "the task settled what it saw");
+    for stands in &r.t[..2] {
+        assert_eq!(r.p.root(stands).await, Some(r.new.root.clone()));
+        assert_eq!(r.p.word(stands).await, "completed");
+        assert_eq!(tx_state(&r.p.s, stands).await.0, "completed");
+    }
+    assert_eq!(r.p.root(&r.t[2]).await, None);
+    assert_eq!(r.p.word(&r.t[2]).await, "unmined");
+    let (word, linked, _) = tx_state(&r.p.s, &r.t[2]).await;
+    assert_eq!((word.as_str(), linked), ("unproven", None));
+}
+
+/// Two proofs into the old block, and a header service that stops
+/// answering before the pass asks at its end.
+async fn unanswered_at_the_end() -> (Pass, Vec<String>, Block) {
+    let p = Pass::new(Chain0::default()).await;
+    let t = p.asking(2).await;
+    let old = block(H, &t);
+    p.chain.names(H, &old.root);
+    t.iter().for_each(|txid| p.chain.proves(txid, &old));
+    *p.chain.answers_left.lock().unwrap() = Some(1);
+    assert_eq!(p.run().await.len(), 2);
+    assert_eq!(p.chain.heard().len(), 2);
+    *p.chain.answers_left.lock().unwrap() = None;
+    p.chain.mined.lock().unwrap().clear();
+    (p, t, old)
+}
+
+#[tokio::test]
+async fn proofs_unanswered_at_the_end_of_a_pass_are_taken_back_by_the_next() {
+    let (p, t, _) = unanswered_at_the_end().await;
+    p.chain.names(H, &"ab".repeat(32));
+
+    p.run().await;
+
+    for txid in &t {
+        assert_eq!(p.word(txid).await, "unmined");
+        assert_eq!(p.root(txid).await, None);
+    }
+}
+
+#[tokio::test]
+async fn proofs_unanswered_at_the_end_of_a_pass_are_confirmed_once_by_the_next() {
+    let (p, t, old) = unanswered_at_the_end().await;
+
+    p.run().await;
+    assert_eq!(p.chain.heard(), [H]);
+    p.run().await;
+    assert!(p.chain.heard().is_empty(), "nothing is left to confirm");
+
+    for txid in &t {
+        assert_eq!(p.word(txid).await, "completed");
+        assert_eq!(p.root(txid).await, Some(old.root.clone()));
+    }
+}
+
+#[tokio::test]
+async fn proofs_of_a_pass_cut_short_are_taken_back_by_the_next() {
+    let p = Pass::new(Chain0::default()).await;
+    let t = p.asking(3).await;
+    let (old, new) = (block(H, &t[..2]), block(H, &t[2..]));
+    p.chain.names(H, &old.root);
+    p.chain.proves(&t[0], &old);
+    p.chain.proves(&t[1], &old);
+    p.chain.proves(&t[2], &new);
+    let r = Replaced { p, t, old, new };
+    let (reached, cut) = tokio::sync::oneshot::channel();
+    r.as_the_new_root_is_asked(Box::pin(async move {
+        reached.send(()).unwrap();
+        std::future::pending().await
+    }))
+    .await;
+    tokio::select! {
+        _ = r.p.s.synchronize_transaction_statuses() => panic!("the pass was to be cut short"),
+        _ = cut => {}
+    }
+    assert_eq!(r.p.root(&r.t[1]).await, Some(r.old.root.clone()));
+    r.p.chain.names(H, &r.new.root);
+    r.p.chain.mined.lock().unwrap().clear();
+
+    r.p.run().await;
+
+    for txid in &r.t {
+        assert_eq!(r.p.word(txid).await, "unmined");
+        assert_eq!(r.p.root(txid).await, None);
+    }
 }
