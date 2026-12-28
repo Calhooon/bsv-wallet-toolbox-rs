@@ -4,6 +4,7 @@
 use super::super::*;
 use super::*;
 
+use super::super::test_support::seed_true_change_output_at;
 use crate::storage::StorageProvidedBy;
 
 const SUPPLY: u64 = 2_100_000_000_000_000;
@@ -164,8 +165,9 @@ async fn the_figure_of_a_refusal_is_a_checked_sum() {
 }
 
 /// What `createAction` says over one coin whose row holds `satoshis`, by
-/// `offer`: picked, named in the offering call, or an input of the request's.
-async fn over_a_row(satoshis: i64, how: &str) -> Result<StorageCreateActionResult> {
+/// `offer`: picked, named in the offering call, or an input of the request's;
+/// and the coin's outpoint.
+async fn over_a_row(satoshis: i64, how: &str) -> (Result<StorageCreateActionResult>, String) {
     let (storage, user_id) = caller_complete_storage().await;
     let mut inputs = None;
     if how == "input" {
@@ -179,7 +181,7 @@ async fn over_a_row(satoshis: i64, how: &str) -> Result<StorageCreateActionResul
         .execute(storage.writer())
         .await
         .unwrap();
-    let id: i64 = ::sqlx::query_scalar("SELECT output_id FROM outputs")
+    let (id, coin): (i64, String) = ::sqlx::query_as("SELECT output_id, txid FROM outputs")
         .fetch_one(storage.pool())
         .await
         .unwrap();
@@ -209,21 +211,160 @@ async fn over_a_row(satoshis: i64, how: &str) -> Result<StorageCreateActionResul
     if made.is_err() {
         assert_eq!(rows, (1, 1, 1), "{how} {satoshis}: rows written");
     }
-    made.map(|done| done.created)
-        .map_err(DoorRefusal::into_error)
+    let made = made.map(|done| done.created);
+    (made.map_err(DoorRefusal::into_error), format!("{coin}.0"))
 }
 
+/// A coin the request names, whichever way, is refused by its name; the
+/// wallet's own pick passes it over.
 #[tokio::test]
 async fn a_row_that_holds_no_amount_is_refused_by_name() {
-    for how in ["picked", "named", "input"] {
-        over_a_row(5_000, how).await.expect(how);
+    for satoshis in [-1, i64::MIN] {
+        let (said, _) = over_a_row(satoshis, "picked").await;
+        assert!(
+            matches!(said, Err(Error::InsufficientFunds { available: 0, .. })),
+            "{satoshis}: {said:?}"
+        );
+    }
+    for (how, name) in [("named", "mustSpend[0]: output"), ("input", "inputs[0]:")] {
+        over_a_row(5_000, how).await.0.expect(how);
         for satoshis in [-1, i64::MIN] {
-            let said = over_a_row(satoshis, how).await;
+            let (said, coin) = over_a_row(satoshis, how).await;
             let Err(Error::ValidationError(text)) = &said else {
                 panic!("{how} {satoshis}: {said:?}");
             };
-            assert!(text.contains("satoshis"), "{how} {satoshis}: {text}");
+            let words = "satoshis, which is not an amount";
+            assert_eq!(
+                *text,
+                format!("{name} {coin} is stored with {satoshis} {words}")
+            );
         }
+    }
+}
+
+/// What a payment of `pay` is built of: its coins and its outputs' amounts.
+type Built = (Vec<(String, u32, u64)>, Vec<u64>);
+
+/// One more coin: a transaction's reference is its own.
+async fn seed_another(storage: &StorageSqlx, user_id: i64, satoshis: i64) {
+    seed_true_change_output_at(storage, user_id, satoshis, satoshis as u32).await;
+    ::sqlx::query("UPDATE transactions SET reference = txid WHERE reference = 'seed_ref'")
+        .execute(storage.writer())
+        .await
+        .unwrap();
+}
+
+/// Ten coins of the wallet's own, their transactions `status`.
+async fn ten_coins(status: &str) -> (StorageSqlx, i64) {
+    let (storage, user_id) = caller_complete_storage().await;
+    for coin in 0..10 {
+        seed_another(&storage, user_id, 100_000 + coin).await;
+    }
+    ::sqlx::query("UPDATE transactions SET status = ?")
+        .bind(status)
+        .execute(storage.writer())
+        .await
+        .unwrap();
+    (storage, user_id)
+}
+
+/// One payment, its coins free again after it.
+async fn pay_once(storage: &StorageSqlx, user_id: i64, pay: u64) -> Result<Built> {
+    let args = bsv_rs::wallet::CreateActionArgs {
+        description: "a payment".to_string(),
+        input_beef: None,
+        inputs: None,
+        outputs: Some(vec![p2pkh_output(pay, "a payment")]),
+        lock_time: None,
+        version: None,
+        labels: None,
+        options: None,
+    };
+    let made = create_action_internal(storage, None, user_id, args).await?;
+    ::sqlx::query("UPDATE outputs SET spendable = 1, spent_by = NULL WHERE spent_by IS NOT NULL")
+        .execute(storage.writer())
+        .await
+        .unwrap();
+    let coins = made.inputs.iter();
+    let coins = coins.map(|i| (i.source_txid.clone(), i.source_vout, i.source_satoshis));
+    let outputs = made.outputs.iter().map(|o| o.satoshis).collect();
+    Ok((coins.collect(), outputs))
+}
+
+/// The amount the first pick of a payment of `pay` is made for: ten coins are
+/// more than the basket asks, so no change is added to the payment and its fee.
+fn first_target(pay: u64) -> i64 {
+    let fee = ((10 + 34) * 101u64).div_ceil(1_000);
+    (pay + fee) as i64
+}
+
+/// One row among the wallet's coins that holds no amount: every payment is
+/// built as over the store without it, and the row is in none.
+#[tokio::test]
+async fn a_row_that_holds_no_amount_stops_no_payment() {
+    let mut wrong = Vec::new();
+    for status in ["completed", "unproven"] {
+        for pay in [1_000, 150_000, 250_000] {
+            let (control, user_id) = ten_coins(status).await;
+            let expected = pay_once(&control, user_id, pay).await.unwrap();
+            for held in [-1, i64::MIN, i64::MIN + first_target(pay)] {
+                let (storage, user_id) = ten_coins(status).await;
+                seed_another(&storage, user_id, 99_999).await;
+                ::sqlx::query("UPDATE outputs SET satoshis = ? WHERE satoshis = 99999")
+                    .bind(held)
+                    .execute(storage.writer())
+                    .await
+                    .unwrap();
+                let mut built = 0;
+                let mut said = String::new();
+                for _ in 0..10 {
+                    let made = pay_once(&storage, user_id, pay).await;
+                    // Its own unproven change is a coin of the next: put away.
+                    ::sqlx::query("DELETE FROM outputs WHERE transaction_id > 11")
+                        .execute(storage.writer())
+                        .await
+                        .unwrap();
+                    match made {
+                        Ok(made) if made == expected => built += 1,
+                        other => said = format!("{other:?}").chars().take(160).collect(),
+                    }
+                }
+                println!("{status} pay {pay} beside {held}: {built} of 10 {said}");
+                if built != 10 {
+                    wrong.push((status, pay, held, built));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The pick for one amount, over a row that far above the signed minimum.
+#[tokio::test]
+async fn no_amount_asked_for_meets_a_row_that_holds_none() {
+    for target in [1u64, 50_000, i64::MAX as u64] {
+        let (storage, user_id) = ten_coins("completed").await;
+        let held = i64::MIN + target as i64;
+        ::sqlx::query("UPDATE outputs SET satoshis = ? WHERE satoshis = 100000")
+            .bind(held)
+            .execute(storage.writer())
+            .await
+            .unwrap();
+        let basket = storage
+            .find_or_create_default_basket(user_id)
+            .await
+            .unwrap();
+        let mut conn = storage.writer().acquire().await.unwrap();
+        let mut picked = Vec::new();
+        while let Some(coin) =
+            allocation::allocate_change_input(&mut conn, user_id, basket.basket_id, 1, target)
+                .await
+                .unwrap()
+        {
+            picked.push(coin.satoshis);
+        }
+        picked.sort_unstable();
+        assert_eq!(picked, (100_001..100_010).collect::<Vec<u64>>(), "{held}");
     }
 }
 

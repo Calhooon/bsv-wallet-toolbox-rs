@@ -1,7 +1,9 @@
 use super::WriteOne;
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
 use crate::storage::sqlx::contested_change::leaving_out;
-use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE};
+use crate::storage::sqlx::create_action::{
+    AMOUNT_CLAUSE, MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE,
+};
 use crate::storage::sqlx::kept_script::KeptScripts;
 
 /// The received rule (R1 (d)) the public allocator binds: off. Its signature
@@ -44,6 +46,8 @@ impl StorageSqlx {
         // or the largest output if none meet the target. The filters are the
         // reference's (#295): its managed-change WHERE and its parent statuses
         // (`StorageKnex.allocateChangeInput` 2230-2231, 2241-2250, 2256).
+        // A row's amount is never below 0 there (AMOUNT_CLAUSE), so `-o.satoshis`
+        // is held.
         let statuses = if exclude_sending {
             "('completed', 'unproven')"
         } else {
@@ -63,6 +67,7 @@ impl StorageSqlx {
               AND o.transaction_id != ?
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
+              {AMOUNT_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
               {not_withheld}
             ORDER BY
@@ -187,6 +192,7 @@ impl StorageSqlx {
               AND o.spent_by IS NULL
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
+              {AMOUNT_CLAUSE}
               {RECEIVED_COIN_CLAUSE}
               {not_withheld}
             "#
@@ -305,5 +311,54 @@ mod tests {
                     .unwrap();
             assert_eq!(spent_by, Some(spender));
         }
+    }
+
+    /// A row that holds no amount is not offered and not counted.
+    #[tokio::test]
+    async fn a_row_that_holds_no_amount_is_not_offered() {
+        let storage = StorageSqlx::in_memory().await.unwrap();
+        storage.migrate("rows", &"0".repeat(64)).await.unwrap();
+        storage.make_available().await.unwrap();
+        let (user, _) = storage.find_or_insert_user(&"a".repeat(66)).await.unwrap();
+        let user = user.user_id;
+        let basket = storage.find_or_create_default_basket(user).await.unwrap();
+        let basket = basket.basket_id;
+        for reference in ["funding", "spender"] {
+            sqlx::query(
+                "INSERT INTO transactions (user_id, status, reference, is_outgoing, description) \
+                 VALUES (?, 'completed', ?, 0, 'rows')",
+            )
+            .bind(user)
+            .bind(reference)
+            .execute(storage.writer())
+            .await
+            .unwrap();
+        }
+        for (vout, satoshis) in [-1, i64::MIN, 100, 0].into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, \
+                 locking_script, txid, type, spendable, change, provided_by, purpose, \
+                 derivation_prefix, derivation_suffix) \
+                 VALUES (?, 1, ?, ?, ?, X'51', ?, 'P2PKH', 1, 1, 'storage', 'change', 'p', 's')",
+            )
+            .bind(user)
+            .bind(basket)
+            .bind(vout as i64)
+            .bind(satoshis)
+            .bind("f7".repeat(32))
+            .execute(storage.writer())
+            .await
+            .unwrap();
+        }
+        let counted = storage.count_change_inputs(user, basket, false).await;
+        let mut offered = Vec::new();
+        while let Some(coin) = storage
+            .allocate_change_input(user, basket, 500, false, 2)
+            .await
+            .unwrap()
+        {
+            offered.push(coin.satoshis);
+        }
+        assert_eq!((counted.unwrap(), offered), (2, vec![100, 0]));
     }
 }
