@@ -250,6 +250,23 @@ impl Arc {
         })
     }
 
+    /// This provider, its submits asking ARC to answer once a node has the
+    /// transaction in its pool. A wait-for status the host configured stays
+    /// where it is a node's word or a later one.
+    pub(crate) fn waiting_for_a_node(&self) -> Self {
+        let mut headers = self.headers.clone();
+        let asked = headers.get("X-WaitFor").and_then(|v| v.to_str().ok());
+        if !asked.is_some_and(|word| taken_by_word(word).is_a_nodes()) {
+            headers.insert("X-WaitFor", HeaderValue::from_static("SEEN_ON_NETWORK"));
+        }
+        Self {
+            client: self.client.clone(),
+            name: self.name.clone(),
+            url: self.url.clone(),
+            headers,
+        }
+    }
+
     /// Create TAAL mainnet provider.
     pub fn taal_mainnet(config: Option<ArcConfig>) -> Result<Self> {
         Self::new(ARC_TAAL_MAINNET, config, Some("arcTaal"))

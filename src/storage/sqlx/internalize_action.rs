@@ -1576,7 +1576,7 @@ async fn broadcast_new_internalized_req(
     };
 
     let txids = [txid.to_string()];
-    let results_vec = match services.post_beef(atomic_beef, &txids).await {
+    let results_vec = match services.post_beef_to_a_node(atomic_beef, &txids).await {
         Ok(r) => r,
         Err(e) => {
             let written = storage

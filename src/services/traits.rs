@@ -157,6 +157,21 @@ pub trait WalletServices: Send + Sync {
     /// Post BEEF transaction to miners.
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>>;
 
+    /// [`Self::post_beef`] for a payment received from another, which is
+    /// taken on a node's word of it ([`TakenBy::is_a_nodes`]): the answer
+    /// comes as soon as one is had for the last of `txids`, every
+    /// broadcaster posted to all the same.
+    ///
+    /// The default is `post_beef`: right for any backend, and as slow as its
+    /// slowest broadcaster.
+    async fn post_beef_to_a_node(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+    ) -> Result<Vec<PostBeefResult>> {
+        self.post_beef(beef, txids).await
+    }
+
     /// Attach a [`BroadcastMemory`](crate::services::BroadcastMemory) so
     /// `post_beef` can send each provider only what it has not already seen
     /// and try the last accepting provider first.
