@@ -79,7 +79,7 @@ fn source_output(raw: &[u8], vout: u32) -> Result<Option<(u64, &[u8])>> {
 /// Judge `raw_tx`'s inputs whose source transaction `sources` holds (keyed
 /// by display txid) under the word at `tip` (with no tip, the latest
 /// activation, `input_word`); the others are skipped. An input whose coin
-/// bsv-rs places before Genesis (`NotJudgedCause::PreGenesisCoin`) is skipped
+/// was made before Genesis (`input_word`'s `PreGenesisCoin`) is skipped
 /// too, under the keeper's amended reading of #461: the signer skips it and
 /// the node's verdict at broadcast is the backstop, while the doors refuse it
 /// (a skip there could hold a phantom coin). A refusal is
@@ -107,7 +107,7 @@ pub(crate) fn verify_own(
             });
         };
         // The signer's skip under the keeper's amended #461 rule: a coin
-        // bsv-rs places before Genesis is left to the node; the doors refuse
+        // made before Genesis is left to the node; the doors refuse
         // the same input. Every other cause is refused here as at a door.
         let word = input_word(network, tip, source.proven_height);
         if let Err(NoWord::NotJudged(NotJudgedCause::PreGenesisCoin { .. })) = word {
