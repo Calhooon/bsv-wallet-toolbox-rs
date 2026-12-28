@@ -758,7 +758,7 @@ mod tests {
 
     /// `handed` is off the ladder: a row of its own where the pair has
     /// none, never over a ladder word, replaced by every ladder word, and
-    /// not a take.
+    /// not a take, which for a received payment is a node's word on.
     #[tokio::test]
     async fn a_handed_row_never_replaces_a_ladder_word_and_is_not_a_take() {
         let storage = migrated_in_memory().await;
@@ -774,7 +774,7 @@ mod tests {
         for (word, over_handed) in [
             (BROADCAST_STATUS_UNKNOWN, false),
             (BROADCAST_STATUS_REJECTED, false),
-            (BROADCAST_STATUS_ACCEPTED, true),
+            (BROADCAST_STATUS_ACCEPTED, false),
             (BROADCAST_STATUS_SEEN, true),
             (BROADCAST_STATUS_MINED, true),
         ] {

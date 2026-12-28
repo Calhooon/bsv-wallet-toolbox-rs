@@ -1,6 +1,7 @@
 //! The typed boundary, with messages that cannot choose the class (#404).
 
 use super::{Error, StoreBusyReason};
+use crate::storage::ReceivedWord;
 use bsv_rs::transaction::{beef_stream::SpendRefusal, Kind};
 use bsv_rs::WalletFaultFamily;
 use bsv_rs::WalletRefusalClass;
@@ -206,6 +207,29 @@ fn failed_ancestor() {
         WalletRefusalClass::InvalidOperation,
         "Failed ancestor: parent is failed in this wallet; nothing built on it is assembled or broadcast",
     );
+}
+
+#[test]
+fn payment_held() {
+    for (word, on) in [
+        (
+            ReceivedWord::NoBroadcaster,
+            "no broadcaster has answered for it yet",
+        ),
+        (
+            ReceivedWord::Broadcaster,
+            "a broadcaster has received its bytes and no node has answered yet",
+        ),
+    ] {
+        let text = format!(
+            "Payment held: a txid is valid and held: {on}. Its coin can be spent once a node holds it"
+        );
+        let held = Error::PaymentHeld {
+            txid: "a txid".to_string(),
+            word,
+        };
+        assert_refusal(held, WalletRefusalClass::InvalidOperation, &text);
+    }
 }
 
 #[test]

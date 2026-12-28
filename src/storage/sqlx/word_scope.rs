@@ -143,6 +143,17 @@ pub(crate) async fn word_evidence_on(
             return Ok(Some(WordEvidence::Checked));
         }
     }
+    // Of a received payment, what a retire's guard reads too: one it does not
+    // hold for this is ended. The wallet's own is judged by its own coins.
+    let own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ? AND is_outgoing = 1)",
+    )
+    .bind(txid)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !own && super::held::beaten_at_depth_on(conn, txid).await? {
+        return Ok(Some(WordEvidence::Checked));
+    }
     Ok(unchecked)
 }
 

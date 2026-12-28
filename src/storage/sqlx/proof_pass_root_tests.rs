@@ -23,7 +23,7 @@ use crate::services::{
     arcade_test_options, mock_server, Chain, MockServer, Services, WalletServices,
 };
 use crate::storage::traits::WalletStorageProvider;
-use crate::storage::MonitorStorage;
+use crate::storage::{MonitorStorage, ReceivedState, ReceivedWord, WalletStorageReader};
 
 const H: u32 = 700;
 
@@ -442,6 +442,45 @@ async fn a_proof_written_after_the_reorganisation_task_ran_is_taken_back_by_the_
     assert_eq!(r.p.word(&r.t[2]).await, "unmined");
     let (word, linked, _) = tx_state(&r.p.s, &r.t[2]).await;
     assert_eq!((word.as_str(), linked), ("unproven", None));
+}
+
+/// A held received payment the pass proves into the old block, on the root
+/// it holds, after the header service has replaced it: it is not left proven,
+/// and it counts on the word the pass's own status read gave of it, a node's,
+/// never on that proof.
+#[tokio::test]
+async fn a_received_payment_proven_on_a_root_that_stops_standing_is_not_left_proven() {
+    let r = Replaced::new().await;
+    let (s, paid) = (&r.p.s, &r.t[2]);
+    let (user_id, auth) = seed_user(s).await;
+    seed_completed_tx(s, user_id, paid, None, None).await;
+    sqlx::query("UPDATE transactions SET status = 'sending', is_outgoing = 0")
+        .execute(s.writer())
+        .await
+        .unwrap();
+    // Taken by no node yet: the pass asks after it last.
+    sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?")
+        .bind(paid)
+        .execute(s.writer())
+        .await
+        .unwrap();
+    let before = s.received_standing(&auth, paid).await.unwrap().unwrap();
+    assert_eq!(before.state, ReceivedState::Held);
+    let (chain, new) = (r.p.chain.clone(), r.new.root.clone());
+    r.as_the_new_root_is_asked(Box::pin(async move { chain.names(H, &new) }))
+        .await;
+
+    assert_eq!(r.p.run().await, [r.t[1].clone()], "only what stands");
+
+    assert_eq!(r.p.root(paid).await, None);
+    assert_eq!(r.p.word(paid).await, "unmined");
+    let (word, linked, _) = tx_state(s, paid).await;
+    assert_eq!((word.as_str(), linked), ("unproven", None));
+    let after = s.received_standing(&auth, paid).await.unwrap().unwrap();
+    assert_eq!(
+        (after.state, after.word),
+        (ReceivedState::Taken, ReceivedWord::Node)
+    );
 }
 
 /// Two proofs into the old block, and a header service that stops

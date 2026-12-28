@@ -56,6 +56,7 @@ fn refused(name: &str, txid: &str) -> PostBeefResult {
             competing_txs: None,
             data: Some(format!("{name} answered 465")),
             service_error: false,
+            taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
             holding: bsv_wallet_toolbox_rs::Holding::DoesNotHold,
             block_hash: None,
             block_height: None,
@@ -303,9 +304,7 @@ async fn internalize_with_no_answer_is_held_sending_and_not_offered_even_under_t
     let named = must_spend(&wallet, &txid).await.unwrap_err();
     println!("the named must-spend: {named}");
     assert!(
-        named.contains(&format!(
-            "mustSpend[0]: output {txid}.0 is not spendable: its transaction is sending"
-        )),
+        named.contains(&format!("Payment held: {txid} is valid and held")),
         "{named}"
     );
     let spent: Option<i64> =
@@ -536,10 +535,21 @@ async fn beta8_store(root: &PrivateKey) -> (TestWallet, [String; 4], i64) {
     .await
     .unwrap();
     let id = coin_id(&wallet, &txids[1]).await;
+    // beta.8 asked no word of the label: a node's stands for it here, and
+    // goes with the spend made.
+    storage
+        .record_broadcast_seen(&txids[1], "arcade", "seen")
+        .await
+        .unwrap();
     wallet
         .create_action_offering(spend(true), Some(ORIGIN), &[id], &[id])
         .await
         .expect("beta.8 offered it under the label");
+    sqlx::query("DELETE FROM broadcast_seen WHERE txid = ?")
+        .bind(&txids[1])
+        .execute(storage.writer())
+        .await
+        .unwrap();
     (wallet, txids, id)
 }
 

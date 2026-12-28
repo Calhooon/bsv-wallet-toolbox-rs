@@ -352,14 +352,14 @@ impl StorageSqlx {
         // proof only by the host's explicit act
         // (`StorageSqlx::retire_undeliverable_txid`).
         //
-        // A `sending` req is not counted: `send_waiting_transactions` owns
-        // its attempts (the re-broadcast budget) until it leaves `sending`.
+        // A `sending` or `unsent` req is not counted: `send_waiting_transactions`
+        // owns its attempts (the re-broadcast budget) until it leaves them.
         // Read from the column: `find_proven_tx_reqs` does not carry these
         // statuses through (`TableProvenTxReq.status` is `Pending` for them).
         // =====================================================================
         let attempts_limit = self.proof_attempts_limit();
         let sending_ids: std::collections::HashSet<i64> = sqlx::query_scalar(
-            "SELECT proven_tx_req_id FROM proven_tx_reqs WHERE status = 'sending'",
+            "SELECT proven_tx_req_id FROM proven_tx_reqs WHERE status IN ('sending', 'unsent')",
         )
         .fetch_all(self.pool())
         .await?

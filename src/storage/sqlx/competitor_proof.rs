@@ -158,10 +158,16 @@ pub(crate) fn inputs_of(tx: &bsv_rs::transaction::Transaction) -> Vec<(String, u
         .collect()
 }
 
+/// A checked proof of the store (txid, height, path, bytes) and which of the
+/// coins asked about its transaction spends.
+type ProofAtACoin = (String, i64, Vec<u8>, Vec<u8>, i64);
+
 /// The stored competitors of `txid`: a transaction the store records as
 /// spending one of `outpoints` (an output row there whose `spent_by` names
 /// it), with a stored proof, record or none. Indexed by the transactions'
-/// txid.
+/// txid. Of a txid that is no payment of the wallet's own, also one the
+/// index of inputs names there, whose proof this store checked: a coin that
+/// is not the wallet's has no output row.
 async fn stored_competitors(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -190,6 +196,26 @@ async fn stored_competitors(
             {
                 found.push((row, (source.clone(), *vout)));
             }
+        }
+    }
+    let by_the_index: Vec<ProofAtACoin> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT p.txid, p.height, p.merkle_path, p.raw_tx, coin.key FROM json_each(?1) coin \
+               CROSS JOIN tx_inputs i ON i.source_txid = coin.value ->> 0 \
+                 AND i.source_vout = coin.value ->> 1 AND i.vin IS NOT NULL AND i.txid <> ?2 \
+               CROSS JOIN {} WHERE p.txid = i.txid \
+               AND NOT EXISTS (SELECT 1 FROM transactions own \
+                 WHERE own.txid IN (?2, ?3) AND own.is_outgoing = 1)",
+        super::held_receipts::CHECKED_PROOF_JOIN
+    )))
+    .bind(serde_json::to_string(outpoints)?)
+    .bind(txid.to_ascii_lowercase())
+    .bind(txid)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (competitor, height, path, raw, at) in by_the_index {
+        if !found.iter().any(|((t, ..), _)| *t == competitor) {
+            let outpoint = outpoints[at as usize].clone();
+            found.push(((competitor, height, path, raw, true), outpoint));
         }
     }
     Ok(found)
@@ -401,6 +427,20 @@ impl StorageSqlx {
         Ok(ask)
     }
 
+    /// The root `path` proves `competitor` by at `height`, where our headers
+    /// carry it now.
+    pub(super) async fn root_now(
+        &self,
+        competitor: &str,
+        height: u32,
+        path: &[u8],
+    ) -> Option<String> {
+        match self.root_answer(competitor, height, path).await {
+            RootAnswer::Stands(root) => Some(root),
+            RootAnswer::Gone | RootAnswer::Unanswered => None,
+        }
+    }
+
     /// Does `path` prove `competitor` at `height` under our headers now? A
     /// path that does not parse or names another height proves nothing; a
     /// tracker that cannot answer (none, or an error) leaves it
@@ -449,6 +489,10 @@ pub(crate) enum TakeRows {
     /// unfail), and a `failed` outgoing row released on no evidence
     /// (`abort_recovery`).
     Held,
+    /// [`Self::Held`]'s rows, on a broadcaster's push rather than its answer
+    /// to a post: the last take on record is told so
+    /// (`record_last_take_on`).
+    Pushed,
     /// Every row but `completed` and but a `failed` outgoing row with
     /// evidence on record against it: the unfail task's recovery of a
     /// transaction failed on a false word, its free inputs marked spent
@@ -465,6 +509,10 @@ pub(crate) enum TakeRows {
 pub(crate) enum TakeApplied {
     /// The take moved the words and was recorded.
     Applied,
+    /// The take was recorded and the received payment is held still: the
+    /// word is short of the one a received payment is taken on
+    /// (`held_receipts`).
+    Short,
     /// A competitor's checked proof stands, or one is on record as a
     /// verdict against a `failed` row of the txid: nothing raised.
     /// `competitor` names it where its bytes are stored.
@@ -477,9 +525,10 @@ pub(crate) enum TakeApplied {
 }
 
 impl TakeApplied {
-    /// Whether the take was applied.
+    /// Whether the take stands on record: nothing refused it or made it
+    /// wait. What the payment then reads is its row's to say.
     pub(crate) fn applied(&self) -> bool {
-        matches!(self, Self::Applied)
+        matches!(self, Self::Applied | Self::Short)
     }
 }
 
@@ -526,16 +575,36 @@ pub(crate) async fn apply_take_on(
     {
         super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
     }
-    lift_rows_on(conn, txid, rows, now).await?;
-    raise_or_hold_on(conn, txid, takers, rows, now).await?;
+    // Recorded ahead of the lift, which reads what the record then says of a
+    // received payment.
     for (provider, word) in takers {
         super::held_receipts::record_take_on(conn, txid, provider, word).await?;
     }
-    record_last_take_on(conn, txid, takers).await?;
+    let received = super::held_receipts::was_taken(conn, txid).await?;
+    lift_rows_on(conn, txid, rows, received, now).await?;
+    let short = !received && super::held_receipts::only_held_receipts(conn, txid).await?;
+    if short && !super::held_receipts::a_node_holds(conn, txid).await? {
+        // The send-waiting pass goes on asking, whatever the request read.
+        sqlx::query(
+            "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = ? \
+             WHERE txid = ? AND status NOT IN ('completed', 'unsent', 'sending')",
+        )
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        raise_or_hold_on(conn, txid, takers, rows, now).await?;
+    }
+    record_last_take_on(conn, txid, takers, rows == TakeRows::Pushed).await?;
     if !failed.is_empty() || rows == TakeRows::LiftFailed {
         super::contested_change::record_standing_on(conn, txid, now).await?;
     }
-    Ok(TakeApplied::Applied)
+    Ok(if short {
+        TakeApplied::Short
+    } else {
+        TakeApplied::Applied
+    })
 }
 
 /// What a take meets, read and not written.
@@ -709,11 +778,14 @@ async fn note_not_applied(
 }
 
 /// The rows of `txid` a take lifts (`rows`; a take with evidence on record
-/// was refused before); unfail's lift marks the inputs in the same write.
+/// was refused before); unfail's lift marks the inputs in the same write. A
+/// received row is lifted only where `received` says the record takes it;
+/// else a held one stays as it is, and one unfail recovers is held again.
 async fn lift_rows_on(
     conn: &mut SqliteConnection,
     txid: &str,
     rows: TakeRows,
+    received: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     // Unfail's lift of a `failed` row marks its inputs from bytes that hash
@@ -728,20 +800,31 @@ async fn lift_rows_on(
         rows
     };
     let rows_sql = match rows {
-        TakeRows::Held | TakeRows::HeldAndOpen => {
+        TakeRows::Held | TakeRows::Pushed | TakeRows::HeldAndOpen => {
             "UPDATE transactions SET status = 'unproven', updated_at = ? \
-             WHERE txid = ? AND status NOT IN ('failed', 'completed')"
+             WHERE txid = ? AND status NOT IN ('failed', 'completed') AND (is_outgoing = 1 OR ?)"
         }
         TakeRows::LiftFailed => {
             "UPDATE transactions SET status = 'unproven', updated_at = ? \
-             WHERE txid = ? AND status <> 'completed'"
+             WHERE txid = ? AND status <> 'completed' AND (is_outgoing = 1 OR ?)"
         }
     };
     sqlx::query(rows_sql)
         .bind(now)
         .bind(txid)
+        .bind(received)
         .execute(&mut *conn)
         .await?;
+    if rows == TakeRows::LiftFailed && !received {
+        sqlx::query(
+            "UPDATE transactions SET status = 'sending', updated_at = ? \
+             WHERE txid = ? AND status = 'failed' AND is_outgoing = 0",
+        )
+        .bind(now)
+        .bind(txid)
+        .execute(&mut *conn)
+        .await?;
+    }
     if rows == TakeRows::LiftFailed {
         // The one recovery of a failed transaction's inputs, in this write.
         super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;

@@ -18,8 +18,9 @@
 //! note: `abort_post_record_tests.rs` holds it).
 //!
 //! THE KEPT ANSWERS, `tests/fixtures/data/one_user_*.json`, are that
-//! version's. Where this one must differ, its own answer is kept beside them
-//! (`*_named.json`), and the cell is of a row [`NAMED`] gives the reason of:
+//! version's; those of an ancestor whose coin is lost are `a6f1547b`'s. Where
+//! this one must differ, its own answer is kept beside them (`*_named.json`), and
+//! the cell is of a row [`NAMED`] gives the reason of:
 //!
 //! - an abort ends the request whatever word it read, and the monitor's pass
 //!   that ages out old actions leaves one that waits to be sent (#975);
@@ -33,14 +34,22 @@
 //!   that abort after a plain send.
 //! - an action signed later is posted with the bytes of the transactions its
 //!   caller knows, and `signAction` answers what its own `returnTXIDOnly`
-//!   asks (#1025).
+//!   asks (#1025);
+//! - a received payment presented again with its checked proof is proven by
+//!   that call (without its proof stored, where the proof gate defers it: that
+//!   its root was checked is on record), and without its proof the status
+//!   sources are asked about it while no node's word of it is on record;
+//! - a received payment is taken on the word of a node, and on a broadcaster's
+//!   receipt of its bytes it is held, and answered so;
+//! - a received payment whose proof is taken back is counted or held on what
+//!   else is known of it.
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
 //!
 //! `UPDATE_ONE_USER=<folder>` writes the answers of the version under test
 //! there, and those that differ from the kept ones: a change meant to move one
-//! is read there first. The three whole sweeps (21,562 cells) are ignored tests
+//! is read there first. The three whole sweeps (22,962 cells) are ignored tests
 //! with a sample beside each, its size set by [`EVERY_DOOR`], [`EVERY_STATE`]
 //! and [`EVERY_PAST`]; `ONE_USER_PART=<i>/<n>` runs a part of a sweep.
 //!
@@ -75,8 +84,8 @@ use bsv_rs::wallet::{
 use bsv_wallet_toolbox_rs::services::mock::{error_post_beef_result, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{
     BlockHeader, BroadcastStatus, FiatCurrency, GetBeefResult, GetMerklePathResult, GetRawTxResult,
-    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult, UtxoVerdict,
-    WalletServices,
+    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult, TakenBy,
+    UtxoVerdict, WalletServices,
 };
 use bsv_wallet_toolbox_rs::storage::broadcast::BroadcastOutcome;
 use bsv_wallet_toolbox_rs::storage::sqlx::StorageSqlxOptions;
@@ -199,7 +208,7 @@ impl WalletServices for Net {
         let post = (txids.to_vec(), beef.to_vec());
         self.posts.lock().unwrap().push(post);
         match self.asked("post").post {
-            Post::Taken => self.inner.post_beef(beef, txids).await,
+            Post::Taken => Ok(on_its_bytes(self.inner.post_beef(beef, txids).await?)),
             Post::Down => Ok(vec![error_post_beef_result("down", "503 unavailable")]),
             Post::Refused => Ok(txids.iter().map(|txid| refusal(txid)).collect()),
         }
@@ -308,6 +317,15 @@ impl WalletServices for Net {
 /// A block of one transaction, `txid`.
 fn mined(txid: &str) -> MerklePath {
     MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(txid).unwrap(), MINED_AT)
+}
+
+/// `words` as a broadcaster gives them once it has the bytes: the word the
+/// kept answers were taken on.
+fn on_its_bytes(mut words: Vec<PostBeefResult>) -> Vec<PostBeefResult> {
+    for entry in words.iter_mut().flat_map(|word| &mut word.txid_results) {
+        entry.taken_by = TakenBy::Broadcaster;
+    }
+    words
 }
 
 /// A broadcaster's refusal of `txid`.
@@ -1047,7 +1065,7 @@ async fn host_word(store: &StorageSqlx, txid: &str, door: Door) -> Result<()> {
     let success = BroadcastOutcome::Success;
     match door {
         Door::Taken => {
-            let words = [common::accepted(txid)];
+            let words = on_its_bytes(vec![common::accepted(txid)]);
             after_post(store, txid, &success, &words).await
         }
         Door::Refused => {
@@ -1307,12 +1325,23 @@ const NAMED: &[(&str, &str)] = &[
         "the store holds no transaction of the txid",
     ),
     (": a refusal", "the store holds no transaction of the txid"),
+    (
+        ": received proven",
+        "a received payment presented again with its checked proof is proven by that call",
+    ),
+    (": received", NODE_WORD),
+    (": its proof's block gone", PROOF_GONE),
+    (": its proof refuted at the review", PROOF_GONE),
+    (" proof found", NODE_WORD),
     ("Sign, knownTxids", WHOLE),
     ("SignAgain, knownTxids", WHOLE),
     ("Sign, returnTXIDOnly", OWN_OPTION),
     ("SignAgain, returnTXIDOnly", OWN_OPTION),
 ];
 
+const NODE_WORD: &str = "a received payment is taken on the word of a node";
+const PROOF_GONE: &str =
+    "a received payment whose proof is taken back reads what else is known of it";
 const WHOLE: &str = "a deferred action is posted whole, whatever its caller knows";
 const OWN_OPTION: &str = "signAction reads its own returnTXIDOnly";
 

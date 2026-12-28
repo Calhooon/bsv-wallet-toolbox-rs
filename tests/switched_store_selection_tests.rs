@@ -133,7 +133,7 @@ async fn a_coin_the_other_store_spent_is_offered_to_no_action() {
     // The received coin spent by action one, its change spent by action
     // two: both posted and taken on A.
     let one = create(&wallet, pay(1_000, false, &[RULE])).await.unwrap();
-    let two = create(&wallet, pay(1_000, false, &[])).await.unwrap();
+    let two = create(&wallet, pay(1_000, false, &[RULE])).await.unwrap();
     let spent = two[0].clone();
     let rows_a = change_rows(&a).await;
     println!("action one spends {one:?}, action two spends {two:?}; A: {rows_a:#?}");
@@ -176,8 +176,8 @@ async fn a_coin_the_other_store_spent_is_offered_to_no_action() {
 
     // An action that needs the spent coin's value: refused, accepting
     // delayed broadcast or not.
-    let not_delayed = create(&wallet, pay(8_000, false, &[])).await;
-    let delayed = create(&wallet, pay(8_000, true, &[])).await;
+    let not_delayed = create(&wallet, pay(8_000, false, &[RULE])).await;
+    let delayed = create(&wallet, pay(8_000, true, &[RULE])).await;
     println!("WITNESS on B, not delayed: {not_delayed:?}; delayed: {delayed:?}");
     let refusal = "Insufficient funds: need 8020, have 7454".to_string();
     assert_eq!(not_delayed, Err(refusal.clone()));
@@ -186,7 +186,7 @@ async fn a_coin_the_other_store_spent_is_offered_to_no_action() {
 
     // A spendable coin is still taken by an action accepting delayed
     // broadcast, and only that coin.
-    let taken = create(&wallet, pay(5_000, true, &[])).await.unwrap();
+    let taken = create(&wallet, pay(5_000, true, &[RULE])).await.unwrap();
     println!("a delayed action of 5000 on B spends {taken:?}");
     assert_eq!(taken.len(), 1);
     assert!(free[0].starts_with(&format!("{} ", taken[0])), "{free:?}");

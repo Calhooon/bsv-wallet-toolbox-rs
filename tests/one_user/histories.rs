@@ -156,6 +156,14 @@ enum Step {
     Receive(Claim),
     /// The reorg pass finds the proof's block gone.
     Demote,
+    /// The coin its ancestor spends lost to another transaction, whose proof
+    /// the store checked; then a coin of its own, that an action has taken
+    /// since, given back by that action's end.
+    CoinBack,
+    /// The same coin lost, then: given up, refused, reviewed.
+    LostAbort,
+    LostWord(Door),
+    LostReview,
     /// The transaction it is built on given up, refused, retired as one
     /// nobody holds.
     AbortParent,
@@ -168,7 +176,7 @@ enum Step {
 }
 
 /// The acts that meet a state, with what is on record of the transaction.
-const ACTS: [(&str, Step, &[Record]); 20] = {
+const ACTS: [(&str, Step, &[Record]); 25] = {
     use Record::{Checked, Nothing, Proof, Taken};
     const PLAIN: &[Record] = &[Nothing, Taken];
     const PROVEN: &[Record] = &[Proof, Checked];
@@ -206,6 +214,31 @@ const ACTS: [(&str, Step, &[Record]); 20] = {
         ("no proof found", Step::Proofs { found: false }, PLAIN),
         ("a proof found", Step::Proofs { found: true }, PLAIN),
         ("reviewed", Step::Review, PLAIN),
+        (
+            "its ancestor's coin lost, its own coin given back",
+            Step::CoinBack,
+            PLAIN,
+        ),
+        (
+            "its ancestor's coin lost, then its abort",
+            Step::LostAbort,
+            PLAIN,
+        ),
+        (
+            "its ancestor's coin lost, then the refusal of it",
+            Step::LostWord(Door::Refused),
+            PLAIN,
+        ),
+        (
+            "its ancestor's coin lost, then a take of it",
+            Step::LostWord(Door::Taken),
+            PLAIN,
+        ),
+        (
+            "its ancestor's coin lost, then the review",
+            Step::LostReview,
+            PLAIN,
+        ),
     ]
 };
 
@@ -288,6 +321,10 @@ pub(super) fn states() -> Vec<History> {
                     | Step::AbortParentAgain
                     | Step::RefuseParent
                     | Step::RetireParent
+                    | Step::CoinBack
+                    | Step::LostAbort
+                    | Step::LostWord(_)
+                    | Step::LostReview
             );
             if strangers && parents {
                 continue;
@@ -562,6 +599,46 @@ impl Scene {
         }
     }
 
+    /// Another transaction spends the first coin of the parent, and this
+    /// store checked its proof.
+    async fn ancestor_loses_its_coin(&self, seeded: &Seeded) {
+        let parent = subject(&self.store, &seeded.parent).await;
+        let parent = Transaction::from_binary(&parent.raw_tx).unwrap();
+        let coin = &parent.inputs()[0];
+        let (source, vout) = (coin.source_txid.unwrap(), coin.source_output_index);
+        let mut input = TransactionInput::new(source, vout);
+        input.unlocking_script = Some(UnlockingScript::from_hex("51").unwrap());
+        let output = TransactionOutput {
+            satoshis: Some(900),
+            locking_script: common::other_lock(),
+            change: false,
+        };
+        let winner = Transaction::with_params(1, vec![input], vec![output], 0);
+        let id = winner.id();
+        sqlx::query(
+            "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, \
+             merkle_path, raw_tx) VALUES (?1, ?2, 0, ?3, ?1, ?4, ?5)",
+        )
+        .bind(&id)
+        .bind(MINED_AT)
+        .bind("cd".repeat(32))
+        .bind(mined(&id).to_binary().unwrap())
+        .bind(winner.to_binary())
+        .execute(self.store.writer())
+        .await
+        .unwrap();
+        self.run(&format!(
+            "INSERT INTO proof_root_checks (txid, height, merkle_root) \
+             VALUES ('{id}', {MINED_AT}, '{id}')"
+        ))
+        .await;
+        self.run(&format!(
+            "INSERT INTO tx_inputs (source_txid, source_vout, txid, vin) \
+             VALUES ('{source}', {vout}, '{id}', 0)"
+        ))
+        .await;
+    }
+
     /// The payment `of` presented to the wallet, output 0 into a basket.
     async fn receive(&self, of: &Subject, claim: Claim) -> bsv_rs::Result<String> {
         let mut beef = Beef::from_binary(&of.input_beef).unwrap();
@@ -690,13 +767,38 @@ impl Scene {
             ))
             .await;
         }
+        if matches!(
+            step,
+            Step::CoinBack | Step::LostAbort | Step::LostWord(_) | Step::LostReview
+        ) {
+            self.ancestor_loses_its_coin(seeded).await;
+        }
+        if matches!(step, Step::CoinBack) {
+            // Every coin it took, taken since by an action never signed.
+            self.run(
+                "INSERT INTO transactions (transaction_id, user_id, status, reference, \
+                 is_outgoing, satoshis, version, lock_time, description) \
+                 VALUES (900, 1, 'unsigned', 'taken-since', 1, -1000, 1, 0, 'taken since')",
+            )
+            .await;
+            self.run(&format!(
+                "UPDATE outputs SET spendable = 0, spent_by = 900 WHERE spent_by IN \
+                 (SELECT transaction_id FROM transactions WHERE txid = '{txid}')"
+            ))
+            .await;
+        }
         let before = self.rows().await;
         self.posts.lock().unwrap().clear();
         self.calls.lock().unwrap().clear();
         self.set(Post::Taken, false, false, true).await;
         let said = match step {
             Step::List => self.listed(names).await,
-            Step::Abort => self.give_up(txid, i64::MAX).await,
+            Step::Abort | Step::LostAbort => self.give_up(txid, i64::MAX).await,
+            Step::CoinBack => {
+                let reference = "taken-since".to_string();
+                let args = AbortActionArgs { reference };
+                format!("{:?}", self.wallet.abort_action(args, Some(ORIGIN)).await)
+            }
             Step::AbortFirst => self.give_up(txid, 1).await,
             Step::OtherBytes(tables, of) => {
                 let txid = match of {
@@ -790,7 +892,7 @@ impl Scene {
                 later(self, 25).await;
                 format!("{:?}", store.un_fail().await)
             }
-            Step::Review => {
+            Step::Review | Step::LostReview => {
                 later(self, 25).await;
                 let reviewed = MonitorStorage::review_status(store).await;
                 let aged = store.abort_abandoned(Duration::from_secs(300)).await;
@@ -821,7 +923,7 @@ impl Scene {
             }
             Step::Demote => format!("{:?}", store.demote_stale_proof(txid).await),
             Step::Announce => format!("{:?}", store.announce_lost_proof(txid).await),
-            Step::Word(door) => {
+            Step::Word(door) | Step::LostWord(door) => {
                 format!("{:?}", host_word(store, txid, door).await)
             }
         };
