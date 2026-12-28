@@ -23,6 +23,7 @@ use bsv_rs::transaction::{Beef, BeefStream, ChainTracker, MerklePath};
 
 use super::decode::decode_identity_output;
 use super::OverlayCertificate;
+use crate::proof_leaf::path_can_prove;
 use crate::spend_verifier::work_budget;
 use crate::Result;
 
@@ -171,6 +172,7 @@ fn intake(outputs: &[OutputListItem]) -> Result<()> {
 /// the BEEF read, its transaction the Atomic subject or else its last
 /// (`loadEvidenceTransaction`, :110-128), the output index inside it, the
 /// unconfirmed graph inside the limits (`assertUnconfirmedGraph`, :155-177),
+/// no unproven spend of a coin made before Genesis (this crate's own rule),
 /// every BUMP root held by the tracker and a transaction at its block's
 /// offset 0 `COINBASE_DEPTH` deep (`MerklePath.verify`), then bsv-rs's
 /// stream verifier under the network's word: the structure, the proofs
@@ -185,6 +187,9 @@ async fn verify(
 ) -> std::result::Result<Verified, Refused> {
     let bytes = output.beef.as_slice();
     let parsed = parse(bytes, output.output_index, output.txid.as_deref())?;
+    if spends_a_pre_genesis_coin(bytes, chain.genesis_height)? {
+        return Err(Dropped("it rests on a coin made before Genesis"));
+    }
     let observed_height = coinbase_depth(&parsed.coinbases, tracker).await?;
     let (headers, anchors) = held_roots(bytes, tracker).await?;
     let referenced = referenced_outpoints(bytes).map_err(|_| Dropped("its BEEF refused"))?;
@@ -196,21 +201,7 @@ async fn verify(
         .with_work_budget(budget.per_input)
         .with_transaction_work_budget(budget.per_transaction);
     verifier.set_memory_limit(Some(SCRIPT_MEMORY_BYTES));
-    // A spend of a coin proven before Genesis ends the reading there, whatever
-    // the script answers: only a budget met ahead of it is heard first.
-    let held_back = pre_genesis_spend(bytes, chain.genesis_height)?;
-    let verdict = verifier.run();
-    if let Some(at) = held_back {
-        let declined_ahead = matches!(
-            &verdict,
-            Ok(Verdict::SpendRefused { offset, .. } | Verdict::NotJudged { offset, .. })
-                if *offset < at
-        );
-        if !declined_ahead {
-            return Err(Dropped("its BEEF refused"));
-        }
-    }
-    match verdict {
+    match verifier.run() {
         Ok(Verdict::Valid { roots, .. }) if !roots.is_empty() => Ok(Verified {
             outpoint: format!("{}.{}", parsed.txid, output.output_index),
             locking_script: parsed.locking_script,
@@ -410,43 +401,53 @@ fn bump_roots(bytes: &[u8]) -> std::result::Result<Vec<(u64, Hash32)>, Refused> 
     Ok(roots)
 }
 
-/// The offset of the first input of an unproven transaction whose coin its
-/// parent's BUMP places below `genesis_height`. Since 0.12 bsv-rs judges such
-/// a spend (#1076); this door takes no output that rests on one. A
-/// transaction of exactly 64 bytes is read as unproven (BRC-237), as the
-/// verifier reads it.
-fn pre_genesis_spend(
+/// Whether an unproven transaction of the BEEF, wherever it stands on the
+/// wire, spends a coin made below `genesis_height`. bsv-rs judges such a spend
+/// since 0.12 (#1076); this door takes no output beside one, and asks before
+/// the verifier runs, so no other answer depends on which spend it reads first.
+///
+/// The heights are the verifier's (bsv-rs 0.12.0 `beef_stream`): a txid's is
+/// that of the earliest BUMP with it at level 0, whatever its own entry names
+/// (`BeefIndex::proven_source_height`), and a transaction of 64 bytes has none
+/// and is unproven (BRC-237). The BUMPs lead the wire.
+fn spends_a_pre_genesis_coin(
     bytes: &[u8],
     genesis_height: u32,
-) -> std::result::Result<Option<u64>, Refused> {
-    let mut bumps = Vec::new();
+) -> std::result::Result<bool, Refused> {
+    let mut placed = HashSet::new();
     let mut early = HashSet::new();
+    let mut spent = Vec::new();
     for element in BeefStream::new(bytes) {
         match element.map_err(|_| Dropped("its BEEF refused"))? {
-            Element::Bump(bump) => bumps.push(bump.block_height),
-            Element::Tx {
-                txid,
-                bump_index: Some(index),
-                ..
-            } => {
-                let height = usize::try_from(index).ok().and_then(|i| bumps.get(i));
-                if height.is_some_and(|height| *height < u64::from(genesis_height)) {
-                    early.insert(txid);
+            Element::Bump(bump) => {
+                let below = bump.block_height < u64::from(genesis_height);
+                for txid in bump.proven() {
+                    if placed.insert(*txid) && below {
+                        early.insert(*txid);
+                    }
                 }
             }
             Element::Tx {
-                bump_index: None,
+                txid,
+                bump_index,
                 body,
                 ..
             } => {
-                if let Some(input) = body.inputs.iter().find(|i| early.contains(&i.prev)) {
-                    return Ok(Some(input.at));
+                if !path_can_prove(&body.raw) {
+                    early.remove(&txid);
+                }
+                if early.is_empty() {
+                    return Ok(false);
+                }
+                if bump_index.is_none() {
+                    let coins = body.inputs.iter().map(|input| input.prev);
+                    spent.extend(coins.filter(|coin| early.contains(coin)));
                 }
             }
             Element::TxidOnly { .. } => {}
         }
     }
-    Ok(None)
+    Ok(spent.iter().any(|coin| early.contains(coin)))
 }
 
 /// The coordinator's second pass on the same bytes (`recheck`,
