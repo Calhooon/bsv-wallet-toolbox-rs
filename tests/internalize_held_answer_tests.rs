@@ -392,7 +392,10 @@ async fn internalize_held_through_a_storage_client_is_the_same_answer() {
         r.review_action_results, r.message
     );
     assert_held(&r, &txid, Review::DoubleSpend);
-    assert_eq!(r.message, SENTENCE);
+    // The remote store says no word: the sentence names none.
+    let held = "The payment is valid and held. It is still being sent and will be counted once \
+                a node holds it; the payer has nothing more to do.";
+    assert_eq!(r.message, format!("{SENTENCE} {held}"));
 }
 
 fn spend_under_the_label() -> CreateActionArgs {

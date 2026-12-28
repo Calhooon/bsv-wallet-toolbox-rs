@@ -2997,7 +2997,17 @@ where
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            if let Some(refusal) = super::internalize_answer::held_refusal(&result, &words) {
+            let held = if super::internalize_answer::is_held(&result) {
+                // A store that has no such read (a remote one) leaves the
+                // word out of the sentence.
+                let standing = self.storage.received_standing(&auth, &result.txid).await;
+                let word = standing.ok().flatten().map(|standing| standing.word);
+                let least = self.options.received_take;
+                Some(super::internalize_answer::held_sentence(word, least))
+            } else {
+                None
+            };
+            if let Some(refusal) = super::internalize_answer::held_refusal(&result, held, &words) {
                 return Err(Error::ReviewActions(Box::new(refusal)).into());
             }
         }
