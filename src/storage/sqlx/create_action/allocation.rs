@@ -28,12 +28,16 @@ pub(in crate::storage::sqlx) const MANAGED_CHANGE_CLAUSE: &str = "AND o.type = '
      AND COALESCE(o.derivation_suffix, '') <> ''";
 
 /// Which received coins (`purpose` `receive`) of a transaction not
-/// `completed` the action may spend
+/// `completed`, and which change that stands on one, the action may spend
 /// (R1 (d)). Its one `?` binds whether the action names the
 /// received rule; the public allocator, whose signature names no rule, binds
 /// it off (#304).
 ///
-/// Without the rule: no such coin. With it: the coin once a node holds its transaction or
+/// Without the rule: no such coin, and no change of the wallet's own that
+/// stands on one, itself or through what it is built on, back to the first
+/// `completed` transaction (`tx_inputs`: what each one spends).
+///
+/// With it: the change, and the coin once a node holds its transaction or
 /// its proof is checked ([`node_or_proof_condition`]). A payment merged into
 /// the wallet's own action is that action's to answer for, and is taken as
 /// the action is.
@@ -41,10 +45,25 @@ pub(in crate::storage::sqlx) fn received_coin_clause() -> String {
     format!(
         "AND (t.status = 'completed' OR CASE WHEN ? \
          THEN COALESCE(o.purpose, '') <> 'receive' OR t.is_outgoing = 1 OR {} \
-         ELSE COALESCE(o.purpose, '') <> 'receive' END)",
+         ELSE COALESCE(o.purpose, '') <> 'receive' \
+         AND lower(t.txid) NOT IN ({STANDS_ON_A_RECEIVED_COIN}) END)",
         node_or_proof_condition("t.txid")
     )
 }
+
+/// The txids of what is built on a received coin whose transaction is not
+/// `completed`, to any depth and no further than a `completed` one.
+const STANDS_ON_A_RECEIVED_COIN: &str = "\
+    WITH RECURSIVE stands(txid) AS ( \
+        SELECT i.txid FROM transactions r \
+        JOIN outputs c ON c.transaction_id = r.transaction_id AND c.purpose = 'receive' \
+        JOIN tx_inputs i ON i.source_txid = lower(r.txid) AND i.source_vout = c.vout \
+        WHERE r.status IN ('unproven', 'sending') \
+        UNION \
+        SELECT i.txid FROM stands s JOIN tx_inputs i ON i.source_txid = s.txid \
+        WHERE NOT EXISTS (SELECT 1 FROM transactions d \
+                          WHERE d.txid = s.txid AND d.status = 'completed') \
+    ) SELECT txid FROM stands";
 
 /// An allocated change input.
 #[derive(Debug, Clone)]

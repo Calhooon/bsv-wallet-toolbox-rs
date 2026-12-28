@@ -701,9 +701,12 @@ async fn the_wallets_own_change_that_came_by_sync_is_change_there() {
         origin(&target, &parent, vout).await,
         origin(&source, &parent, vout).await
     );
-    let signed = spend(&target, action(1_000, &[], false)).await;
+    // It stands on a payment not yet proven, so it waits as that coin did.
+    let plain = spend(&target, action(1_000, &[], false)).await;
+    assert_eq!(plain, Err(HELD.to_string()));
+    let signed = spend(&target, action(1_000, &[RULE], false)).await;
     println!(
-        "synced own change, no label: {:?}",
+        "synced own change, the label: {:?}",
         signed.as_ref().map(|_| "signed")
     );
     assert_eq!(

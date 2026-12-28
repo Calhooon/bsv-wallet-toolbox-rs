@@ -13,7 +13,7 @@ use bsv_wallet_toolbox_rs::{
     BroadcastOutcome, MonitorStorage, ReceivedState, ReceivedTake, ReceivedWord,
     WalletStorageWriter,
 };
-use common::{held, paying_out, taken, Post, World, ORIGIN, RULE};
+use common::{held, paying_out, taken, Post, World, ORIGIN, RULE, WORTH};
 use ReceivedWord::{Broadcaster, CheckedProof, NoBroadcaster, Node};
 
 const BYTES: Post = Post::Takes(TakenBy::Broadcaster);
@@ -220,6 +220,51 @@ async fn an_ended_payment_is_not_given_back() {
     for labels in [&[][..], &[RULE]] {
         let said = w.act(By::Name, labels, false).await.unwrap_err();
         assert!(said.ends_with(".0 is spent or reserved"), "{said}");
+    }
+}
+
+/// The change of an action that spent the coin before its proof waits for
+/// that proof as the coin did, and what is built on that change with it; an
+/// action under the label takes it.
+#[tokio::test]
+async fn change_that_stands_on_an_unproven_receipt_waits_for_its_proof() {
+    for deep in [false, true] {
+        let w = World::new(&[NODE], &["unknown"]).await;
+        assert_eq!(w.presented().await, "accepted");
+        assert_eq!(w.act(By::Pick, &[RULE], true).await, w.its_coin());
+        if deep {
+            let next = w.act(By::Pick, &[RULE], true).await.unwrap();
+            assert_ne!(Ok(next), w.its_coin(), "the change");
+        }
+        // Counted, and not offered.
+        let kept = w.wallet.balance().await.unwrap().total;
+        assert!(kept > 1_500 && kept < WORTH, "{kept}");
+        let plain = w.act(By::Pick, &[], false).await.unwrap_err();
+        assert!(plain.starts_with("Insufficient funds"), "{plain}");
+        let ids: Vec<i64> =
+            sqlx::query_scalar("SELECT output_id FROM outputs WHERE spendable = 1 AND change = 1")
+                .fetch_all(w.store().pool())
+                .await
+                .unwrap();
+        assert!(!ids.is_empty());
+        let args = paying_out(OUT, &[]);
+        let named = w
+            .wallet
+            .create_action_offering(args, Some(ORIGIN), &ids, &ids);
+        let named = named.await.unwrap_err().to_string();
+        assert!(
+            named.contains(
+                "stands on a received coin not yet proven, its own transaction unproven, \
+                 not completed; the action does not name underReceivedRule"
+            ),
+            "{named}"
+        );
+
+        // The payment's proof opens it, the wallet's own actions unproven.
+        assert_eq!(w.presented_mined().await, "accepted");
+        assert_eq!(w.standing().await.word, CheckedProof);
+        let spends = w.act(By::Pick, &[], false).await.unwrap();
+        assert!(!spends.contains(&w.paid.txid), "{spends:?}");
     }
 }
 
