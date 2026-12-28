@@ -781,10 +781,10 @@ mod tests {
     }
 
     /// #488 surface 9 (bsv-rs #434, #453): `ScriptFlags::check` refuses a
-    /// word without `SIGHASH_FORKID`, `GENESIS` or `UTXO_AFTER_GENESIS`, and its
-    /// reason texts moved; every word this module hands `Spend::set_flags`
-    /// carries all three on each network at each era boundary, so no door
-    /// reaches that refusal and no toolbox text quotes it.
+    /// word without `SIGHASH_FORKID` or `GENESIS`, and until bsv-rs 0.12 one
+    /// without `UTXO_AFTER_GENESIS`; every word this module hands
+    /// `Spend::set_flags` carries all three on each network at each era
+    /// boundary, so no door reaches that refusal and no toolbox text quotes it.
     #[test]
     fn every_judged_word_passes_the_flags_check() {
         for network in ["main", "test", "regtest"] {
