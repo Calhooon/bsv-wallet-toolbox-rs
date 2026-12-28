@@ -2,33 +2,36 @@ use super::{
     beef_bfs_walk, prune_beef_to_roots, AuthId, Beef, HashSet, ListOutputsArgs, ListOutputsResult,
     Paged, Result, Row, StorageSqlx,
 };
-use crate::storage::sqlx::amounts::{of_row, NotAmounts};
+use crate::storage::sqlx::amounts::{of_row, NotAmounts, IS_AMOUNT};
 use crate::storage::sqlx::contested_change::{leaving_out, ANY_RECORD};
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
-
-macro_rules! read {
-    () => {
-        "t.status IN ('completed', 'unproven', 'nosend', \
-                      IIF(t.is_outgoing = 0, NULL, 'sending'))"
-    };
-}
+use crate::storage::sqlx::stored_rows::read_row;
+use crate::storage::sqlx::sync::entity_names;
 
 /// The outputs `o` a listing reads, by the word of their transaction `t`: one
 /// that is `sending` is read where the wallet sends it. The word is asked once
-/// a row, since the total passes over every coin.
-const READ: &str = read!();
-
-/// Those of them it counts and lists: a row whose stored amount is negative
-/// holds none, and is no money.
-pub(super) const COUNTED: &str = concat!(read!(), " AND o.satoshis >= 0");
+/// a row, since the total passes over every coin. Those of them that hold an
+/// amount ([`IS_AMOUNT`]) are listed and counted.
+pub(super) const READ: &str = "t.status IN ('completed', 'unproven', 'nosend', \
+                                            IIF(t.is_outgoing = 0, NULL, 'sending'))";
 
 /// How many are read, and how many of them hold no amount and are not counted:
 /// both in the one pass a listing's total takes.
-const TOTALS: &str = "COUNT(*) AS all_read, \
-     COUNT(*) FILTER (WHERE o.satoshis < 0) AS no_amount";
+fn totals() -> String {
+    format!(
+        "COUNT(*) AS all_read, \
+         COUNT(*) FILTER (WHERE NOT ({IS_AMOUNT})) AS no_amount"
+    )
+}
+
+/// The tags a listing asks of its outputs: `needed` of the tags `ids`.
+struct Tagged {
+    ids: Vec<i64>,
+    needed: i64,
+}
 
 impl StorageSqlx {
     pub(super) async fn list_outputs_impl(
@@ -171,10 +174,11 @@ impl StorageSqlx {
             }
             let mut count_sql = format!(
                 r#"
-                SELECT {TOTALS} FROM outputs o
+                SELECT {} FROM outputs o
                 JOIN transactions t ON o.transaction_id = t.transaction_id
                 WHERE o.user_id = ? AND o.spendable = 1 AND {READ}
-                "#
+                "#,
+                totals()
             );
             if basket_id.is_some() {
                 count_sql.push_str(" AND o.basket_id = ?");
@@ -188,6 +192,13 @@ impl StorageSqlx {
                 row.get::<i64, _>("no_amount"),
             ))
         };
+        let tagged = Tagged {
+            needed: match tag_query_mode {
+                QueryMode::All => i64::try_from(tag_ids.len()).unwrap_or(i64::MAX),
+                QueryMode::Any => 1,
+            },
+            ids: tag_ids.clone(),
+        };
         let (withheld, (all_read, mut no_amount)) = tokio::try_join!(withheld, count)?;
 
         let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
@@ -197,7 +208,7 @@ impl StorageSqlx {
                     "SELECT o.output_id, o.transaction_id, o.txid, o.vout, o.satoshis, \
                             o.spendable, o.locking_script, o.custom_instructions \
                      FROM outputs o JOIN transactions t ON o.transaction_id = t.transaction_id \
-                     WHERE o.user_id = ? AND o.spendable = 1 AND {COUNTED} {leaving_out} {basket} \
+                     WHERE o.user_id = ? AND o.spendable = 1 AND {READ} AND {IS_AMOUNT} {leaving_out} {basket} \
                      ORDER BY o.output_id {order_by} LIMIT ? OFFSET ?"
                 );
                 let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
@@ -218,15 +229,11 @@ impl StorageSqlx {
         } else {
             // Tag filtering with CTE
             let leaving_out = leaving_out(&withheld.ids);
-            let listed = format!("{COUNTED} {leaving_out}");
+            let listed = format!("{READ} AND {IS_AMOUNT} {leaving_out}");
             let read = format!("{READ} {leaving_out}");
             let tag_id_list = vec!["?"; tag_ids.len()].join(",");
 
-            let required_count = if tag_query_mode == QueryMode::All {
-                tag_ids.len()
-            } else {
-                1
-            };
+            let required_count = tagged.needed;
 
             let basket_filter = if basket_id.is_some() {
                 " AND o.basket_id = ?"
@@ -255,7 +262,7 @@ impl StorageSqlx {
 
             let query = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), tag_ids.clone());
             let query = bind_all(query.bind(user_id), basket_id)
-                .bind(required_count as i32)
+                .bind(required_count)
                 .bind(i64::from(limit))
                 .bind(i64::from(actual_offset));
 
@@ -274,14 +281,17 @@ impl StorageSqlx {
                     JOIN transactions t ON o.transaction_id = t.transaction_id
                     WHERE o.user_id = ? AND o.spendable = 1 AND {}{}
                 )
-                SELECT {TOTALS} FROM outputs_with_tags o WHERE tag_count >= ?
+                SELECT {} FROM outputs_with_tags o WHERE tag_count >= ?
                 "#,
-                tag_id_list, read, basket_filter
+                tag_id_list,
+                read,
+                basket_filter,
+                totals()
             );
 
             let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), tag_ids);
             let count_row = bind_all(count_query.bind(user_id), basket_id)
-                .bind(required_count as i32)
+                .bind(required_count)
                 .fetch_one(&self.reader)
                 .await?;
             no_amount = count_row.get("no_amount");
@@ -289,8 +299,10 @@ impl StorageSqlx {
 
             (rows, total as u32)
         };
-        if no_amount > 0 {
-            self.name_no_amounts(user_id, basket_id).await?;
+        // Said with the first page: one listing read page by page says it once.
+        if no_amount > 0 && actual_offset == 0 {
+            self.name_no_amounts(user_id, basket_id, &tagged, &withheld.ids)
+                .await?;
         }
 
         // Convert rows to WalletOutput
@@ -302,9 +314,11 @@ impl StorageSqlx {
             let output_id: i64 = row.get("output_id");
             let transaction_id: i64 = row.get("transaction_id");
             let txid_str: Option<String> = row.get("txid");
-            let vout: i32 = row.get("vout");
-            let satoshis: i64 = row.get("satoshis");
-            let spendable: i32 = row.get("spendable");
+            let (vout, satoshis, spendable): (i32, i64, bool) =
+                read_row(row, entity_names::OUTPUT, "output_id", |row| {
+                    let vout = row.try_get("vout")?;
+                    Ok((vout, row.try_get("satoshis")?, row.try_get("spendable")?))
+                })?;
             let locking_script: Option<Vec<u8>> = if include_locking_scripts {
                 let script = self
                     .whole_script(&mut scripts, output_id, row.get("locking_script"))
@@ -370,7 +384,7 @@ impl StorageSqlx {
             outputs.push(WalletOutput {
                 satoshis: of_row(format_args!("output {output_id}"), satoshis)?,
                 locking_script,
-                spendable: spendable != 0,
+                spendable,
                 custom_instructions,
                 tags,
                 outpoint: Outpoint {
@@ -443,17 +457,38 @@ impl StorageSqlx {
         })
     }
 
-    /// Says which spendable outputs of the user's hold no amount, of `basket_id`
-    /// where one is listed. Read only where a listing's count met one.
-    async fn name_no_amounts(&self, user_id: i64, basket_id: Option<i64>) -> Result<()> {
+    /// Says which of the outputs a listing reads hold no amount: of `basket_id`
+    /// where one is listed, of the tags it asks and none `withheld`. Read only
+    /// where the listing's count met one.
+    async fn name_no_amounts(
+        &self,
+        user_id: i64,
+        basket_id: Option<i64>,
+        tagged: &Tagged,
+        withheld: &[i64],
+    ) -> Result<()> {
         let basket = basket_id.map_or("", |_| "AND o.basket_id = ?");
+        let leaving_out = leaving_out(withheld);
+        let tags = match tagged.ids.len() {
+            0 => String::new(),
+            tags => format!(
+                "AND (SELECT COUNT(*) FROM output_tags_map m WHERE m.output_id = o.output_id \
+                      AND m.is_deleted = 0 AND m.output_tag_id IN ({})) >= {}",
+                vec!["?"; tags].join(","),
+                tagged.needed
+            ),
+        };
         let sql = format!(
             "SELECT o.output_id, o.satoshis FROM outputs o \
              JOIN transactions t ON o.transaction_id = t.transaction_id \
-             WHERE o.user_id = ? AND o.spendable = 1 AND {READ} AND o.satoshis < 0 {basket}"
+             WHERE o.user_id = ? AND o.spendable = 1 AND {READ} AND NOT ({IS_AMOUNT}) \
+                   {leaving_out} {basket} {tags}"
         );
         let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
-        let rows = bind_all(query, basket_id).fetch_all(&self.reader).await?;
+        let query = bind_all(query, basket_id);
+        let rows = bind_all(query, tagged.ids.iter().copied())
+            .fetch_all(&self.reader)
+            .await?;
         let mut no_amounts = NotAmounts::default();
         for row in &rows {
             no_amounts.read(row.get("output_id"), row.get("satoshis"));

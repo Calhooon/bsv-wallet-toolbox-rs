@@ -10,6 +10,7 @@ use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::contested_change::withheld_change_on;
 use crate::storage::sqlx::kept_script::KeptScripts;
+use crate::storage::sqlx::stored_rows;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::Row;
@@ -95,7 +96,7 @@ impl NamedCoin {
     fn sql() -> String {
         format!(
             r"
-            SELECT o.user_id, o.satoshis, o.txid, o.vout, o.locking_script,
+            SELECT o.output_id, o.user_id, o.satoshis, o.txid, o.vout, o.locking_script,
                    o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
                    o.spendable, o.spent_by, t.status AS tx_status,
                    COALESCE(o.purpose, '') AS purpose,
@@ -127,7 +128,7 @@ impl NamedCoin {
             return Err(refusal(index, self.output_id, "is not this user's"));
         };
         let txid: String = row.get("txid");
-        let vout: i32 = row.get("vout");
+        let vout = stored_rows::vout(&row)?;
         let outpoint = format!("{txid}.{vout}");
         if !row.get::<bool, _>("managed") {
             return Err(refusal(index, outpoint, "is not wallet-managed change"));

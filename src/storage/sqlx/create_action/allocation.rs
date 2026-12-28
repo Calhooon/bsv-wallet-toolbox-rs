@@ -5,9 +5,10 @@ use super::outputs::validate_and_extend_outputs;
 use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
-use crate::storage::sqlx::amounts;
+use crate::storage::sqlx::amounts::{self, IS_AMOUNT};
 use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, ANY_RECORD};
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
+use crate::storage::sqlx::stored_rows;
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -32,11 +33,6 @@ pub(in crate::storage::sqlx) const MANAGED_CHANGE_CLAUSE: &str = "AND o.type = '
 // rule, binds it off (#304).
 pub(in crate::storage::sqlx) const RECEIVED_COIN_CLAUSE: &str =
     "AND (t.status = 'completed' OR COALESCE(o.purpose, '') <> 'receive' OR ?)";
-
-/// A row whose stored amount is negative holds no amount, and is no coin:
-/// both allocators and both counts leave it out in the query itself, so what
-/// is left holds 0 to `i64::MAX`.
-pub(in crate::storage::sqlx) const AMOUNT_CLAUSE: &str = "AND o.satoshis >= 0";
 
 /// An allocated change input.
 #[derive(Debug, Clone)]
@@ -86,7 +82,7 @@ pub(super) async fn count_change_inputs_under_rule(
           AND o.spendable = 1
           AND t.status IN ('completed', 'unproven')
           {MANAGED_CHANGE_CLAUSE}
-          {AMOUNT_CLAUSE}
+          AND {IS_AMOUNT}
           {RECEIVED_COIN_CLAUSE}
           {not_withheld}
         "#
@@ -401,7 +397,7 @@ pub(super) async fn allocate_change_input_by(
 
         // Try to find an output with at least target_satoshis. The target and
         // each row's amount are both 0 to `i64::MAX` (`amounts::signed` above,
-        // AMOUNT_CLAUSE), so their difference and its `ABS` are held.
+        // IS_AMOUNT), so their difference and its `ABS` are held.
         let sql = format!(
             r#"
             SELECT o.output_id, o.satoshis, o.txid, o.vout, o.locking_script,
@@ -416,7 +412,7 @@ pub(super) async fn allocate_change_input_by(
               AND o.spent_by IS NULL
               AND t.status IN ('completed', 'unproven')
               {MANAGED_CHANGE_CLAUSE}
-              {AMOUNT_CLAUSE}
+              AND {IS_AMOUNT}
               {RECEIVED_COIN_CLAUSE}
               {withheld_clause}
               {pick_clause}
@@ -463,7 +459,7 @@ pub(super) async fn allocate_change_input_by(
     if let Some(row) = row {
         let output_id: i64 = row.get("output_id");
         let txid: String = row.get("txid");
-        let vout: i32 = row.get("vout");
+        let vout = stored_rows::vout(&row)?;
         let satoshis = amounts::of_row(format_args!("output {txid}.{vout}"), row.get("satoshis"))?;
         let mut locking_script: Option<Vec<u8>> = row.get("locking_script");
         let derivation_prefix: Option<String> = row.get("derivation_prefix");

@@ -116,6 +116,7 @@ mod sequence_number_tests;
 mod sibling_bump_tests;
 mod spends;
 mod storage_sqlx;
+mod stored_rows;
 mod stored_spenders;
 mod sync;
 mod sync_map;

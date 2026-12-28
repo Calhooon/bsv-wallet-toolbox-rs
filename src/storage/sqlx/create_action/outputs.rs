@@ -1,6 +1,7 @@
 use crate::error::Result;
 use crate::rng::RandomSource;
 use crate::storage::entities::{TableOutputBasket, TableOutputTag, TableTxLabel};
+use crate::storage::sqlx::stored_rows;
 use crate::storage::traits::StorageProvidedBy;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -211,15 +212,7 @@ pub(in crate::storage::sqlx) async fn find_or_insert_output_basket(
     .await?;
 
     if let Some(row) = row {
-        return Ok(TableOutputBasket {
-            basket_id: row.get("basket_id"),
-            user_id: row.get("user_id"),
-            name: row.get("name"),
-            number_of_desired_utxos: row.get("number_of_desired_utxos"),
-            minimum_desired_utxo_value: row.get("minimum_desired_utxo_value"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        });
+        return stored_rows::basket(&row);
     }
 
     let now = Utc::now();

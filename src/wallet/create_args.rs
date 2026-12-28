@@ -16,8 +16,17 @@ use bsv_rs::transaction::BeefStream;
 // Constants
 // =============================================================================
 
+/// The figure of [`MAX_SATOSHIS`], for the SQL text that names it too.
+macro_rules! supply {
+    () => {
+        2_100_000_000_000_000
+    };
+}
+#[cfg(feature = "sqlite")]
+pub(crate) use supply;
+
 /// Maximum satoshi value (total BTC supply in satoshis).
-pub(crate) const MAX_SATOSHIS: u64 = 2_100_000_000_000_000;
+pub(crate) const MAX_SATOSHIS: u64 = supply!();
 
 /// Special satoshi value indicating "use maximum possible".
 pub(crate) const MAX_POSSIBLE_SATOSHIS: u64 = 2_099_999_999_999_999;

@@ -1,5 +1,6 @@
 use super::list_outputs::{bind_all, push_page};
-use super::{FindOutputBasketsArgs, Result, Row, StorageSqlx, TableOutputBasket, Utc};
+use super::{FindOutputBasketsArgs, Result, StorageSqlx, TableOutputBasket, Utc};
+use crate::storage::sqlx::stored_rows;
 
 /// Writes the user's default basket on the caller's connection: its id.
 pub(super) async fn insert_default_basket_on(
@@ -70,20 +71,7 @@ impl StorageSqlx {
         }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
-        let mut baskets = Vec::new();
-        for row in rows {
-            baskets.push(TableOutputBasket {
-                basket_id: row.get("basket_id"),
-                user_id: row.get("user_id"),
-                name: row.get("name"),
-                number_of_desired_utxos: row.get("number_of_desired_utxos"),
-                minimum_desired_utxo_value: row.get("minimum_desired_utxo_value"),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            });
-        }
-
-        Ok(baskets)
+        rows.iter().map(stored_rows::basket).collect()
     }
 
     /// Find or create a default basket for a user.

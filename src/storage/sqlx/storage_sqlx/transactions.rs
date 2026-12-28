@@ -9,6 +9,8 @@ use crate::storage::sqlx::internalize_action::{
 };
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::label::normalize_label;
+use crate::storage::sqlx::stored_rows::{self, read_row};
+use crate::storage::sqlx::sync::entity_names;
 use crate::wallet::internalize_args::validate_label;
 
 #[cfg(test)]
@@ -254,12 +256,18 @@ impl StorageSqlx {
         for row in &transactions {
             let transaction_id: i64 = row.get("transaction_id");
             let txid_str: Option<String> = row.get("txid");
-            let satoshis: i64 = row.get("satoshis");
             let status_str: String = row.get("status");
-            let is_outgoing: i32 = row.get("is_outgoing");
             let description: String = row.get("description");
-            let version: Option<i32> = row.get("version");
-            let lock_time: Option<i64> = row.get("lock_time");
+            type Figures = (i64, bool, Option<i32>, Option<i64>);
+            let (satoshis, is_outgoing, version, lock_time): Figures =
+                read_row(row, entity_names::TRANSACTION, "transaction_id", |row| {
+                    Ok((
+                        row.try_get("satoshis")?,
+                        row.try_get("is_outgoing")?,
+                        row.try_get("version")?,
+                        row.try_get("lock_time")?,
+                    ))
+                })?;
 
             // Parse txid to [u8; 32]
             let txid: [u8; 32] = if let Some(ref txid_hex) = txid_str {
@@ -289,13 +297,14 @@ impl StorageSqlx {
 
             let mut action = WalletAction {
                 txid,
-                satoshis, // i64, can be negative for outgoing
+                // A net amount: negative where the wallet paid.
+                satoshis: no_amounts.read_net(transaction_id, satoshis),
                 status,
-                is_outgoing: is_outgoing != 0,
+                is_outgoing,
                 description,
                 labels: None,
                 version: version.unwrap_or(1) as u32,
-                lock_time: lock_time.unwrap_or(0) as u32,
+                lock_time: u32::try_from(lock_time.unwrap_or(0).max(0)).unwrap_or(u32::MAX),
                 inputs: None,
                 outputs: None,
             };
@@ -333,7 +342,7 @@ impl StorageSqlx {
                 let mut wallet_outputs: Vec<WalletActionOutput> = Vec::new();
                 for o_row in output_rows {
                     let output_id: i64 = o_row.get("output_id");
-                    let vout: i32 = o_row.get("vout");
+                    let vout = stored_rows::vout(&o_row)?;
                     let Some(o_satoshis) = no_amounts.read(output_id, o_row.get("satoshis")) else {
                         continue;
                     };
@@ -414,7 +423,7 @@ impl StorageSqlx {
 
                 for i_row in input_rows.iter() {
                     let source_txid: Option<String> = i_row.get("txid");
-                    let source_vout = i_row.get::<i32, _>("vout") as u32;
+                    let source_vout = stored_rows::vout(i_row)? as u32;
                     let source_satoshis =
                         no_amounts.read(i_row.get("output_id"), i_row.get("satoshis"));
                     let Some(source_satoshis) = source_satoshis else {
