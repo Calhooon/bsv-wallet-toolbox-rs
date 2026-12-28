@@ -370,6 +370,13 @@ async fn a_chunk_with_a_row_that_holds_no_amount_is_refused_whole() {
         );
         assert_eq!((said.0, said.2), (words, said.1));
     }
+    for held in [-1, i32::MIN] {
+        let said = sent(|c| c.outputs.as_mut().unwrap()[0].vout = held).await;
+        println!("{}", said.0);
+        let words =
+            format!("Sync error: sync chunk output 9 holds {held} as vout, which is below nothing");
+        assert_eq!((said.0, said.2), (words, said.1));
+    }
     // An action's amount is a net one: refused for its size alone.
     for held in [-SUPPLY - 1, i64::MIN, SUPPLY + 1, i64::MAX] {
         let said = sent(|c| c.transactions.as_mut().unwrap()[0].satoshis = held).await;

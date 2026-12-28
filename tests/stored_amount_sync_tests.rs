@@ -153,6 +153,11 @@ async fn a_store_with_any_figure_that_is_not_one_is_copied() {
     let all = [31, 31, 31, 31, 31, 31];
     for (change, rows, figure) in [
         (
+            "outputs SET vout = -1 WHERE output_id = 2",
+            [31, 30, 30, 31, 31, 31],
+            "SUM(vout) FROM outputs",
+        ),
+        (
             "commissions SET satoshis = -1 WHERE commission_id = 2",
             [31, 31, 31, 31, 30, 31],
             "COUNT(*) FROM commissions WHERE satoshis <> 500",

@@ -14,6 +14,7 @@ use crate::storage::traits::*;
 
 use super::amounts::{self, IS_AMOUNT};
 use super::kept_script::{KeptScript, KeptScripts};
+use super::left_out;
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::output_from_row;
 use super::stored_rows::{self, read_rows};
@@ -165,7 +166,7 @@ pub async fn get_sync_chunk_internal(
 
     // A copy's first ask is the one with nothing sent yet.
     if offsets.values().all(|sent| *sent == 0) {
-        super::left_out::warn(storage, user_id, args.since).await?;
+        left_out::warn(storage, user_id, args.since).await?;
     }
 
     // Initialize chunking state
@@ -539,7 +540,7 @@ fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedC
 /// The figures of a chunk's rows that a later call adds to or pays with: the
 /// amount of an output, of a commission and of a basket's least coin is an
 /// amount ([`amounts::held`]), an action's net amount is one either way, and a
-/// count is not below 0. The first row that differs is named and the chunk
+/// count or an output's index is not below 0. The first row that differs is named and the chunk
 /// refused.
 fn check_amounts(chunk: &SyncChunk) -> Result<()> {
     let judge = |holds: bool, entity: &str, id: i64, held: String| {
@@ -572,6 +573,14 @@ fn check_amounts(chunk: &SyncChunk) -> Result<()> {
             entity_names::TRANSACTION,
             tx.transaction_id,
             format!("{} satoshis, more than an amount can be", tx.satoshis),
+        )?;
+    }
+    for output in chunk.outputs.iter().flatten() {
+        judge(
+            output.vout >= 0,
+            entity_names::OUTPUT,
+            output.output_id,
+            format!("{} as vout, which is below nothing", output.vout),
         )?;
     }
     let outputs = chunk.outputs.iter().flatten();
@@ -1393,7 +1402,7 @@ async fn fetch_outputs_for_sync(
     );
     // Left out in the read, so a peer's offset counts the rows it was sent.
     sql.push_str(" AND ");
-    sql.push_str(IS_AMOUNT);
+    sql.push_str(&left_out::sent());
 
     if since.is_some() {
         sql.push_str(" AND updated_at > ?");
@@ -1497,7 +1506,7 @@ async fn fetch_output_tag_maps_for_sync(
     );
     // A tag of an output that is not sent is not sent.
     sql.push_str(" AND ");
-    sql.push_str(IS_AMOUNT);
+    sql.push_str(&left_out::sent());
 
     if since.is_some() {
         sql.push_str(" AND m.updated_at > ?");
