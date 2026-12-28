@@ -11,8 +11,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::storage::entities::*;
 use crate::storage::traits::*;
-use crate::wallet::create_args::MAX_SATOSHIS;
 
+use super::amounts;
 use super::kept_script::{KeptScript, KeptScripts};
 use super::recovery_records::{record_inputs_on, record_posted_of_proof_on};
 use super::storage_sqlx::output_from_row;
@@ -530,44 +530,64 @@ fn check_chunk(args: &RequestSyncChunkArgs, chunk: SyncChunk) -> Result<CheckedC
     Ok(CheckedChunk { chunk, proves })
 }
 
-/// The amounts and the counts the funding reads of a chunk's rows: an output's
-/// amount is 0 to the whole supply, a basket's two figures are not below 0,
-/// and an action's net amount is no further from 0 than the supply, either
-/// way. The first row that differs is named and the chunk refused.
+/// The figures of a chunk's rows that a later call adds to or pays with: the
+/// amount of an output, of a commission and of a basket's least coin is an
+/// amount ([`amounts::held`]), an action's net amount is one either way, and a
+/// count is not below 0. The first row that differs is named and the chunk
+/// refused.
 fn check_amounts(chunk: &SyncChunk) -> Result<()> {
-    let refused =
-        |row: String, held: String| Err(Error::SyncError(format!("sync chunk {row} holds {held}")));
-    for basket in chunk.output_baskets.iter().flatten() {
-        for (name, held) in [
-            (
-                "numberOfDesiredUtxos",
-                i64::from(basket.number_of_desired_utxos),
-            ),
-            ("minimumDesiredUtxoValue", basket.minimum_desired_utxo_value),
-        ] {
-            if held < 0 {
-                return refused(
-                    format!("{} {}", entity_names::OUTPUT_BASKET, basket.basket_id),
-                    format!("{held} as {name}, which is below nothing"),
-                );
-            }
+    let judge = |holds: bool, entity: &str, id: i64, held: String| {
+        if holds {
+            return Ok(());
         }
+        Err(Error::SyncError(format!(
+            "sync chunk {entity} {id} holds {held}"
+        )))
+    };
+    for basket in chunk.output_baskets.iter().flatten() {
+        let (id, desired) = (basket.basket_id, basket.number_of_desired_utxos);
+        judge(
+            desired >= 0,
+            entity_names::OUTPUT_BASKET,
+            id,
+            format!("{desired} as numberOfDesiredUtxos, which is below nothing"),
+        )?;
+        let least = basket.minimum_desired_utxo_value;
+        judge(
+            amounts::held(least).is_some(),
+            entity_names::OUTPUT_BASKET,
+            id,
+            format!("{least} as minimumDesiredUtxoValue, which is not an amount"),
+        )?;
     }
     for tx in chunk.transactions.iter().flatten() {
-        if tx.satoshis.unsigned_abs() > MAX_SATOSHIS {
-            return refused(
-                format!("{} {}", entity_names::TRANSACTION, tx.transaction_id),
-                format!("{} satoshis, more than an amount can be", tx.satoshis),
-            );
-        }
+        judge(
+            amounts::net_held(tx.satoshis).is_some(),
+            entity_names::TRANSACTION,
+            tx.transaction_id,
+            format!("{} satoshis, more than an amount can be", tx.satoshis),
+        )?;
     }
-    for output in chunk.outputs.iter().flatten() {
-        if !u64::try_from(output.satoshis).is_ok_and(|held| held <= MAX_SATOSHIS) {
-            return refused(
-                format!("{} {}", entity_names::OUTPUT, output.output_id),
-                format!("{} satoshis, which is not an amount", output.satoshis),
-            );
-        }
+    let outputs = chunk.outputs.iter().flatten();
+    let outputs = outputs.map(|row| (entity_names::OUTPUT, row.output_id, row.satoshis));
+    let commissions = chunk.commissions.iter().flatten();
+    let commissions =
+        commissions.map(|row| (entity_names::COMMISSION, row.commission_id, row.satoshis));
+    for (entity, id, satoshis) in outputs.chain(commissions) {
+        judge(
+            amounts::held(satoshis).is_some(),
+            entity,
+            id,
+            format!("{satoshis} satoshis, which is not an amount"),
+        )?;
+    }
+    for req in chunk.proven_tx_reqs.iter().flatten() {
+        judge(
+            req.attempts >= 0,
+            entity_names::PROVEN_TX_REQ,
+            req.proven_tx_req_id,
+            format!("{} as attempts, which is below nothing", req.attempts),
+        )?;
     }
     Ok(())
 }

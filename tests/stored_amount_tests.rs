@@ -4,45 +4,22 @@
 #![cfg(feature = "sqlite")]
 
 mod sync_support;
-
-use std::sync::{Arc, Mutex};
+#[path = "common/warnings.rs"]
+mod warnings;
 
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::wallet::{ListActionsArgs, ListOutputsArgs, QueryMode};
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
+use bsv_wallet_toolbox_rs::storage::entities::*;
 use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::{StorageSqlx, Wallet};
 use sync_support::*;
+use warnings::Warnings;
 
 const SUPPLY: i64 = 2_100_000_000_000_000;
 
-/// Every warning of this thread while the guard lives, its fields as
-/// `name=value` text.
-struct Warnings(Arc<Mutex<Vec<String>>>);
-
-impl tracing::Subscriber for Warnings {
-    fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
-        *of.level() == tracing::Level::WARN
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Fields(String);
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!("{}={value:?} ", field.name()));
-            }
-        }
-        let mut fields = Fields(String::new());
-        event.record(&mut fields);
-        self.0.lock().unwrap().push(fields.0);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
+/// What a row may hold that is not an amount.
+const NONE: [i64; 4] = [-1, i64::MIN, SUPPLY + 1, i64::MAX];
 
 struct Held {
     store: StorageSqlx,
@@ -134,7 +111,7 @@ async fn listed(held: &Held, args: ListOutputsArgs) -> (Vec<u64>, u64) {
 
 #[tokio::test]
 async fn an_output_that_holds_no_amount_is_not_listed_and_not_counted() {
-    for no_amount in [-1, i64::MIN] {
+    for no_amount in NONE {
         let held = held(&[500, no_amount, 0, 700], false).await;
         for tagged in [false, true] {
             let all = listed(&held, outputs_args(tagged, 100, 0)).await;
@@ -157,7 +134,7 @@ async fn an_output_that_holds_no_amount_is_not_listed_and_not_counted() {
 /// output and input but the one whose row holds no amount.
 #[tokio::test]
 async fn an_action_is_listed_without_an_amount_that_is_not_one() {
-    for no_amount in [-1, i64::MIN] {
+    for no_amount in NONE {
         let held = held(&[500, no_amount, 700], true).await;
         let said = held.store.list_actions(&held.auth, actions_args()).await;
         let said = said.unwrap();
@@ -183,9 +160,8 @@ async fn an_action_is_listed_without_an_amount_that_is_not_one() {
 /// amount.
 #[tokio::test]
 async fn a_row_that_holds_no_amount_is_named_once_a_call() {
-    let warnings = Arc::new(Mutex::new(Vec::new()));
-    let _guard = tracing::subscriber::set_default(Warnings(warnings.clone()));
-    let said = || std::mem::take(&mut *warnings.lock().unwrap());
+    let (warnings, _guard) = Warnings::heard();
+    let said = || warnings.with("");
     for (amounts, spent, words) in [
         (
             vec![500, -1, 700],
@@ -222,6 +198,77 @@ async fn a_row_that_holds_no_amount_is_named_once_a_call() {
     }
 }
 
+/// The balance reads page by page and says so once; a listing by tag names
+/// the rows of its tag alone.
+#[tokio::test]
+async fn a_listing_names_the_rows_it_reads_and_a_balance_names_them_once() {
+    let (warnings, _guard) = Warnings::heard();
+    let mut amounts = vec![1; 2_300];
+    for row in [3, 1_200, 2_299] {
+        amounts[row] = -1;
+    }
+    let held = held(&amounts, false).await;
+    let rows = "outputs.outputId 4 holds -1, outputs.outputId 1201 holds -1, outputs.outputId 2300 holds -1";
+    warnings.with("");
+    assert_eq!(held.wallet.balance().await.unwrap().total, 2_297);
+    let said = warnings.with("holds no amount");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(rows), "{said:?}");
+    let whole = held.wallet.balance_and_utxos().await.unwrap();
+    assert_eq!((whole.total, whole.utxos.len()), (2_297, 2_297));
+    assert_eq!(warnings.with("holds no amount").len(), 1);
+    // Untagged, a row is no part of the listing by tag.
+    exec(
+        &held.store,
+        "UPDATE output_tags_map SET is_deleted = 1 WHERE output_id = 4",
+    )
+    .await;
+    exec(
+        &held.store,
+        "DELETE FROM output_tags_map WHERE output_id = 1201",
+    )
+    .await;
+    let listing = listed(&held, outputs_args(true, 10, 0)).await;
+    assert_eq!(listing.1, 2_297);
+    let said = warnings.with("holds no amount");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("rows=outputs.outputId 2300 holds -1 "),
+        "{said:?}"
+    );
+    exec(
+        &held.store,
+        "DELETE FROM output_tags_map WHERE output_id = 2300",
+    )
+    .await;
+    listed(&held, outputs_args(true, 10, 0)).await;
+    assert_eq!(warnings.with("holds no amount"), Vec::<String>::new());
+}
+
+/// An action whose net amount is none is listed with 0 for it, and named.
+#[tokio::test]
+async fn an_action_whose_net_amount_is_none_is_listed_with_0() {
+    let (warnings, _guard) = Warnings::heard();
+    let held = held(&[500], false).await;
+    for (net, shown) in [
+        (SUPPLY, SUPPLY),
+        (-SUPPLY, -SUPPLY),
+        (SUPPLY + 1, 0),
+        (-SUPPLY - 1, 0),
+        (i64::MIN, 0),
+        (i64::MAX, 0),
+    ] {
+        let row = format!("UPDATE transactions SET satoshis = {net} WHERE transaction_id = 1");
+        exec(&held.store, &row).await;
+        warnings.with("");
+        let said = held.store.list_actions(&held.auth, actions_args()).await;
+        let nets: Vec<i64> = said.unwrap().actions.iter().map(|a| a.satoshis).collect();
+        assert_eq!(nets, [shown, -7], "{net}");
+        let named = warnings.with(&format!("transactions.transactionId 1 holds {net}"));
+        assert_eq!(named.len(), usize::from(net != shown), "{net}");
+    }
+}
+
 /// Every row of every table, but for the user's.
 async fn rows(s: &StorageSqlx) -> i64 {
     let mut rows = 0;
@@ -231,10 +278,37 @@ async fn rows(s: &StorageSqlx) -> i64 {
         "outputs",
         "sync_states",
         "tx_labels",
+        "commissions",
+        "proven_tx_reqs",
     ] {
         rows += count(s, &format!("SELECT COUNT(*) FROM {table}")).await;
     }
     rows
+}
+
+/// The commission of the chunk's action.
+fn commission(id: i64, satoshis: i64) -> TableCommission {
+    TableCommission {
+        commission_id: id,
+        user_id: 1,
+        transaction_id: 5,
+        satoshis,
+        payer_locking_script: vec![0x51],
+        key_offset: "k".to_string(),
+        is_redeemed: false,
+        created_at: at(0),
+        updated_at: at(0),
+    }
+}
+
+/// The request of the chunk's action.
+fn request(id: i64, attempts: i32) -> TableProvenTxReq {
+    serde_json::from_value(serde_json::json!({
+        "provenTxReqId": id, "txid": "a".repeat(64), "status": "unmined", "attempts": attempts,
+        "history": "{}", "notified": false, "notify": "{}", "rawTx": [1],
+        "created_at": at(0), "updated_at": at(0),
+    }))
+    .unwrap()
 }
 
 /// A chunk of one basket, a label, one action and one output of it, changed
@@ -257,7 +331,7 @@ async fn sent(change: impl FnOnce(&mut SyncChunk)) -> (String, i64, i64) {
 
 #[tokio::test]
 async fn a_chunk_with_a_row_that_holds_no_amount_is_refused_whole() {
-    for held in [-1, i64::MIN, SUPPLY + 1, i64::MAX] {
+    for held in NONE {
         let said = sent(|c| c.outputs.as_mut().unwrap()[0].satoshis = held).await;
         println!("{}", said.0);
         let words = format!(
@@ -272,12 +346,28 @@ async fn a_chunk_with_a_row_that_holds_no_amount_is_refused_whole() {
         let words = format!("Sync error: sync chunk outputBasket 7 holds {held} as numberOfDesiredUtxos, which is below nothing");
         assert_eq!((said.0, said.2), (words, said.1));
     }
-    for held in [-1, i64::MIN] {
+    for held in NONE {
         let said =
             sent(|c| c.output_baskets.as_mut().unwrap()[0].minimum_desired_utxo_value = held);
         let said = said.await;
         println!("{}", said.0);
-        let words = format!("Sync error: sync chunk outputBasket 7 holds {held} as minimumDesiredUtxoValue, which is below nothing");
+        let words = format!("Sync error: sync chunk outputBasket 7 holds {held} as minimumDesiredUtxoValue, which is not an amount");
+        assert_eq!((said.0, said.2), (words, said.1));
+    }
+    for held in NONE {
+        let said = sent(|c| c.commissions = Some(vec![commission(3, held)])).await;
+        println!("{}", said.0);
+        let words = format!(
+            "Sync error: sync chunk commission 3 holds {held} satoshis, which is not an amount"
+        );
+        assert_eq!((said.0, said.2), (words, said.1));
+    }
+    for held in [-1, i32::MIN] {
+        let said = sent(|c| c.proven_tx_reqs = Some(vec![request(4, held)])).await;
+        println!("{}", said.0);
+        let words = format!(
+            "Sync error: sync chunk provenTxReq 4 holds {held} as attempts, which is below nothing"
+        );
         assert_eq!((said.0, said.2), (words, said.1));
     }
     // An action's amount is a net one: refused for its size alone.
@@ -301,9 +391,12 @@ async fn a_chunk_whose_rows_hold_amounts_is_stored() {
                 let basket = &mut c.output_baskets.as_mut().unwrap()[0];
                 basket.number_of_desired_utxos = i32::try_from(held).unwrap_or(i32::MAX);
                 basket.minimum_desired_utxo_value = held;
+                c.commissions = Some(vec![commission(3, held)]);
+                let attempts = i32::try_from(held).unwrap_or(i32::MAX);
+                c.proven_tx_reqs = Some(vec![request(4, attempts)]);
             })
             .await;
-            assert_eq!((said.as_str(), after - before), ("ok", 4), "{held} {net}");
+            assert_eq!((said.as_str(), after - before), ("ok", 6), "{held} {net}");
         }
     }
 }
