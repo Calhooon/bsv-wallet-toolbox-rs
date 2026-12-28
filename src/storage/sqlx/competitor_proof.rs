@@ -158,10 +158,16 @@ pub(crate) fn inputs_of(tx: &bsv_rs::transaction::Transaction) -> Vec<(String, u
         .collect()
 }
 
+/// A checked proof of the store (txid, height, path, bytes) and which of the
+/// coins asked about its transaction spends.
+type ProofAtACoin = (String, i64, Vec<u8>, Vec<u8>, i64);
+
 /// The stored competitors of `txid`: a transaction the store records as
 /// spending one of `outpoints` (an output row there whose `spent_by` names
 /// it), with a stored proof, record or none. Indexed by the transactions'
-/// txid.
+/// txid. Of a txid that is no payment of the wallet's own, also one the
+/// index of inputs names there, whose proof this store checked: a coin that
+/// is not the wallet's has no output row.
 async fn stored_competitors(
     conn: &mut SqliteConnection,
     txid: &str,
@@ -190,6 +196,26 @@ async fn stored_competitors(
             {
                 found.push((row, (source.clone(), *vout)));
             }
+        }
+    }
+    let by_the_index: Vec<ProofAtACoin> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT p.txid, p.height, p.merkle_path, p.raw_tx, coin.key FROM json_each(?1) coin \
+               CROSS JOIN tx_inputs i ON i.source_txid = coin.value ->> 0 \
+                 AND i.source_vout = coin.value ->> 1 AND i.vin IS NOT NULL AND i.txid <> ?2 \
+               CROSS JOIN {} WHERE p.txid = i.txid \
+               AND NOT EXISTS (SELECT 1 FROM transactions own \
+                 WHERE own.txid IN (?2, ?3) AND own.is_outgoing = 1)",
+        super::held_receipts::CHECKED_PROOF_JOIN
+    )))
+    .bind(serde_json::to_string(outpoints)?)
+    .bind(txid.to_ascii_lowercase())
+    .bind(txid)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (competitor, height, path, raw, at) in by_the_index {
+        if !found.iter().any(|((t, ..), _)| *t == competitor) {
+            let outpoint = outpoints[at as usize].clone();
+            found.push(((competitor, height, path, raw, true), outpoint));
         }
     }
     Ok(found)
@@ -399,6 +425,20 @@ impl StorageSqlx {
             }
         }
         Ok(ask)
+    }
+
+    /// The root `path` proves `competitor` by at `height`, where our headers
+    /// carry it now.
+    pub(super) async fn root_now(
+        &self,
+        competitor: &str,
+        height: u32,
+        path: &[u8],
+    ) -> Option<String> {
+        match self.root_answer(competitor, height, path).await {
+            RootAnswer::Stands(root) => Some(root),
+            RootAnswer::Gone | RootAnswer::Unanswered => None,
+        }
     }
 
     /// Does `path` prove `competitor` at `height` under our headers now? A

@@ -10,7 +10,7 @@ use super::allocation::{
 };
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::contested_change::withheld_change_on;
-use crate::storage::sqlx::held_receipts::refuse_unheld_by_a_node;
+use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::KeptScripts;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -152,7 +152,7 @@ impl NamedCoin {
         let paid = received && !row.get::<bool, _>("is_outgoing");
         if paid && (status == "unproven" || status == "sending") {
             // Below a node's word no action reaches it, whatever it names.
-            refuse_unheld_by_a_node(conn, &txid).await?;
+            refuse_unreachable(conn, &txid).await?;
         }
         if !row.get::<bool, _>("offered") && !self.allow_received {
             let what = if received {

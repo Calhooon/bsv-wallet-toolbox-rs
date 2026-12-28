@@ -133,6 +133,35 @@ pub(crate) async fn hashing_copy_on(
         }))
 }
 
+/// The root of `p` was checked and its block has not aged: no proof row is
+/// written, and that it was checked is, unless a proof of another block is
+/// stored, whose own check stands. A received payment it has beaten is held
+/// from here on (`beaten.rs`).
+async fn record_deferred_check_on(
+    conn: &mut sqlx::SqliteConnection,
+    p: &ValidatedProofRow<'_>,
+) -> Result<()> {
+    let stored: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM proven_txs WHERE txid = ?)")
+            .bind(p.txid)
+            .fetch_one(&mut *conn)
+            .await?;
+    let Some(copy) = hashing_copy_on(&mut *conn, p.txid, p.raw_tx).await? else {
+        return Ok(());
+    };
+    if stored || !crate::proof_leaf::path_can_prove(&copy.raw_tx) {
+        return Ok(());
+    }
+    super::proof_root_checks::record_root_checked_on(
+        &mut *conn,
+        p.txid,
+        p.block_height,
+        p.checked_root,
+    )
+    .await?;
+    crate::storage::sqlx::beaten::proven_on(conn, p.txid, Some(&copy.raw_tx)).await
+}
+
 /// THE proof-store funnel, on an open connection (inside the caller's
 /// transaction): the gate read on this same connection (one point read of
 /// the one-row `monitor_state` table), replace-on-differ, the no-raw guard,
@@ -148,6 +177,7 @@ pub(crate) async fn store_validated_proof_on(
 ) -> Result<StoreProofOutcome> {
     let gate = super::monitor_state::read_proof_gate_on(&mut *conn).await?;
     if p.block_height > gate {
+        record_deferred_check_on(&mut *conn, p).await?;
         tracing::debug!(
             txid = %p.txid,
             block_height = p.block_height,
@@ -338,6 +368,8 @@ pub(crate) async fn store_validated_proof_on(
         p.checked_root,
     )
     .await?;
+    let bytes = copy.as_ref().map(|copy| &copy.raw_tx[..]);
+    crate::storage::sqlx::beaten::proven_on(&mut *conn, p.txid, bytes).await?;
     // Mined: every provider has it. Remember it for reduced sends; never a
     // reason to fail the store.
     if let Err(e) = super::broadcast_seen::record_broadcast_status_on(
@@ -428,8 +460,19 @@ impl StorageSqlx {
         // that every instance and process reads; absent or 0 is CLOSED. This
         // early read only spares the tracker call: the funnel below re-reads
         // the gate on the write connection and is the authority.
+        // A proof that beats a received payment of the wallet is checked all
+        // the same: the payment is held from then on (`beaten.rs`).
         let processed_height = self.max_acceptable_proof_height().await?;
-        if block_height > processed_height {
+        let early = block_height > processed_height;
+        let deferred = ProofIngestOutcome::DeferredAboveProcessedHeight {
+            block_height,
+            processed_height,
+        };
+        let beats = early && {
+            let mut conn = self.pool().acquire().await?;
+            crate::storage::sqlx::beaten::is_beside_a_received(&mut conn, txid).await?
+        };
+        if early && !beats {
             tracing::debug!(
                 txid = %txid,
                 block_height,
@@ -437,10 +480,7 @@ impl StorageSqlx {
                 marker = "proof_deferred_above_processed_height",
                 "ingest_merkle_proof: deferred until the header has aged one cycle"
             );
-            return Ok(ProofIngestOutcome::DeferredAboveProcessedHeight {
-                block_height,
-                processed_height,
-            });
+            return Ok(deferred);
         }
 
         // Layer 1: Validate the merkle proof before storing. Bad proofs
@@ -450,6 +490,9 @@ impl StorageSqlx {
         // is configured (ts-stack@fb1b2da
         // packages/wallet/wallet-toolbox/src/services/Services.ts:267-275).
         let Some(tracker) = self.get_chain_tracker().await else {
+            if early {
+                return Ok(deferred);
+            }
             tracing::error!(
                 txid = %txid,
                 block_height,
@@ -463,6 +506,7 @@ impl StorageSqlx {
             .await
         {
             Ok(true) => {}
+            _ if early => return Ok(deferred),
             Ok(false) => {
                 return Ok(ProofIngestOutcome::InvalidMerkleRoot {
                     computed_root: computed_root.to_string(),
@@ -503,7 +547,8 @@ impl StorageSqlx {
                 block_height,
                 processed_height,
             } => {
-                tx.rollback().await?;
+                // That its root was checked, where it is not on record.
+                super::commit(tx).await?;
                 return Ok(ProofIngestOutcome::DeferredAboveProcessedHeight {
                     block_height,
                     processed_height,

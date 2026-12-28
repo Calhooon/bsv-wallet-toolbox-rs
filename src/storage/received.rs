@@ -56,7 +56,9 @@ pub struct ReceivedStanding {
     /// The word it stands on.
     pub word: ReceivedWord,
     /// The least word the store takes it on: the one every wallet of the
-    /// store asks ([`ReceivedTake`]).
+    /// store asks ([`ReceivedTake`]), or its checked proof alone where the
+    /// store holds the checked proof of another transaction that spends a
+    /// coin it spends.
     pub taken_on: ReceivedTake,
 }
 

@@ -183,13 +183,16 @@ pub enum Error {
     /// written. The Display begins exactly `Payment held: `, then the
     /// payment's txid; the boundary carries `WalletRefusalClass::InvalidOperation`.
     #[error(
-        "Payment held: {txid} is valid and held: {}. Its coin can be spent once a node holds it",
-        .word.said()
+        "Payment held: {txid} is valid and held: {}. Its coin can be spent once {}",
+        .word.said(),
+        if *.word < crate::storage::ReceivedWord::Node { "a node holds it" } else { "its proof is checked" }
     )]
     PaymentHeld {
         /// The payment's txid.
         txid: String,
-        /// The word it stands on, below a node's.
+        /// The word it stands on: below a node's, or a node's where the
+        /// store holds the checked proof of another transaction that spends
+        /// a coin it spends.
         word: crate::storage::ReceivedWord,
     },
 

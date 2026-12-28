@@ -170,10 +170,11 @@ fn anyone_lock() -> LockingScript {
 }
 
 /// A parent of `outputs` outputs of 1000 satoshis each locked by
-/// `anyone_lock`, proven by a coinbase BUMP after Genesis.
-fn proven_parent(outputs: u32) -> (Transaction, MerklePath) {
+/// `anyone_lock`, proven by a coinbase BUMP after Genesis. Parents of two
+/// `coin`s are two transactions.
+fn proven_parent(outputs: u32, coin: u32) -> (Transaction, MerklePath) {
     let mut parent = Transaction::new();
-    parent.inputs_mut().push(input(&"11".repeat(32), 0));
+    parent.inputs_mut().push(input(&"11".repeat(32), coin));
     for _ in 0..outputs {
         parent.outputs_mut().push(TransactionOutput {
             satoshis: Some(1_000),
@@ -181,10 +182,10 @@ fn proven_parent(outputs: u32) -> (Transaction, MerklePath) {
             change: false,
         });
     }
-    let bump = MerklePath::from_coinbase_txid(
-        bsv_rs::Txid::from_hex(&parent.id()).unwrap(),
-        ProtocolEra::MAINNET_GENESIS_HEIGHT + 101,
-    );
+    // The root of a one-leaf path is its block's: each parent has its own.
+    let height = ProtocolEra::MAINNET_GENESIS_HEIGHT + 101 + coin % 1_000_000;
+    let bump =
+        MerklePath::from_coinbase_txid(bsv_rs::Txid::from_hex(&parent.id()).unwrap(), height);
     (parent, bump)
 }
 
@@ -192,6 +193,14 @@ fn proven_parent(outputs: u32) -> (Transaction, MerklePath) {
 /// spending every one of them into one output locked by `lock`.
 pub fn spend_beef(spent: u32, lock: LockingScript) -> (Vec<u8>, String) {
     spend_beef_with(spent, lock, false)
+}
+
+/// [`spend_beef`] of coins that no payment to another lock spends.
+pub fn spend_beef_apart(spent: u32, lock: LockingScript) -> (Vec<u8>, String) {
+    let bytes = lock.to_binary();
+    let coin = u32::from_le_bytes(bytes[3..7].try_into().unwrap());
+    let parts = spend_parts_of(coin, spent, lock, false);
+    (parts.beef, parts.txid)
 }
 
 /// [`spend_beef`], the child carrying a BUMP of its own when `proven`.
@@ -229,7 +238,11 @@ pub fn competitor_of(parent_txid: &str, vout: u32) -> Transaction {
 }
 
 fn spend_parts(spent: u32, lock: LockingScript, proven: bool) -> SpendParts {
-    let (parent, bump) = proven_parent(spent);
+    spend_parts_of(0, spent, lock, proven)
+}
+
+fn spend_parts_of(coin: u32, spent: u32, lock: LockingScript, proven: bool) -> SpendParts {
+    let (parent, bump) = proven_parent(spent, coin);
     let parent_txid = parent.id();
     let mut child = Transaction::new();
     child.set_version(1);

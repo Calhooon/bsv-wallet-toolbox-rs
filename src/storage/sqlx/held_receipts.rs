@@ -10,7 +10,8 @@
 //! it (a `proven_txs` row that `proof_root_checks` records at its height
 //! with its root; a row a sync chunk merged has no record). `accepted`, a
 //! broadcaster's receipt of the bytes, follows no node's validation: such a
-//! payment is held, asked after, and taken by the later word of a node. A
+//! payment is held, asked after, and taken by the later word of a node. So is
+//! one that another transaction's checked proof has beaten (`beaten.rs`). A
 //! host may ask for the checked proof alone ([`ReceivedTake`]); a payment a
 //! node holds then waits for it, held. A request's word alone is not read.
 //! Not taken, the row is held (`sending`). The per-user `review_status` heals
@@ -29,6 +30,7 @@
 
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
+use super::beaten::beaten_condition;
 use crate::storage::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
 use crate::Result;
 
@@ -63,7 +65,7 @@ pub(crate) const CHECKED_PROOF_JOIN: &str = "proven_txs p JOIN proof_root_checks
 
 /// The SQL condition "a node's word of `txid_expr` is on record"
 /// ([`NODE_WORDS`]).
-fn node_condition(txid_expr: &str) -> String {
+pub(crate) fn node_condition(txid_expr: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = {txid_expr} AND status IN ({NODE_WORDS}))"
     )
@@ -71,21 +73,35 @@ fn node_condition(txid_expr: &str) -> String {
 
 /// The SQL condition "the received payment `txid_expr` is taken": a stored
 /// proof whose root was checked ([`checked_proof_condition`]), or a node's
-/// word of it unless this store takes one on its proof alone. Read by the
+/// word of it, unless this store takes one on its proof alone or a proof in
+/// it has beaten the payment ([`beaten_condition`]). Read by the
 /// door ([`was_taken`]), the write that applies a take and the per-user
 /// `review_status` heal.
 pub(crate) fn taken_condition(txid_expr: &str) -> String {
     format!(
         "({} OR ({} AND NOT EXISTS (SELECT 1 FROM monitor_state \
-         WHERE key = '{RECEIVED_TAKE_KEY}' AND value = {CHECKED_PROOF_ALONE})))",
+         WHERE key = '{RECEIVED_TAKE_KEY}' AND value = {CHECKED_PROOF_ALONE}) AND NOT {}))",
         checked_proof_condition(txid_expr),
-        node_condition(txid_expr)
+        node_condition(txid_expr),
+        beaten_condition(txid_expr)
+    )
+}
+
+/// The SQL condition "an action that names the received rule can spend the
+/// coin of `txid_expr`": a node's word of it is on record and no proof in this
+/// store has beaten it, or its own proof is checked, whatever this store takes
+/// a payment on.
+pub(crate) fn reachable_condition(txid_expr: &str) -> String {
+    format!(
+        "({} OR ({} AND NOT {}))",
+        checked_proof_condition(txid_expr),
+        node_condition(txid_expr),
+        beaten_condition(txid_expr)
     )
 }
 
 /// The SQL condition "a node's word of `txid_expr`, or a checked proof, is on
-/// record", whatever this store takes a payment on: from there its coin can
-/// be spent by an action that names the received rule.
+/// record".
 pub(crate) fn node_or_proof_condition(txid_expr: &str) -> String {
     format!(
         "({} OR {})",
@@ -103,25 +119,30 @@ pub(crate) async fn a_node_holds(conn: &mut SqliteConnection, txid: &str) -> Res
         .await?)
 }
 
-/// Refuses the coin of a received payment `txid` that no node holds yet and
-/// whose proof is not checked: [`crate::Error::PaymentHeld`], with the word
-/// the payment stands on.
-pub(crate) async fn refuse_unheld_by_a_node(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
-    if a_node_holds(conn, txid).await? {
+/// Refuses the coin of a received payment `txid` that no action reaches
+/// ([`reachable_condition`]): [`crate::Error::PaymentHeld`], with the word the
+/// payment stands on.
+pub(crate) async fn refuse_unreachable(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    let sql = format!(
+        "SELECT {}, {}, \
+           EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = ?1 AND status = 'accepted')",
+        reachable_condition("?1"),
+        node_condition("?1")
+    );
+    let (reachable, node, broadcaster): (bool, bool, bool) =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(txid)
+            .fetch_one(&mut *conn)
+            .await?;
+    if reachable {
         return Ok(());
     }
-    let broadcaster: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = ? AND status = 'accepted')",
-    )
-    .bind(txid)
-    .fetch_one(&mut *conn)
-    .await?;
     Err(crate::Error::PaymentHeld {
         txid: txid.to_string(),
-        word: if broadcaster {
-            ReceivedWord::Broadcaster
-        } else {
-            ReceivedWord::NoBroadcaster
+        word: match (node, broadcaster) {
+            (true, _) => ReceivedWord::Node,
+            (_, true) => ReceivedWord::Broadcaster,
+            _ => ReceivedWord::NoBroadcaster,
         },
     })
 }
@@ -160,21 +181,26 @@ pub(crate) async fn standing_on(
 ) -> Result<Option<ReceivedStanding>> {
     let sql = format!(
         "SELECT t.status, {}, {}, \
-                EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = t.txid AND status = 'accepted') \
+                EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = t.txid AND status = 'accepted'), {} \
          FROM transactions t WHERE t.user_id = ? AND t.txid = ? AND t.is_outgoing = 0 \
          ORDER BY t.status = 'failed', t.transaction_id DESC LIMIT 1",
         checked_proof_condition("t.txid"),
-        node_condition("t.txid")
+        node_condition("t.txid"),
+        beaten_condition("t.txid")
     );
     let least = received_take(conn).await?;
-    let row: Option<(String, bool, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let row: Option<(String, bool, bool, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(user_id)
         .bind(txid)
         .fetch_optional(&mut *conn)
         .await?;
-    Ok(
-        row.map(|(status, proven, node, accepted)| ReceivedStanding {
-            taken_on: least,
+    Ok(row.map(
+        |(status, proven, node, accepted, beaten)| ReceivedStanding {
+            taken_on: if beaten {
+                ReceivedTake::CheckedProof
+            } else {
+                least
+            },
             state: match status.as_str() {
                 "failed" => ReceivedState::Ended,
                 "unproven" | "completed" => ReceivedState::Taken,
@@ -186,8 +212,8 @@ pub(crate) async fn standing_on(
                 (_, _, true) => ReceivedWord::Broadcaster,
                 _ => ReceivedWord::NoBroadcaster,
             },
-        }),
-    )
+        },
+    ))
 }
 
 /// The least word this store takes a received payment on.
@@ -211,6 +237,8 @@ impl super::storage_sqlx::StorageSqlx {
         if received_take(&mut *self.pool().acquire().await?).await? == least {
             return Ok(());
         }
+        // A row a sync or an earlier version wrote is met before any is taken.
+        self.hold_beaten_received().await?;
         let mut tx = self.write_tx().await?;
         match least {
             ReceivedTake::Node => sqlx::query("DELETE FROM monitor_state WHERE key = ?")

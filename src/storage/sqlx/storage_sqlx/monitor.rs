@@ -88,6 +88,7 @@ impl MonitorStorage for StorageSqlx {
         // checked proof is the one evidence for the double-spend word
         // (bsv-stack-lean #66). Then this wallet's own requests.
         let mut results = self.ask_queued_competitor_proofs().await?;
+        results.extend(self.end_beaten_received().await?);
         results.extend(self.synchronize_own_reqs().await?);
         Ok(results)
     }

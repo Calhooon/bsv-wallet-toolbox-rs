@@ -166,6 +166,8 @@ pub async fn internalize_action_internal(
         validate_merge_status(&etx.status)?;
     }
 
+    let is_refuted = competitor.as_ref().is_some_and(|c| c.standing.is_some());
+
     // A presentation a competitor's checked proof refutes (reading 11's
     // second case): reading 7's answer, the competitor and `failed`; no
     // post and no row written. A merge (this user's repeat) is the repeat
@@ -445,8 +447,9 @@ pub async fn internalize_action_internal(
                     .await?
                         == super::competitor_proof::TakeApplied::Applied;
                 held_again = !lifted;
-                door_posts =
-                    held_again && !super::held_receipts::a_node_holds(&mut tx, &txid).await?;
+                door_posts = held_again
+                    && !is_refuted
+                    && !super::held_receipts::a_node_holds(&mut tx, &txid).await?;
             }
         }
 
@@ -777,6 +780,7 @@ pub async fn internalize_action_internal(
     }
 
     recovery_records::record_inputs_on(&mut tx, &txid, &raw_tx).await?;
+    super::beaten::withhold_on(&mut tx, &txid, &input_outpoints).await?;
     // A payment that stands may have spent one of them before it came here.
     super::stored_spenders::close_inserted_if_spent(&mut tx, &inserted).await?;
     super::contested_change::record_standing_on(&mut tx, &txid, Utc::now()).await?;
@@ -824,7 +828,13 @@ pub async fn internalize_action_internal(
         }
         answer.results(&txid)
     } else if held_again {
-        DoorAnswer::no_answer().results(&txid)
+        match competitor.and_then(|c| c.standing) {
+            Some(standing) => DoorAnswer::Refuted {
+                competitor: Some(standing.txid),
+            },
+            None => DoorAnswer::no_answer(),
+        }
+        .results(&txid)
     } else {
         (None, None)
     };

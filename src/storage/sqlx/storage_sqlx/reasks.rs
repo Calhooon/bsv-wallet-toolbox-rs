@@ -32,6 +32,7 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::cadence::{next_act, NextAct, OfferPace, Standing, Whose};
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
+use crate::storage::sqlx::beaten::beaten_condition;
 use crate::storage::sqlx::held_receipts::{node_or_proof_condition, taken_condition};
 use crate::storage::sqlx::internalize_answer::{answered, named_competitors, takes_of};
 use crate::storage::sqlx::post_record::PostStart;
@@ -421,8 +422,9 @@ impl StorageSqlx {
         }
         let wanting: HashSet<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT t.txid FROM transactions t WHERE t.status IN ('unproven', 'sending') \
-             AND t.is_outgoing = 0 AND t.txid IS NOT NULL \
+             AND t.is_outgoing = 0 AND t.txid IS NOT NULL AND NOT {} \
              AND (NOT {} OR (t.status = 'sending' AND {}))",
+            beaten_condition("t.txid"),
             node_or_proof_condition("t.txid"),
             taken_condition("t.txid")
         )))

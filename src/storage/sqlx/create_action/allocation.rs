@@ -6,7 +6,7 @@ use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, ANY_RECORD};
-use crate::storage::sqlx::held_receipts::node_or_proof_condition;
+use crate::storage::sqlx::held_receipts::reachable_condition;
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
@@ -38,7 +38,7 @@ pub(in crate::storage::sqlx) const MANAGED_CHANGE_CLAUSE: &str = "AND o.type = '
 /// `completed` transaction (`tx_inputs`: what each one spends).
 ///
 /// With it: the change, and the coin once a node holds its transaction or
-/// its proof is checked ([`node_or_proof_condition`]). A payment merged into
+/// its proof is checked ([`reachable_condition`]). A payment merged into
 /// the wallet's own action is that action's to answer for, and is taken as
 /// the action is.
 pub(in crate::storage::sqlx) fn received_coin_clause() -> String {
@@ -47,7 +47,7 @@ pub(in crate::storage::sqlx) fn received_coin_clause() -> String {
          THEN COALESCE(o.purpose, '') <> 'receive' OR t.is_outgoing = 1 OR {} \
          ELSE COALESCE(o.purpose, '') <> 'receive' \
          AND lower(t.txid) NOT IN ({STANDS_ON_A_RECEIVED_COIN}) END)",
-        node_or_proof_condition("t.txid")
+        reachable_condition("t.txid")
     )
 }
 
