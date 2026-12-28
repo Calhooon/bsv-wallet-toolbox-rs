@@ -22,6 +22,13 @@ const OUTPUTS: &str = "the action's outputs";
 /// P2PKH locking script length (25 bytes).
 pub(super) const P2PKH_LOCKING_SCRIPT_LENGTH: u32 = 25;
 
+/// The most change outputs one action makes, whatever its basket asks. Below
+/// it they end where the action's coins do; above it the later actions make
+/// the rest. A wallet signs a draft of this many by default
+/// (`WalletOptions::max_change_outputs`). This crate's own bound, where it
+/// differs from the reference's `generateChangeSdk.ts`.
+const MOST_CHANGE_OUTPUTS: usize = 1_000;
+
 /// A fixed input for fee calculation.
 #[derive(Debug, Clone)]
 pub(super) struct FixedInput {
@@ -45,7 +52,19 @@ pub(super) struct GenerateChangeParams {
     pub(super) change_first_satoshis: u64,
     pub(super) change_locking_script_length: u32,
     pub(super) change_unlocking_script_length: u32,
-    pub(super) target_net_count: Option<i32>,
+    pub(super) target_net_count: Option<i64>,
+}
+
+/// A count of rows or of things in memory, never below 0: the difference of
+/// two is held.
+fn count(things: usize) -> i64 {
+    i64::try_from(things).unwrap_or(i64::MAX)
+}
+
+/// How many coins of change are wanted beside the `held` ones by a basket that
+/// asks `desired`; a stored count below nothing asks for none.
+fn change_wanted(desired: i32, held: usize) -> i64 {
+    i64::from(desired.max(0)) - count(held)
 }
 
 /// Result of change generation.
@@ -105,9 +124,10 @@ pub(super) async fn plan_change(
         change_first_satoshis: std::cmp::max(1, minimum / 4),
         change_locking_script_length: P2PKH_LOCKING_SCRIPT_LENGTH,
         change_unlocking_script_length: P2PKH_UNLOCKING_SCRIPT_LENGTH,
-        target_net_count: Some(
-            change_basket.number_of_desired_utxos - available_change_count as i32,
-        ),
+        target_net_count: Some(change_wanted(
+            change_basket.number_of_desired_utxos,
+            available_change_count,
+        )),
     };
 
     let derivation_prefix = rng.base64(16);
@@ -369,8 +389,13 @@ async fn generate_change(
     let has_target_net_count = params.target_net_count.is_some();
 
     // Calculate current net change (outputs created - inputs consumed)
-    let net_change_count = |outputs: &[ChangeOutput], inputs: &[AllocatedChangeInput]| -> i32 {
-        outputs.len() as i32 - inputs.len() as i32
+    let net_change_count = |outputs: &[ChangeOutput], inputs: &[AllocatedChangeInput]| -> i64 {
+        count(outputs.len()) - count(inputs.len())
+    };
+    // Whether an action of that net change and `made` change outputs wants
+    // one more.
+    let wants_more = |net: i64, made: usize| {
+        has_target_net_count && made < MOST_CHANGE_OUTPUTS && net < target_net
     };
 
     // Initial state calculation
@@ -379,9 +404,10 @@ async fn generate_change(
     // Step 1: Create change outputs based on targetNetCount first
     // "If we'd like to have more change outputs create them now.
     //  They may be removed if it turns out we can't fund them."
-    while (has_target_net_count
-        && target_net > net_change_count(&change_outputs, &allocated_inputs))
-        || (change_outputs.is_empty() && fee_excess > 0)
+    while wants_more(
+        net_change_count(&change_outputs, &allocated_inputs),
+        change_outputs.len(),
+    ) || (change_outputs.is_empty() && fee_excess > 0)
     {
         let satoshis = if change_outputs.is_empty() {
             params.change_first_satoshis
@@ -421,8 +447,10 @@ async fn generate_change(
         let mut named = pick.must_spend().iter().enumerate();
         loop {
             // Check if we should add an output to balance a new input
-            let add_output = has_target_net_count
-                && (net_change_count(&change_outputs, &allocated_inputs) - 1) < target_net;
+            let add_output = wants_more(
+                net_change_count(&change_outputs, &allocated_inputs) - 1,
+                change_outputs.len(),
+            );
 
             let allocated = if let Some((index, output_id)) = named.next() {
                 Some(

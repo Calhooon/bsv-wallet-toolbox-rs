@@ -390,3 +390,71 @@ async fn a_basket_that_asks_for_no_amount_is_refused() {
     let said = create_action_internal(&storage, None, user_id, args).await;
     assert!(matches!(said, Err(Error::ValidationError(_))), "{said:?}");
 }
+
+/// What a payment of 1,000 is built of over ten coins and a basket that asks
+/// `wanted` coins of at least `minimum`; an answer within 20 seconds.
+fn over_a_wish(wanted: i32, minimum: i64) -> Built {
+    let (send, answer) = std::sync::mpsc::channel();
+    let payment = async move {
+        let (storage, user_id) = ten_coins("completed").await;
+        ::sqlx::query(
+            "UPDATE output_baskets SET number_of_desired_utxos = ?, minimum_desired_utxo_value = ?",
+        )
+        .bind(wanted)
+        .bind(minimum)
+        .execute(storage.writer())
+        .await
+        .unwrap();
+        let start = std::time::Instant::now();
+        let built = pay_once(&storage, user_id, 1_000).await.unwrap();
+        println!(
+            "{wanted} of {minimum}: {} coins, {} outputs, {:?}",
+            built.0.len(),
+            built.1.len(),
+            start.elapsed()
+        );
+        built
+    };
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        send.send(runtime.block_on(payment)).unwrap();
+    });
+    let within = std::time::Duration::from_secs(20);
+    let built = answer.recv_timeout(within);
+    built.unwrap_or_else(|e| panic!("a basket that asks {wanted} of {minimum}: {e}"))
+}
+
+/// The change an action makes ends where its coins do: a basket that asks far
+/// more is answered as one that asks a little more than they hold.
+#[test]
+fn a_basket_that_asks_more_change_than_the_coins_hold_is_answered() {
+    let little = over_a_wish(200, 10_000);
+    // Ten coins of 100,000: 1,000 paid, 2,500 in the first, 10,000 in each.
+    assert_eq!((little.0.len(), little.1.len()), (10, 1 + 100));
+    assert_eq!(over_a_wish(2_000_000_000, 10_000), little);
+    assert_eq!(over_a_wish(i32::MAX, 10_000), little);
+}
+
+/// Where the coins hold more, an action makes 1,000 change outputs and no
+/// more, whatever it takes, and a wallet signs that many by default.
+#[test]
+fn an_action_makes_a_bounded_number_of_change_outputs() {
+    let limit = crate::wallet::WalletOptions::default().max_change_outputs;
+    assert!(MOST_CHANGE_OUTPUTS <= limit as usize);
+    for wanted in [1_010, 1_011, 2_000_000_000, i32::MAX] {
+        let built = over_a_wish(wanted, 0);
+        assert_eq!((built.0.len(), built.1.len() - 1), (1, 1_000), "{wanted}");
+    }
+    // Under the bound: the ten coins held are counted, the one taken made up.
+    let under = over_a_wish(900, 0);
+    assert_eq!((under.0.len(), under.1.len() - 1), (1, 900 - 10 + 1));
+}
+
+/// A stored count below nothing asks for no more change.
+#[test]
+fn a_basket_that_asks_less_than_nothing_asks_for_no_change() {
+    let none = over_a_wish(0, 10_000);
+    for wanted in [-1, -5, i32::MIN + 9, i32::MIN] {
+        assert_eq!(over_a_wish(wanted, 10_000), none, "{wanted}");
+    }
+}
