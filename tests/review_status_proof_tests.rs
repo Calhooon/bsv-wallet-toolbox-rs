@@ -334,7 +334,7 @@ async fn a_synced_proof_with_no_answer_moves_neither_word() {
 async fn an_invalid_request_without_a_proof_still_fails() {
     let headers = Arc::new(Headers::default());
     let s = one_store(Some(headers.clone())).await;
-    let txid = seed(&s, 5, "unproven", 1, "invalid").await;
+    let txid = seed(&s, 5, "sending", 1, "invalid").await;
     MonitorStorage::review_status(&*s).await.unwrap();
     let after = rows(&s, &txid).await;
     assert!(after.starts_with("tx failed"), "{after}");

@@ -1092,6 +1092,17 @@ async fn broadcast_chain(
     (a_txid, d_txid, coin_a, change_d)
 }
 
+/// `txid` waits to be sent: no broadcaster took it.
+async fn nobody_took(wallet: &Wallet<StorageSqlx, MockWalletServices>, txid: &str) {
+    for statement in [
+        "UPDATE transactions SET status = 'sending' WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?",
+    ] {
+        let set = sqlx::query(statement).bind(txid);
+        set.execute(wallet.storage().writer()).await.unwrap();
+    }
+}
+
 /// `(transaction status, req status)` of `txid`.
 async fn tx_and_req(
     wallet: &Wallet<StorageSqlx, MockWalletServices>,
@@ -1107,59 +1118,44 @@ async fn tx_and_req(
     .unwrap()
 }
 
-/// Review 3 F1 of bsv-wallet-cli #44: abortAction on a broadcast transaction
-/// commits the root's abort, then retires its descendants. A busy at that
-/// retirement is after a committed write, so it is never the call's error
-/// (a `WalletBusy` would have the host repeat a call whose repeat refuses,
-/// the root being `failed`): the abort answers its success, the marker
-/// `post_commit_retire_failed` is logged with the txid, the descendant stays
-/// `unproven`, and the monitor's review-status pass retires it; a second pass
-/// finds nothing.
+/// A fault in the write that ends `txid`, until [`uncut`].
+async fn cut(wallet: &Wallet<StorageSqlx, MockWalletServices>, txid: &str) {
+    let trigger = format!(
+        "CREATE TRIGGER cut BEFORE UPDATE OF status ON transactions \
+         WHEN NEW.status = 'failed' AND OLD.txid = '{txid}' \
+         BEGIN SELECT RAISE(ABORT, 'cut'); END"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(trigger))
+        .execute(wallet.storage().writer())
+        .await
+        .unwrap();
+}
+
+async fn uncut(wallet: &Wallet<StorageSqlx, MockWalletServices>) {
+    sqlx::query("DROP TRIGGER cut")
+        .execute(wallet.storage().writer())
+        .await
+        .unwrap();
+}
+
+/// An abort of a broadcast transaction and the end of what is built on it are
+/// one write (#944): a fault at the descendant is the call's error and nothing
+/// of the abort is written, so the call repeated ends both.
 #[tokio::test]
-async fn a_busy_retirement_after_a_broadcast_abort_is_its_success_and_review_status_finishes_it() {
+async fn a_fault_at_a_descendants_end_is_the_aborts_and_the_abort_repeated_ends_both() {
     let (_dir, wallet) = wallet().await;
     let (a_txid, d_txid, coin_a, change_d) = broadcast_chain(&wallet, "abort-retire").await;
     // #165: this recovery path starts with a built root that no instance accepted.
-    sqlx::query("UPDATE transactions SET status = 'sending' WHERE txid = ?")
-        .bind(&a_txid)
-        .execute(wallet.storage().writer())
-        .await
-        .unwrap();
-    sqlx::query("UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?")
-        .bind(&a_txid)
-        .execute(wallet.storage().writer())
-        .await
-        .unwrap();
-    let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _capture = tracing::subscriber::set_default(LogCapture(logs.clone()));
-
-    wallet.storage().busy_next_descendant_retire();
-    let result = wallet
-        .abort_action(
+    nobody_took(&wallet, &a_txid).await;
+    nobody_took(&wallet, &d_txid).await;
+    let abort = || {
+        wallet.abort_action(
             AbortActionArgs {
                 reference: "abort-retire".to_string(),
             },
             Some(ORIGINATOR),
         )
-        .await;
-    assert!(
-        matches!(result, Ok(AbortActionResult { aborted: true })),
-        "the abort is committed: its success, never WalletBusy; got {result:?}"
-    );
-    let marked = logs
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|line| line.contains("post_commit_retire_failed"))
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(marked.len(), 1, "{marked:?}");
-    assert!(
-        marked[0].contains(&a_txid) && marked[0].contains("Store busy: sqlite code 5"),
-        "{}",
-        marked[0]
-    );
-
+    };
     let spendable = |output_id: i64| {
         let pool = wallet.storage().pool().clone();
         async move {
@@ -1170,33 +1166,35 @@ async fn a_busy_retirement_after_a_broadcast_abort_is_its_success_and_review_sta
                 .unwrap()
         }
     };
+    cut(&wallet, &d_txid).await;
+    assert!(abort().await.is_err(), "the fault is the call's");
+    assert_eq!(
+        tx_and_req(&wallet, &a_txid).await,
+        ("sending".to_string(), "unsent".to_string()),
+        "nothing of the abort is written"
+    );
+    assert!(!spendable(coin_a).await, "the root holds its input");
+    assert_eq!(
+        tx_and_req(&wallet, &d_txid).await,
+        ("sending".to_string(), "unsent".to_string()),
+    );
+    assert!(spendable(change_d).await);
+    uncut(&wallet).await;
+
+    let result = abort().await;
+    assert!(
+        matches!(result, Ok(AbortActionResult { aborted: true })),
+        "{result:?}"
+    );
     assert_eq!(
         tx_and_req(&wallet, &a_txid).await,
         ("failed".to_string(), "invalid".to_string()),
-        "the root's abort committed"
     );
     assert!(spendable(coin_a).await, "the root's input released");
     assert_eq!(
         tx_and_req(&wallet, &d_txid).await,
-        ("unproven".to_string(), "unmined".to_string()),
-        "the descendant not yet retired"
-    );
-    assert!(spendable(change_d).await);
-
-    let review = crate::storage::MonitorStorage::review_status(wallet.storage())
-        .await
-        .unwrap();
-    assert!(
-        review
-            .log
-            .contains("Retired the unproven descendants of 1 failed transactions"),
-        "{}",
-        review.log
-    );
-    assert_eq!(
-        tx_and_req(&wallet, &d_txid).await,
         ("failed".to_string(), "invalid".to_string()),
-        "the review-status pass retired the descendant"
+        "the abort ended the descendant"
     );
     assert!(
         !spendable(change_d).await,
@@ -1755,28 +1753,24 @@ async fn review_status_with_a_completed_descendant_is_quiet_every_pass() {
     );
 }
 
-/// Review 4 G4: `retire_one_poisoned` writes the req, then the transaction's
-/// status. A retirement cut between the two (a busy, a process dying) leaves
-/// an `invalid` req on a live row, and the next pass finishes it: its first
-/// check fails the row. In the other order the cut would leave a `failed`
-/// row with its req `unmined`, which no check revisits.
+/// The status review ends a descendant an older store left in one write: a
+/// fault in it leaves the descendant whole, and the next pass ends it.
 #[tokio::test]
-async fn a_retirement_cut_between_its_two_writes_is_finished_by_the_next_pass() {
+async fn a_fault_in_a_retirement_leaves_the_descendant_whole_for_the_next_pass() {
     let (_dir, wallet) = wallet().await;
     let (a_txid, d_txid, _, change_d) = broadcast_chain(&wallet, "g4").await;
+    nobody_took(&wallet, &d_txid).await;
     fail_root(&wallet, &a_txid, "invalid").await;
 
-    wallet.storage().cut_next_retirement();
-    let cut = crate::storage::MonitorStorage::review_status(wallet.storage()).await;
-    assert!(
-        matches!(cut, Err(crate::Error::StoreBusy { .. })),
-        "the pass was cut: {cut:?}"
-    );
+    cut(&wallet, &d_txid).await;
+    let faulted = crate::storage::MonitorStorage::review_status(wallet.storage()).await;
+    assert!(faulted.is_err(), "{faulted:?}");
     assert_eq!(
         tx_and_req(&wallet, &d_txid).await,
-        ("unproven".to_string(), "invalid".to_string()),
-        "cut after the req, before the status"
+        ("sending".to_string(), "unsent".to_string()),
+        "neither its row nor its request is written"
     );
+    uncut(&wallet).await;
 
     crate::storage::MonitorStorage::review_status(wallet.storage())
         .await

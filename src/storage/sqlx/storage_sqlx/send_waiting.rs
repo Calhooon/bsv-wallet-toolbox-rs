@@ -62,7 +62,7 @@ pub(in crate::storage::sqlx) fn history_object(
 
 /// EACH KIND OF NOTE A RULE READS, asked of one note of the request of a txid.
 /// A rule that comes to read another names it here.
-const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 4] = [
+const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 5] = [
     // A broadcaster took the payment: the guard of the abort and the retire.
     history_has_acceptance,
     // Its bytes were handed to one: the recovery of what it was built on.
@@ -72,7 +72,17 @@ const READ_BY_A_RULE: [fn(&serde_json::Value, &str) -> bool; 4] = [
     |note, _| super::super::post_record::is_submission_started(note),
     // No path proves it: the proof pass says so once.
     |note, _| note["what"] == NOTE_PATH_PROVES_NOTHING,
+    // It is not offered over an ended ancestor: the send-waiting pass says so
+    // once.
+    |note, _| note["what"] == NOTE_NOT_OFFERED,
 ];
+
+/// The note of a request that waits and is not offered: a transaction it is
+/// built on has ended (`ancestor`), and the end left it (`ended_line`).
+const NOTE_NOT_OFFERED: &str = "notOfferedOverEnded";
+
+/// The note of a request ended beside its transaction, which had ended.
+const NOTE_ENDED_WITH_ITS_TRANSACTION: &str = "endedWithItsTransaction";
 
 /// Cuts `notes`, of the request of `txid`, to [`REQ_HISTORY_NOTES_KEPT`]: the
 /// newest, and however old it is the newest of each kind a rule reads
@@ -177,8 +187,12 @@ impl StorageSqlx {
         words: serde_json::Value,
         now: chrono::DateTime<chrono::Utc>,
         services: &dyn crate::services::WalletServices,
+        post: &crate::storage::PostInFlight,
     ) -> Result<SendWithResult> {
         let stays = self.record_send_waiting_hint(req, met, words, now).await?;
+        // The post's words are written: it is in flight no more, and holds
+        // nothing against the end below.
+        post.release();
         let word = if stays {
             "sending"
         } else {
@@ -299,6 +313,88 @@ impl StorageSqlx {
 }
 
 impl StorageSqlx {
+    /// A REQUEST THAT WAITS BESIDE AN ENDED TRANSACTION, as a sync or an older
+    /// store leaves it: every row of its txid is `failed`, so nothing sends it
+    /// and nothing else would end it. It ends here, `invalid`, with its note.
+    /// Answers their txids. Asked by a pass with something to do: one with
+    /// nothing due pays nothing.
+    async fn end_waiting_beside_ended(&self) -> Result<Vec<String>> {
+        const BESIDE_ENDED: &str = "status IN ('unsent', 'sending') \
+             AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid) \
+             AND NOT EXISTS (SELECT 1 FROM transactions t \
+                             WHERE t.txid = r.txid AND t.status <> 'failed')";
+        let read = format!("SELECT r.txid FROM proven_tx_reqs r WHERE {BESIDE_ENDED}");
+        let beside: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(read))
+            .fetch_all(self.pool())
+            .await?;
+        let mut ended = Vec::new();
+        let again =
+            format!("SELECT history FROM proven_tx_reqs r WHERE r.txid = ? AND {BESIDE_ENDED}");
+        for txid in beside {
+            let mut tx = self.write_tx().await?;
+            // Read again in this write: a take may have raised it meanwhile.
+            let history: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(again.as_str()))
+                .bind(&txid)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(history) = history else {
+                continue;
+            };
+            let now = chrono::Utc::now();
+            let note = serde_json::json!({
+                "when": now.to_rfc3339(),
+                "what": NOTE_ENDED_WITH_ITS_TRANSACTION,
+            });
+            sqlx::query(
+                "UPDATE proven_tx_reqs SET status = 'invalid', history = ?, updated_at = ? \
+                 WHERE txid = ?",
+            )
+            .bind(append_req_history_note(&history, &txid, note))
+            .bind(now)
+            .bind(&txid)
+            .execute(&mut *tx)
+            .await?;
+            commit(tx).await?;
+            tracing::warn!(
+                txid = %txid,
+                marker = "request_ended_with_its_transaction",
+                "send_waiting: a request that waited beside an ended transaction is ended"
+            );
+            ended.push(txid);
+        }
+        Ok(ended)
+    }
+
+    /// `req` waits and is not offered, `ancestor` having ended: said on its
+    /// history and in the log once for each ancestor. It goes on waiting: a
+    /// proof settles it, or the status review ends it.
+    async fn not_offered_over(&self, req: &TableProvenTxReq, ancestor: &str) -> Result<()> {
+        let history = history_object(&req.history);
+        let notes = history.get("notes").and_then(|notes| notes.as_array());
+        let said = notes
+            .into_iter()
+            .flatten()
+            .any(|note| note["what"] == NOTE_NOT_OFFERED && note["ancestor"] == ancestor);
+        if said {
+            return Ok(());
+        }
+        tracing::warn!(
+            txid = %req.txid,
+            ended = %ancestor,
+            marker = "failed_ancestor_not_posted",
+            "send_waiting: built on a transaction that has ended; not posted while that one is"
+        );
+        self.note_on_req_history(
+            &req.txid,
+            serde_json::json!({
+                "when": chrono::Utc::now().to_rfc3339(),
+                "what": NOTE_NOT_OFFERED,
+                "ancestor": ancestor,
+            }),
+        )
+        .await
+    }
+
     pub(super) async fn send_waiting_transactions_impl(
         &self,
         min_transaction_age: Duration,
@@ -325,10 +421,19 @@ impl StorageSqlx {
         // Only the payments due by their schedule, and none while the
         // broadcasters are left alone.
         let now = chrono::Utc::now();
-        let acts = self.waiting_due(reqs, now).await?;
+        let mut acts = self.waiting_due(reqs, now).await?;
 
         if acts.is_empty() {
             return Ok(None);
+        }
+
+        let mut send_with_results = Vec::new();
+        for txid in self.end_waiting_beside_ended().await? {
+            acts.retain(|act| act.txid() != txid);
+            send_with_results.push(SendWithResult {
+                txid,
+                status: "failed".to_string(),
+            });
         }
 
         let services = self.get_services()?;
@@ -338,7 +443,6 @@ impl StorageSqlx {
             acts.len()
         );
 
-        let mut send_with_results = Vec::new();
         // Has a broadcaster answered in this pass?
         let mut heard = false;
         // What the monitor tells of this pass beside its results.
@@ -441,12 +545,9 @@ impl StorageSqlx {
                     // A failed ancestor: the stored inputBEEF carries the
                     // same dead lineage, so there is no fallback and no
                     // post (bsv-wallet-toolbox-rs #42 point 4).
-                    Err(e @ Error::FailedAncestor { .. }) => {
-                        tracing::warn!(
-                            txid = %req.txid,
-                            marker = "failed_ancestor_not_posted",
-                            "send_waiting: {e}; not posted"
-                        );
+                    Err(Error::FailedAncestor { txid }) => {
+                        drop(conn);
+                        self.not_offered_over(req, &txid).await?;
                         continue;
                     }
                     Err(e) => {
@@ -557,20 +658,17 @@ impl StorageSqlx {
                 .await?;
                 commit(tx).await?;
             } else if let Some((PostStart::Refused(ended), _)) = start {
-                // Nothing is written: the request is as it was.
+                // No start is written.
                 drop(tx);
-                tracing::warn!(
-                    txid = %req.txid,
-                    ended = %ended,
-                    marker = "failed_ancestor_not_posted",
-                    "send_waiting: the bundle carries a transaction that has ended; not posted"
-                );
-                // Its own row has ended: the caller hears that word.
+                // Its own row has ended: the caller hears that word, and the
+                // next pass ends its request.
                 if ended.eq_ignore_ascii_case(&req.txid) {
                     send_with_results.push(SendWithResult {
                         txid: req.txid.clone(),
                         status: "failed".to_string(),
                     });
+                } else {
+                    self.not_offered_over(req, &ended).await?;
                 }
                 continue;
             } else {
@@ -695,6 +793,7 @@ impl StorageSqlx {
                                     post_beef_words(&results_vec),
                                     now,
                                     &*services,
+                                    &in_flight,
                                 )
                                 .await?;
                             tracing::warn!(
@@ -749,6 +848,7 @@ impl StorageSqlx {
                                     post_beef_words(&results_vec),
                                     now,
                                     &*services,
+                                    &in_flight,
                                 )
                                 .await?;
                             let competitors: Vec<String> = results_vec
@@ -781,6 +881,7 @@ impl StorageSqlx {
                                     post_beef_words(&results_vec),
                                     now,
                                     &*services,
+                                    &in_flight,
                                 )
                                 .await?;
                             tracing::warn!(
@@ -815,6 +916,7 @@ impl StorageSqlx {
                             serde_json::json!([{ "error": e.to_string() }]),
                             now,
                             &*services,
+                            &in_flight,
                         )
                         .await?;
 

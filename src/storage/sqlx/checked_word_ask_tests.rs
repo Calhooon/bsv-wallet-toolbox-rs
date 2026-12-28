@@ -35,16 +35,21 @@ enum Asked {
     None,
 }
 
-/// Y's row raised by a take, then R's unrecorded proof row; the tracker the
-/// word will ask set. Returns R's txid.
-async fn taken_then_competitor(c: &Cell, asked: Asked) -> String {
-    assert_eq!(take(c).await, TakeApplied::Applied);
-    assert_eq!(read(c).await.y_row, "unproven");
+/// Y's row, raised by a take where `taken`, then R's unrecorded proof row;
+/// the tracker the word will ask set. Returns R's txid.
+async fn then_competitor(c: &Cell, taken: bool, asked: Asked) -> String {
+    if taken {
+        assert_eq!(take(c).await, TakeApplied::Applied);
+    }
+    let word = if taken { "unproven" } else { "sending" };
+    assert_eq!(read(c).await.y_row, word);
     let height = match asked {
         Asked::Refutes => 950,
         _ => HEIGHT,
     };
     let r = z_r_proven_unrecorded(c, height).await;
+    // The seed writes rows alone: the doors index the bytes they store.
+    c.s.index_inputs_again().await.unwrap();
     match asked {
         Asked::Confirms | Asked::Refutes => {}
         Asked::Errs => c.s.set_chain_tracker(Arc::new(ErringTracker)).await,
@@ -95,41 +100,48 @@ async fn x_coin(c: &Cell) -> (bool, Option<i64>) {
     .unwrap()
 }
 
-/// (h1) The tracker confirms R's root: Y's row ends on it, and the word's
-/// write records the root.
+/// (h1) The tracker confirms R's root, at the depth the store asks: Y's row
+/// ends on it, whether a broadcaster took P or not, and the word's write
+/// records the root.
 #[tokio::test]
 async fn a_word_beside_an_unrecorded_proof_the_tracker_confirms_ends_the_row() {
-    let c = seed("sending").await;
-    let r = taken_then_competitor(&c, Asked::Confirms).await;
-    assert!(write_word(&c, Writer::Refusal).await);
-    let got = read(&c).await;
-    assert_eq!(
-        (got.y_row.as_str(), got.y_out_spendable),
-        ("failed", false),
-        "{got:?}"
-    );
-    assert!(checked(&c, &r).await, "the word's write recorded R's root");
-    assert!(notes(&c, ENDED_BESIDE_UNCHECKED_PROOF).await.is_empty());
+    for taken in [false, true] {
+        let c = seed("sending").await;
+        let r = then_competitor(&c, taken, Asked::Confirms).await;
+        assert!(write_word(&c, Writer::Refusal).await);
+        let got = read(&c).await;
+        assert_eq!(
+            (got.y_row.as_str(), got.y_out_spendable),
+            ("failed", false),
+            "taken {taken}: {got:?}"
+        );
+        assert!(checked(&c, &r).await, "the word's write recorded R's root");
+        assert!(notes(&c, ENDED_BESIDE_UNCHECKED_PROOF).await.is_empty());
+    }
 }
 
 /// (h2) The tracker refutes R's root: no evidence, Y's row keeps its word.
+/// The wallet's own row ends on the word where nobody took P, and stands
+/// where a broadcaster did.
 #[tokio::test]
 async fn a_word_beside_an_unrecorded_proof_the_tracker_refutes_keeps_the_row() {
-    let c = seed("sending").await;
-    let r = taken_then_competitor(&c, Asked::Refutes).await;
-    assert!(write_word(&c, Writer::Refusal).await);
-    let got = read(&c).await;
-    assert_eq!(
-        (got.x_row.as_str(), got.y_row.as_str(), got.y_out_spendable),
-        ("failed", "unproven", true),
-        "{got:?}"
-    );
-    assert!(!checked(&c, &r).await, "no record");
-    assert!(notes(&c, ENDED_BESIDE_UNCHECKED_PROOF).await.is_empty());
+    for (taken, x_row, y_row) in [(false, "failed", "sending"), (true, "unproven", "unproven")] {
+        let c = seed("sending").await;
+        let r = then_competitor(&c, taken, Asked::Refutes).await;
+        assert_eq!(write_word(&c, Writer::Refusal).await, !taken);
+        let got = read(&c).await;
+        assert_eq!(
+            (got.x_row.as_str(), got.y_row.as_str(), got.y_out_spendable),
+            (x_row, y_row, true),
+            "{got:?}"
+        );
+        assert!(!checked(&c, &r).await, "no record");
+        assert!(notes(&c, ENDED_BESIDE_UNCHECKED_PROOF).await.is_empty());
+    }
 }
 
-/// (h3) No tracker, and one that errs: R's proof counts as evidence (Y's
-/// row `failed`), recorded on the request as a proof this store had not
+/// (h3) No tracker, and one that errs, beside a P nobody took: R's proof
+/// counts as evidence (Y's row `failed`), recorded on the request as a proof this store had not
 /// checked, under its keys; no root-check record and no `spent-proven`
 /// mark written on its account. P's own checked proof then completes Y's
 /// row.
@@ -137,7 +149,7 @@ async fn a_word_beside_an_unrecorded_proof_the_tracker_refutes_keeps_the_row() {
 async fn a_word_beside_an_unrecorded_proof_no_tracker_answers_ends_the_row_unchecked() {
     for asked in [Asked::None, Asked::Errs] {
         let c = seed("sending").await;
-        let r = taken_then_competitor(&c, asked).await;
+        let r = then_competitor(&c, false, asked).await;
         assert!(write_word(&c, Writer::Refusal).await, "{asked:?}");
         let got = read(&c).await;
         assert_eq!(
@@ -162,6 +174,25 @@ async fn a_word_beside_an_unrecorded_proof_no_tracker_answers_ends_the_row_unche
         c.s.set_chain_tracker(Arc::new(tracker)).await;
         p_proven(&c).await;
         y_counted(&c).await;
+    }
+}
+
+/// (h3) beside a P a broadcaster took: a proof nobody checked is no evidence
+/// against it, and both rows stand.
+#[tokio::test]
+async fn a_word_beside_an_unchecked_proof_ends_no_row_a_broadcaster_took() {
+    for asked in [Asked::None, Asked::Errs] {
+        let c = seed("sending").await;
+        let r = then_competitor(&c, true, asked).await;
+        assert!(!write_word(&c, Writer::Refusal).await, "{asked:?}");
+        let got = read(&c).await;
+        assert_eq!(
+            (got.x_row.as_str(), got.y_row.as_str(), got.y_out_spendable),
+            ("unproven", "unproven", true),
+            "{asked:?}: {got:?}"
+        );
+        assert!(notes(&c, ENDED_BESIDE_UNCHECKED_PROOF).await.is_empty());
+        assert!(!checked(&c, &r).await, "{asked:?}: no record");
     }
 }
 

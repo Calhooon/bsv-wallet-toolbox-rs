@@ -269,7 +269,7 @@ impl MonitorStorage for StorageSqlx {
             txid,
             serde_json::json!({
                 "when": chrono::Utc::now().to_rfc3339(),
-                "what": "broadcasterRefusalHint",
+                "what": super::super::abort_recovery::REFUSAL_HINT,
                 "provider": provider,
                 "doubleSpend": double_spend,
             }),

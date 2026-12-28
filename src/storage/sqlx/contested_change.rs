@@ -20,7 +20,8 @@
 //! What a transaction spends is read from its bytes (`spends`): a coin's row
 //! names one spender of it, and may name the wrong one. Each write in which a
 //! transaction COMES TO STAND calls [`record_standing_on`] and each in which
-//! one ENDS calls [`record_ended_on`]; between them they keep one
+//! one ENDS goes through
+//! `ended_line`, which calls [`record_ended_with`]; between them they keep one
 //! `monitor_events` row for each transaction and coin that may be withheld.
 //! Everything else is read when a coin is looked for
 //! ([`withheld_change_on`]), so nothing has to be opened again and no
@@ -676,47 +677,41 @@ pub(crate) async fn ask_for_proof_on(
     Ok(())
 }
 
-/// THE ONE FUNCTION OF A TRANSACTION THAT ENDS, called in the write that
-/// ends `transaction_id`: its records go (they are written again if it comes
-/// to stand again), and each transaction that stands on one of its outputs
-/// is recorded, whose change is withheld from here on.
-pub(crate) async fn record_ended_on(
-    conn: &mut SqliteConnection,
-    transaction_id: i64,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
-    let line = spends::built_on(conn, &[transaction_id]).await?;
-    record_ended_with(conn, &line, transaction_id, now).await
-}
-
-/// [`record_ended_on`], `line`, what is built on it, read by the caller.
+/// THE RECORDS OF TRANSACTIONS THAT END, `ids`, in the write that ends them
+/// (`ended_line::end_on`, its one caller): their own go (they are written
+/// again if one comes to stand again), and each transaction that stands on one
+/// of their outputs is recorded, whose change is withheld from here on. `line`
+/// is what is built on them, and says already that they have ended.
 pub(crate) async fn record_ended_with(
     conn: &mut SqliteConnection,
     line: &Line,
-    transaction_id: i64,
+    ids: &[i64],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     sqlx::query(
         "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother' \
-         AND CASE WHEN json_valid(details) THEN json_extract(details, '$.transactionId') END = ?",
+         AND CASE WHEN json_valid(details) THEN json_extract(details, '$.transactionId') END \
+             IN (SELECT value FROM json_each(?))",
     )
-    .bind(transaction_id)
+    .bind(serde_json::to_string(ids)?)
     .execute(&mut *conn)
     .await?;
     let mined = line.mined();
-    for (vout, child) in line.children(transaction_id) {
-        if !line.stands(child, &mined) {
-            continue;
-        }
-        let coin: Option<i64> = sqlx::query_scalar(
-            "SELECT output_id FROM outputs WHERE transaction_id = ? AND vout = ?",
-        )
-        .bind(transaction_id)
-        .bind(i64::from(vout))
-        .fetch_optional(&mut *conn)
-        .await?;
-        if let Some(coin) = coin {
-            record_on(conn, child, coin, now).await?;
+    for id in ids {
+        for (vout, child) in line.children(*id) {
+            if !line.stands(child, &mined) {
+                continue;
+            }
+            let coin: Option<i64> = sqlx::query_scalar(
+                "SELECT output_id FROM outputs WHERE transaction_id = ? AND vout = ?",
+            )
+            .bind(id)
+            .bind(i64::from(vout))
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(coin) = coin {
+                record_on(conn, child, coin, now).await?;
+            }
         }
     }
     // It may be the last one whose bytes could not be read.

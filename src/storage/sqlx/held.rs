@@ -1,0 +1,353 @@
+//! WHAT A BROADCASTER HOLDS, AND WHAT SHOWS IT DEAD (#944). One definition,
+//! read by `abortAction` and by every road that writes a transaction `failed`.
+//!
+//! HELD. A broadcaster may hold a payment where the store has a take of it
+//! on record ([`super::abort_action::stored_accepting_word`]: the status a
+//! take writes, a word in its history, a broadcaster's or a tracker's row, a
+//! proof), or where its post record does not say that every broadcaster keeps
+//! nothing of it (`PostRecord::left`: in flight, not reported, a word short
+//! of a refusal). A payment one that is held is built on is held with it: the
+//! post of the one carried the other whole.
+//!
+//! DEAD. A held payment is over on a checked proof of another transaction
+//! that spends a coin it spends, or a coin something it is built on spends,
+//! at the depth this store asks of every proof (`monitor_state`, the proof
+//! gate). Nothing else is evidence: no broadcaster's word, no status source's
+//! not knowing it, no request that reads `invalid`, no host's word, no age
+//! and no count.
+//!
+//! So a held payment ends on that evidence alone, whatever road asks for its
+//! end, and does not end because what it is built on ended.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use sqlx::SqliteConnection;
+
+use super::abort_action::stored_accepting_word;
+use super::contested_change::shown_mined_txid_on;
+use super::spends::Line;
+use super::storage_sqlx::StorageSqlx;
+use crate::error::{Error, Result};
+
+/// The word for a transaction that a mined one built on it shows in the chain.
+const SHOWN_WORD: &str = "a transaction built on it is proven";
+
+/// Why a broadcaster may hold a transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeldWord {
+    /// A take, or a proof, on record.
+    Accepted(String),
+    /// The post record cannot say that no broadcaster has it.
+    MayHaveLeft(String),
+}
+
+impl HeldWord {
+    /// The word itself.
+    pub fn word(&self) -> &str {
+        match self {
+            Self::Accepted(word) | Self::MayHaveLeft(word) => word,
+        }
+    }
+}
+
+/// A transaction of a line that a broadcaster may hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub word: HeldWord,
+    /// The transaction built on it whose word this is, where it is not its
+    /// own.
+    pub through: Option<String>,
+}
+
+impl Held {
+    /// Held by its own record.
+    pub fn itself(word: HeldWord) -> Self {
+        Self {
+            word,
+            through: None,
+        }
+    }
+
+    /// Whether a take or a proof of the transaction itself is on record: no
+    /// service is asked of one that is.
+    pub fn on_record(&self) -> bool {
+        self.through.is_none() && matches!(self.word, HeldWord::Accepted(_))
+    }
+
+    /// The reason, for a report and a log.
+    pub fn why(&self) -> String {
+        let said = match &self.word {
+            HeldWord::Accepted(word) => format!("has a recorded acceptance ({word})"),
+            HeldWord::MayHaveLeft(word) => format!("was {word}"),
+        };
+        match &self.through {
+            None => format!("it {said}"),
+            Some(txid) => format!("transaction {txid}, built on it, {said}"),
+        }
+    }
+
+    /// The refusal of `operation` on `txid`; `what` is what the operation
+    /// does to a transaction ("aborted").
+    pub fn refusal(&self, operation: &str, txid: &str, what: &str) -> Error {
+        Error::InvalidTransactionStatus(match (&self.word, &self.through) {
+            (HeldWord::Accepted(word), None) => format!(
+                "cannot {operation}: transaction {txid} has a recorded acceptance ({word}); only a transaction never accepted can be retired"
+            ),
+            (HeldWord::MayHaveLeft(word), None) => format!(
+                "cannot {operation}: transaction {txid} was {word}; only a transaction every broadcaster keeps nothing of can be {what}"
+            ),
+            (_, Some(_)) => format!(
+                "cannot {operation}: transaction {txid} is held: {}; only a transaction every broadcaster keeps nothing of can be {what}",
+                self.why()
+            ),
+        })
+    }
+}
+
+impl StorageSqlx {
+    /// Whether a broadcaster may hold `txid` itself, and why.
+    async fn held_word_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+    ) -> Result<Option<HeldWord>> {
+        if let Some(word) = stored_accepting_word(conn, txid).await? {
+            return Ok(Some(HeldWord::Accepted(word)));
+        }
+        let record = self.post_record_on(conn, txid).await?;
+        Ok(record.left().map(HeldWord::MayHaveLeft))
+    }
+
+    /// Which of `ids` and of what is built on them is held and not shown
+    /// dead: each itself, or through one built on it. `line` holds them all
+    /// (`spends::built_on`). One that ended before is not held, and an action
+    /// not signed yet has no bytes to hold.
+    pub(super) async fn held_on(
+        &self,
+        conn: &mut SqliteConnection,
+        line: &Line,
+        ids: &[i64],
+    ) -> Result<HashMap<i64, Held>> {
+        let walked = line.walk(ids);
+        let mut asked: BTreeSet<i64> = ids.iter().copied().collect();
+        asked.extend(walked.iter().map(|(id, _)| *id));
+        let mut held: HashMap<i64, Held> = HashMap::new();
+        let shown = line.shown();
+        for id in &asked {
+            let Some(member) = line.members.get(id).filter(|m| m.status != "failed") else {
+                continue;
+            };
+            let Some(txid) = member.txid.as_deref().filter(|txid| !txid.is_empty()) else {
+                continue;
+            };
+            let in_chain = line.shown_by_another(*id, &shown);
+            let word = match self.held_word_on(conn, txid).await? {
+                Some(HeldWord::Accepted(word)) => HeldWord::Accepted(word),
+                // The chain's word goes ahead of what the post record cannot
+                // say.
+                _ if in_chain => HeldWord::Accepted(SHOWN_WORD.to_string()),
+                Some(word) => word,
+                None => continue,
+            };
+            let settled = in_chain || member.status == "completed";
+            if settled || !beaten_at_depth_on(conn, txid).await? {
+                held.insert(*id, Held::itself(word));
+            }
+        }
+        if held.is_empty() {
+            return Ok(held);
+        }
+        // What each is built on, within the line.
+        let mut makers: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (maker, _, by) in &line.spends {
+            makers.entry(*by).or_default().push(*maker);
+        }
+        let mut next: Vec<i64> = held.keys().copied().collect();
+        next.sort_unstable();
+        while let Some(id) = next.pop() {
+            let through = match &held[&id].through {
+                None => line.members[&id].txid.clone(),
+                through => through.clone(),
+            };
+            let word = held[&id].word.clone();
+            for maker in makers.get(&id).into_iter().flatten() {
+                if !held.contains_key(maker) {
+                    let (word, through) = (word.clone(), through.clone());
+                    held.insert(*maker, Held { word, through });
+                    next.push(*maker);
+                }
+            }
+        }
+        held.retain(|id, _| line.members[id].status != "failed");
+        Ok(held)
+    }
+
+    /// [`Self::held_on`] of every row of `txid`, the first of them that is
+    /// held: for a road that would end a payment on a word.
+    pub(super) async fn held_txid_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+    ) -> Result<Option<Held>> {
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT transaction_id FROM transactions WHERE txid = ? ORDER BY transaction_id",
+        )
+        .bind(txid)
+        .fetch_all(&mut *conn)
+        .await?;
+        let line = super::spends::built_on(conn, &rows).await?;
+        let mut held = self.held_on(conn, &line, &rows).await?;
+        Ok(rows.iter().find_map(|id| held.remove(id)))
+    }
+
+    /// [`Self::held_txid_on`] for a host's retire, which ends the request of
+    /// `txid` and those rows of it that were sent. Where a row stands that the
+    /// retire does not end (one that reads as never sent), what is on record
+    /// of it holds it whatever has beaten it: its request is not ended beside
+    /// it. Where no row stands, by what is on record of it.
+    pub(super) async fn held_request_on(
+        &self,
+        conn: &mut SqliteConnection,
+        txid: &str,
+    ) -> Result<Option<Held>> {
+        let held = self.held_txid_on(conn, txid).await?;
+        let (stands, sent): (bool, bool) = sqlx::query_as(
+            "SELECT COUNT(*) > 0, COALESCE(SUM(status IN ('sending', 'unproven')), 0) > 0 \
+             FROM transactions WHERE txid = ? AND status <> 'failed'",
+        )
+        .bind(txid)
+        .fetch_one(&mut *conn)
+        .await?;
+        if held.is_some() || sent {
+            return Ok(held);
+        }
+        if stands {
+            return Ok(self.held_word_on(conn, txid).await?.map(Held::itself));
+        }
+        let word = match stored_accepting_word(conn, txid).await? {
+            Some(word) => word,
+            None if shown_mined_txid_on(conn, txid).await? => SHOWN_WORD.to_string(),
+            None => return Ok(None),
+        };
+        let beaten = beaten_at_depth_on(conn, txid).await?;
+        Ok((!beaten).then(|| Held::itself(HeldWord::Accepted(word))))
+    }
+}
+
+/// The place in `?1` (`[txid, vout]` each) of each coin another transaction
+/// than `?2` spends, on a proof this store checked, no higher than `?3`.
+fn lost_sql() -> String {
+    format!(
+        "SELECT coin.key FROM json_each(?1) coin \
+           CROSS JOIN tx_inputs i ON i.source_txid = coin.value ->> 0 \
+             AND i.source_vout = coin.value ->> 1 AND i.vin IS NOT NULL AND i.txid <> ?2 \
+           CROSS JOIN {} WHERE p.txid = i.txid AND p.height <= ?3",
+        super::held_receipts::CHECKED_PROOF_JOIN
+    )
+}
+
+/// Whether a checked proof, at the depth this store asks, shows that `txid`
+/// can never be mined: one of another transaction that spends a coin it
+/// spends, or a coin that something it is built on spends, no further up than
+/// a `completed` one. Read from the bytes the store holds and its own proofs;
+/// a coin marked spent with no such proof is no evidence, and nobody is asked.
+pub(crate) async fn beaten_at_depth_on(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+    let gate = super::monitor_state::read_proof_gate_on(conn).await?;
+    if gate == 0 {
+        return Ok(false);
+    }
+    let beaten = format!("SELECT EXISTS ({})", lost_sql());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut next = vec![txid.to_ascii_lowercase()];
+    while let Some(txid) = next.pop() {
+        if !seen.insert(txid.clone()) {
+            continue;
+        }
+        let Some(tx) = super::abort_recovery::held_transaction_on(conn, &txid).await? else {
+            continue;
+        };
+        let coins = super::competitor_proof::inputs_of(&tx);
+        let sources = serde_json::to_string(&coins)?;
+        let is_beaten: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(beaten.as_str()))
+            .bind(&sources)
+            .bind(&txid)
+            .bind(i64::from(gate))
+            .fetch_one(&mut *conn)
+            .await?;
+        if is_beaten {
+            return Ok(true);
+        }
+        let parents: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT lower(t.txid) FROM json_each(?) coin \
+             CROSS JOIN transactions t ON t.txid IN (coin.value ->> 0, upper(coin.value ->> 0)) \
+             WHERE t.status <> 'completed'",
+        )
+        .bind(&sources)
+        .fetch_all(&mut *conn)
+        .await?;
+        next.extend(parents);
+    }
+    Ok(false)
+}
+
+/// Why a coin an ended transaction spent is no coin to give back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lost {
+    /// Another transaction spends it, on the evidence that ends a payment.
+    ToAnother,
+    /// What makes it is shown dead on that evidence.
+    NeverMade,
+}
+
+/// Which of `outputs`, the coins the transaction `txid` spent, are not to be
+/// given back when it ends. What makes them is read where `makers`, for a
+/// payment that was sent.
+pub(super) async fn lost_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    outputs: &[i64],
+    makers: bool,
+) -> Result<Vec<(i64, Lost)>> {
+    let gate = super::monitor_state::read_proof_gate_on(conn).await?;
+    if gate == 0 || outputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let coins: Vec<(i64, String, i64, String)> = sqlx::query_as(
+        "SELECT o.output_id, lower(COALESCE(NULLIF(o.txid, ''), m.txid)), o.vout, m.status \
+         FROM json_each(?) asked CROSS JOIN outputs o ON o.output_id = asked.value \
+         CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
+         WHERE m.txid IS NOT NULL",
+    )
+    .bind(serde_json::to_string(outputs)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    let outpoints: Vec<(&str, i64)> = coins.iter().map(|(_, t, v, _)| (t.as_str(), *v)).collect();
+    let spent: HashSet<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(lost_sql()))
+        .bind(serde_json::to_string(&outpoints)?)
+        .bind(txid.to_ascii_lowercase())
+        .bind(i64::from(gate))
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+    let mut lost = Vec::new();
+    let mut dead: HashMap<&str, bool> = HashMap::new();
+    for (at, (output, maker, _, status)) in coins.iter().enumerate() {
+        if spent.contains(&(at as i64)) {
+            lost.push((*output, Lost::ToAnother));
+            continue;
+        }
+        if !makers || status == "completed" {
+            continue;
+        }
+        let is_dead = match dead.get(maker.as_str()) {
+            Some(is_dead) => *is_dead,
+            None => beaten_at_depth_on(conn, maker).await?,
+        };
+        dead.insert(maker, is_dead);
+        if is_dead {
+            lost.push((*output, Lost::NeverMade));
+        }
+    }
+    Ok(lost)
+}

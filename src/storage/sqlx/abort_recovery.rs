@@ -342,6 +342,9 @@ impl StorageSqlx {
     }
 }
 
+/// The note of a broadcaster's refusal heard outside a post: a hint.
+pub(super) const REFUSAL_HINT: &str = "broadcasterRefusalHint";
+
 /// The notes on a request's history that record bytes handed to an
 /// instance: the door's post, the wallet's own post (its stored post's
 /// words and its immediate post's hint), send-waiting's post, a refusal
@@ -355,7 +358,7 @@ const POST_NOTES: [&str; 8] = [
     "processActionPost",
     "immediateBroadcastHint",
     "sendWaitingHint",
-    "broadcasterRefusalHint",
+    REFUSAL_HINT,
     "lostProofAnnounce",
     super::storage_sqlx::OFFERED_AGAIN_NOTE,
 ];
