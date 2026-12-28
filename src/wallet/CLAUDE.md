@@ -1119,9 +1119,12 @@ unconfirmed graph is inside the BEEF, its inputs and scripts inside
 holds; a transaction at its block's offset 0 is 100 blocks deep; bsv-rs's
 stream verifier judges the structure, the proofs and each unproven input
 under the network's `ChainParams` with the doors' 2^31 work budget per
-input and the reference's 16 MiB of stack memory; a spend of a coin proven
-below the network's Genesis is a failure here, whatever bsv-rs answers
-(`pre_genesis_spend`, #1076). A failure drops the
+input and the reference's 16 MiB of stack memory. Before it runs, a BEEF
+that holds an unproven spend of a coin made below the network's Genesis is
+a failure, wherever the spend stands and whatever else the BEEF holds, a
+spend past a budget included (`spends_a_pre_genesis_coin`, #1076): the
+coin's height is that of the earliest BUMP that carries its txid, and a
+transaction of 64 bytes has none. A failure drops the
 output; an answer past 512 outputs, 1 MiB of one BEEF or 16 MiB in all
 answers none, and so does one with a spend that stopped at the memory or the
 work budget, which was not judged (#972; `evidenceError`,
@@ -1144,7 +1147,7 @@ earlier pass held is asked again (the reference's second `verify`, `:612`),
 and a second output at the same outpoint is dropped (`:700`). Before #495 the door matched the
 `decrypted_fields` a resolver supplied, which no real overlay entry fills, so
 attribute discovery against a real overlay found nothing (#494). No cache is kept (`docs/ARCHITECTURE.md` D30). Witnesses:
-`lookup_evidence_tests.rs`, `discovery_evidence_tests.rs`,
+`lookup_evidence_tests.rs`, `lookup_pre_genesis_tests.rs`, `discovery_evidence_tests.rs`,
 `discovery_decrypt_tests.rs`, `lookup_decode_tests.rs`.
 
 The attribute path binds the overlay's answer to the query before the
