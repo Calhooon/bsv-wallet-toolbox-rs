@@ -603,7 +603,16 @@ impl StorageSqlx {
             )));
         };
         super::super::proof_completion::complete_on_proof(&mut tx, &proof, now).await?;
+        let checked_root = computed_root.to_string();
+        if let Some(roots) = pass {
+            for owed in roots.owed_with(txid, &checked_root, block_height) {
+                super::monitor_state::owe_proof_check_on(&mut tx, &owed).await?;
+            }
+        }
         commit(tx).await?;
+        if let Some(roots) = pass {
+            roots.wrote(txid, &checked_root, block_height);
+        }
 
         Ok(ProofIngestOutcome::Ingested(TxSynchronizedStatus {
             txid: txid.to_string(),

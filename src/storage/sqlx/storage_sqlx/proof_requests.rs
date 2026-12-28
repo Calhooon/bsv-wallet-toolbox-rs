@@ -65,6 +65,14 @@ impl StorageSqlx {
     /// of this wallet's own transactions: the triage, the attempt count and
     /// the proof fetch.
     pub(super) async fn synchronize_own_reqs(&self) -> Result<Vec<TxSynchronizedStatus>> {
+        // The roots confirmed during this call, and dropped with it.
+        let roots = self.get_chain_tracker().await.map(PassRoots::new);
+        // What the last pass could not confirm at its end comes first, so a
+        // proof taken back is asked after again below.
+        if let Some(roots) = &roots {
+            self.settle_owed_proofs(roots).await;
+        }
+
         // Receive-proof gap (2026-08-29): a proof-less transaction with NO
         // req is invisible to the walk below. Repair first (bounded,
         // idempotent), so this very pass can triage what it adopted. A
@@ -135,10 +143,17 @@ impl StorageSqlx {
         let txids: Vec<String> = reqs.iter().map(|r| r.txid.clone()).collect();
         let triage_result = services.get_status_for_txids(&txids, false).await;
 
-        let roots = self.get_chain_tracker().await.map(PassRoots::new);
-        let results = self
+        let proven = self
             .prove_triaged(&reqs, &triage_result, services.as_ref(), roots.as_ref())
-            .await?;
+            .await;
+        // Whatever ended the loop, what it wrote is confirmed, and ahead of
+        // the offers, which build on what is proven.
+        let demoted = match &roots {
+            Some(roots) => self.settle_owed_proofs(roots).await,
+            None => Default::default(),
+        };
+        let mut results = proven?;
+        results.retain(|proven| !demoted.contains(&proven.txid));
         // After the proofs, so an offer never keeps one waiting, and never
         // an error of theirs: what is not offered now stays due.
         if let Err(e) = self
@@ -148,6 +163,19 @@ impl StorageSqlx {
             tracing::warn!(error = %e, "synchronize_transaction_statuses: the re-asks of taken payments ended early");
         }
         Ok(results)
+    }
+
+    /// [`Self::put_owed_proof_checks`] to the header service itself, never
+    /// from what the pass holds. A store that fails here ends no pass: the
+    /// questions stay owed. Answers the transactions whose proof is gone.
+    async fn settle_owed_proofs(&self, roots: &PassRoots) -> std::collections::HashSet<String> {
+        match self.put_owed_proof_checks(roots.header_service()).await {
+            Ok(demoted) => demoted,
+            Err(e) => {
+                tracing::warn!(error = %e, marker = "proof_check_owed", "proof pass: the proofs to confirm were not settled; the next pass asks");
+                Default::default()
+            }
+        }
     }
 
     /// The pass asked at the processed height `gate`: whether it was the
