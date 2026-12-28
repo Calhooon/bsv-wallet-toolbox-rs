@@ -19,6 +19,7 @@ use bsv_wallet_toolbox_rs::services::*;
 use bsv_wallet_toolbox_rs::storage::sqlx::PoisonOutcome;
 use bsv_wallet_toolbox_rs::{
     MonitorStorage, Result as ToolboxResult, StorageSqlx, WalletStorageProvider,
+    WalletStorageWriter,
 };
 use standing::*;
 
@@ -578,9 +579,20 @@ enum Against {
     NobodyAnswers,
     /// P ended on X's proof, and the depth asked was raised since.
     EndedOnEvidence,
+    /// P was given up, and X is proven short of the depth.
+    GivenUpAndShort,
     /// P was given up and no copy of its bytes hashes to its txid.
     NoBytes,
 }
+
+const EVERY_AGAINST: [Against; 6] = [
+    Against::ShortOfTheGate,
+    Against::ConfirmedWhenAsked,
+    Against::NobodyAnswers,
+    Against::EndedOnEvidence,
+    Against::GivenUpAndShort,
+    Against::NoBytes,
+];
 
 async fn against(what: Against) -> Line {
     let line = line().await;
@@ -602,7 +614,11 @@ async fn against(what: Against) -> Line {
             sql(store, request, &line.p).await;
         }
         _ => {
-            proof_row(store, &x, what == Against::ShortOfTheGate).await;
+            if what == Against::GivenUpAndShort {
+                abort(&line.w, &line.p).await;
+            }
+            let asked = [Against::ConfirmedWhenAsked, Against::NobodyAnswers];
+            proof_row(store, &x, !asked.contains(&what)).await;
             sqlx::query(
                 "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, \
                  version, lock_time, description, txid, raw_tx) \
@@ -644,18 +660,12 @@ async fn memory(store: &StorageSqlx, txid: &str) -> Vec<String> {
 }
 
 /// A status source holds P and its word cannot be applied: the raise answers
-/// no, the retire of the chain retires nothing and says why, nothing is
-/// recorded, and each later call answers as if the source had not been asked.
+/// no, the retire of the chain, a dry run too, retires nothing and says why,
+/// nothing is recorded, and each later call answers as if the source had not been asked.
 #[tokio::test]
 async fn a_sources_word_that_is_not_applied_is_not_recorded_and_changes_no_later_answer() {
     let mut wrong = Vec::new();
-    for what in [
-        Against::ShortOfTheGate,
-        Against::ConfirmedWhenAsked,
-        Against::NobodyAnswers,
-        Against::EndedOnEvidence,
-        Against::NoBytes,
-    ] {
+    for what in EVERY_AGAINST {
         for then in ["abort", "retire", "chain"] {
             let mut answers = Vec::new();
             for call in ["none", "raise", "chain", "dry run"] {
@@ -670,15 +680,10 @@ async fn a_sources_word_that_is_not_applied_is_not_recorded_and_changes_no_later
                         let real = call == "chain";
                         let done = store.retire_poisoned_chain(&known, p, "invalid", real);
                         let report = done.await.unwrap();
-                        match real {
-                            true => {
-                                report.outcome == PoisonOutcome::Held
-                                    && !report.executed
-                                    && report.left.len() == 1
-                                    && report.left[0].txid == *p
-                            }
-                            false => report.outcome == PoisonOutcome::Alive,
-                        }
+                        report.outcome == PoisonOutcome::Held
+                            && !report.executed
+                            && report.left.len() == 1
+                            && report.left[0].txid == *p
                     }
                 };
                 let after = (read(&line).await, memory(store, p).await);
@@ -703,6 +708,74 @@ async fn a_sources_word_that_is_not_applied_is_not_recorded_and_changes_no_later
                         "{what:?} {call}, {then}: {answer}\n  not {without}"
                     ));
                 }
+            }
+        }
+    }
+    told(&wrong);
+}
+
+/// The bytes of a store's file and of the log beside it.
+fn bytes_of(file: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    let log = file.with_extension("db-wal");
+    (
+        std::fs::read(file).unwrap(),
+        std::fs::read(log).unwrap_or_default(),
+    )
+}
+
+/// Where a status source holds the root, the dry run of a chain's retire
+/// answers the report the real run answers, whether the source's word can be
+/// applied or not, and leaves the store's file and its log byte for byte.
+#[tokio::test]
+async fn a_dry_run_answers_what_the_real_run_answers_and_writes_nothing() {
+    let mut wrong = Vec::new();
+    let folder = tempfile::tempdir().unwrap();
+    for what in EVERY_AGAINST.into_iter().map(Some).chain([None]) {
+        for word in ["known", "mined"] {
+            let line = match what {
+                Some(what) => against(what).await,
+                None => line().await,
+            };
+            let p = &line.p;
+            let file = folder.path().join(format!("{what:?}-{word}.db"));
+            // `mode`: else the copy of a store in memory is in memory too.
+            let into = format!("file:{}?mode=rwc", file.display());
+            let copy = sqlx::query("VACUUM INTO ?").bind(into);
+            copy.execute(line.store.writer()).await.unwrap();
+            let store = StorageSqlx::open(file.to_str().unwrap()).await.unwrap();
+            store.make_available().await.unwrap();
+            match what {
+                Some(Against::NobodyAnswers) => {
+                    store
+                        .set_chain_tracker(std::sync::Arc::new(NoHeaders))
+                        .await
+                }
+                _ => store.set_chain_tracker(std::sync::Arc::new(Headers)).await,
+            }
+            let holds = says(p, word, false);
+            // Held throughout: a dry run that took the writer would be refused.
+            let writer = store.write_tx().await.unwrap();
+            let before = bytes_of(&file);
+            let dry = store.retire_poisoned_chain(&holds, p, "invalid", false);
+            let dry = dry.await.unwrap();
+            if bytes_of(&file) != before {
+                wrong.push(format!("{what:?} {word}: the dry run wrote"));
+            }
+            writer.rollback().await.unwrap();
+            let real = store.retire_poisoned_chain(&holds, p, "invalid", true);
+            let real = real.await.unwrap();
+            if bytes_of(&file) == before {
+                wrong.push(format!("{what:?} {word}: the real run's write is not seen"));
+            }
+            let expected = match what {
+                Some(_) => PoisonOutcome::Held,
+                None => PoisonOutcome::Alive,
+            };
+            if dry != real || real.outcome != expected {
+                wrong.push(format!(
+                    "{what:?} {word}: dry {:?} left {:?}\n  real {:?} left {:?}",
+                    dry.outcome, dry.left, real.outcome, real.left
+                ));
             }
         }
     }

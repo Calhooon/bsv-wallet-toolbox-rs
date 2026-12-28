@@ -494,20 +494,16 @@ pub(crate) async fn apply_take_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<TakeApplied> {
     let txid = check.txid.as_str();
-    if let Some(refused) = standing_refusal_on(conn, check, takers, now).await? {
-        return Ok(refused);
-    }
-    if let Some(refused) = beaten_refusal_on(conn, txid, takers, now).await? {
-        return Ok(refused);
-    }
     // THE RULE BY STATE (`abort_recovery`): each `failed` outgoing row of
     // the txid is read in this write. Released on no evidence, a row is
     // recovered here; its inputs still locked, it stays ended with its free
     // inputs marked spent by it again.
-    let failed = super::abort_recovery::failed_outgoing_rows(conn, txid, &check.outpoints).await?;
-    if let Some(refused) = row_refusal_on(conn, txid, &failed, takers, now).await? {
-        return Ok(refused);
-    }
+    let failed = match judge_take_on(conn, check, takers).await? {
+        TakeJudged::Applies(failed) => failed,
+        TakeJudged::Not(against) => {
+            return note_not_applied(conn, check, against, takers, now).await
+        }
+    };
     super::abort_recovery::recover_released_on(
         conn,
         txid,
@@ -542,18 +538,64 @@ pub(crate) async fn apply_take_on(
     Ok(TakeApplied::Applied)
 }
 
-/// A competitor's checked proof standing (the lookup's): the take refused.
-/// One the lookup could not decide (no tracker answered), or one stored
-/// after it (the indexed read run again in this write, whose root no
-/// tracker was asked for): the take waits, written nothing but a note, and
-/// a later take reads its root.
-async fn standing_refusal_on(
+/// What a take meets, read and not written.
+enum TakeJudged {
+    /// It applies; the `failed` outgoing rows of the txid, by their state.
+    Applies(Vec<super::abort_recovery::FailedRow>),
+    /// It does not.
+    Not(Against),
+}
+
+/// Why a take is not applied.
+enum Against {
+    /// A competitor's checked proof stands (the lookup's).
+    Standing(StandingCompetitor),
+    /// A stored competitor's root is not answered for: the lookup could not
+    /// decide it, or it was stored after the lookup (`why`). A later take
+    /// reads its root.
+    Waits {
+        competitor: String,
+        why: &'static str,
+    },
+    /// A status source's word alone, where a checked proof at the depth this
+    /// store asks has beaten the transaction, itself or through what it is
+    /// built on (`held.rs`). A broadcaster's own take is recorded as ever:
+    /// what is held on it ends on the same evidence.
+    Beaten,
+    /// A competitor's checked proof is on record as a verdict against these
+    /// `failed` outgoing rows of the txid.
+    Evidence(Vec<i64>),
+    /// These `failed` outgoing rows are to be read by their inputs, and no
+    /// held copy hashes to the txid.
+    NoBytes(Vec<i64>),
+}
+
+/// Whether the write that applies a take would apply `takers`' now: that
+/// write's own judgement, with nothing written.
+pub(crate) async fn take_applies_on(
     conn: &mut SqliteConnection,
     check: &CompetitorCheck,
     takers: &[(&str, &str)],
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<TakeApplied>> {
+) -> Result<bool> {
+    let judged = judge_take_on(conn, check, takers).await?;
+    Ok(matches!(judged, TakeJudged::Applies(_)))
+}
+
+/// THE ONE JUDGEMENT OF A TAKE. Reads alone: the write that applies one asks
+/// it on its own connection, a caller that only wants the answer on a
+/// reader's.
+async fn judge_take_on(
+    conn: &mut SqliteConnection,
+    check: &CompetitorCheck,
+    takers: &[(&str, &str)],
+) -> Result<TakeJudged> {
+    use super::abort_recovery::{failed_outgoing_rows, held_transaction_on, FailedState};
     let txid = check.txid.as_str();
+    if let Some(standing) = &check.standing {
+        return Ok(TakeJudged::Not(Against::Standing(standing.clone())));
+    }
+    // The lookup's indexed read again: a competitor stored after it is one no
+    // tracker was asked about.
     let late = stored_competitors(&mut *conn, txid, &check.outpoints)
         .await?
         .into_iter()
@@ -565,111 +607,105 @@ async fn standing_refusal_on(
         (None, Some(late)) => Some((late, "storedAfterLookup")),
         (None, None) => None,
     };
-    let Some(standing) = check.standing.as_ref() else {
-        let Some((competitor, why)) = waiting else {
-            return Ok(None);
-        };
-        note_take_waits(conn, txid, &competitor, why, takers, now).await?;
-        tracing::warn!(
-            txid = %txid,
-            competitor = %competitor,
-            why,
-            marker = "take_waits_competitor_root",
-            "a take beside a stored competitor proof whose root is not answered for: nothing raised, asked again"
-        );
-        return Ok(Some(TakeApplied::Withheld));
-    };
-    let competitor = standing.txid.clone();
-    if let Some(root) = &standing.unrecorded_root {
-        // A stored proof the tracker confirmed now: recorded in this write,
-        // so the next read is a record's.
-        super::proof_root_checks::confirm_held_root_on(conn, &competitor, standing.height, root)
-            .await?;
+    if let Some((competitor, why)) = waiting {
+        return Ok(TakeJudged::Not(Against::Waits { competitor, why }));
     }
-    note_take_refused(conn, txid, Some(&competitor), &[], takers, now).await?;
-    tracing::warn!(
-        txid = %txid,
-        competitor = %competitor,
-        marker = "take_refused_competitor_proof",
-        "a take heard while a competitor's checked proof stands: nothing raised"
-    );
-    Ok(Some(TakeApplied::Refused {
-        competitor: Some(competitor),
-    }))
-}
-
-/// A status source's word alone, refused where a checked proof at the depth
-/// this store asks has beaten the transaction, itself or through what it is
-/// built on (`held.rs`). A broadcaster's own take is recorded as ever: what is
-/// held on it ends on the same evidence.
-async fn beaten_refusal_on(
-    conn: &mut SqliteConnection,
-    txid: &str,
-    takers: &[(&str, &str)],
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<TakeApplied>> {
     let from_a_source = |(provider, _): &(&str, &str)| *provider == BROADCAST_PROVIDER_CHAIN;
-    if takers.is_empty() || !takers.iter().all(from_a_source) {
-        return Ok(None);
+    if !takers.is_empty()
+        && takers.iter().all(from_a_source)
+        && super::held::beaten_at_depth_on(conn, txid).await?
+    {
+        return Ok(TakeJudged::Not(Against::Beaten));
     }
-    if !super::held::beaten_at_depth_on(conn, txid).await? {
-        return Ok(None);
+    let failed = failed_outgoing_rows(conn, txid, &check.outpoints).await?;
+    let evidence = failed.iter().filter(|r| r.state == FailedState::Evidence);
+    let evidence: Vec<i64> = evidence.map(|r| r.transaction_id).collect();
+    if !evidence.is_empty() {
+        return Ok(TakeJudged::Not(Against::Evidence(evidence)));
     }
-    note_take_refused(conn, txid, None, &[], takers, now).await?;
-    tracing::warn!(
-        txid = %txid,
-        marker = "take_refused_beaten",
-        "a status source holds a transaction a checked proof has beaten: nothing raised"
-    );
-    Ok(Some(TakeApplied::Refused { competitor: None }))
+    if !failed.is_empty() && held_transaction_on(conn, txid).await?.is_none() {
+        let rows = failed.iter().map(|r| r.transaction_id).collect();
+        return Ok(TakeJudged::Not(Against::NoBytes(rows)));
+    }
+    Ok(TakeJudged::Applies(failed))
 }
 
-/// The take refused by the txid's `failed` outgoing rows: a competitor's
-/// checked proof on record against one of them as a verdict refuses it as
-/// a standing one does; a row to read by its inputs with no held copy that
-/// hashes to the txid withholds it (nothing of the take is written).
-async fn row_refusal_on(
+/// A take that is not applied writes its note alone, on the request's history
+/// (and the root the tracker confirmed now of a competitor with no record of
+/// it, so the next read is a record's).
+async fn note_not_applied(
     conn: &mut SqliteConnection,
-    txid: &str,
-    failed: &[super::abort_recovery::FailedRow],
+    check: &CompetitorCheck,
+    against: Against,
     takers: &[(&str, &str)],
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<TakeApplied>> {
-    let evidence: Vec<i64> = failed
-        .iter()
-        .filter(|r| r.state == super::abort_recovery::FailedState::Evidence)
-        .map(|r| r.transaction_id)
-        .collect();
-    if !evidence.is_empty() {
-        note_take_refused(conn, txid, None, &evidence, takers, now).await?;
-        tracing::warn!(
-            txid = %txid,
-            rows = ?evidence,
-            marker = "take_refused_evidence_on_record",
-            "a take heard while a competitor's checked proof is on record: nothing raised"
-        );
-        return Ok(Some(TakeApplied::Refused { competitor: None }));
+) -> Result<TakeApplied> {
+    let txid = check.txid.as_str();
+    match against {
+        Against::Standing(standing) => {
+            let competitor = standing.txid;
+            if let Some(root) = &standing.unrecorded_root {
+                super::proof_root_checks::confirm_held_root_on(
+                    conn,
+                    &competitor,
+                    standing.height,
+                    root,
+                )
+                .await?;
+            }
+            note_take_refused(conn, txid, Some(&competitor), &[], takers, now).await?;
+            tracing::warn!(
+                txid = %txid,
+                competitor = %competitor,
+                marker = "take_refused_competitor_proof",
+                "a take heard while a competitor's checked proof stands: nothing raised"
+            );
+            Ok(TakeApplied::Refused {
+                competitor: Some(competitor),
+            })
+        }
+        Against::Waits { competitor, why } => {
+            note_take_waits(conn, txid, &competitor, why, takers, now).await?;
+            tracing::warn!(
+                txid = %txid,
+                competitor = %competitor,
+                why,
+                marker = "take_waits_competitor_root",
+                "a take beside a stored competitor proof whose root is not answered for: nothing raised, asked again"
+            );
+            Ok(TakeApplied::Withheld)
+        }
+        Against::Beaten => {
+            note_take_refused(conn, txid, None, &[], takers, now).await?;
+            tracing::warn!(
+                txid = %txid,
+                marker = "take_refused_beaten",
+                "a status source holds a transaction a checked proof has beaten: nothing raised"
+            );
+            Ok(TakeApplied::Refused { competitor: None })
+        }
+        Against::Evidence(rows) => {
+            note_take_refused(conn, txid, None, &rows, takers, now).await?;
+            tracing::warn!(
+                txid = %txid,
+                rows = ?rows,
+                marker = "take_refused_evidence_on_record",
+                "a take heard while a competitor's checked proof is on record: nothing raised"
+            );
+            Ok(TakeApplied::Refused { competitor: None })
+        }
+        Against::NoBytes(rows) => {
+            let note = serde_json::json!({
+                "what": "takeNotRecovered",
+                "when": now.to_rfc3339(),
+                "why": "noHeldBytesHashToTxid",
+                "transactionIds": rows,
+                "takers": takers.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            });
+            super::abort_recovery::note_request_on(conn, txid, note).await?;
+            Ok(TakeApplied::Withheld)
+        }
     }
-    if failed.is_empty()
-        || super::abort_recovery::held_transaction_on(conn, txid)
-            .await?
-            .is_some()
-    {
-        return Ok(None);
-    }
-    super::abort_recovery::note_request_on(
-        conn,
-        txid,
-        serde_json::json!({
-            "what": "takeNotRecovered",
-            "when": now.to_rfc3339(),
-            "why": "noHeldBytesHashToTxid",
-            "transactionIds": failed.iter().map(|r| r.transaction_id).collect::<Vec<_>>(),
-            "takers": takers.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
-        }),
-    )
-    .await?;
-    Ok(Some(TakeApplied::Withheld))
 }
 
 /// The rows of `txid` a take lifts (`rows`; a take with evidence on record

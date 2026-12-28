@@ -60,7 +60,7 @@ use crate::services::broadcast_memory::{
 };
 use crate::services::WalletServices;
 
-use super::competitor_proof::{apply_take_on, TakeRows};
+use super::competitor_proof::{take_applies_on, TakeRows};
 use super::ended_line::{double_spends_of, end_rows_on, end_these_on, ending_of, With};
 use super::held::{beaten_at_depth_on, Held};
 use super::spends::Line;
@@ -72,6 +72,9 @@ const CLIMBABLE_STATUSES: &[&str] = &["unproven", "sending", "nosend", "failed"]
 
 /// Pause between two chain lookups of a climb (WhatsOnChain's public rate).
 const CLIMB_PACE: Duration = Duration::from_millis(350);
+
+/// A status source's word of a transaction it holds, as a take is given.
+const A_SOURCES_WORD: [(&str, &str); 1] = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
 
 /// The longest climb (a wallet's unproven chain is rarely deeper).
 const CLIMB_LIMIT: usize = 64;
@@ -136,7 +139,7 @@ pub enum PoisonOutcome {
     },
     /// A broadcaster may hold the root, itself or through a transaction built
     /// on it: nothing is touched, as `abortAction` refuses it. Also where the
-    /// status service knows it and that word could not be applied.
+    /// status service knows it and that word cannot be applied.
     /// [`PoisonReport::left`] says who is held and why.
     Held,
     /// The chain was retired (or, on a dry run, would be), but those of
@@ -383,7 +386,13 @@ impl StorageSqlx {
                         } else {
                             BROADCAST_STATUS_SEEN
                         };
-                        if self.would_take(parent).await {
+                        // Recorded only where it would be applied. A fault is a
+                        // no: the word is a note, never the climb's error.
+                        let applies = self.would_take(parent).await.unwrap_or_else(|e| {
+                            tracing::warn!(txid = %parent, error = %e, "poisoned chain: a source's word of a parent was not recorded");
+                            false
+                        });
+                        if applies {
                             let chain = BROADCAST_PROVIDER_CHAIN;
                             self.record_broadcast_status_quiet(parent, chain, status)
                                 .await;
@@ -440,23 +449,13 @@ impl StorageSqlx {
         Ok((current, climbed))
     }
 
-    /// Whether a source's word of `txid` would be applied: the write that
-    /// applies a take, undone. Only then is the word recorded. A fault is
-    /// logged and is a no: the word is a note, never the climb's error.
-    async fn would_take(&self, txid: &str) -> bool {
-        let read = async {
-            let check = self.competitor_check(txid, None).await?;
-            let word = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
-            let mut write = self.write_tx().await?;
-            let taken = apply_take_on(&mut write, &check, &word, TakeRows::Held, Utc::now());
-            let taken = taken.await?;
-            write.rollback().await?;
-            Ok(taken.applied())
-        };
-        read.await.unwrap_or_else(|e: crate::Error| {
-            tracing::warn!(txid = %txid, error = %e, "poisoned chain: a source's word of a parent was not recorded");
-            false
-        })
+    /// Whether a source's word of `txid` would be applied, by the judgement of
+    /// the write that applies a take (`competitor_proof`). A header service is
+    /// asked of a stored competitor; nothing is written.
+    async fn would_take(&self, txid: &str) -> Result<bool> {
+        let check = self.competitor_check(txid, None).await?;
+        let mut conn = self.pool().acquire().await?;
+        take_applies_on(&mut conn, &check, &A_SOURCES_WORD).await
     }
 
     /// [`StorageSqlx::retire_poisoned_chain`] from the topmost absent
@@ -486,8 +485,10 @@ impl StorageSqlx {
     /// for a phantom, `"doubleSpend"` for a named competitor), but one that
     /// reads `doubleSpend` keeps it; descendants
     /// always get `"invalid"`. With `execute == false` nothing is written:
-    /// the report says what would happen (the root's alive check still runs,
-    /// so a dry run never proposes retiring a live transaction).
+    /// the report's outcome, `chain` and `left` are those a real run would
+    /// answer (the root's alive check still runs, and whether the source's
+    /// word could be applied is judged, so a dry run never proposes retiring
+    /// a live transaction, nor calls one alive that a real run would leave).
     pub async fn retire_poisoned_chain(
         &self,
         services: &dyn WalletServices,
@@ -532,7 +533,8 @@ impl StorageSqlx {
     }
 
     /// The alive check of a root: what the status source says of it, its word
-    /// applied where `raise`. Without `raise` nothing is written.
+    /// applied where `raise`. Without `raise` the answer is the same, whether
+    /// that word would be applied is judged, and nothing is written.
     async fn held_by_a_source(
         &self,
         services: &dyn WalletServices,
@@ -552,11 +554,17 @@ impl StorageSqlx {
             return Ok(SourceWord::DoesNotHold);
         }
         drop(conn);
-        let word = [(BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN)];
-        if raise && !self.apply_take(txid, &word, TakeRows::Held).await? {
-            return Ok(SourceWord::NotApplied);
-        }
-        Ok(SourceWord::Holds)
+        let applies = match raise {
+            true => {
+                self.apply_take(txid, &A_SOURCES_WORD, TakeRows::Held)
+                    .await?
+            }
+            false => self.would_take(txid).await?,
+        };
+        Ok(match applies {
+            true => SourceWord::Holds,
+            false => SourceWord::NotApplied,
+        })
     }
 
     /// The retire of a chain, of the set `judged` alone where one is given.
@@ -732,9 +740,10 @@ impl StorageSqlx {
 /// What a status source's word came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceWord {
-    /// It holds the transaction, and its word is applied.
+    /// It holds the transaction, and its word is applied (on a dry run, would
+    /// be).
     Holds,
-    /// It holds the transaction, and its word was refused or withheld.
+    /// It holds the transaction, and its word is refused or withheld.
     NotApplied,
     /// It does not hold it, or a checked proof has beaten it.
     DoesNotHold,
@@ -768,7 +777,7 @@ impl Chain {
         let left = root.map(|root| LeftTx {
             txid: root.txid.clone(),
             transaction_id: root.transaction_id,
-            why: "a status source holds it, and its word could not be applied: the request's history says why".to_string(),
+            why: "a status source holds it, and its word cannot be applied: a real run notes why in the request's history".to_string(),
         });
         report.left = left.collect();
         report
