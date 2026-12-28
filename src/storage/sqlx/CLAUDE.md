@@ -659,7 +659,7 @@ receive door, the create pre-check and the signer, writes nothing and ends
 nothing (`*_past_the_memory_budget`, one a place; `memory_decline.rs`).
 It passes `work_limit: Some(2^31)` units per input
 (#487: one unit per opcode reached plus each byte hashed and, since bsv-rs
-0.10, each byte written onto either stack; at 0.10.0 the costliest input the
+0.10, each byte written onto either stack; at 0.12.0 the costliest input the
 corpus accepts spends 99,901,997, 4.7% of the figure, and a P2PKH input of a
 10 MB transaction 10,000,681); at the doors the transaction's inputs share a total
 of the same 2^31. Both bounds are bsv-rs's one policy type since the beta.5
