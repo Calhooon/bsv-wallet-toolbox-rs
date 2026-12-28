@@ -1769,6 +1769,18 @@ impl WalletStorageReader for WalletStorageManager {
         .await
     }
 
+    async fn received_standing(
+        &self,
+        auth: &AuthId,
+        txid: &str,
+    ) -> Result<Option<crate::storage::ReceivedStanding>> {
+        self.run_as_reader(|active| async move {
+            let on_active = self.auth_on(&active, auth).await?;
+            active.received_standing(&on_active, txid).await
+        })
+        .await
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,

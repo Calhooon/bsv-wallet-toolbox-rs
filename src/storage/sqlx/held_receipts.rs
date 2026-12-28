@@ -27,6 +27,7 @@
 
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
+use crate::storage::{ReceivedStanding, ReceivedState, ReceivedWord};
 use crate::Result;
 
 /// The `broadcast_seen` words that follow a node's own validation: a node
@@ -111,6 +112,43 @@ pub(crate) async fn held_on_its_bytes(conn: &mut SqliteConnection, txid: &str) -
     .fetch_one(&mut *conn)
     .await?;
     Ok(received && only_held_receipts(conn, txid).await? && !a_node_holds(conn, txid).await?)
+}
+
+/// Where the user's received payment `txid` stands, and the strongest word
+/// on record for it; `None` where the user holds no received row of it.
+pub(crate) async fn standing_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    txid: &str,
+) -> Result<Option<ReceivedStanding>> {
+    let sql = format!(
+        "SELECT t.status, {}, {}, \
+                EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = t.txid AND status = 'accepted') \
+         FROM transactions t WHERE t.user_id = ? AND t.txid = ? AND t.is_outgoing = 0 \
+         ORDER BY t.status = 'failed', t.transaction_id DESC LIMIT 1",
+        checked_proof_condition("t.txid"),
+        node_condition("t.txid")
+    );
+    let row: Option<(String, bool, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(
+        row.map(|(status, proven, node, accepted)| ReceivedStanding {
+            state: match status.as_str() {
+                "failed" => ReceivedState::Ended,
+                "unproven" | "completed" => ReceivedState::Taken,
+                _ => ReceivedState::Held,
+            },
+            word: match (proven, node, accepted) {
+                (true, _, _) => ReceivedWord::CheckedProof,
+                (_, true, _) => ReceivedWord::Node,
+                (_, _, true) => ReceivedWord::Broadcaster,
+                _ => ReceivedWord::NoBroadcaster,
+            },
+        }),
+    )
 }
 
 /// Is `txid`, as a received payment, taken ([`taken_condition`])? A received transaction with no checked proof that

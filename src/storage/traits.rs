@@ -702,6 +702,23 @@ pub trait WalletStorageReader: Send + Sync {
         ))
     }
 
+    /// Where the received payment `txid` stands (#1010): held, taken or
+    /// ended, and the strongest word it stands on. `None` for a txid the
+    /// wallet holds no received payment of. It reads only and asks no
+    /// service. A storage that keeps no such record answers
+    /// `InvalidOperation`, and so does a remote store (`StorageClient`): the
+    /// storage wire has no method for it, and none is sent.
+    async fn received_standing(
+        &self,
+        auth: &AuthId,
+        txid: &str,
+    ) -> Result<Option<crate::storage::ReceivedStanding>> {
+        let _ = (auth, txid);
+        Err(crate::Error::InvalidOperation(
+            "this storage does not answer where a received payment stands".to_string(),
+        ))
+    }
+
     /// Find transactions matching criteria.
     async fn find_transactions(&self, args: FindTransactionsArgs) -> Result<Vec<TableTransaction>>;
 

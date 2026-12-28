@@ -785,6 +785,18 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         ))
     }
 
+    /// A remote store does not answer it: the storage wire has no method for
+    /// it, and none is sent.
+    async fn received_standing(
+        &self,
+        _auth: &AuthId,
+        _txid: &str,
+    ) -> Result<Option<crate::storage::ReceivedStanding>> {
+        Err(Error::InvalidOperation(
+            "a remote store does not answer where a received payment stands".to_string(),
+        ))
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,
