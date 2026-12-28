@@ -107,9 +107,9 @@ pub use storage::{classify_broadcast_results, BroadcastOutcome};
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub use storage::{
     chain_knowledge, locked_input_backoff_minutes, utxo_verdict, ChainKnowledge,
-    InternalizedPhantom, LockedInputCheck, LockedInputReport, LockedInputVerdict, PoisonOutcome,
-    PoisonReport, PoisonedTx, RetireOutcome, SqlxBroadcastMemory, StorageSqlx, UtxoVerdict,
-    WriteOne, DEFAULT_ABSENCE_MINUTES,
+    InternalizedPhantom, LeftTx, LockedInputCheck, LockedInputReport, LockedInputVerdict,
+    PoisonOutcome, PoisonReport, PoisonedTx, RetireOutcome, SqlxBroadcastMemory, StorageSqlx,
+    UtxoVerdict, WriteOne, DEFAULT_ABSENCE_MINUTES,
 };
 
 // Re-export StorageClient when remote feature is enabled

@@ -345,8 +345,8 @@ async fn a_spent_proven_verdict_stays_through_every_later_retire() {
 /// double spend: none of its inputs' verdicts (O's verdict, attempts and
 /// schedule) and no word of its request (`doubleSpend`, its attempts) is
 /// rewritten, for each of R's retires; and where D is ended by its own
-/// competitor after R's retire began (the walk cut by a busy store after
-/// R's rows, finished by the status review), the same. D's child F was
+/// competitor beside an R an older store left `failed` (its walk cut, the
+/// status review finishes it), the same. D's child F was
 /// walked when D was ended (`failed`, `invalid`) and reads so after.
 #[tokio::test]
 async fn the_walk_keeps_a_descendant_ended_on_a_checked_double_spend() {
@@ -370,17 +370,20 @@ async fn the_walk_keeps_a_descendant_ended_on_a_checked_double_spend() {
         }
     }
 
-    // D ended by its own competitor after R's retire began.
+    // D ended by its own competitor beside an R an older store left `failed`,
+    // what is built on it standing.
     let st = seed().await;
-    st.s.busy_next_descendant_retire();
-    let services = asking(&c2_raw(), C2_HEIGHT);
-    WalletStorageProvider::set_services(&st.s, services.clone());
-    assert!(st
-        .s
-        .retire_undeliverable_txid(services.as_ref(), &st.r, "invalid")
-        .await
-        .is_err());
-    assert_eq!(tx_word(&st.s, &st.r).await, "failed");
+    WalletStorageProvider::set_services(&st.s, asking(&c2_raw(), C2_HEIGHT));
+    for statement in [
+        "UPDATE transactions SET status = 'failed' WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = ?",
+    ] {
+        sqlx::query(statement)
+            .bind(&st.r)
+            .execute(st.s.writer())
+            .await
+            .unwrap();
+    }
     assert_eq!(tx_word(&st.s, &st.d).await, "sending");
     competitor_proven(&st.s, &st.d, &c_raw(), C_HEIGHT).await;
     let before = d_marks(&st).await;
@@ -388,11 +391,11 @@ async fn the_walk_keeps_a_descendant_ended_on_a_checked_double_spend() {
     let after = d_marks(&st).await;
     if after != before {
         wrong.push(format!(
-            "ended after the walk began: D {before:?} -> {after:?}"
+            "beside an R left failed: D {before:?} -> {after:?}"
         ));
     }
     if tx_word(&st.s, &st.e).await != "failed" {
-        wrong.push("ended after the walk began: E not retired by the review".into());
+        wrong.push("beside an R left failed: E not retired by the review".into());
     }
     assert!(wrong.is_empty(), "walk off the rule:\n{}", wrong.join("\n"));
 }

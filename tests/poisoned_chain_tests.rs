@@ -12,8 +12,8 @@ use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::TxStatusDetail;
 use bsv_wallet_toolbox_rs::{
     GetStatusForTxidsResult, PoisonOutcome, RetireOutcome, StorageSqlx, WalletStorageWriter,
-    BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_REJECTED,
-    BROADCAST_STATUS_SEEN, DEFAULT_ABSENCE_MINUTES, PROVIDER_ARCADE_V2,
+    BROADCAST_PROVIDER_NETWORK, BROADCAST_STATUS_REJECTED, DEFAULT_ABSENCE_MINUTES,
+    PROVIDER_ARCADE_V2,
 };
 
 /// An on-chain parent (outside the poisoned set).
@@ -114,9 +114,10 @@ async fn insert_req(storage: &StorageSqlx, txid: &str, status: &str) {
     .expect("req");
 }
 
-/// P (completed) -> C1 <- R (unproven, received, 10,000 sats at R:0)
-/// C1 (unproven): change C1:0 (40,000, spent by C2), payment C1:1 (5,000)
-/// C2 (unproven): change C2:0 (39,000)
+/// P (completed) -> C1 <- R (sending, received, 10,000 sats at R:0)
+/// C1 (sending): change C1:0 (40,000, spent by C2), payment C1:1 (5,000)
+/// C2 (`c2_status`): change C2:0 (39,000)
+/// Every broadcaster refused C1 and C2: none may hold one of the chain.
 async fn seed(c2_status: &str) -> Seeded {
     let storage = StorageSqlx::in_memory().await.expect("storage");
     let storage_key = "02".to_string() + &"ab".repeat(32);
@@ -135,8 +136,8 @@ async fn seed(c2_status: &str) -> Seeded {
         .basket_id;
 
     let p = insert_tx(&storage, user_id, P, "completed", false).await;
-    let r = insert_tx(&storage, user_id, R, "unproven", false).await;
-    let c1 = insert_tx(&storage, user_id, C1, "unproven", true).await;
+    let r = insert_tx(&storage, user_id, R, "sending", false).await;
+    let c1 = insert_tx(&storage, user_id, C1, "sending", true).await;
     let c2 = insert_tx(&storage, user_id, C2, c2_status, true).await;
 
     let p0 = insert_output(&storage, user_id, basket, p, P, 0, 50_000, false, Some(c1)).await;
@@ -156,15 +157,15 @@ async fn seed(c2_status: &str) -> Seeded {
     let c1_payment = insert_output(&storage, user_id, basket, c1, C1, 1, 5_000, true, None).await;
     let c2_change = insert_output(&storage, user_id, basket, c2, C2, 0, 39_000, true, None).await;
 
-    insert_req(&storage, C1, "unmined").await;
-    insert_req(&storage, C2, "unmined").await;
+    insert_req(&storage, C1, "unsent").await;
+    insert_req(&storage, C2, "unsent").await;
 
     storage
-        .record_broadcast_status(C1, PROVIDER_ARCADE_V2, BROADCAST_STATUS_SEEN)
+        .record_broadcast_status(C1, PROVIDER_ARCADE_V2, BROADCAST_STATUS_REJECTED)
         .await
         .unwrap();
     storage
-        .record_broadcast_status(C2, PROVIDER_ARCADE_V2, BROADCAST_STATUS_ACCEPTED)
+        .record_broadcast_status(C2, PROVIDER_ARCADE_V2, BROADCAST_STATUS_REJECTED)
         .await
         .unwrap();
 
@@ -230,7 +231,7 @@ fn alive_oracle(txid: &str) -> MockWalletServices {
 
 #[tokio::test]
 async fn the_walk_lists_the_descendants_by_depth() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     let chain = s.storage.poisoned_descendants(R).await.unwrap();
     let listed: Vec<(String, u32)> = chain.iter().map(|t| (t.txid.clone(), t.depth)).collect();
     assert_eq!(listed, vec![(C1.to_string(), 1), (C2.to_string(), 2)]);
@@ -246,7 +247,7 @@ async fn the_walk_lists_the_descendants_by_depth() {
 
 #[tokio::test]
 async fn a_dry_run_reports_the_chain_and_touches_nothing() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     let report = s
         .storage
         .retire_poisoned_chain(&MockWalletServices::new(), R, "invalid", false)
@@ -265,21 +266,19 @@ async fn a_dry_run_reports_the_chain_and_touches_nothing() {
         (0, 0, 0)
     );
 
-    assert_eq!(tx_status(&s.storage, R).await, "unproven");
-    assert_eq!(tx_status(&s.storage, C2).await, "unproven");
+    assert_eq!(tx_status(&s.storage, R).await, "sending");
+    assert_eq!(tx_status(&s.storage, C2).await, "sending");
     assert_eq!(output_state(&s.storage, s.ids.p0).await.0, 0);
     assert_eq!(output_state(&s.storage, s.ids.c2_change).await.0, 1);
     assert_eq!(
-        memory_status(&s.storage, C1, PROVIDER_ARCADE_V2)
-            .await
-            .as_deref(),
-        Some(BROADCAST_STATUS_SEEN)
+        memory_status(&s.storage, C1, BROADCAST_PROVIDER_NETWORK).await,
+        None
     );
 }
 
 #[tokio::test]
 async fn the_chain_is_retired_three_deep_with_the_outside_input_released() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     // The oracle: R is unknown (not alive); P:0 is verifiably unspent.
     let report = s
         .storage
@@ -350,7 +349,7 @@ async fn the_chain_is_retired_three_deep_with_the_outside_input_released() {
 
 #[tokio::test]
 async fn an_outside_input_the_chain_cannot_vouch_for_stays_locked() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     let services = MockWalletServices::builder()
         .get_utxo_status_response(MockResponse::Success(GetUtxoStatusResult {
             name: "MockProvider".to_string(),
@@ -375,7 +374,7 @@ async fn an_outside_input_the_chain_cannot_vouch_for_stays_locked() {
 
 #[tokio::test]
 async fn an_alive_root_ends_the_retire_with_nothing_touched() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     let report = s
         .storage
         .retire_poisoned_chain(&alive_oracle(R), R, "invalid", true)
@@ -384,8 +383,9 @@ async fn an_alive_root_ends_the_retire_with_nothing_touched() {
     assert_eq!(report.outcome, PoisonOutcome::Alive);
     assert!(!report.executed);
     assert_eq!(report.chain.len(), 3);
+    // The source's word is a take of the root.
     assert_eq!(tx_status(&s.storage, R).await, "unproven");
-    assert_eq!(tx_status(&s.storage, C2).await, "unproven");
+    assert_eq!(tx_status(&s.storage, C2).await, "sending");
     assert_eq!(output_state(&s.storage, s.ids.p0).await.0, 0);
     assert_eq!(output_state(&s.storage, s.ids.c2_change).await.0, 1);
 }
@@ -405,14 +405,14 @@ async fn a_proven_descendant_refuses_the_retire() {
         }
     );
     assert!(!report.executed);
-    assert_eq!(tx_status(&s.storage, R).await, "unproven");
-    assert_eq!(tx_status(&s.storage, C1).await, "unproven");
+    assert_eq!(tx_status(&s.storage, R).await, "sending");
+    assert_eq!(tx_status(&s.storage, C1).await, "sending");
     assert_eq!(output_state(&s.storage, s.ids.c1_payment).await.0, 1);
 }
 
 #[tokio::test]
 async fn an_unknown_root_is_not_found() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     let report = s
         .storage
         .retire_poisoned_chain(
@@ -429,7 +429,7 @@ async fn an_unknown_root_is_not_found() {
 
 #[tokio::test]
 async fn an_already_failed_root_still_retires_its_descendants() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     sqlx::query("UPDATE transactions SET status = 'failed' WHERE txid = ?")
         .bind(R)
         .execute(s.storage.writer())
@@ -452,7 +452,7 @@ async fn an_already_failed_root_still_retires_its_descendants() {
 
 #[tokio::test]
 async fn retire_undeliverable_walks_the_descendants_too() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     // C1 is the tx the broadcaster dropped; C2 is chained on its change.
     // Dropped means no instance accepted it: `sending`, `unsent`, the one
     // memory row refused (retire refuses an accepting word, #165).
@@ -501,7 +501,7 @@ async fn retire_undeliverable_walks_the_descendants_too() {
         Some(BROADCAST_STATUS_REJECTED)
     );
     // R (an ancestor, not a descendant) is untouched by this path.
-    assert_eq!(tx_status(&s.storage, R).await, "unproven");
+    assert_eq!(tx_status(&s.storage, R).await, "sending");
 }
 
 // =============================================================================
@@ -530,8 +530,8 @@ struct ClimbIds {
     ch0: i64,
 }
 
-/// G (`g_status`, known to the chain) -> P2 (unproven) -> X (unproven) -> CH
-/// (unproven).
+/// G (`g_status`, known to the chain) -> P2 -> X -> CH, the three `sending`
+/// and held by no broadcaster.
 async fn seed_climb(g_status: &str) -> (StorageSqlx, ClimbIds) {
     let storage = StorageSqlx::in_memory().await.expect("storage");
     let storage_key = "02".to_string() + &"ab".repeat(32);
@@ -550,16 +550,16 @@ async fn seed_climb(g_status: &str) -> (StorageSqlx, ClimbIds) {
         .basket_id;
 
     let g = insert_tx(&storage, user_id, G, g_status, false).await;
-    let p2 = insert_tx(&storage, user_id, P2, "unproven", true).await;
-    let x = insert_tx(&storage, user_id, X, "unproven", true).await;
-    let ch = insert_tx(&storage, user_id, CH, "unproven", true).await;
+    let p2 = insert_tx(&storage, user_id, P2, "sending", true).await;
+    let x = insert_tx(&storage, user_id, X, "sending", true).await;
+    let ch = insert_tx(&storage, user_id, CH, "sending", true).await;
 
     let g0 = insert_output(&storage, user_id, basket, g, G, 0, 30_000, false, Some(p2)).await;
     let p2_0 = insert_output(&storage, user_id, basket, p2, P2, 0, 29_000, false, Some(x)).await;
     let x0 = insert_output(&storage, user_id, basket, x, X, 0, 28_000, false, Some(ch)).await;
     let ch0 = insert_output(&storage, user_id, basket, ch, CH, 0, 27_000, true, None).await;
     for txid in [P2, X, CH] {
-        insert_req(&storage, txid, "unmined").await;
+        insert_req(&storage, txid, "unsent").await;
     }
     (storage, ClimbIds { g0, p2_0, x0, ch0 })
 }
@@ -656,7 +656,7 @@ async fn the_climb_stops_at_the_first_chain_known_parent() {
         Some(BROADCAST_STATUS_MINED)
     );
     // Nothing was touched by the climb.
-    assert_eq!(tx_status(&storage, P2).await, "unproven");
+    assert_eq!(tx_status(&storage, P2).await, "sending");
 
     let report = storage
         .retire_poisoned_chain_from(&services, CH, "invalid", true, DEFAULT_ABSENCE_MINUTES)
@@ -704,7 +704,7 @@ async fn the_climb_never_moves_on_a_silent_status_service() {
 
 #[tokio::test]
 async fn a_kept_locked_input_is_rechecked_and_restored_on_a_later_pass() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     // The UTXO lookup is rate-limited during the retire: P:0 stays locked.
     let limited = MockWalletServices::builder()
         .get_utxo_status_response(MockResponse::Error(
@@ -777,7 +777,7 @@ async fn a_kept_locked_input_is_rechecked_and_restored_on_a_later_pass() {
 
 #[tokio::test]
 async fn a_spent_locked_input_is_left_locked_and_never_rechecked_again() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     let limited = MockWalletServices::builder()
         .get_utxo_status_response(MockResponse::Error(
             MockErrorKind::ServiceError,
@@ -845,7 +845,7 @@ async fn a_spent_locked_input_is_left_locked_and_never_rechecked_again() {
 /// re-check cadence until a proof says so (0.5.0 wrote it off here).
 #[tokio::test]
 async fn two_explorers_agreeing_never_writes_a_locked_input_off() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     let limited = MockWalletServices::builder()
         .get_utxo_status_response(MockResponse::Error(
             MockErrorKind::ServiceError,
@@ -915,7 +915,7 @@ async fn two_explorers_agreeing_never_writes_a_locked_input_off() {
 /// is decided again by what the services hold now.
 #[tokio::test]
 async fn a_spent_row_of_an_older_release_is_asked_again() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     let limited = MockWalletServices::builder()
         .get_utxo_status_response(MockResponse::Error(
             MockErrorKind::ServiceError,
@@ -947,7 +947,7 @@ async fn a_spent_row_of_an_older_release_is_asked_again() {
 
 #[tokio::test]
 async fn an_undecided_recheck_backs_off_and_an_unknown_source_is_not_a_spend() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     let limited = MockWalletServices::builder()
         .get_utxo_status_response(MockResponse::Error(
             MockErrorKind::ServiceError,
@@ -1016,7 +1016,7 @@ async fn an_undecided_recheck_backs_off_and_an_unknown_source_is_not_a_spend() {
 
 #[tokio::test]
 async fn adoption_finds_locked_inputs_of_failed_transactions_that_predate_the_table() {
-    let s = seed("unproven").await;
+    let s = seed("sending").await;
     // C1 failed by some older path, its inputs still locked, no rows.
     sqlx::query("UPDATE transactions SET status = 'failed' WHERE txid = ?")
         .bind(C1)
@@ -1163,10 +1163,10 @@ async fn a_parent_younger_than_the_absence_threshold_stops_the_climb() {
     assert_eq!(tx_status(&storage, CH).await, "failed");
     assert_eq!(
         tx_status(&storage, X).await,
-        "unproven",
+        "sending",
         "the live parent is untouched"
     );
-    assert_eq!(tx_status(&storage, P2).await, "unproven");
+    assert_eq!(tx_status(&storage, P2).await, "sending");
     // X's coin is CH's only outside input; the UTXO oracle vouches for it
     // (the default mock answers unspent), so it is back in coin selection.
     assert_eq!(output_state(&storage, ids.x0).await, (1, None));

@@ -891,7 +891,7 @@ mod proof_ingestion {
     async fn rejected_marks_double_spend() {
         let storage = setup_storage().await;
         let txid = "1".repeat(64);
-        seed_tx(&storage, &txid, "unmined", "unproven").await;
+        seed_tx(&storage, &txid, "sending", "sending").await;
 
         let updated = storage
             .mark_transaction_rejected(&txid, true)
@@ -900,6 +900,23 @@ mod proof_ingestion {
         assert!(updated);
         assert_eq!(req_status(&storage, &txid).await, "doubleSpend");
         assert_eq!(tx_status(&storage, &txid).await, "failed");
+    }
+
+    /// A broadcaster took it: another's word is a hint.
+    #[tokio::test]
+    async fn rejected_leaves_a_payment_a_broadcaster_took() {
+        let storage = setup_storage().await;
+        let txid = "3".repeat(64);
+        seed_tx(&storage, &txid, "unmined", "unproven").await;
+        for double_spend in [true, false] {
+            let updated = storage
+                .mark_transaction_rejected(&txid, double_spend)
+                .await
+                .expect("mark ok");
+            assert!(!updated);
+            assert_eq!(req_status(&storage, &txid).await, "unmined");
+            assert_eq!(tx_status(&storage, &txid).await, "unproven");
+        }
     }
 
     #[tokio::test]

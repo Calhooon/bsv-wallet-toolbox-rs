@@ -604,8 +604,8 @@ async fn a_received_payment_nobody_took_ends_at_its_eighth_offer() {
 }
 
 /// Where one broadcaster takes a payment while another names a rival, that
-/// is an answer and no take: eight such offers, every source answering that
-/// it is absent, end a received payment.
+/// is an answer and no take. Both may keep it, so eight such offers, every
+/// source answering that it is absent, end no received payment.
 #[tokio::test]
 async fn a_take_beside_a_named_rival_is_no_take() {
     let w = World::new(Post::Refuses).await;
@@ -618,7 +618,7 @@ async fn a_take_beside_a_named_rival_is_no_take() {
         assert_eq!(w.send_waiting(Post::TakesBesideRival, &t).await, 1);
     }
     let words = w.words(&t[0]).await;
-    assert_eq!(words, ("failed".to_string(), "invalid".to_string()));
+    assert_eq!(words, ("sending".to_string(), "unsent".to_string()));
 }
 
 /// Where a source could not look, holds it as an orphan, or a broadcaster's

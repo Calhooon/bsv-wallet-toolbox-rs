@@ -236,6 +236,7 @@ async fn an_unsigned_child_ends_with_the_chain_that_frees_its_coin() {
     let outside = fund(&root, &w, SUFFIXES[1]).await;
     let u = unsigned(&w, 12_000).await;
     assert!(!coin(&store, &outside).await.0);
+    not_yet_answered(&store, &p).await;
     store
         .retire_poisoned_chain(&unspent(), &p, "invalid", true)
         .await
@@ -283,6 +284,7 @@ async fn of_three_on_one_coin_one_is_offered() {
     seen(&store, &y).await;
     assert_eq!(listed(&w).await, only(&[&x1]), "a third stands");
     // X1 ends with its coin still locked: of the two left one is offered.
+    not_yet_answered(&store, &x1).await;
     MonitorStorage::mark_transaction_rejected(&store, &x1, false)
         .await
         .unwrap();
@@ -350,11 +352,9 @@ async fn the_change_of_a_payment_built_on_an_ended_one_is_not_offered() {
     for how in [Ended::Aborted, Ended::Retired, Ended::Rejected] {
         let (store, w, funds, p, c) = family().await;
         abort(&w, &c).await;
+        not_yet_answered(&store, &p).await;
         match how {
-            Ended::Aborted => {
-                not_yet_answered(&store, &p).await;
-                abort(&w, &p).await;
-            }
+            Ended::Aborted => abort(&w, &p).await,
             Ended::Retired => {
                 store
                     .retire_poisoned_chain(&unspent(), &p, "invalid", true)
@@ -425,23 +425,33 @@ async fn a_child_of_a_parent_a_stranger_beat_is_not_offered() {
 const FREE_THE_COINS_OF: &str = "UPDATE outputs SET spendable = 1, spent_by = NULL \
      WHERE spent_by = (SELECT transaction_id FROM transactions WHERE txid = ?)";
 
-/// P ends under a child that stands (a broadcaster's word ends P alone):
-/// the child's change is withheld from that write on.
+/// P ends under a child that stands. A broadcaster's word ends neither, C
+/// having been taken with P in its bundle; a host that writes P `failed`
+/// leaves C, whose change the next review withholds.
 #[tokio::test]
 async fn the_change_of_a_standing_child_is_withheld_when_its_parent_ends() {
     let (store, w, funds, p, c) = family().await;
     seen(&store, &c).await;
     assert_eq!(listed(&w).await, only(&[&c]));
-    MonitorStorage::mark_transaction_rejected(&store, &p, false)
-        .await
-        .unwrap();
+    let told = MonitorStorage::mark_transaction_rejected(&store, &p, false);
+    assert!(!told.await.unwrap(), "a hint");
+    assert_eq!(word(&store, &p).await, "unproven");
+    assert_eq!(listed(&w).await, only(&[&c]));
+    for statement in [
+        "UPDATE transactions SET status = 'failed' WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = ?",
+    ] {
+        sql(&store, statement, &p).await;
+    }
+    MonitorStorage::review_status(&store).await.unwrap();
     assert_eq!(word(&store, &c).await, "unproven");
     assert_eq!(listed(&w).await, BTreeSet::new());
     assert_eq!(coin(&store, &funds[1]).await, (false, Some(c)));
 }
 
 /// C was handed to a broadcaster and not answered; or C is not sent and its
-/// own child was taken. P is aborted: C's coin from outside stays held.
+/// own child was taken. P went in the bundle with it, so its abort is
+/// refused, and C's coin from outside stays held.
 #[tokio::test]
 async fn the_abort_of_a_parent_leaves_the_childs_coin_held() {
     for grandchild in [false, true] {
@@ -472,8 +482,9 @@ async fn the_abort_of_a_parent_leaves_the_childs_coin_held() {
             .await;
         }
         not_yet_answered(&store, &p).await;
-        abort(&w, &p).await;
-        assert_eq!(word(&store, &p).await, "failed");
+        let refused = try_abort(&w, &p).await.unwrap_err();
+        assert!(refused.contains("is held"), "{refused}");
+        assert_eq!(word(&store, &p).await, "sending");
         let (spendable, by) = coin(&store, &funds[1]).await;
         assert!(!spendable, "grandchild {grandchild}");
         assert_eq!(by, Some(c), "grandchild {grandchild}");

@@ -58,8 +58,9 @@ async fn beside_a_sibling() -> (StorageSqlx, W, String, [String; 3]) {
 #[tokio::test]
 async fn a_mined_child_beside_a_sibling_keeps_its_parents_coin_closed() {
     let (store, w, fund, [p, c, d]) = beside_a_sibling().await;
-    seen(&store, &d).await;
+    not_yet_answered(&store, &p).await;
     assert_eq!(retire(&store, &p).await, "Retired");
+    assert_eq!(word(&store, &d).await, "failed");
     mined(&store, &c).await;
     recheck(&store).await;
     assert_eq!(coin(&store, &fund).await, (false, Some(p.clone())));
@@ -71,8 +72,9 @@ async fn a_mined_child_beside_a_sibling_keeps_its_parents_coin_closed() {
 #[tokio::test]
 async fn the_payment_that_took_the_parents_coin_loses_it_to_the_mined_child() {
     let (store, w, fund, [p, c, d]) = beside_a_sibling().await;
-    seen(&store, &d).await;
+    not_yet_answered(&store, &p).await;
     assert_eq!(retire(&store, &p).await, "Retired");
+    assert_eq!(word(&store, &d).await, "failed");
     let e = pay(&w, 5000).await;
     mined(&store, &c).await;
     assert_eq!(listed(&w).await, only(&[&c]), "E's change is worth nothing");
@@ -135,8 +137,9 @@ async fn a_parent_shown_mined_keeps_its_request_when_the_chain_is_retired() {
 
 // ---- 3. nothing mined: one of the two changes
 
-/// C given up; D, on the same change, taken; C seen; P refused; E takes P's
-/// coin; P taken after all, by the late answer to its own post.
+/// C given up; D, on the same change, made; P refused, and D ends with it; C
+/// and D seen after that; E takes P's coin; P taken after all, by the late
+/// answer to its own post.
 #[tokio::test]
 async fn a_child_come_back_beside_a_sibling_is_withheld_with_its_parent() {
     let (store, w, _) = funded(2).await;
@@ -145,8 +148,7 @@ async fn a_child_come_back_beside_a_sibling_is_withheld_with_its_parent() {
     let c = pay(&w, 5000).await;
     abort(&w, &c).await;
     let d = pay(&w, 3000).await;
-    taken(&store, &d).await;
-    seen(&store, &c).await;
+    not_yet_answered(&store, &p).await;
     assert_eq!(retire(&store, &p).await, "Retired");
     seen(&store, &d).await;
     seen(&store, &c).await;
@@ -337,7 +339,8 @@ async fn a_mined_child_a_sync_brings_shows_its_parent() {
 async fn no_proof_is_asked_of_a_parent_whose_bytes_are_not_held() {
     for bytes in ["NULL", "x'00'"] {
         let (store, _, _, [p, c, _]) = beside_a_sibling().await;
-        retire(&store, &p).await;
+        not_yet_answered(&store, &p).await;
+        assert_eq!(retire(&store, &p).await, "Retired");
         for table in ["transactions", "proven_tx_reqs"] {
             let bytes = if table == "transactions" {
                 bytes
@@ -366,8 +369,8 @@ async fn below_a_mined_child(ended_by: &str, coins: usize) -> (StorageSqlx, W, [
     seen(&store, &p).await;
     let c = pay(&w, 1100).await;
     abort(&w, &c).await;
+    not_yet_answered(&store, &p).await;
     if ended_by == "abort" {
-        not_yet_answered(&store, &p).await;
         abort(&w, &p).await;
     } else {
         assert_eq!(retire(&store, &p).await, "Retired");
@@ -410,6 +413,18 @@ async fn a_payment_below_a_mined_child_stands_while_the_parent_reads_ended() {
     }
 }
 
+/// A host writes `txid` ended under a payment a broadcaster took, and the
+/// review meets it.
+async fn a_host_ended(store: &StorageSqlx, txid: &str) {
+    for statement in [
+        "UPDATE transactions SET status = 'failed' WHERE txid = ?",
+        "UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = ?",
+    ] {
+        sql(store, statement, txid).await;
+    }
+    MonitorStorage::review_status(store).await.unwrap();
+}
+
 /// Q is built on N, which is ended: C, mined above both, does not bring it
 /// back.
 #[tokio::test]
@@ -419,9 +434,7 @@ async fn a_mined_ancestor_brings_back_no_payment_on_an_ended_one() {
     let q = pay(&w, 1300).await;
     assert!(spends(&store, &q, &n).await);
     seen(&store, &q).await;
-    MonitorStorage::mark_transaction_rejected(&store, &n, false)
-        .await
-        .unwrap();
+    a_host_ended(&store, &n).await;
     seen(&store, &q).await;
     assert_eq!(word(&store, &n).await, "failed");
     assert_eq!(word(&store, &q).await, "unproven");
@@ -452,9 +465,7 @@ async fn a_payment_with_one_input_from_an_ended_one_is_withheld() {
     assert!(spends(&store, &n, &c).await && spends(&store, &n, &t2).await);
     seen(&store, &n).await;
     assert!(listed(&w).await.contains(&n));
-    MonitorStorage::mark_transaction_rejected(&store, &t2, false)
-        .await
-        .unwrap();
+    a_host_ended(&store, &t2).await;
     assert_eq!(word(&store, &n).await, "unproven");
     assert!(!listed(&w).await.contains(&n));
     assert!(!offered(&store, &w, &n).await);
@@ -504,9 +515,7 @@ async fn a_mined_child_says_nothing_of_its_sibling() {
     seen(&store, &d).await;
     seen(&store, &c).await;
     seen(&store, &p).await;
-    MonitorStorage::mark_transaction_rejected(&store, &p, false)
-        .await
-        .unwrap();
+    a_host_ended(&store, &p).await;
     assert_eq!(word(&store, &d).await, "unproven");
     assert!(!listed(&w).await.contains(&d));
     mined(&store, &c).await;

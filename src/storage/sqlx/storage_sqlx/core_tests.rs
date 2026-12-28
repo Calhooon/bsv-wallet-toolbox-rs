@@ -554,15 +554,15 @@ mod tests {
                     outputs: &[(false, Some(1)), (false, Some(2))],
                 },
                 ReviewStatusSeed {
-                    status: "unproven",
+                    status: "sending",
                     request_status: Some("invalid"),
                     // Clear every created output, including an existing spent_by.
-                    outputs: &[(true, None), (false, Some(0))],
+                    outputs: &[(true, None), (false, Some(5))],
                 },
                 ReviewStatusSeed {
                     status: "sending",
                     request_status: Some("invalid"),
-                    outputs: &[(true, Some(0))],
+                    outputs: &[(true, Some(5))],
                 },
                 // A live request is outside this transition.
                 ReviewStatusSeed {
@@ -575,6 +575,12 @@ mod tests {
                     status: "failed",
                     request_status: Some("invalid"),
                     outputs: &[(true, None)],
+                },
+                // What spends an output of theirs, ended before.
+                ReviewStatusSeed {
+                    status: "failed",
+                    request_status: Some("invalid"),
+                    outputs: &[],
                 },
             ],
         )
@@ -600,7 +606,14 @@ mod tests {
                 .iter()
                 .map(|row| row.0.as_str())
                 .collect::<Vec<_>>(),
-            ["completed", "failed", "failed", "unproven", "failed"]
+            [
+                "completed",
+                "failed",
+                "failed",
+                "unproven",
+                "failed",
+                "failed"
+            ]
         );
 
         let after = review_output_state(&storage).await;
@@ -639,7 +652,7 @@ mod tests {
         assert_eq!(unchanged, after, "a repeat pass must not rewrite outputs");
 
         // An output-write failure must roll back the status write too.
-        sqlx::query("UPDATE transactions SET status = 'unproven' WHERE transaction_id = ?")
+        sqlx::query("UPDATE transactions SET status = 'sending' WHERE transaction_id = ?")
             .bind(newly_failed[0])
             .execute(storage.writer())
             .await
@@ -668,7 +681,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_status_newly_failed_root_retires_live_descendant() {
+    async fn review_status_newly_failed_root_retires_a_descendant_nobody_took() {
         let (storage, transaction_ids) = seed_review_status(
             "review status descendant regression",
             &[
@@ -678,13 +691,13 @@ mod tests {
                     outputs: &[(false, Some(1))],
                 },
                 ReviewStatusSeed {
-                    status: "unproven",
+                    status: "sending",
                     request_status: Some("invalid"),
                     outputs: &[(false, Some(2))],
                 },
                 ReviewStatusSeed {
-                    status: "unproven",
-                    request_status: Some("unmined"),
+                    status: "sending",
+                    request_status: Some("unsent"),
                     outputs: &[(true, None)],
                 },
             ],
@@ -706,12 +719,9 @@ mod tests {
         assert_eq!(
             descendant,
             ("failed".to_string(), false),
-            "check 4 must retire a live descendant of a root newly failed by check 1"
+            "a descendant nobody took ends with the root check 1 fails, in its write"
         );
         assert!(review.log.contains("Marked 1 transactions as failed"));
-        assert!(review
-            .log
-            .contains("Retired the unproven descendants of 1 failed transactions"));
     }
 
     #[tokio::test]
