@@ -78,8 +78,8 @@ async fn a_later_word_of_a_node_takes_a_held_payment() {
     assert_eq!(w.posts(), 1);
 }
 
-/// Presented again, a payment is answered by what is known then. It is posted
-/// again only while no node's word of it is on record.
+/// Presented again, a payment is answered by what is known then, and is
+/// posted to nobody (`received_again_tests.rs` has what is asked).
 #[tokio::test]
 async fn presented_again_it_is_answered_by_what_is_known_then() {
     let w = World::new(&[BYTES], &["unknown"]).await;
@@ -94,7 +94,7 @@ async fn presented_again_it_is_answered_by_what_is_known_then() {
     assert_eq!(w.presented().await, "accepted");
     assert_eq!(w.seen().await, taken(Node));
     assert_eq!(w.words().await, ("unproven".into(), "unmined".into()));
-    assert_eq!(w.posts(), 2);
+    assert_eq!(w.posts(), 1);
 }
 
 /// The typed read: `None` for what is no received payment of the wallet's,
@@ -160,18 +160,4 @@ async fn the_proof_pass_takes_a_held_payment_a_sync_brought() {
     w.store().synchronize_transaction_statuses().await.unwrap();
     assert_eq!(w.seen().await, taken(Node));
     assert_eq!(w.posts(), 0);
-}
-
-/// Presented again with no proof, a held payment is posted again, and is
-/// taken by that call where a node takes it.
-#[tokio::test]
-async fn presented_again_it_is_taken_where_a_node_takes_it_then() {
-    let w = World::new(&[BYTES, BYTES, NODE], &["unknown"]).await;
-    assert_eq!(w.presented().await, "held");
-    assert_eq!(w.presented().await, "held");
-    assert_eq!(w.presented().await, "accepted");
-    assert_eq!(w.seen().await, taken(Node));
-    assert_eq!(w.words().await, ("unproven".into(), "unmined".into()));
-    assert_eq!(w.presented().await, "accepted");
-    assert_eq!(w.posts(), 3, "a node's word is on record");
 }

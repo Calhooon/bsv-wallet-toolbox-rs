@@ -223,6 +223,11 @@ impl World {
         self.wallet.services().call_count("post_beef")
     }
 
+    /// How many times the status source was read.
+    pub fn reads(&self) -> usize {
+        self.wallet.services().call_count("get_status_for_txids")
+    }
+
     pub async fn auth(&self) -> AuthId {
         let identity = self.root.public_key().to_hex();
         let (user, _) = self.store().find_or_insert_user(&identity).await.unwrap();

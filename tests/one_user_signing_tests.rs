@@ -36,8 +36,8 @@
 //!   asks (#1025);
 //! - a received payment presented again with its checked proof is proven by
 //!   that call (without its proof stored, where the proof gate defers it: that
-//!   its root was checked is on record), and without its proof it is posted
-//!   again while no node's word of it is on record;
+//!   its root was checked is on record), and without its proof the status
+//!   sources are asked about it while no node's word of it is on record;
 //! - a received payment is taken on the word of a node, and on a broadcaster's
 //!   receipt of its bytes it is held, and answered so.
 //!

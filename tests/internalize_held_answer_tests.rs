@@ -500,6 +500,6 @@ async fn after_the_refusal_the_held_rows_read_as_held_and_a_repeat_is_held_again
         "the repeat: held again, posts {posts} tx {}",
         tx_status(&wallet, &txid).await
     );
-    assert_eq!(posts, 2, "the repeat is posted once");
+    assert_eq!(posts, 1, "the repeat posts nothing");
     assert_eq!(tx_status(&wallet, &txid).await, "sending");
 }

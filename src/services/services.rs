@@ -149,8 +149,9 @@ enum PostEnds {
 
 /// How long a post for a received payment waits for a node's word once a
 /// broadcaster has the bytes: one limit over the other broadcasters' answers
-/// and every read of the status sources.
-const NODE_WORD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// and every read of the status sources. The receive door's one ask about a
+/// held payment presented again ends within the same.
+pub(crate) const NODE_WORD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// When within [`NODE_WORD_WAIT`] each read of the status sources begins, in
 /// milliseconds.
