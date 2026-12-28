@@ -1161,6 +1161,21 @@ pub trait WalletStorageProvider: WalletStorageSync {
         crate::storage::PostInFlight::inert()
     }
 
+    /// Keep the least word a received payment is taken on, for this store
+    /// and every handle on it, from the next take on. The default storage,
+    /// and a remote store, whose wire has no method for it, answer the
+    /// default ([`ReceivedTake::Node`](crate::storage::ReceivedTake::Node))
+    /// and refuse the other by name; nothing is sent.
+    async fn set_received_take(&self, least: crate::storage::ReceivedTake) -> Result<()> {
+        match least {
+            crate::storage::ReceivedTake::Node => Ok(()),
+            crate::storage::ReceivedTake::CheckedProof => Err(crate::Error::InvalidOperation(
+                "this storage does not keep the least word a received payment is taken on"
+                    .to_string(),
+            )),
+        }
+    }
+
     /// The start of a host's own post (#1020): `beef` is about to be handed
     /// to `post_beef` by the host itself, for `txids`. The storage takes the
     /// post's guard, reads from the bytes what the bundle carries whole, and

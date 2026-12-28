@@ -11,9 +11,11 @@
 //! with its root; a row a sync chunk merged has no record). `accepted`, a
 //! broadcaster's receipt of the bytes, follows no node's validation: such a
 //! payment is held, asked after, and taken by the later word of a node. A
-//! request's word alone is not read. Not taken, the row is held
-//! (`sending`). The per-user `review_status` heals a received `sending` row on the same
-//! evidence; the wallet's own outgoing row heals on its request's word.
+//! host may ask for the checked proof alone ([`ReceivedTake`]); a payment a
+//! node holds then waits for it, held. A request's word alone is not read.
+//! Not taken, the row is held (`sending`). The per-user `review_status` heals
+//! a received `sending` row on the same evidence; the wallet's own outgoing
+//! row heals on its request's word.
 //!
 //! THE MIGRATION (006), its own rule. Rows written before the door recorded
 //! its takes carry no record of them, so the statement keeps the request's
@@ -27,12 +29,17 @@
 
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
-use crate::storage::{ReceivedStanding, ReceivedState, ReceivedWord};
+use crate::storage::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
 use crate::Result;
 
 /// The `broadcast_seen` words that follow a node's own validation: a node
 /// holds it, or a block does.
 const NODE_WORDS: &str = "'seen', 'mined'";
+
+/// The `monitor_state` key of the least word a received payment is taken on:
+/// `1` for a checked proof alone. No row, and any other value: a node's.
+const RECEIVED_TAKE_KEY: &str = "received_take";
+const CHECKED_PROOF_ALONE: i64 = 1;
 
 /// The SQL condition "`txid_expr` has a stored proof whose root was
 /// checked": a `proven_txs` row of the txid that `proof_root_checks`
@@ -64,12 +71,13 @@ fn node_condition(txid_expr: &str) -> String {
 
 /// The SQL condition "the received payment `txid_expr` is taken": a stored
 /// proof whose root was checked ([`checked_proof_condition`]), or a node's
-/// word of it. Read by the
+/// word of it unless this store takes one on its proof alone. Read by the
 /// door ([`was_taken`]), the write that applies a take and the per-user
 /// `review_status` heal.
 pub(crate) fn taken_condition(txid_expr: &str) -> String {
     format!(
-        "({} OR {})",
+        "({} OR ({} AND NOT EXISTS (SELECT 1 FROM monitor_state \
+         WHERE key = '{RECEIVED_TAKE_KEY}' AND value = {CHECKED_PROOF_ALONE})))",
         checked_proof_condition(txid_expr),
         node_condition(txid_expr)
     )
@@ -151,8 +159,54 @@ pub(crate) async fn standing_on(
     )
 }
 
-/// Is `txid`, as a received payment, taken ([`taken_condition`])? A received transaction with no checked proof that
-/// was not taken is held (`sending`).
+/// The least word this store takes a received payment on.
+pub(crate) async fn received_take(conn: &mut SqliteConnection) -> Result<ReceivedTake> {
+    let value: Option<i64> = sqlx::query_scalar("SELECT value FROM monitor_state WHERE key = ?")
+        .bind(RECEIVED_TAKE_KEY)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(match value {
+        Some(CHECKED_PROOF_ALONE) => ReceivedTake::CheckedProof,
+        _ => ReceivedTake::Node,
+    })
+}
+
+impl super::storage_sqlx::StorageSqlx {
+    /// Keep `least` as the least word a received payment is taken on, for
+    /// every handle and process on this store, from the next take on: a
+    /// payment taken before stays taken, and one held for its proof alone is
+    /// taken where the word is a node's again. Written only where it differs.
+    pub(super) async fn keep_received_take(&self, least: ReceivedTake) -> Result<()> {
+        if received_take(&mut *self.pool().acquire().await?).await? == least {
+            return Ok(());
+        }
+        let mut tx = self.write_tx().await?;
+        match least {
+            ReceivedTake::Node => sqlx::query("DELETE FROM monitor_state WHERE key = ?")
+                .bind(RECEIVED_TAKE_KEY),
+            ReceivedTake::CheckedProof => sqlx::query(
+                "INSERT INTO monitor_state (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+            )
+            .bind(RECEIVED_TAKE_KEY)
+            .bind(CHECKED_PROOF_ALONE),
+        }
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE transactions SET status = 'unproven', updated_at = ? \
+             WHERE is_outgoing = 0 AND status = 'sending' AND {}",
+            taken_condition("transactions.txid")
+        )))
+        .bind(chrono::Utc::now())
+        .execute(&mut *tx)
+        .await?;
+        super::storage_sqlx::commit(tx).await
+    }
+}
+
+/// Is `txid`, as a received payment, taken ([`taken_condition`])? A received
+/// transaction with no checked proof that was not taken is held (`sending`).
 pub(crate) async fn was_taken(conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
     let sql = format!("SELECT {}", taken_condition("?1"));
     let taken: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))

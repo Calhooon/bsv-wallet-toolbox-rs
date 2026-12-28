@@ -96,8 +96,9 @@ pub use error::{Error, Result, StoreBusyReason};
 
 // Re-export storage types
 pub use storage::{
-    AuthId, MonitorStorage, ProofIngestOutcome, ReceivedStanding, ReceivedState, ReceivedWord,
-    WalletStorageProvider, WalletStorageReader, WalletStorageSync, WalletStorageWriter,
+    AuthId, MonitorStorage, ProofIngestOutcome, ReceivedStanding, ReceivedState, ReceivedTake,
+    ReceivedWord, WalletStorageProvider, WalletStorageReader, WalletStorageSync,
+    WalletStorageWriter,
 };
 
 // Broadcast classification is feature-independent

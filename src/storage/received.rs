@@ -1,7 +1,23 @@
-//! What a host reads of a received payment that waits: declared without a feature gate, so a wallet over a remote store
+//! What a received payment is taken on, and what a host reads of one that
+//! waits: declared without a feature gate, so a wallet over a remote store
 //! names the same types.
 
 use serde::{Deserialize, Serialize};
+
+/// The least word a received payment is taken on (`WalletOptions`'
+/// `received_take`). Below it the payment is held: `sending`, in no balance
+/// and no list, and not offered. No value takes one on a broadcaster's own
+/// receipt of its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceivedTake {
+    /// A node holds it: a word that follows a node's own validation, or a
+    /// proof this wallet checked. The earliest such word is enough.
+    #[default]
+    Node,
+    /// It is mined, with a proof this wallet checked.
+    CheckedProof,
+}
 
 /// Where a received payment stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

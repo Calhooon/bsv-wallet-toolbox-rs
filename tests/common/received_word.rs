@@ -20,8 +20,8 @@ use bsv_rs::wallet::{
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{PostBeefResult, TakenBy, TxStatusDetail};
 use bsv_wallet_toolbox_rs::{
-    AuthId, GetStatusForTxidsResult, MonitorStorage, ReceivedStanding, ReceivedState, ReceivedWord,
-    StorageSqlx, Wallet, WalletStorageReader, WalletStorageWriter,
+    AuthId, GetStatusForTxidsResult, MonitorStorage, ReceivedStanding, ReceivedState, ReceivedTake,
+    ReceivedWord, StorageSqlx, Wallet, WalletOptions, WalletStorageReader, WalletStorageWriter,
 };
 
 pub const ORIGIN: &str = "test.local";
@@ -103,6 +103,11 @@ impl World {
     /// so the status source each of `statuses` (`known`, `mined`,
     /// `unknown`).
     pub async fn new(posts: &[Post], statuses: &[&str]) -> Self {
+        Self::asking(posts, statuses, ReceivedTake::Node).await
+    }
+
+    /// [`Self::new`], the host naming the least word it takes a payment on.
+    pub async fn asking(posts: &[Post], statuses: &[&str], least: ReceivedTake) -> Self {
         let root = PrivateKey::random();
         let paid = Payment::to(&root);
         let posts = posts
@@ -137,7 +142,11 @@ impl World {
             .set_max_acceptable_proof_height(u32::MAX)
             .await
             .unwrap();
-        let wallet = Wallet::new(Some(root.clone()), store, services)
+        let options = WalletOptions {
+            received_take: least,
+            ..Default::default()
+        };
+        let wallet = Wallet::with_options(Some(root.clone()), store, services, options)
             .await
             .unwrap();
         Self { root, wallet, paid }

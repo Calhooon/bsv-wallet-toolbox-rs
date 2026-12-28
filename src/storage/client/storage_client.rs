@@ -1261,6 +1261,18 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
         crate::storage::PostInFlight::inert()
     }
 
+    /// The default is the store's own; the other is refused, and nothing is
+    /// sent: the storage wire has no method for it.
+    async fn set_received_take(&self, least: crate::storage::ReceivedTake) -> Result<()> {
+        match least {
+            crate::storage::ReceivedTake::Node => Ok(()),
+            crate::storage::ReceivedTake::CheckedProof => Err(Error::InvalidOperation(
+                "a remote store does not keep the least word a received payment is taken on"
+                    .to_string(),
+            )),
+        }
+    }
+
     /// Refused, and nothing is sent: the storage wire has no method for it.
     async fn host_post(
         &self,

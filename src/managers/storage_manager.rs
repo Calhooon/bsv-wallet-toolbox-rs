@@ -230,6 +230,11 @@ pub struct WalletStorageManager {
     /// manager answers its active as not enabled, and a row that names the
     /// switch's other side is no conflict (`partition`).
     switch_unfinished: std::sync::atomic::AtomicBool,
+
+    /// The least word a received payment is taken on, once a wallet has
+    /// named it (`set_received_take`): handed to each store as it opens, so
+    /// it holds on whichever becomes the active.
+    received_take: std::sync::Mutex<Option<crate::storage::ReceivedTake>>,
 }
 
 /// The stores the services go to, and the one whose broadcast memory they
@@ -474,6 +479,7 @@ impl WalletStorageManager {
             set_active_lock: tokio::sync::Mutex::new(()),
             open_lock: tokio::sync::Mutex::new(()),
             switch_unfinished: std::sync::atomic::AtomicBool::new(false),
+            received_take: std::sync::Mutex::new(None),
         }
     }
 
@@ -509,6 +515,14 @@ impl WalletStorageManager {
             &conflicting,
             self.switch_unfinished(),
         )
+    }
+
+    /// The least word a wallet has named, to hand to a store that opens.
+    fn named_received_take(&self) -> Option<crate::storage::ReceivedTake> {
+        *self
+            .received_take
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
     }
 
     fn switch_unfinished(&self) -> bool {
@@ -688,8 +702,15 @@ impl WalletStorageManager {
                     break;
                 }
             };
-            match storage.find_or_insert_user(&identity_key).await {
-                Ok((user, _)) => answered.push((storage, settings, user)),
+            let user = match storage.find_or_insert_user(&identity_key).await {
+                Ok((user, _)) => match self.named_received_take() {
+                    Some(least) => storage.set_received_take(least).await.map(|()| user),
+                    None => Ok(user),
+                },
+                Err(e) => Err(e),
+            };
+            match user {
+                Ok(user) => answered.push((storage, settings, user)),
                 Err(e) => {
                     outcome = Err(e);
                     break;
@@ -2188,6 +2209,23 @@ impl WalletStorageProvider for WalletStorageManager {
             Ok(post.reporting_to(self))
         })
         .await
+    }
+
+    /// Every store's, not the active's alone: a backup that becomes the
+    /// active takes a received payment on the same word. A store that
+    /// refuses it (a remote one, for the stricter word) is the call's error.
+    async fn set_received_take(&self, least: crate::storage::ReceivedTake) -> Result<()> {
+        WalletStorageManager::make_available(self).await?;
+        // No store opens meanwhile, so none is passed over.
+        let _open = self.open_lock.lock().await;
+        for (_, storage) in self.open_storages().await {
+            storage.set_received_take(least).await?;
+        }
+        *self
+            .received_take
+            .lock()
+            .unwrap_or_else(|held| held.into_inner()) = Some(least);
+        Ok(())
     }
 
     async fn report_host_post(
