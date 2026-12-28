@@ -44,7 +44,7 @@ pub(crate) async fn record_root_checked_on(
          ON CONFLICT(txid) DO UPDATE SET height = excluded.height, merkle_root = excluded.merkle_root, checked_at = excluded.checked_at",
     )
     .bind(txid)
-    .bind(height as i64)
+    .bind(i64::from(height))
     .bind(merkle_root.to_ascii_lowercase())
     .bind(chrono::Utc::now())
     .execute(&mut *conn)
@@ -77,7 +77,7 @@ pub(crate) async fn root_checked_on(
         "SELECT 1 FROM proof_root_checks WHERE txid = ? AND height = ? AND merkle_root = ?",
     )
     .bind(txid)
-    .bind(height as i64)
+    .bind(i64::from(height))
     .bind(merkle_root.to_ascii_lowercase())
     .fetch_optional(&mut *conn)
     .await?;

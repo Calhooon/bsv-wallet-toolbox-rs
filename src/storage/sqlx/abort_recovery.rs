@@ -57,9 +57,10 @@
 //! (`TakeRows::LiftFailed`), each inside the take's write, and a checked
 //! proof's completion of a `failed` row (`proof_completion`).
 
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 use super::storage_sqlx::StorageSqlx;
+use crate::storage::sqlx::stored_rows::{counted, get};
 use crate::Result;
 
 /// The request's history key of the abort's mark.
@@ -335,7 +336,7 @@ impl StorageSqlx {
         }
         sqlx::query("INSERT OR IGNORE INTO monitor_state (key, value) VALUES (?, ?)")
             .bind(LEFT_CLOSED_DONE)
-            .bind(payments.len() as i64)
+            .bind(i64::from(counted(payments.len())))
             .execute(&mut *write)
             .await?;
         super::storage_sqlx::commit(write).await
@@ -604,7 +605,7 @@ pub(crate) async fn recover_released_on(
         .filter(|r| r.state == FailedState::Evidence)
         .map(|r| r.transaction_id)
         .collect();
-    let mut recovered = 0;
+    let mut recovered = 0usize;
     for row in rows.iter().filter(|r| r.state == FailedState::Released) {
         let transaction_id = row.transaction_id;
         // The outputs the release closed: the abort's mark names them;
@@ -654,7 +655,7 @@ pub(crate) async fn recover_released_on(
             marker = "taken_after_release",
             "a release made on no evidence is undone: the transaction unproven, its free inputs marked again"
         );
-        recovered += 1;
+        recovered = recovered.saturating_add(1);
     }
     Ok(recovered)
 }
@@ -739,15 +740,15 @@ async fn remark_outpoint(
     .fetch_all(&mut *conn)
     .await?;
     for row in rows {
-        let spendable: bool = row.get("spendable");
-        let spent_by: Option<i64> = row.get("spent_by");
+        let spendable: bool = get(&row, "spendable")?;
+        let spent_by: Option<i64> = get(&row, "spent_by")?;
         // The owner's own row for the spending txid (none for a user
         // without one: `spent_by` names the owner's own scope).
         let own: Option<i64> = sqlx::query_scalar(
             "SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ?",
         )
         .bind(txid)
-        .bind(row.get::<i64, _>("user_id"))
+        .bind(get::<i64>(&row, "user_id")?)
         .fetch_optional(&mut *conn)
         .await?;
         // A row another transaction spends is never taken from it; a row
@@ -766,7 +767,7 @@ async fn remark_outpoint(
         )
         .bind(own)
         .bind(now)
-        .bind(row.get::<i64, _>("output_id"))
+        .bind(get::<i64>(&row, "output_id")?)
         .execute(&mut *conn)
         .await?;
     }

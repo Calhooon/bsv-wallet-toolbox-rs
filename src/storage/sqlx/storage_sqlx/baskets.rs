@@ -1,5 +1,6 @@
 use super::list_outputs::{bind_all, push_page};
-use super::{FindOutputBasketsArgs, Result, Row, StorageSqlx, TableOutputBasket, Utc};
+use super::{FindOutputBasketsArgs, Result, StorageSqlx, TableOutputBasket, Utc};
+use crate::storage::sqlx::stored_rows::{self, DESIRED_UTXOS, LEAST_UTXO};
 
 /// Writes the user's default basket on the caller's connection: its id.
 pub(super) async fn insert_default_basket_on(
@@ -10,10 +11,12 @@ pub(super) async fn insert_default_basket_on(
     let result = sqlx::query(
         r#"
         INSERT INTO output_baskets (user_id, name, number_of_desired_utxos, minimum_desired_utxo_value, created_at, updated_at)
-        VALUES (?, 'default', 6, 10000, ?, ?)
+        VALUES (?, 'default', ?, ?, ?, ?)
         "#,
     )
     .bind(user_id)
+    .bind(DESIRED_UTXOS)
+    .bind(LEAST_UTXO)
     .bind(now)
     .bind(now)
     .execute(&mut *conn)
@@ -70,20 +73,7 @@ impl StorageSqlx {
         }
         let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
-        let mut baskets = Vec::new();
-        for row in rows {
-            baskets.push(TableOutputBasket {
-                basket_id: row.get("basket_id"),
-                user_id: row.get("user_id"),
-                name: row.get("name"),
-                number_of_desired_utxos: row.get("number_of_desired_utxos"),
-                minimum_desired_utxo_value: row.get("minimum_desired_utxo_value"),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            });
-        }
-
-        Ok(baskets)
+        rows.iter().map(stored_rows::basket).collect()
     }
 
     /// Find or create a default basket for a user.
@@ -112,8 +102,8 @@ impl StorageSqlx {
             basket_id,
             user_id,
             name: "default".to_string(),
-            number_of_desired_utxos: 6,
-            minimum_desired_utxo_value: 10000,
+            number_of_desired_utxos: DESIRED_UTXOS,
+            minimum_desired_utxo_value: LEAST_UTXO,
             created_at: now,
             updated_at: now,
         })

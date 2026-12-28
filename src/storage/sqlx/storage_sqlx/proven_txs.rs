@@ -6,6 +6,7 @@ use super::{
     Result, StorageSqlx, TxSynchronizedStatus,
 };
 use crate::storage::sqlx::recovery_records;
+use crate::storage::sqlx::stored_rows::{get, whole};
 use bsv_rs::transaction::ChainTracker;
 
 /// The level-0 leaf offset of `txid` inside `bump` (the `proven_txs.idx`
@@ -20,7 +21,7 @@ pub(crate) fn bump_leaf_index(bump: &MerklePath, txid: &str) -> i64 {
                     .is_some_and(|h| h.to_string().eq_ignore_ascii_case(txid))
             })
         })
-        .map(|leaf| leaf.offset as i64)
+        .and_then(|leaf| i64::try_from(leaf.offset).ok())
         .unwrap_or(0)
 }
 
@@ -227,12 +228,25 @@ pub(crate) async fn store_validated_proof_on(
             "store_validated_proof: the stored proof row held bytes that are not its transaction's; it takes the copy that hashes"
         );
     }
-    let existing: Option<(i64, String, i64, String, Vec<u8>)> = sqlx::query_as(
+    let existing = sqlx::query(
         "SELECT proven_tx_id, block_hash, height, merkle_root, merkle_path FROM proven_txs WHERE txid = ?",
     )
     .bind(p.txid)
     .fetch_optional(&mut *conn)
     .await?;
+    let existing = match &existing {
+        None => None,
+        // A height that is none is no height of this proof: the row is
+        // replaced.
+        Some(row) => Some((
+            get::<i64>(row, "proven_tx_id")?,
+            get::<String>(row, "block_hash")?,
+            // -1 is no proof's height.
+            whole(row, "height")?.unwrap_or(-1),
+            get::<String>(row, "merkle_root")?,
+            get::<Vec<u8>>(row, "merkle_path")?,
+        )),
+    };
     let outcome = match existing {
         // The same block, by a path that is this transaction's: one that
         // computes no root for the txid is replaced, or nothing would ever
@@ -294,7 +308,7 @@ pub(crate) async fn store_validated_proof_on(
             sqlx::query(
                 "UPDATE proven_txs SET height = ?, idx = ?, block_hash = ?, merkle_root = ?, merkle_path = ?, updated_at = ? WHERE proven_tx_id = ?",
             )
-            .bind(p.block_height as i64)
+            .bind(i64::from(p.block_height))
             .bind(p.idx)
             .bind(p.block_hash)
             .bind(p.merkle_root)
@@ -324,7 +338,7 @@ pub(crate) async fn store_validated_proof_on(
                 "#,
             )
             .bind(p.txid)
-            .bind(p.block_height as i64)
+            .bind(i64::from(p.block_height))
             .bind(p.idx)
             .bind(p.block_hash)
             .bind(p.merkle_root)
@@ -387,13 +401,13 @@ pub(crate) async fn store_validated_proof_on(
     Ok(outcome)
 }
 
-fn anchor_from_row(row: (String, i64, String, String)) -> ProvenTxAnchor {
-    ProvenTxAnchor {
-        txid: row.0,
-        height: row.1.max(0) as u32,
-        block_hash: row.2,
-        merkle_root: row.3,
-    }
+fn anchor_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ProvenTxAnchor> {
+    Ok(ProvenTxAnchor {
+        txid: get(row, "txid")?,
+        height: get(row, "height")?,
+        block_hash: get(row, "block_hash")?,
+        merkle_root: get(row, "merkle_root")?,
+    })
 }
 
 impl StorageSqlx {
@@ -697,13 +711,13 @@ impl StorageSqlx {
         &self,
         block_hash: &str,
     ) -> Result<Vec<ProvenTxAnchor>> {
-        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
-            "SELECT txid, height, block_hash, merkle_root FROM proven_txs WHERE lower(block_hash) = lower(?) ORDER BY height ASC, proven_tx_id ASC",
+        let rows = sqlx::query(
+            "SELECT proven_tx_id, txid, height, block_hash, merkle_root FROM proven_txs WHERE lower(block_hash) = lower(?) ORDER BY height ASC, proven_tx_id ASC",
         )
         .bind(block_hash)
         .fetch_all(self.pool())
         .await?;
-        Ok(rows.into_iter().map(anchor_from_row).collect())
+        rows.iter().map(anchor_from_row).collect()
     }
 
     pub(super) async fn find_proven_txs_in_heights_impl(
@@ -711,14 +725,14 @@ impl StorageSqlx {
         min_height: u32,
         max_height: u32,
     ) -> Result<Vec<ProvenTxAnchor>> {
-        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
-            "SELECT txid, height, block_hash, merkle_root FROM proven_txs WHERE height >= ? AND height <= ? ORDER BY height ASC, proven_tx_id ASC",
+        let rows = sqlx::query(
+            "SELECT proven_tx_id, txid, height, block_hash, merkle_root FROM proven_txs WHERE typeof(height) = 'integer' AND height >= ? AND height <= ? ORDER BY height ASC, proven_tx_id ASC",
         )
-        .bind(min_height as i64)
-        .bind(max_height as i64)
+        .bind(i64::from(min_height))
+        .bind(i64::from(max_height))
         .fetch_all(self.pool())
         .await?;
-        Ok(rows.into_iter().map(anchor_from_row).collect())
+        rows.iter().map(anchor_from_row).collect()
     }
 
     pub(super) async fn ingest_push_proof_impl(

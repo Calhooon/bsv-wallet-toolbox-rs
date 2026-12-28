@@ -138,7 +138,10 @@ fn incoming_payment(
     let bump = subject_bump
         .and_then(|index| usize::try_from(index).ok())
         .and_then(|index| bumps.get(index))
-        .and_then(|&(offset, length)| bytes.get(offset as usize..(offset + length) as usize))
+        .and_then(|&(offset, length)| {
+            let end = usize::try_from(offset.checked_add(length)?).ok()?;
+            bytes.get(usize::try_from(offset).ok()?..end)
+        })
         .map(MerklePath::from_binary)
         .transpose()?;
     let bump_claim = extract_bump_claim(bump.as_ref(), &txid);
@@ -221,15 +224,11 @@ pub(crate) fn extract_bump_claim(bump: Option<&MerklePath>, txid: &str) -> Optio
 
     // TS parity: internalizeAction.ts:465-472 — the leaf index comes from the
     // level-0 entry whose hash IS the txid; TS throws when it is missing.
-    let idx = bump
-        .path
-        .first()?
-        .iter()
-        .find(|leaf| {
-            leaf.hash()
-                .is_some_and(|h| h.to_string().eq_ignore_ascii_case(txid))
-        })?
-        .offset as i64;
+    let leaf = bump.path.first()?.iter().find(|leaf| {
+        leaf.hash()
+            .is_some_and(|h| h.to_string().eq_ignore_ascii_case(txid))
+    })?;
+    let idx = i64::try_from(leaf.offset).ok()?;
 
     Some(BumpClaim {
         height: bump.block_height,

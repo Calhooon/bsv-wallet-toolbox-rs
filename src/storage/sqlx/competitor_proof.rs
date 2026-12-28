@@ -59,6 +59,7 @@
 //! no more, and a take heard after that counts.
 
 use super::storage_sqlx::{history_when_taken, record_last_take_on};
+use crate::storage::sqlx::stored_rows::fits;
 use sqlx::SqliteConnection;
 
 use super::StorageSqlx;
@@ -174,7 +175,8 @@ async fn stored_competitors(
     outpoints: &[(String, u32)],
 ) -> Result<Vec<(StoredCompetitor, (String, u32))>> {
     let mut found = Vec::new();
-    let sql = "SELECT DISTINCT s.txid, p.height, p.merkle_path, p.raw_tx, c.txid IS NOT NULL \
+    let sql = "SELECT DISTINCT s.txid, \
+           CASE WHEN typeof(p.height) = 'integer' THEN p.height ELSE -1 END, p.merkle_path, p.raw_tx, c.txid IS NOT NULL \
          FROM transactions t \
          JOIN outputs o ON o.transaction_id = t.transaction_id \
          JOIN transactions s ON s.transaction_id = o.spent_by \
@@ -214,7 +216,7 @@ async fn stored_competitors(
     .await?;
     for (competitor, height, path, raw, at) in by_the_index {
         if !found.iter().any(|((t, ..), _)| *t == competitor) {
-            let outpoint = outpoints[at as usize].clone();
+            let outpoint = outpoints[fits::<usize>("the coins asked for", "key", at)?].clone();
             found.push(((competitor, height, path, raw, true), outpoint));
         }
     }

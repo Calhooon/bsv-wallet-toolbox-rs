@@ -58,7 +58,8 @@ impl RepeatAsks {
         txid: &str,
         ask: impl Future<Output = AliveCheck>,
     ) -> AliveCheck {
-        let until = Instant::now() + NODE_WORD_WAIT;
+        let now = Instant::now();
+        let until = now.checked_add(NODE_WORD_WAIT).unwrap_or(now);
         let Some(last) = self.last_of(txid) else {
             return AliveCheck::CouldNotLook;
         };

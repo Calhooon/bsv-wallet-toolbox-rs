@@ -528,7 +528,8 @@ impl StorageSqlx {
             .map(|payment| {
                 let due = after(payment.last, payment.wait);
                 if due <= now {
-                    now + chrono::Duration::minutes(UNANSWERED_REASK_MINUTES)
+                    now.checked_add_signed(chrono::Duration::minutes(UNANSWERED_REASK_MINUTES))
+                        .unwrap_or(due)
                 } else {
                     due
                 }

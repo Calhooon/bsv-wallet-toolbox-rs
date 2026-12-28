@@ -19,6 +19,8 @@
 
 use crate::error::{Error, Result};
 use crate::storage::entities::TransactionStatus;
+use crate::storage::sqlx::stored_rows::{get, one_more_attempt, read_rows};
+use crate::storage::sqlx::sync::entity_names;
 use crate::storage::traits::{
     SendWithResult, StorageCreateTransactionInput, StorageProcessActionArgs,
     StorageProcessActionResults, WalletStorageReader,
@@ -194,12 +196,12 @@ async fn find_transaction_by_reference(
 
     match row {
         Some(row) => Ok(Some(TransactionRecord {
-            transaction_id: row.get("transaction_id"),
-            user_id: row.get("user_id"),
-            status: row.get("status"),
-            is_outgoing: row.get("is_outgoing"),
-            input_beef: row.get("input_beef"),
-            txid: row.get("txid"),
+            transaction_id: get(&row, "transaction_id")?,
+            user_id: get(&row, "user_id")?,
+            status: get(&row, "status")?,
+            is_outgoing: get(&row, "is_outgoing")?,
+            input_beef: get(&row, "input_beef")?,
+            txid: get(&row, "txid")?,
         })),
         None => Ok(None),
     }
@@ -219,12 +221,12 @@ async fn find_transaction_by_txid(
 
     match row {
         Some(row) => Ok(Some(TransactionRecord {
-            transaction_id: row.get("transaction_id"),
-            user_id: row.get("user_id"),
-            status: row.get("status"),
-            is_outgoing: row.get("is_outgoing"),
-            input_beef: row.get("input_beef"),
-            txid: row.get("txid"),
+            transaction_id: get(&row, "transaction_id")?,
+            user_id: get(&row, "user_id")?,
+            status: get(&row, "status")?,
+            is_outgoing: get(&row, "is_outgoing")?,
+            input_beef: get(&row, "input_beef")?,
+            txid: get(&row, "txid")?,
         })),
         None => Ok(None),
     }
@@ -241,15 +243,14 @@ async fn find_outputs_for_transaction(
     .fetch_all(&mut *conn)
     .await?;
 
-    Ok(rows
-        .iter()
-        .map(|row| OutputRecord {
-            output_id: row.get("output_id"),
-            vout: row.get("vout"),
-            locking_script: row.get("locking_script"),
-            change: row.get("change"),
+    read_rows(&rows, entity_names::OUTPUT, "output_id", |row| {
+        Ok(OutputRecord {
+            output_id: row.try_get("output_id")?,
+            vout: row.try_get("vout")?,
+            locking_script: row.try_get("locking_script")?,
+            change: row.try_get("change")?,
         })
-        .collect())
+    })
 }
 
 async fn update_transaction_with_signed_data(
@@ -357,7 +358,7 @@ async fn create_or_update_proven_tx_req(
         .await?;
 
     if let Some(row) = existing {
-        let id: i64 = row.get("proven_tx_req_id");
+        let id: i64 = get(&row, "proven_tx_req_id")?;
         sqlx::query(
             "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = ?, notify = ?, updated_at = ? WHERE proven_tx_req_id = ?",
         )
@@ -404,11 +405,13 @@ async fn update_proven_tx_req_status(
     batch: Option<&str>,
     history: Option<&str>,
 ) -> Result<()> {
-    sqlx::query(
+    sqlx::query(concat!(
         "UPDATE proven_tx_reqs SET status = ?1, batch = coalesce(?2, batch), \
-         history = coalesce(?3, history), attempts = attempts + 1, updated_at = ?4 \
-         WHERE proven_tx_req_id = ?5",
-    )
+         history = coalesce(?3, history), ",
+        one_more_attempt!(),
+        ", updated_at = ?4 \
+         WHERE proven_tx_req_id = ?5"
+    ))
     .bind(status)
     .bind(batch)
     .bind(history)
@@ -1006,13 +1009,14 @@ async fn finish_stored_posts(
 /// result is its own word for the txid, as `classify_broadcast_results`
 /// reads it: an acceptance, or else a service fault.
 fn post_note_counts(words: &[PostBeefResult], txid: &str) -> [(&'static str, u32); 4] {
-    let (mut success, mut double_spend, mut status_error, mut service_error) = (0, 0, 0, 0);
+    let (mut success, mut double_spend, mut status_error, mut service_error) =
+        (0u32, 0u32, 0u32, 0u32);
     for word in words {
         if word.txid_results.is_empty() {
             if word.is_success() {
-                success += 1;
+                success = success.saturating_add(1);
             } else {
-                service_error += 1;
+                service_error = service_error.saturating_add(1);
             }
             continue;
         }
@@ -1020,13 +1024,13 @@ fn post_note_counts(words: &[PostBeefResult], txid: &str) -> [(&'static str, u32
             continue;
         };
         if result.is_success() {
-            success += 1;
+            success = success.saturating_add(1);
         } else if result.double_spend {
-            double_spend += 1;
+            double_spend = double_spend.saturating_add(1);
         } else if result.service_error {
-            service_error += 1;
+            service_error = service_error.saturating_add(1);
         } else {
-            status_error += 1;
+            status_error = status_error.saturating_add(1);
         }
     }
     [

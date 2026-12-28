@@ -62,6 +62,7 @@ use super::super::super::proof_root_checks::{
     check_unchecked_stored_proof_on, record_root_checked_on, ReadCheck,
 };
 use super::super::{commit, demote_linked_proof_on, demote_stale_proof_on, Result, StorageSqlx};
+use crate::storage::sqlx::stored_rows::get;
 
 /// At most this many header reads a pass.
 const HEADERS_PER_PASS: usize = 100;
@@ -108,7 +109,7 @@ struct Candidate {
     kind: Kind,
     txid: String,
     proven_tx_id: i64,
-    height: i64,
+    height: u32,
     path: Vec<u8>,
     /// The request's word, `None` where the txid holds no request.
     word: Option<String>,
@@ -133,21 +134,30 @@ pub(in crate::storage::sqlx::storage_sqlx) struct ProofPass {
     pub(in crate::storage::sqlx::storage_sqlx) invalid_stood: usize,
 }
 
-/// The candidate `proven_tx_id` as it reads now, on `conn`.
+/// The candidate `proven_tx_id` as it reads now, on `conn`; `None`, and named,
+/// where its height is no block's.
 async fn read_candidate(
     conn: &mut sqlx::SqliteConnection,
     proven_tx_id: i64,
 ) -> Result<Option<Candidate>> {
-    type Read = (String, i64, i64, Vec<u8>, Option<String>, String);
-    let read: Option<Read> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let read = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{CANDIDATES} AND proven_tx_id = ?"
     )))
     .bind(proven_tx_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((txid, proven_tx_id, height, path, word, kind)) = read else {
+    let Some(row) = read else {
         return Ok(None);
     };
+    let height = match get(&row, "height") {
+        Ok(height) => height,
+        Err(e) => {
+            tracing::warn!(proven_tx_id, error = %e, "review_status: a proof row is left out");
+            return Ok(None);
+        }
+    };
+    let txid: String = get(&row, "txid")?;
+    let kind: String = get(&row, "kind")?;
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT transaction_id, status FROM transactions WHERE txid = ? ORDER BY transaction_id",
     )
@@ -163,8 +173,8 @@ async fn read_candidate(
         txid,
         proven_tx_id,
         height,
-        path,
-        word,
+        path: get(&row, "merkle_path")?,
+        word: get(&row, "word")?,
         rows,
     }))
 }
@@ -277,8 +287,7 @@ impl StorageSqlx {
             return Ok(());
         }
         if let (ReadCheck::Confirmed, Some(root)) = (verdict, root) {
-            let height = u32::try_from(read.height).unwrap_or_default();
-            record_root_checked_on(&mut tx, txid, height, &root).await?;
+            record_root_checked_on(&mut tx, txid, read.height, &root).await?;
         }
         let Some(proof) = CheckedProof::read_on(&mut tx, txid, read.proven_tx_id).await? else {
             return Ok(());
@@ -286,8 +295,12 @@ impl StorageSqlx {
         complete_on_proof(&mut tx, &proof, now).await?;
         complete_request_on(&mut tx, &read, now).await?;
         commit(tx).await?;
-        done.completed += read.rows.iter().filter(|(_, s)| s != "completed").count();
-        done.invalid_stood += usize::from(read.kind == Kind::Invalid);
+        done.completed = done
+            .completed
+            .saturating_add(read.rows.iter().filter(|(_, s)| s != "completed").count());
+        done.invalid_stood = done
+            .invalid_stood
+            .saturating_add(usize::from(read.kind == Kind::Invalid));
         Ok(())
     }
 
@@ -321,7 +334,7 @@ impl StorageSqlx {
                         return Ok(done);
                     }
                     after = proven_tx_id;
-                    looked += 1;
+                    looked = looked.saturating_add(1);
                     let Some(asked) = self.read_and_ask(tracker.as_deref(), proven_tx_id).await?
                     else {
                         continue;
@@ -330,11 +343,12 @@ impl StorageSqlx {
                     let judged = match verdict {
                         ReadCheck::AlreadyChecked => !read.is_the_unfail_tasks(),
                         ReadCheck::Confirmed | ReadCheck::Demoted => {
-                            headers += 1;
+                            headers = headers.saturating_add(1);
                             true
                         }
                         ReadCheck::Undecided => {
-                            headers += usize::from(tracker.is_some() && root.is_some());
+                            headers = headers
+                                .saturating_add(usize::from(tracker.is_some() && root.is_some()));
                             false
                         }
                         ReadCheck::ProvesNothing => false,

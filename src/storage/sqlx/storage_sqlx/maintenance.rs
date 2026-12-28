@@ -10,6 +10,7 @@ use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
     WalletStorageReader,
 };
+use crate::storage::sqlx::stored_rows::counted;
 
 #[path = "review_proofs.rs"]
 mod review_proofs;
@@ -216,7 +217,7 @@ impl StorageSqlx {
                 .fix_mismatch(*tx_id, txid, tx_status, req_status, *proven_tx_id)
                 .await?
             {
-                fixed += 1;
+                fixed = fixed.saturating_add(1);
                 log.push_str(&line);
             }
         }
@@ -307,7 +308,10 @@ impl StorageSqlx {
         let mut count = 0u32;
         let mut log = String::new();
 
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(params.max_age_days as i64);
+        let cutoff = super::before(
+            chrono::Utc::now(),
+            chrono::Duration::days(i64::from(params.max_age_days)),
+        );
 
         // Build status list based on params
         let mut statuses = Vec::new();
@@ -342,13 +346,13 @@ impl StorageSqlx {
             .bind(cutoff)
             .write_on(&store)
             .await?;
-            let rows = result.rows_affected() as u32;
+            let rows = counted(result.rows_affected());
             if rows > 0 {
                 log.push_str(&format!(
                     "Cleared raw_tx from {} completed transactions.\n",
                     rows
                 ));
-                count += rows;
+                count = count.saturating_add(rows);
             }
         }
 
@@ -364,10 +368,10 @@ impl StorageSqlx {
             .bind(cutoff)
             .write_on(&store)
             .await?;
-            let rows = result.rows_affected() as u32;
+            let rows = counted(result.rows_affected());
             if rows > 0 {
                 log.push_str(&format!("Deleted {} failed proven_tx_reqs.\n", rows));
-                count += rows;
+                count = count.saturating_add(rows);
             }
         }
 
@@ -380,10 +384,10 @@ impl StorageSqlx {
                 .bind(crate::storage::sqlx::contested_change::CONTESTED_INPUT_EVENT)
                 .write_on(&store)
                 .await?;
-        let rows = result.rows_affected() as u32;
+        let rows = counted(result.rows_affected());
         if rows > 0 {
             log.push_str(&format!("Deleted {} old monitor events.\n", rows));
-            count += rows;
+            count = count.saturating_add(rows);
         }
 
         if log.is_empty() {
@@ -586,7 +590,7 @@ impl StorageSqlx {
                 let ended = self
                     .retire_poisoned_descendants(services.as_deref(), *transaction_id)
                     .await?;
-                retired += usize::from(ended > 0);
+                retired = retired.saturating_add(usize::from(ended > 0));
             }
             if retired > 0 {
                 log.push_str(&format!(
@@ -607,7 +611,7 @@ impl StorageSqlx {
         let mut count = 0u32;
         let mut log = String::new();
         let now = chrono::Utc::now();
-        let cutoff = now - chrono::Duration::days(params.max_age_days as i64);
+        let cutoff = super::before(now, chrono::Duration::days(i64::from(params.max_age_days)));
 
         if params.purge_failed {
             // Delete old failed/invalid proven_tx_reqs
@@ -622,8 +626,8 @@ impl StorageSqlx {
             .write_on(self)
             .await?;
 
-            let deleted = result.rows_affected() as u32;
-            count += deleted;
+            let deleted = counted(result.rows_affected());
+            count = count.saturating_add(deleted);
             log.push_str(&format!(
                 "Purged {} failed/invalid proven_tx_reqs\n",
                 deleted
@@ -646,8 +650,8 @@ impl StorageSqlx {
             .write_on(self)
             .await?;
 
-            let deleted = result.rows_affected() as u32;
-            count += deleted;
+            let deleted = counted(result.rows_affected());
+            count = count.saturating_add(deleted);
             if deleted > 0 {
                 log.push_str(&format!("Deleted {} completed proven_tx_reqs\n", deleted));
             }
@@ -669,8 +673,8 @@ impl StorageSqlx {
             .write_on(self)
             .await?;
 
-            let cleaned = result.rows_affected() as u32;
-            count += cleaned;
+            let cleaned = counted(result.rows_affected());
+            count = count.saturating_add(cleaned);
             if cleaned > 0 {
                 log.push_str(&format!(
                     "Cleaned raw data from {} completed transactions\n",

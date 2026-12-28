@@ -39,7 +39,7 @@ pub(super) async fn local_record_age_secs(conn: &mut SqliteConnection, txid: &st
     .ok()
     .flatten();
 
-    row.map(|(created,)| (Utc::now() - created).num_seconds())
+    row.map(|(created,)| Utc::now().signed_duration_since(created).num_seconds())
 }
 
 /// Asks services for a transaction's merkle path and records it.

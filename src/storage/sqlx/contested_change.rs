@@ -29,11 +29,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 use super::competitor_proof::inputs_of;
 use super::spends::{self, Line, Outpoint};
 use crate::error::{Error, Result};
+use crate::storage::sqlx::stored_rows::{fits, get, whole};
 
 /// The `monitor_events` name of the record. Its details:
 /// `{"transactionId":<a transaction that stands>,"outputId":<a coin it
@@ -63,7 +64,8 @@ const FREE_CHANGE_SQL: &str = "\
 
 /// A coin a record names.
 struct Coin {
-    outpoint: Outpoint,
+    /// `None` where its row holds no index: the bytes of no transaction name it.
+    outpoint: Option<Outpoint>,
     named: Option<i64>,
     /// Who spends it, as the records and the bytes say.
     by: BTreeSet<i64>,
@@ -213,10 +215,11 @@ impl ReadFrom {
         let still = line.members.iter().filter(|(_, m)| m.status != "completed");
         let open: HashSet<i64> = still.map(|(id, _)| *id).collect();
         let built = line.spends.iter();
-        let built = built.filter_map(|(maker, vout, by)| Some(((txid(maker)?, *vout), txid(by)?)));
+        let built =
+            built.filter_map(|(maker, vout, by)| Some(((txid(maker)?, (*vout)?), txid(by)?)));
         let at_coins = coins.values().flat_map(|coin| {
             let by = coin.by.iter().filter_map(txid);
-            by.map(|by| (coin.outpoint.clone(), by))
+            by.filter_map(|by| Some((coin.outpoint.clone()?, by)))
         });
         Self {
             members: line.members.keys().copied().collect(),
@@ -224,7 +227,10 @@ impl ReadFrom {
             open_txids: open.iter().filter_map(txid).collect(),
             open,
             coins: coins.keys().copied().collect(),
-            outpoints: coins.values().map(|coin| coin.outpoint.clone()).collect(),
+            outpoints: coins
+                .values()
+                .filter_map(|coin| coin.outpoint.clone())
+                .collect(),
             spends: built.chain(at_coins).collect(),
         }
     }
@@ -271,21 +277,23 @@ pub(crate) async fn withheld_from_on(
     let mut line_of: BTreeSet<i64> = BTreeSet::new();
     let mut coins: BTreeMap<i64, Coin> = BTreeMap::new();
     for row in &records {
-        let coin = coins.entry(row.get("output_id")).or_insert_with(|| Coin {
-            outpoint: (
-                row.get::<Option<String>, _>("source").unwrap_or_default(),
-                row.get("vout"),
-            ),
-            named: row.get("spent_by"),
-            by: row.get::<Option<i64>, _>("spent_by").into_iter().collect(),
+        let vout = whole(row, "vout")?.and_then(|vout| u32::try_from(vout).ok());
+        let source: Option<String> = get(row, "source")?;
+        let named: Option<i64> = get(row, "spent_by")?;
+        let coin = coins.entry(get(row, "output_id")?).or_insert_with(|| Coin {
+            outpoint: vout.map(|vout| (source.unwrap_or_default(), vout)),
+            named,
+            by: named.into_iter().collect(),
         });
-        coin.by.insert(row.get("tx"));
-        line_of.insert(row.get("maker"));
+        coin.by.insert(get(row, "tx")?);
+        line_of.insert(get(row, "maker")?);
     }
-    let outpoints: Vec<Outpoint> = coins.values().map(|c| c.outpoint.clone()).collect();
-    let by_bytes = spends::named_at(conn, user_id, &outpoints).await?;
-    for (coin, by_bytes) in coins.values_mut().zip(by_bytes) {
-        coin.by.extend(by_bytes.into_iter().map(|(id, _)| id));
+    let indexed: Vec<Outpoint> = coins.values().filter_map(|c| c.outpoint.clone()).collect();
+    let mut by_bytes = spends::named_at(conn, user_id, &indexed).await?.into_iter();
+    for coin in coins.values_mut() {
+        let by_bytes = coin.outpoint.is_some().then(|| by_bytes.next()).flatten();
+        let by_bytes = by_bytes.into_iter().flatten();
+        coin.by.extend(by_bytes.map(|(id, _)| id));
         line_of.extend(&coin.by);
     }
     let line = spends::line_from(conn, &line_of).await?;
@@ -387,16 +395,16 @@ async fn inputs_on(
         .fetch_all(&mut *conn)
         .await?;
     for row in rows {
-        let at = row.get::<i64, _>("at") as usize;
+        let at = fits::<usize>("the coins asked for", "key", get(&row, "at")?)?;
         inputs[of[at]].push(Input {
-            output_id: row.get("output_id"),
+            output_id: get(&row, "output_id")?,
             outpoint: outpoints[at].clone(),
-            spendable: row.get("spendable"),
-            spent_by: row.get("spent_by"),
-            held: row.get("held"),
-            maker: row.get("maker"),
-            maker_txid: row.get("maker_txid"),
-            maker_status: row.get("maker_status"),
+            spendable: get(&row, "spendable")?,
+            spent_by: get(&row, "spent_by")?,
+            held: get(&row, "held")?,
+            maker: get(&row, "maker")?,
+            maker_txid: get(&row, "maker_txid")?,
+            maker_status: get(&row, "maker_status")?,
         });
     }
     Ok(inputs)
@@ -703,10 +711,12 @@ pub(crate) async fn record_ended_with(
                 continue;
             }
             let coin: Option<i64> = sqlx::query_scalar(
-                "SELECT output_id FROM outputs WHERE transaction_id = ? AND vout = ?",
+                "SELECT output_id FROM outputs WHERE transaction_id = ?1 \
+                 AND (vout = ?2 OR (?2 IS NULL AND spent_by = ?3))",
             )
             .bind(id)
-            .bind(i64::from(vout))
+            .bind(vout)
+            .bind(child)
             .fetch_optional(&mut *conn)
             .await?;
             if let Some(coin) = coin {

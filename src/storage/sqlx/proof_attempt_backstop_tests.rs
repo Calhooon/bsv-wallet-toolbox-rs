@@ -85,14 +85,14 @@ async fn output_state(s: &StorageSqlx, output_id: i64) -> (bool, Option<i64>) {
 
 /// A broadcast transaction of this wallet: `unproven`, its change spendable,
 /// the coin it spends locked by it, its req `unmined` at `attempts`.
-struct Broadcast {
-    txid: String,
-    transaction_id: i64,
+pub(super) struct Broadcast {
+    pub(super) txid: String,
+    pub(super) transaction_id: i64,
     change: i64,
     input: i64,
 }
 
-async fn seed_broadcast(s: &StorageSqlx, seed: &str, attempts: i64) -> Broadcast {
+pub(super) async fn seed_broadcast(s: &StorageSqlx, seed: &str, attempts: i64) -> Broadcast {
     let (user_id, _) = seed_user(s).await;
     let prev_txid = seed.repeat(32);
     let raw = child_spending(&prev_txid);
@@ -139,7 +139,7 @@ fn no_proof() -> MockResponse<GetMerklePathResult> {
 }
 
 /// Every source says it has never heard of `txid`; the coins are unspent.
-fn nobody_holds(s: &StorageSqlx, txid: &str) {
+pub(super) fn nobody_holds(s: &StorageSqlx, txid: &str) {
     let mock = MockWalletServicesBuilder::default()
         .get_status_for_txids_response(status(TxStatusDetail::new(txid, "unknown", None)))
         .get_merkle_path_response(no_proof())
@@ -148,7 +148,7 @@ fn nobody_holds(s: &StorageSqlx, txid: &str) {
     WalletStorageProvider::set_services(s, Arc::new(mock));
 }
 
-async fn attempts_of(s: &StorageSqlx, txid: &str) -> (String, i64) {
+pub(super) async fn attempts_of(s: &StorageSqlx, txid: &str) -> (String, i64) {
     let (status, attempts, _, _) = req_state(s, txid).await.unwrap();
     (status, attempts)
 }

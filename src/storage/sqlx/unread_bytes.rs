@@ -36,6 +36,7 @@ use super::locked_inputs::{LOCKED_VERDICT_BESIDE_UNREADABLE, LOCKED_VERDICT_SPEN
 use super::recovery_records::record_inputs_on;
 use super::stored_spenders::close_released_on;
 use crate::error::Result;
+use crate::storage::sqlx::stored_rows::fits;
 
 /// `tx_inputs.source_txid` of a note. Its `source_vout`: 0 until the bundles
 /// were looked through, then 1; or [`WRITTEN`].
@@ -303,7 +304,7 @@ pub(crate) async fn beside_on(conn: &mut SqliteConnection, output_id: i64) -> Re
     .fetch_optional(&mut *conn)
     .await?
     .unwrap_or(0);
-    Ok(beside as u64)
+    fits("the unread payments", "count", beside)
 }
 
 /// `txid` out of a stored bundle: its own rows', that of a transaction whose

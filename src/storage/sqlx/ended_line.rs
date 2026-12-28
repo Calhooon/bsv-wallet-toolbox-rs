@@ -16,10 +16,12 @@
 //! [`StorageSqlx::settle_ended`] asks once it is committed: a service is never
 //! asked while the write is held.
 
+use crate::storage::sqlx::amounts::and_held;
+use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt};
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 use super::contested_change::shown_mined_on;
 use super::held::{lost_on, Lost};
@@ -211,14 +213,16 @@ async fn close_on(conn: &mut SqliteConnection, ids: &[i64], now: DateTime<Utc>) 
     .bind(&ids)
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
+    sqlx::query(concat!(
+        "UPDATE proven_tx_reqs SET status = 'invalid', ",
+        one_more_attempt!(),
+        ", updated_at = ? \
          WHERE txid IN (SELECT t.txid FROM json_each(?) j \
                         CROSS JOIN transactions t ON t.transaction_id = j.value) \
            AND status NOT IN ('completed', 'doubleSpend') \
            AND NOT EXISTS (SELECT 1 FROM transactions s \
-                           WHERE s.txid = proven_tx_reqs.txid AND s.status <> 'failed')",
-    )
+                           WHERE s.txid = proven_tx_reqs.txid AND s.status <> 'failed')"
+    ))
     .bind(now)
     .bind(&ids)
     .execute(&mut *conn)
@@ -347,30 +351,42 @@ impl StorageSqlx {
         let mut unspent: Vec<(i64, i64)> = Vec::new();
         let mut scripts = KeptScripts::default();
         for input in &inputs {
-            let source: String = input
-                .get::<Option<String>, _>("source_txid")
-                .unwrap_or_default();
-            if ended.dead.contains(&input.get("maker"))
+            let output_id: i64 = get(input, "output_id")?;
+            let coin = stored_rows::vout(input).and_then(|vout| {
+                let satoshis: i64 = get(input, "satoshis")?;
+                Ok((vout, satoshis))
+            });
+            let (vout, satoshis) = match coin {
+                Ok(coin) => coin,
+                // Asked of nobody and given back by nothing.
+                Err(e) => {
+                    settled.kept = settled.kept.saturating_add(1);
+                    not_settled(id, &e);
+                    self.schedule_locked_input_check(output_id, LOCKED_VERDICT_UNKNOWN)
+                        .await;
+                    continue;
+                }
+            };
+            let source: String = get::<Option<String>>(input, "source_txid")?.unwrap_or_default();
+            if ended.dead.contains(&get(input, "maker")?)
                 || ended.dead_txids.contains(&source.to_ascii_lowercase())
             {
                 continue;
             }
-            let output_id: i64 = input.get("output_id");
-            let vout: i64 = input.get("vout");
             // With no services there is no one to ask, and no script to read.
             let script = match services {
                 Some(_) => {
-                    self.script_to_ask_with(&mut scripts, output_id, input.get("locking_script"))
+                    self.script_to_ask_with(&mut scripts, output_id, get(input, "locking_script")?)
                         .await?
                 }
                 None => None,
             };
-            let verdict = coin_verdict(services, &source, vout as u32, script.as_deref()).await;
+            let verdict = coin_verdict(services, &source, vout, script.as_deref()).await;
             if verdict == UtxoVerdict::UnspentHint {
-                unspent.push((output_id, input.get("satoshis")));
+                unspent.push((output_id, satoshis));
                 continue;
             }
-            settled.kept += 1;
+            settled.kept = settled.kept.saturating_add(1);
             // Only a proven spend is written as terminal; a hint and an
             // unknown are asked again.
             self.schedule_locked_input_check(output_id, locked_verdict_label(verdict))
@@ -392,10 +408,10 @@ impl StorageSqlx {
         };
         for (output_id, satoshis) in &unspent {
             if given.contains(output_id) {
-                settled.restored += 1;
-                settled.restored_sats += (*satoshis).max(0);
+                settled.restored = settled.restored.saturating_add(1);
+                settled.restored_sats = and_held(settled.restored_sats, *satoshis);
             } else {
-                settled.kept += 1;
+                settled.kept = settled.kept.saturating_add(1);
             }
         }
         tracing::warn!(

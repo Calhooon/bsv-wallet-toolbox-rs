@@ -128,6 +128,8 @@ impl MonitorStorage for StorageSqlx {
         ttl: Duration,
     ) -> Result<bool> {
         let now = std::time::Instant::now();
+        // One no clock can hold ends at once.
+        let until = now.checked_add(ttl).unwrap_or(now);
         let mut locks = self.task_locks.write().await;
 
         // Check if there's an existing lock
@@ -136,7 +138,7 @@ impl MonitorStorage for StorageSqlx {
                 // Lock is still valid
                 if holder == instance_id {
                     // We already hold it - extend the TTL
-                    locks.insert(task_name.to_string(), (instance_id.to_string(), now + ttl));
+                    locks.insert(task_name.to_string(), (instance_id.to_string(), until));
                     return Ok(true);
                 }
                 // Another instance holds it
@@ -146,7 +148,7 @@ impl MonitorStorage for StorageSqlx {
         }
 
         // Acquire the lock
-        locks.insert(task_name.to_string(), (instance_id.to_string(), now + ttl));
+        locks.insert(task_name.to_string(), (instance_id.to_string(), until));
         Ok(true)
     }
 

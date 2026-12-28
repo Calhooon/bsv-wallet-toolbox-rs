@@ -1,6 +1,7 @@
 use super::super::*;
 use super::*;
 use crate::storage::traits::WalletStorageWriter;
+use sqlx::Row;
 
 #[tokio::test]
 async fn public_allocation_preserves_the_create_door_input_type() {

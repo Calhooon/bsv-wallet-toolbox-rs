@@ -1,13 +1,14 @@
 use super::list_outputs::bind_all;
 use super::{
-    AbortActionArgs, AuthId, Duration, ListActionsArgs, ListActionsResult, Result, Row,
-    StorageSqlx, Utc,
+    AbortActionArgs, AuthId, Duration, ListActionsArgs, ListActionsResult, Result, StorageSqlx, Utc,
 };
+use crate::storage::sqlx::amounts::NotAmounts;
 use crate::storage::sqlx::internalize_action::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
 use crate::storage::sqlx::kept_script::KeptScripts;
 use crate::storage::sqlx::label::normalize_label;
+use crate::storage::sqlx::stored_rows::{counted, get, whole};
 use crate::wallet::internalize_args::validate_label;
 
 #[cfg(test)]
@@ -116,8 +117,8 @@ impl StorageSqlx {
             let rows = query.fetch_all(&self.reader).await?;
             label_ids = rows
                 .iter()
-                .map(|r| r.get::<i64, _>("tx_label_id"))
-                .collect();
+                .map(|r| get(r, "tx_label_id"))
+                .collect::<Result<_>>()?;
 
             // If using 'all' mode and not all labels exist, return empty
             if label_query_mode == QueryMode::All && label_ids.len() < labels.len() {
@@ -172,9 +173,9 @@ impl StorageSqlx {
                 count_query = count_query.bind(*status);
             }
             let count_row = count_query.fetch_one(&self.reader).await?;
-            let total: i64 = count_row.get("total");
+            let total: i64 = get(&count_row, "total")?;
 
-            (rows, total as u32)
+            (rows, counted(total))
         } else {
             // Label filtering with CTE
             let status_placeholders: String = valid_statuses
@@ -184,10 +185,9 @@ impl StorageSqlx {
                 .join(",");
             let label_id_list = vec!["?"; label_ids.len()].join(",");
 
-            let required_count = if label_query_mode == QueryMode::All {
-                label_ids.len()
-            } else {
-                1
+            let required_count = match label_query_mode {
+                QueryMode::All => i64::try_from(label_ids.len()).unwrap_or(i64::MAX),
+                QueryMode::Any => 1,
             };
 
             let sql = format!(
@@ -211,7 +211,7 @@ impl StorageSqlx {
 
             let query = bind_all(sqlx::query(sqlx::AssertSqlSafe(sql)), label_ids.clone())
                 .bind(user_id)
-                .bind(required_count as i32)
+                .bind(required_count)
                 .bind(i64::from(limit))
                 .bind(i64::from(offset));
 
@@ -235,25 +235,30 @@ impl StorageSqlx {
             );
             let count_query = bind_all(sqlx::query(sqlx::AssertSqlSafe(count_sql)), label_ids)
                 .bind(user_id)
-                .bind(required_count as i32);
+                .bind(required_count);
             let count_row = count_query.fetch_one(&self.reader).await?;
-            let total: i64 = count_row.get("total");
+            let total: i64 = get(&count_row, "total")?;
 
-            (rows, total as u32)
+            (rows, counted(total))
         };
 
         // Convert rows to WalletAction
         let mut actions: Vec<WalletAction> = Vec::new();
         let mut scripts = KeptScripts::default();
+        // An output or an input whose row holds no amount is left out of its
+        // action, as one the store has no row of is: the shape of an entry
+        // asks an amount, and any figure in its place, 0 among them, would
+        // read as one.
+        let mut no_amounts = NotAmounts::default();
         for row in &transactions {
-            let transaction_id: i64 = row.get("transaction_id");
-            let txid_str: Option<String> = row.get("txid");
-            let satoshis: i64 = row.get("satoshis");
-            let status_str: String = row.get("status");
-            let is_outgoing: i32 = row.get("is_outgoing");
-            let description: String = row.get("description");
-            let version: Option<i32> = row.get("version");
-            let lock_time: Option<i64> = row.get("lock_time");
+            let transaction_id: i64 = get(row, "transaction_id")?;
+            let txid_str: Option<String> = get(row, "txid")?;
+            let status_str: String = get(row, "status")?;
+            let description: String = get(row, "description")?;
+            let is_outgoing: bool = get(row, "is_outgoing")?;
+            // A figure that is none reads as one not set.
+            let version = whole(row, "version")?.and_then(|v| i32::try_from(v).ok());
+            let lock_time = whole(row, "lock_time")?.and_then(|v| u32::try_from(v).ok());
 
             // Parse txid to [u8; 32]
             let txid: [u8; 32] = if let Some(ref txid_hex) = txid_str {
@@ -283,13 +288,14 @@ impl StorageSqlx {
 
             let mut action = WalletAction {
                 txid,
-                satoshis, // i64, can be negative for outgoing
+                // A net amount: negative where the wallet paid.
+                satoshis: no_amounts.read_net(row)?,
                 status,
-                is_outgoing: is_outgoing != 0,
+                is_outgoing,
                 description,
                 labels: None,
-                version: version.unwrap_or(1) as u32,
-                lock_time: lock_time.unwrap_or(0) as u32,
+                version: version.unwrap_or(1).cast_unsigned(),
+                lock_time: lock_time.unwrap_or(0),
                 inputs: None,
                 outputs: None,
             };
@@ -305,8 +311,8 @@ impl StorageSqlx {
                     .bind(transaction_id)
                     .fetch_all(&self.reader)
                     .await?;
-                let labels: Vec<String> = label_rows.iter().map(|r| r.get("label")).collect();
-                action.labels = Some(labels);
+                let labels = label_rows.iter().map(|r| get(r, "label"));
+                action.labels = Some(labels.collect::<Result<_>>()?);
             }
 
             // Fetch outputs if requested
@@ -326,19 +332,20 @@ impl StorageSqlx {
 
                 let mut wallet_outputs: Vec<WalletActionOutput> = Vec::new();
                 for o_row in output_rows {
-                    let output_id: i64 = o_row.get("output_id");
-                    let vout: i32 = o_row.get("vout");
-                    let o_satoshis: i64 = o_row.get("satoshis");
-                    let spendable: i32 = o_row.get("spendable");
+                    let output_id: i64 = get(&o_row, "output_id")?;
+                    let Some((vout, o_satoshis)) = no_amounts.read(&o_row)? else {
+                        continue;
+                    };
+                    let spendable: bool = get(&o_row, "spendable")?;
                     let locking_script: Option<Vec<u8>> = if include_output_locking_scripts {
-                        self.whole_script(&mut scripts, output_id, o_row.get("locking_script"))
+                        self.whole_script(&mut scripts, output_id, get(&o_row, "locking_script")?)
                             .await?
                     } else {
                         None
                     };
-                    let custom_instructions: Option<String> = o_row.get("custom_instructions");
-                    let output_description: Option<String> = o_row.get("output_description");
-                    let basket_name: Option<String> = o_row.get("basket_name");
+                    let custom_instructions: Option<String> = get(&o_row, "custom_instructions")?;
+                    let output_description: Option<String> = get(&o_row, "output_description")?;
+                    let basket_name: Option<String> = get(&o_row, "basket_name")?;
 
                     // Get tags for this output
                     let tags_sql = r#"
@@ -350,15 +357,16 @@ impl StorageSqlx {
                         .bind(output_id)
                         .fetch_all(&self.reader)
                         .await?;
-                    let tags: Vec<String> = tag_rows.iter().map(|r| r.get("tag")).collect();
+                    let tags = tag_rows.iter().map(|r| get(r, "tag"));
+                    let tags = tags.collect::<Result<_>>()?;
 
                     wallet_outputs.push(WalletActionOutput {
-                        satoshis: o_satoshis as u64,
+                        satoshis: o_satoshis,
                         locking_script,
-                        spendable: spendable != 0,
+                        spendable,
                         custom_instructions,
                         tags,
-                        output_index: vout as u32,
+                        output_index: vout,
                         output_description: output_description.unwrap_or_default(),
                         basket: basket_name.unwrap_or_default(),
                     });
@@ -405,21 +413,22 @@ impl StorageSqlx {
                 };
 
                 for i_row in input_rows.iter() {
-                    let source_txid: Option<String> = i_row.get("txid");
-                    let source_vout = i_row.get::<i32, _>("vout") as u32;
-                    let source_satoshis: i64 = i_row.get("satoshis");
+                    let source_txid: Option<String> = get(i_row, "txid")?;
+                    let Some((source_vout, source_satoshis)) = no_amounts.read(i_row)? else {
+                        continue;
+                    };
                     let source_locking_script: Option<Vec<u8>> =
                         if include_input_source_locking_scripts {
                             self.whole_script(
                                 &mut scripts,
-                                i_row.get("output_id"),
-                                i_row.get("locking_script"),
+                                get(i_row, "output_id")?,
+                                get(i_row, "locking_script")?,
                             )
                             .await?
                         } else {
                             None
                         };
-                    let input_description: Option<String> = i_row.get("output_description");
+                    let input_description: Option<String> = get(i_row, "output_description")?;
                     // The raw input spending this outpoint (:84).
                     let raw_input = raw_inputs.iter().find(|input| {
                         input.source_txid.map(|t| t.to_string()) == source_txid
@@ -452,7 +461,7 @@ impl StorageSqlx {
                             txid: bsv_rs::Txid::from_display_bytes(source_txid_bytes),
                             vout: source_vout,
                         },
-                        source_satoshis: source_satoshis as u64,
+                        source_satoshis,
                         source_locking_script,
                         unlocking_script,
                         input_description: input_description.unwrap_or_default(),
@@ -465,8 +474,9 @@ impl StorageSqlx {
 
             actions.push(action);
         }
+        no_amounts.warn("listActions");
 
-        let total_actions = list_actions_total(actions.len() as u32, limit, offset, total_count);
+        let total_actions = list_actions_total(counted(actions.len()), limit, offset, total_count);
 
         Ok(ListActionsResult {
             total_actions,
@@ -476,7 +486,10 @@ impl StorageSqlx {
 
     pub(super) async fn abort_abandoned_impl(&self, timeout: Duration) -> Result<()> {
         // Calculate cutoff time
-        let cutoff = Utc::now() - chrono::Duration::from_std(timeout).unwrap_or_default();
+        let cutoff = super::before(
+            Utc::now(),
+            chrono::Duration::from_std(timeout).unwrap_or_default(),
+        );
 
         // Find abandoned transactions (unsigned or unprocessed older than cutoff)
         // Note: This is a cross-user admin operation which requires special handling.

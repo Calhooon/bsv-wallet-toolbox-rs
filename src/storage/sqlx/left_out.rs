@@ -1,0 +1,90 @@
+//! What a copy of a store does not carry as it is stored, said once a copy.
+//! An output that is no coin ([`IS_COIN`]) is not sent, nor the links to its
+//! tags, nor a commission of no amount ([`IS_AMOUNT`]), nor a proof of no
+//! height ([`IS_PROOF`]), without which its transaction goes. The coins go with
+//! their actions and baskets, so a figure of those that is none is sent as
+//! another: an action's as one not set (its net amount and its lock time 0, its
+//! version 1), a basket's as a new basket's. The rows stay in this store as
+//! they are.
+
+use chrono::{DateTime, Utc};
+
+use super::amounts::{IS_AMOUNT, IS_COIN, IS_NET, IS_PROOF};
+use super::StorageSqlx;
+use crate::error::Result;
+
+/// Whether the other figures of an action's row `o` are sent as they are.
+const IS_SET: &str = "((o.version IS NULL OR \
+       (typeof(o.version) = 'integer' AND o.version BETWEEN -2147483648 AND 2147483647)) \
+     AND (o.lock_time IS NULL OR \
+       (typeof(o.lock_time) = 'integer' AND o.lock_time BETWEEN 0 AND 4294967295)))";
+
+/// Whether the count a basket's row `o` asks for is sent as it is.
+const ASKS: &str = "(typeof(o.desired) = 'integer' AND o.desired BETWEEN 0 AND 2147483647)";
+
+/// Says how many rows of the user's stamped after `since` a copy leaves out,
+/// and how many it sends with another figure than they hold, by table; nothing where
+/// there is none.
+pub(super) async fn warn(
+    storage: &StorageSqlx,
+    user_id: i64,
+    since: Option<DateTime<Utc>>,
+) -> Result<()> {
+    let since_of = |row: &str| format!("(?2 IS NULL OR {row}.updated_at > ?2)");
+    let sql = format!(
+        "SELECT
+           (SELECT COUNT(*) FROM outputs o
+             WHERE o.user_id = ?1 AND NOT {IS_COIN} AND {row}),
+           (SELECT COUNT(*) FROM output_tags_map m JOIN outputs o ON o.output_id = m.output_id
+             WHERE o.user_id = ?1 AND NOT {IS_COIN} AND m.is_deleted = 0 AND {map}),
+           (SELECT COUNT(*) FROM commissions o
+             WHERE o.user_id = ?1 AND NOT {IS_AMOUNT} AND {row}),
+           (SELECT COUNT(*) FROM proven_txs p
+             WHERE p.proven_tx_id IN (SELECT proven_tx_id FROM transactions WHERE user_id = ?1)
+               AND NOT {IS_PROOF} AND {proof}),
+           (SELECT COUNT(*) FROM transactions o
+             WHERE o.user_id = ?1 AND NOT ({IS_NET} AND {IS_SET}) AND {row}),
+           (SELECT COUNT(*) FROM
+              (SELECT number_of_desired_utxos AS desired, minimum_desired_utxo_value AS satoshis,
+                      updated_at
+                 FROM output_baskets WHERE user_id = ?1 AND is_deleted = 0) o
+             WHERE NOT ({ASKS} AND {IS_AMOUNT}) AND {row})",
+        row = since_of("o"),
+        map = since_of("m"),
+        proof = since_of("p"),
+    );
+    let (outputs, tags, commissions, proofs, transactions, baskets): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .bind(since)
+        .fetch_one(storage.pool())
+        .await?;
+    let rows = counted(&[
+        ("outputs", outputs),
+        ("output_tags_map", tags),
+        ("commissions", commissions),
+        ("proven_txs", proofs),
+    ]);
+    let figures = counted(&[("transactions", transactions), ("output_baskets", baskets)]);
+    if !(rows.is_empty() && figures.is_empty()) {
+        tracing::warn!(
+            %rows,
+            %figures,
+            "a stored row that holds no amount of satoshis, an output of no index or a proof of no height is left out of a sync; an action's or a basket's figure that is none is sent as one not set"
+        );
+    }
+    Ok(())
+}
+
+/// The tables that have such rows, each with how many.
+fn counted(tables: &[(&str, i64)]) -> String {
+    let some = tables.iter().filter(|(_, count)| *count > 0);
+    let named = some.map(|(table, count)| format!("{table} {count}"));
+    named.collect::<Vec<_>>().join(", ")
+}
