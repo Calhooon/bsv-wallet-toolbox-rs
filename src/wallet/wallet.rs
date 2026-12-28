@@ -2999,11 +2999,14 @@ where
                 _ => Vec::new(),
             };
             let held = if super::internalize_answer::is_held(&result) {
+                // Both words are the store's, which every handle on it shares.
                 // A store that has no such read (a remote one) leaves the
-                // word out of the sentence.
+                // word out of the sentence, and takes a payment on the
+                // default alone.
                 let standing = self.storage.received_standing(&auth, &result.txid).await;
-                let word = standing.ok().flatten().map(|standing| standing.word);
-                let least = self.options.received_take;
+                let standing = standing.ok().flatten();
+                let word = standing.map(|standing| standing.word);
+                let least = standing.map_or_else(Default::default, |s| s.taken_on);
                 Some(super::internalize_answer::held_sentence(word, least))
             } else {
                 None

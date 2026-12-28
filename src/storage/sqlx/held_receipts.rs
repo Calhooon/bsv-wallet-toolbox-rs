@@ -166,6 +166,7 @@ pub(crate) async fn standing_on(
         checked_proof_condition("t.txid"),
         node_condition("t.txid")
     );
+    let least = received_take(conn).await?;
     let row: Option<(String, bool, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(user_id)
         .bind(txid)
@@ -173,6 +174,7 @@ pub(crate) async fn standing_on(
         .await?;
     Ok(
         row.map(|(status, proven, node, accepted)| ReceivedStanding {
+            taken_on: least,
             state: match status.as_str() {
                 "failed" => ReceivedState::Ended,
                 "unproven" | "completed" => ReceivedState::Taken,

@@ -55,6 +55,9 @@ pub struct ReceivedStanding {
     pub state: ReceivedState,
     /// The word it stands on.
     pub word: ReceivedWord,
+    /// The least word the store takes it on: the one every wallet of the
+    /// store asks ([`ReceivedTake`]).
+    pub taken_on: ReceivedTake,
 }
 
 impl ReceivedWord {

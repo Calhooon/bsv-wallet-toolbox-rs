@@ -54,7 +54,7 @@ Read-only operations for querying wallet state:
 | `find_output_baskets()` | Query output baskets |
 | `find_outputs()` | Query UTXOs with filters |
 | `find_proven_tx_reqs()` | Query proof requests |
-| `received_standing()` | Where a received payment stands (held, taken, ended) and on which word (`received.rs`); a remote store refuses |
+| `received_standing()` | Where a received payment stands (held, taken, ended), on which word, and on which it is taken (`received.rs`); a remote store refuses |
 | `list_actions()` | List transactions for a user |
 | `list_certificates()` | List certificates for a user |
 | `list_outputs()` | List outputs for a user |

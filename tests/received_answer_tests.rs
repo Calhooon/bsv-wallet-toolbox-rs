@@ -7,10 +7,10 @@
 #[path = "common/received_word.rs"]
 mod common;
 
-use bsv_rs::wallet::{InternalizeActionArgs, WalletInterface};
+use bsv_rs::wallet::{ActionStatus, InternalizeActionArgs, WalletInterface};
 use bsv_wallet_toolbox_rs::services::TakenBy;
-use bsv_wallet_toolbox_rs::{ReceivedTake, ReceivedWord};
-use common::{held, taken, Post, World, ORIGIN};
+use bsv_wallet_toolbox_rs::{ReceivedTake, ReceivedWord, Wallet, WalletOptions};
+use common::{held, services, taken, Post, World, ORIGIN};
 use ReceivedWord::{Broadcaster, CheckedProof, NoBroadcaster, Node};
 
 const BYTES: Post = Post::Takes(TakenBy::Broadcaster);
@@ -59,6 +59,12 @@ async fn the_answer_says_the_payment_is_held_on_which_word_and_asks_nothing() {
         assert_eq!(w.seen().await, held(Broadcaster), "{turn}");
     }
 
+    // Its action is listed as `sending`.
+    let every = serde_json::from_value(serde_json::json!({ "labels": [] })).unwrap();
+    let actions = w.wallet.list_actions(every, Some(ORIGIN)).await.unwrap();
+    let states: Vec<_> = actions.actions.iter().map(|a| a.status).collect();
+    assert_eq!(states, [ActionStatus::Sending]);
+
     // Mined, with its proof.
     assert_eq!(answer(&w, &w.paid.mined).await, accepted());
     assert_eq!(w.seen().await, taken(CheckedProof));
@@ -88,4 +94,34 @@ async fn the_answer_says_the_payment_is_held_on_which_word_and_asks_nothing() {
     );
     assert_eq!(answer(&w, &w.paid.unmined).await, waits);
     assert_eq!(w.seen().await, held(Node));
+}
+
+/// Two wallets of one store, built with different values: the store keeps the
+/// last, and the answer of each names the word the store takes it on.
+#[tokio::test]
+async fn the_answer_names_the_word_the_store_takes_it_on_whichever_wallet_answers() {
+    use ReceivedTake::{CheckedProof as Proof, Node as ANode};
+    let bytes = "a broadcaster has received its bytes and no node has answered yet. \
+                 It is still being sent and will be counted once";
+    let node = "a node holds it. It will be counted once";
+    let proof = "its proof is checked";
+    for (first, then, post, said) in [
+        (ANode, Proof, BYTES, format!("{bytes} {proof}")),
+        (Proof, ANode, BYTES, format!("{bytes} a node holds it")),
+        (ANode, Proof, NODE, format!("{node} {proof}")),
+    ] {
+        let w = World::asking(&[post], &["unknown"], first).await;
+        let options = WalletOptions {
+            received_take: then,
+            ..Default::default()
+        };
+        let services = services(&w.paid, &[post], &["unknown"]);
+        let _second =
+            Wallet::with_options(Some(w.root.clone()), w.store().clone(), services, options)
+                .await
+                .unwrap();
+        let words = "arc: \"success []\"";
+        let answer = answer(&w, &w.paid.unmined).await;
+        assert_eq!(answer, held_answer(&said, words), "{first:?} then {then:?}");
+    }
 }
