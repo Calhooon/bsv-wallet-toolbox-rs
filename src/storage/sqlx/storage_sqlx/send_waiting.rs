@@ -208,7 +208,8 @@ impl StorageSqlx {
     /// while one still waits. A take that raised nothing (`applied` false,
     /// a competitor's checked proof standing) or that is a hint beside an
     /// ended row is an attempt on the cadence, as a word short of an
-    /// acceptance is, never a re-post at every pass.
+    /// acceptance is, never a re-post at every pass; so is one that leaves a
+    /// received payment held (`sending`).
     async fn after_take(
         &self,
         req: &TableProvenTxReq,
@@ -229,7 +230,7 @@ impl StorageSqlx {
             _ if any("completed") => "completed",
             _ => "failed",
         };
-        if !applied || word == "failed" {
+        if !applied || word == "failed" || word == "sending" {
             // The end of a hold is the next pass's here: a take was heard.
             self.record_send_waiting_hint(req, Met::Answer, post_beef_words(results), now)
                 .await?;
@@ -455,6 +456,19 @@ impl StorageSqlx {
                         txid: req.txid.clone(),
                         status: word.to_string(),
                     });
+                    continue;
+                }
+                WaitingAct::ReadStatus(req) => {
+                    let alive = self
+                        .promote_if_alive(&*services, &req.txid, TakeRows::HeldAndOpen)
+                        .await?
+                        .is_alive();
+                    if alive && !self.held_receipt(&req.txid).await? {
+                        send_with_results.push(SendWithResult {
+                            txid: req.txid.clone(),
+                            status: "unproven".to_string(),
+                        });
+                    }
                     continue;
                 }
             };
@@ -707,8 +721,20 @@ impl StorageSqlx {
                         // stands: the result stays `sending`.
                         let applied = self.promote_taken(&req.txid, &takers).await?;
 
-                        send_with_results
-                            .push(self.after_take(req, applied, &results_vec, now).await?);
+                        let mut answer = self.after_take(req, applied, &results_vec, now).await?;
+                        // A received payment held on a broadcaster's receipt
+                        // of its bytes: its status is read once.
+                        if applied
+                            && answer.status == "sending"
+                            && self
+                                .promote_if_alive(&*services, &req.txid, TakeRows::HeldAndOpen)
+                                .await?
+                                .is_alive()
+                            && !self.held_receipt(&req.txid).await?
+                        {
+                            answer.status = "unproven".to_string();
+                        }
+                        send_with_results.push(answer);
                     } else {
                         // Check for orphan mempool (parent not propagated — NOT double-spend)
                         let is_orphan_mempool = results_vec

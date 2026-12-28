@@ -258,7 +258,7 @@ async fn receipt_beside_an_invalid_request_is_held() {
 
 /// A standing request `unmined` with no record of a take leaves the new row
 /// held (a request's word is not evidence); no request and
-/// `broadcast_seen` `accepted` makes it `unproven`.
+/// `broadcast_seen` `seen` makes it `unproven`.
 #[tokio::test]
 async fn receipt_beside_an_unmined_request_is_held_a_recorded_take_is_unproven() {
     let root = PrivateKey::random();
@@ -272,7 +272,7 @@ async fn receipt_beside_an_unmined_request_is_held_a_recorded_take_is_unproven()
     let (beef, _, output, txid) = paying(&root, "c2Vlbg==");
     sql(
         &wallet,
-        "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arcade', 'accepted')",
+        "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arcade', 'seen')",
         &txid,
     )
     .await;

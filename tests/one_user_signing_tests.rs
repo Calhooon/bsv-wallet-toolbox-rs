@@ -35,7 +35,9 @@
 //!   caller knows, and `signAction` answers what its own `returnTXIDOnly`
 //!   asks (#1025);
 //! - a received payment presented again with its checked proof is proven by
-//!   that call (without its proof stored, where the proof gate defers it).
+//!   that call (without its proof stored, where the proof gate defers it);
+//! - a received payment is taken on the word of a node, and on a broadcaster's
+//!   receipt of its bytes it is held, and answered so.
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -1322,12 +1324,15 @@ const NAMED: &[(&str, &str)] = &[
         ": received proven",
         "a received payment presented again with its checked proof is proven by that call",
     ),
+    (": received", NODE_WORD),
+    (" proof found", NODE_WORD),
     ("Sign, knownTxids", WHOLE),
     ("SignAgain, knownTxids", WHOLE),
     ("Sign, returnTXIDOnly", OWN_OPTION),
     ("SignAgain, returnTXIDOnly", OWN_OPTION),
 ];
 
+const NODE_WORD: &str = "a received payment is taken on the word of a node";
 const WHOLE: &str = "a deferred action is posted whole, whatever its caller knows";
 const OWN_OPTION: &str = "signAction reads its own returnTXIDOnly";
 

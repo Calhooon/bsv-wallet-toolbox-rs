@@ -235,7 +235,8 @@ impl MonitorStorage for StorageSqlx {
         .await?;
         let recovered = failed > 0 && seen_counts_on(&mut tx, txid).await?.2 < failed;
         super::commit(tx).await?;
-        let updated = applied.applied() && (rows > 0 || reqs > 0 || recovered);
+        let updated = applied == super::super::competitor_proof::TakeApplied::Applied
+            && (rows > 0 || reqs > 0 || recovered);
         if updated {
             tracing::info!(txid = %txid, provider = %provider, "seen on the network: the take applied");
         } else if !applied.applied() {

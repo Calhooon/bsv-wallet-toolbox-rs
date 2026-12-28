@@ -129,13 +129,11 @@ async fn a_recorded_take_beside_an_unmined_request_is_accepted_with_no_post() {
     let (args, _, txid) = pay(&root, "Yg==");
     let wallet = common::wallet_posting("cells", &root, no_answer()).await;
     standing_request(&wallet, &txid, "unmined").await;
-    sqlx::query(
-        "INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arcade', 'accepted')",
-    )
-    .bind(&txid)
-    .execute(wallet.storage().writer())
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arcade', 'seen')")
+        .bind(&txid)
+        .execute(wallet.storage().writer())
+        .await
+        .unwrap();
     let answer = common::read_answer(wallet.internalize_action(args, Some(ORIGIN)).await);
     let posts = wallet.services().call_count("post_beef");
     let row = mine(&wallet, &txid).await;

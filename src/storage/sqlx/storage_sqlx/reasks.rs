@@ -326,7 +326,8 @@ impl StorageSqlx {
     /// The payments a broadcaster took that wait for their proof, by the id
     /// of their request: when one last said it holds the payment, and those
     /// whose word here is that it is seen, a line each. One no broadcaster
-    /// has taken is the send-waiting pass's. Grouped in the order of the
+    /// has taken is the send-waiting pass's. A received payment a node holds
+    /// that waits, held, for its proof is among them. Grouped in the order of the
     /// status index, so SQLite sorts nothing.
     async fn taken_and_unproven(
         &self,
@@ -338,7 +339,8 @@ impl StorageSqlx {
              LEFT JOIN broadcast_seen s ON s.txid = r.txid \
                AND s.status IN ('accepted', 'seen', 'mined') AND s.provider <> 'network' \
              WHERE r.status IN ('unmined', 'unknown', 'callback', 'unconfirmed') \
-               AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.status = 'unproven') \
+               AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid \
+                 AND (t.status = 'unproven' OR (t.status = 'sending' AND t.is_outgoing = 0))) \
              GROUP BY r.status, r.proven_tx_req_id",
         )
         .fetch_all(self.pool())
