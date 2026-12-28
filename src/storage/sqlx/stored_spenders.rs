@@ -67,7 +67,7 @@ use super::amounts::IS_INDEX;
 use super::storage_sqlx::WriteOne;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 use super::contested_change::{record_on, shown_mined_on, unsigned_holders_on};
 use super::spends::{who_spends, Line, Outpoint};
@@ -229,7 +229,7 @@ pub(crate) async fn stored_spenders_of_output(
     // one it looked up and recorded itself on if it took it), or the
     // output's transaction is an outgoing action written after it and not
     // stamped older (its txid did not exist when the action was made).
-    let bare: i64 = sqlx::query(
+    let bare = sqlx::query(
         "SELECT COUNT(*) AS n FROM transactions t \
          LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
          WHERE t.status NOT IN ('failed', 'completed') \
@@ -256,8 +256,8 @@ pub(crate) async fn stored_spenders_of_output(
     .bind(&internal)
     .bind(&display)
     .fetch_one(&mut *conn)
-    .await?
-    .get("n");
+    .await?;
+    let bare = get(&bare, "n")?;
     answer.unreadable = answer
         .unreadable
         .saturating_add(fits("the unread rows", "count", bare)?);

@@ -7,16 +7,13 @@ use std::time::Duration;
 use super::ended_line::Ended;
 use super::proof_attempt_backstop_tests::{attempts_of, nobody_holds, seed_broadcast};
 use super::reorg_tests::{insert_proven, single_leaf_bump, storage};
+use super::stored_index_tests::warnings::Warnings;
 use super::stored_index_tests::{free, two_coins, unspent, write};
 use super::{monitor_state, stored_spenders, StorageSqlx};
 use crate::services::mock::MockWalletServices;
 use crate::storage::{
     FindProvenTxReqsArgs, MonitorStorage, WalletStorageProvider, WalletStorageReader,
 };
-
-#[path = "../../../tests/common/warnings.rs"]
-mod warnings;
-use warnings::Warnings;
 
 /// Each column of a coin's row that a pass over closed coins reads, holding
 /// what is none of its own.

@@ -208,9 +208,8 @@ async fn a_read_during_a_write_is_not_taken_for_one_after_it() {
 /// not by one its coin is withheld from.
 #[tokio::test]
 async fn a_withheld_row_that_holds_no_amount_is_not_named() {
-    #[path = "../../../../tests/common/warnings.rs"]
-    mod warnings;
-    let (heard, _guard) = warnings::Warnings::heard();
+    use crate::storage::sqlx::stored_index_tests::warnings::Warnings;
+    let (heard, _guard) = Warnings::heard();
     let s = crate::storage::sqlx::reorg_tests::storage().await;
     let (user, output) = withholding(&s).await;
     let auth = crate::storage::AuthId::with_user_id("02aa", user);

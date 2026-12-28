@@ -424,16 +424,16 @@ impl StorageSqlx {
                 };
 
                 for i_row in input_rows.iter() {
-                    let words = get(i_row, "txid").and_then(|txid| {
+                    let words = get(i_row, "txid").and_then(|txid: Option<String>| {
                         let described: Option<String> = get(i_row, "output_description")?;
-                        Ok((txid, get(i_row, "locking_script")?, described))
+                        let script: Option<Vec<u8>> = get(i_row, "locking_script")?;
+                        Ok((txid, script, described))
                     });
                     let Some((source_vout, source_satoshis)) = no_amounts.read(i_row)? else {
                         continue;
                     };
-                    let words: Option<(Option<String>, Option<Vec<u8>>, Option<String>)> =
-                        left.or_left(words)?;
-                    let Some((source_txid, script, input_description)) = words else {
+                    let Some((source_txid, script, input_description)) = left.or_left(words)?
+                    else {
                         continue;
                     };
                     let source_locking_script: Option<Vec<u8>> =

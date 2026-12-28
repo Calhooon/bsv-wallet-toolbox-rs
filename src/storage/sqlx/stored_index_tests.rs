@@ -11,7 +11,7 @@ use crate::services::mock::MockWalletServices;
 use crate::storage::{MonitorStorage, WalletStorageProvider, WalletStorageWriter};
 
 #[path = "../../../tests/common/warnings.rs"]
-mod warnings;
+pub(super) mod warnings;
 use warnings::Warnings;
 
 /// What a column of an index or a height may hold that is none.
