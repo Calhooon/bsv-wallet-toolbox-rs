@@ -917,6 +917,57 @@ mod tests {
     }
 
     // =========================================================================
+    // The block at a height is replaced
+    // =========================================================================
+
+    /// The header service names OLD at a height, then NEW: the same tracker
+    /// answers each question as the service answers it then.
+    #[tokio::test]
+    async fn a_replaced_block_is_answered_by_its_new_root_at_the_next_question() {
+        let mut ct_server = crate::services::mock_server().await;
+        let (old, new) = (r("the replaced block"), r("the block in its place"));
+        let tracker = default_tracker(&ct_server.url(), "");
+
+        let before = mock_ct_header(&mut ct_server, 700, &old).await;
+        assert!(tracker.is_valid_root_for_height(&old, 700).await.unwrap());
+        before.remove_async().await;
+        let _after = mock_ct_header(&mut ct_server, 700, &new).await;
+
+        let new_root = tracker.is_valid_root_for_height(&new, 700).await.unwrap();
+        let old_root = tracker.is_valid_root_for_height(&old, 700).await.unwrap();
+        assert_eq!(
+            (new_root, old_root),
+            (true, false),
+            "(the new block's root, the replaced block's root)"
+        );
+    }
+
+    /// The same under break-glass with the header service unreachable: the
+    /// two explorers agree on OLD, then on NEW.
+    #[tokio::test]
+    async fn a_replaced_block_is_answered_by_the_explorers_at_the_next_question() {
+        let mut explorers = crate::services::mock_server().await;
+        let (old, new) = (r("the replaced block"), r("the block in its place"));
+        let tracker = make_tracker("http://127.0.0.1:9", &explorers.url());
+
+        let woc = mock_woc_header(&mut explorers, 700, &old).await;
+        let bitails = mock_bitails_header(&mut explorers, 700, &old).await;
+        assert!(tracker.is_valid_root_for_height(&old, 700).await.unwrap());
+        woc.remove_async().await;
+        bitails.remove_async().await;
+        let _woc = mock_woc_header(&mut explorers, 700, &new).await;
+        let _bitails = mock_bitails_header(&mut explorers, 700, &new).await;
+
+        let new_root = tracker.is_valid_root_for_height(&new, 700).await.unwrap();
+        let old_root = tracker.is_valid_root_for_height(&old, 700).await.unwrap();
+        assert_eq!(
+            (new_root, old_root),
+            (true, false),
+            "(the new block's root, the replaced block's root)"
+        );
+    }
+
+    // =========================================================================
     // Test: current_height delegates to primary
     // =========================================================================
 
