@@ -19,7 +19,7 @@
 //! a take is made again and names the taker. Refused, the payment keeps its
 //! word and the record that a broadcaster took it; the refusal is a note.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
@@ -27,9 +27,12 @@ use super::offers::{has_waited, without_offer_note, OFFERED_AGAIN_NOTE};
 use super::send_waiting::{append_req_history_note, history_object, post_beef_words};
 use super::{commit, Result, StorageSqlx, TableProvenTxReq, WalletServices};
 use crate::lock_utils::{lock_read, lock_write};
-use crate::services::broadcast_memory::is_global_provider;
+use crate::services::broadcast_memory::{
+    is_global_provider, BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN,
+};
 use crate::services::cadence::{next_act, NextAct, OfferPace, Standing, Whose};
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
+use crate::storage::sqlx::held_receipts::node_or_proof_condition;
 use crate::storage::sqlx::internalize_answer::{answered, named_competitors, takes_of};
 use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::process_action::AliveCheck;
@@ -368,6 +371,7 @@ impl StorageSqlx {
             details.entry(detail.txid.as_str()).or_insert(detail);
         }
         let mut heard = Vec::new();
+        let mut alive = Vec::new();
         let mut absent = Vec::new();
         for req in asked {
             let Some(payment) = pass.scheduled.get_mut(&req.txid) else {
@@ -377,6 +381,7 @@ impl StorageSqlx {
             match AliveCheck::from_detail(answer, detail) {
                 AliveCheck::CouldNotLook => {}
                 AliveCheck::Alive => {
+                    alive.push(req.txid.as_str());
                     payment.heard(now);
                     payment.state.in_block |= detail.is_some_and(|d| d.status == "mined");
                 }
@@ -397,7 +402,32 @@ impl StorageSqlx {
             .offer_absent(&mut pass.scheduled, absent, services)
             .await;
         self.set_next_reask(&pass, now)?;
+        self.record_first_node_word(&alive).await?;
         offered
+    }
+
+    /// A status source holds each of `alive`: the word of a node, recorded
+    /// once for a received payment that has none on record (one an earlier
+    /// version took, or that came by a sync), through the one write that
+    /// applies a take.
+    async fn record_first_node_word(&self, alive: &[&str]) -> Result<()> {
+        if alive.is_empty() {
+            return Ok(());
+        }
+        let wanting: HashSet<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT t.txid FROM transactions t WHERE t.status = 'unproven' \
+             AND t.is_outgoing = 0 AND t.txid IS NOT NULL AND NOT {}",
+            node_or_proof_condition("t.txid")
+        )))
+        .fetch_all(self.pool())
+        .await?
+        .into_iter()
+        .collect();
+        for txid in alive.iter().filter(|txid| wanting.contains(**txid)) {
+            let word = (BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN);
+            self.promote_taken(txid, &[word]).await?;
+        }
+        Ok(())
     }
 
     /// When the next re-ask is due, for [`Self::reask_is_due`]. A payment

@@ -300,3 +300,48 @@ async fn a_kept_coin_named_among_the_inputs_waits_for_a_nodes_word() {
         }
     }
 }
+
+/// A store an earlier version wrote: the payment was taken on a
+/// broadcaster's receipt of its bytes, or on a word no record tells. It
+/// stays counted, the typed read says what it stands on, and its coin waits
+/// for a node's word as any other's.
+#[tokio::test]
+async fn a_payment_an_earlier_version_took_stays_counted_and_its_coin_waits() {
+    let records = [(Some("accepted"), Broadcaster), (None, NoBroadcaster)];
+    // The word comes by a push, or by the proof pass's own status read.
+    for ((record, word), pushed) in records.into_iter().flat_map(|r| [(r, true), (r, false)]) {
+        let w = World::new(&[NODE], &["known"]).await;
+        assert_eq!(w.presented().await, "accepted");
+        sqlx::query("DELETE FROM broadcast_seen")
+            .execute(w.store().writer())
+            .await
+            .unwrap();
+        if let Some(status) = record {
+            sqlx::query("INSERT INTO broadcast_seen (txid, provider, status) VALUES (?, 'arc', ?)")
+                .bind(&w.paid.txid)
+                .bind(status)
+                .execute(w.store().writer())
+                .await
+                .unwrap();
+        }
+        // An opening, a pass and a review move nothing.
+        w.store().make_available().await.unwrap();
+        w.pass().await;
+        let auth = w.auth().await;
+        let old = chrono::Utc::now();
+        WalletStorageWriter::review_status(w.store(), &auth, old)
+            .await
+            .unwrap();
+        assert_eq!(w.seen().await, taken(word), "{record:?}");
+        w.asserts_no_word_reaches_it(word).await;
+
+        if pushed {
+            w.push().await;
+        } else {
+            w.after(60).await;
+            w.store().synchronize_transaction_statuses().await.unwrap();
+        }
+        assert_eq!(w.seen().await, taken(Node), "{record:?} {pushed}");
+        assert_eq!(w.act(By::Name, &[RULE], true).await, w.its_coin());
+    }
+}
