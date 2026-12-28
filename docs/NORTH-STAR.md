@@ -2,7 +2,7 @@
 
 ## Who it is for
 
-Our own hosts (the wallet CLI, the Cloudflare wallet server and its operator tool, a game's wallet daemons), and through them a person paying or being paid.
+Our own hosts, and through them a person paying or being paid: the wallet CLI and every daemon run from its binary, an agent fleet's operator tool that works wallets on the Cloudflare wallet server through this crate's remote client, and that server at the other end of the wire. Who builds on it, each by a check: "The road to 1.0" below.
 
 ## What winning looks like
 
@@ -27,8 +27,24 @@ A coin is an output the wallet can spend. p50 is the middle time of the runs; 99
 
 ## The plan
 
-Two GitHub milestones: [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8), then [After 0.14.0](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/11).
+One GitHub milestone holds the next release: [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8). An open issue with no milestone waits until after it.
 Nothing else on this page orders work.
+
+## The road to 1.0
+
+A version of this crate is called 1.0 when these three hold. Each is a check; none is a date.
+
+**Who must run on it** (the owner's word of 2026-12-27, read against each host's own check):
+
+| who | how it takes this crate | the check |
+|---|---|---|
+| the wallet CLI ([Calhooon/bsv-wallet-cli](https://github.com/Calhooon/bsv-wallet-cli)), and every daemon run from its binary, our hosts' and the test fleets' | builds on it | the lock at its release's tag: `git show <tag>:Cargo.lock \| grep -A1 '^name = "bsv-wallet-toolbox-rs"'`. For a running daemon: `bsv-wallet --version` on its host, then the same command at `v<version>` |
+| an agent fleet's operator tool (a private repository) | builds on it, the `remote` feature alone | in its checkout: `grep -A1 '^name = "bsv-wallet-toolbox-rs"' manage/Cargo.lock` |
+| the Cloudflare wallet server ([Calhooon/bsv-wallet-infra-cloudflare](https://github.com/Calhooon/bsv-wallet-infra-cloudflare)) | links none of it: it serves the storage wire this crate's remote client speaks | its health route's `.build.crates` names the version production runs; one real payment by this crate's remote client through that version, recorded with the route's answer of that day |
+
+**Every one of them on that line in production.** Each check above shows a release of the line that is to be called 1.0, and not the line before it.
+
+**Quiet days.** A day is quiet when every row above is on that line and no issue opened against this crate that day can lose money, keys or stored data, gives a wrong answer, or breaks one of the rows above. The count starts again at such an issue, and at a release that changes an answer. It is read from this repository's issues by their opening dates. How many quiet days are enough is the owner's word at the tag.
 
 ## What needs the owner's word
 

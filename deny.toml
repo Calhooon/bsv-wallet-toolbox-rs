@@ -11,8 +11,13 @@ yanked = "deny"
 unmaintained = "all"
 # unsound: fail across the graph, including dependencies below bsv-rs.
 unsound = "all"
-# ignore: no fleet-wide security exemptions or severity cutoff.
-ignore = []
+# ignore: no fleet-wide security exemptions or severity cutoff. One exception
+# of this repository's own, by the owner's word of 2026-12-27 (#1037): chrono
+# is listed as unmaintained; the timestamps move to `time` after 0.14.0
+# (#1038), and this entry leaves with them.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is listed as unmaintained, not as vulnerable; the owner's word of 2026-12-27 (#1037); it leaves with #1038" },
+]
 
 # https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
 [bans]

@@ -354,7 +354,7 @@ async fn a_named_transaction_with_no_request_does_not_stop_the_report() {
         ladder,
         Says::Refuses,
         &bundle_of(&p).await,
-        &[p.txid.clone()],
+        std::slice::from_ref(&p.txid),
         "",
     )
     .await;

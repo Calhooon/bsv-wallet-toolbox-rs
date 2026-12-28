@@ -2,20 +2,16 @@
 
 The Rust wallet toolbox: storage, chain services and a monitor for BSV wallets, built on `bsv-rs`.
 Its answers are kept to those of the TypeScript reference (`@bsv/wallet-toolbox`) and the Go one (`go-wallet-toolbox`).
-Our own hosts use it: the wallet CLI, the Cloudflare wallet server and its operator tool, and a game's wallet daemons.
+Two programs of ours build on it: the wallet CLI, whose daemon is how our hosts and test fleets run a wallet, and an agent fleet's operator tool, through the remote client. The Cloudflare wallet server links none of it: it serves the storage wire that client speaks.
 
-**The plan:** two GitHub milestones, [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8) then [After 0.14.0](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/11): epics with sub-issues and "blocked by" links. An issue is open only if it can lose money, keys or stored data, gives a wrong answer, or breaks one of our consumers. Who this is for and what winning looks like: `docs/NORTH-STAR.md`.
+**The plan:** one GitHub milestone, [0.14.0, the one line](https://github.com/Calhooon/bsv-wallet-toolbox-rs/milestone/8), holds the next release: epics with sub-issues and "blocked by" links. An open issue with no milestone waits until after it. An issue is open only if it can lose money, keys or stored data, gives a wrong answer, or breaks one of our consumers. Who this is for and what winning looks like: `docs/NORTH-STAR.md`.
 
 ## Commands
 
 ```bash
-cargo build                                                        # the default feature, sqlite
-cargo test --lib --features sqlite,remote                          # unit tests
-cargo test --test '*' --features sqlite,remote,bench-support       # integration tests
-cargo test --lib --tests --no-default-features --features remote   # remote only, no SQL store
-cargo fmt --all -- --check
-cargo clippy --all-targets --features sqlite,remote -- -D warnings
-cargo clippy --all-targets --no-default-features --features remote -- -D warnings
+cargo build              # the default feature, sqlite
+tools/gate all           # every check a pull request's jobs run, by the same commands
+tools/gate list          # its parts; tools/gate <part> runs one (fmt, clippy, unit, integration, remote, ...)
 ```
 
 The run before a hand-over, with the prefix that keeps tests off the network: `docs/lanes/README.md`.

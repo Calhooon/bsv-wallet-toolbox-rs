@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# One place for every command a pull request's checks run (#1045), so what a
+# lane runs before it hands over is what the workflow runs after.
+#
+#   tools/gate list              the parts, one a line
+#   tools/gate <part> [args...]  one part; the args go to its last command
+#   tools/gate all               every part, in the workflow's order
+#
+# The workflow's jobs call the parts by name (`.github/workflows/ci.yml`); a
+# command changed here changes in both places at once.
+#
+# Outside the workflow the gate sets what the workflow sets: `RUSTFLAGS=-Dwarnings`
+# unless the caller has set it, and for every part that runs tests the proxy
+# variables that keep a test off the network while the loopback mocks stay
+# reachable (rule 10 of `docs/lanes/README.md`). `GATE_THREADS=n` caps the test
+# threads of the parts that run tests. Where cargo-nextest is not installed the
+# test parts run the same tests with `cargo test` and say so.
+set -euo pipefail
+
+PARTS="lock fmt changelog clippy clippy-remote clippy-sqlite clippy-all deny doc
+build-unit build-integration unit integration doctest build-remote remote
+vectors fixtures mysql release-scripts secrets"
+
+cd "$(dirname "$0")/.."
+
+if [ -z "${CI:-}" ]; then
+  export RUSTFLAGS="${RUSTFLAGS--Dwarnings}"
+fi
+
+# A part that runs tests, outside the workflow: nothing leaves this machine.
+offline() {
+  if [ -n "${CI:-}" ]; then
+    "$@"
+  else
+    env HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \
+      NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 "$@"
+  fi
+}
+
+# nextest where it is installed (the workflow always has it), `cargo test` otherwise.
+tests() {
+  local threads=()
+  if cargo nextest --version >/dev/null 2>&1; then
+    [ -z "${GATE_THREADS:-}" ] || threads=(-j "$GATE_THREADS")
+    offline cargo nextest run "$@" --no-fail-fast ${threads[@]+"${threads[@]}"} ${EXTRA[@]+"${EXTRA[@]}"}
+  else
+    echo "gate: cargo-nextest is not installed here: the same tests by cargo test (extra arguments are nextest's and are not passed)" >&2
+    [ -z "${GATE_THREADS:-}" ] || threads=(--test-threads "$GATE_THREADS")
+    offline cargo test "$@" --no-fail-fast -- ${threads[@]+"${threads[@]}"}
+  fi
+}
+
+cargo_test() {
+  local threads=()
+  [ -z "${GATE_THREADS:-}" ] || threads=(-- --test-threads "$GATE_THREADS")
+  offline cargo test "$@" ${EXTRA[@]+"${EXTRA[@]}"} ${threads[@]+"${threads[@]}"}
+}
+
+part() {
+  local name="$1"
+  case "$name" in
+    lock) test -f Cargo.lock || cargo generate-lockfile ;;
+    fmt) cargo fmt --all -- --check ;;
+    changelog) python3 -B tools/changelog check ;;
+    clippy) cargo clippy --all-targets --features sqlite,remote -- -D warnings ;;
+    clippy-remote) cargo clippy --all-targets --no-default-features --features remote -- -D warnings ;;
+    clippy-sqlite) cargo clippy --all-targets --no-default-features --features sqlite -- -D warnings ;;
+    clippy-all) cargo clippy --all-targets --all-features -- -D warnings ;;
+    deny) cargo deny --locked check bans licenses sources ;;
+    doc) RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --features sqlite,remote ;;
+    build-unit) cargo test --no-run --lib --features sqlite,remote ;;
+    build-integration) cargo test --no-run --test '*' --features sqlite,remote,bench-support ;;
+    unit) tests --lib --features sqlite,remote ;;
+    integration) tests --test '*' --features sqlite,remote,bench-support ;;
+    doctest) cargo_test --doc --features sqlite,remote,bench-support ;;
+    build-remote) cargo test --no-run --lib --tests --no-default-features --features remote ;;
+    remote) tests --lib --tests --no-default-features --features remote ;;
+    vectors) cargo_test --features sqlite --test arcade_status_vector_tests --test arc_broadcast_body_tests --test test_vectors --verbose ;;
+    fixtures) cargo_test --test fixtures --locked ;;
+    mysql) cargo check --no-default-features --features mysql ;;
+    release-scripts)
+      bash tools/release-tag-check-test.sh
+      bash tools/release-guards-test.sh
+      python3 -B tools/changelog-test
+      ;;
+    secrets)
+      # The scanner the workflow installs, or one on the PATH (8.30.1 is the workflow's).
+      "${GITLEAKS:-gitleaks}" git --redact --no-banner --exit-code 1 -v --log-opts="HEAD" .
+      ;;
+    *)
+      echo "gate: no part named '$name'; tools/gate list names them" >&2
+      return 2
+      ;;
+  esac
+}
+
+EXTRA=()
+case "${1:-}" in
+  "" | -h | --help)
+    sed -n '2,17p' "$0" | sed -E 's/^# ?//'
+    exit 2
+    ;;
+  list)
+    printf '%s\n' $PARTS
+    ;;
+  all)
+    [ "$#" -eq 1 ] || { echo "gate: all takes no arguments" >&2; exit 2; }
+    for p in $PARTS; do
+      case "$p" in
+        build-*) continue ;; # the parts that run the tests build them
+        secrets)
+          command -v "${GITLEAKS:-gitleaks}" >/dev/null 2>&1 || {
+            echo "gate: secrets NOT RUN here (no gitleaks on the PATH); the checks job runs it"
+            continue
+          }
+          ;;
+      esac
+      echo "gate: $p"
+      part "$p"
+    done
+    echo "gate: every part passed"
+    ;;
+  *)
+    name="$1"
+    shift
+    EXTRA=("$@")
+    part "$name"
+    ;;
+esac

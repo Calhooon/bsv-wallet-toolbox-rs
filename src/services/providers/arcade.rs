@@ -1060,7 +1060,7 @@ impl Arcade {
     ///
     /// `unknown` is also the word for a transaction Arcade holds and has no
     /// network word for (`RECEIVED` and the like); the status ladder, which
-    /// must not read those as absent, asks through [`Self::status_words`].
+    /// must not read those as absent, asks through `status_words`.
     pub async fn get_status_for_txids(&self, txids: &[String]) -> Result<GetStatusForTxidsResult> {
         Ok(self.status_words(txids).await.0)
     }
