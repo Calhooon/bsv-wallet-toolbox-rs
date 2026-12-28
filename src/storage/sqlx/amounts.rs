@@ -20,21 +20,25 @@ pub(super) fn held(satoshis: i64) -> Option<u64> {
         .filter(|amount| *amount <= MAX_SATOSHIS)
 }
 
-/// A column holds what types its column does not have: a fraction is between
-/// two whole numbers, so each condition asks for a whole number first.
+/// [`held`] in SQL, in one comparison, as it is asked of every row a listing
+/// counts: a type asked by name costs several times as much. The bits (51 of
+/// them, which the supply fits in) of a value below 0, of a fraction, of a
+/// text and of bytes are another value than it is, and so is the remainder of
+/// one above the supply.
 macro_rules! is_amount {
     () => {
         concat!(
-            "(typeof(o.satoshis) = 'integer' AND o.satoshis BETWEEN 0 AND ",
+            "(o.satoshis = (o.satoshis & 2251799813685247) % (",
             supply!(),
-            ")"
+            " + 1))"
         )
     };
 }
 
+/// [`index`] in SQL, in the same way: 31 bits.
 macro_rules! is_index {
     () => {
-        "(typeof(o.vout) = 'integer' AND o.vout BETWEEN 0 AND 2147483647)"
+        "(o.vout = (o.vout & 2147483647))"
     };
 }
 

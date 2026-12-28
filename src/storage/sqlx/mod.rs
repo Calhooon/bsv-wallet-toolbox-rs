@@ -36,6 +36,8 @@ mod abort_recovery;
 #[cfg(test)]
 mod alive_check_tests;
 mod amounts;
+#[cfg(test)]
+mod amounts_tests;
 mod beaten;
 mod broadcast_seen;
 #[cfg(test)]

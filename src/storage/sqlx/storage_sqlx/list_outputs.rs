@@ -237,13 +237,19 @@ impl StorageSqlx {
         let (withheld, (all_read, mut no_amount)) = tokio::try_join!(withheld, count)?;
 
         let (output_rows, total_count): (Vec<_>, u32) = if tag_ids.is_empty() {
+            // The page asks which of its rows is a coin only where the count
+            // met one that is none.
+            let coins = match no_amount {
+                0 => String::new(),
+                _ => format!("AND {IS_COIN}"),
+            };
             let page = |leaving_out: &str| {
                 let basket = basket_id.map_or("", |_| "AND o.basket_id = ?");
                 let sql = format!(
                     "SELECT o.output_id, o.transaction_id, o.txid, o.vout, o.satoshis, \
                             o.spendable, o.locking_script, o.custom_instructions \
                      FROM outputs o JOIN transactions t ON o.transaction_id = t.transaction_id \
-                     WHERE o.user_id = ? AND o.spendable = 1 AND {READ} AND {IS_COIN} {leaving_out} {basket} \
+                     WHERE o.user_id = ? AND o.spendable = 1 AND {READ} {coins} {leaving_out} {basket} \
                      ORDER BY o.output_id {order_by} LIMIT ? OFFSET ?"
                 );
                 let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
