@@ -286,3 +286,7 @@ mod tests;
 #[cfg(all(test, any(feature = "sqlite", feature = "mysql")))]
 #[path = "own_word_signing_tests.rs"]
 mod signing_tests;
+
+#[cfg(test)]
+#[path = "pre_genesis_spend_tests.rs"]
+mod pre_genesis_spend_tests;
