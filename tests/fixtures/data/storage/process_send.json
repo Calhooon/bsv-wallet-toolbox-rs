@@ -255,7 +255,7 @@
       "result": {"ok":{"log":null,"notDelayedResults":null,"sendWithResults":[{"status":"unproven","txid":"<txid:4>"}]}},
       "rows": {
         "broadcast_prefs": [],
-        "broadcast_seen": [{"provider":"MockProvider","status":"accepted","txid":"<txid:4>"}],
+        "broadcast_seen": [{"provider":"MockProvider","status":"seen","txid":"<txid:4>"}],
         "commissions": [],
         "locked_input_checks": [],
         "monitor_state": [

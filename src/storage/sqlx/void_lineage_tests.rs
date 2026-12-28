@@ -182,6 +182,7 @@ fn courier(name: &str, txid: &str, status: &str, orphan: bool) -> PostBeefResult
             data: Some(status.to_string()),
             orphan_mempool: orphan,
             service_error: false,
+            taken_by: crate::services::TakenBy::Broadcaster,
             holding: crate::services::Holding::NotKnown,
             block_hash: None,
             block_height: None,

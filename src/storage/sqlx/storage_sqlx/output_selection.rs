@@ -1,7 +1,7 @@
 use super::WriteOne;
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
 use crate::storage::sqlx::contested_change::leaving_out;
-use crate::storage::sqlx::create_action::{MANAGED_CHANGE_CLAUSE, RECEIVED_COIN_CLAUSE};
+use crate::storage::sqlx::create_action::{received_coin_clause, MANAGED_CHANGE_CLAUSE};
 use crate::storage::sqlx::kept_script::KeptScripts;
 
 /// The received rule (R1 (d)) the public allocator binds: off. Its signature
@@ -49,6 +49,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
+        let received = received_coin_clause();
         let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
         let base_query = format!(
             r#"
@@ -63,7 +64,7 @@ impl StorageSqlx {
               AND o.transaction_id != ?
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
-              {RECEIVED_COIN_CLAUSE}
+              {received}
               {not_withheld}
             ORDER BY
               CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
@@ -174,6 +175,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
+        let received = received_coin_clause();
         let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
         let count: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
@@ -187,7 +189,7 @@ impl StorageSqlx {
               AND o.spent_by IS NULL
               AND t.status IN {statuses}
               {MANAGED_CHANGE_CLAUSE}
-              {RECEIVED_COIN_CLAUSE}
+              {received}
               {not_withheld}
             "#
         )))

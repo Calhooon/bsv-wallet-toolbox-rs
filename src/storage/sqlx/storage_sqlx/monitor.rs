@@ -214,8 +214,13 @@ impl MonitorStorage for StorageSqlx {
                     BROADCAST_STATUS_SEEN,
                 )
                 .await?;
-                super::record_last_take_on(&mut tx, txid, &[(provider, BROADCAST_STATUS_SEEN)])
-                    .await?;
+                super::record_last_take_on(
+                    &mut tx,
+                    txid,
+                    &[(provider, BROADCAST_STATUS_SEEN)],
+                    true,
+                )
+                .await?;
             }
             super::commit(tx).await?;
             return Ok(false);
@@ -224,13 +229,14 @@ impl MonitorStorage for StorageSqlx {
             &mut tx,
             &check,
             &[(provider, BROADCAST_STATUS_SEEN)],
-            super::super::competitor_proof::TakeRows::Held,
+            super::super::competitor_proof::TakeRows::Pushed,
             now,
         )
         .await?;
         let recovered = failed > 0 && seen_counts_on(&mut tx, txid).await?.2 < failed;
         super::commit(tx).await?;
-        let updated = applied.applied() && (rows > 0 || reqs > 0 || recovered);
+        let updated = applied == super::super::competitor_proof::TakeApplied::Applied
+            && (rows > 0 || reqs > 0 || recovered);
         if updated {
             tracing::info!(txid = %txid, provider = %provider, "seen on the network: the take applied");
         } else if !applied.applied() {

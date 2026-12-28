@@ -726,6 +726,26 @@ Bitails with `-26` is recorded. The node's "I have it" is read twice: loosely
 for `Holds` (`has_it`, the words anywhere), strictly for a take (`takes`, below).
 Witnesses: `holding_tests.rs`.
 
+## Whose word a success is
+
+`PostTxResultForTxid::taken_by` (`TakenBy`) says beside a success whose word it
+is, and `broadcast_seen` keeps it: `Broadcaster` (the default) `accepted`,
+`Node` `seen`, `Block` `mined`. The wallet's own payment is taken on each; a
+received one on a node's or a block's alone.
+
+| Provider | A node's | A block's | The broadcaster's receipt |
+|---|---|---|---|
+| ARC, Arcade (`arc::taken_by_word`) | `SEEN_ON_NETWORK`, `SEEN_MULTIPLE_NODES` | `STUMP_PROCESSING`, `MINED`, `IMMUTABLE` | every other accepted word: `UNKNOWN`, `QUEUED`, `RECEIVED`, `STORED`, `ANNOUNCED_TO_NETWORK`, `REQUESTED_BY_NETWORK`, `SENT_TO_NETWORK`, `ACCEPTED_BY_NETWORK`, `PENDING_RETRY` |
+| WhatsOnChain, Bitails | every success, already known included: the answer is their node's | | |
+| a status source | `known` | `mined` (recorded `seen`; the proof is what completes) | |
+
+`WalletServices::post_beef_to_a_node`, which the internalize door calls, posts
+to every broadcaster at once and answers at the first node's word, the other
+posts going on behind it. ARC is asked to wait for `SEEN_ON_NETWORK`. Where
+only a broadcaster has the bytes the status sources are read for up to five
+seconds (`NODE_WORD_WAITS_MS`). The default is `post_beef`. Witnesses:
+`tests/taken_by_tests.rs`, `tests/node_word_post_tests.rs`.
+
 ## The already-known answers
 
 A broadcaster's own answer that it already holds the transaction (in its
@@ -796,7 +816,8 @@ when one is attached (`WalletServices::set_broadcast_memory`; the `Wallet`, the 
   (the subject is always sent); a missing-parent refusal / `REJECTED` retries once with the full batch.
 - On success the accepting provider becomes the sticky provider
   (`broadcast_prefs.last_accepted_provider`) and its delivery is recorded per transaction
-  (`remember_acceptance`, `accepted_and_handed`): `accepted` for a txid only from an accepting entry
+  (`remember_acceptance`, `accepted_and_handed`): `accepted`, or the word
+  its `taken_by` gives (`seen`, `mined`), for a txid only from an accepting entry
   of the answer that names it, `handed` (`BROADCAST_STATUS_HANDED`) for every other transaction of
   the delivery (the delivery's own list, else the requested txids). `accepted` is a word about that
   transaction. `handed` records that the bytes went to that provider and nothing more: it is not a

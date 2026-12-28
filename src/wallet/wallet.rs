@@ -40,7 +40,9 @@ use crate::rng::RandomSource;
 use crate::services::{Chain, WalletServices};
 use crate::storage::broadcast::BroadcastOutcome;
 use crate::storage::entities::{TableCertificate, TableCertificateField, TransactionStatus};
-use crate::storage::{AuthId, FindOutputsArgs, StorageProcessActionArgs, WalletStorageProvider};
+use crate::storage::{
+    AuthId, FindOutputsArgs, ReceivedTake, StorageProcessActionArgs, WalletStorageProvider,
+};
 
 use super::draft;
 use super::signer::{SignerInput, WalletSigner};
@@ -529,6 +531,16 @@ pub struct WalletOptions {
     /// fee, an output of its own it adds to the draft. Default: `None`, no
     /// server fee is taken and a draft that holds one is refused.
     pub max_server_fee: Option<u64>,
+
+    /// The least word a received payment is taken on: a node holds it, or it
+    /// is mined with a proof this wallet checked. Below it the payment is
+    /// held, `sending`, in no balance and no list, and a later word takes it
+    /// with nothing asked of the payer. No value takes one on a
+    /// broadcaster's receipt of its bytes. Kept in the store, so its monitor
+    /// reads the same word; the wallet built last over a store names it. A
+    /// remote store keeps the default alone: building a wallet over one with
+    /// the other is refused. Default: [`ReceivedTake::Node`].
+    pub received_take: ReceivedTake,
 }
 
 impl Default for WalletOptions {
@@ -544,6 +556,7 @@ impl Default for WalletOptions {
             max_fee_extra: 100,
             max_change_outputs: 1_000,
             max_server_fee: None,
+            received_take: ReceivedTake::default(),
         }
     }
 }
@@ -724,6 +737,8 @@ where
 
         // Ensure the user exists in storage and get user_id
         let (user, _is_new) = storage.find_or_insert_user(&identity_key).await?;
+
+        storage.set_received_take(options.received_take).await?;
 
         // Hand the storage's persisted broadcast memory to the services so
         // broadcasts send each provider only what it has not already seen
@@ -2982,7 +2997,17 @@ where
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            if let Some(refusal) = super::internalize_answer::held_refusal(&result, &words) {
+            let held = if super::internalize_answer::is_held(&result) {
+                // A store that has no such read (a remote one) leaves the
+                // word out of the sentence.
+                let standing = self.storage.received_standing(&auth, &result.txid).await;
+                let word = standing.ok().flatten().map(|standing| standing.word);
+                let least = self.options.received_take;
+                Some(super::internalize_answer::held_sentence(word, least))
+            } else {
+                None
+            };
+            if let Some(refusal) = super::internalize_answer::held_refusal(&result, held, &words) {
                 return Err(Error::ReviewActions(Box::new(refusal)).into());
             }
         }

@@ -19,7 +19,7 @@
 //! a take is made again and names the taker. Refused, the payment keeps its
 //! word and the record that a broadcaster took it; the refusal is a note.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
@@ -28,11 +28,12 @@ use super::send_waiting::{append_req_history_note, history_object, post_beef_wor
 use super::{commit, Result, StorageSqlx, TableProvenTxReq, WalletServices};
 use crate::lock_utils::{lock_read, lock_write};
 use crate::services::broadcast_memory::{
-    is_global_provider, BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_SEEN,
+    is_global_provider, BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN,
 };
 use crate::services::cadence::{next_act, NextAct, OfferPace, Standing, Whose};
 use crate::services::{GetStatusForTxidsResult, TxStatusDetail};
-use crate::storage::sqlx::internalize_answer::{accepting_instances, answered, named_competitors};
+use crate::storage::sqlx::held_receipts::node_or_proof_condition;
+use crate::storage::sqlx::internalize_answer::{answered, named_competitors, takes_of};
 use crate::storage::sqlx::post_record::PostStart;
 use crate::storage::sqlx::process_action::AliveCheck;
 
@@ -101,33 +102,32 @@ struct LastTake {
 }
 
 impl LastTake {
-    /// `kept` after the words of one take: broadcasters that accepted the
-    /// payment, or one's push that it is seen. A push with no take on record
-    /// is the take. `None` where nothing changes: a status source's word, a
-    /// push by another than the last takers, a push repeated.
-    fn after(kept: Option<&Self>, words: &[(&str, &str)]) -> Option<Self> {
-        let accepted: Vec<String> = words
+    /// `kept` after the words of one take: broadcasters that took the
+    /// payment, on whichever word, or one's push that it is seen (`pushed`).
+    /// A push with no take on record is the take. `None` where nothing
+    /// changes: a status source's word, a push by another than the last
+    /// takers, a push repeated.
+    fn after(kept: Option<&Self>, words: &[(&str, &str)], pushed: bool) -> Option<Self> {
+        let by: Vec<String> = words
             .iter()
-            .filter(|(_, word)| *word == BROADCAST_STATUS_ACCEPTED)
+            .filter(|(provider, _)| !is_global_provider(provider))
             .map(|(provider, _)| provider.to_string())
             .collect();
-        if words.is_empty() || !accepted.is_empty() {
-            return Some(Self {
-                by: accepted,
+        if !pushed {
+            return (words.is_empty() || !by.is_empty()).then_some(Self {
+                by,
                 pushed_by: None,
             });
         }
-        let (pusher, _) = words
-            .iter()
-            .find(|(p, word)| *word == BROADCAST_STATUS_SEEN && !is_global_provider(p))?;
+        let pusher = by.first()?;
         let mut take = kept.cloned().unwrap_or_else(|| Self {
-            by: vec![pusher.to_string()],
+            by: vec![pusher.clone()],
             pushed_by: None,
         });
         if take.pushed_by.is_some() || !take.by.iter().any(|p| p == pusher) {
             return None;
         }
-        take.pushed_by = Some(pusher.to_string());
+        take.pushed_by = Some(pusher.clone());
         Some(take)
     }
 }
@@ -174,10 +174,12 @@ fn read_key<T: serde::de::DeserializeOwned>(
 /// the last take of `txid`, on the write that records them. The new blocks
 /// are counted again from a broadcaster's acceptance. Only a request that
 /// waits for its proof, and whose history is a JSON object, holds it.
+/// `pushed`: the words are a broadcaster's push, not the answer to a post.
 pub(in crate::storage::sqlx) async fn record_last_take_on(
     conn: &mut sqlx::SqliteConnection,
     txid: &str,
     words: &[(&str, &str)],
+    pushed: bool,
 ) -> Result<()> {
     let history: Option<String> = sqlx::query_scalar(
         "SELECT history FROM proven_tx_reqs \
@@ -190,7 +192,7 @@ pub(in crate::storage::sqlx) async fn record_last_take_on(
         return Ok(());
     };
     let kept = Kept::read(&history);
-    let Some(take) = LastTake::after(kept.last_take.as_ref(), words) else {
+    let Some(take) = LastTake::after(kept.last_take.as_ref(), words, pushed) else {
         return Ok(());
     };
     if take.pushed_by.is_none() && kept.reasks.from.is_some() {
@@ -327,7 +329,8 @@ impl StorageSqlx {
     /// The payments a broadcaster took that wait for their proof, by the id
     /// of their request: when one last said it holds the payment, and those
     /// whose word here is that it is seen, a line each. One no broadcaster
-    /// has taken is the send-waiting pass's. Grouped in the order of the
+    /// has taken is the send-waiting pass's. A received payment a node holds
+    /// that waits, held, for its proof is among them. Grouped in the order of the
     /// status index, so SQLite sorts nothing.
     async fn taken_and_unproven(
         &self,
@@ -337,9 +340,10 @@ impl StorageSqlx {
                GROUP_CONCAT(s.provider, char(10)) FILTER (WHERE s.status = 'seen' AND s.provider <> 'chain') \
              FROM proven_tx_reqs r \
              LEFT JOIN broadcast_seen s ON s.txid = r.txid \
-               AND s.status IN ('accepted', 'seen') AND s.provider <> 'network' \
+               AND s.status IN ('accepted', 'seen', 'mined') AND s.provider <> 'network' \
              WHERE r.status IN ('unmined', 'unknown', 'callback', 'unconfirmed') \
-               AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.status = 'unproven') \
+               AND EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid \
+                 AND (t.status = 'unproven' OR (t.status = 'sending' AND t.is_outgoing = 0))) \
              GROUP BY r.status, r.proven_tx_req_id",
         )
         .fetch_all(self.pool())
@@ -367,6 +371,7 @@ impl StorageSqlx {
             details.entry(detail.txid.as_str()).or_insert(detail);
         }
         let mut heard = Vec::new();
+        let mut alive = Vec::new();
         let mut absent = Vec::new();
         for req in asked {
             let Some(payment) = pass.scheduled.get_mut(&req.txid) else {
@@ -376,6 +381,7 @@ impl StorageSqlx {
             match AliveCheck::from_detail(answer, detail) {
                 AliveCheck::CouldNotLook => {}
                 AliveCheck::Alive => {
+                    alive.push(req.txid.as_str());
                     payment.heard(now);
                     payment.state.in_block |= detail.is_some_and(|d| d.status == "mined");
                 }
@@ -396,7 +402,32 @@ impl StorageSqlx {
             .offer_absent(&mut pass.scheduled, absent, services)
             .await;
         self.set_next_reask(&pass, now)?;
+        self.record_first_node_word(&alive).await?;
         offered
+    }
+
+    /// A status source holds each of `alive`: the word of a node, recorded
+    /// once for a received payment that has none on record (one an earlier
+    /// version took, or that came by a sync), through the one write that
+    /// applies a take.
+    async fn record_first_node_word(&self, alive: &[&str]) -> Result<()> {
+        if alive.is_empty() {
+            return Ok(());
+        }
+        let wanting: HashSet<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT t.txid FROM transactions t WHERE t.status = 'unproven' \
+             AND t.is_outgoing = 0 AND t.txid IS NOT NULL AND NOT {}",
+            node_or_proof_condition("t.txid")
+        )))
+        .fetch_all(self.pool())
+        .await?
+        .into_iter()
+        .collect();
+        for txid in alive.iter().filter(|txid| wanting.contains(**txid)) {
+            let word = (BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN);
+            self.promote_taken(txid, &[word]).await?;
+        }
+        Ok(())
     }
 
     /// When the next re-ask is due, for [`Self::reask_is_due`]. A payment
@@ -495,14 +526,13 @@ impl StorageSqlx {
             } else if heard {
                 payment.unanswered(now);
             }
-            let takers = accepting_instances(&words, txid);
+            let takers = takes_of(&words, txid);
             let state = payment.state;
             if !takers.is_empty() {
                 // The take counts the new blocks again; nothing lowers the
                 // count of re-asks.
                 self.write_offer(txid, state, None).await?;
-                self.promote_taken(txid, &takers, BROADCAST_STATUS_ACCEPTED)
-                    .await?;
+                self.promote_taken(txid, &takers).await?;
                 tracing::info!(txid = %txid, takers = ?takers, reasks = state.reasks, marker = "forgotten_payment_taken_again", "a payment no node held was offered again and taken");
             } else if was_answered {
                 let note = serde_json::json!({

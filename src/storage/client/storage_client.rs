@@ -785,6 +785,18 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         ))
     }
 
+    /// A remote store does not answer it: the storage wire has no method for
+    /// it, and none is sent.
+    async fn received_standing(
+        &self,
+        _auth: &AuthId,
+        _txid: &str,
+    ) -> Result<Option<crate::storage::ReceivedStanding>> {
+        Err(Error::InvalidOperation(
+            "a remote store does not answer where a received payment stands".to_string(),
+        ))
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,
@@ -1247,6 +1259,18 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
     /// nothing, and nothing is sent.
     async fn post_in_flight(&self, _txids: &[String]) -> crate::storage::PostInFlight {
         crate::storage::PostInFlight::inert()
+    }
+
+    /// The default is the store's own; the other is refused, and nothing is
+    /// sent: the storage wire has no method for it.
+    async fn set_received_take(&self, least: crate::storage::ReceivedTake) -> Result<()> {
+        match least {
+            crate::storage::ReceivedTake::Node => Ok(()),
+            crate::storage::ReceivedTake::CheckedProof => Err(Error::InvalidOperation(
+                "a remote store does not keep the least word a received payment is taken on"
+                    .to_string(),
+            )),
+        }
     }
 
     /// Refused, and nothing is sent: the storage wire has no method for it.

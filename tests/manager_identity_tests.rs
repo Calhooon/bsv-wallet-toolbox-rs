@@ -399,6 +399,7 @@ fn refusing(name: &str, txid: &str, words: &str) -> MockWalletServices {
                 competing_txs: None,
                 data: Some(words.to_string()),
                 service_error: false,
+                taken_by: bsv_wallet_toolbox_rs::services::TakenBy::Broadcaster,
                 holding: bsv_wallet_toolbox_rs::Holding::DoesNotHold,
                 block_hash: None,
                 block_height: None,

@@ -27,6 +27,7 @@ pub mod entities;
 pub mod fees;
 mod host_post;
 mod in_flight;
+mod received;
 mod traits;
 
 // Broadcast classification + BEEF validation (feature-independent)
@@ -61,6 +62,7 @@ pub use host_post::HostPost;
 pub use in_flight::PostInFlight;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use in_flight::{Own, PostsInFlight};
+pub use received::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
 pub use traits::*;
 
 // Re-export storage implementations

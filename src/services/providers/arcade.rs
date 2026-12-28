@@ -41,6 +41,7 @@
 //! first postBeef provider.
 
 use crate::services::broadcast_memory::HeldAncestors;
+use crate::services::providers::arc::taken_by_word;
 use crate::services::providers::http_client::{self, AnswerRead, Client};
 use bsv_rs::transaction::MerklePath;
 use futures::StreamExt;
@@ -51,7 +52,8 @@ use std::time::Duration;
 
 use crate::services::traits::{
     BlockHeader, GetMerklePathResult, GetStatusForTxidsResult, Holding, PostBeefDelivery,
-    PostBeefResult, PostTxResultForTxid, TxStatusDetail, POST_BEEF_NOTHING_SENT, TX_STATUS_ORPHAN,
+    PostBeefResult, PostTxResultForTxid, TakenBy, TxStatusDetail, POST_BEEF_NOTHING_SENT,
+    TX_STATUS_ORPHAN,
 };
 use crate::{Error, Result};
 
@@ -451,6 +453,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(format!("EF conversion failed: {}", e)),
                     service_error: true,
+                    taken_by: TakenBy::Broadcaster,
                     holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
@@ -511,7 +514,11 @@ impl Arcade {
         let subject_txid = delivered.subject_txid.clone();
 
         match submit_outcome {
-            Ok(SubmitOutcome::Accepted { note, named }) => {
+            Ok(SubmitOutcome::Accepted {
+                note,
+                named,
+                taken_by,
+            }) => {
                 delivery.accepted_txids =
                     delivered.entries.iter().map(|e| e.txid.clone()).collect();
                 result.notes.push(make_note(&self.name, &note));
@@ -528,6 +535,7 @@ impl Arcade {
                         competing_txs: None,
                         data: Some(note.clone()),
                         service_error: false,
+                        taken_by,
                         holding: Holding::Holds,
                         block_hash: None,
                         block_height: None,
@@ -575,6 +583,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(tx_status),
                     service_error: unnamed,
+                    taken_by: TakenBy::Broadcaster,
                     holding: if unnamed {
                         Holding::NotKnown
                     } else if double_spend {
@@ -601,6 +610,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(tx_status),
                     service_error: false,
+                    taken_by: TakenBy::Broadcaster,
                     holding: Holding::Holds,
                     block_hash: None,
                     block_height: None,
@@ -631,6 +641,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(detail),
                     service_error: unnamed,
+                    taken_by: TakenBy::Broadcaster,
                     holding: if unnamed {
                         Holding::NotKnown
                     } else {
@@ -654,6 +665,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(detail),
                     service_error: true,
+                    taken_by: TakenBy::Broadcaster,
                     holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
@@ -671,6 +683,7 @@ impl Arcade {
                     competing_txs: None,
                     data: Some(format!("Request failed: {}", e)),
                     service_error: true,
+                    taken_by: TakenBy::Broadcaster,
                     holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
@@ -755,6 +768,7 @@ impl Arcade {
                 competing_txs: None,
                 data: Some(info.tx_status.clone()),
                 service_error,
+                taken_by: taken_by_word(&info.tx_status),
                 holding,
                 block_hash: None,
                 block_height: None,
@@ -911,6 +925,7 @@ impl Arcade {
                         data.submitted, data.duplicates, data.total
                     ),
                     named: None,
+                    taken_by: TakenBy::Broadcaster,
                 })
             }
             Ok(resp) => {
@@ -1169,8 +1184,13 @@ impl Arcade {
 enum SubmitOutcome {
     /// `named`: the txid the answer gives this status for (`POST /tx`'s
     /// own `txid`); `None` for a `/txs` summary, which speaks of no
-    /// transaction.
-    Accepted { note: String, named: Option<String> },
+    /// transaction. `taken_by`: whose word the status is
+    /// ([`taken_by_word`]).
+    Accepted {
+        note: String,
+        named: Option<String>,
+        taken_by: TakenBy,
+    },
     /// A terminal-fatal transaction status in a 2xx body (REJECTED /
     /// DOUBLE_SPEND_ATTEMPTED). Definitive.
     Fatal {
@@ -1207,6 +1227,7 @@ fn submit_outcome_for_word(tx_status: String, named: Option<String>) -> SubmitOu
         | ArcadeVerdict::InBlock
         | ArcadeVerdict::Mined => SubmitOutcome::Accepted {
             note: format!("postTxEf:{}", tx_status),
+            taken_by: taken_by_word(&tx_status),
             named,
         },
         ArcadeVerdict::Rejected => SubmitOutcome::Fatal {

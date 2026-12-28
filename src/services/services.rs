@@ -12,11 +12,10 @@ use crate::lock_utils::{lock_read, lock_write};
 #[cfg(test)]
 use crate::services::arcade_test_options;
 use crate::services::broadcast_memory::{
-    accepted_and_handed, accepted_by, apply_sticky_provider_order, unproven_ancestors_in_beef,
-    BroadcastMemory, BroadcastSeenRecord, BroadcastStatus, HeldAncestors,
-    BROADCAST_STATUS_ACCEPTED, BROADCAST_STATUS_HANDED, PREF_LAST_ACCEPTED_PROVIDER,
-    PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
-    PROVIDER_WHATSONCHAIN,
+    accepted_by, apply_sticky_provider_order, unproven_ancestors_in_beef, words_of_delivery,
+    BroadcastMemory, BroadcastSeenRecord, BroadcastStatus, HeldAncestors, BROADCAST_PROVIDER_CHAIN,
+    BROADCAST_STATUS_HANDED, PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_ARCADE_V2, PROVIDER_BITAILS,
+    PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC, PROVIDER_WHATSONCHAIN,
 };
 use crate::services::providers::http_client::{configured_header, AnswerRead};
 #[cfg(feature = "break-glass-script-history")]
@@ -33,8 +32,9 @@ use crate::services::{
     traits::{
         BlockHeader, BoundSpender, BsvExchangeRate, FiatCurrency, FiatExchangeRates, GetBeefResult,
         GetMerklePathResult, GetRawTxResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
-        GetUtxoStatusResult, NLockTimeInput, PostBeefResult, ServicesCallHistory, TxStatusDetail,
-        UnspentPages, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices, TX_STATUS_ORPHAN,
+        GetUtxoStatusResult, Holding, NLockTimeInput, PostBeefResult, PostTxResultForTxid,
+        ServicesCallHistory, TakenBy, TxStatusDetail, UnspentPages, UtxoLead, UtxoLeads,
+        UtxoVerdict, WalletServices, TX_STATUS_ORPHAN,
     },
     ServicesOptions,
 };
@@ -137,6 +137,134 @@ fn post_beef_fault(provider: &str, error: &Error) -> PostBeefResult {
     }
 }
 
+/// When a post is over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostEnds {
+    /// As the [`PostBeefMode`] says: at the first broadcaster that takes it,
+    /// or once each has answered.
+    ByMode,
+    /// At the first word of a node (`WalletServices::post_beef_to_a_node`).
+    AtANode,
+}
+
+/// The waits ahead of each read of the status sources once a post for a
+/// received payment ended with a broadcaster's receipt of the bytes alone:
+/// five seconds in all.
+const NODE_WORD_WAITS_MS: [u64; 5] = [250, 500, 1_000, 1_500, 1_750];
+
+/// One provider's answer to a post.
+type PostAnswer = Result<(PostBeefResult, PostBeefDelivery)>;
+
+/// Counts one provider's answer to a parallel post in the call history, and
+/// is it as a result.
+fn count_post(
+    providers: &RwLock<PostBeefServiceCollection>,
+    name: &str,
+    answer: PostAnswer,
+) -> Result<PostBeefResult> {
+    let mut call = ServiceCall::new();
+    Ok(match answer {
+        Ok((r, _)) => {
+            if r.is_success() {
+                call.mark_success(None);
+                lock_write(providers)?.add_call_success(name, call);
+            } else if !r.sent_nothing() {
+                call.mark_failure(Some(r.status.clone()));
+                lock_write(providers)?.add_call_failure(name, call);
+            }
+            r
+        }
+        Err(e) => {
+            call.mark_error(&e.to_string(), call_error_code(&e));
+            lock_write(providers)?.add_call_error(name, call);
+            post_beef_fault(name, &e)
+        }
+    })
+}
+
+/// A status source's word that it holds `txid`, as a post's result.
+fn held_by_a_status_source(txid: &str) -> PostBeefResult {
+    PostBeefResult {
+        name: BROADCAST_PROVIDER_CHAIN.to_string(),
+        status: "success".to_string(),
+        txid_results: vec![PostTxResultForTxid {
+            txid: txid.to_string(),
+            status: "success".to_string(),
+            double_spend: false,
+            competing_txs: None,
+            data: Some("a status source holds it".to_string()),
+            orphan_mempool: false,
+            service_error: false,
+            taken_by: TakenBy::Node,
+            holding: Holding::Holds,
+            block_hash: None,
+            block_height: None,
+            notes: Vec::new(),
+        }],
+        error: None,
+        notes: Vec::new(),
+    }
+}
+
+/// One post to every broadcaster at once: what each has answered so far, by
+/// its place in the order they were named.
+struct ParallelPost {
+    names: Vec<String>,
+    answers: Vec<Option<PostBeefResult>>,
+    providers: StdArc<RwLock<PostBeefServiceCollection>>,
+    memory: Option<StdArc<dyn BroadcastMemory>>,
+    sticky: Option<String>,
+    bytes: usize,
+    txids: Vec<String>,
+}
+
+impl ParallelPost {
+    /// Counts and keeps the answer at `place`. Whether it is a node's word
+    /// for the post's subject.
+    fn heard(&mut self, place: usize, answer: PostAnswer) -> Result<bool> {
+        let result = count_post(&self.providers, &self.names[place], answer)?;
+        let subject = self.txids.last().map(String::as_str).unwrap_or_default();
+        let node = result.taken_by(subject).is_some_and(TakenBy::is_a_nodes);
+        self.answers[place] = Some(result);
+        Ok(node)
+    }
+
+    /// The answers so far, in the order the broadcasters are named.
+    fn results(&self) -> Vec<PostBeefResult> {
+        self.answers.iter().flatten().cloned().collect()
+    }
+
+    /// Remembers each take so far but those of `done`, and is the places of
+    /// all of them. Read against every answer in: one provider's
+    /// double-spend word stands against another's acceptance.
+    async fn remember(&self, done: &[usize]) -> Vec<usize> {
+        let results = self.results();
+        let mut places = done.to_vec();
+        for (place, result) in self.answers.iter().enumerate() {
+            let Some(result) = result.as_ref().filter(|r| r.is_success()) else {
+                continue;
+            };
+            if done.contains(&place) {
+                continue;
+            }
+            places.push(place);
+            if let Some(memory) = &self.memory {
+                let delivery = PostBeefDelivery::full_package(self.bytes, result, &self.txids);
+                Services::remember_acceptance(
+                    memory.as_ref(),
+                    &self.names[place],
+                    result,
+                    &results,
+                    &delivery,
+                    self.sticky.as_deref(),
+                )
+                .await;
+            }
+        }
+        places
+    }
+}
+
 /// Main services orchestrator for blockchain operations.
 ///
 /// Coordinates multiple blockchain service providers (WhatsOnChain, ARC, Bitails,
@@ -209,7 +337,7 @@ pub struct Services {
     get_raw_tx_services: RwLock<RawTxServiceCollection>,
 
     /// Service collection for postBeef.
-    post_beef_services: RwLock<PostBeefServiceCollection>,
+    post_beef_services: StdArc<RwLock<PostBeefServiceCollection>>,
 
     /// Service collection for getUtxoStatus.
     get_utxo_status_services: RwLock<UtxoStatusServiceCollection>,
@@ -292,6 +420,19 @@ trait PostBeefService {
         let result = self.post_beef(beef, txids).await?;
         let delivery = PostBeefDelivery::full_package(beef.len(), &result, txids);
         Ok((result, delivery))
+    }
+
+    /// `post_beef_held`, asking the broadcaster to answer once a node has the
+    /// transaction. The default asks nothing more: an explorer's answer is
+    /// its node's own, and Arcade answers ahead of any node whatever it is
+    /// asked.
+    async fn post_beef_to_a_node(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+        held: &HeldAncestors,
+    ) -> Result<(PostBeefResult, PostBeefDelivery)> {
+        self.post_beef_held(beef, txids, held).await
     }
 }
 
@@ -460,6 +601,17 @@ impl PostBeefService for Arc {
         held: &HeldAncestors,
     ) -> Result<(PostBeefResult, PostBeefDelivery)> {
         self.post_beef_seen(beef, txids, &held.seen).await
+    }
+
+    async fn post_beef_to_a_node(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+        held: &HeldAncestors,
+    ) -> Result<(PostBeefResult, PostBeefDelivery)> {
+        self.waiting_for_a_node()
+            .post_beef_seen(beef, txids, &held.seen)
+            .await
     }
 }
 
@@ -891,7 +1043,7 @@ impl Services {
             chaintracks,
             get_merkle_path_services: RwLock::new(merkle_path_services),
             get_raw_tx_services: RwLock::new(raw_tx_services),
-            post_beef_services: RwLock::new(post_beef_services),
+            post_beef_services: StdArc::new(RwLock::new(post_beef_services)),
             get_utxo_status_services: RwLock::new(utxo_status_services),
             get_status_for_txids_services: RwLock::new(status_for_txids_services),
             #[cfg(feature = "break-glass-script-history")]
@@ -935,15 +1087,236 @@ impl Services {
         self
     }
 
+    /// [`WalletServices::post_beef`] and `post_beef_to_a_node`: one post, over
+    /// when `ends` says.
+    async fn post_beef_until(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+        ends: PostEnds,
+    ) -> Result<Vec<PostBeefResult>> {
+        // Get owned copies of services to avoid holding lock across await
+        let mut all_services: Vec<(String, String, PostBeefProvider)> = {
+            let services = lock_read(&self.post_beef_services)?;
+            services.all_services_owned()
+        };
+
+        if all_services.is_empty() {
+            return Err(Error::NoServicesAvailable);
+        }
+
+        let subject = txids.last().cloned().unwrap_or_default();
+        let memory = self.broadcast_memory();
+
+        // Sticky provider order: the provider that accepted the previous
+        // broadcast is tried first (never ahead of a configured Arcade
+        // unless it IS Arcade). The static order and the in-memory demotion
+        // of a failing provider (`move_to_last`) stay as they were.
+        let mut sticky: Option<String> = None;
+        if let Some(memory) = &memory {
+            match memory.get_broadcast_pref(PREF_LAST_ACCEPTED_PROVIDER).await {
+                Ok(Some(name)) => {
+                    apply_sticky_provider_order(&mut all_services, &name, PROVIDER_ARCADE_V2);
+                    sticky = Some(name);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "broadcast memory: could not read the sticky provider; using the static order"
+                ),
+            }
+        }
+
+        // The subject's unproven ancestors decide what each provider may
+        // skip. Parsed once per broadcast; nothing to look up without a
+        // memory.
+        let unproven_ancestors: Vec<String> = if memory.is_some() {
+            unproven_ancestors_in_beef(beef, &subject)
+        } else {
+            Vec::new()
+        };
+
+        let mut results = Vec::new();
+
+        match self.post_beef_mode {
+            PostBeefMode::UntilSuccess => {
+                for (_service_name, provider_name, service) in all_services {
+                    // One record query per provider actually tried (usually
+                    // one per broadcast), plus at most one Arcade status
+                    // probe when the oldest evidence is stale.
+                    let held = match &memory {
+                        Some(memory) if !unproven_ancestors.is_empty() => {
+                            self.held_ancestors(
+                                memory.as_ref(),
+                                &provider_name,
+                                &unproven_ancestors,
+                            )
+                            .await
+                        }
+                        _ => HeldAncestors::default(),
+                    };
+
+                    let mut call = ServiceCall::new();
+                    let started = std::time::Instant::now();
+                    let answer = match ends {
+                        PostEnds::ByMode => service.post_beef_held(beef, txids, &held).await,
+                        PostEnds::AtANode => service.post_beef_to_a_node(beef, txids, &held).await,
+                    };
+                    match answer {
+                        Ok((result, mut delivery)) => {
+                            if delivery.accepted_txids.is_empty() {
+                                delivery.accepted_txids = txids.to_vec();
+                            }
+                            let is_success = result.is_success();
+                            if is_success {
+                                call.mark_success(None);
+                                lock_write(&self.post_beef_services)?
+                                    .add_call_success(&provider_name, call);
+                                tracing::info!(
+                                    name = %provider_name,
+                                    txid = %subject,
+                                    reduced = delivery.reduced,
+                                    bytes = delivery.bytes_sent,
+                                    fallback_full = delivery.fallback_full,
+                                    seen = held.seen.len(),
+                                    unproven_ancestors = unproven_ancestors.len(),
+                                    ms = started.elapsed().as_millis(),
+                                    "broadcast accepted"
+                                );
+                                if let Some(memory) = &memory {
+                                    Self::remember_acceptance(
+                                        memory.as_ref(),
+                                        &provider_name,
+                                        &result,
+                                        &results,
+                                        &delivery,
+                                        sticky.as_deref(),
+                                    )
+                                    .await;
+                                }
+                            } else if !result.sent_nothing() {
+                                call.mark_failure(Some(result.status.clone()));
+                                lock_write(&self.post_beef_services)?
+                                    .add_call_failure(&provider_name, call);
+
+                                // Move failing service to last
+                                if result.txid_results.iter().all(|r| r.service_error) {
+                                    lock_write(&self.post_beef_services)?
+                                        .move_to_last(&provider_name);
+                                }
+                            }
+                            // Nothing to send is nothing to send elsewhere.
+                            let enough = ends == PostEnds::ByMode
+                                || result.taken_by(&subject).is_some_and(TakenBy::is_a_nodes);
+                            let done = (is_success && enough) || result.sent_nothing();
+                            results.push(result);
+                            if done {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            call.mark_error(&e.to_string(), call_error_code(&e));
+                            lock_write(&self.post_beef_services)?
+                                .add_call_error(&provider_name, call);
+                            results.push(post_beef_fault(&provider_name, &e));
+                        }
+                    }
+                }
+            }
+            PostBeefMode::PromiseAll => {
+                // One record query for the pass: which ancestors each
+                // provider already accepted by name.
+                let records = match &memory {
+                    Some(memory) if !unproven_ancestors.is_empty() => memory
+                        .broadcast_records(None, &unproven_ancestors)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, "broadcast memory: record lookup failed; every member is read");
+                            Vec::new()
+                        }),
+                    _ => Vec::new(),
+                };
+                // Post to all services in parallel (always the full package),
+                // each on a task of its own where the answer may come ahead
+                // of the last of them.
+                let posts = all_services.iter().map(|(_, provider_name, service)| {
+                    let svc = service.clone();
+                    let beef = beef.to_vec();
+                    let txids = txids.to_vec();
+                    let held = HeldAncestors {
+                        seen: HashSet::new(),
+                        accepted: accepted_by(provider_name, &records),
+                    };
+                    async move {
+                        match ends {
+                            PostEnds::ByMode => svc.post_beef_held(&beef, &txids, &held).await,
+                            PostEnds::AtANode => {
+                                svc.post_beef_to_a_node(&beef, &txids, &held).await
+                            }
+                        }
+                    }
+                });
+                let names: Vec<String> = all_services
+                    .iter()
+                    .map(|(_, name, _)| name.clone())
+                    .collect();
+                let mut pass = ParallelPost {
+                    answers: names.iter().map(|_| None).collect(),
+                    names,
+                    providers: StdArc::clone(&self.post_beef_services),
+                    memory,
+                    sticky,
+                    bytes: beef.len(),
+                    txids: txids.to_vec(),
+                };
+                if ends == PostEnds::ByMode {
+                    let answers = futures::future::join_all(posts).await;
+                    for (place, answer) in answers.into_iter().enumerate() {
+                        pass.heard(place, answer)?;
+                    }
+                    pass.remember(&[]).await;
+                    return Ok(pass.results());
+                }
+                let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+                for (place, post) in posts.enumerate() {
+                    let tell = tell.clone();
+                    tokio::spawn(async move {
+                        let _ = tell.send((place, post.await));
+                    });
+                }
+                drop(tell);
+                while let Some((place, answer)) = told.recv().await {
+                    if pass.heard(place, answer)? {
+                        break;
+                    }
+                }
+                let remembered = pass.remember(&[]).await;
+                results = pass.results();
+                // The others go on; what they answer is counted and
+                // remembered, and changes nothing already said.
+                tokio::spawn(async move {
+                    while let Some((place, answer)) = told.recv().await {
+                        if let Err(e) = pass.heard(place, answer) {
+                            tracing::warn!(error = %e, "post_beef: a later answer was not counted");
+                        }
+                    }
+                    pass.remember(&remembered).await;
+                });
+            }
+        }
+
+        Ok(results)
+    }
+
     /// Record what `provider_name` just took and make it the sticky
-    /// provider for the next broadcast: `accepted` for a txid only from an
+    /// provider for the next broadcast: a take, under the word the provider
+    /// gives it (`accepted`, `seen` or `mined`), for a txid only from an
     /// accepting entry of `result` that names it, with none of `beside` (the
     /// same post's other results) naming it a double spend; `handed` for
     /// every other transaction of the delivery. Memory faults are logged, never
     /// surfaced: the memory is an optimization and the broadcast already
     /// succeeded.
     async fn remember_acceptance(
-        &self,
         memory: &dyn BroadcastMemory,
         provider_name: &str,
         result: &PostBeefResult,
@@ -951,16 +1324,9 @@ impl Services {
         delivery: &PostBeefDelivery,
         sticky: Option<&str>,
     ) {
-        let (accepted, handed) = accepted_and_handed(result, beside, &delivery.accepted_txids);
-        for (status, txids) in [
-            (BROADCAST_STATUS_ACCEPTED, &accepted),
-            (BROADCAST_STATUS_HANDED, &handed),
-        ] {
-            if txids.is_empty() {
-                continue;
-            }
+        for (status, txids) in words_of_delivery(result, beside, &delivery.accepted_txids) {
             if let Err(e) = memory
-                .record_broadcast_seen_many(provider_name, status, txids)
+                .record_broadcast_seen_many(provider_name, status, &txids)
                 .await
             {
                 // A refused `handed` loses no take (it is none): the
@@ -969,7 +1335,7 @@ impl Services {
                 let meaning = if status == BROADCAST_STATUS_HANDED {
                     "handed refused: no take lost; no record that the bytes went to this provider"
                 } else {
-                    "accepted not recorded: a later reader of this memory does not see the take"
+                    "take not recorded: a later reader of this memory does not see the take"
                 };
                 tracing::warn!(
                     name = %provider_name,
@@ -2424,204 +2790,44 @@ impl WalletServices for Services {
     }
 
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<Vec<PostBeefResult>> {
-        // Get owned copies of services to avoid holding lock across await
-        let mut all_services: Vec<(String, String, PostBeefProvider)> = {
-            let services = lock_read(&self.post_beef_services)?;
-            services.all_services_owned()
-        };
+        self.post_beef_until(beef, txids, PostEnds::ByMode).await
+    }
 
-        if all_services.is_empty() {
-            return Err(Error::NoServicesAvailable);
+    /// Ends at the first node's word for the last of `txids`: an explorer's
+    /// success, ARC's `SEEN_ON_NETWORK` (asked for with its wait-for header)
+    /// or a later word. In the parallel mode the other broadcasters' posts go
+    /// on behind the answer; one after another, the walk goes past a
+    /// broadcaster that has only received the bytes. Where no broadcaster
+    /// gives a node's word and one has the bytes, the status sources are read
+    /// for up to five seconds (`NODE_WORD_WAITS_MS`), and the first that
+    /// holds it is the word.
+    async fn post_beef_to_a_node(
+        &self,
+        beef: &[u8],
+        txids: &[String],
+    ) -> Result<Vec<PostBeefResult>> {
+        let mut results = self.post_beef_until(beef, txids, PostEnds::AtANode).await?;
+        let subject = txids.last().map(String::as_str).unwrap_or_default();
+        let takes: Vec<_> = results.iter().filter_map(|r| r.taken_by(subject)).collect();
+        if takes.is_empty() || takes.iter().any(|word| word.is_a_nodes()) {
+            return Ok(results);
         }
-
-        let subject = txids.last().cloned().unwrap_or_default();
-        let memory = self.broadcast_memory();
-
-        // Sticky provider order: the provider that accepted the previous
-        // broadcast is tried first (never ahead of a configured Arcade
-        // unless it IS Arcade). The static order and the in-memory demotion
-        // of a failing provider (`move_to_last`) stay as they were.
-        let mut sticky: Option<String> = None;
-        if let Some(memory) = &memory {
-            match memory.get_broadcast_pref(PREF_LAST_ACCEPTED_PROVIDER).await {
-                Ok(Some(name)) => {
-                    apply_sticky_provider_order(&mut all_services, &name, PROVIDER_ARCADE_V2);
-                    sticky = Some(name);
-                }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "broadcast memory: could not read the sticky provider; using the static order"
-                ),
+        for wait in NODE_WORD_WAITS_MS {
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            let held = match self
+                .get_status_for_txids(&[subject.to_string()], false)
+                .await
+            {
+                Ok(statuses) => statuses.results.iter().any(|status| {
+                    status.txid == subject && matches!(status.status.as_str(), "known" | "mined")
+                }),
+                Err(_) => false,
+            };
+            if held {
+                results.push(held_by_a_status_source(subject));
+                break;
             }
         }
-
-        // The subject's unproven ancestors decide what each provider may
-        // skip. Parsed once per broadcast; nothing to look up without a
-        // memory.
-        let unproven_ancestors: Vec<String> = if memory.is_some() {
-            unproven_ancestors_in_beef(beef, &subject)
-        } else {
-            Vec::new()
-        };
-
-        let mut results = Vec::new();
-
-        match self.post_beef_mode {
-            PostBeefMode::UntilSuccess => {
-                for (_service_name, provider_name, service) in all_services {
-                    // One record query per provider actually tried (usually
-                    // one per broadcast), plus at most one Arcade status
-                    // probe when the oldest evidence is stale.
-                    let held = match &memory {
-                        Some(memory) if !unproven_ancestors.is_empty() => {
-                            self.held_ancestors(
-                                memory.as_ref(),
-                                &provider_name,
-                                &unproven_ancestors,
-                            )
-                            .await
-                        }
-                        _ => HeldAncestors::default(),
-                    };
-
-                    let mut call = ServiceCall::new();
-                    let started = std::time::Instant::now();
-                    match service.post_beef_held(beef, txids, &held).await {
-                        Ok((result, mut delivery)) => {
-                            if delivery.accepted_txids.is_empty() {
-                                delivery.accepted_txids = txids.to_vec();
-                            }
-                            let is_success = result.is_success();
-                            if is_success {
-                                call.mark_success(None);
-                                lock_write(&self.post_beef_services)?
-                                    .add_call_success(&provider_name, call);
-                                tracing::info!(
-                                    name = %provider_name,
-                                    txid = %subject,
-                                    reduced = delivery.reduced,
-                                    bytes = delivery.bytes_sent,
-                                    fallback_full = delivery.fallback_full,
-                                    seen = held.seen.len(),
-                                    unproven_ancestors = unproven_ancestors.len(),
-                                    ms = started.elapsed().as_millis(),
-                                    "broadcast accepted"
-                                );
-                                if let Some(memory) = &memory {
-                                    self.remember_acceptance(
-                                        memory.as_ref(),
-                                        &provider_name,
-                                        &result,
-                                        &results,
-                                        &delivery,
-                                        sticky.as_deref(),
-                                    )
-                                    .await;
-                                }
-                            } else if !result.sent_nothing() {
-                                call.mark_failure(Some(result.status.clone()));
-                                lock_write(&self.post_beef_services)?
-                                    .add_call_failure(&provider_name, call);
-
-                                // Move failing service to last
-                                if result.txid_results.iter().all(|r| r.service_error) {
-                                    lock_write(&self.post_beef_services)?
-                                        .move_to_last(&provider_name);
-                                }
-                            }
-                            // Nothing to send is nothing to send elsewhere.
-                            let done = is_success || result.sent_nothing();
-                            results.push(result);
-                            if done {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            call.mark_error(&e.to_string(), call_error_code(&e));
-                            lock_write(&self.post_beef_services)?
-                                .add_call_error(&provider_name, call);
-                            results.push(post_beef_fault(&provider_name, &e));
-                        }
-                    }
-                }
-            }
-            PostBeefMode::PromiseAll => {
-                // One record query for the pass: which ancestors each
-                // provider already accepted by name.
-                let records = match &memory {
-                    Some(memory) if !unproven_ancestors.is_empty() => memory
-                        .broadcast_records(None, &unproven_ancestors)
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::warn!(error = %e, "broadcast memory: record lookup failed; every member is read");
-                            Vec::new()
-                        }),
-                    _ => Vec::new(),
-                };
-                // Post to all services in parallel (always the full package)
-                let futures: Vec<_> = all_services
-                    .iter()
-                    .map(|(_service_name, provider_name, service)| {
-                        let svc = service.clone();
-                        let beef = beef.to_vec();
-                        let txids = txids.to_vec();
-                        let held = HeldAncestors {
-                            seen: HashSet::new(),
-                            accepted: accepted_by(provider_name, &records),
-                        };
-                        async move { svc.post_beef_held(&beef, &txids, &held).await }
-                    })
-                    .collect();
-
-                let parallel_results = futures::future::join_all(futures).await;
-
-                for ((_service_name, provider_name, _service), result) in
-                    all_services.iter().zip(parallel_results)
-                {
-                    let mut call = ServiceCall::new();
-                    match result {
-                        Ok((r, _)) => {
-                            if r.is_success() {
-                                call.mark_success(None);
-                                lock_write(&self.post_beef_services)?
-                                    .add_call_success(provider_name, call);
-                            } else if !r.sent_nothing() {
-                                call.mark_failure(Some(r.status.clone()));
-                                lock_write(&self.post_beef_services)?
-                                    .add_call_failure(provider_name, call);
-                            }
-                            results.push(r);
-                        }
-                        Err(e) => {
-                            call.mark_error(&e.to_string(), call_error_code(&e));
-                            lock_write(&self.post_beef_services)?
-                                .add_call_error(provider_name, call);
-                            results.push(post_beef_fault(provider_name, &e));
-                        }
-                    }
-                }
-                // Remembered once every answer is in: one provider's
-                // double-spend word stands against another's acceptance.
-                if let Some(memory) = &memory {
-                    for ((_, provider_name, _), r) in all_services.iter().zip(&results) {
-                        if r.is_success() {
-                            let delivery = PostBeefDelivery::full_package(beef.len(), r, txids);
-                            self.remember_acceptance(
-                                memory.as_ref(),
-                                provider_name,
-                                r,
-                                &results,
-                                &delivery,
-                                sticky.as_deref(),
-                            )
-                            .await;
-                        }
-                    }
-                }
-            }
-        }
-
         Ok(results)
     }
 

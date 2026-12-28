@@ -77,7 +77,7 @@ async fn a_switch_is_acted_on_by_the_next_action() {
     let services = MockWalletServices::builder().post_beef_success().build();
     let wallet = wallet_on_manager(&root, mgr, services).await;
     let sender = PrivateKey::random().public_key();
-    let (tx, _) = paying_derived(&root, &sender, PREFIX, SUFFIX);
+    let (tx, txid) = paying_derived(&root, &sender, PREFIX, SUFFIX);
     wallet
         .internalize_action(
             InternalizeActionArgs {
@@ -93,6 +93,11 @@ async fn a_switch_is_acted_on_by_the_next_action() {
         .expect("the payment");
 
     wallet.storage().set_active(DST).await.expect("the switch");
+    // A node's word is this store's own: a sync carries none.
+    stores[1]
+        .mark_transaction_seen_on_network_by(&txid, "arcade")
+        .await
+        .unwrap();
     let active = wallet.storage().get_active_store().await.unwrap();
     let enabled = wallet.storage().is_active_enabled().await;
     let on_a = transactions(&stores[0], ids[0]).await;

@@ -123,7 +123,7 @@
       "result": {"ok":{"log":null,"notDelayedResults":null,"sendWithResults":[{"status":"unproven","txid":"<txid:3>"}]}},
       "rows": {
         "broadcast_prefs": [],
-        "broadcast_seen": [{"provider":"MockProvider","status":"accepted","txid":"<txid:3>"}],
+        "broadcast_seen": [{"provider":"MockProvider","status":"seen","txid":"<txid:3>"}],
         "commissions": [],
         "locked_input_checks": [],
         "monitor_state": [

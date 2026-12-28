@@ -233,7 +233,7 @@ async fn an_output_a_later_action_spent_is_not_reopened() {
     let wallet = wallet_on(&root, &s).await;
     receive(&wallet, &root).await;
     create(&wallet, pay(1_000, &[RULE])).await.unwrap();
-    let two = create(&wallet, pay(1_000, &[])).await.unwrap();
+    let two = create(&wallet, pay(1_000, &[RULE])).await.unwrap();
     assert_eq!(two.len(), 1);
     let change = two[0].clone();
     let one_txid = change.split_once('.').unwrap().0.to_string();
@@ -268,7 +268,7 @@ async fn an_output_the_other_store_spent_is_not_reopened_after_a_switch() {
     let wallet = wallet_on_manager(&root, manager, services).await;
     receive(&wallet, &root).await;
     create(&wallet, pay(1_000, &[RULE])).await.unwrap();
-    let two = create(&wallet, pay(1_000, &[])).await.unwrap();
+    let two = create(&wallet, pay(1_000, &[RULE])).await.unwrap();
     let change = two[0].clone();
     let one_txid = change.split_once('.').unwrap().0.to_string();
 
