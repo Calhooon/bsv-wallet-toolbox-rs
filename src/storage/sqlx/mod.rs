@@ -67,7 +67,7 @@ mod internalize_answer;
 #[cfg(test)]
 mod stream_frame_writer_tests;
 #[cfg(test)]
-mod stream_take_tests;
+pub(crate) mod stream_take_tests;
 use crate::storage::beef_verification;
 use crate::wallet::label;
 #[cfg(test)]

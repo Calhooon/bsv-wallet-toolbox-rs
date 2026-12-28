@@ -155,7 +155,8 @@ async fn a_count_at_its_end_stops_no_abort() {
     }
 }
 
-/// A value its field cannot hold is an error that names the row.
+/// A value its field cannot hold is an error that names the row; a copy leaves
+/// out an output whose index is below 0.
 #[tokio::test]
 async fn a_row_that_cannot_be_read_is_named() {
     for (change, row) in [
@@ -182,11 +183,16 @@ async fn a_row_that_cannot_be_read_is_named() {
         let (user, auth) = seed_user(&s).await;
         set(&s, change).await;
         let words = format!("the row of {row} cannot be read");
-        let said = s
-            .get_sync_chunk(asked_for(&auth.identity_key))
-            .await
-            .unwrap_err();
-        assert!(said.to_string().contains(&words), "{change}: {said}");
+        let copied = s.get_sync_chunk(asked_for(&auth.identity_key)).await;
+        if change.contains("vout = -") {
+            // An index below 0 is left out of a copy, which goes on without it.
+            let sent = copied.unwrap().outputs.unwrap();
+            assert!(sent.iter().all(|o| o.output_id != 2), "{change}");
+            assert!(sent.iter().any(|o| o.output_id == 1), "{change}");
+        } else {
+            let said = copied.unwrap_err().to_string();
+            assert!(said.contains(&words), "{change}: {said}");
+        }
         let args = serde_json::json!({"labels": [], "includeOutputs": true, "includeInputs": true});
         let args = serde_json::from_value(args).unwrap();
         let listed = s.list_actions(&auth, args).await.map(|_| ());
