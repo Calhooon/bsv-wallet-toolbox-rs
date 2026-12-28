@@ -726,7 +726,8 @@ impl Scene {
                 let services = self.services();
                 let retired =
                     store.retire_poisoned_chain(&services, &seeded.parent, "invalid", true);
-                format!("{word:?} {:?}", retired.await)
+                // Who a broadcaster may hold, said where there is one.
+                format!("{word:?} {:?}", retired.await).replace(", left: []", "")
             }
             Step::RetireParent => {
                 let services = self.services();

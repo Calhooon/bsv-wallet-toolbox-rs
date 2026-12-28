@@ -23,6 +23,9 @@
 //!
 //! - an abort ends the request whatever word it read, and the monitor's pass
 //!   that ages out old actions leaves one that waits to be sent (#975);
+//! - a request that reads `doubleSpend` keeps the word when its transaction or
+//!   one it is built on ends, and the send-waiting pass ends a request that
+//!   waits beside a transaction already `failed` (#944);
 //! - a host's word for a txid the store holds no transaction of is refused;
 //! - a signed transaction's inputs are its action's (`one_user/inputs.rs`).
 //! - an abort of a transaction written as leaving for a broadcaster, with no
@@ -1269,12 +1272,17 @@ fn read(text: &str) -> Outcomes {
         .collect()
 }
 
+const KEEPS_THE_WORD: &str = "a request that reads doubleSpend keeps it when an ancestor ends; \
+     a payment a broadcaster may hold, itself or through one built on it, is not ended";
+const HELD: &str = "a payment a broadcaster may hold is not ended on its request's word";
+
 /// The rows in which this version differs, each by the act that names it, and
 /// why.
-const NAMED: [(&str, &str); 13] = [
+const NAMED: &[(&str, &str)] = &[
     (
         ": sent",
-        "a post whose bundle carries whole a payment that has ended is refused its start",
+        "a post whose bundle carries whole a payment that has ended is refused its start; \
+         a request that waits beside a transaction that has ended is ended",
     ),
     (
         "signed with its action's coins",
@@ -1282,10 +1290,16 @@ const NAMED: [(&str, &str); 13] = [
     ),
     (
         ": reviewed",
-        "a payment that waits to be sent is not aged out",
+        "a payment that waits to be sent is not aged out; one a broadcaster may hold is not \
+         ended on its request's word",
     ),
+    // Reviewed after the door's refusal.
+    ("refused: ", HELD),
     ("spends ", "a signed transaction's inputs are its action's"),
     (": given up", "an abort ends the request"),
+    (": its parent given up", KEEPS_THE_WORD),
+    (": its parent refused", KEEPS_THE_WORD),
+    (": its parent retired", KEEPS_THE_WORD),
     ("its named payment given up: ", "an abort ends the request"),
     (": a take", "the store holds no transaction of the txid"),
     (

@@ -1,8 +1,8 @@
-use super::{
-    Result, Row, StorageSqlx, WalletServices, LOCKED_VERDICT_SPENT_PROVEN, LOCKED_VERDICT_UNKNOWN,
-};
+use super::{Result, Row, StorageSqlx, WalletServices, LOCKED_VERDICT_UNKNOWN};
 
 use super::super::competitor_proof::TakeRows;
+use super::super::ended_line::{end_on, mark_lost_on, Ended, With};
+use super::super::held::{Held, Lost};
 use super::super::process_action::AliveCheck;
 
 /// Outcome of `StorageSqlx::retire_undeliverable_tx`.
@@ -50,8 +50,8 @@ struct RetireRows<'a> {
     proven_tx_req_id: i64,
     attempts: i64,
     req_status: &'a str,
-    /// The operation the accepting-word guard names, when the caller retires
-    /// only a transaction no instance accepted.
+    /// The operation the held-payment guard names, when the caller retires
+    /// only a transaction no broadcaster may hold.
     guard: Option<&'a str>,
     /// The retire stands on evidence about the transaction (a competitor's
     /// checked proof): every row of the txid ends. Otherwise it is a word
@@ -60,6 +60,8 @@ struct RetireRows<'a> {
     evidence: bool,
     /// The competitor whose checked proof the retire stands on, with it.
     competitor: Option<(&'a str, &'a super::competitors::CheckedCompetitorProof)>,
+    /// The outpoints that proof spends of the retired one's: lost for good.
+    lost: &'a [(String, u32)],
     /// The word's ask, made before the write (`word_scope`); empty on
     /// evidence.
     ask: super::super::competitor_proof::WordAsk,
@@ -97,7 +99,8 @@ impl StorageSqlx {
     ///    at a lagging explorer: bsv-wallet-toolbox-rs #42 point 5), so this
     ///    path releases nothing: every input stays locked (`spent_by`
     ///    intact, `spendable = 0`). An input the competitor's checked proof
-    ///    spends is lost, scheduled `spent-proven` (terminal); every other
+    ///    spends is lost, marked `spent-proven` (terminal) in the write that
+    ///    ends the transaction; every other
     ///    input is scheduled for the locked-input re-check. The descendants'
     ///    outside inputs are kept and scheduled the same way.
     ///
@@ -107,9 +110,9 @@ impl StorageSqlx {
     /// Order (the writer discipline): the alive check asks the status
     /// service before any lock; the req, the own outputs and the `failed`
     /// status are written in one write transaction (`retire_rows`, with the
-    /// accepting-word guard when `guard` names the operation); the inputs'
-    /// re-check schedule, the broadcast memory and the descendants follow
-    /// its commit.
+    /// held-payment guard when `guard` names the operation), and so is the
+    /// end of what is built on it (`ended_line`); the inputs' re-check
+    /// schedule and the broadcast memory follow its commit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn retire_undeliverable_tx(
         &self,
@@ -169,6 +172,7 @@ impl StorageSqlx {
                 } => Some((competitor, proof)),
                 RetireBasis::Undelivered => None,
             },
+            lost,
             ask,
             now,
         };
@@ -180,73 +184,53 @@ impl StorageSqlx {
         };
 
         // Committed. Its inputs: none released (a node's verdict releases a
-        // coin; an explorer's unspent set does not). Lost to a proven
-        // competitor, or kept for the re-check.
-        let mut kept = 0u32;
+        // coin; an explorer's unspent set does not). Each is asked after
+        // later, but one marked lost in the write, whose mark stands.
         for (output_id, source_txid, vout) in &inputs {
-            kept += 1;
-            let is_lost = lost
-                .iter()
-                .any(|(t, v)| *v as i64 == *vout as i64 && t.eq_ignore_ascii_case(source_txid));
-            if is_lost {
-                self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_SPENT_PROVEN)
-                    .await;
-                tracing::warn!(
-                    txid = %txid,
-                    outpoint = %format!("{}:{}", source_txid, vout),
-                    "retire: input spent by the proven competitor: lost, locked for good"
-                );
-            } else {
-                self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_UNKNOWN)
-                    .await;
-                tracing::info!(
-                    txid = %txid,
-                    outpoint = %format!("{}:{}", source_txid, vout),
-                    "retire: input stays LOCKED (no explorer's word releases it), re-checked later"
-                );
-            }
+            self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_UNKNOWN)
+                .await;
+            tracing::info!(
+                txid = %txid,
+                outpoint = %format!("{}:{}", source_txid, vout),
+                "retire: input stays LOCKED (no explorer's word releases it)"
+            );
         }
+        let kept = inputs.len() as u32;
 
-        // No provider skips it again, and everything this wallet built on
-        // it is a phantom too (the poisoned chain, 2026-09-02).
+        // No provider skips it again. No services: the outside inputs of what
+        // ended with it are kept and scheduled, never released on an
+        // explorer's word.
         self.mark_broadcast_rejected_quiet(txid).await;
-        // No services: the descendants' outside inputs are kept and
-        // scheduled, never released on an explorer's word.
-        // On a competitor's checked proof every row of the txid ended, and
-        // each one's own descendants are walked (a received row's own
-        // spends included); on a word, the head's.
-        let transaction_id = ended[0];
-        let walked: &[i64] = if rows.evidence { &ended } else { &[] };
-        let (descendants_restored, descendants_kept) = self
-            .retire_poisoned_descendants_of(None, txid, transaction_id, walked, now)
-            .await?;
+        let settled = self.settle_ended(None, &ended).await;
 
         Ok(RetireOutcome::Retired {
-            restored: descendants_restored,
-            kept: kept + descendants_kept,
+            restored: settled.restored,
+            kept: kept + settled.kept,
         })
     }
 
     /// The retire's own rows in one write transaction (`BEGIN IMMEDIATE`):
-    /// the accepting-word guard when `guard` names the operation, the req
-    /// at its terminal status, the transaction's own outputs unspendable,
-    /// the transaction `failed`. An acceptance committed before this lock is
+    /// the held-payment guard when `guard` names the operation, the req
+    /// at its terminal status (a `doubleSpend` it reads stays), the
+    /// transaction's own outputs unspendable, the transaction `failed` with
+    /// all that is built on it. An acceptance committed before this lock is
     /// read under it and refuses; one committed after finds the row
-    /// `failed`. Nothing awaits a service in here. Returns the rows ended
-    /// (the head at the front) and the head's inputs (`output_id`, source
-    /// txid, `vout`), or `None` when
+    /// `failed`. Nothing awaits a service in here. Returns what ended with it
+    /// and the head's inputs (`output_id`, source txid, `vout`), or `None` when
     /// no `sending` / `unproven` transaction holds `txid` (the req is still
     /// written then).
     async fn retire_rows(
         &self,
         rows: &RetireRows<'_>,
-    ) -> Result<Option<(Vec<i64>, Vec<RetireInput>)>> {
+    ) -> Result<Option<(Ended, Vec<RetireInput>)>> {
         let mut db_tx = self.write_tx().await?;
         if let Some(operation) = rows.guard {
-            super::super::abort_action::refuse_if_accepted(&mut db_tx, rows.txid, operation)
-                .await?;
+            if let Some(held) = self.held_request_on(&mut db_tx, rows.txid).await? {
+                return Err(held.refusal(operation, rows.txid, "retired"));
+            }
         }
-        sqlx::query("UPDATE proven_tx_reqs SET status = ?, attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?")
+        sqlx::query("UPDATE proven_tx_reqs SET status = CASE status WHEN 'doubleSpend' THEN status ELSE ? END, \
+             attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?")
             .bind(rows.req_status)
             .bind(rows.attempts)
             .bind(rows.now)
@@ -287,7 +271,26 @@ impl StorageSqlx {
 
         let inputs = retire_inputs(&mut db_tx, transaction_id).await?;
         // Their own outputs never fund anything again.
-        fail_rows_on(&mut db_tx, &ended, "AND spent_by IS NULL", rows.now).await?;
+        let with = if rows.evidence {
+            With::All
+        } else {
+            With::WhatNobodyHolds
+        };
+        let ended = self
+            .fail_rows_on(&mut db_tx, &ended, "AND spent_by IS NULL", with, rows.now)
+            .await?;
+        // The coins the named competitor's proof spends, at whatever depth.
+        let named = |source: &str, vout: i32| {
+            let same = |(t, v): &(String, u32)| {
+                i64::from(*v) == i64::from(vout) && t.eq_ignore_ascii_case(source)
+            };
+            rows.lost.iter().any(same)
+        };
+        let lost = inputs
+            .iter()
+            .filter(|(_, source, vout)| named(source, *vout));
+        let lost: Vec<(i64, Lost)> = lost.map(|(id, ..)| (*id, Lost::ToAnother)).collect();
+        mark_lost_on(&mut db_tx, &lost).await?;
         super::commit(db_tx).await?;
         Ok(Some((ended, inputs)))
     }
@@ -295,7 +298,8 @@ impl StorageSqlx {
     /// If a status source holds `txid` (known or mined), promote it: the
     /// request `unmined`, the transaction `unproven`. Returns the alive
     /// check's answer, [`AliveCheck::Alive`] only where the take was applied
-    /// (a competitor's checked proof standing raises nothing: not alive).
+    /// (a competitor's checked proof standing raises nothing, nor does one
+    /// that has beaten what it is built on: not alive).
     pub(super) async fn promote_if_alive(
         &self,
         services: &dyn WalletServices,
@@ -343,7 +347,7 @@ impl StorageSqlx {
     }
 
     /// The competitor lookup, then the one write that applies a take.
-    async fn apply_take(
+    pub(in super::super) async fn apply_take(
         &self,
         txid: &str,
         takers: &[(&str, &str)],
@@ -377,12 +381,13 @@ impl StorageSqlx {
     /// Returns `Ok(None)` when no proven_tx_req exists for `txid` (nothing was
     /// ever queued for the network under that id); nothing is touched then.
     ///
-    /// Retire only a transaction no instance accepted (#165): the stored
-    /// accepting-word guard is shared with `abort_action`, and an acceptance
-    /// refuses with `InvalidTransactionStatus` before any service is asked.
-    /// The guard is read again inside the write transaction that writes the
-    /// retire's rows, after the alive check (`retire_rows`), so an acceptance
-    /// committed while the status service was asked still refuses.
+    /// Retire only a transaction no broadcaster may hold (#165, #944): a
+    /// stored acceptance refuses with `InvalidTransactionStatus` before any
+    /// service is asked. Inside the write transaction that writes the
+    /// retire's rows, after the alive check (`retire_rows`), the whole rule
+    /// is read (`held.rs`, the one `abortAction` reads): a post in flight or
+    /// not reported, a broadcaster silent, or one built on it that is held
+    /// refuses too, and so does an acceptance committed meanwhile.
     pub async fn retire_undeliverable_txid(
         &self,
         services: &dyn WalletServices,
@@ -393,8 +398,10 @@ impl StorageSqlx {
         // under the retire's write lock, where it decides.
         {
             let mut conn = self.pool().acquire().await?;
-            super::super::abort_action::refuse_if_accepted(&mut conn, txid, RETIRE_OPERATION)
-                .await?;
+            let held = self.held_request_on(&mut conn, txid).await?;
+            if let Some(held) = held.filter(Held::on_record) {
+                return Err(held.refusal(RETIRE_OPERATION, txid, "retired"));
+            }
         }
         let req: Option<(i64, i64)> =
             sqlx::query_as("SELECT proven_tx_req_id, attempts FROM proven_tx_reqs WHERE txid = ?")
@@ -447,36 +454,6 @@ async fn retired_rows_on(
     }
 }
 
-/// `ids` `failed`, each one's own outputs unspendable (`outputs_clause`
-/// narrows which: `AND spent_by IS NULL` for the retire), on the caller's
-/// write.
-pub(super) async fn fail_rows_on(
-    conn: &mut sqlx::SqliteConnection,
-    ids: &[i64],
-    outputs_clause: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
-    let outputs = format!(
-        "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? {outputs_clause}"
-    );
-    for id in ids {
-        sqlx::query(sqlx::AssertSqlSafe(outputs.as_str()))
-            .bind(now)
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query(
-            "UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ?",
-        )
-        .bind(now)
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
-        super::super::contested_change::record_ended_on(conn, *id, now).await?;
-    }
-    Ok(())
-}
-
 /// The inputs a retired transaction spends, read on its write transaction.
 async fn retire_inputs(
     conn: &mut sqlx::SqliteConnection,
@@ -505,6 +482,30 @@ async fn retire_inputs(
 }
 
 impl StorageSqlx {
+    /// `ids` ended with what is built on them (`ended_line::end_on`), each
+    /// one's own outputs unspendable (`outputs_clause` narrows which: `AND
+    /// spent_by IS NULL` for the retire), on the caller's write.
+    pub(super) async fn fail_rows_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        ids: &[i64],
+        outputs_clause: &str,
+        with: With,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Ended> {
+        let outputs = format!(
+            "UPDATE outputs SET spendable = 0, updated_at = ? \
+             WHERE transaction_id IN (SELECT value FROM json_each(?)) {outputs_clause}"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(outputs))
+            .bind(now)
+            .bind(serde_json::to_string(ids)?)
+            .execute(&mut *conn)
+            .await?;
+        let mut line = super::super::spends::built_on(conn, ids).await?;
+        end_on(self, conn, &mut line, ids, with, now).await
+    }
+
     /// A word's ask for `txid` (`word_scope`), read before the write: the
     /// txid asked only where a received row of it is `sending` or
     /// `unproven`, the rows a word on it reads.
@@ -552,6 +553,32 @@ impl StorageSqlx {
             return Ok(false);
         }
 
+        // A competitor's root the ask confirmed is on record ahead of the
+        // question: it is evidence of a held payment's end too.
+        super::super::word_scope::word_evidence_on(&mut tx, txid, &ask).await?;
+        // One a broadcaster may hold, itself or through one built on it, is
+        // not ended on a word (`held.rs`): the word goes on its history.
+        if let Some(held) = self.held_txid_on(&mut tx, txid).await? {
+            super::super::abort_recovery::note_request_on(
+                &mut tx,
+                txid,
+                serde_json::json!({
+                    "when": now.to_rfc3339(),
+                    "what": super::super::abort_recovery::REFUSAL_HINT,
+                    "doubleSpend": double_spend,
+                }),
+            )
+            .await?;
+            super::commit(tx).await?;
+            tracing::warn!(
+                txid = %txid,
+                why = %held.why(),
+                marker = "held_payment_not_ended",
+                "a broadcaster refused a payment that one may hold: a hint, nothing ended"
+            );
+            return Ok(false);
+        }
+
         // Terminal-fatal broadcaster verdict: stop re-broadcasting. Deeper
         // reconciliation (input restoration with UTXO verification, change
         // invalidation) remains with the existing review/cleanup machinery,
@@ -568,11 +595,14 @@ impl StorageSqlx {
         let ended = retired_rows_on(&mut tx, txid, Some(&ask), now).await?;
         // Their outputs never fund anything again: change chained on a
         // rejected transaction is how a wallet poisons itself (2026-09-02).
-        // The inputs and the descendants are released / retired by the
-        // reconcile sweep, which has the services for the per-input chain
+        // What is built on them ends too, but what a broadcaster may hold:
+        // this is a word, and a proof settles those. The inputs are released by
+        // the reconcile sweep, which has the services for the per-input chain
         // verification.
-        fail_rows_on(&mut tx, &ended, "", now).await?;
+        let with = With::WhatNobodyHolds;
+        let with_them = self.fail_rows_on(&mut tx, &ended, "", with, now).await?;
         super::commit(tx).await?;
+        self.settle_ended(None, &with_them).await;
 
         let updated = req_result.rows_affected() > 0 || !ended.is_empty();
         if updated {

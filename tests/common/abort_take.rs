@@ -772,6 +772,12 @@ pub async fn cell_full(act: Act, cause: Cause, other_live: bool, review: bool) -
                 .await
                 .unwrap();
         if review {
+            // The depth asked of a proof, as the monitor gives it.
+            store
+                .set_max_acceptable_proof_height(u32::MAX)
+                .await
+                .unwrap();
+            store.index_inputs_again().await.unwrap();
             MonitorStorage::review_status(&store).await.unwrap();
             got.other_after_review =
                 sqlx::query_scalar("SELECT status FROM transactions WHERE transaction_id = ?")
