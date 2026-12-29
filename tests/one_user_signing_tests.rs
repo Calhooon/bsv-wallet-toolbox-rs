@@ -48,7 +48,9 @@
 //! - a received payment whose proof is taken back is counted or held on what
 //!   else is known of it;
 //! - the purge leaves the request of a failed payment that the unfail pass asks
-//!   about (#1097).
+//!   about (#1097);
+//! - a proof taken back leaves the bytes of its transaction in `spenders`,
+//!   where the store holds no other copy of them (#1000).
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -1387,6 +1389,7 @@ const NAMED: &[(&str, &str)] = &[
     ),
     (": received", NODE_WORD),
     (": its proof's block gone", PROOF_GONE),
+    (": its proof's block gone", LAST_COPY),
     (": its proof refuted at the review", PROOF_GONE),
     (" proof found", NODE_WORD),
     ("Sign, knownTxids", WHOLE),
@@ -1400,6 +1403,8 @@ const KEPT_TO_ASK: &str =
 const NODE_WORD: &str = "a received payment is taken on the word of a node";
 const PROOF_GONE: &str =
     "a received payment whose proof is taken back reads what else is known of it";
+const LAST_COPY: &str =
+    "the bytes of a transaction whose proof is taken back are kept where no other copy is";
 const WHOLE: &str = "a deferred action is posted whole, whatever its caller knows";
 const OWN_OPTION: &str = "signAction reads its own returnTXIDOnly";
 
