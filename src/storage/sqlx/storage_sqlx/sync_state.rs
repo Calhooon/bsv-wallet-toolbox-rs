@@ -1,7 +1,8 @@
 use super::{
-    async_trait, AuthId, ProcessSyncChunkResult, RequestSyncChunkArgs, Result, Row, StorageSqlx,
+    async_trait, AuthId, ProcessSyncChunkResult, RequestSyncChunkArgs, Result, StorageSqlx,
     SyncChunk, TableSyncState, Utc, WalletStorageSync,
 };
+use crate::storage::sqlx::stored_rows::get;
 
 /// The user's sync state for the store `storage_identity_key`, if any.
 async fn find_sync_state(
@@ -22,22 +23,25 @@ async fn find_sync_state(
     .bind(storage_identity_key)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(|row| TableSyncState {
-        sync_state_id: row.get("sync_state_id"),
-        user_id: row.get("user_id"),
-        storage_identity_key: row.get("storage_identity_key"),
-        storage_name: row.get("storage_name"),
-        status: row.get("status"),
-        init: row.get("init"),
-        ref_num: row.get("ref_num"),
-        sync_map: row.get("sync_map"),
-        when_last_sync_started: row.get("when_last_sync_started"),
-        satoshis: row.get("satoshis"),
-        error_local: row.get("error_local"),
-        error_other: row.get("error_other"),
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
-    }))
+    let state = |row: sqlx::sqlite::SqliteRow| {
+        Ok(TableSyncState {
+            sync_state_id: get(&row, "sync_state_id")?,
+            user_id: get(&row, "user_id")?,
+            storage_identity_key: get(&row, "storage_identity_key")?,
+            storage_name: get(&row, "storage_name")?,
+            status: get(&row, "status")?,
+            init: get(&row, "init")?,
+            ref_num: get(&row, "ref_num")?,
+            sync_map: get(&row, "sync_map")?,
+            when_last_sync_started: get(&row, "when_last_sync_started")?,
+            satoshis: get(&row, "satoshis")?,
+            error_local: get(&row, "error_local")?,
+            error_other: get(&row, "error_other")?,
+            created_at: get(&row, "created_at")?,
+            updated_at: get(&row, "updated_at")?,
+        })
+    };
+    row.map(state).transpose()
 }
 
 /// Find or create a sync state on `conn`, the writer's connection; `true`

@@ -47,8 +47,8 @@ impl ChainTracker for PanickingTracker {
     }
 }
 
-/// Services no frame may call.
-struct PanickingServices;
+/// Services that panic at every call: no frame may make one.
+pub(crate) struct PanickingServices;
 
 #[async_trait::async_trait]
 impl WalletServices for PanickingServices {

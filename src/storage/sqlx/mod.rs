@@ -35,6 +35,9 @@ mod abort_action;
 mod abort_recovery;
 #[cfg(test)]
 mod alive_check_tests;
+mod amounts;
+#[cfg(test)]
+mod amounts_tests;
 mod beaten;
 mod broadcast_seen;
 #[cfg(test)]
@@ -67,12 +70,13 @@ mod internalize_answer;
 #[cfg(test)]
 mod stream_frame_writer_tests;
 #[cfg(test)]
-mod stream_take_tests;
+pub(crate) mod stream_take_tests;
 use crate::storage::beef_verification;
 use crate::wallet::label;
 #[cfg(test)]
 mod beef_site_bytes_tests;
 pub(crate) mod kept_script;
+mod left_out;
 mod locked_inputs;
 #[cfg(test)]
 mod memory_decline;
@@ -121,6 +125,13 @@ mod sequence_number_tests;
 mod sibling_bump_tests;
 mod spends;
 mod storage_sqlx;
+#[cfg(test)]
+mod stored_counter_tests;
+#[cfg(test)]
+mod stored_index_tests;
+#[cfg(test)]
+mod stored_pass_tests;
+mod stored_rows;
 mod stored_spenders;
 mod sync;
 mod sync_map;

@@ -5,13 +5,14 @@ use super::outputs::validate_and_extend_outputs;
 use super::tracker::RecordingTracker;
 use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
+use crate::storage::sqlx::amounts::{self, IS_COIN};
 use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, ANY_RECORD};
 use crate::storage::sqlx::held_receipts::reachable_condition;
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
+use crate::storage::sqlx::stored_rows::{self, fits, get};
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
-use sqlx::Row;
 use std::collections::HashSet;
 
 // #295: the reference's managed-change filters, its WHERE at ts-stack edf6e03
@@ -72,7 +73,7 @@ pub(in crate::storage::sqlx) struct AllocatedChangeInput {
     pub(super) output_id: i64,
     pub(super) satoshis: u64,
     pub(super) txid: String,
-    pub(super) vout: i32,
+    pub(super) vout: u32,
     pub(super) locking_script: Vec<u8>,
     pub(super) derivation_prefix: Option<String>,
     pub(super) derivation_suffix: Option<String>,
@@ -114,6 +115,7 @@ pub(super) async fn count_change_inputs_under_rule(
           AND o.spendable = 1
           AND t.status IN ('completed', 'unproven')
           {MANAGED_CHANGE_CLAUSE}
+          AND {IS_COIN}
           {received}
           {not_withheld}
         "#
@@ -125,14 +127,14 @@ pub(super) async fn count_change_inputs_under_rule(
             .bind(allow_received)
             .fetch_one(&mut *conn)
             .await?;
-        if not_withheld.is_empty() && row.get::<bool, _>("may_withhold") {
+        if not_withheld.is_empty() && get::<bool>(&row, "may_withhold")? {
             not_withheld = leaving_out(&withheld_change_on(conn, user_id).await?);
             if !not_withheld.is_empty() {
                 continue;
             }
         }
-        let count: i64 = row.get("count");
-        return Ok(count as usize);
+        let count: i64 = get(&row, "count")?;
+        return fits("the count of coins", "count", count);
     }
 }
 
@@ -379,6 +381,7 @@ pub(super) async fn allocate_change_input_by(
     pick: &mut ChangePick<'_>,
     scripts: &mut KeptScripts,
 ) -> Result<Option<AllocatedChangeInput>> {
+    let target = amounts::signed("the amount to pick coins for", target_satoshis)?;
     let received = received_coin_clause();
     // A dry run reserves each coin it picks; a coin another call reserved
     // between the query and the reservation is passed over and the query
@@ -426,7 +429,9 @@ pub(super) async fn allocate_change_input_by(
             ),
         };
 
-        // Try to find an output with at least target_satoshis
+        // Try to find an output with at least target_satoshis. The target and
+        // each row's amount are both 0 to `i64::MAX` (`amounts::signed` above,
+        // IS_COIN), so their difference and its `ABS` are held.
         let sql = format!(
             r#"
             SELECT o.output_id, o.satoshis, o.txid, o.vout, o.locking_script,
@@ -441,6 +446,7 @@ pub(super) async fn allocate_change_input_by(
               AND o.spent_by IS NULL
               AND t.status IN ('completed', 'unproven')
               {MANAGED_CHANGE_CLAUSE}
+              AND {IS_COIN}
               {received}
               {withheld_clause}
               {pick_clause}
@@ -461,11 +467,14 @@ pub(super) async fn allocate_change_input_by(
             query = query.bind(*id);
         }
         let row = query
-            .bind(target_satoshis as i64)
-            .bind(target_satoshis as i64)
+            .bind(target)
+            .bind(target)
             .fetch_optional(&mut *conn)
             .await?;
-        let may_withhold = row.as_ref().is_some_and(|row| row.get("may_withhold"));
+        let may_withhold = match &row {
+            Some(row) => get(row, "may_withhold")?,
+            None => false,
+        };
         if may_withhold && not_withheld.is_none() {
             let clause = leaving_out(&withheld_change_on(conn, user_id).await?);
             let some = !clause.is_empty();
@@ -476,7 +485,7 @@ pub(super) async fn allocate_change_input_by(
         }
         match (row, &mut *pick) {
             (Some(row), ChangePick::DryRun { reserved, .. }) => {
-                if reserved.try_take(row.get("output_id")) {
+                if reserved.try_take(get(&row, "output_id")?) {
                     break Some(row);
                 }
             }
@@ -485,14 +494,14 @@ pub(super) async fn allocate_change_input_by(
     };
 
     if let Some(row) = row {
-        let output_id: i64 = row.get("output_id");
-        let satoshis: i64 = row.get("satoshis");
-        let txid: String = row.get("txid");
-        let vout: i32 = row.get("vout");
-        let mut locking_script: Option<Vec<u8>> = row.get("locking_script");
-        let derivation_prefix: Option<String> = row.get("derivation_prefix");
-        let derivation_suffix: Option<String> = row.get("derivation_suffix");
-        let sender_identity_key: Option<String> = row.get("sender_identity_key");
+        let output_id: i64 = get(&row, "output_id")?;
+        let txid: String = get(&row, "txid")?;
+        let vout = stored_rows::vout(&row)?;
+        let satoshis = amounts::of_row(format_args!("output {txid}.{vout}"), &row)?;
+        let mut locking_script: Option<Vec<u8>> = get(&row, "locking_script")?;
+        let derivation_prefix: Option<String> = get(&row, "derivation_prefix")?;
+        let derivation_suffix: Option<String> = get(&row, "derivation_suffix")?;
+        let sender_identity_key: Option<String> = get(&row, "sender_identity_key")?;
 
         if let ChangePick::DryRun { .. } = pick {
             // Reserved above; a dry run marks nothing, and nothing is signed
@@ -513,7 +522,7 @@ pub(super) async fn allocate_change_input_by(
 
         Ok(Some(AllocatedChangeInput {
             output_id,
-            satoshis: satoshis as u64,
+            satoshis,
             txid,
             vout,
             locking_script: locking_script.unwrap_or_default(),

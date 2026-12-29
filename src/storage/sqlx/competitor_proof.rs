@@ -59,6 +59,7 @@
 //! no more, and a take heard after that counts.
 
 use super::storage_sqlx::{history_when_taken, record_last_take_on};
+use crate::storage::sqlx::stored_rows::fits;
 use sqlx::SqliteConnection;
 
 use super::StorageSqlx;
@@ -87,7 +88,8 @@ pub(crate) struct CompetitorCheck {
     read: Vec<String>,
     /// The competitor whose checked proof stands, if any.
     pub(crate) standing: Option<StandingCompetitor>,
-    /// A stored checked competitor whose root no tracker answered for.
+    /// A stored checked competitor whose root no tracker answered for, or a
+    /// stored one whose proof row holds no height to ask one of.
     pub(crate) undecided: Option<String>,
     /// The lookup ran on the write and asked no tracker
     /// ([`recorded_check_on`]): `undecided` is a stored proof with no
@@ -174,7 +176,8 @@ async fn stored_competitors(
     outpoints: &[(String, u32)],
 ) -> Result<Vec<(StoredCompetitor, (String, u32))>> {
     let mut found = Vec::new();
-    let sql = "SELECT DISTINCT s.txid, p.height, p.merkle_path, p.raw_tx, c.txid IS NOT NULL \
+    let sql = "SELECT DISTINCT s.txid, \
+           CASE WHEN typeof(p.height) = 'integer' THEN p.height ELSE -1 END, p.merkle_path, p.raw_tx, c.txid IS NOT NULL \
          FROM transactions t \
          JOIN outputs o ON o.transaction_id = t.transaction_id \
          JOIN transactions s ON s.transaction_id = o.spent_by \
@@ -214,7 +217,7 @@ async fn stored_competitors(
     .await?;
     for (competitor, height, path, raw, at) in by_the_index {
         if !found.iter().any(|((t, ..), _)| *t == competitor) {
-            let outpoint = outpoints[at as usize].clone();
+            let outpoint = outpoints[fits::<usize>("the coins asked for", "key", at)?].clone();
             found.push(((competitor, height, path, raw, true), outpoint));
         }
     }
@@ -251,6 +254,17 @@ fn spending_of(found: Vec<(StoredCompetitor, (String, u32))>) -> Vec<SpendingCom
             Some((competitor, u32::try_from(height).ok()?, path, recorded))
         })
         .collect()
+}
+
+/// Of `found`, one whose own bytes spend the outpoint it is found at and whose
+/// proof row holds no height: what it proves cannot be asked, so a take beside
+/// it waits.
+fn of_no_height(found: &[(StoredCompetitor, (String, u32))]) -> Option<String> {
+    let mut unread = found
+        .iter()
+        .filter(|((_, height, ..), _)| u32::try_from(*height).is_err());
+    let spending = unread.find(|((txid, _, _, raw, _), at)| spends(txid, raw, at));
+    spending.map(|((txid, ..), _)| txid.clone())
 }
 
 /// The 36 bytes an input spending `outpoint` carries: the source txid in
@@ -325,6 +339,7 @@ pub(crate) async fn recorded_check_on(
         txid: txid.to_string(),
         outpoints,
         read,
+        undecided: of_no_height(&found),
         unasked: true,
         ..Default::default()
     };
@@ -370,13 +385,14 @@ impl StorageSqlx {
         let found = stored_competitors(&mut conn, txid, &outpoints).await?;
         drop(conn);
         let read = found.iter().map(|((t, ..), _)| t.clone()).collect();
+        let undecided = of_no_height(&found);
         let found = spending_of(found);
         let mut check = CompetitorCheck {
             txid: txid.to_string(),
             outpoints,
             read,
             standing: None,
-            undecided: None,
+            undecided,
             unasked: false,
         };
         for (competitor, height, path, recorded) in found {

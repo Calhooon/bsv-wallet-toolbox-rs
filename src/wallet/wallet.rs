@@ -1623,8 +1623,7 @@ where
         args: &CreateActionArgs,
         originator: Option<&str>,
     ) -> Result<()> {
-        let outputs = args.outputs.as_deref().unwrap_or_default();
-        let total_satoshis: u64 = outputs.iter().map(|o| o.satoshis).sum();
+        let total_satoshis = super::create_args::outputs_total(args)?;
         if total_satoshis > 0 {
             self.check_spending_permission(originator, total_satoshis)
                 .await?;

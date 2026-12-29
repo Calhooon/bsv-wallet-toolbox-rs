@@ -1,5 +1,6 @@
 use super::WriteOne;
-use super::{Error, Result, Row, StorageSqlx, TableMonitorEvent};
+use super::{Error, Result, StorageSqlx, TableMonitorEvent};
+use crate::storage::sqlx::stored_rows::{get, readable};
 
 impl StorageSqlx {
     /// Log a monitor event.
@@ -66,17 +67,14 @@ impl StorageSqlx {
             .await?
         };
 
-        let events = rows
-            .iter()
-            .map(|row| TableMonitorEvent {
-                event_id: row.get("event_id"),
-                event_type: row.get("event"),
-                event_data: row.get::<Option<String>, _>("details").unwrap_or_default(),
-                created_at: row.get("created_at"),
+        readable(&rows, |row| {
+            Ok(TableMonitorEvent {
+                event_id: get(row, "event_id")?,
+                event_type: get(row, "event")?,
+                event_data: get::<Option<String>>(row, "details")?.unwrap_or_default(),
+                created_at: get(row, "created_at")?,
             })
-            .collect();
-
-        Ok(events)
+        })
     }
 
     /// Clear old monitor events.
@@ -84,9 +82,9 @@ impl StorageSqlx {
     /// # Arguments
     /// * `older_than` - Remove events older than this duration
     pub async fn cleanup_monitor_events(&self, older_than: std::time::Duration) -> Result<u64> {
-        let cutoff = chrono::Utc::now()
-            - chrono::Duration::from_std(older_than)
-                .map_err(|e| Error::StorageError(format!("Invalid duration: {}", e)))?;
+        let older_than = chrono::Duration::from_std(older_than)
+            .map_err(|e| Error::StorageError(format!("Invalid duration: {}", e)))?;
+        let cutoff = super::before(chrono::Utc::now(), older_than);
 
         let result = sqlx::query(
             r#"

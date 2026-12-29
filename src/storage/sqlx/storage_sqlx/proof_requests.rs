@@ -5,6 +5,7 @@ use super::{
     StorageSqlx, TxSynchronizedStatus, WalletStorageReader,
 };
 use super::{PROOF_ATTEMPTS_LIMIT_MAIN, PROOF_ATTEMPTS_LIMIT_TEST};
+use crate::storage::sqlx::stored_rows::{get, one_more_attempt, readable};
 
 /// The note the proof pass leaves on a request it asks no proof for.
 pub(crate) const NOTE_PATH_PROVES_NOTHING: &str = "pathProvesNothing";
@@ -220,19 +221,19 @@ impl StorageSqlx {
                             "mined" => {
                                 let depth = detail.depth.unwrap_or(0);
                                 if depth >= 1 {
-                                    confirmed += 1;
+                                    confirmed = confirmed.saturating_add(1);
                                     Some(detail.txid.clone())
                                 } else {
-                                    mempool += 1;
+                                    mempool = mempool.saturating_add(1);
                                     None
                                 }
                             }
                             "known" => {
-                                mempool += 1;
+                                mempool = mempool.saturating_add(1);
                                 None // In mempool, no proof yet
                             }
                             _ => {
-                                missing += 1;
+                                missing = missing.saturating_add(1);
                                 None // Unknown / not found
                             }
                         }
@@ -400,10 +401,12 @@ impl StorageSqlx {
             attempted.push(req.proven_tx_req_id);
         }
         if !attempted.is_empty() {
-            sqlx::query(
-                "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? \
-                 WHERE proven_tx_req_id IN (SELECT value FROM json_each(?))",
-            )
+            sqlx::query(concat!(
+                "UPDATE proven_tx_reqs SET ",
+                one_more_attempt!(),
+                ", updated_at = ? \
+                 WHERE proven_tx_req_id IN (SELECT value FROM json_each(?))"
+            ))
             .bind(chrono::Utc::now())
             .bind(serde_json::to_string(&attempted)?)
             .write_on(self)
@@ -587,11 +590,11 @@ impl StorageSqlx {
                                     }
                                     ProofIngestOutcome::Ingested(_) => unreachable!(),
                                 }
-                                let attempts = req.attempts + 1;
-                                sqlx::query(
-                                    "UPDATE proven_tx_reqs SET attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?"
-                                )
-                                .bind(attempts)
+                                sqlx::query(concat!(
+                                    "UPDATE proven_tx_reqs SET ",
+                                    one_more_attempt!(),
+                                    ", updated_at = ? WHERE proven_tx_req_id = ?"
+                                ))
                                 .bind(now)
                                 .bind(req.proven_tx_req_id)
                                 .write_on(self)
@@ -602,10 +605,11 @@ impl StorageSqlx {
                     } else if counts_as_attempt {
                         // No proof yet: an attempt. No count writes a word
                         // (#368; bsv-stack-lean #66).
-                        sqlx::query(
-                            "UPDATE proven_tx_reqs SET attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?"
-                        )
-                        .bind(req.attempts + 1)
+                        sqlx::query(concat!(
+                            "UPDATE proven_tx_reqs SET ",
+                            one_more_attempt!(),
+                            ", updated_at = ? WHERE proven_tx_req_id = ?"
+                        ))
                         .bind(chrono::Utc::now())
                         .bind(req.proven_tx_req_id)
                         .write_on(self)
@@ -616,9 +620,11 @@ impl StorageSqlx {
                     tracing::warn!("Failed to get merkle path for {}: {}", txid, e);
                     // Increment attempts on error
                     let now = chrono::Utc::now();
-                    sqlx::query(
-                        "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?"
-                    )
+                    sqlx::query(concat!(
+                        "UPDATE proven_tx_reqs SET ",
+                        one_more_attempt!(),
+                        ", updated_at = ? WHERE proven_tx_req_id = ?"
+                    ))
                     .bind(now)
                     .bind(req.proven_tx_req_id)
                     .write_on(self)
@@ -634,14 +640,24 @@ impl StorageSqlx {
         // Repair existing proven_txs that have JSON merkle_paths instead of BUMP binary.
         // This fixes records created before the TSC→BUMP conversion was added in services.rs.
         // Detection: JSON starts with 0x7B ('{'), BUMP binary starts with a varint block height.
-        let repair_txs: Vec<(i64, Vec<u8>, i64, String)> = sqlx::query_as(
+        let repair_txs = sqlx::query(
             "SELECT proven_tx_id, merkle_path, height, txid FROM proven_txs WHERE merkle_path IS NOT NULL AND substr(hex(merkle_path), 1, 2) = '7B' LIMIT 200"
         )
             .fetch_all(self.pool())
             .await?;
 
         let mut repaired_count = 0u32;
-        for (proven_tx_id, merkle_path_bytes, height, txid) in &repair_txs {
+        let repair_txs = readable(&repair_txs, |row| {
+            let height = u32::try_from(get::<i64>(row, "height")?).ok();
+            let path: Vec<u8> = get(row, "merkle_path")?;
+            Ok((
+                get::<i64>(row, "proven_tx_id")?,
+                path,
+                get::<String>(row, "txid")?,
+                height,
+            ))
+        })?;
+        for (proven_tx_id, merkle_path_bytes, txid, height) in &repair_txs {
             // Check if merkle_path is JSON (starts with '{') — needs conversion
             if merkle_path_bytes.first() != Some(&0x7B) {
                 continue; // Already BUMP binary, skip
@@ -652,9 +668,9 @@ impl StorageSqlx {
                 Err(_) => continue,
             };
 
-            // Use stored height if available, otherwise resolve from target
-            let block_height = if *height > 0 {
-                *height as u32
+            // The stored height where it is a block's, otherwise the target's.
+            let block_height = if let Some(height) = height.filter(|height| *height > 0) {
+                height
             } else {
                 // Fall back to resolving header from target
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(merkle_path_str) {
@@ -665,7 +681,7 @@ impl StorageSqlx {
                                 sqlx::query(
                                     "UPDATE proven_txs SET height = ?, block_hash = ?, merkle_root = ?, updated_at = ? WHERE proven_tx_id = ?"
                                 )
-                                    .bind(header.height as i64)
+                                    .bind(i64::from(header.height))
                                     .bind(&header.hash)
                                     .bind(&header.merkle_root)
                                     .bind(now)
@@ -696,7 +712,7 @@ impl StorageSqlx {
                         .bind(proven_tx_id)
                         .write_on(self)
                         .await?;
-                    repaired_count += 1;
+                    repaired_count = repaired_count.saturating_add(1);
                 }
                 None => {
                     tracing::warn!(

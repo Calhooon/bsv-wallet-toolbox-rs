@@ -1,10 +1,10 @@
 use crate::error::{Error, Result};
+use crate::storage::sqlx::stored_rows::get;
 use crate::txid_text::BeefText;
 use bsv_rs::primitives::encoding::Reader;
 use bsv_rs::transaction::{Beef, Transaction};
 use bsv_rs::Txid;
 use sqlx::sqlite::SqliteConnection;
-use sqlx::Row;
 
 // =============================================================================
 // BEEF Construction
@@ -87,8 +87,8 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     .await?;
 
     if let Some(row) = proven_row {
-        let raw_tx: Vec<u8> = row.get("raw_tx");
-        let merkle_path: Vec<u8> = row.get("merkle_path");
+        let raw_tx: Vec<u8> = get(&row, "raw_tx")?;
+        let merkle_path: Vec<u8> = get(&row, "merkle_path")?;
 
         // A held row of a 64-byte transaction is no proof (BRC-237,
         // `crate::proof_leaf`): it does not outrank the word `failed`.
@@ -120,14 +120,14 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     .await?;
 
     if let Some(row) = tx_row {
-        let status: String = row.get("status");
+        let status: String = get(&row, "status")?;
         if status == "failed" {
             return Err(Error::FailedAncestor {
                 txid: txid.to_string(),
             });
         }
-        let raw_tx: Option<Vec<u8>> = row.get("raw_tx");
-        let input_beef: Option<Vec<u8>> = row.get("input_beef");
+        let raw_tx: Option<Vec<u8>> = get(&row, "raw_tx")?;
+        let input_beef: Option<Vec<u8>> = get(&row, "input_beef")?;
 
         // If we have input_beef, try to extract the transaction and any proof from it
         if let Some(beef_bytes) = input_beef {
@@ -182,8 +182,8 @@ pub(in crate::storage::sqlx) async fn get_tx_with_proof(
     .await?;
 
     if let Some(row) = req_row {
-        let raw_tx: Option<Vec<u8>> = row.get("raw_tx");
-        let input_beef: Option<Vec<u8>> = row.get("input_beef");
+        let raw_tx: Option<Vec<u8>> = get(&row, "raw_tx")?;
+        let input_beef: Option<Vec<u8>> = get(&row, "input_beef")?;
 
         // Try input_beef first
         if let Some(beef_bytes) = input_beef {
@@ -266,7 +266,7 @@ pub(in crate::storage::sqlx) async fn get_stored_beef(
     .await?;
 
     if let Some(row) = tx_row {
-        let input_beef: Option<Vec<u8>> = row.get("input_beef");
+        let input_beef: Option<Vec<u8>> = get(&row, "input_beef")?;
         if let Some(beef_bytes) = input_beef {
             if let Ok(beef) = Beef::from_binary(&beef_bytes) {
                 return Ok(Some(beef));
@@ -287,7 +287,7 @@ pub(in crate::storage::sqlx) async fn get_stored_beef(
     .await?;
 
     if let Some(row) = req_row {
-        let input_beef: Option<Vec<u8>> = row.get("input_beef");
+        let input_beef: Option<Vec<u8>> = get(&row, "input_beef")?;
         if let Some(beef_bytes) = input_beef {
             if let Ok(beef) = Beef::from_binary(&beef_bytes) {
                 return Ok(Some(beef));

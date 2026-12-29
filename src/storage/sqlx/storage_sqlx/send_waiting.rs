@@ -6,6 +6,7 @@ use super::{
 use bsv_rs::transaction::Transaction;
 
 use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
+use crate::storage::sqlx::stored_rows::one_more;
 
 use super::super::abort_action::history_has_acceptance;
 use super::super::abort_recovery::records_a_post;
@@ -97,8 +98,8 @@ pub(in crate::storage::sqlx) fn keep_newest_notes(notes: &mut Vec<serde_json::Va
     let mut at = 0;
     notes.retain(|_| {
         let stays = excess == 0 || read.contains(&Some(at));
-        excess -= usize::from(!stays);
-        at += 1;
+        excess = excess.saturating_sub(usize::from(!stays));
+        at = at.saturating_add(1);
         stays
     });
 }
@@ -272,7 +273,7 @@ impl StorageSqlx {
         if !matches!(status.as_str(), "unsent" | "sending" | "unprocessed") {
             return Ok(());
         }
-        let attempts = attempts.saturating_add(1);
+        let attempts = one_more(attempts);
         let now = chrono::Utc::now();
         // No broadcaster answered: no word about the payment, and the
         // send-waiting pass tries it at its next run.
@@ -413,8 +414,10 @@ impl StorageSqlx {
         }
 
         // Filter by min_transaction_age
-        let cutoff = chrono::Utc::now()
-            - chrono::Duration::from_std(min_transaction_age).unwrap_or_default();
+        let cutoff = super::before(
+            chrono::Utc::now(),
+            chrono::Duration::from_std(min_transaction_age).unwrap_or_default(),
+        );
         let reqs: Vec<_> = reqs.into_iter().filter(|r| r.created_at < cutoff).collect();
 
         // Only the payments due by their schedule, and none while the

@@ -85,6 +85,7 @@ pub(super) use transactions::RAW_TX_REQ_STATUSES;
 
 use std::collections::{HashMap, HashSet};
 
+use crate::storage::sqlx::stored_rows::counted;
 use async_trait::async_trait;
 use chrono::Utc;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -863,12 +864,12 @@ impl StorageSqlx {
             .await?;
 
         Ok(AdminStatsResult {
-            users: users.0 as u32,
-            transactions: transactions.0 as u32,
-            outputs: outputs.0 as u32,
-            certificates: certificates.0 as u32,
-            proven_txs: proven_txs.0 as u32,
-            proven_tx_reqs: proven_tx_reqs.0 as u32,
+            users: counted(users.0),
+            transactions: counted(transactions.0),
+            outputs: counted(outputs.0),
+            certificates: counted(certificates.0),
+            proven_txs: counted(proven_txs.0),
+            proven_tx_reqs: counted(proven_tx_reqs.0),
         })
     }
 }
@@ -887,7 +888,7 @@ pub(crate) fn same_proof_anchor(
     new_height: u32,
     new_root: &str,
 ) -> bool {
-    if stored_height != new_height as i64 {
+    if stored_height != i64::from(new_height) {
         return false;
     }
     if !stored_hash.is_empty() && !new_hash.is_empty() {
@@ -906,3 +907,12 @@ pub(crate) fn same_proof_anchor(
 /// evidence and writes no word.
 pub(crate) const PROOF_ATTEMPTS_LIMIT_MAIN: i64 = 144;
 pub(crate) const PROOF_ATTEMPTS_LIMIT_TEST: i64 = 100;
+
+/// The time `age` before `now`; the earliest there is where that is no time.
+fn before(
+    now: chrono::DateTime<chrono::Utc>,
+    age: chrono::Duration,
+) -> chrono::DateTime<chrono::Utc> {
+    now.checked_sub_signed(age)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC)
+}

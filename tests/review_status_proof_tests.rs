@@ -20,6 +20,8 @@ use bsv_wallet_toolbox_rs::storage::*;
 use bsv_wallet_toolbox_rs::StorageSqlx;
 
 mod proof_fixture;
+#[path = "common/warnings.rs"]
+mod warnings;
 use proof_fixture::{count, exec, mined, mined_at, ALICE, HEIGHT, SRC};
 
 /// A store's own headers: the roots it carries by height, whether it
@@ -577,4 +579,48 @@ async fn a_proof_row_whose_path_does_not_parse_writes_no_status_link_or_history(
     assert!(after.contains("req invalid"), "{after}");
     assert_eq!(headers.reads(), 1);
     assert!(done.contains("req completed link true"), "{done}");
+}
+
+/// Two proofs beside requests that read `invalid`, a column of the first one's
+/// row none of its own: the other request is completed, the first is named in
+/// one warning, and its rows stay as they are.
+#[tokio::test]
+async fn a_proof_row_that_cannot_be_read_holds_up_no_other() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    for (table, change) in [
+        ("proven_txs", "height = -1"),
+        ("proven_txs", "height = 4294967296"),
+        ("proven_txs", "height = 0.5"),
+        ("proven_txs", "merkle_path = 7"),
+        ("transactions", "status = X'01'"),
+    ] {
+        let headers = Arc::new(Headers::default());
+        for n in [2, 3] {
+            headers.serve(HEIGHT, &mined(n).3);
+            headers.serve(HEIGHT + 1, &mined_at(n, HEIGHT + 1).3);
+        }
+        let s = one_store(Some(headers.clone())).await;
+        let left = synced_proof_beside_invalid_at(&s, 2, HEIGHT).await;
+        let other = synced_proof_beside_invalid_at(&s, 3, HEIGHT + 1).await;
+        exec(
+            &s,
+            &format!("UPDATE {table} SET {change} WHERE txid = '{left}'"),
+        )
+        .await;
+        heard.with("");
+        MonitorStorage::review_status(&*s).await.unwrap();
+        let named = heard.with("the row of ");
+        assert_eq!(named.len(), 1, "{change}: {named:?}");
+        let row = named[0].contains("Tx 1 cannot be read");
+        assert!(
+            row || named[0].contains("transaction 1 cannot be read"),
+            "{change}: {named:?}"
+        );
+        let done = rows(&s, &other).await;
+        assert!(done.contains("req completed link true"), "{change}: {done}");
+        let word = format!(
+            "SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = '{left}' AND status = 'invalid'"
+        );
+        assert_eq!(count(&s, &word).await, 1, "{change}");
+    }
 }

@@ -21,6 +21,22 @@
 //! - `StorageSqlx` - SQLite/MySQL storage using sqlx
 //! - `StorageClient` - Remote storage via JSON-RPC to storage.babbage.systems
 //! - `WalletStorageManager` - Orchestrates multiple providers with active/backup
+//!
+//! # Numbers
+//!
+//! What a row, a chunk or a payment holds may be any number: no cast that can
+//! change one and no arithmetic that can overflow, outside the tests. A number
+//! is read by `sqlx/stored_rows.rs` and `sqlx/amounts.rs`, and a site that
+//! cannot go wrong says why.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::arithmetic_side_effects
+    )
+)]
 
 pub(crate) mod draft_sources;
 pub mod entities;

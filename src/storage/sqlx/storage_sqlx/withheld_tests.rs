@@ -203,3 +203,38 @@ async fn a_read_during_a_write_is_not_taken_for_one_after_it() {
         assert_eq!(s.withheld_change_of(user).await.unwrap().ids, [output]);
     }
 }
+
+/// A row that holds no amount is named by the listing that would show it, and
+/// not by one its coin is withheld from.
+#[tokio::test]
+async fn a_withheld_row_that_holds_no_amount_is_not_named() {
+    use crate::storage::sqlx::stored_index_tests::warnings::Warnings;
+    let (heard, _guard) = Warnings::heard();
+    let s = crate::storage::sqlx::reorg_tests::storage().await;
+    let (user, output) = withholding(&s).await;
+    let auth = crate::storage::AuthId::with_user_id("02aa", user);
+    let args: bsv_rs::wallet::ListOutputsArgs =
+        serde_json::from_value(serde_json::json!({"basket": "default"})).unwrap();
+    let basket = s.find_or_create_default_basket(user).await.unwrap();
+    for (root, named) in [("failed", 0), ("completed", 1)] {
+        for change in [
+            format!(
+                "UPDATE outputs SET satoshis = -1, basket_id = {}",
+                basket.basket_id
+            ),
+            format!("UPDATE transactions SET status = '{root}' WHERE reference = 'r0'"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(change))
+                .execute(s.writer())
+                .await
+                .unwrap();
+        }
+        heard.with("");
+        let listed = crate::storage::WalletStorageReader::list_outputs(&s, &auth, args.clone());
+        assert_eq!(listed.await.unwrap().total_outputs, 0);
+        let said = heard.with("holds no amount");
+        assert_eq!(said.len(), named, "{root}: {said:?}");
+        let words = format!("outputs.outputId {output} holds -1");
+        assert!(said.iter().all(|s| s.contains(&words)), "{said:?}");
+    }
+}

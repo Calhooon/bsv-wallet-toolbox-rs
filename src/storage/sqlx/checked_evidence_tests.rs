@@ -261,6 +261,36 @@ async fn a_take_asks_the_tracker_of_a_proof_row_with_no_record() {
     }
 }
 
+/// A stored competitor's proof whose row holds no height, checked or not: no
+/// tracker can be asked of it, so a take of P waits, and is refused once the
+/// row is put right.
+#[tokio::test]
+async fn a_take_beside_a_competitors_proof_of_no_height_waits() {
+    for recorded in [false, true] {
+        for held in ["0.5", "'x'", "-1"] {
+            let c = seed("sending").await;
+            assert!(write_word(&c, Writer::Retire).await);
+            let r = match recorded {
+                true => r_checked(&c).await,
+                false => z_r_proven_unrecorded(&c, HEIGHT).await,
+            };
+            let hold = |height: String| {
+                let sql = format!("UPDATE proven_txs SET height = {height} WHERE txid = '{r}'");
+                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(c.s.writer())
+            };
+            hold(held.to_string()).await.unwrap();
+            assert_eq!(take(&c).await, TakeApplied::Withheld, "{held}");
+            assert_eq!(read(&c).await.y_row, "sending", "{held}");
+            hold(HEIGHT.to_string()).await.unwrap();
+            let applied = take(&c).await;
+            assert!(
+                matches!(applied, TakeApplied::Refused { .. }),
+                "{held}: {applied:?}"
+            );
+        }
+    }
+}
+
 /// A stored competitor proof this store checked, while no tracker answers:
 /// a take neither counts nor is refused on it; it waits (a note) and heals
 /// when the tracker answers: refused while the root stands, applied once

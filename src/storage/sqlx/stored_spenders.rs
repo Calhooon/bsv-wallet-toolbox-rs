@@ -63,16 +63,18 @@
 //!
 //! A caller that would free a coin frees none while a counted row is held.
 
+use super::amounts::IS_INDEX;
 use super::storage_sqlx::WriteOne;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 use super::contested_change::{record_on, shown_mined_on, unsigned_holders_on};
 use super::spends::{who_spends, Line, Outpoint};
 use super::storage_sqlx::StorageSqlx;
 use super::word_scope::{word_evidence_on, WordEvidence};
 use crate::error::{Error, Result};
+use crate::storage::sqlx::stored_rows::{fits, get};
 
 /// A transaction this store holds that spends the outpoint, read from its
 /// bytes.
@@ -113,8 +115,8 @@ async fn stands_or_is_shown(
     conn: &mut SqliteConnection,
     row: &sqlx::sqlite::SqliteRow,
 ) -> Result<bool> {
-    Ok(row.get::<String, _>("status") != "failed"
-        || !shown_mined_on(conn, &[row.get("transaction_id")])
+    Ok(get::<String>(row, "status")? != "failed"
+        || !shown_mined_on(conn, &[get(row, "transaction_id")?])
             .await?
             .is_empty())
 }
@@ -156,22 +158,23 @@ pub(crate) async fn stored_spenders_of_output(
         if !stands_or_is_shown(conn, row).await? {
             continue;
         }
-        let readings: Vec<Option<bool>> = ["t_raw", "p_raw"]
+        let copies: [Option<Vec<u8>>; 2] = [get(row, "t_raw")?, get(row, "p_raw")?];
+        let readings: Vec<Option<bool>> = copies
             .iter()
-            .filter_map(|c| row.get::<Option<Vec<u8>>, _>(*c))
+            .flatten()
             .filter(|raw| raw.windows(36).any(|w| w == needle.as_slice()))
-            .map(|raw| bytes_spend(&raw, &outpoint))
+            .map(|raw| bytes_spend(raw, &outpoint))
             .collect();
         if readings.contains(&Some(true)) {
             answer.spenders.push(StoredSpender {
-                transaction_id: row.get("transaction_id"),
-                txid: row.get("txid"),
-                status: row.get("status"),
+                transaction_id: get(row, "transaction_id")?,
+                txid: get(row, "txid")?,
+                status: get(row, "status")?,
             });
         } else if readings.contains(&None) {
             // Carries the outpoint's bytes and does not parse: it cannot be
             // ruled out.
-            answer.unreadable += 1;
+            answer.unreadable = answer.unreadable.saturating_add(1);
         }
     }
 
@@ -188,14 +191,14 @@ pub(crate) async fn stored_spenders_of_output(
     .fetch_all(&mut *conn)
     .await?;
     for row in &recorded {
-        let id: i64 = row.get("transaction_id");
+        let id: i64 = get(row, "transaction_id")?;
         if !answer.spenders.iter().any(|s| s.transaction_id == id)
             && stands_or_is_shown(conn, row).await?
         {
             answer.spenders.push(StoredSpender {
                 transaction_id: id,
-                txid: row.get("txid"),
-                status: row.get("status"),
+                txid: get(row, "txid")?,
+                status: get(row, "status")?,
             });
         }
     }
@@ -226,7 +229,7 @@ pub(crate) async fn stored_spenders_of_output(
     // one it looked up and recorded itself on if it took it), or the
     // output's transaction is an outgoing action written after it and not
     // stamped older (its txid did not exist when the action was made).
-    let bare: i64 = sqlx::query(
+    let bare = sqlx::query(
         "SELECT COUNT(*) AS n FROM transactions t \
          LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id \
          WHERE t.status NOT IN ('failed', 'completed') \
@@ -253,10 +256,14 @@ pub(crate) async fn stored_spenders_of_output(
     .bind(&internal)
     .bind(&display)
     .fetch_one(&mut *conn)
-    .await?
-    .get("n");
-    answer.unreadable += bare as u64;
-    answer.unreadable += super::unread_bytes::beside_on(conn, output_id).await?;
+    .await?;
+    let bare = get(&bare, "n")?;
+    answer.unreadable = answer
+        .unreadable
+        .saturating_add(fits("the unread rows", "count", bare)?);
+    answer.unreadable = answer
+        .unreadable
+        .saturating_add(super::unread_bytes::beside_on(conn, output_id).await?);
     Ok(answer)
 }
 
@@ -300,13 +307,13 @@ async fn close_spent_on(
     if outputs.is_empty() {
         return Ok(closed);
     }
-    let open: Vec<(i64, i64, String, u32)> = sqlx::query_as(
+    let open: Vec<(i64, i64, String, u32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.output_id, o.user_id, \
                 lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
          FROM json_each(?) asked CROSS JOIN outputs o ON o.output_id = asked.value \
          CROSS JOIN transactions t ON t.transaction_id = o.transaction_id \
-         WHERE o.spendable = 1 AND source IS NOT NULL",
-    )
+         WHERE o.spendable = 1 AND source IS NOT NULL AND {IS_INDEX}",
+    )))
     .bind(serde_json::to_string(outputs)?)
     .fetch_all(&mut *conn)
     .await?;
