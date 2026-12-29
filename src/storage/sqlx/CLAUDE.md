@@ -346,6 +346,9 @@ it, #1101):
 (*) Where the payment arrived over a parent with no proof (`arrivals.rs`), or
 its arrival is not known, an action that names no rule waits for its checked
 proof at every setting (`Error::PaymentHeld`); one that names it does not.
+A confiscation transaction's coin waits for its checked proof in every cell,
+the rule named or not (`spendable_condition`); the reads have no reason of its
+own for it and answer `OverUnproven`.
 
 At the default the action given such a coin has the label written on it by the
 store (`record_received_rule`), whether it named it or not; the pick takes
