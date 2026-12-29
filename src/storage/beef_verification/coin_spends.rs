@@ -32,23 +32,26 @@ impl CoinSpend {
 /// What the transactions of a bundle spend.
 #[derive(Default)]
 pub(crate) struct CoinSpends {
+    /// The txids each BUMP of the bundle holds as leaves, in its order.
+    paths: Vec<HashSet<Hash32>>,
     proven: Vec<(Coin, Hash32)>,
     unproven: Vec<CoinSpend>,
 }
 
 impl CoinSpends {
     pub(super) fn read(&mut self, element: &Element) {
-        let Element::Tx {
-            txid,
-            bump_index,
-            body,
-            ..
-        } = element
-        else {
-            return;
+        let (txid, bump_index, body) = match element {
+            Element::Bump(bump) => return self.paths.push(bump.proven().copied().collect()),
+            Element::Tx {
+                txid,
+                bump_index,
+                body,
+                ..
+            } => (txid, bump_index, body),
+            Element::TxidOnly { .. } => return,
         };
         let coins = body.inputs.iter().map(|input| (input.prev, input.vout));
-        if bump_index.is_some() {
+        if bump_index.is_some_and(|index| self.holds(index, txid)) {
             return self.proven.extend(coins.map(|coin| (coin, *txid)));
         }
         let inputs = body.inputs.iter().zip(coins).enumerate();
@@ -59,6 +62,13 @@ impl CoinSpends {
                 at: input.at,
                 coin,
             }));
+    }
+
+    /// Whether the BUMP at `index` holds `txid`, which is what proves it: an
+    /// entry that names a path of other transactions is an unproven one.
+    fn holds(&self, index: u64, txid: &Hash32) -> bool {
+        let path = usize::try_from(index).ok().and_then(|i| self.paths.get(i));
+        path.is_some_and(|path| path.contains(txid))
     }
 
     /// Refuses the first unproven transaction that spends a coin another one
@@ -84,8 +94,12 @@ mod of_a_store {
     /// The check over `bundles` as one.
     pub(crate) fn one_coin_once(bundles: &[&[u8]]) -> Result<()> {
         let mut spends = CoinSpends::default();
-        for element in bundles.iter().flat_map(|bytes| BeefStream::new(*bytes)) {
-            spends.read(&element.map_err(super::super::stream_error)?);
+        for bytes in bundles {
+            // An entry names a BUMP by its place in its own bundle.
+            spends.paths.clear();
+            for element in BeefStream::new(*bytes) {
+                spends.read(&element.map_err(super::super::stream_error)?);
+            }
         }
         spends.refuse_a_second_spender()
     }

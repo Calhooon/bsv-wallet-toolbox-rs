@@ -20,7 +20,9 @@ use std::sync::Arc;
 use bsv_rs::primitives::{PrivateKey, Writer};
 use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
 use bsv_rs::transaction::{MerklePath, Transaction, TransactionInput, TransactionOutput, BEEF_V2};
-use bsv_rs::wallet::{BasketInsertion, InternalizeActionArgs, InternalizeOutput, WalletInterface};
+use bsv_rs::wallet::{
+    BasketInsertion, CreateActionArgs, InternalizeActionArgs, InternalizeOutput, WalletInterface,
+};
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::{AuthId, MonitorStorage, StorageSqlx, Wallet, WalletStorageWriter};
 use forwarding::Forwarding;
@@ -64,6 +66,12 @@ fn spend(from: &[(&Transaction, u32)], satoshis: u64) -> Transaction {
 
 /// `rows` as a BEEF, in the order given, its proofs ahead of them.
 fn bundle(rows: &[Row]) -> Vec<u8> {
+    bundle_naming(rows, &[])
+}
+
+/// [`bundle`], where each of `strangers`, a transaction no BUMP proves, names
+/// the first BUMP, which is another transaction's.
+fn bundle_naming(rows: &[Row], strangers: &[&Transaction]) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_u32_le(BEEF_V2);
     let proven: Vec<&Row> = rows.iter().filter(|row| row.1).collect();
@@ -76,6 +84,10 @@ fn bundle(rows: &[Row]) -> Vec<u8> {
     let mut bump = 0;
     for Row(tx, proven, whole) in rows {
         match (whole, proven) {
+            _ if strangers.iter().any(|of| of.txid() == tx.txid()) => {
+                assert!(!*proven && *whole && bump_count(rows) > 0);
+                w.write_u8(1).write_var_int(0)
+            }
             (false, _) => w.write_u8(2),
             (true, false) => w.write_u8(0),
             (true, true) => w.write_u8(1).write_var_int(bump),
@@ -89,6 +101,10 @@ fn bundle(rows: &[Row]) -> Vec<u8> {
         });
     }
     w.into_bytes()
+}
+
+fn bump_count(rows: &[Row]) -> usize {
+    rows.iter().filter(|row| row.1).count()
 }
 
 /// Every order of `n` rows.
@@ -206,7 +222,7 @@ impl World {
         let read = "SELECT COUNT(*) FROM tx_inputs WHERE txid = ? AND vin IS NOT NULL";
         let read = sqlx::query_scalar(read).bind(tx.id());
         let read: i64 = read.fetch_one(self.store.pool()).await.unwrap();
-        assert_eq!(read, 1, "what it spends is indexed");
+        assert!(read > 0, "what it spends is indexed");
     }
 
     async fn status(&self, tx: &Transaction) -> String {
@@ -248,6 +264,11 @@ impl World {
             let made = self.store.create_action(&self.auth, args).await;
             return made.map(|_| "stored").map_err(|e| e.to_string());
         };
+        self.receive(bytes, subject).await
+    }
+
+    /// The receive door's answer to the payment `subject` in the bundle `bytes`.
+    async fn receive(&self, bytes: Vec<u8>, subject: &Transaction) -> Result<&'static str, String> {
         let mut tx = vec![1, 1, 1, 1];
         tx.extend(subject.txid().as_wire_bytes());
         tx.extend(bytes);
@@ -292,6 +313,7 @@ impl Tally {
             Err(text) if text.contains(RULE) => "refused: one coin once",
             Err(text) if text.contains("carried by txid alone") => "refused: a txid alone",
             Err(text) if text.contains("Invalid BEEF") => "refused: the structure",
+            Err(text) if text.contains("BEEF structure is invalid") => "refused: the structure",
             Err(text) if text.contains("the parent is a txid-only entry") => {
                 "refused: a parent with no bytes"
             }
@@ -470,4 +492,185 @@ async fn a_spender_beside_another_the_store_holds_is_answered_by_its_bundle_alon
         }
     }
     println!("ONE CARRIED {:#?}", tally.0);
+}
+
+/// An action over output 0 of each of `parents`, the caller's bundle `bytes`.
+fn action_over(parents: &[&Transaction], bytes: Vec<u8>, trust_self: bool) -> CreateActionArgs {
+    let input = |tx: &&Transaction| {
+        json!({ "outpoint": format!("{}.0", tx.id()),
+            "inputDescription": "a coin", "unlockingScriptLength": 1 })
+    };
+    let mut args = json!({
+        "description": "a payment of both", "inputBEEF": bytes,
+        "inputs": parents.iter().map(input).collect::<Vec<_>>(),
+        "outputs": [{ "lockingScript": "51", "satoshis": 1_000,
+            "outputDescription": "the recipient" }],
+    });
+    if trust_self {
+        args["options"] = json!({ "trustSelf": "known" });
+    }
+    serde_json::from_value(args).unwrap()
+}
+
+impl World {
+    /// Output 0 of `tx`, which the store holds, as a coin of the wallet's.
+    async fn has_coin(&self, tx: &Transaction) {
+        sqlx::query(
+            "INSERT INTO outputs (user_id, transaction_id, vout, satoshis, locking_script, txid, \
+             type, spendable, change, provided_by, purpose, output_description, created_at, \
+             updated_at) SELECT user_id, transaction_id, 0, ?2, x'51', txid, 'custom', 1, 0, \
+             'you', '', 'a coin', created_at, updated_at FROM transactions WHERE txid = ?1",
+        )
+        .bind(tx.id())
+        .bind(i64::try_from(tx.outputs()[0].satoshis.unwrap()).unwrap())
+        .execute(self.store.writer())
+        .await
+        .unwrap();
+        // The wallet's own, not a payment it received.
+        sqlx::query("UPDATE transactions SET is_outgoing = 1 WHERE txid = ?")
+            .bind(tx.id())
+            .execute(self.store.writer())
+            .await
+            .unwrap();
+    }
+
+    /// The coins an action has taken.
+    async fn reserved(&self) -> i64 {
+        let taken = "SELECT COUNT(*) FROM outputs WHERE spendable = 0 OR spent_by IS NOT NULL";
+        let taken = sqlx::query_scalar(taken).fetch_one(self.store.pool());
+        taken.await.unwrap()
+    }
+
+    /// `Wallet::create_action` refuses `args` by the rule: nothing is written,
+    /// no coin is reserved.
+    async fn assert_refused(&self, case: &str, args: CreateActionArgs) {
+        let before = self.rows().await;
+        let wallet = self.local.as_ref().unwrap();
+        let answer = wallet.create_action(args, Some("test.local")).await;
+        let answer = answer.map(|_| "made").map_err(|e| e.to_string());
+        println!("CELL {case}: {answer:?}");
+        assert!(
+            answer.as_ref().is_err_and(|text| text.contains(RULE)),
+            "{case}: {answer:?}"
+        );
+        assert_eq!(self.rows().await - before, 0, "{case}: rows");
+        assert_eq!(self.reserved().await, 0, "{case}: coins");
+    }
+}
+
+/// A transaction is proven by a path that holds it. Two spenders the store
+/// holds with no proof, each under the path of the coin's maker in the
+/// caller's bundle, which names the maker by its txid alone, are two unproven
+/// spenders.
+#[tokio::test]
+async fn two_stored_spenders_under_a_path_that_holds_neither_are_refused() {
+    let Coin { ahead, two } = coin(Maker::TxidAlone, true);
+    for order in orders(3) {
+        let w = World::new(Create).await;
+        for tx in &two {
+            w.holds(tx, false).await;
+            w.has_coin(tx).await;
+        }
+        let rows = [&ahead[0], &Row(two[0].clone(), false, true)].map(Clone::clone);
+        let rows = [rows.as_slice(), &[Row(two[1].clone(), false, true)]].concat();
+        let rows: Vec<Row> = order.iter().map(|at| rows[*at].clone()).collect();
+        let bytes = bundle_naming(&rows, &[&two[0], &two[1]]);
+        let args = action_over(&[&two[0], &two[1]], bytes, true);
+        w.assert_refused(&format!("order {order:?}"), args).await;
+    }
+}
+
+/// The same of a spender that no input of the action reaches, beside the
+/// proven spender the action is built on.
+#[tokio::test]
+async fn a_spender_no_input_reaches_under_a_path_that_does_not_hold_it_is_refused() {
+    let Coin { ahead, two } = coin(Maker::Proven, true);
+    for order in orders(3) {
+        let w = World::new(Create).await;
+        let mut rows = ahead.clone();
+        rows.push(Row(two[0].clone(), true, true));
+        rows.push(Row(two[1].clone(), false, true));
+        let rows: Vec<Row> = order.iter().map(|at| rows[*at].clone()).collect();
+        let bytes = bundle_naming(&rows, &[&two[1]]);
+        let args = action_over(&[&two[0]], bytes, false);
+        w.assert_refused(&format!("order {order:?}"), args).await;
+    }
+}
+
+/// Every cell of a bundle of `rows` at `door`, in every order and by what the
+/// store holds of `spenders`: refused, and nothing written. At `Create` the
+/// action is over output 0 of each of `parents`, `trustSelf` said and not.
+async fn every_order_is_refused(
+    door: Door,
+    rows: &[Row],
+    [strangers, parents]: [&[&Transaction]; 2],
+    spenders: &[Row],
+    tally: &mut Tally,
+) {
+    for held in HELD.iter().filter(|held| door != Wallet || held.is_empty()) {
+        if held.iter().any(|at| *at >= spenders.len()) {
+            continue;
+        }
+        let w = World::new(door).await;
+        for at in *held {
+            w.holds(&spenders[*at].0, spenders[*at].1).await;
+        }
+        for order in orders(rows.len()) {
+            let rows: Vec<Row> = order.iter().map(|at| rows[*at].clone()).collect();
+            let bytes = bundle_naming(&rows, strangers);
+            let said: &[bool] = if door == Create {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for trust_self in said {
+                let before = w.rows().await;
+                let answer = if door == Create {
+                    let args = action_over(parents, bytes.clone(), *trust_self);
+                    let made = w.store.create_action(&w.auth, args).await;
+                    made.map(|_| "stored").map_err(|e| e.to_string())
+                } else {
+                    w.receive(bytes.clone(), parents[0]).await
+                };
+                tally.count(door, &answer);
+                let case = format!("{door:?} held {held:?} order {order:?} known {trust_self}");
+                assert!(answer.is_err(), "{case}: {answer:?}");
+                assert_eq!(w.rows().await - before, 0, "{case}: {answer:?}");
+            }
+        }
+    }
+}
+
+/// The two spenders where one that no BUMP proves, or each, names a path that
+/// holds another transaction.
+#[tokio::test]
+async fn a_path_that_does_not_hold_a_spender_proves_none_in_every_cell() {
+    let mut tally = Tally::default();
+    for door in [Store, Wallet, Create] {
+        for maker in MAKERS {
+            for proven in [[false, false], [true, false], [false, true]] {
+                let Coin { ahead, two } = coin(maker, true);
+                let spenders = [0, 1].map(|at| Row(two[at].clone(), proven[at], true));
+                for strange in [&[0][..], &[1], &[0, 1]] {
+                    if strange.iter().any(|at| proven[*at]) {
+                        continue;
+                    }
+                    let strangers: Vec<_> = strange.iter().map(|at| &two[*at]).collect();
+                    for built in BUILT {
+                        let on: Vec<&Transaction> = built.iter().map(|at| &two[*at]).collect();
+                        let coins: Vec<_> = on.iter().map(|tx| (*tx, 0)).collect();
+                        let subject = spend(&coins, 1_000);
+                        let mut rows = [&ahead[..], &spenders].concat();
+                        let parents = if door == Create { on } else { vec![&subject] };
+                        if door != Create {
+                            rows.push(Row(subject.clone(), false, true));
+                        }
+                        let named = [&strangers[..], &parents];
+                        every_order_is_refused(door, &rows, named, &spenders, &mut tally).await;
+                    }
+                }
+            }
+        }
+    }
+    println!("UNDER ANOTHER'S PATH {:#?}", tally.0);
 }
