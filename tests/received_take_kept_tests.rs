@@ -10,6 +10,8 @@
 mod common;
 #[path = "common/received_roads.rs"]
 mod roads;
+#[path = "common/warnings.rs"]
+mod warnings;
 
 use std::path::Path;
 
@@ -21,6 +23,7 @@ use bsv_wallet_toolbox_rs::{
 };
 use common::{Payment, Post, World};
 use roads::{Did, Road};
+use warnings::Warnings;
 
 const NODE: Post = Post::Takes(TakenBy::Node);
 const FILE: &str = "RECEIVED_TAKE_FILE";
@@ -45,6 +48,8 @@ async fn kept(w: &World) -> Kept {
         .fetch_optional(w.store().pool())
         .await
         .unwrap();
+    let read = w.store().received_take().await.unwrap();
+    assert_eq!(row_of(read), value, "the public read");
     (value, w.words().await.0)
 }
 
@@ -160,4 +165,72 @@ async fn a_wallet_given_no_value_leaves_the_stores_as_it_is() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A store no wallet named a value to: a wallet given none writes none, and
+/// the store reads the default.
+#[tokio::test]
+async fn a_store_never_given_a_value_reads_the_default() {
+    let root = PrivateKey::random();
+    let store = StorageSqlx::in_memory().await.unwrap();
+    let identity = root.public_key().to_hex();
+    store.migrate("received", &identity).await.unwrap();
+    store.make_available().await.unwrap();
+    assert_eq!(WalletOptions::default().received_take, None);
+    let (warnings, _guard) = Warnings::heard();
+    let services = MockWalletServices::builder().build();
+    let wallet = Wallet::new(Some(root), store, services).await.unwrap();
+    let read = wallet.storage().received_take().await.unwrap();
+    assert_eq!(read, ReceivedTake::Node);
+    let rows = "SELECT COUNT(*) FROM monitor_state WHERE key = 'received_take'";
+    let rows: i64 = sqlx::query_scalar(rows)
+        .fetch_one(wallet.storage().pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(warnings.with("received_take_changed"), [""; 0]);
+}
+
+/// A value a host names is written, from each of the three to each, and said
+/// once with what stood before; the same value named again says nothing, and
+/// a wallet given none says nothing.
+#[tokio::test]
+async fn a_value_named_is_written_and_a_change_is_said_once() {
+    const ALL: [ReceivedTake; 3] = [
+        ReceivedTake::Node,
+        ReceivedTake::NodeCounted,
+        ReceivedTake::CheckedProof,
+    ];
+    for old in ALL {
+        for new in ALL {
+            let w = World::asking(&[NODE], &["unknown"], old).await;
+            let (warnings, _guard) = Warnings::heard();
+            for (named, reads, says) in [
+                (None, old, false),
+                (Some(new), new, old != new),
+                (Some(new), new, false),
+                (None, new, false),
+            ] {
+                let options = WalletOptions {
+                    received_take: named,
+                    ..Default::default()
+                };
+                let services = MockWalletServices::builder().build();
+                let (root, store) = (Some(w.root.clone()), w.store().clone());
+                Wallet::with_options(root, store, services, options)
+                    .await
+                    .unwrap();
+                let name = format!("{old:?}, then {named:?}");
+                assert_eq!(w.store().received_take().await.unwrap(), reads, "{name}");
+                let said = warnings.with("received_take_changed");
+                assert_eq!(said.len(), usize::from(says), "{name}: {said:?}");
+                if says {
+                    assert!(
+                        said[0].contains(&format!("old={old:?} new={new:?} ")),
+                        "{said:?}"
+                    );
+                }
+            }
+        }
+    }
 }
