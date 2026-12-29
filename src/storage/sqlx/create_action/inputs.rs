@@ -67,7 +67,8 @@ pub(super) async fn validate_and_extend_inputs(
             // A received payment's coin, by its transaction and not by the
             // output's `purpose`: a coin kept in a basket of its own, or an
             // insertion over a row held before, is one too. Below a node's
-            // word, or over an unproven parent, no action reaches it.
+            // word no action reaches it, nor, over an unproven parent, one that
+            // names no rule.
             let mut received = false;
             if let Some(ref row) = output_row {
                 let transaction_id: i64 = get(row, "transaction_id")?;
@@ -79,7 +80,7 @@ pub(super) async fn validate_and_extend_inputs(
                 .fetch_one(&mut *conn)
                 .await?;
                 if received {
-                    refuse_unreachable(conn, transaction_id, &txid).await?;
+                    refuse_unreachable(conn, transaction_id, &txid, rule.named).await?;
                 }
             }
 

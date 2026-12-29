@@ -4,13 +4,18 @@
 
 #![allow(dead_code)]
 
+use bsv_rs::primitives::PrivateKey;
+use bsv_rs::script::{LockingScript, UnlockingScript};
+use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
 use bsv_rs::wallet::{
-    BasketInsertion, CreateActionArgs, CreateActionInput, InternalizeOutput, Outpoint,
-    WalletInterface,
+    BasketInsertion, CreateActionArgs, CreateActionInput, InternalizeActionArgs, InternalizeOutput,
+    Outpoint, WalletInterface,
 };
 use bsv_wallet_toolbox_rs::MonitorStorage;
 
-use crate::common::{paying_out, World, ORIGIN};
+use crate::common::{
+    args, beef_paying_parts, derived_key, p2pkh_bytes, paying_out, payment, World, ORIGIN,
+};
 
 /// What an action pays beside the fee.
 pub const OUT: u64 = 1_000;
@@ -58,6 +63,30 @@ pub enum Did {
     NotNamed,
     /// The coin is built on a received payment that is lost, or held.
     NoGround,
+}
+
+/// A payment to `root` whose bundle carries its parent with no proof.
+pub fn over_an_unproven_parent(root: &PrivateKey) -> (InternalizeActionArgs, String) {
+    let anyone = LockingScript::from_hex(&format!("14{}757551", "00".repeat(20))).unwrap();
+    let parent = beef_paying_parts(anyone);
+    let sender = PrivateKey::random().public_key();
+    let key = derived_key(root, &sender, "cHJlZml4", "c3VmZml4");
+    let mut tx = Transaction::new();
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent.txid).unwrap(), 0);
+    input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
+    tx.inputs_mut().push(input);
+    tx.outputs_mut().push(TransactionOutput {
+        satoshis: Some(4_000),
+        locking_script: LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap(),
+        change: false,
+    });
+    let txid = tx.id();
+    let mut beef = Beef::from_binary(&parent.beef).unwrap();
+    beef.merge_raw_tx(tx.to_binary(), None).unwrap();
+    let beef = beef
+        .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
+        .unwrap();
+    (args(beef, payment(&sender, "cHJlZml4", "c3VmZml4")), txid)
 }
 
 pub fn insertion() -> InternalizeOutput {
