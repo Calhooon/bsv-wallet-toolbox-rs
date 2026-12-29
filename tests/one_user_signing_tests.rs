@@ -42,7 +42,9 @@
 //! - a received payment is taken on the word of a node, and on a broadcaster's
 //!   receipt of its bytes it is held, and answered so;
 //! - a received payment whose proof is taken back is counted or held on what
-//!   else is known of it.
+//!   else is known of it;
+//! - the purge leaves the request of a failed payment that the unfail pass asks
+//!   about (#1097).
 //!
 //! A refusal is typed for the host; its text, which is held here, is as it
 //! was. A second identity is no cell here (`one_wallet_tests.rs`).
@@ -1311,8 +1313,10 @@ const NAMED: &[(&str, &str)] = &[
         "a payment that waits to be sent is not aged out; one a broadcaster may hold is not \
          ended on its request's word",
     ),
-    // Reviewed after the door's refusal.
+    // Reviewed after the door's refusal, then the purge.
     ("refused: ", HELD),
+    ("refused: ", KEPT_TO_ASK),
+    ("both in other bytes everywhere: ", KEPT_TO_ASK),
     ("spends ", "a signed transaction's inputs are its action's"),
     (": given up", "an abort ends the request"),
     (": its parent given up", KEEPS_THE_WORD),
@@ -1339,6 +1343,8 @@ const NAMED: &[(&str, &str)] = &[
     ("SignAgain, returnTXIDOnly", OWN_OPTION),
 ];
 
+const KEPT_TO_ASK: &str =
+    "the purge leaves the request of a failed payment the unfail pass asks about";
 const NODE_WORD: &str = "a received payment is taken on the word of a node";
 const PROOF_GONE: &str =
     "a received payment whose proof is taken back reads what else is known of it";
