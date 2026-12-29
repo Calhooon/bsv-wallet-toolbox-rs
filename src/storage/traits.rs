@@ -1640,6 +1640,17 @@ pub trait MonitorStorage: WalletStorageProvider {
     ///    failed spending it, is spendable again.
     async fn un_fail(&self) -> Result<()>;
 
+    /// [`MonitorStorage::un_fail`] without its re-check of the inputs a
+    /// failed transaction still holds (its third phase): none is read, asked
+    /// about or given back. The rest of the pass runs unchanged.
+    ///
+    /// A storage that does not have it refuses, and runs nothing.
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        Err(Error::InvalidOperation(
+            "this storage has no unfail pass without the re-check of locked inputs".to_string(),
+        ))
+    }
+
     /// Review and synchronize transaction statuses.
     ///
     /// This is the monitor-level review_status that operates across all users

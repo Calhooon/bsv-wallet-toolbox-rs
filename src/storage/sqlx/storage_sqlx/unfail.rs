@@ -334,22 +334,29 @@ impl StorageSqlx {
     /// One pass of the unfail task: the transactions failed on a false word
     /// are recovered, the payments whose bytes cannot be read are asked for,
     /// then the closed coins are asked about. An error in one leaves the
-    /// others their turn.
-    pub(super) async fn un_fail_impl(&self) -> Result<()> {
+    /// others their turn. Without `recheck` the locked inputs are left out:
+    /// not read, not asked about, not changed.
+    pub(super) async fn un_fail_impl(&self, recheck: bool) -> Result<()> {
         let now = chrono::Utc::now();
         let recovered = self.recover_false_failures(now).await;
         let read = self.see_to_unreadable(now).await;
-        recovered.and(read).and(self.return_closed_coins(now).await)
+        let returned = self.return_closed_coins(now, recheck).await;
+        recovered.and(read).and(returned)
     }
 
     /// A pass's asks about closed coins, all of them: at most
     /// `WITHHELD_PER_PASS` withheld outputs, those this pass recorded
     /// included, `STRANGER_SPEND_LOOKUP_PACE` apart, then at most
     /// `LOCKED_INPUTS_PER_PASS` locked inputs due by their own
-    /// back-off, at the re-check's pace (`locked_inputs`). An error in one
+    /// back-off, at the re-check's pace (`locked_inputs`), where `recheck`
+    /// asks for them. An error in one
     /// leaves the other its turn. A store with no services set has no one to
     /// ask, an error only where an output waits.
-    async fn return_closed_coins(&self, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    async fn return_closed_coins(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        recheck: bool,
+    ) -> Result<()> {
         let withheld = withheld_to_try(self.pool()).await?;
         let services = match self.get_services() {
             Ok(services) => services,
@@ -359,6 +366,9 @@ impl StorageSqlx {
         let tried = self
             .try_withheld_outputs(services.as_ref(), &withheld, now)
             .await;
+        if !recheck {
+            return tried.map(|_| ());
+        }
         if !matches!(tried, Ok(false)) {
             tokio::time::sleep(STRANGER_SPEND_LOOKUP_PACE).await;
         }

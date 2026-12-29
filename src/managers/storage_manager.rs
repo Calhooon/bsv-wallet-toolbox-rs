@@ -2485,6 +2485,11 @@ impl MonitorStorage for WalletStorageManager {
         .await
     }
 
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        self.run_as_writer(|active| async move { active.un_fail_without_recheck().await })
+            .await
+    }
+
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {
         self.run_as_writer(|active| async move {
             MonitorStorage::purge_data(active.as_ref(), params).await

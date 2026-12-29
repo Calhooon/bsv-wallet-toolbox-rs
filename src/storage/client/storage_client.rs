@@ -1367,6 +1367,14 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
         self.rpc_call("unFail", vec![]).await
     }
 
+    /// Refused: the wire has the whole pass alone, and the host that keeps
+    /// the store chooses what its own pass does.
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        Err(Error::InvalidOperation(
+            "a remote store runs the unfail pass whole: the host that keeps it leaves the re-check of locked inputs out".to_string(),
+        ))
+    }
+
     async fn review_status(&self) -> Result<ReviewStatusResult> {
         self.rpc_call("monitorReviewStatus", vec![]).await
     }
