@@ -19,6 +19,12 @@
 //!   (`arrivals.rs`), which waits for its own proof; at the other two settings
 //!   it waits for its proof.
 //!
+//! WHAT IS BUILT ON A PAYMENT THAT IS LOST OR HELD ([`built_on_no_ground`]):
+//! from the moment another's checked proof has beaten the payment, and while
+//! it is held (`sending`) with no node's word, no action is offered the change
+//! of an action that spent its coin, nor what is built on that, whatever the
+//! setting and the label. The balance and `listOutputs` count it still.
+//!
 //! At `Node` a received coin below its proof is picked last, only while the
 //! proven coins and the wallet's own change do not cover the action, and the
 //! action given one has the label written on it. What it makes is the
@@ -27,6 +33,7 @@
 
 use sqlx::SqliteConnection;
 
+use super::beaten::beaten_condition;
 use super::held_receipts::{checked_proof_condition, reachable_condition, received_take};
 use super::stored_rows::get;
 use crate::storage::ReceivedTake;
@@ -39,19 +46,40 @@ pub(super) const RECEIVED_RULE: &str = "underreceivedrule";
 /// its proof".
 pub(super) const RECEIVED_BELOW_PROOF: &str = "(t.status <> 'completed' AND t.is_outgoing = 0)";
 
-/// The txids of what is built on a received coin whose transaction is not
-/// `completed`, to any depth and no further than a `completed` one.
-const STANDS_ON_A_RECEIVED_COIN: &str = "\
-    WITH RECURSIVE stands(txid) AS ( \
-        SELECT i.txid FROM transactions r \
-        JOIN outputs c ON c.transaction_id = r.transaction_id \
-        JOIN tx_inputs i ON i.source_txid = lower(r.txid) AND i.source_vout = c.vout \
-        WHERE r.is_outgoing = 0 AND r.status IN ('unproven', 'sending') \
-        UNION \
-        SELECT i.txid FROM stands s JOIN tx_inputs i ON i.source_txid = s.txid \
-        WHERE NOT EXISTS (SELECT 1 FROM transactions d \
-                          WHERE d.txid = s.txid AND d.status = 'completed') \
-    ) SELECT txid FROM stands";
+/// The txids of what is built on a coin of a received payment `r` of which
+/// `which` holds, to any depth and no further than a `completed` one.
+fn built_on(which: &str) -> String {
+    format!(
+        "WITH RECURSIVE stands(txid) AS ( \
+            SELECT i.txid FROM transactions r \
+            JOIN outputs c ON c.transaction_id = r.transaction_id \
+            JOIN tx_inputs i ON i.source_txid = lower(r.txid) AND i.source_vout = c.vout \
+            WHERE r.is_outgoing = 0 AND r.status IN ('unproven', 'sending') AND {which} \
+            UNION \
+            SELECT i.txid FROM stands s JOIN tx_inputs i ON i.source_txid = s.txid \
+            WHERE NOT EXISTS (SELECT 1 FROM transactions d \
+                              WHERE d.txid = s.txid AND d.status = 'completed') \
+        ) SELECT txid FROM stands"
+    )
+}
+
+/// The SQL condition "`t` is built on a received payment that another's
+/// checked proof has beaten, or that is held with no node's word".
+fn built_on_no_ground() -> String {
+    let lost_or_held = format!(
+        "(r.status = 'sending' OR {}) AND NOT {}",
+        beaten_condition("r.txid"),
+        reachable_condition("r.txid")
+    );
+    format!(
+        "(t.status NOT IN ('completed', 'failed') AND lower(t.txid) IN ({}))",
+        built_on(&lost_or_held)
+    )
+}
+
+/// Why a coin of what [`built_on_no_ground`] tells is refused by name.
+const BUILT_ON_NO_GROUND: &str = "is built on a received payment that no node holds, \
+     or that the proof of another transaction has beaten";
 
 /// The rule one action is read under.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,11 +122,16 @@ impl ReceivedRule {
     /// wallet's own change, and the received coins the predicate gives.
     pub(super) fn offered_clause(self) -> String {
         if self.named || self.is_default() {
-            return format!("AND (NOT {RECEIVED_BELOW_PROOF} OR {})", self.may_spend());
+            return format!(
+                "AND (NOT {RECEIVED_BELOW_PROOF} OR {}) AND NOT {}",
+                self.may_spend(),
+                built_on_no_ground()
+            );
         }
         format!(
             "AND (t.status = 'completed' OR (t.is_outgoing <> 0 \
-             AND lower(t.txid) NOT IN ({STANDS_ON_A_RECEIVED_COIN})))"
+             AND lower(t.txid) NOT IN ({})))",
+            built_on("1")
         )
     }
 
@@ -138,22 +171,27 @@ impl ReceivedRule {
         }
     }
 
-    /// May the action spend a coin of the received row `transaction_id`, not
-    /// `completed`, that a node holds? `Err` is why not.
+    /// May the action spend a coin of the row `transaction_id`, one a node
+    /// holds where it is a received payment's? `Err` is why not.
     pub(super) async fn ask_on(
         self,
         conn: &mut SqliteConnection,
         transaction_id: i64,
     ) -> Result<std::result::Result<(), String>> {
         let sql = format!(
-            "SELECT t.transaction_id, t.status, {} AS may \
+            "SELECT t.transaction_id, t.status, COALESCE({}, 0) AS no_ground, \
+             (NOT {RECEIVED_BELOW_PROOF} OR {}) AS may \
              FROM transactions t WHERE t.transaction_id = ?",
+            built_on_no_ground(),
             self.may_spend()
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(transaction_id)
             .fetch_one(&mut *conn)
             .await?;
+        if get(&row, "no_ground")? {
+            return Ok(Err(BUILT_ON_NO_GROUND.to_string()));
+        }
         Ok(if get(&row, "may")? {
             Ok(())
         } else {

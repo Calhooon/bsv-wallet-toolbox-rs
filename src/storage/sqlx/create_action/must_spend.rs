@@ -99,7 +99,7 @@ impl NamedCoin {
         let received = rule.offered_clause();
         format!(
             r"
-            SELECT o.output_id, o.user_id, o.satoshis, o.txid, o.vout, o.locking_script,
+            SELECT o.output_id, o.transaction_id, o.user_id, o.satoshis, o.txid, o.vout, o.locking_script,
                    o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
                    o.spendable, o.spent_by, t.status AS tx_status,
                    t.is_outgoing = 0 AS received,
@@ -155,17 +155,21 @@ impl NamedCoin {
             // Below a node's word no action reaches it, whatever it names.
             refuse_unreachable(conn, &txid).await?;
         }
-        let asked = !self.rule.named && (below_proof || !self.rule.is_default());
-        if asked && !get::<bool>(&row, "offered")? {
-            let why = if received {
-                self.rule.refusal(&status)
-            } else {
+        let of = get(&row, "transaction_id")?;
+        if let Err(why) = self.rule.ask_on(conn, of).await? {
+            return Err(refusal(index, outpoint, why));
+        }
+        // A coin of the wallet's own that waits, at the settings that ask it.
+        let waits = !received && !self.rule.named && !self.rule.is_default();
+        if waits && !get::<bool>(&row, "offered")? {
+            return Err(refusal(
+                index,
+                outpoint,
                 format!(
                     "stands on a received coin not yet proven, its own transaction {status}, \
                      not completed; the action does not name underReceivedRule"
-                )
-            };
-            return Err(refusal(index, outpoint, why));
+                ),
+            ));
         }
         // A received payment a node holds is spent by the action that names
         // it while the host still waits for its proof (`sending`).

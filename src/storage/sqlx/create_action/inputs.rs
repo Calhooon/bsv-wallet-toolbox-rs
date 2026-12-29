@@ -132,12 +132,10 @@ pub(super) async fn validate_and_extend_inputs(
                 if creator.as_deref() == Some("failed") {
                     return Err(Error::FailedAncestor { txid });
                 }
-                if received {
-                    if let Err(why) = rule.ask_on(conn, out.transaction_id).await? {
-                        return Err(Error::ValidationError(format!(
-                            "inputs[{i}]: output {txid}.{vout} {why}"
-                        )));
-                    }
+                if let Err(why) = rule.ask_on(conn, out.transaction_id).await? {
+                    return Err(Error::ValidationError(format!(
+                        "inputs[{i}]: output {txid}.{vout} {why}"
+                    )));
                 }
             }
 
