@@ -470,3 +470,28 @@ async fn a_fault_remembered_under_the_write_lock_keeps_its_class() {
     after.pop();
     assert_eq!(after, before, "nothing written");
 }
+
+/// #1091: a coin the tracker's silence leaves unread is passed over, as one
+/// whose ancestry is not stored, where another coin covers the action.
+#[tokio::test]
+async fn a_coin_nobody_could_look_up_is_passed_over_for_one_that_covers() {
+    let (storage, user_id) = setup().await;
+    want_one_change_coin(&storage).await;
+    let parent = tx_spending(None, 0x75, 60_000);
+    let unread = coin_over_a_bundled_parent(&storage, user_id, &parent).await;
+    let proven = tx_spending(None, 0x76, 900_000);
+    seed_change_coin(&storage, user_id, &proven, true).await;
+    let tracker = SilentOnOne {
+        silent: parent.id(),
+        proving: StagedProvingTracker {
+            writer: storage.writer().clone(),
+            stages: vec![],
+            stored: Default::default(),
+        },
+    };
+    let made = create_action_internal(&storage, Some(&tracker), user_id, funded_args())
+        .await
+        .expect("the proven coin covers the action");
+    let sources: Vec<String> = made.inputs.into_iter().map(|i| i.source_txid).collect();
+    assert_eq!(sources, [proven.id()], "not {}", unread.id());
+}
