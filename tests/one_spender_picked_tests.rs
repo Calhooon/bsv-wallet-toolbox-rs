@@ -310,7 +310,7 @@ async fn the_payment_worth_more_is_kept_where_the_other_would_not_cover() {
 async fn change_built_on_one_of_the_pair_does_not_block_the_other() {
     let (w, other) = World::with_a_pair(&[WORTH], false).await;
     let first = w.makes(paying_out(3_500, &[])).await.unwrap();
-    assert_eq!(first, [w.paid.txid.clone()]);
+    assert_eq!(first, std::slice::from_ref(&w.paid.txid));
     let second = w.makes(paying_out(3_000, &[])).await;
     assert_eq!(second, Ok(vec![other]));
 }
