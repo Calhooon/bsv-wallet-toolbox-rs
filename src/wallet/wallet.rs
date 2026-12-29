@@ -537,11 +537,17 @@ pub struct WalletOptions {
     /// action spends its coin ([`ReceivedTake`] says each). Below the first the payment is
     /// held, `sending`, in no balance and no list, and a later word takes it
     /// with nothing asked of the payer. No value takes one on a
-    /// broadcaster's receipt of its bytes. Kept in the store, so its monitor
-    /// reads the same word; the wallet built last over a store names it. A
-    /// remote store keeps the default alone: building a wallet over one with
-    /// another is refused. Default: [`ReceivedTake::Node`].
-    pub received_take: ReceivedTake,
+    /// broadcaster's receipt of its bytes.
+    ///
+    /// The store keeps the value, for every wallet, monitor and process on
+    /// it. `None`, the default, leaves the store's as it is; a store never
+    /// given one reads [`ReceivedTake::Node`]. `Some` writes it for all of
+    /// them, so one host names it: `Some(ReceivedTake::Node)` takes a
+    /// stricter one back. What is in force is read by
+    /// [`WalletStorageProvider::received_take`]. A remote store keeps
+    /// [`ReceivedTake::Node`] alone: building a wallet over one with another
+    /// is refused, and with `None` nothing is asked of it.
+    pub received_take: Option<ReceivedTake>,
 }
 
 impl Default for WalletOptions {
@@ -557,7 +563,7 @@ impl Default for WalletOptions {
             max_fee_extra: 100,
             max_change_outputs: 1_000,
             max_server_fee: None,
-            received_take: ReceivedTake::default(),
+            received_take: None,
         }
     }
 }
@@ -739,7 +745,10 @@ where
         // Ensure the user exists in storage and get user_id
         let (user, _is_new) = storage.find_or_insert_user(&identity_key).await?;
 
-        storage.set_received_take(options.received_take).await?;
+        // The store's value stands unless the host names one (#1101).
+        if let Some(least) = options.received_take {
+            storage.set_received_take(least).await?;
+        }
 
         // Hand the storage's persisted broadcast memory to the services so
         // broadcasts send each provider only what it has not already seen

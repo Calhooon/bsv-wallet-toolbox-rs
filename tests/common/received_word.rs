@@ -196,7 +196,7 @@ impl World {
             .await
             .unwrap();
         let options = WalletOptions {
-            received_take: least,
+            received_take: Some(least),
             ..Default::default()
         };
         let wallet = Wallet::with_options(Some(root.clone()), store, services, options)
