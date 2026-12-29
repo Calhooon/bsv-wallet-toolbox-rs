@@ -63,6 +63,11 @@ fn service(name: &str) -> (&str, PostInstanceKind) {
         })
 }
 
+/// The one name of the service `name`, whichever of its names that is.
+pub(crate) fn shown_name(name: &str) -> &str {
+    service(name).0
+}
+
 /// The kinds of a word a service said of a payment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,8 +102,6 @@ pub(crate) enum HeardKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HeardWord {
-    /// The service, by the name a person is shown.
-    pub service: String,
     /// What its word says.
     pub kind: HeardKind,
     /// Its status word, where it gave one that is defined.
@@ -127,7 +130,7 @@ impl HeardWord {
         let service = service(&result.name);
         let tx = result.answers.of(txid);
         if let Some(heard) = tx.and_then(|tx| tx.heard.as_ref()) {
-            return Self::new(service, kind_of(service.1, heard, false), Some(heard), at);
+            return Self::new(txid, kind_of(service.1, heard, false), Some(heard), at);
         }
         let answer = result.answer_to(txid);
         if let Some(said) = tx.and_then(|tx| tx.said.as_ref()) {
@@ -137,7 +140,7 @@ impl HeardWord {
                 PostAnswer::Has | PostAnswer::Took => kind_of(service.1, said, false),
                 PostAnswer::Refused => kind_of(service.1, said, true),
             };
-            return Self::new(service, kind, Some(said), at);
+            return Self::new(txid, kind, Some(said), at);
         }
         // Nothing said beside the answer: a host's own service, or a post
         // whose answer gives no word of this transaction.
@@ -161,27 +164,28 @@ impl HeardWord {
             competing_txs: entry.competing_txs.clone().unwrap_or_default(),
             ..Said::default()
         });
-        Self::new(service, kind, said.as_ref(), at)
+        Self::new(txid, kind, said.as_ref(), at)
     }
 
     /// What `instance` answered to a question by the payment's id.
-    pub(crate) fn of_question(instance: &str, answer: &ByIdAnswer, at: DateTime<Utc>) -> Self {
+    pub(crate) fn of_question(
+        instance: &str,
+        txid: &str,
+        answer: &ByIdAnswer,
+        at: DateTime<Utc>,
+    ) -> Self {
         let service = service(instance);
         let (kind, said) = match answer {
             ByIdAnswer::DoesNotHaveIt => (HeardKind::NotHere, None),
             ByIdAnswer::CannotSay => (HeardKind::Unclear, None),
             ByIdAnswer::Says(said) => (kind_of(service.1, said, false), Some(said)),
         };
-        Self::new(service, kind, said, at)
+        Self::new(txid, kind, said, at)
     }
 
-    /// The one place that lets a service's text and its rivals through.
-    fn new(
-        (name, _): (&str, PostInstanceKind),
-        kind: HeardKind,
-        said: Option<&Said>,
-        at: DateTime<Utc>,
-    ) -> Self {
+    /// The one place that lets a service's text and its rivals through, of a
+    /// word about `txid`.
+    fn new(txid: &str, kind: HeardKind, said: Option<&Said>, at: DateTime<Utc>) -> Self {
         let said = said.cloned().unwrap_or_default();
         let shows_text = match kind {
             HeardKind::DoubleSpend
@@ -197,12 +201,19 @@ impl HeardWord {
             | HeardKind::Unclear
             | HeardKind::NoAnswer => false,
         };
-        let mut rivals = said.competing_txs;
-        // A service may name anything: only a transaction's id is a rival.
-        rivals.retain(|rival| kind == HeardKind::DoubleSpend && txid_of(rival).is_some());
-        rivals.truncate(RIVALS_MAX);
+        // A service may name anything: only a transaction's id is a rival, once
+        // and in one letter case, and the payment is none of its own.
+        let mut rivals = Vec::new();
+        if kind == HeardKind::DoubleSpend {
+            let named = said.competing_txs.iter().filter_map(|named| txid_of(named));
+            for rival in named.map(|rival| rival.to_string()) {
+                if !rival.eq_ignore_ascii_case(txid) && !rivals.contains(&rival) {
+                    rivals.push(rival);
+                }
+            }
+            rivals.truncate(RIVALS_MAX);
+        }
         Self {
-            service: name.to_string(),
             kind,
             // A word nobody defines is a text of the service's own.
             word: said
@@ -269,6 +280,9 @@ fn kind_of(family: PostInstanceKind, said: &Said, refused: bool) -> HeardKind {
 fn ground_of_a_code(said: &Said) -> HeardKind {
     let text = said.text.as_deref().unwrap_or_default();
     match said.code {
+        // An HTTP 400 whose body names neither a code, a word nor a reason is
+        // in no form of the service's: a gateway's page reads the same.
+        Some(400) if said.word.is_none() && text.is_empty() => HeardKind::Unclear,
         Some(461..=464) => HeardKind::Invalid,
         Some(465 | 471..=473) => HeardKind::FeeOrPolicy,
         Some(466) => HeardKind::DoubleSpend,

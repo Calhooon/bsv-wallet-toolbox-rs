@@ -12,7 +12,7 @@ use super::HeardKind::{
 };
 use super::*;
 use crate::services::already_known_tests::one;
-use crate::services::provider_entry_tests::bundle;
+use crate::services::provider_entry_tests::{bundle, spending};
 use crate::services::providers::arcade::Arcade;
 use crate::services::{
     arcade_test_options, mock_server, Arc, BananaBlocks, Bitails, Chain, Holding, MockServer,
@@ -153,6 +153,8 @@ fn answers() -> Vec<Case> {
             (471, FeeOrPolicy, why),
             (472, FeeOrPolicy, why),
             (473, FeeOrPolicy, why),
+            (470, Refused, why),
+            (474, Refused, why),
             (475, Refused, why),
             (476, Unclear, None),
             (500, Unclear, None),
@@ -182,15 +184,22 @@ fn answers() -> Vec<Case> {
     cases.push(("ARC", 469, timed_out.clone(), Unclear, None));
     cases.push(("ArcadeV2", 400, timed_out, Unclear, None));
     // The codes the provider does not read as ARC's refusal of the post.
-    for code in [400, 401, 403, 404, 408, 409, 413, 422, 429, 471, 472, 473, 500, 503] {
+    for code in [
+        400, 401, 403, 404, 408, 409, 413, 422, 429, 470, 471, 472, 473, 474, 500, 503,
+    ] {
         cases.push(("ARC", code.into(), refusal(code, "why"), Unclear, None));
     }
     for code in [471, 472, 473] {
         cases.push(("ArcadeV2", 400, refusal(code, "why"), FeeOrPolicy, why));
     }
-    cases.push(("ArcadeV2", 400, refusal(476, "why"), Refused, why));
+    for code in [470, 474, 476] {
+        cases.push(("ArcadeV2", 400, refusal(code, "why"), Refused, why));
+    }
     cases.push(("ArcadeV2", 400, r#"{"error":"why"}"#.into(), Refused, why));
-    cases.push(("ArcadeV2", 400, String::new(), Refused, None));
+    // A body in no form of Arcade's can be anybody's, a gateway's page too.
+    for body in ["", "why", "<html>why</html>", r#"["why"]"#, r#"{"page":"why"}"#] {
+        cases.push(("ArcadeV2", 400, body.into(), Unclear, None));
+    }
     for http in [429, 500, 503] {
         cases.push(("ArcadeV2", http, refusal(465, "why"), Unclear, None));
     }
@@ -206,7 +215,9 @@ fn answers() -> Vec<Case> {
         ("66: mempool min fee not met", FeeOrPolicy),
         ("258: txn-mempool-conflict", DoubleSpend),
         ("txn-mempool-conflict", DoubleSpend),
+        ("txn-mempool-conflict: double spend", DoubleSpend),
         ("Missing inputs", MissingInputs),
+        ("missing-inputs", MissingInputs),
         ("txn-mempool-conflict check timed out", Unclear),
         ("18: txn-double-spend-detected", Unclear),
         ("256: absurdly-high-fee", Unclear),
@@ -338,12 +349,21 @@ async fn a_question_by_the_id_has_its_kind() {
         asked.map_or(ByIdAnswer::CannotSay, |a| a.answer_by_id(name, &named[0]))
     };
     let unknown = json!([{"txid": txid, "error": "unknown"}]).to_string();
+    let woc = |confirmations: Option<u32>| {
+        json!([{"txid": txid, "confirmations": confirmations}]).to_string()
+    };
+    let in_a_block = json!({"txid": txid, "blockHeight": 7}).to_string();
+    let indexed = json!({"txid": txid, "block_hash": null}).to_string();
     for (name, method, http, body, kind) in [
         ("ArcadeV2", "GET", 404, String::new(), NotHere),
         ("ARC", "GET", 404, String::new(), NotHere),
         ("WoC", "POST", 200, unknown, NotHere),
         ("Bitails", "GET", 404, String::new(), NotHere),
         ("BananaBlocks", "GET", 404, String::new(), NotHere),
+        ("WoC", "POST", 200, woc(None), SeenByANode),
+        ("WoC", "POST", 200, woc(Some(3)), Mined),
+        ("Bitails", "GET", 200, in_a_block, Mined),
+        ("BananaBlocks", "GET", 200, indexed, SeenByANode),
         ("ArcadeV2", "GET", 503, String::new(), Unclear),
         ("ARC", "GET", 200, document("MINED", 200), Mined),
         (
@@ -357,7 +377,7 @@ async fn a_question_by_the_id_has_its_kind() {
     ] {
         let server = answering(method, http, &body).await;
         let answer = ask(name, server.url()).await;
-        let word = HeardWord::of_question(name, &answer, at());
+        let word = HeardWord::of_question(name, &txid, &answer, at());
         assert_eq!(word.kind, kind, "{name} {http} {body}");
         assert_eq!(word.text.is_some(), kind == FeeOrPolicy, "{name} {body}");
     }
@@ -403,7 +423,6 @@ async fn an_accepting_word_beside_an_old_refusals_code_is_a_take() {
 #[tokio::test]
 async fn a_refusal_that_gives_no_ground_is_not_called_invalid() {
     for (name, http, body) in [
-        ("ArcadeV2", 400, "why".to_string()),
         ("ArcadeV2", 400, r#"{"error":"why"}"#.to_string()),
         ("ARC", 200, document("REJECTED", None)),
         ("ARC", 200, document("INVALID", None)),
@@ -463,6 +482,82 @@ async fn a_long_text_is_cut_on_a_character() {
     assert_eq!((word.kind, word.rivals), (DoubleSpend, vec![]));
 }
 
+/// A service that lists the payment itself among the transactions that spend
+/// its coins names no rival by it, in either letter case, and one it names
+/// twice is one: neither takes a place of the four.
+#[tokio::test]
+async fn the_payment_is_no_rival_of_its_own() {
+    let txid = one().1;
+    let mut named = vec![txid.clone(), txid.to_ascii_uppercase()];
+    named.extend([RIVAL.to_string(), RIVAL.to_ascii_uppercase()]);
+    let others: Vec<String> = (1..5).map(|n| format!("{n:064x}")).collect();
+    named.extend(others.clone());
+    let kept = [&[RIVAL.to_string()], &others[..3]].concat();
+    let refused = json!({"status": 466, "detail": "why", "competingTxs": named}).to_string();
+    for (name, http) in [("ArcadeV2", 400), ("ARC", 466)] {
+        let word = heard(name, http, &refused).await;
+        assert_eq!((word.kind, &word.rivals), (DoubleSpend, &kept), "{name}");
+    }
+    let said = Said {
+        word: Some(StatusWord::DoubleSpend),
+        competing_txs: named,
+        ..Said::default()
+    };
+    // Asked in capitals, too.
+    for asked in [txid.clone(), txid.to_ascii_uppercase()] {
+        let answer = ByIdAnswer::Says(said.clone());
+        let word = HeardWord::of_question("ArcadeV2", &asked, &answer, at());
+        assert_eq!((word.kind, &word.rivals), (DoubleSpend, &kept));
+    }
+    // It alone: a double spend with nobody named.
+    let alone = json!({"status": 466, "competingTxs": [txid]}).to_string();
+    let word = heard("ARC", 466, &alone).await;
+    assert_eq!((word.kind, word.rivals), (DoubleSpend, vec![]));
+}
+
+/// One item of ARC's answer to several, about the transaction it names: a
+/// refusing word by its code, and an error with no word by its own.
+#[tokio::test]
+async fn an_item_of_arcs_batch_has_its_kind() {
+    // Three unproven ones, the first of which this ARC has seen: the other
+    // two go to `/v1/txs`.
+    let parent = spending(&"11".repeat(32), 5_000);
+    let mut beef = bsv_rs::transaction::Beef::new();
+    let path = bsv_rs::transaction::MerklePath::from_coinbase_txid(parent.txid(), 800_000);
+    let bump = beef.merge_bump(path);
+    beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
+    let mut ids = vec![parent.id()];
+    for satoshis in [4_500, 4_000, 3_500] {
+        let tx = spending(ids.last().unwrap(), satoshis);
+        beef.merge_raw_tx(tx.to_binary(), None).unwrap();
+        ids.push(tx.id());
+    }
+    let beef = beef.to_binary().unwrap();
+    let (seen, sent_too, subject) = (&ids[1], &ids[2], &ids[3]);
+
+    let word = json!({"txid": subject, "txStatus": "REJECTED", "status": 465, "extraInfo": "why"});
+    let error = json!({"txid": subject, "status": 461, "title": "no", "detail": "why"});
+    for (item, kind) in [(word, FeeOrPolicy), (error, Invalid)] {
+        let taken = json!({"txid": sent_too, "txStatus": "SEEN_ON_NETWORK", "status": 200});
+        let mut server = mock_server().await;
+        server
+            .mock("POST", "/v1/txs")
+            .with_status(200)
+            .with_body(json!([taken, item]).to_string())
+            .create_async()
+            .await;
+        let arc = Arc::new(server.url(), None, None).unwrap();
+        let has = std::collections::HashSet::from([seen.clone()]);
+        let named = std::slice::from_ref(subject);
+        let (result, _) = arc.post_beef_seen(&beef, named, &has).await.unwrap();
+        let word = HeardWord::of_post(&result, subject, at());
+        assert_eq!((word.kind, word.text.as_deref()), (kind, Some("why")));
+        let other = HeardWord::of_post(&result, sent_too, at());
+        assert_eq!((other.kind, other.text), (SeenByANode, None));
+        assert_eq!(HeardWord::of_post(&result, seen, at()).kind, NoAnswer);
+    }
+}
+
 /// A host's own service says only what it marks on an entry.
 #[test]
 fn a_hosts_own_result_has_the_kind_it_marks() {
@@ -512,7 +607,6 @@ fn a_hosts_own_result_has_the_kind_it_marks() {
         let word = HeardWord::of_post(&result, &txid, at());
         assert_eq!((word.kind, word.text.as_deref()), (kind, text));
         assert_eq!(word.rivals.len(), usize::from(kind == DoubleSpend));
-        assert_eq!(word.service, "a host's");
     }
 }
 
@@ -544,6 +638,13 @@ fn a_service_is_shown_by_one_name() {
         PROVIDER_WHATSONCHAIN,
     ];
     assert_eq!(shown, kept.map(|name| service(name).0));
+    for (name, is, kind) in [
+        ("BananaBlocks", "BananaBlocks", PostInstanceKind::Explorer),
+        ("arcTaalTest", "TAAL", PostInstanceKind::ClassicArc),
+        ("ARC", "ARC", PostInstanceKind::ClassicArc),
+    ] {
+        assert_eq!(service(name), (is, kind));
+    }
     let names = ["Arcade", "Bitails", "WhatsOnChain", "TAAL", "GorillaPool"];
     assert_eq!(shown[..5], names);
     assert_eq!(service("a host's"), ("a host's", PostInstanceKind::Host));
