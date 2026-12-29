@@ -63,6 +63,8 @@ pub enum Did {
     NotNamed,
     /// The coin is built on a received payment that is lost, or held.
     NoGround,
+    /// The coin is change the store withholds.
+    Withheld,
 }
 
 /// A payment to `root` whose bundle carries its parent with no proof.
@@ -261,6 +263,7 @@ impl World {
             Err(e) if e.ends_with("that the proof of another transaction has beaten") => {
                 Did::NoGround
             }
+            Err(e) if e.contains("another action of the wallet spends an input") => Did::Withheld,
             Err(e) => panic!("{e}"),
         }
     }

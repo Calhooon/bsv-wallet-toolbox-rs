@@ -329,6 +329,19 @@ pub(crate) fn leaving_out(withheld: &[i64]) -> String {
     format!("AND o.output_id NOT IN ({})", ids.join(","))
 }
 
+/// The SQL condition "change of the transaction `t` is among `withheld`".
+pub(crate) fn withheld_of(withheld: &[i64]) -> String {
+    if withheld.is_empty() {
+        return "0".to_string();
+    }
+    let ids: Vec<String> = withheld.iter().map(i64::to_string).collect();
+    format!(
+        "EXISTS (SELECT 1 FROM outputs o WHERE o.transaction_id = t.transaction_id \
+         AND o.output_id IN ({}))",
+        ids.join(",")
+    )
+}
+
 /// Which of `ids` are shown to be in the chain by a transaction built on
 /// them: some descendant `completed` on a proof this store checked.
 pub(crate) async fn shown_mined_on(

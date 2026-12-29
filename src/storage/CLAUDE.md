@@ -12,7 +12,7 @@ This module provides the storage layer for the wallet toolbox, defining traits f
 | `mod.rs` | Module root; exports traits and conditionally compiles storage backends |
 | `beef_verification.rs` | BEEF verification; `beef_verification/received.rs` is the one check of a received BEEF both `internalizeAction` doors call |
 | `door_wait.rs` | The receive door's wait for a broadcaster (`apart`) holds none of a manager's queues: they are left for the wait and taken again after it; a switch of the active waits for the doors |
-| `received.rs` | What a received payment is taken on (`ReceivedTake`) and the typed read of one (`ReceivedStanding`: `ReceivedState`, `ReceivedWord`) |
+| `received.rs` | What a received payment is taken on (`ReceivedTake`) and the typed read of one (`ReceivedStanding`: `ReceivedState`, `ReceivedWord`, and for a plain action and one that names the rule a `ReceivedSpend`: from which word its coin is spent, and the `ReceivedWait` that says why it waits) |
 | `fees.rs` | The size of a transaction and the fee this build charges for it, under every feature set: the store's change, the wallet's draft check and a host's read (#1014) |
 | `in_flight.rs`, `host_post.rs` | The guard of a post in flight (`PostInFlight`), and the handle of a host's own post (`HostPost`) |
 | `traits.rs` | Core trait definitions, associated types, and `TrxToken` (921 lines) |
@@ -54,7 +54,8 @@ Read-only operations for querying wallet state:
 | `find_output_baskets()` | Query output baskets |
 | `find_outputs()` | Query UTXOs with filters |
 | `find_proven_tx_reqs()` | Query proof requests |
-| `received_standing()` | Where a received payment stands (held, taken, ended), on which word, and on which it is taken (`received.rs`); a remote store refuses |
+| `received_standing()` | Where a received payment stands (held, taken, ended), on which word, on which it is taken, and whether an action may spend its coin, from which word, and why not (`received.rs`); a remote store refuses |
+| `received_payments()` | The same of every received payment that has not ended, with its txid and the amount of its coins the wallet holds; a remote store refuses |
 | `list_actions()` | List transactions for a user |
 | `list_certificates()` | List certificates for a user |
 | `list_outputs()` | List outputs for a user |
