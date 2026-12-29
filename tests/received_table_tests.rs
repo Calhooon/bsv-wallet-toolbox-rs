@@ -575,6 +575,51 @@ async fn a_coin_of_the_wallets_own_action_is_asked_for_no_label() {
     }
 }
 
+/// So is one whose action spent a received payment before its proof: named
+/// among an action's inputs it asks for no label, at every value, while the
+/// change of the same action waits for the proof or the label at the two
+/// stricter ones. What an action that names it is asked is whether the
+/// payment under it is lost or held (`received_ground_tests.rs`).
+#[tokio::test]
+async fn a_kept_coin_built_on_a_received_payment_is_asked_for_no_label_and_its_change_is() {
+    for least in [
+        ReceivedTake::Node,
+        ReceivedTake::NodeCounted,
+        ReceivedTake::CheckedProof,
+    ] {
+        for road in [Road::Inputs, Road::MustSpend, Road::Pick, Road::Allocator] {
+            let mut w = World::standing_on(least, Word::Node, false).await;
+            let coin = [w.coin_of(&w.paid.txid, Road::MustSpend).await.0];
+            let mut args = paying_out(OUT, &[RULE]);
+            args.outputs = Some(vec![CreateActionOutput {
+                locking_script: other_lock().to_binary(),
+                satoshis: 1_500,
+                output_description: "kept by the wallet".to_string(),
+                basket: Some(KEPT.to_string()),
+                custom_instructions: None,
+                tags: None,
+            }]);
+            args.options.as_mut().unwrap().no_send = Some(false);
+            let made = w
+                .wallet
+                .create_action_offering(args, Some(ORIGIN), &coin, &coin);
+            let txid = made.await.unwrap().txid.unwrap().to_string();
+            let taken = BroadcastOutcome::Success;
+            w.store()
+                .update_transaction_status_after_broadcast(&txid, &taken)
+                .await
+                .unwrap();
+            w.paid = Payment { txid, ..w.paid };
+            let should = match (least, road) {
+                (ReceivedTake::Node, _) | (_, Road::Inputs) => Did::Spent { labelled: false },
+                (_, Road::MustSpend) => Did::NotNamed,
+                _ => Did::NotOffered,
+            };
+            assert_eq!(w.does(road, &[]).await, should, "{least:?} {road:?}");
+        }
+    }
+}
+
 /// A sync stores a coin with the purpose its source sent. A coin of a payment
 /// to the wallet is a received coin by its transaction, whatever that is: held
 /// below a node's word on every road, spent under the record from one on at
