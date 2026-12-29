@@ -674,3 +674,20 @@ async fn a_path_that_does_not_hold_a_spender_proves_none_in_every_cell() {
     }
     println!("UNDER ANOTHER'S PATH {:#?}", tally.0);
 }
+
+/// The two spenders where no input of the action reaches either: it spends a
+/// coin of another proven transaction of the bundle.
+#[tokio::test]
+async fn two_spenders_no_input_reaches_are_refused_in_every_cell() {
+    let mut tally = Tally::default();
+    for maker in MAKERS {
+        for proven in [[false, false], [true, false], [false, true]] {
+            let Coin { ahead, two } = coin(maker, true);
+            let spenders = [0, 1].map(|at| Row(two[at].clone(), proven[at], true));
+            let apart = spend(&[(&two[0], 1)], 3_000);
+            let rows = [&ahead[..], &spenders, &[Row(apart.clone(), true, true)]].concat();
+            every_order_is_refused(Create, &rows, [&[], &[&apart]], &spenders, &mut tally).await;
+        }
+    }
+    println!("NO INPUT REACHES {:#?}", tally.0);
+}

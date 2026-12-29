@@ -469,20 +469,18 @@ async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<Ha
 ///
 /// Whoever judged them, no unproven transaction spends a coin another one
 /// spends (`one_coin_once`): of the assembly and of the caller's BEEF as one,
-/// since the assembly leaves out what no input reaches.
+/// since the assembly leaves out what no input reaches, and of the caller's
+/// alone where nothing was assembled.
 pub(super) async fn judge_caller_beef(
     conn: &mut SqliteConnection,
     assembled: Option<&[u8]>,
     caller: Option<&[u8]>,
     word: &CallerWord<'_>,
 ) -> Result<()> {
-    let Some(assembled) = assembled else {
-        return Ok(());
-    };
-    if let Some(caller) = caller {
+    if let (Some(assembled), Some(caller)) = (assembled, caller) {
         judge_brought(conn, assembled, caller, word).await?;
     }
-    let bundles: Vec<&[u8]> = std::iter::once(assembled).chain(caller).collect();
+    let bundles: Vec<&[u8]> = assembled.into_iter().chain(caller).collect();
     one_coin_once(&bundles)
 }
 
