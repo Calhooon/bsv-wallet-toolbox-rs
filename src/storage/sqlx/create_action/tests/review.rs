@@ -4,7 +4,7 @@ use super::test_support::{covenant_input, p2pkh_output, seed_custom_output, synt
 use super::*;
 use crate::services::mock::MockWalletServices;
 use crate::storage::sqlx::held_receipts::record_take_on;
-use crate::storage::sqlx::proof_root_checks::record_root_checked_on;
+use crate::storage::sqlx::proof_root_checks::{forget_root_check_on, record_root_checked_on};
 use crate::storage::sqlx::recovery_records::record_posted_on;
 use crate::storage::WalletStorageWriter;
 use crate::Wallet;
@@ -154,6 +154,21 @@ impl Fixture {
                 .await
                 .unwrap();
         record_root_checked_on(&mut conn, txid, height, &root)
+            .await
+            .unwrap();
+    }
+
+    /// No check of the root of `txid`'s proof is on record, as of a proof a
+    /// sync brought.
+    async fn unchecked(&self, txid: &str) {
+        let mut conn = self.wallet.storage().writer().acquire().await.unwrap();
+        forget_root_check_on(&mut conn, txid).await.unwrap();
+    }
+
+    /// A node's word of `txid` is on record.
+    async fn seen(&self, txid: &str) {
+        let mut conn = self.wallet.storage().writer().acquire().await.unwrap();
+        record_take_on(&mut conn, txid, "arcade", "seen")
             .await
             .unwrap();
     }
@@ -674,4 +689,41 @@ async fn create_review_carries_no_ancestry_that_has_not_left() {
     let beef = f.whole_beef().await;
     let carried = beef.find_txid(crate::tid(&ancestor)).unwrap();
     assert_eq!(carried.raw_tx(), Some(raw.as_slice()));
+}
+
+/// An ancestor's stored proof with no check of its root on record is no
+/// record that the ancestor has left: the review carries the txid alone.
+#[tokio::test]
+async fn create_review_carries_no_ancestor_whose_stored_proof_is_unchecked() {
+    let f = fixture().await;
+    f.request("unsent", None).await;
+    f.leaving(&f.competitor).await;
+    f.unchecked(&f.source).await;
+    f.txid_only_beef().await;
+
+    f.checked(&f.source).await;
+    let beef = f.whole_beef().await;
+    let carried = beef.find_txid(crate::tid(&f.source)).unwrap();
+    assert!(carried.raw_tx().is_some());
+}
+
+/// The same of an ancestor whose path only the bundle of the competitor's
+/// request holds.
+#[tokio::test]
+async fn create_review_carries_no_ancestor_whose_path_is_the_request_bundles() {
+    let mut f = fixture().await;
+    let (ancestor, _) = f.with_unproven_ancestor().await;
+    f.seen(&ancestor).await;
+    f.txid_only_beef().await;
+
+    f.seen(&bundled_grandparent()).await;
+    let beef = f.whole_beef().await;
+    let carried = beef.find_txid(crate::tid(&bundled_grandparent())).unwrap();
+    assert!(carried.raw_tx().is_some());
+}
+
+/// The txid of the transaction `with_unproven_ancestor`'s bundle carries with
+/// a path; the store holds no row of it.
+fn bundled_grandparent() -> String {
+    super::test_support::txid_of(&seed_raw_tx())
 }
