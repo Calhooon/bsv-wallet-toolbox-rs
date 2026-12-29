@@ -14,6 +14,8 @@ use super::{
 };
 use crate::storage::sqlx::stored_rows::counted;
 
+#[path = "ended_roots.rs"]
+mod ended_roots;
 #[path = "review_proofs.rs"]
 mod review_proofs;
 
@@ -166,17 +168,6 @@ async fn update_by_ids_on(
 }
 
 impl StorageSqlx {
-    /// The chain evidence held for `txid`, but where another transaction's
-    /// checked proof has beaten it (`held.rs`).
-    async fn standing_evidence_for(&self, txid: &str) -> Result<Option<String>> {
-        let Some(evidence) = super::abort_action::chain_evidence_for(self, txid).await? else {
-            return Ok(None);
-        };
-        let mut conn = self.pool().acquire().await?;
-        let beaten = super::super::held::beaten_at_depth_on(&mut conn, txid).await?;
-        Ok((!beaten).then_some(evidence))
-    }
-
     pub(super) async fn review_status_for_user(
         &self,
         auth: &AuthId,
@@ -535,77 +526,13 @@ impl StorageSqlx {
         // sync left, and a descendant left because a broadcaster may hold it.
         // That one stands (`held.rs`): no failed root ends it, no source is
         // asked of it, and only the change it made is withheld, until a
-        // proof settles it. A root is a failed
-        // transaction whose req is `invalid` or `doubleSpend`, with no chain
-        // evidence, spent by a transaction neither `failed` nor `completed`
-        // (one not signed yet among them): by the coin's row, or by its bytes,
-        // as the records of what is built on an ended one have it
-        // (`contested_change`). Outside inputs are released only on
-        // verification. A root with a completed
-        // descendant, or a descendant with chain evidence, is left, but where
-        // a competitor's proof has beaten that one: its word is an old one.
-        let roots: Vec<(i64, String)> = sqlx::query_as(
-            r#"
-            WITH spent(maker, child) AS (
-              SELECT o.transaction_id, o.spent_by FROM outputs o WHERE o.spent_by IS NOT NULL
-              UNION ALL
-              SELECT o.transaction_id, json_extract(e.details, '$.transactionId')
-              FROM monitor_events e
-              CROSS JOIN outputs o ON o.output_id = json_extract(e.details, '$.outputId')
-              WHERE e.event = 'inputHeldByAnother' AND json_valid(e.details))
-            SELECT DISTINCT p.transaction_id, p.txid
-            FROM transactions p
-            JOIN proven_tx_reqs r ON r.txid = p.txid
-            JOIN spent ON spent.maker = p.transaction_id
-            JOIN transactions c ON c.transaction_id = spent.child
-            WHERE p.status = 'failed'
-              AND p.txid IS NOT NULL
-              AND r.status IN ('invalid', 'doubleSpend')
-              AND c.status NOT IN ('failed', 'completed')
-            ORDER BY p.transaction_id
-            "#,
-        )
-        .fetch_all(self.pool())
-        .await?;
+        // proof settles it. Which roots: `ended_roots`. Outside inputs are
+        // released only on verification.
+        let roots = self.ended_roots().await?;
         if !roots.is_empty() {
             let mut retired = 0usize;
             for (transaction_id, txid) in &roots {
-                if let Some(evidence) = self.standing_evidence_for(txid).await? {
-                    tracing::warn!(
-                        txid = %txid,
-                        evidence = %evidence,
-                        "review_status: a failed root with unproven descendants has chain evidence; descendants left"
-                    );
-                    continue;
-                }
-                // A descendant with chain evidence (a broadcaster's mined
-                // word, a proof) says the chain disagrees with the root's
-                // retirement: none is retired (review 4 G2; the unfail
-                // canary judges the root). A completed descendant makes the
-                // retirement refuse, so the root is skipped, uncounted, and
-                // the pass stays quiet (review 4 G3).
-                let descendants = self.poisoned_descendants(txid).await?;
-                if descendants.iter().any(|d| d.status == "completed") {
-                    tracing::debug!(
-                        txid = %txid,
-                        "review_status: a failed root has a completed descendant; descendants left"
-                    );
-                    continue;
-                }
-                let mut evidenced = None;
-                for descendant in &descendants {
-                    if let Some(evidence) = self.standing_evidence_for(&descendant.txid).await? {
-                        evidenced = Some((descendant.txid.clone(), evidence));
-                        break;
-                    }
-                }
-                if let Some((descendant, evidence)) = evidenced {
-                    tracing::debug!(
-                        txid = %txid,
-                        descendant = %descendant,
-                        evidence = %evidence,
-                        "review_status: a descendant of a failed root has chain evidence; descendants left"
-                    );
+                if !self.root_is_over(txid).await? {
                     continue;
                 }
                 let ended = self
