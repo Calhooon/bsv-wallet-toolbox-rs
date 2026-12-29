@@ -14,11 +14,8 @@ mod roads;
 use std::sync::Arc;
 
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
-use bsv_rs::transaction::{
-    Beef, ChainTracker, ChainTrackerError, MerklePath, Transaction, TransactionInput,
-    TransactionOutput,
-};
+use bsv_rs::script::{LockingScript, ProtocolEra};
+use bsv_rs::transaction::{ChainTracker, ChainTrackerError, MerklePath};
 use bsv_rs::wallet::{CreateActionOutput, InternalizeActionArgs, ListOutputsArgs, WalletInterface};
 use bsv_wallet_toolbox_rs::monitor::{reprove_anchor, ReproveOutcome};
 use bsv_wallet_toolbox_rs::services::TakenBy;
@@ -27,10 +24,10 @@ use bsv_wallet_toolbox_rs::{
     WalletStorageWriter,
 };
 use common::{
-    args, beef_paying_parts, derived_key, other_lock, p2pkh_bytes, paying_out, payment, services,
-    spend_beef_apart, Payment, Post, World, ORIGIN, RULE, WORTH,
+    args, derived_key, other_lock, p2pkh_bytes, paying_out, payment, services, spend_beef_apart,
+    Payment, Post, World, ORIGIN, RULE, WORTH,
 };
-use roads::{insertion, Did, Road, KEPT, OUT, ROADS};
+use roads::{insertion, over_an_unproven_parent, Did, Road, KEPT, OUT, ROADS};
 
 const NODE: Post = Post::Takes(TakenBy::Node);
 const BYTES: Post = Post::Takes(TakenBy::Broadcaster);
@@ -54,30 +51,6 @@ fn another(root: &PrivateKey) -> (InternalizeActionArgs, String) {
     let key = derived_key(root, &sender, "cHJlZml4", "c3VmZml4");
     let lock = LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap();
     let (beef, txid) = spend_beef_apart(5, lock);
-    (args(beef, payment(&sender, "cHJlZml4", "c3VmZml4")), txid)
-}
-
-/// A payment to `root` whose bundle carries its parent with no proof.
-fn over_an_unproven_parent(root: &PrivateKey) -> (InternalizeActionArgs, String) {
-    let anyone = LockingScript::from_hex(&format!("14{}757551", "00".repeat(20))).unwrap();
-    let parent = beef_paying_parts(anyone);
-    let sender = PrivateKey::random().public_key();
-    let key = derived_key(root, &sender, "cHJlZml4", "c3VmZml4");
-    let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent.txid).unwrap(), 0);
-    input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
-    tx.inputs_mut().push(input);
-    tx.outputs_mut().push(TransactionOutput {
-        satoshis: Some(4_000),
-        locking_script: LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap(),
-        change: false,
-    });
-    let txid = tx.id();
-    let mut beef = Beef::from_binary(&parent.beef).unwrap();
-    beef.merge_raw_tx(tx.to_binary(), None).unwrap();
-    let beef = beef
-        .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-        .unwrap();
     (args(beef, payment(&sender, "cHJlZml4", "c3VmZml4")), txid)
 }
 
@@ -354,45 +327,116 @@ impl ChainTracker for AnyRoot {
     }
 }
 
-/// A payment whose bundle carried a parent with no proof is counted on a
-/// node's word, and spent by no action before its own proof is checked: not by
-/// one that names the rule, on no road, at no setting. One that names its coin
-/// is told that the coin waits for that proof.
-#[tokio::test]
-async fn a_payment_over_an_unproven_parent_waits_for_its_proof() {
-    for least in [
-        ReceivedTake::Node,
-        ReceivedTake::NodeCounted,
-        ReceivedTake::CheckedProof,
-    ] {
-        for road in ROADS {
-            let mut w = World::asking(&[BYTES], &["unknown"], least).await;
-            let (mut paid, txid) = over_an_unproven_parent(&w.root);
-            let kept = road == Road::Inputs;
-            if kept {
-                paid.outputs = vec![insertion()];
-            }
+/// How a payment arrived, or what the store can tell of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    OverUnproven,
+    /// The record is there and says nothing.
+    NotKnown,
+    /// There is no record.
+    NoRecord,
+}
+
+const ARRIVALS: [Arrival; 3] = [Arrival::OverUnproven, Arrival::NotKnown, Arrival::NoRecord];
+const SETTINGS: [ReceivedTake; 3] = [
+    ReceivedTake::Node,
+    ReceivedTake::NodeCounted,
+    ReceivedTake::CheckedProof,
+];
+
+impl World {
+    /// A wallet at `least` holding a payment over a parent with no proof, a
+    /// node's word on record where `node`, else a broadcaster's.
+    async fn over_unproven(least: ReceivedTake, road: Road, arrival: Arrival, node: bool) -> Self {
+        let mut w = Self::asking(&[BYTES], &["unknown"], least).await;
+        let (mut paid, txid) = over_an_unproven_parent(&w.root);
+        if road == Road::Inputs {
+            paid.outputs = vec![insertion()];
+        }
+        if node {
             w.receives(paid, &txid).await;
-            w.paid.txid = txid.clone();
+        } else {
+            let _ = w.wallet.internalize_action(paid, Some(ORIGIN)).await;
+            // The mock's answers name the payment of `World` alone.
+            let word = w.store().record_broadcast_seen(&txid, "arc", "accepted");
+            word.await.unwrap();
+        }
+        w.paid.txid = txid;
+        match arrival {
+            Arrival::OverUnproven => {}
+            Arrival::NotKnown => {
+                w.run("UPDATE action_records SET over_unproven = NULL")
+                    .await
+            }
+            Arrival::NoRecord => w.run("DELETE FROM action_records").await,
+        }
+        w
+    }
+}
+
+/// A payment whose bundle carried a parent with no proof, or whose arrival the
+/// store cannot tell, on a node's word: an action that names the rule spends
+/// its coin exactly where it would that of a payment over proven parents, at
+/// every setting; one that names none is refused on every road. On a
+/// broadcaster's word alone neither reaches it.
+#[tokio::test]
+async fn the_table_of_a_payment_over_an_unproven_parent() {
+    let mut wrong = Vec::new();
+    let mut cells = 0;
+    for least in SETTINGS {
+        for arrival in ARRIVALS {
+            for node in [false, true] {
+                for road in ROADS {
+                    for named in [false, true] {
+                        let w = World::over_unproven(least, road, arrival, node).await;
+                        let labels = if named { &[RULE][..] } else { &[] };
+                        let did = w.does(road, labels).await;
+                        let name =
+                            format!("{least:?} {arrival:?} node={node} {road:?} named={named}");
+                        println!("CELL {name}: {did:?}");
+                        let word = if node { Word::Node } else { Word::Broadcaster };
+                        let should = if named && node && road != Road::Allocator {
+                            cell(least, word, road, true).1
+                        } else if road.picks() {
+                            Did::NotOffered
+                        } else {
+                            Did::PaymentHeld
+                        };
+                        if did != should {
+                            wrong.push(format!("{name}: {did:?}, not {should:?}"));
+                        }
+                        cells += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 180);
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// An action that names no rule waits for the payment's own proof on every
+/// road, the opening's read of the bundle changing nothing; one that names the
+/// coin is told so. Its proof checked, it is any coin.
+#[tokio::test]
+async fn a_payment_over_an_unproven_parent_waits_for_its_proof_where_no_rule_is_named() {
+    for least in SETTINGS {
+        for road in ROADS {
+            let w = World::over_unproven(least, road, Arrival::OverUnproven, true).await;
+            let txid = w.paid.txid.clone();
             let counted = if least == ReceivedTake::CheckedProof {
                 0
             } else {
                 4_000
             };
+            let kept = road == Road::Inputs;
             assert_eq!(w.counted(kept).await, counted, "{least:?} {road:?}");
-            let waits = |w: World, at: &'static str| async move {
-                let refused = if road.picks() {
-                    Did::NotOffered
-                } else {
-                    Did::PaymentHeld
-                };
-                for labels in [&[][..], &[RULE]] {
-                    let did = w.does(road, labels).await;
-                    assert_eq!(did, refused, "{least:?} {road:?} {labels:?}: {at}");
-                }
-                w
+            let refused = if road.picks() {
+                Did::NotOffered
+            } else {
+                Did::PaymentHeld
             };
-            w = waits(w, "a node holds it").await;
+            assert_eq!(w.does(road, &[]).await, refused, "{least:?} {road:?}");
             // The record gone, as a store an earlier version wrote holds none:
             // the opening reads it from the bundle.
             for sql in [
@@ -400,13 +444,13 @@ async fn a_payment_over_an_unproven_parent_waits_for_its_proof() {
                 "DELETE FROM action_records",
             ] {
                 w.run(sql).await;
-                w = waits(w, "not known").await;
+                assert_eq!(w.does(road, &[]).await, refused, "{least:?} {road:?} {sql}");
                 w.store().make_available().await.unwrap();
-                w = waits(w, sql).await;
+                assert_eq!(w.does(road, &[]).await, refused, "{least:?} {road:?} {sql}");
             }
             if road == Road::MustSpend {
                 let coin = [w.coin_of(&txid, road).await.0];
-                let named = paying_out(OUT, &[RULE]);
+                let named = paying_out(OUT, &[]);
                 let named = w
                     .wallet
                     .create_action_offering(named, Some(ORIGIN), &coin, &coin);
@@ -429,6 +473,49 @@ async fn a_payment_over_an_unproven_parent_waits_for_its_proof() {
                 .unwrap();
             let mined = w.does(road, &[]).await;
             assert_eq!(mined, Did::Spent { labelled: false }, "{least:?} {road:?}");
+        }
+    }
+}
+
+/// The change of an action that spent such a coin under the label is the
+/// wallet's own, as that of any action under the label: spent with no label at
+/// the default, and held to the label at the other two settings.
+#[tokio::test]
+async fn the_change_over_such_a_payment_is_as_that_of_any_action_under_the_label() {
+    for least in SETTINGS {
+        for road in [Road::Pick, Road::MustSpend, Road::Allocator] {
+            for unproven in [false, true] {
+                let mut w = if unproven {
+                    World::over_unproven(least, Road::MustSpend, Arrival::OverUnproven, true).await
+                } else {
+                    World::standing_on(least, Word::Node, false).await
+                };
+                let coin = [w.coin_of(&w.paid.txid, Road::MustSpend).await.0];
+                let mut args = paying_out(OUT, &[RULE]);
+                args.options.as_mut().unwrap().no_send = Some(false);
+                let made = w
+                    .wallet
+                    .create_action_offering(args, Some(ORIGIN), &coin, &coin);
+                let txid = made.await.unwrap().txid.unwrap().to_string();
+                let taken = BroadcastOutcome::Success;
+                w.store()
+                    .update_transaction_status_after_broadcast(&txid, &taken)
+                    .await
+                    .unwrap();
+                w.paid.txid = txid;
+
+                let name = format!("{least:?} {road:?} unproven={unproven}");
+                let plain = match (least, road.picks()) {
+                    (ReceivedTake::Node, _) => Did::Spent { labelled: false },
+                    (_, true) => Did::NotOffered,
+                    (_, false) => Did::NotNamed,
+                };
+                assert_eq!(w.does(road, &[]).await, plain, "{name}");
+                if least != ReceivedTake::Node && road != Road::Allocator {
+                    let spent = Did::Spent { labelled: true };
+                    assert_eq!(w.does(road, &[RULE]).await, spent, "{name}");
+                }
+            }
         }
     }
 }
@@ -460,9 +547,10 @@ async fn a_payment_an_earlier_version_or_a_sync_wrote_is_spent_on_a_nodes_word()
 
 /// Two payments a node holds, one over proven parents and one over a parent
 /// with no proof, in a store that has no record of how either arrived. Opened
-/// read-only it cannot read and record it: neither coin is offered, and one
-/// named is refused as a coin that waits for its proof. Opened writable once,
-/// the first is spent and the second waits still.
+/// read-only it cannot read and record it: neither coin is offered to an action
+/// that names no rule, and one named is refused as a coin that waits for its
+/// proof. Opened writable once, the first is spent and the second waits still,
+/// until an action names the rule.
 #[tokio::test]
 async fn a_store_opened_read_only_holds_a_payment_whose_arrival_is_not_recorded() {
     let dir = tempfile::tempdir().unwrap();
@@ -508,11 +596,12 @@ async fn a_store_opened_read_only_holds_a_payment_whose_arrival_is_not_recorded(
                 assert_eq!(w.does(Road::Pick, &[]).await, spent, "{name}");
                 continue;
             }
-            for labels in [&[][..], &[RULE]] {
-                let did = w.does(Road::Pick, labels).await;
-                assert_eq!(did, Did::NotOffered, "{name} {labels:?}");
-                let did = w.does(Road::MustSpend, labels).await;
-                assert_eq!(did, Did::PaymentHeld, "{name} {labels:?}");
+            assert_eq!(w.does(Road::Pick, &[]).await, Did::NotOffered, "{name}");
+            let did = w.does(Road::MustSpend, &[]).await;
+            assert_eq!(did, Did::PaymentHeld, "{name}");
+            if mode == "rw" {
+                let spent = Did::Spent { labelled: true };
+                assert_eq!(w.does(Road::Pick, &[RULE]).await, spent, "{name}");
             }
         }
     }
