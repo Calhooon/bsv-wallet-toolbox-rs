@@ -9,16 +9,22 @@ use super::named_input_tests::{
 };
 use super::own_word_tests::supply_source;
 use super::Wallet;
-use crate::services::mock::MockWalletServices;
+use crate::services::mock::{success_post_beef_result, MockResponse, MockWalletServices};
+use crate::storage::{
+    BroadcastOutcome, WalletStorageProvider, WalletStorageReader, WalletStorageWriter,
+};
 use crate::StorageSqlx;
 use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
 use bsv_rs::transaction::{
     Beef, ChainTracker, ChainTrackerError, MerklePath, Transaction, TransactionInput,
     TransactionOutput,
 };
-use bsv_rs::wallet::{CreateActionArgs, CreateActionInput, Outpoint, WalletInterface};
+use bsv_rs::wallet::{
+    BasketInsertion, CreateActionArgs, CreateActionInput, InternalizeActionArgs, InternalizeOutput,
+    Outpoint, SignActionArgs, SignActionSpend, WalletInterface, WalletPayment,
+};
 use bsv_rs::{TransportFault, WalletFaultFamily, WalletRefusalClass};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 type Answer = Result<bool, ChainTrackerError>;
@@ -209,62 +215,124 @@ async fn create_refuses_an_assembled_root_the_headers_refuse() {
     assert_refused_root(&error, &root, height);
 }
 
+/// How the wallet takes the coin of `bundled_parent_scene`: as a payment, its
+/// change from then on, or into a basket, the caller's to name.
+fn taken_as(wallet: &Wallet<StorageSqlx, MockWalletServices>, payment: bool) -> InternalizeOutput {
+    let remittance = WalletPayment {
+        derivation_prefix: "cHJlZml4".into(),
+        derivation_suffix: "c3VmZml4".into(),
+        sender_identity_key: wallet.identity_key().to_string(),
+    };
+    let insertion = BasketInsertion {
+        basket: "kept".into(),
+        custom_instructions: None,
+        tags: None,
+    };
+    let protocol = ["basket insertion", "wallet payment"][usize::from(payment)];
+    InternalizeOutput {
+        output_index: 0,
+        protocol: protocol.into(),
+        payment_remittance: payment.then_some(remittance),
+        insertion_remittance: (!payment).then_some(insertion),
+    }
+}
+
+/// A transaction that spends output 0 of each of `sources`, its one output
+/// of `satoshis` locked by `lock`.
+fn spending(sources: &[&str], satoshis: u64, lock: LockingScript) -> Transaction {
+    let mut tx = Transaction::new();
+    for txid in sources {
+        let mut input = TransactionInput::new(crate::tid(txid), 0);
+        input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
+        tx.inputs_mut().push(input);
+    }
+    tx.outputs_mut().push(TransactionOutput {
+        satoshis: Some(satoshis),
+        locking_script: lock,
+        change: false,
+    });
+    tx
+}
+
+/// A transaction only a bundle brings the wallet, by `tag`, and the height of
+/// its proof. Anyone spends its output.
+fn bundled_parent(
+    wallet: &Wallet<StorageSqlx, MockWalletServices>,
+    tag: u32,
+) -> (Transaction, u32) {
+    let lock = LockingScript::from_hex("7551").unwrap();
+    let source = format!("{:064x}", 76 + tag);
+    let parent = spending(&[&source], 100_000, lock);
+    (parent, above_genesis(wallet, tag))
+}
+
+/// The bundle of `parents`, each with its proof.
+fn bundle_of(parents: &[(Transaction, u32)]) -> Beef {
+    let mut bundle = Beef::new();
+    for (parent, height) in parents {
+        let proof = MerklePath::from_coinbase_txid(crate::tid(&parent.id()), *height);
+        let proof = bundle.merge_bump(proof);
+        let raw = parent.to_binary();
+        bundle.merge_raw_tx(raw, Some(proof)).unwrap();
+    }
+    bundle
+}
+
 /// The wallet's only coin, unproven, its parent's bytes and proof in the
-/// coin's stored bundle and nowhere else: the outpoint, the parent's txid and
-/// the proof's height. With `other_parent`, the coin spends a second
-/// transaction too, which neither the bundle nor the store holds.
+/// coin's stored bundle and nowhere else: a payment received through the door
+/// while the headers answered, which a node holds, so any action may spend it.
+/// Answers the outpoint, the parent's txid and the proof's height.
 async fn bundled_parent_scene(
     wallet: &Wallet<StorageSqlx, MockWalletServices>,
-    other_parent: Option<&str>,
+    payment: bool,
 ) -> (String, String, u32) {
-    let spending = |sources: &[(&str, u32)]| {
-        let mut tx = Transaction::new();
-        for (txid, vout) in sources {
-            let mut input = TransactionInput::new(crate::tid(txid), *vout);
-            input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
-            tx.inputs_mut().push(input);
-        }
-        tx.outputs_mut().push(TransactionOutput {
-            satoshis: Some(100_000),
-            locking_script: LockingScript::from_binary(&own_lock(wallet)).unwrap(),
-            change: false,
-        });
-        tx
+    let (parent, height) = bundled_parent(wallet, 1);
+    let lock = LockingScript::from_binary(&own_lock(wallet)).unwrap();
+    let coin = spending(&[&parent.id()], 100_000, lock);
+    let (parent_txid, txid) = (parent.id(), coin.id());
+    let mut bundle = bundle_of(&[(parent, height)]);
+    bundle.merge_raw_tx(coin.to_binary(), None).unwrap();
+
+    // The door's post is answered with a node's word of the payment.
+    let store = wallet.storage();
+    let usual = store.get_services().unwrap();
+    let held_by_a_node = success_post_beef_result("a node", &[&txid]);
+    let door = MockWalletServices::builder()
+        .post_beef_response(MockResponse::Success(vec![held_by_a_node]))
+        .build();
+    store.set_services(Arc::new(door));
+    let args = InternalizeActionArgs {
+        tx: bundle.to_binary_atomic(crate::tid(&txid)).unwrap(),
+        outputs: vec![taken_as(wallet, payment)],
+        description: "a payment received".into(),
+        labels: None,
+        seek_permission: None,
     };
-    let output_id = fund_tagged(wallet, &own_lock(wallet), 1).await;
-    let height = above_genesis(wallet, 1);
-    let parent = spending(&[(&format!("{:064x}", 77), 0xffff_ffff)]);
-    let mut sources = vec![(parent.id(), 0)];
-    sources.extend(other_parent.map(|txid| (txid.to_string(), 0)));
-    let sources: Vec<(&str, u32)> = sources.iter().map(|(t, v)| (t.as_str(), *v)).collect();
-    let coin = spending(&sources);
-    let mut bundle = Beef::new();
-    let proof = MerklePath::from_coinbase_txid(crate::tid(&parent.id()), height);
-    let proof = bundle.merge_bump(proof);
-    bundle
-        .merge_raw_tx(parent.to_binary(), Some(proof))
-        .unwrap();
-    let writer = wallet.storage().writer();
-    sqlx::query("DELETE FROM proven_txs")
-        .execute(writer)
-        .await
-        .unwrap();
-    sqlx::query(
-        "UPDATE transactions SET status = 'unproven', txid = ?, raw_tx = ?, input_beef = ?",
+    let taken = wallet.internalize_action(args, Some(ORIGINATOR)).await;
+    assert!(taken.unwrap().accepted);
+    store.set_services(usual);
+
+    let elsewhere: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM proven_txs) + \
+         (SELECT COUNT(*) FROM transactions WHERE txid <> ? OR status <> 'unproven')",
     )
-    .bind(coin.id())
-    .bind(coin.to_binary())
-    .bind(bundle.to_binary().unwrap())
-    .execute(writer)
+    .bind(&txid)
+    .fetch_one(store.pool())
     .await
     .unwrap();
-    sqlx::query("UPDATE outputs SET txid = ? WHERE output_id = ?")
-        .bind(coin.id())
-        .bind(output_id)
-        .execute(writer)
-        .await
-        .unwrap();
-    (format!("{}.0", coin.id()), parent.id(), height)
+    assert_eq!(elsewhere, 0, "the coin's own row and no proof");
+    (format!("{txid}.0"), parent_txid, height)
+}
+
+/// The input of an action that names `outpoint`, its script given later.
+fn named(outpoint: &str) -> CreateActionInput {
+    CreateActionInput {
+        outpoint: Outpoint::from_string(outpoint).unwrap(),
+        input_description: "a coin the caller names".into(),
+        unlocking_script_length: Some(107),
+        unlocking_script: None,
+        sequence_number: None,
+    }
 }
 
 /// The refusal of a coin whose stored ancestry lacks `missing`.
@@ -288,14 +356,14 @@ fn assert_unspendable(error: &bsv_rs::Error, outpoint: &str, missing: &str) {
 #[tokio::test]
 async fn create_answers_a_fault_for_a_bundled_root_nobody_could_look_up() {
     let (_dir, wallet) = wallet().await;
-    let (_, _, height) = bundled_parent_scene(&wallet, None).await;
+    let (_, _, height) = bundled_parent_scene(&wallet, true).await;
     faults_then_created(&wallet, &payment(1_000), height).await;
 }
 
 #[tokio::test]
 async fn create_refuses_a_coin_whose_bundled_root_the_headers_refuse() {
     let (_dir, wallet) = wallet().await;
-    let (outpoint, parent, height) = bundled_parent_scene(&wallet, None).await;
+    let (outpoint, parent, height) = bundled_parent_scene(&wallet, true).await;
     let error = refused(&wallet, &payment(1_000), [Ok(false)], height).await;
     assert_unspendable(&error, &outpoint, &parent);
 }
@@ -304,26 +372,64 @@ async fn create_refuses_a_coin_whose_bundled_root_the_headers_refuse() {
 #[tokio::test]
 async fn create_answers_the_fault_when_the_bundled_root_is_confirmed_a_question_later() {
     let (_dir, wallet) = wallet().await;
-    let (_, _, height) = bundled_parent_scene(&wallet, None).await;
+    let (_, _, height) = bundled_parent_scene(&wallet, true).await;
     let silent = Err(ChainTrackerError::Other("unavailable".into()));
     let error = refused(&wallet, &payment(1_000), [silent, Ok(true)], height).await;
     assert!(matches!(error, bsv_rs::Error::WalletFault(_)), "{error:?}");
 }
 
 /// The coin lacks an ancestor whatever the headers would say: the refusal.
+/// The coin is the change of the wallet's own action over two transactions of
+/// the caller's `inputBEEF`, one since lost from the bundle the store kept.
+/// Such a bundle holds what the action spends and not the action, so what is
+/// left of it still reads whole and its root is asked; a received payment's
+/// carries the payment, and is found short before any root is.
 #[tokio::test]
 async fn create_refuses_a_coin_that_lacks_an_ancestor_while_the_headers_are_silent() {
     let (_dir, wallet) = wallet().await;
-    let gone = "ee".repeat(32);
-    let (outpoint, parent, height) = bundled_parent_scene(&wallet, Some(&gone)).await;
+    let store = wallet.storage();
+    let mut parents = vec![bundled_parent(&wallet, 1), bundled_parent(&wallet, 2)];
+    let mut args = payment(1_000);
+    args.options.as_mut().unwrap().no_send = Some(false);
+    args.input_beef = Some(bundle_of(&parents).to_binary().unwrap());
+    let input = |(tx, _): &(Transaction, u32)| named(&format!("{}.0", tx.id()));
+    args.inputs = Some(parents.iter().map(input).collect());
+    let made = wallet.create_action(args, Some(ORIGINATOR)).await;
+    let reference = made.unwrap().signable_transaction.unwrap().reference;
+    let spend = SignActionSpend {
+        unlocking_script: vec![0],
+        sequence_number: None,
+    };
+    let signing = SignActionArgs {
+        reference: bsv_rs::primitives::to_base64(&reference),
+        spends: HashMap::from([(0, spend.clone()), (1, spend)]),
+        options: None,
+    };
+    let signed = wallet.sign_action(signing, Some(ORIGINATOR)).await;
+    let coin = signed.unwrap().txid.unwrap().to_string();
+    store
+        .update_transaction_status_after_broadcast(&coin, &BroadcastOutcome::Success)
+        .await
+        .unwrap();
+
+    let gone = parents.pop().unwrap().0.id();
+    let (parent, height) = (parents[0].0.id(), parents[0].1);
+    let left = bundle_of(&parents).to_binary().unwrap();
+    for row in [
+        "UPDATE transactions SET input_beef = ?",
+        "UPDATE proven_tx_reqs SET input_beef = ?",
+    ] {
+        let done = sqlx::query(row).bind(&left).execute(store.writer()).await;
+        assert_eq!(done.unwrap().rows_affected(), 1, "{row}");
+    }
     let silent = Err(ChainTrackerError::Other("unavailable".into()));
     let error = refused(&wallet, &payment(1_000), [silent], height).await;
     let bsv_rs::Error::WalletRefusal { message, .. } = &error else {
         panic!("expected a refusal, got {error:?}");
     };
-    let named = |a: &str, b: &str| message.contains(&format!("[{a},{b}]"));
-    assert!(message.starts_with(&format!("Unspendable coin: {outpoint}: ")));
-    assert!(named(&gone, &parent) || named(&parent, &gone), "{message}");
+    let lacks = |a: &str, b: &str| message.contains(&format!("[{a},{b}]"));
+    assert!(message.starts_with(&format!("Unspendable coin: {coin}.")));
+    assert!(lacks(&gone, &parent) || lacks(&parent, &gone), "{message}");
 }
 
 /// The same coin named by the caller, with no `inputBEEF`: the fault, and the
@@ -331,20 +437,9 @@ async fn create_refuses_a_coin_that_lacks_an_ancestor_while_the_headers_are_sile
 #[tokio::test]
 async fn create_answers_a_fault_for_a_named_coin_with_a_bundled_root() {
     let (_dir, wallet) = wallet().await;
-    let (outpoint, parent, height) = bundled_parent_scene(&wallet, None).await;
-    // The caller's to name: a coin of no basket, not the wallet's change.
-    sqlx::query("UPDATE outputs SET change = 0, type = 'custom', purpose = '', basket_id = NULL")
-        .execute(wallet.storage().writer())
-        .await
-        .unwrap();
+    let (outpoint, parent, height) = bundled_parent_scene(&wallet, false).await;
     let mut args = payment(1_000);
-    args.inputs = Some(vec![CreateActionInput {
-        outpoint: Outpoint::from_string(&outpoint).unwrap(),
-        input_description: "the wallet's own coin".into(),
-        unlocking_script: None,
-        unlocking_script_length: Some(107),
-        sequence_number: None,
-    }]);
+    args.inputs = Some(vec![named(&outpoint)]);
     let silent = Err(ChainTrackerError::Other("unavailable".into()));
     let error = refused(&wallet, &args, [silent], height).await;
     assert!(matches!(error, bsv_rs::Error::WalletFault(_)), "{error:?}");
@@ -361,7 +456,7 @@ async fn create_answers_a_fault_for_a_named_coin_with_a_bundled_root() {
 #[tokio::test]
 async fn create_answers_a_fault_for_a_bundled_root_over_a_failed_row() {
     let (_dir, wallet) = wallet().await;
-    let (_, parent, height) = bundled_parent_scene(&wallet, None).await;
+    let (_, parent, height) = bundled_parent_scene(&wallet, true).await;
     sqlx::query(
         "INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, description, txid) \
          VALUES (?, 'failed', 'the-parent', 1, 0, 'the parent, ended', ?)",
