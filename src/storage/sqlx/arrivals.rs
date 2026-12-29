@@ -5,8 +5,9 @@
 //!
 //! The receive door writes it with a row that waits for its proof. One an
 //! earlier version or a sync wrote, or whose proof was taken away, has none:
-//! it is read from the bundle the row keeps (`transactions.input_beef`), at the
-//! opening of the store, in the sync's write or in the write that takes the
+//! it is read once from the bundle the row keeps (`transactions.input_beef`),
+//! at the opening of the store, in the sync's write or in the write that takes
+//! the proof. A bundle that cannot be read is recorded as over a parent with no
 //! proof.
 
 use std::collections::HashSet;
@@ -15,7 +16,7 @@ use bsv_rs::transaction::beef_stream::{Element, Hash32};
 use bsv_rs::transaction::BeefStream;
 use sqlx::SqliteConnection;
 
-use super::stored_rows::{get, Unreadable};
+use super::stored_rows::get;
 use super::StorageSqlx;
 use crate::storage::beef_verification::over_unproven;
 use crate::Result;
@@ -60,7 +61,7 @@ fn read_bundle(beef: &[u8], txid: &str) -> Option<bool> {
 pub(super) async fn record_on(
     conn: &mut SqliteConnection,
     transaction_id: i64,
-    txid: &str,
+    txid: Option<&str>,
     over_unproven: bool,
 ) -> Result<()> {
     sqlx::query(
@@ -77,11 +78,12 @@ pub(super) async fn record_on(
 }
 
 /// What the bundle of each row with no record tells, read one at a time. One
-/// that cannot be read is left out, and keeps no record.
-async fn unread_on(conn: &mut SqliteConnection) -> Result<Vec<(i64, String, bool)>> {
+/// that cannot be read, or does not carry the payment, is told as over a parent
+/// with no proof: the payment waits for its proof, and the bundle is not read
+/// again.
+async fn unread_on(conn: &mut SqliteConnection) -> Result<Vec<(i64, Option<String>, bool)>> {
     let rows: Vec<i64> = sqlx::query_scalar(UNREAD).fetch_all(&mut *conn).await?;
-    let mut read = Vec::new();
-    let mut left = Unreadable::default();
+    let mut read = Vec::with_capacity(rows.len());
     for id in rows {
         let row = sqlx::query(
             "SELECT transaction_id, txid, input_beef FROM transactions WHERE transaction_id = ?",
@@ -89,15 +91,12 @@ async fn unread_on(conn: &mut SqliteConnection) -> Result<Vec<(i64, String, bool
         .bind(id)
         .fetch_one(&mut *conn)
         .await?;
-        let held = get::<Option<String>>(&row, "txid")
-            .and_then(|txid| Ok((txid.unwrap_or_default(), get::<&[u8]>(&row, "input_beef")?)));
-        if let Some((txid, beef)) = left.or_left(held)? {
-            if let Some(over) = read_bundle(beef, &txid) {
-                read.push((id, txid, over));
-            }
-        }
+        let txid = get::<Option<String>>(&row, "txid").ok().flatten();
+        let beef = get::<&[u8]>(&row, "input_beef").ok();
+        let told = txid.as_deref().zip(beef);
+        let over = told.and_then(|(txid, beef)| read_bundle(beef, txid));
+        read.push((id, txid, over.unwrap_or(true)));
     }
-    left.warn();
     Ok(read)
 }
 
@@ -105,23 +104,69 @@ async fn unread_on(conn: &mut SqliteConnection) -> Result<Vec<(i64, String, bool
 /// away.
 pub(super) async fn read_unread_on(conn: &mut SqliteConnection) -> Result<()> {
     for (id, txid, over) in unread_on(conn).await? {
-        record_on(conn, id, &txid, over).await?;
+        record_on(conn, id, txid.as_deref(), over).await?;
     }
     Ok(())
 }
 
 impl StorageSqlx {
     /// At an opening: the rows an earlier version left. Where there is none
-    /// nothing is written, nor to a store opened read-only.
-    pub(super) async fn read_arrivals(&self) -> Result<()> {
+    /// nothing is written, nor to a store opened read-only. Answers how many
+    /// bundles were read.
+    pub(super) async fn read_arrivals(&self) -> Result<usize> {
         let read = unread_on(&mut *self.pool().acquire().await?).await?;
+        let bundles = read.len();
         if read.is_empty() || self.is_read_only().await? {
-            return Ok(());
+            return Ok(bundles);
         }
         let mut tx = self.write_tx().await?;
         for (id, txid, over) in read {
-            record_on(&mut tx, id, &txid, over).await?;
+            record_on(&mut tx, id, txid.as_deref(), over).await?;
         }
-        super::storage_sqlx::commit(tx).await
+        super::storage_sqlx::commit(tx).await?;
+        Ok(bundles)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{StorageSqlx, WalletStorageWriter};
+
+    /// A bundle that cannot be read is read at the first opening alone, and
+    /// its payment is recorded as one that waits for its proof.
+    #[tokio::test]
+    async fn a_bundle_that_cannot_be_read_is_read_once() {
+        let store = StorageSqlx::in_memory().await.unwrap();
+        store.migrate("arrivals", &"0".repeat(64)).await.unwrap();
+        store.make_available().await.unwrap();
+        let (user, _) = store.find_or_insert_user(&"a".repeat(66)).await.unwrap();
+        // Bytes that are no bundle, a cut one, a text, and one beside no txid.
+        for (n, (txid, beef)) in [
+            ("'11'", "X'DEADBEEF'"),
+            ("printf('%064d', 1)", "X'0100BEEF00'"),
+            ("printf('%064d', 2)", "'a text'"),
+            ("NULL", "X'0100BEEF0000'"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sql = format!(
+                "INSERT INTO transactions (user_id, status, reference, is_outgoing, description, \
+                 txid, input_beef) VALUES (?, 'unproven', 'r{n}', 0, 'a payment', {txid}, {beef})"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(user.user_id)
+                .execute(store.writer())
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.read_arrivals().await.unwrap(), 4);
+        assert_eq!(store.read_arrivals().await.unwrap(), 0, "read again");
+        let waits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM action_records WHERE over_unproven = 1")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(waits, 4);
     }
 }

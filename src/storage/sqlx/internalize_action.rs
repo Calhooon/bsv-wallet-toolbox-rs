@@ -548,7 +548,7 @@ pub async fn internalize_action_internal(
 
         let id = result.last_insert_rowid();
         if !proof_stored {
-            super::arrivals::record_on(&mut tx, id, &txid, over_unproven).await?;
+            super::arrivals::record_on(&mut tx, id, Some(&txid), over_unproven).await?;
         }
         id
     };
