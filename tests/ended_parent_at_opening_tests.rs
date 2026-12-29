@@ -51,9 +51,13 @@ async fn an_action_at_once_after_the_opening_takes_the_good_coin() {
 #[tokio::test]
 async fn the_opening_writes_the_records_alone_and_once() {
     for dump in [PROVEN, WAITING] {
-        // As an opening by a version that wrote no such record left it.
+        // As an opening by a version that wrote no such record left it,
+        // beside events of other kinds.
         let file = File::left_as(dump).await;
         let store = file.opened().await;
+        let others = "INSERT INTO monitor_events (event, details) VALUES \
+                      ('reviewStatus', 'a pass'), ('proofChecked', NULL)";
+        sqlx::query(others).execute(store.writer()).await.unwrap();
         let delete = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
         let deleted = sqlx::query(delete).execute(store.writer()).await.unwrap();
         println!("records of the first opening: {}", deleted.rows_affected());
@@ -68,7 +72,17 @@ async fn the_opening_writes_the_records_alone_and_once() {
         for table in ["transactions", "proven_tx_reqs", "outputs"] {
             println!("{table}: {} rows, the same", before[table].len());
         }
-        after.insert("monitor_events".into(), before["monitor_events"].clone());
+        // Every event that was there is there as it was, and what is new is
+        // the two records.
+        let events = after.get_mut("monitor_events").unwrap();
+        let new = events.split_off(before["monitor_events"].len());
+        assert_eq!(new.len(), 2, "{new:?}");
+        for (event, record) in new.iter().zip(&written) {
+            assert!(
+                event.contains(&format!("|'inputHeldByAnother'|'{record}'|")),
+                "{event}"
+            );
+        }
         assert_eq!(after, before);
 
         let opened = rows(&store).await;
@@ -272,4 +286,63 @@ async fn the_process_that_opens() {
     store.make_available().await.unwrap();
     println!("OPENED");
     close(store).await;
+}
+
+/// `migrate` alone, of a store never made available, writes the records too.
+#[tokio::test]
+async fn migrate_alone_writes_the_records() {
+    for dump in [PROVEN, WAITING] {
+        let file = File::left_as(dump).await;
+        let store = StorageSqlx::open(&file.path).await.unwrap();
+        store.migrate("older", &"1".repeat(64)).await.unwrap();
+        assert_eq!(records(&store).await.len(), 2);
+        close(store).await;
+    }
+}
+
+/// C spends P's coins by its bytes alone, as the index of inputs has them: a
+/// row of P's names no spender, or one that has ended. Neither the opening nor
+/// the status review looks at P then, and C's change is offered as before.
+/// Where a row of P's names any payment that stands, P is judged, and C is
+/// recorded by its bytes beside that one.
+#[tokio::test]
+async fn a_payment_the_index_alone_shows_is_found_beside_one_a_row_names() {
+    for (named, status, found) in [
+        ("NULL", "failed", false),
+        ("50", "failed", false),
+        ("50", "unproven", true),
+    ] {
+        let file = owing().await;
+        let mut raw = file.raw().await;
+        let displace = format!(
+            "INSERT INTO transactions \
+               (transaction_id, user_id, status, reference, is_outgoing, description, txid) \
+             VALUES (50, 1, '{status}', 'another', 1, '', '{}'); \
+             UPDATE outputs SET spent_by = {named} WHERE spent_by = 3",
+            "ab".repeat(32)
+        );
+        let displace = sqlx::raw_sql(sqlx::AssertSqlSafe(displace));
+        displace.execute(&mut raw).await.unwrap();
+        raw.close().await.unwrap();
+        let store = file.opened().await;
+        let of_c = |records: Vec<String>| {
+            let of_c = records
+                .iter()
+                .filter(|r| r.contains(r#""transactionId":3}"#));
+            of_c.count()
+        };
+        let expected = if found { 2 } else { 0 };
+        assert_eq!(
+            of_c(records(&store).await),
+            expected,
+            "{named} {status}, the opening"
+        );
+        MonitorStorage::review_status(&store).await.unwrap();
+        assert_eq!(
+            of_c(records(&store).await),
+            expected,
+            "{named} {status}, the review"
+        );
+        close(store).await;
+    }
 }

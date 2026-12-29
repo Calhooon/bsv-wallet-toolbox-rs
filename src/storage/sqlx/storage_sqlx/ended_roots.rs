@@ -9,6 +9,7 @@
 //! change of a payment built on an ended one, over which no action can be
 //! posted. So the opening writes what is missing ahead of the first call.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use sqlx::Connection;
@@ -61,8 +62,13 @@ const ROOTS: &str = concat!(
 /// record does. Every opening asks it, so it reads from the transactions that
 /// stand on, which are few however old the store is. An ended payment whose
 /// txid is no text names no request and is among them: it is left by name.
+///
+/// NOT FOUND, here or by [`ROOTS`]: one whose coins' rows name no payment that
+/// stands, though the bytes of one that does spend them (`tx_inputs`). That
+/// index is keyed by the coin, so to ask it is to read every failed payment at
+/// every opening.
 const NOT_RECORDED: &str = concat!(
-    "SELECT DISTINCT p.transaction_id, p.txid \
+    "SELECT p.transaction_id, p.txid \
      FROM transactions c \
      CROSS JOIN outputs o ON o.spent_by = c.transaction_id \
      CROSS JOIN transactions p ON p.transaction_id = o.transaction_id \
@@ -177,9 +183,13 @@ impl StorageSqlx {
     /// is built on it. One that cannot be judged goes to `left`.
     async fn owed(&self, left: &mut Unreadable) -> Result<Vec<(i64, spends::Line)>> {
         let roots = sqlx::query(NOT_RECORDED).fetch_all(self.pool()).await?;
-        let mut owed = Vec::new();
+        let (mut owed, mut judged) = (Vec::new(), HashSet::new());
         for row in &roots {
             let id: i64 = get(row, "transaction_id")?;
+            // One row a coin: a payment is judged once.
+            if !judged.insert(id) {
+                continue;
+            }
             match self.line_over(id, get(row, "txid")).await {
                 Ok(line) => owed.extend(line.map(|line| (id, line))),
                 Err(why) => left.leave(format!("the ended payment {id} is left: {why}")),
