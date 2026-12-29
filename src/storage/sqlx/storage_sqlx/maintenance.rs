@@ -5,7 +5,7 @@ use super::super::ended_line::{end_on, Ended, With};
 use super::super::held::HeldWord;
 use super::super::spends::built_on;
 use super::super::word_scope::BesideUnchecked;
-use super::stale_proofs::may_be_taken;
+use super::may_be_taken;
 use super::WriteOne;
 use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
