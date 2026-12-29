@@ -442,7 +442,9 @@ async fn retired_rows_on(
     match word {
         None => Ok(candidates.into_iter().map(|(id, ..)| id).collect()),
         Some(ask) => {
-            super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, now).await
+            let unchecked = super::super::word_scope::BesideUnchecked::Ends;
+            super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, unchecked, now)
+                .await
         }
     }
 }

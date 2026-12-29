@@ -133,6 +133,10 @@ where
     storage: Arc<S>,
     services: Arc<V>,
     options: MonitorOptions,
+    /// The unfail task re-checks locked inputs.
+    unfail_rechecks: bool,
+    /// The status review gives coins back.
+    review_gives_back: bool,
     running: Arc<AtomicBool>,
     task_handles: RwLock<HashMap<TaskType, JoinHandle<()>>>,
     /// Per-task health tracking, updated after each task run.
@@ -177,12 +181,50 @@ where
             storage,
             services,
             options,
+            unfail_rechecks: true,
+            review_gives_back: true,
             running: Arc::new(AtomicBool::new(false)),
             task_handles: RwLock::new(HashMap::new()),
             task_health: Arc::new(RwLock::new(HashMap::new())),
             instance_id,
             #[cfg(test)]
             panic_next: PanicNext::default(),
+        }
+    }
+
+    /// This monitor with its `unfail` task run without the re-check of
+    /// locked inputs ([`UnfailTask::without_recheck`]), by [`Monitor::start`]
+    /// and [`Monitor::run_once`] alike. It is a method and no field of
+    /// [`MonitorOptions`], which hosts write out in full:
+    /// `Monitor::with_options(storage, services, options).unfail_without_recheck()`.
+    pub fn unfail_without_recheck(mut self) -> Self {
+        self.unfail_rechecks = false;
+        self
+    }
+
+    fn unfail_task(&self) -> UnfailTask<S, V> {
+        let task = UnfailTask::new(self.storage.clone(), self.services.clone());
+        if self.unfail_rechecks {
+            task
+        } else {
+            task.without_recheck()
+        }
+    }
+
+    /// This monitor with its `review_status` task giving no coin back
+    /// ([`ReviewStatusTask::without_give_back`]), by [`Monitor::start`] and
+    /// [`Monitor::run_once`] alike.
+    pub fn review_status_without_give_back(mut self) -> Self {
+        self.review_gives_back = false;
+        self
+    }
+
+    fn review_status_task(&self) -> ReviewStatusTask<S> {
+        let task = ReviewStatusTask::new(self.storage.clone());
+        if self.review_gives_back {
+            task
+        } else {
+            task.without_give_back()
         }
     }
 
@@ -331,7 +373,7 @@ where
 
         // Start unfail task
         if self.options.tasks.unfail.enabled {
-            let task = UnfailTask::new(self.storage.clone(), self.services.clone());
+            let task = self.unfail_task();
             let handle =
                 self.spawn_task(TaskType::UnFail, Arc::new(task), &self.options.tasks.unfail);
             handles.insert(TaskType::UnFail, handle);
@@ -350,7 +392,7 @@ where
 
         // Start review_status task
         if self.options.tasks.review_status.enabled {
-            let task = ReviewStatusTask::new(self.storage.clone());
+            let task = self.review_status_task();
             let handle = self.spawn_task(
                 TaskType::ReviewStatus,
                 Arc::new(task),
@@ -520,7 +562,7 @@ where
         }
 
         if self.options.tasks.unfail.enabled {
-            let task = UnfailTask::new(self.storage.clone(), self.services.clone());
+            let task = self.unfail_task();
             let result = self.run_in_turn(TaskType::UnFail, &task).await?;
             results.insert(TaskType::UnFail, result);
         }
@@ -532,7 +574,7 @@ where
         }
 
         if self.options.tasks.review_status.enabled {
-            let task = ReviewStatusTask::new(self.storage.clone());
+            let task = self.review_status_task();
             let result = self.run_in_turn(TaskType::ReviewStatus, &task).await?;
             results.insert(TaskType::ReviewStatus, result);
         }
