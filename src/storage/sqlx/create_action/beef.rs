@@ -2,7 +2,7 @@ use super::beef_graph::{
     describe_invalid_beef, merge_beef_linked, needed_by_roots, prune_beef_to_roots,
 };
 use super::beef_storage::get_tx_with_proof;
-use super::beef_verification::{read_once, ReadOnce};
+use super::beef_verification::{one_coin_once, read_once, ReadOnce};
 use super::beef_walk::beef_bfs_walk;
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
@@ -466,15 +466,31 @@ async fn store_holds(conn: &mut SqliteConnection, txids: &[String]) -> Result<Ha
 /// `build_input_beef` assembled for the pre-check, its structure and roots
 /// already verified and no known txid trimmed, so every judged
 /// transaction's ancestry is whole. An empty set asks no word and no tip.
+///
+/// Whoever judged them, no unproven transaction spends a coin another one
+/// spends (`one_coin_once`): of the assembly and of the caller's BEEF as one,
+/// since the assembly leaves out what no input reaches, and of the caller's
+/// alone where nothing was assembled.
 pub(super) async fn judge_caller_beef(
     conn: &mut SqliteConnection,
     assembled: Option<&[u8]>,
     caller: Option<&[u8]>,
     word: &CallerWord<'_>,
 ) -> Result<()> {
-    let (Some(assembled), Some(caller)) = (assembled, caller) else {
-        return Ok(());
-    };
+    if let (Some(assembled), Some(caller)) = (assembled, caller) {
+        judge_brought(conn, assembled, caller, word).await?;
+    }
+    let bundles: Vec<&[u8]> = assembled.into_iter().chain(caller).collect();
+    one_coin_once(&bundles)
+}
+
+/// The word on what `caller` brings to `assembled`.
+async fn judge_brought(
+    conn: &mut SqliteConnection,
+    assembled: &[u8],
+    caller: &[u8],
+    word: &CallerWord<'_>,
+) -> Result<()> {
     // Under `a8-beef-bytes` (#556) each BEEF is read once; bytes either
     // stream refuses take the oracle below, its texts and its verdict.
     if super::beef_verification::a8_beef_bytes() {

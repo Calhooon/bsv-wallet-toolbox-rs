@@ -192,9 +192,10 @@ pub enum Error {
         /// The payment's txid.
         txid: String,
         /// The word it stands on: below a node's, or a node's where its proof
-        /// is waited for: it arrived over a transaction with no proof, or the
+        /// is waited for: it arrived over a transaction with no proof, the
         /// store holds the checked proof of another transaction that spends a
-        /// coin it spends.
+        /// coin it spends, or it is a confiscation transaction whose proof was
+        /// taken back.
         word: crate::storage::ReceivedWord,
     },
 
