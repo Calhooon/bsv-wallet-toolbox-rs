@@ -1,16 +1,22 @@
 //! The request of a payment that still stands is left by the purge, however
 //! old: beside another transaction whose stored proof is not checked, or was
 //! refused by the headers, the review after the proof is checked ends the
-//! payment. Once no row of its transaction stands it is purged at its age.
-//! Nothing is written to keep it, so a sync sends nothing for it.
+//! payment. The write that ends it stamps its request, whatever that reads, so
+//! the purge takes it at its age from the end and the pass for ended payments
+//! asks about it first. Nothing is written to keep the request of one that
+//! stands, so a sync sends nothing for it.
 
 use std::sync::{Arc, Mutex};
 
 use bsv_rs::transaction::{ChainTracker, ChainTrackerError};
-use chrono::{DateTime, Utc};
+use bsv_rs::wallet::AbortActionArgs;
+use chrono::{DateTime, Duration, Utc};
 
 use super::checked_evidence_tests::{checked, z_r_proven_unrecorded};
-use super::held_receipt_scope_tests::{output, r_raw, row, seed, Cell, HEIGHT, P_HEIGHT};
+use super::held_receipt_scope_tests::{
+    output, r_raw, row, seed, status_source, Cell, HEIGHT, P_HEIGHT,
+};
+use super::internalize_action::mark_internalized_tx_failed;
 use super::reorg_tests::{
     child_spending, insert_proven, single_leaf_bump, txid_of, COINBASE_HEX, COINBASE_TXID,
 };
@@ -18,7 +24,8 @@ use super::sync::entity_names as entity;
 use super::void_lineage_tests::serving;
 use super::StorageSqlx;
 use crate::managers::WalletStorageManager;
-use crate::monitor::tasks::{MonitorTask, PurgeTask, ReviewStatusTask, UnfailTask};
+use crate::monitor::tasks::{MonitorTask, PurgeTask, ReviewStatusTask, TaskType, UnfailTask};
+use crate::monitor::{Monitor, MonitorOptions};
 use crate::storage::traits::{
     PurgeParams, RequestSyncChunkArgs, SyncOffset, WalletStorageProvider, WalletStorageSync,
     WalletStorageWriter,
@@ -333,7 +340,7 @@ async fn rows_reading(c: &Cell, txid: &str, status: &str) -> i64 {
 
 /// Two received payments of one coin, neither proven, both requests `invalid`:
 /// eighty days on both stand and both requests are there. A third spend is
-/// mined and both end; the next purge takes both requests, each past its age.
+/// mined and both end: each request goes once its age has passed from there.
 #[tokio::test]
 async fn two_standing_payments_of_one_coin_keep_their_requests_until_they_end() {
     let (c, headers) = received().await;
@@ -366,10 +373,236 @@ async fn two_standing_payments_of_one_coin_keep_their_requests_until_they_end() 
         assert_eq!(rows_reading(&c, txid, "failed").await, 1);
         assert!(request_of(&c, txid).await.is_some(), "{txid}");
     }
-    after(&c, 1, false).await;
-    for txid in [&c.p, &r] {
-        assert_eq!(request_of(&c, txid).await, None, "{txid}");
+    for (hours, there) in [(1, true), (29 * 24, true), (24, false)] {
+        after(&c, hours, false).await;
+        for txid in [&c.p, &r] {
+            let kept = request_of(&c, txid).await.is_some();
+            assert_eq!(kept, there, "{txid}, {hours} hours on");
+        }
     }
+}
+
+/// One pass of a whole monitor, `hours` later: every task in its order, but
+/// the pass for ended payments where `unfail` is not.
+async fn a_monitors_pass(c: &Cell, hours: i64, unfail: bool) {
+    older(c, hours).await;
+    let mut options = MonitorOptions::default();
+    options.tasks.unfail.enabled = unfail;
+    let services = Arc::new(serving(&r_raw(), None).build());
+    let monitor = Monitor::with_options(Arc::new(c.s.clone()), services, options);
+    let ran = monitor.run_once().await.unwrap();
+    for task in [TaskType::ReviewStatus, TaskType::Purge] {
+        assert!(ran[&task].errors.is_empty(), "{:?}", ran[&task].errors);
+    }
+    assert_eq!(ran.contains_key(&TaskType::UnFail), unfail);
+}
+
+/// A received payment stands 31 days beside another's proof nobody checked,
+/// and the pass in which it is checked ends it: the request is there after
+/// that same pass, the next pass for ended payments asks about it, and with
+/// nobody asking it is purged once its age has passed from the end.
+#[tokio::test]
+async fn a_payment_that_ends_after_a_month_is_asked_about_before_its_request_is_purged() {
+    for asks in [true, false] {
+        let (c, headers) = received().await;
+        z_r_proven_unrecorded(&c, HEIGHT).await;
+        c.s.index_inputs_again().await.unwrap();
+        for _ in 0..31 {
+            a_monitors_pass(&c, 24, asks).await;
+            assert_eq!(payment(&c).await, ("sending".to_string(), true));
+        }
+        let stood = request(&c).await.unwrap().2;
+        assert!(stood < Utc::now() - Duration::days(30), "{stood}");
+
+        *headers.0.lock().unwrap() = Says::Carries;
+        a_monitors_pass(&c, 0, asks).await;
+        assert_eq!(payment(&c).await, ("failed".to_string(), false));
+        let ended = request(&c).await.expect("gone in the pass that ended it");
+        assert_eq!((ended.0.as_str(), ended.1), ("invalid", 0));
+
+        if asks {
+            a_monitors_pass(&c, 2, true).await;
+            let asked = request(&c).await.expect("gone before it was asked about");
+            assert_eq!((asked.0.as_str(), asked.1), ("invalid", 1), "asked once");
+            continue;
+        }
+        a_monitors_pass(&c, 29 * 24, false).await;
+        assert_eq!(request(&c).await.unwrap().1, 0, "29 days from the end");
+        a_monitors_pass(&c, 2 * 24, false).await;
+        assert_eq!(request(&c).await, None, "31 days from the end");
+    }
+}
+
+/// The writes that end a payment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// The review, on the request's word beside a checked proof.
+    Review,
+    /// A broadcaster's fatal word.
+    FatalWord,
+    /// The abort of an action never sent.
+    AbortPending,
+    /// The abort of an action offered and taken by nobody.
+    AbortBroadcast,
+    /// The end of the payment it is built on.
+    BuiltOn,
+    /// The retire of a chain, whose root it is.
+    Chain,
+    /// The receive door's refusal.
+    ReceiveDoor,
+    /// The host's retire.
+    Retire,
+    /// The offers of a received payment nobody took are over.
+    Hold,
+}
+
+/// The wallet's own action P alone, `status`.
+async fn own(status: &str) -> Cell {
+    let c = seed("sending").await;
+    for alone in [
+        "DELETE FROM outputs WHERE transaction_id = ?",
+        "DELETE FROM transactions WHERE transaction_id = ?",
+    ] {
+        let of = sqlx::query(alone).bind(c.y_row);
+        of.execute(c.s.writer()).await.unwrap();
+    }
+    let reads = sqlx::query("UPDATE transactions SET status = ? WHERE transaction_id = ?");
+    let reads = reads.bind(status).bind(c.x_row);
+    reads.execute(c.s.writer()).await.unwrap();
+    c
+}
+
+/// A request of `txid` reading `word`, as of now.
+async fn request_reading(c: &Cell, txid: &str, raw: &[u8], word: &str) {
+    sqlx::query(
+        "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, created_at, updated_at) \
+         VALUES (?1, ?2, 0, '{}', 0, '{}', ?3, ?4, ?4)",
+    )
+    .bind(txid)
+    .bind(word)
+    .bind(raw)
+    .bind(Utc::now())
+    .execute(c.s.writer())
+    .await
+    .unwrap();
+}
+
+/// Every end, by each word the request of the payment may read ahead of it:
+/// after the end the request's time is the end's.
+#[tokio::test]
+async fn every_end_of_a_payment_stamps_its_request() {
+    let table: [(End, &[&str]); 9] = [
+        (End::Review, &["invalid"]),
+        (
+            End::FatalWord,
+            &["unsent", "invalid", "doubleSpend", "failed"],
+        ),
+        (
+            End::AbortPending,
+            &["nosend", "invalid", "doubleSpend", "failed"],
+        ),
+        (End::AbortBroadcast, &["unsent", "invalid", "doubleSpend"]),
+        (End::BuiltOn, &["unsent", "invalid", "doubleSpend"]),
+        (End::Chain, &["unsent", "invalid", "doubleSpend"]),
+        (End::ReceiveDoor, &["unsent", "invalid", "doubleSpend"]),
+        (End::Retire, &["unsent", "invalid", "doubleSpend"]),
+        (End::Hold, &["unsent"]),
+    ];
+    let mut wrong = Vec::new();
+    for (end, words) in table {
+        for reads in words {
+            let c = match end {
+                End::Review | End::ReceiveDoor | End::Hold => received().await.0,
+                End::AbortPending => own("nosend").await,
+                _ => own("sending").await,
+            };
+            word(&c, reads).await;
+            let mut ending = c.p.clone();
+            if end == End::BuiltOn {
+                let raw = child_spending(&c.p);
+                ending = txid_of(&raw);
+                row(&c.s, &c.x, &ending, "sending", &raw, true).await;
+                word(&c, "unsent").await;
+                request_reading(&c, &ending, &raw, reads).await;
+            }
+            if end == End::Review {
+                z_r_proven_unrecorded(&c, HEIGHT).await;
+                let headers = Headers(Mutex::new(Says::Carries));
+                c.s.set_chain_tracker(Arc::new(headers)).await;
+            }
+            if end == End::Hold {
+                sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+                    .bind(r#"{"offers":{"posts":9,"lastAt":"2026-01-01T00:00:00Z","triedAt":"2026-01-01T00:00:00Z"}}"#)
+                    .bind(&c.p)
+                    .execute(c.s.writer())
+                    .await
+                    .unwrap();
+            }
+            c.s.index_inputs_again().await.unwrap();
+            older(&c, 40 * 24).await;
+
+            let services = status_source();
+            WalletStorageProvider::set_services(&c.s, services.clone());
+            let from = Utc::now();
+            match end {
+                End::Review => review(&c).await,
+                End::FatalWord | End::BuiltOn => {
+                    let ended = c.s.mark_transaction_rejected(&c.p, false).await;
+                    assert!(ended.unwrap(), "{end:?}, {reads}");
+                }
+                End::AbortPending | End::AbortBroadcast => {
+                    let reference = c.p.clone();
+                    let args = AbortActionArgs { reference };
+                    c.s.abort_action(&c.x, args).await.unwrap();
+                }
+                End::Chain => {
+                    let services = services.as_ref();
+                    let ran = c.s.retire_poisoned_chain(services, &c.p, "invalid", true);
+                    assert!(ran.await.unwrap().executed, "{reads}");
+                }
+                End::ReceiveDoor => mark_internalized_tx_failed(&c.s, &c.p).await.unwrap(),
+                End::Retire => {
+                    let ran =
+                        c.s.retire_undeliverable_txid(services.as_ref(), &c.p, "invalid");
+                    ran.await.unwrap();
+                }
+                End::Hold => {
+                    let least = std::time::Duration::ZERO;
+                    c.s.send_waiting_transactions(least).await.unwrap();
+                }
+            }
+            assert_eq!(
+                rows_reading(&c, &ending, "failed").await,
+                1,
+                "{end:?}, {reads}"
+            );
+            let (status, _, at) = request_of(&c, &ending).await.unwrap();
+            let over = ["invalid", "doubleSpend", "failed"].contains(&status.as_str());
+            assert!(over, "{end:?}, {reads}: {status}");
+            if at < from {
+                wrong.push(format!("{end:?} where the request reads {reads}: {at}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "the old time kept:\n{}", wrong.join("\n"));
+}
+
+/// One row of two ends and the other stands: its request is left as it is,
+/// and stamped in the write that ends the other.
+#[tokio::test]
+async fn a_request_is_stamped_by_the_end_of_the_last_row_that_stood() {
+    let c = seed("sending").await;
+    word(&c, "doubleSpend").await;
+    older(&c, 40 * 24).await;
+    let before = request(&c).await;
+    assert!(c.s.mark_transaction_rejected(&c.p, false).await.unwrap());
+    assert_eq!(rows_reading(&c, &c.p, "failed").await, 1);
+    assert_eq!(request(&c).await, before);
+
+    let from = Utc::now();
+    mark_internalized_tx_failed(&c.s, &c.p).await.unwrap();
+    assert_eq!(rows_reading(&c, &c.p, "failed").await, 2);
+    assert!(request(&c).await.unwrap().2 >= from);
 }
 
 /// The wallet's own row of the transaction beside the received one, whatever
