@@ -1,14 +1,12 @@
-use super::WriteOne;
 use super::{sequence_number_from_row, Result, Row, StorageSqlx, TableOutput};
 use crate::storage::sqlx::contested_change::leaving_out;
-use crate::storage::sqlx::create_action::{received_coin_clause, MANAGED_CHANGE_CLAUSE};
+use crate::storage::sqlx::create_action::{record_received_rule, MANAGED_CHANGE_CLAUSE};
 use crate::storage::sqlx::kept_script::KeptScripts;
+use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
 
-/// The received rule (R1 (d)) the public allocator binds: off. Its signature
-/// names no rule, so a received coin of a parent not `completed` is held, as
-/// the create door holds it for an action that does not name the rule
-/// (#304).
-const ALLOW_RECEIVED: bool = false;
+/// The public allocator's signature names no received rule (R1 (d)), so it
+/// is read as the create door reads an action that names none (#304).
+const NAMES_THE_RULE: bool = false;
 
 impl StorageSqlx {
     /// Find a spendable change output suitable for use as input.
@@ -17,9 +15,10 @@ impl StorageSqlx {
     /// `P2PKH`, `provided_by = 'storage'`, purpose `change` or `receive`,
     /// with a derivation prefix and suffix, its parent `completed`,
     /// `unproven`, or `sending` unless `exclude_sending` (the reference's
-    /// filters, #295). A received coin (`purpose = 'receive'`) is taken only
-    /// once its parent is `completed`: the charter's R1 (d) with the rule
-    /// off, as the create door's allocator applies it (#304).
+    /// filters, #295). A received coin (`purpose = 'receive'`) is taken as
+    /// the create door takes one for an action that names no rule
+    /// (`received_rule.rs`), after every other coin, and the transaction
+    /// given one below its proof carries the rule's label.
     ///
     /// The claim is the guarded `UPDATE` (`spendable = 1 AND spent_by IS
     /// NULL`), not the read: two callers never allocate the same coin. A
@@ -49,11 +48,13 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
-        let received = received_coin_clause();
+        let rule = self.unnamed_rule().await?;
+        let (received, received_last) = (rule.offered_clause(), rule.received_last());
         let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
         let base_query = format!(
             r#"
-            SELECT o.output_id, o.satoshis, o.vout, o.txid, o.locking_script
+            SELECT o.output_id, o.satoshis, o.vout, o.txid, o.locking_script,
+                   {RECEIVED_BELOW_PROOF}
             FROM outputs o
             JOIN transactions t ON o.transaction_id = t.transaction_id
             WHERE o.user_id = ?
@@ -66,7 +67,7 @@ impl StorageSqlx {
               {MANAGED_CHANGE_CLAUSE}
               {received}
               {not_withheld}
-            ORDER BY
+            ORDER BY {received_last}
               CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
               CASE WHEN o.satoshis >= ? THEN o.satoshis ELSE -o.satoshis END
             LIMIT 1
@@ -75,18 +76,17 @@ impl StorageSqlx {
 
         loop {
             #[allow(clippy::type_complexity)]
-            let row: Option<(i64, i64, i64, Option<String>, Option<Vec<u8>>)> =
+            let row: Option<(i64, i64, i64, Option<String>, Option<Vec<u8>>, bool)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(base_query.as_str()))
                     .bind(user_id)
                     .bind(basket_id)
                     .bind(transaction_id)
-                    .bind(ALLOW_RECEIVED)
                     .bind(target_satoshis)
                     .bind(target_satoshis)
                     .fetch_optional(&self.reader)
                     .await?;
 
-            let Some((output_id, _satoshis, _vout, _txid, locking_script)) = row else {
+            let Some((output_id, _satoshis, _vout, _txid, locking_script, received)) = row else {
                 return Ok(None);
             };
             // Ahead of the claim: a coin whose script is not held is not taken.
@@ -96,18 +96,23 @@ impl StorageSqlx {
 
             // Claim the output (allocated to this transaction) only if it is
             // still free: the read above holds no lock.
+            let mut write = self.of_user(user_id).write_tx().await?;
             let claimed = sqlx::query(
                 "UPDATE outputs SET spendable = 0, spent_by = ? \
                  WHERE output_id = ? AND spendable = 1 AND spent_by IS NULL",
             )
             .bind(transaction_id)
             .bind(output_id)
-            .write_on(&self.of_user(user_id))
+            .execute(&mut *write)
             .await?
             .rows_affected();
             if claimed == 0 {
                 continue;
             }
+            if received {
+                record_received_rule(&mut write, user_id, transaction_id).await?;
+            }
+            super::commit(write).await?;
 
             // Fetch the full output record
             let full_row = sqlx::query(
@@ -157,6 +162,11 @@ impl StorageSqlx {
         }
     }
 
+    /// The received rule the two calls here are read under.
+    async fn unnamed_rule(&self) -> Result<ReceivedRule> {
+        ReceivedRule::read_on(&mut *self.pool().acquire().await?, NAMES_THE_RULE).await
+    }
+
     /// Count the change outputs `allocate_change_input` would take for a
     /// user in a basket.
     ///
@@ -175,7 +185,7 @@ impl StorageSqlx {
         } else {
             "('completed', 'unproven', 'sending')"
         };
-        let received = received_coin_clause();
+        let received = self.unnamed_rule().await?.offered_clause();
         let not_withheld = leaving_out(&self.withheld_change_of(user_id).await?.ids);
         let count: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
@@ -195,7 +205,6 @@ impl StorageSqlx {
         )))
         .bind(user_id)
         .bind(basket_id)
-        .bind(ALLOW_RECEIVED)
         .fetch_one(self.pool())
         .await?;
 

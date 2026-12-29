@@ -13,7 +13,7 @@ use bsv_rs::wallet::*;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::storage::{RequestSyncChunkArgs, SyncOffset};
 use bsv_wallet_toolbox_rs::{
-    MonitorStorage, ProofIngestOutcome, StorageSqlx, Wallet, WalletStorageProvider,
+    MonitorStorage, ProofIngestOutcome, ReceivedTake, StorageSqlx, Wallet, WalletStorageProvider,
     WalletStorageSync, WalletStorageWriter,
 };
 
@@ -58,6 +58,15 @@ pub async fn open(root: &PrivateKey, key: &str) -> (StorageSqlx, W) {
         .await
         .unwrap();
     (store, w)
+}
+
+/// The host counts a payment on a node's word and spends it on its proof, so
+/// an action under the label takes received coins as any other: the first of
+/// two equal coins, and one more for its change where the action is covered.
+/// At the default they are taken last, and none for change.
+pub async fn takes_received_coins_as_any(store: &StorageSqlx) {
+    let least = ReceivedTake::NodeCounted;
+    store.set_received_take(least).await.unwrap();
 }
 
 /// One received coin of 9500 satoshis.

@@ -514,7 +514,8 @@ mod sync_received {
         let basket_id = output.get("basket_id");
         let output_id = output.get("output_id");
         let mut conn = storage.pool().acquire().await.unwrap();
-        // Under the rule, from a node's word on; a sync brings none.
+        // A host that spends a coin on its proof: under the rule, from a
+        // node's word on; a sync brings none.
         sqlx::query("DELETE FROM broadcast_seen")
             .execute(storage.writer())
             .await
@@ -526,10 +527,13 @@ mod sync_received {
                     .await
                     .unwrap();
             }
-            let count =
-                count_change_inputs_under_rule(&mut conn, user_id, basket_id, allow_received)
-                    .await
-                    .unwrap();
+            let rule = ReceivedRule {
+                least: crate::ReceivedTake::NodeCounted,
+                named: allow_received,
+            };
+            let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
+                .await
+                .unwrap();
             let mut reserved = PickReservation::new(std::sync::Arc::default());
             let picked = allocate_change_input_by(
                 &mut conn,
@@ -537,12 +541,13 @@ mod sync_received {
                 basket_id,
                 0,
                 1000,
+                false,
                 &mut ChangePick::DryRun {
                     reserved: &mut reserved,
                     skip: &[],
                     offer: Some(&[output_id]),
                     must_spend: &[],
-                    allow_received,
+                    rule,
                 },
                 &mut KeptScripts::default(),
             )

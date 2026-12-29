@@ -232,6 +232,7 @@ async fn a_payment_a_sync_brings_is_recorded_beside_the_one_held_here() {
 async fn an_unsigned_child_ends_with_the_chain_that_frees_its_coin() {
     let root = PrivateKey::random();
     let (store, w) = open(&root, "1").await;
+    takes_received_coins_as_any(&store).await;
     fund(&root, &w, SUFFIXES[0]).await;
     let p = pay(&w, 1000).await;
     seen(&store, &p).await;

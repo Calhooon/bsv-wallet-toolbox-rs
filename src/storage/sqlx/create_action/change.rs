@@ -437,6 +437,9 @@ async fn generate_change(
                     0
                 };
                 let target_sats = (-fee_excess) as u64 + extra_for_output;
+                // Short of the change it would like, not of the action.
+                let (_, _, _, bare) = calculate_state(&allocated_inputs, &[]);
+                let covered = bare >= 0;
 
                 allocate_change_input_by(
                     &mut *conn,
@@ -444,6 +447,7 @@ async fn generate_change(
                     basket_id,
                     transaction_id,
                     target_sats,
+                    covered,
                     pick,
                     scripts,
                 )

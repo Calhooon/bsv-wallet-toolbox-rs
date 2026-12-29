@@ -3,6 +3,7 @@ use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::{KeptScript, KeptScripts};
+use crate::storage::sqlx::received_rule::ReceivedRule;
 use crate::storage::sqlx::storage_sqlx::output_from_row;
 use crate::txid_text::BeefText;
 use chrono::Utc;
@@ -23,6 +24,8 @@ pub(super) struct ExtendedInput {
     pub(super) locking_script: Vec<u8>,
     pub(super) unlocking_script_length: u32,
     pub(super) input_description: Option<String>,
+    /// A received coin below its proof.
+    pub(super) received: bool,
     /// Associated output record if this input spends a known output.
     pub(super) output: Option<TableOutput>,
 }
@@ -34,6 +37,7 @@ pub(super) async fn validate_and_extend_inputs(
     conn: &mut SqliteConnection,
     user_id: i64,
     args: &bsv_rs::wallet::CreateActionArgs,
+    rule: ReceivedRule,
     scripts: &mut KeptScripts,
 ) -> Result<Vec<ExtendedInput>> {
     use bsv_rs::transaction::Beef;
@@ -57,17 +61,20 @@ pub(super) async fn validate_and_extend_inputs(
                 .find_output_row_by_outpoint(user_id, &txid, vout)
                 .await?;
 
-            // A received payment's coin, below a node's word: reached by no
-            // action.
+            // A received payment's coin, by its transaction and not by the
+            // output's `purpose`: a coin kept in a basket of its own, or an
+            // insertion over a row held before, is one too. Below a node's
+            // word no action reaches it.
+            let mut received = false;
             if let Some(ref row) = output_row {
-                let waits: bool = sqlx::query_scalar(
+                received = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM transactions WHERE transaction_id = ? \
                      AND is_outgoing = 0 AND status IN ('unproven', 'sending'))",
                 )
                 .bind(row.get::<i64, _>("transaction_id"))
                 .fetch_one(&mut *conn)
                 .await?;
-                if waits && row.get::<Option<String>, _>("purpose").as_deref() == Some("receive") {
+                if received {
                     refuse_unreachable(conn, &txid).await?;
                 }
             }
@@ -121,6 +128,13 @@ pub(super) async fn validate_and_extend_inputs(
                 if creator.as_deref() == Some("failed") {
                     return Err(Error::FailedAncestor { txid });
                 }
+                if received {
+                    if let Err(why) = rule.ask_on(conn, out.transaction_id).await? {
+                        return Err(Error::ValidationError(format!(
+                            "inputs[{i}]: output {txid}.{vout} {why}"
+                        )));
+                    }
+                }
             }
 
             let unlocking_script_length = input
@@ -141,6 +155,7 @@ pub(super) async fn validate_and_extend_inputs(
                 locking_script,
                 unlocking_script_length,
                 input_description: Some(input.input_description.clone()),
+                received,
                 output,
             });
         }

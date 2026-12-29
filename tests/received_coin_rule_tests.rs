@@ -1,5 +1,6 @@
 //! The wallet charter's received-coin rule (R1 (d)) at `Wallet::create_action`
-//! and `sign_action`: a received wallet payment whose transaction is not
+//! and `sign_action`, where the host sets `ReceivedTake::NodeCounted` (the
+//! default's answers: `received_table_tests.rs`): a received wallet payment whose transaction is not
 //! `completed` is never taken by the action's own selection of change
 //! unless the action names the rule with the label `underReceivedRule`.
 //!
@@ -46,7 +47,8 @@ use bsv_rs::wallet::{
 use bsv_wallet_toolbox_rs::services::mock::MockWalletServices;
 use bsv_wallet_toolbox_rs::storage::{RequestSyncChunkArgs, SyncOffset, WalletStorageSync};
 use bsv_wallet_toolbox_rs::{
-    AuthId, MonitorStorage, StorageSqlx, Wallet, WalletStorageProvider, WalletStorageWriter,
+    AuthId, MonitorStorage, ReceivedTake, StorageSqlx, Wallet, WalletOptions,
+    WalletStorageProvider, WalletStorageWriter,
 };
 
 use common::{derived_key, other_lock, p2pkh_bytes, paying_derived, payment};
@@ -120,7 +122,11 @@ async fn empty_wallet(root: &PrivateKey) -> TestWallet {
         .unwrap();
     store.make_available().await.unwrap();
     let services = MockWalletServices::builder().post_beef_success().build();
-    Wallet::new(Some(root.clone()), store, services)
+    let options = WalletOptions {
+        received_take: ReceivedTake::NodeCounted,
+        ..Default::default()
+    };
+    Wallet::with_options(Some(root.clone()), store, services, options)
         .await
         .unwrap()
 }

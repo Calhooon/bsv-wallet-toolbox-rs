@@ -533,13 +533,14 @@ pub struct WalletOptions {
     pub max_server_fee: Option<u64>,
 
     /// The least word a received payment is taken on: a node holds it, or it
-    /// is mined with a proof this wallet checked. Below it the payment is
+    /// is mined with a proof this wallet checked; and from which word any
+    /// action spends its coin ([`ReceivedTake`] says each). Below the first the payment is
     /// held, `sending`, in no balance and no list, and a later word takes it
     /// with nothing asked of the payer. No value takes one on a
     /// broadcaster's receipt of its bytes. Kept in the store, so its monitor
     /// reads the same word; the wallet built last over a store names it. A
     /// remote store keeps the default alone: building a wallet over one with
-    /// the other is refused. Default: [`ReceivedTake::Node`].
+    /// another is refused. Default: [`ReceivedTake::Node`].
     pub received_take: ReceivedTake,
 }
 
@@ -1428,8 +1429,10 @@ where
     /// change, the wallet's derivation); the pick funds the remainder and the
     /// fee from the rest of the offer and change returns as always. Each must
     /// be wallet-managed change inside the offer, unspent and this user's;
-    /// a received unproven coin needs the action's `underReceivedRule` label
-    /// (R1 (d)). Any other is refused by name, nothing written. Empty: the
+    /// a received coin meets the rule a picked one does
+    /// ([`WalletOptions::received_take`]: at the default a node holds its
+    /// payment; `underReceivedRule` where the host waits for the proof).
+    /// Any other is refused by name, nothing written. Empty: the
     /// offer alone, as before.
     pub async fn create_action_offering(
         &self,

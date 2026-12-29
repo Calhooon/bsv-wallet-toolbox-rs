@@ -149,6 +149,7 @@ async fn an_ended_action_holds_no_coin_that_arrives() {
 async fn a_payment_an_unsigned_action_names_arrives_spent() {
     let root = PrivateKey::random();
     let (store, w) = open(&root, "1").await;
+    takes_received_coins_as_any(&store).await;
     fund(&root, &w, SUFFIXES[1]).await;
     let sender = PrivateKey::random().public_key();
     let (beef, txid) = common::paying_derived(&root, &sender, PREFIX, SUFFIXES[0]);
@@ -255,6 +256,7 @@ async fn an_action_of_coins_the_store_holds_records_nothing_more() {
 #[tokio::test]
 async fn once_the_coin_arrives_one_of_two_versions_offers_its_change() {
     let (store, w, _) = funded(2).await;
+    takes_received_coins_as_any(&store).await;
     let m = outside();
     let first = names(&w, &m).await;
     let second = names(&w, &m).await;

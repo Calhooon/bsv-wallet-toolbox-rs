@@ -405,6 +405,7 @@ async fn a_callers_64_byte_source_on_a_path_that_does_not_carry_it_rides_unprove
 
 /// User `user`'s spendable coin at vout 0 of `raw` (its one output of
 /// 1,000 sats), the transaction row reading `status`.
+/// A coin of the wallet's own action `raw`, which reads `status`.
 async fn stored_coin(s: &StorageSqlx, user: i64, raw: &[u8], status: &str) {
     let txid = txid_of(raw);
     let script = Transaction::from_binary(raw).unwrap().outputs()[0]
@@ -414,7 +415,7 @@ async fn stored_coin(s: &StorageSqlx, user: i64, raw: &[u8], status: &str) {
         s,
         &format!(
             "INSERT INTO transactions (user_id,status,reference,is_outgoing,satoshis,version,lock_time,description,txid,raw_tx,created_at,updated_at) \
-             VALUES ({user},'{status}','ref-{txid}',0,1000,1,0,'a coin','{txid}',X'{r}',datetime('now'),datetime('now'))",
+             VALUES ({user},'{status}','ref-{txid}',1,1000,1,0,'a coin','{txid}',X'{r}',datetime('now'),datetime('now'))",
             r = hex::encode(raw)
         ),
     )

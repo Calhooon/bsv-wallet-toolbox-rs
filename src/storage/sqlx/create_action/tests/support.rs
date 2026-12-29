@@ -590,6 +590,7 @@ pub(super) async fn seed_unproven_tx(
 // Synthetic witnesses for public toolbox issue #23. No captured bytes.
 pub(super) fn l2_23_input(txid: &str) -> ExtendedInput {
     ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid.to_string(),
         vout: 0,

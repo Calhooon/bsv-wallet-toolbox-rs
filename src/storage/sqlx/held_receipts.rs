@@ -48,10 +48,12 @@ const NODE_WORDS: &str = "'seen', 'mined'";
 /// and the network's, so this word leaves the transaction out of none.
 pub(crate) const REPLACED_BLOCK: &str = "replaced-block";
 
-/// The `monitor_state` key of the least word a received payment is taken on:
-/// `1` for a checked proof alone. No row, and any other value: a node's.
+/// The `monitor_state` key of the store's [`ReceivedTake`]: `1` for a checked
+/// proof alone, `2` for a node's word to count and a proof to spend. No row,
+/// and any other value: a node's word for both.
 const RECEIVED_TAKE_KEY: &str = "received_take";
 const CHECKED_PROOF_ALONE: i64 = 1;
+const NODE_COUNTED: i64 = 2;
 
 /// The SQL condition "`txid_expr` has a stored proof whose root was
 /// checked": a `proven_txs` row of the txid that `proof_root_checks`
@@ -302,6 +304,7 @@ pub(crate) async fn received_take(conn: &mut SqliteConnection) -> Result<Receive
         .await?;
     Ok(match value {
         Some(CHECKED_PROOF_ALONE) => ReceivedTake::CheckedProof,
+        Some(NODE_COUNTED) => ReceivedTake::NodeCounted,
         _ => ReceivedTake::Node,
     })
 }
@@ -318,15 +321,19 @@ impl super::storage_sqlx::StorageSqlx {
         // A row a sync or an earlier version wrote is met before any is taken.
         self.hold_beaten_received().await?;
         let mut tx = self.write_tx().await?;
-        match least {
-            ReceivedTake::Node => sqlx::query("DELETE FROM monitor_state WHERE key = ?")
-                .bind(RECEIVED_TAKE_KEY),
-            ReceivedTake::CheckedProof => sqlx::query(
+        let kept = match least {
+            ReceivedTake::Node => None,
+            ReceivedTake::NodeCounted => Some(NODE_COUNTED),
+            ReceivedTake::CheckedProof => Some(CHECKED_PROOF_ALONE),
+        };
+        match kept {
+            None => sqlx::query("DELETE FROM monitor_state WHERE key = ?").bind(RECEIVED_TAKE_KEY),
+            Some(kept) => sqlx::query(
                 "INSERT INTO monitor_state (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
             )
             .bind(RECEIVED_TAKE_KEY)
-            .bind(CHECKED_PROOF_ALONE),
+            .bind(kept),
         }
         .execute(&mut *tx)
         .await?;
