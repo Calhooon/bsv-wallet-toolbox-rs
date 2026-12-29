@@ -319,7 +319,7 @@ pub struct CreateActionDoor<'a> {
     /// allocated ahead of the pick and counts toward the target, or the
     /// call refuses it by name (outside the offer, named twice, not this
     /// user's, not wallet-managed change, spent or reserved, or a received
-    /// unproven coin without the action's `underReceivedRule`). Empty: the
+    /// coin the store's `ReceivedTake` does not give this action). Empty: the
     /// pick alone, as before.
     pub must_spend: &'a [i64],
     /// Sign and process in the create step's own write transaction: one
@@ -1165,11 +1165,12 @@ pub trait WalletStorageProvider: WalletStorageSync {
     /// and every handle on it, from the next take on. The default storage,
     /// and a remote store, whose wire has no method for it, answer the
     /// default ([`ReceivedTake::Node`](crate::storage::ReceivedTake::Node))
-    /// and refuse the other by name; nothing is sent.
+    /// and refuse the others by name; nothing is sent.
     async fn set_received_take(&self, least: crate::storage::ReceivedTake) -> Result<()> {
         match least {
             crate::storage::ReceivedTake::Node => Ok(()),
-            crate::storage::ReceivedTake::CheckedProof => Err(crate::Error::InvalidOperation(
+            crate::storage::ReceivedTake::NodeCounted
+            | crate::storage::ReceivedTake::CheckedProof => Err(crate::Error::InvalidOperation(
                 "this storage does not keep the least word a received payment is taken on"
                     .to_string(),
             )),
@@ -1640,12 +1641,35 @@ pub trait MonitorStorage: WalletStorageProvider {
     ///    failed spending it, is spendable again.
     async fn un_fail(&self) -> Result<()>;
 
+    /// [`MonitorStorage::un_fail`] without its re-check of the inputs a
+    /// failed transaction still holds (its third phase): none is read, asked
+    /// about or given back. The rest of the pass runs unchanged.
+    ///
+    /// A storage that does not have it refuses, and runs nothing.
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        Err(Error::InvalidOperation(
+            "this storage has no unfail pass without the re-check of locked inputs".to_string(),
+        ))
+    }
+
     /// Review and synchronize transaction statuses.
     ///
     /// This is the monitor-level review_status that operates across all users
     /// without requiring an AuthId. It checks for proven_tx_reqs and transactions
     /// that may need status corrections.
     async fn review_status(&self) -> Result<ReviewStatusResult>;
+
+    /// [`MonitorStorage::review_status`] that gives no coin back: no explorer
+    /// is asked about a coin, and those that what it ends held from outside
+    /// stay locked, for the re-check of locked inputs. The rest of the review
+    /// runs unchanged.
+    ///
+    /// A storage that does not have it refuses, and runs nothing.
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        Err(Error::InvalidOperation(
+            "this storage has no status review that gives no coin back".to_string(),
+        ))
+    }
 
     /// Purge old data from storage.
     ///

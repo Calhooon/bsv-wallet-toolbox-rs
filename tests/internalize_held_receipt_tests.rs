@@ -317,8 +317,8 @@ async fn internalize_with_no_answer_is_held_sending_and_not_offered_even_under_t
 }
 
 /// RED at the base only for the refusal of the coin without the label being
-/// the same: here the taken receipt is `unproven`, counted, and offered
-/// under the label alone, as before. Pins the door's success path moving
+/// the same: here the taken receipt is `unproven`, counted, and offered to
+/// an action that names no label. Pins the door's success path moving
 /// its own `sending` to `unproven`.
 #[tokio::test]
 async fn internalize_taken_by_one_instance_is_unproven_and_counted() {
@@ -329,11 +329,9 @@ async fn internalize_taken_by_one_instance_is_unproven_and_counted() {
     assert_eq!((s.tx.as_str(), s.req.as_str()), ("unproven", "unmined"));
     assert_eq!((s.balance, s.listed_outputs), (PAID, 1), "counted");
     assert_eq!(s.listed_action, "Unproven");
-    let no_label = offered(&wallet, false).await.unwrap_err();
-    assert!(no_label.contains("Insufficient funds"), "{no_label}");
-    offered(&wallet, true)
+    offered(&wallet, false)
         .await
-        .expect("offered under the action's label");
+        .expect("offered with no label asked");
 }
 
 /// Backdate `txid`'s request so the send-waiting task finds it due.

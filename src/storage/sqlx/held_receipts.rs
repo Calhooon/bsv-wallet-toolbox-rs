@@ -34,6 +34,7 @@
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
 use super::beaten::beaten_condition;
+use super::stored_rows::get;
 use crate::confiscation::is_one;
 use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
 use crate::storage::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
@@ -50,10 +51,12 @@ const NODE_WORDS: &str = "'seen', 'mined'";
 /// and the network's, so this word leaves the transaction out of none.
 pub(crate) const REPLACED_BLOCK: &str = "replaced-block";
 
-/// The `monitor_state` key of the least word a received payment is taken on:
-/// `1` for a checked proof alone. No row, and any other value: a node's.
+/// The `monitor_state` key of the store's [`ReceivedTake`]: `1` for a checked
+/// proof alone, `2` for a node's word to count and a proof to spend. No row,
+/// and any other value: a node's word for both.
 const RECEIVED_TAKE_KEY: &str = "received_take";
 const CHECKED_PROOF_ALONE: i64 = 1;
+const NODE_COUNTED: i64 = 2;
 
 /// The `monitor_state` key, the txid after it, that says a transaction whose
 /// bytes this store holds is a confiscation transaction
@@ -104,16 +107,12 @@ pub(crate) fn taken_condition(txid_expr: &str) -> String {
     )
 }
 
-/// The SQL condition "an action that names the received rule can spend the
-/// coin of `txid_expr`": a node's word of it is on record and no proof in this
-/// store has beaten it, or its own proof is checked, whatever this store takes
-/// a payment on. The coin of a confiscation transaction asks for its checked
-/// proof: a node spends it 1,000 blocks after the one that holds it, and with
-/// no proof that stands there is no block to count from. It stays counted.
+/// The SQL condition "the received payment `txid_expr` stands": a node's word
+/// of it is on record and no proof in this store has beaten it, or its own
+/// proof is checked, whatever this store takes a payment on.
 pub(crate) fn reachable_condition(txid_expr: &str) -> String {
     format!(
-        "({} OR ({} AND NOT {} AND NOT EXISTS (SELECT 1 FROM monitor_state \
-         WHERE key = '{CONFISCATION_PREFIX}' || lower({txid_expr}))))",
+        "({} OR ({} AND NOT {}))",
         checked_proof_condition(txid_expr),
         node_condition(txid_expr),
         beaten_condition(txid_expr)
@@ -121,7 +120,7 @@ pub(crate) fn reachable_condition(txid_expr: &str) -> String {
 }
 
 /// Keeps that `txid` is a confiscation transaction, for
-/// [`reachable_condition`]: what the library read of its bytes, in the write
+/// [`spendable_condition`]: what the library read of its bytes, in the write
 /// that stores them, or that takes its proof back. It stays true, so nothing
 /// takes it away.
 pub(crate) async fn note_confiscation_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
@@ -134,6 +133,25 @@ pub(crate) async fn note_confiscation_on(conn: &mut SqliteConnection, txid: &str
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// The SQL condition "an action may spend a coin of the received payment `t`,
+/// a row of `transactions`": its proof is checked, or a node holds it, no proof
+/// in this store has beaten it, and it arrived over proven parents alone. One
+/// over a parent with no proof, or whose arrival is not known (`arrivals.rs`),
+/// waits for its own proof, whatever the action names and the host asks. So
+/// does the coin of a confiscation transaction: a node spends it 1,000 blocks
+/// after the one that holds it, and with no proof that stands there is no block
+/// to count from. It stays counted.
+pub(crate) fn spendable_condition() -> String {
+    format!(
+        "({} OR ({} AND EXISTS (SELECT 1 FROM action_records a \
+         WHERE a.transaction_id = t.transaction_id AND a.over_unproven = 0) \
+         AND NOT EXISTS (SELECT 1 FROM monitor_state \
+         WHERE key = '{CONFISCATION_PREFIX}' || lower(t.txid))))",
+        checked_proof_condition("t.txid"),
+        reachable_condition("t.txid")
+    )
 }
 
 /// The SQL condition "a node's word of `txid_expr`, or a checked proof, is on
@@ -155,27 +173,32 @@ pub(crate) async fn a_node_holds(conn: &mut SqliteConnection, txid: &str) -> Res
         .await?)
 }
 
-/// Refuses the coin of a received payment `txid` that no action reaches
-/// ([`reachable_condition`]): [`crate::Error::PaymentHeld`], with the word the
-/// payment stands on.
-pub(crate) async fn refuse_unreachable(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+/// Refuses the coin of the received payment `txid`, the row `transaction_id`,
+/// where no action may spend it ([`spendable_condition`]):
+/// [`crate::Error::PaymentHeld`], with the word the payment stands on.
+pub(crate) async fn refuse_unreachable(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+    txid: &str,
+) -> Result<()> {
     let sql = format!(
-        "SELECT {}, {}, \
-           EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = ?1 AND status = 'accepted')",
-        reachable_condition("?1"),
-        node_condition("?1")
+        "SELECT t.transaction_id, {} AS spendable, {} AS node, \
+           EXISTS (SELECT 1 FROM broadcast_seen \
+                   WHERE txid = t.txid AND status = 'accepted') AS broadcaster \
+         FROM transactions t WHERE t.transaction_id = ?",
+        spendable_condition(),
+        node_condition("t.txid")
     );
-    let (reachable, node, broadcaster): (bool, bool, bool) =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(txid)
-            .fetch_one(&mut *conn)
-            .await?;
-    if reachable {
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(transaction_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if get(&row, "spendable")? {
         return Ok(());
     }
     Err(crate::Error::PaymentHeld {
         txid: txid.to_string(),
-        word: match (node, broadcaster) {
+        word: match (get(&row, "node")?, get(&row, "broadcaster")?) {
             (true, _) => ReceivedWord::Node,
             (_, true) => ReceivedWord::Broadcaster,
             _ => ReceivedWord::NoBroadcaster,
@@ -229,7 +252,8 @@ pub(crate) async fn settle_received_on(conn: &mut SqliteConnection, txid: &str) 
     // A proof that came while this payment's own stood met no row to hold.
     super::beaten::withhold_held_on(conn, txid).await?;
     write_by_definition_on(conn, &rows).await?;
-    Ok(())
+    // A row written with its proof has no record of how it arrived.
+    super::arrivals::read_unread_on(conn).await
 }
 
 /// THE ONE WRITE THAT HOLDS A RECEIVED ROW THAT WAS COUNTED. Each of `rows`
@@ -335,6 +359,7 @@ pub(crate) async fn received_take(conn: &mut SqliteConnection) -> Result<Receive
         .await?;
     Ok(match value {
         Some(CHECKED_PROOF_ALONE) => ReceivedTake::CheckedProof,
+        Some(NODE_COUNTED) => ReceivedTake::NodeCounted,
         _ => ReceivedTake::Node,
     })
 }
@@ -351,15 +376,19 @@ impl super::storage_sqlx::StorageSqlx {
         // A row a sync or an earlier version wrote is met before any is taken.
         self.hold_beaten_received().await?;
         let mut tx = self.write_tx().await?;
-        match least {
-            ReceivedTake::Node => sqlx::query("DELETE FROM monitor_state WHERE key = ?")
-                .bind(RECEIVED_TAKE_KEY),
-            ReceivedTake::CheckedProof => sqlx::query(
+        let kept = match least {
+            ReceivedTake::Node => None,
+            ReceivedTake::NodeCounted => Some(NODE_COUNTED),
+            ReceivedTake::CheckedProof => Some(CHECKED_PROOF_ALONE),
+        };
+        match kept {
+            None => sqlx::query("DELETE FROM monitor_state WHERE key = ?").bind(RECEIVED_TAKE_KEY),
+            Some(kept) => sqlx::query(
                 "INSERT INTO monitor_state (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
             )
             .bind(RECEIVED_TAKE_KEY)
-            .bind(CHECKED_PROOF_ALONE),
+            .bind(kept),
         }
         .execute(&mut *tx)
         .await?;

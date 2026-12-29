@@ -34,10 +34,11 @@ async fn counted_and_picked(purpose: &str, status: &str, exclude_sending: bool) 
     let plant = format!("UPDATE outputs SET purpose = '{purpose}'");
     let (storage, user_id, basket_id, spender) = one_coin("f304", &plant).await;
     sqlx::query(
-        "UPDATE transactions SET status = ? \
+        "UPDATE transactions SET status = ?, is_outgoing = ? \
          WHERE transaction_id = (SELECT transaction_id FROM outputs)",
     )
     .bind(status)
+    .bind(purpose == "change")
     .execute(storage.writer())
     .await
     .unwrap();

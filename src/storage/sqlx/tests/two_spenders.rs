@@ -25,7 +25,7 @@ fn rivals(one_coin: bool) -> ([Transaction; 2], Beef, MockChainTracker) {
     ([ours, theirs], beef, tracker)
 }
 
-/// `tx` held by the store as a received unproven payment.
+/// `tx` held by the store as a received unproven payment a node holds.
 async fn hold(storage: &StorageSqlx, user_id: i64, tx: &Transaction, proof: &Beef) {
     internalized(storage, user_id, tx, &mut proof.clone()).await;
     sqlx::query("UPDATE transactions SET reference = txid")
@@ -39,6 +39,18 @@ async fn hold(storage: &StorageSqlx, user_id: i64, tx: &Transaction, proof: &Bee
          'you', '', 'a coin', created_at, updated_at FROM transactions WHERE txid = ?",
     )
     .bind(tx.id())
+    .execute(storage.writer())
+    .await
+    .unwrap();
+    // A node holds it and its parents are proven: its coin can be spent.
+    storage
+        .record_broadcast_seen(&tx.id(), "arc", "seen")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT OR REPLACE INTO action_records (transaction_id, over_unproven) \
+         SELECT transaction_id, 0 FROM transactions",
+    )
     .execute(storage.writer())
     .await
     .unwrap();

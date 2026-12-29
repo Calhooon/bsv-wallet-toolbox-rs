@@ -302,7 +302,7 @@ impl StorageSqlx {
 
     /// Whether the store was opened read-only: a write that writes nothing
     /// is refused.
-    async fn is_read_only(&self) -> Result<bool> {
+    pub(super) async fn is_read_only(&self) -> Result<bool> {
         const SQLITE_READONLY: &str = "8";
         let mut conn = self.writer_conn().await?;
         let asked = sqlx::query("DELETE FROM tx_inputs WHERE 0").execute(&mut *conn);

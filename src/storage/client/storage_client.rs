@@ -1261,12 +1261,13 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
         crate::storage::PostInFlight::inert()
     }
 
-    /// The default is the store's own; the other is refused, and nothing is
+    /// The default is the store's own; the others are refused, and nothing is
     /// sent: the storage wire has no method for it.
     async fn set_received_take(&self, least: crate::storage::ReceivedTake) -> Result<()> {
         match least {
             crate::storage::ReceivedTake::Node => Ok(()),
-            crate::storage::ReceivedTake::CheckedProof => Err(Error::InvalidOperation(
+            crate::storage::ReceivedTake::NodeCounted
+            | crate::storage::ReceivedTake::CheckedProof => Err(Error::InvalidOperation(
                 "a remote store does not keep the least word a received payment is taken on"
                     .to_string(),
             )),
@@ -1367,8 +1368,23 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
         self.rpc_call("unFail", vec![]).await
     }
 
+    /// Refused: the wire has the whole pass alone, and the host that keeps
+    /// the store chooses what its own pass does.
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        Err(Error::InvalidOperation(
+            "a remote store runs the unfail pass whole: the host that keeps it leaves the re-check of locked inputs out".to_string(),
+        ))
+    }
+
     async fn review_status(&self) -> Result<ReviewStatusResult> {
         self.rpc_call("monitorReviewStatus", vec![]).await
+    }
+
+    /// Refused, as [`Self::un_fail_without_recheck`] is.
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        Err(Error::InvalidOperation(
+            "a remote store runs the status review whole: the host that keeps it has it give no coin back".to_string(),
+        ))
     }
 
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {

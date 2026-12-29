@@ -1,14 +1,19 @@
 use anyhow::Result;
+use bsv_wallet_toolbox_rs::{ReceivedTake, WalletStorageProvider};
 use serde_json::json;
 
 use super::{model::Fixture, rows, seed, Replay};
 
+/// A received payment a node holds, in a store whose host has an action that
+/// names no rule wait for the proof (`ReceivedTake::NodeCounted`).
 async fn receipt(proven: bool) -> Result<Replay> {
     let mut fixture: Fixture = serde_json::from_str(include_str!(
         "../data/storage/create_received_unproven_without_rule.json"
     ))?;
     fixture.inputs.transactions[1].proven = proven;
     let mut replay = seed::setup(&fixture.inputs).await?;
+    let least = ReceivedTake::NodeCounted;
+    replay.storage.set_received_take(least).await?;
     let accepted = replay.execute(&fixture.calls[0]).await?;
     assert!(accepted.get("ok").is_some(), "{accepted}");
     Ok(replay)

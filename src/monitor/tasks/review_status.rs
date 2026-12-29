@@ -23,6 +23,7 @@ where
     S: MonitorStorage + 'static,
 {
     storage: Arc<S>,
+    give_back: bool,
     /// Flag to trigger immediate check.
     pub check_now: AtomicBool,
 }
@@ -35,8 +36,20 @@ where
     pub fn new(storage: Arc<S>) -> Self {
         Self {
             storage,
+            give_back: true,
             check_now: AtomicBool::new(false),
         }
+    }
+
+    /// The task giving no coin back: every other part of the review runs
+    /// unchanged, no explorer is asked about a coin, and those that what it
+    /// ends held from outside wait for the re-check of locked inputs. A
+    /// remote store refuses it
+    /// (`MonitorStorage::review_status_without_give_back`): each run then
+    /// answers that error and does nothing.
+    pub fn without_give_back(mut self) -> Self {
+        self.give_back = false;
+        self
     }
 
     /// Trigger an immediate check on the next run.
@@ -65,7 +78,12 @@ where
         let mut errors = Vec::new();
 
         // Delegate to MonitorStorage::review_status() which operates across all users
-        match MonitorStorage::review_status(self.storage.as_ref()).await {
+        let ran = if self.give_back {
+            MonitorStorage::review_status(self.storage.as_ref()).await
+        } else {
+            self.storage.review_status_without_give_back().await
+        };
+        match ran {
             Ok(result) => {
                 if !result.log.is_empty() {
                     tracing::debug!(log = %result.log, "Review status completed");

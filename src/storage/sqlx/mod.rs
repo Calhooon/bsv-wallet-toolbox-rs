@@ -38,6 +38,9 @@ mod alive_check_tests;
 mod amounts;
 #[cfg(test)]
 mod amounts_tests;
+mod arrivals;
+#[cfg(test)]
+pub(crate) use arrivals::read_bundle;
 mod beaten;
 mod broadcast_seen;
 #[cfg(test)]
@@ -102,6 +105,7 @@ mod proof_pass_root_tests;
 mod proof_root_checks;
 #[cfg(test)]
 mod proof_root_tests;
+mod received_rule;
 mod recovery_reads;
 #[cfg(test)]
 mod recovery_reads_tests;
@@ -124,6 +128,8 @@ mod sequence_number_tests;
 #[cfg(test)]
 mod sibling_bump_tests;
 mod spends;
+#[cfg(test)]
+mod standing_request_tests;
 mod storage_sqlx;
 #[cfg(test)]
 mod stored_counter_tests;

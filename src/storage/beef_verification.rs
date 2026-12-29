@@ -28,6 +28,8 @@ pub(crate) use own_word::{verify_own, SourceTx};
 pub(crate) use read_once::A8_PATH;
 pub(crate) use read_once::{a8_beef_bytes, read_once, ReadOnce};
 pub(crate) use received::check_received_beef;
+#[cfg(feature = "sqlite")]
+pub(crate) use received::over_unproven;
 #[cfg(test)]
 pub(crate) use received::{extract_bump_claim, SIXTY_FOUR_BYTE_SUBJECT};
 #[cfg(any(test, feature = "a8-beef-bytes"))]
