@@ -38,13 +38,17 @@
 //! check takes a coin out of the count, never puts one in), and the request
 //! records it as a proof this store had NOT checked (the note `what`
 //! `endedBesideUncheckedProof`, `why` `trackerNotAnswered`, the
-//! `competitor`, the `transactionIds`): no root-check record and no
+//! `competitor`, the `transactionIds`), but by the status review, which runs
+//! by itself at every interval: there the row stands (`BesideUnchecked`),
+//! its request stamped so the purge leaves it (`stamp_standing_on`, beside a
+//! refuted one too), and the next pass asks again. No root-check record and no
 //! `spent-proven` mark is written on its account. A proof row stored after
 //! the ask counts the same way (`why` `storedAfterLookup`). A row ended so
 //! completes on its own checked proof, as any `failed` row does
 //! (`proof_completion`).
 
 use super::amounts::IS_INDEX;
+use super::storage_sqlx::may_be_taken;
 use sqlx::SqliteConnection;
 
 use crate::Result;
@@ -218,18 +222,66 @@ pub(crate) async fn spent_proven_against_on(
     Ok(!checked)
 }
 
+/// What a word does to a received row whose only evidence is a stored proof
+/// this store has not checked ([`WordEvidence::Unchecked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BesideUnchecked {
+    /// It ends the row, noted on the request: a host's retire and a
+    /// broadcaster's fatal word, each given once.
+    Ends,
+    /// The row stands, its request stamped: the status review, which asks
+    /// again at its next pass.
+    Stands,
+}
+
+/// The `invalid` request of `txid`, whose received payment the status review
+/// leaves standing, stamped as asked about `now`, so the purge counts its age
+/// from here: where another transaction spends a coin the payment spends and
+/// the store holds its proof, not checked, or may yet be given one (its row
+/// live; the review takes away a proof the headers refuse and asks for it
+/// again). With no such transaction there is nothing to ask again. A request
+/// with a row the word ends or has ended is left: the unfail pass asks about
+/// it, and stamps it, an hour or more after its last stamp.
+async fn stamp_standing_on(
+    conn: &mut SqliteConnection,
+    txid: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let outpoints = word_outpoints_on(&mut *conn, txid).await?;
+    sqlx::query(concat!(
+        "UPDATE proven_tx_reqs SET updated_at = ?1 WHERE txid = ?2 AND status = 'invalid' \
+         AND NOT EXISTS (SELECT 1 FROM transactions \
+           WHERE txid = ?2 AND (is_outgoing = 1 OR status = 'failed')) \
+         AND EXISTS (SELECT 1 FROM json_each(?3) coin \
+           CROSS JOIN tx_inputs i ON i.source_txid = coin.value ->> 0 \
+             AND i.source_vout = coin.value ->> 1 AND i.vin IS NOT NULL AND i.txid <> lower(?2) \
+           WHERE EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = i.txid) \
+             OR EXISTS (SELECT 1 FROM transactions s WHERE s.txid = i.txid AND s.",
+        may_be_taken!(),
+        "))",
+    ))
+    .bind(now)
+    .bind(txid)
+    .bind(serde_json::to_string(&outpoints)?)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// The rows a request's word ends, of `candidates` (`transaction_id`,
 /// `txid`, `is_outgoing`): every outgoing row, and a received row only
 /// where the store holds evidence against its txid ([`word_evidence_on`],
 /// `ask` the word's ask made before the write). Read on the caller's
 /// write; one evidence read per txid that has a received candidate. A
-/// received row ended beside a proof this store had not checked is noted
-/// on the request (`what` `endedBesideUncheckedProof`, `why`, the
+/// received row beside a proof this store had not checked is `unchecked`'s:
+/// it stands, the request stamped ([`stamp_standing_on`]), or it ends and is
+/// noted on the request (`what` `endedBesideUncheckedProof`, `why`, the
 /// `competitor`'s txid, the `transactionIds` ended).
 pub(crate) async fn rows_a_word_ends_on(
     conn: &mut SqliteConnection,
     candidates: &[(i64, String, bool)],
     ask: &super::competitor_proof::WordAsk,
+    unchecked: BesideUnchecked,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
     let mut evidence: Vec<(String, Option<WordEvidence>, Vec<i64>)> = Vec::new();
@@ -242,7 +294,11 @@ pub(crate) async fn rows_a_word_ends_on(
         let at = if let Some(at) = evidence.iter().position(|(t, ..)| t == txid) {
             at
         } else {
-            let read = word_evidence_on(&mut *conn, txid, ask).await?;
+            let mut read = word_evidence_on(&mut *conn, txid, ask).await?;
+            if unchecked == BesideUnchecked::Stands && read != Some(WordEvidence::Checked) {
+                read = None;
+                stamp_standing_on(&mut *conn, txid, now).await?;
+            }
             let at = evidence.len();
             evidence.push((txid.clone(), read, Vec::new()));
             at

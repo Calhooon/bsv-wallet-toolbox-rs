@@ -575,6 +575,14 @@ impl MonitorStorage for Double {
         let answer = MonitorStorage::review_status(&self.inner).await;
         self.heard("review_status", (), answer)
     }
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        let answer = self.inner.review_status_without_give_back().await;
+        self.heard("review_status_without_give_back", (), answer)
+    }
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        let answer = self.inner.un_fail_without_recheck().await;
+        self.heard("un_fail_without_recheck", (), answer)
+    }
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {
         let args = format!("{:?}", (&params,));
         let answer = MonitorStorage::purge_data(&self.inner, params).await;

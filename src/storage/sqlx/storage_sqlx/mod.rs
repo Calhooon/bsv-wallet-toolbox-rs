@@ -79,7 +79,7 @@ pub(in crate::storage::sqlx) use send_waiting::{
     history_object, keep_newest_notes, REQ_HISTORY_NOTES_KEPT,
 };
 use stale_proofs::demote_linked_proof_on;
-pub(super) use stale_proofs::{demote_stale_proof_on, live_rows_on};
+pub(super) use stale_proofs::{demote_stale_proof_on, live_rows_on, may_be_taken};
 pub(super) use sync_state::find_or_insert_sync_state_on;
 pub(super) use transactions::RAW_TX_REQ_STATUSES;
 

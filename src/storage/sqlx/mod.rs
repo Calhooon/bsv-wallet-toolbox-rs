@@ -124,6 +124,8 @@ mod sequence_number_tests;
 #[cfg(test)]
 mod sibling_bump_tests;
 mod spends;
+#[cfg(test)]
+mod standing_request_tests;
 mod storage_sqlx;
 #[cfg(test)]
 mod stored_counter_tests;

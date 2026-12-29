@@ -4,7 +4,8 @@ use super::super::contested_change::ask_for_proof_on;
 use super::super::ended_line::{end_on, Ended, With};
 use super::super::held::HeldWord;
 use super::super::spends::built_on;
-use super::stale_proofs::may_be_taken;
+use super::super::word_scope::BesideUnchecked;
+use super::may_be_taken;
 use super::WriteOne;
 use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
@@ -18,14 +19,16 @@ mod review_proofs;
 /// Check 1's rows, read on its write: every candidate
 /// ([`invalid_word_candidates_on`]), kept where the word ends it
 /// (`word_scope::rows_a_word_ends_on`: an outgoing row; a received row only
-/// on evidence against its transaction).
+/// on checked evidence against its transaction: beside a proof whose root no
+/// tracker answered for it stands, and the next pass asks again).
 async fn invalid_word_rows_on(
     conn: &mut sqlx::SqliteConnection,
     ask: &super::super::competitor_proof::WordAsk,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
     let candidates = invalid_word_candidates_on(conn).await?;
-    super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, now).await
+    let unchecked = BesideUnchecked::Stands;
+    super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, unchecked, now).await
 }
 
 /// Check 1's candidates: every row a broadcaster may have taken
@@ -397,7 +400,10 @@ impl StorageSqlx {
         Ok(PurgeResults { count, log })
     }
 
-    pub(super) async fn review_status_impl(&self) -> Result<ReviewStatusResult> {
+    /// The monitor's review. Without `give_back` what it ends is settled as
+    /// an ordinary end is, with nobody asked: the coins it held from outside
+    /// stay locked, for the re-check (`locked_inputs`).
+    pub(super) async fn review_status_impl(&self, give_back: bool) -> Result<ReviewStatusResult> {
         let mut log = String::new();
         let now = chrono::Utc::now();
 
@@ -458,7 +464,7 @@ impl StorageSqlx {
         .rows_affected();
         commit(tx).await?;
         let failed_count = failed_ids.len();
-        let services = self.get_services().ok();
+        let services = self.get_services().ok().filter(|_| give_back);
         self.settle_ended(services.as_deref(), &ended).await;
 
         if swept > 0 {
