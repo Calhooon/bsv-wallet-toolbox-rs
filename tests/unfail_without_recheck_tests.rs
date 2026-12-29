@@ -381,3 +381,69 @@ async fn the_purge_leaves_withheld_outputs_and_unreadable_payments_to_the_pass()
     assert_eq!(source.call_count("get_raw_tx"), 1);
     assert_eq!(open_outputs(&s.store, &s.failed).await, (all, all));
 }
+
+/// Over twenty failed payments, all past the purge's age.
+struct Many {
+    store: StorageSqlx,
+    /// The wallet's own payment among them, its request the youngest: the
+    /// last the passes ask about.
+    last: String,
+}
+
+/// `count` failed payments whose requests are 40 days old and more, a minute
+/// apart: every third reads `doubleSpend`, the others `invalid`. The last is
+/// a payment the wallet made, with its bytes and its change.
+async fn many(count: i64) -> Many {
+    let root = PrivateKey::random();
+    let (store, w) = open(&root, "1").await;
+    fund(&root, &w, PREFIX).await;
+    let last = pay(&w, 1000).await;
+    fail(&store, &last).await;
+    aged(&store, &last, 40).await;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
+         INSERT INTO transactions (user_id, status, reference, is_outgoing, description, txid) \
+         SELECT (SELECT MIN(user_id) FROM transactions), 'failed', 'many-' || i, 1, \
+                'a failed payment', printf('%064x', i) FROM n",
+    )
+    .bind(count - 1)
+    .execute(store.writer())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO proven_tx_reqs (status, txid, raw_tx, updated_at) \
+         SELECT iif(transaction_id % 3 = 0, 'doubleSpend', 'invalid'), txid, x'00', \
+                strftime('%Y-%m-%dT%H:%M:%f', 'now', '-40 days', '-' || transaction_id || ' minutes') \
+                || '+00:00' \
+         FROM transactions WHERE reference LIKE 'many-%'",
+    )
+    .execute(store.writer())
+    .await
+    .unwrap();
+    assert_eq!(requests(&store).await, count);
+    Many { store, last }
+}
+
+/// The requests of failed payments the store holds.
+async fn requests(store: &StorageSqlx) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proven_tx_reqs WHERE status IN ('invalid', 'doubleSpend')",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap()
+}
+
+/// One pass over 45 failed payments no source knows asks about twenty, and
+/// the purge after it deletes the request of none.
+#[tokio::test]
+async fn the_purge_after_one_pass_leaves_the_requests_it_did_not_reach() {
+    let m = many(45).await;
+    let source = services(None, None);
+    run(&m.store, &source, By::Store, false).await;
+    assert_eq!(source.call_count("get_status_for_txids"), 20);
+    purge(&m.store).await;
+    let deleted = 45 - requests(&m.store).await;
+    assert_eq!(deleted, 0, "requests of failed payments deleted, of 45");
+    assert!(request(&m.store, &m.last).await.is_some());
+}
