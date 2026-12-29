@@ -35,3 +35,14 @@ repeated 32 times and the other's `12`, but for `second_key_once.sql`.
 - `other_only.sql`: the store made for the owner, then one balance read with the
   other key and nothing else: its one user, `user_id` 1, is the other key.
 - `two_wallets.sql`: each key received 9500 satoshis and paid 1000 (`noSend`).
+
+Stores with a payment built on an ended one
+(`tests/ended_parent_at_opening_tests.rs`), each written by the published
+0.13.10 alone for the root key `11` repeated 32 times. It received FUND (20,000
+satoshis, proven), paid 1,000 at once (P) and then 1,100 at once from P's change
+(C), was told by a status frame of the broadcaster `arc` that the network has
+seen each, received G (4,000 satoshis), and was told by the host that P is
+rejected (`mark_transaction_rejected`), which in 0.13.10 ends P alone.
+
+- `ended_parent_proven.sql`: G is proven.
+- `ended_parent_waiting.sql`: G is not mined, and `arc` has seen it.

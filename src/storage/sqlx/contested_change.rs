@@ -717,6 +717,21 @@ pub(crate) async fn record_ended_with(
     .bind(serde_json::to_string(ids)?)
     .execute(&mut *conn)
     .await?;
+    record_standing_over(conn, line, ids, now).await?;
+    // It may be the last one whose bytes could not be read.
+    super::unread_bytes::one_ended_on(conn).await
+}
+
+/// Each transaction that stands on an output of one of `ids`, which have
+/// ended, is recorded. `line` is what is built on them. Called in the write
+/// that ends them, and at the opening of a store for those an earlier version
+/// ended with no record (`ended_roots`).
+pub(crate) async fn record_standing_over(
+    conn: &mut SqliteConnection,
+    line: &Line,
+    ids: &[i64],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
     let mined = line.mined();
     for id in ids {
         for (vout, child) in line.children(*id) {
@@ -737,8 +752,7 @@ pub(crate) async fn record_ended_with(
             }
         }
     }
-    // It may be the last one whose bytes could not be read.
-    super::unread_bytes::one_ended_on(conn).await
+    Ok(())
 }
 
 /// The coin `output_id` names another spender than `holder`, or none, after a
