@@ -11,7 +11,13 @@
 use crate::error::{Error, Result};
 use crate::services::broadcast_memory::{BROADCAST_PROVIDER_CHAIN, BROADCAST_STATUS_SEEN};
 use crate::storage::entities::{TableOutput, TableTransaction, TransactionStatus};
+use crate::storage::sqlx::amounts;
+use crate::storage::sqlx::stored_rows::{
+    counted, flag, get, read_row, read_rows, DESIRED_UTXOS, LEAST_UTXO,
+};
+use crate::storage::sqlx::sync::entity_names;
 use crate::storage::traits::{StorageInternalizeActionResult, WalletStorageReader};
+use crate::wallet::create_args::{past_the_supply, total_of_outputs, MAX_SATOSHIS};
 pub(super) use crate::wallet::internalize_args::{
     validate_array_bound, MAXIMUM_WALLET_COLLECTION_ITEMS,
 };
@@ -210,6 +216,10 @@ pub async fn internalize_action_internal(
         }
 
         let (satoshis, locking_script) = extracted_outputs[vout as usize].clone();
+        // As the door of an action holds the outputs it is asked for.
+        if satoshis > MAX_SATOSHIS {
+            return Err(past_the_supply(vout));
+        }
 
         // Step 0 refused a missing remittance (#371, validationHelpers.ts:972, 975).
         let (payment, insertion) = match output_spec.protocol.as_str() {
@@ -246,13 +256,18 @@ pub async fn internalize_action_internal(
         });
     }
 
+    total_of_outputs(outputs_data.iter().map(|od| od.satoshis))?;
+
     // Step 5: If merging, load existing outputs
     if is_merge {
         let existing_outputs = load_existing_outputs(&mut tx, user_id, &txid).await?;
         // Each output is named once (the validator at step 0 refuses a
         // repeated `outputIndex`), so each existing row meets one entry.
         for od in &mut outputs_data {
-            if let Some(eo) = existing_outputs.iter().find(|o| o.vout == od.vout as i32) {
+            if let Some(eo) = existing_outputs
+                .iter()
+                .find(|o| i64::from(o.vout) == i64::from(od.vout))
+            {
                 od.existing_output_id = Some(eo.output_id);
                 od.existing_basket_id = eo.basket_id;
                 od.existing_is_change = eo.change;
@@ -272,7 +287,7 @@ pub async fn internalize_action_internal(
     }
 
     // Step 6: Calculate satoshi changes
-    let mut net_satoshis: i64 = 0;
+    let mut net_satoshis = 0u64;
     let change_basket_id = change_basket.basket_id;
 
     for od in &outputs_data {
@@ -283,19 +298,15 @@ pub async fn internalize_action_internal(
             continue;
         }
         // Check if already a change output (ignore if so)
-        if od.existing_output_id.is_some()
+        let already_change = od.existing_output_id.is_some()
             && od.existing_basket_id == Some(change_basket_id)
-            && od.existing_is_change
-        {
-            // Already a change output, ignore (0 satoshi change)
-        } else if od.existing_output_id.is_some() {
-            // Converting non-change output to change
-            net_satoshis += od.satoshis as i64;
-        } else {
-            // New output
-            net_satoshis += od.satoshis as i64;
+            && od.existing_is_change;
+        if !already_change {
+            // A new output, or one that was not change and is now.
+            net_satoshis = amounts::total("the payments", [net_satoshis, od.satoshis])?;
         }
     }
+    let net_satoshis = amounts::signed("the payments", net_satoshis)?;
 
     // Step 7: Process the internalization
     //
@@ -525,8 +536,8 @@ pub async fn internalize_action_internal(
         .bind(&reference)
         .bind(&args.description)
         .bind(net_satoshis)
-        .bind(tx_version as i32)
-        .bind(tx_lock_time as i64)
+        .bind(tx_version.cast_signed())
+        .bind(i64::from(tx_lock_time))
         .bind(&raw_tx)
         .bind(input_beef_bytes)
         .bind(new_proven_tx_id)
@@ -611,10 +622,10 @@ pub async fn internalize_action_internal(
                     .bind(transaction_id)
                     .bind(change_basket_id)
                     .bind(&txid)
-                    .bind(od.vout as i32)
-                    .bind(od.satoshis as i64)
+                    .bind(i64::from(od.vout))
+                    .bind(amounts::signed("an output", od.satoshis)?)
                     .bind(&od.locking_script)
-                    .bind(od.locking_script.len() as i32)
+                    .bind(counted(od.locking_script.len()))
                     .bind(&payment.derivation_prefix)
                     .bind(&payment.derivation_suffix)
                     .bind(&payment.sender_identity_key)
@@ -681,10 +692,10 @@ pub async fn internalize_action_internal(
                     .bind(transaction_id)
                     .bind(basket_id)
                     .bind(&txid)
-                    .bind(od.vout as i32)
-                    .bind(od.satoshis as i64)
+                    .bind(i64::from(od.vout))
+                    .bind(amounts::signed("an output", od.satoshis)?)
                     .bind(&od.locking_script)
-                    .bind(od.locking_script.len() as i32)
+                    .bind(counted(od.locking_script.len()))
                     .bind(&insertion.custom_instructions)
                     .bind(now)
                     .bind(now)
@@ -887,30 +898,29 @@ async fn find_existing_transaction(
 
     match row {
         Some(row) => {
-            let status_str: String = row.get("status");
+            let status_str: String = get(&row, "status")?;
             let status = parse_transaction_status(&status_str);
-            // Note: proven_tx_id is a foreign key ID, but proof_txid in the struct
-            // represents a txid string. For this query we only need the transaction,
-            // not the proof details, so we set proof_txid to None.
-            let _proven_tx_id: Option<i64> = row.get("proven_tx_id");
-
-            Ok(Some(TableTransaction {
-                transaction_id: row.get("transaction_id"),
-                user_id: row.get("user_id"),
-                txid: row.get("txid"),
-                status,
-                reference: row.get("reference"),
-                description: row.get("description"),
-                satoshis: row.get("satoshis"),
-                version: row.get("version"),
-                lock_time: row.get("lock_time"),
-                raw_tx: row.get("raw_tx"),
-                input_beef: row.get("input_beef"),
-                is_outgoing: row.get("is_outgoing"),
-                proof_txid: None, // Would need to join with proven_txs table to get actual txid
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            }))
+            let read = read_row(&row, entity_names::TRANSACTION, "transaction_id", |row| {
+                Ok(TableTransaction {
+                    transaction_id: row.try_get("transaction_id")?,
+                    user_id: row.try_get("user_id")?,
+                    txid: row.try_get("txid")?,
+                    status,
+                    reference: row.try_get("reference")?,
+                    description: row.try_get("description")?,
+                    satoshis: row.try_get("satoshis")?,
+                    version: row.try_get("version")?,
+                    lock_time: row.try_get("lock_time")?,
+                    raw_tx: row.try_get("raw_tx")?,
+                    input_beef: row.try_get("input_beef")?,
+                    is_outgoing: row.try_get("is_outgoing")?,
+                    // The row links its proof by id, which this read does not follow.
+                    proof_txid: None,
+                    created_at: row.try_get("created_at")?,
+                    updated_at: row.try_get("updated_at")?,
+                })
+            })?;
+            Ok(Some(read))
         }
         None => Ok(None),
     }
@@ -970,12 +980,12 @@ async fn load_existing_outputs(
     .fetch_all(&mut *conn)
     .await?;
 
-    let outputs = rows
-        .iter()
-        .map(super::storage_sqlx::output_from_row)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
-    Ok(outputs)
+    read_rows(
+        &rows,
+        entity_names::OUTPUT,
+        "output_id",
+        super::storage_sqlx::output_from_row,
+    )
 }
 
 /// Wallet-managed change, which a basket insertion never reclassifies: the
@@ -1046,7 +1056,7 @@ async fn find_basket_id(
     name: &str,
 ) -> Result<Option<i64>> {
     Ok(sqlx::query_scalar(
-        "SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = ? AND is_deleted = 0",
+        "SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = ? AND is_deleted <> 1",
     )
     .bind(user_id)
     .bind(name)
@@ -1069,11 +1079,13 @@ async fn get_or_create_basket_id(
     let result = sqlx::query(
         r#"
         INSERT INTO output_baskets (user_id, name, number_of_desired_utxos, minimum_desired_utxo_value, created_at, updated_at)
-        VALUES (?, ?, 6, 10000, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(user_id)
     .bind(name)
+    .bind(DESIRED_UTXOS)
+    .bind(LEAST_UTXO)
     .bind(now)
     .bind(now)
     .execute(&mut *conn)
@@ -1103,7 +1115,7 @@ async fn add_label(
     .await?;
 
     let label_id = match label_row {
-        Some(row) => row.get::<i64, _>("tx_label_id"),
+        Some(row) => get::<i64>(&row, "tx_label_id")?,
         None => {
             let result = sqlx::query(
                 "INSERT INTO tx_labels (user_id, label, created_at, updated_at) VALUES (?, ?, ?, ?)",
@@ -1162,7 +1174,7 @@ async fn add_tag_to_output(
     .await?;
 
     let tag_id = match tag_row {
-        Some(row) => row.get::<i64, _>("output_tag_id"),
+        Some(row) => get::<i64>(&row, "output_tag_id")?,
         None => {
             let result = sqlx::query(
                 "INSERT INTO output_tags (user_id, tag, created_at, updated_at) VALUES (?, ?, ?, ?)",
@@ -1482,15 +1494,15 @@ async fn mark_user_inputs_spent(
             "SELECT output_id, user_id, spendable, spent_by FROM outputs WHERE txid = ? AND vout = ?",
         )
         .bind(source_txid)
-        .bind(*vout as i32)
+        .bind(i64::from(*vout))
         .fetch_all(&mut *conn)
         .await?;
 
         for row in rows {
-            let output_id: i64 = row.get("output_id");
-            let row_user_id: i64 = row.get("user_id");
-            let spendable: bool = row.get("spendable");
-            let spent_by: Option<i64> = row.get("spent_by");
+            let output_id: i64 = get(&row, "output_id")?;
+            let row_user_id: i64 = get(&row, "user_id")?;
+            let spendable = flag(&row, "spendable")?;
+            let spent_by: Option<i64> = get(&row, "spent_by")?;
 
             // Only currently-spendable rows not claimed by a COMPETING
             // transaction transition (spent_by == this transaction_id is the

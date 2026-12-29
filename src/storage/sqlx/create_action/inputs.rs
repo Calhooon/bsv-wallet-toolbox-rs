@@ -1,14 +1,17 @@
 use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::storage::entities::TableOutput;
+use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::{KeptScript, KeptScripts};
 use crate::storage::sqlx::received_rule::ReceivedRule;
 use crate::storage::sqlx::storage_sqlx::output_from_row;
+use crate::storage::sqlx::stored_rows::{counted, get, read_row};
+use crate::storage::sqlx::sync::entity_names;
 use crate::txid_text::BeefText;
 use chrono::Utc;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
-use sqlx::Row;
+use sqlx::{Row, ValueRef};
 
 // =============================================================================
 // Internal Types
@@ -71,7 +74,7 @@ pub(super) async fn validate_and_extend_inputs(
                     "SELECT EXISTS (SELECT 1 FROM transactions WHERE transaction_id = ? \
                      AND is_outgoing = 0 AND status IN ('unproven', 'sending'))",
                 )
-                .bind(row.get::<i64, _>("transaction_id"))
+                .bind(get::<i64>(row, "transaction_id")?)
                 .fetch_one(&mut *conn)
                 .await?;
                 if received {
@@ -80,9 +83,10 @@ pub(super) async fn validate_and_extend_inputs(
             }
 
             let (satoshis, locking_script, output) = if let Some(ref row) = output_row {
-                let (out, script) =
-                    apply_stored_input_script(conn, row, i, &txid, vout, scripts).await?;
-                (out.satoshis as u64, script, Some(out))
+                let script = apply_stored_input_script(conn, row, i, &txid, vout, scripts).await?;
+                let satoshis = amounts::of_row(format_args!("inputs[{i}]: {txid}.{vout}"), row)?;
+                let output = read_row(row, entity_names::OUTPUT, "output_id", output_from_row)?;
+                (satoshis, script, Some(output))
             } else if let Some(ref beef) = input_beef {
                 // Output not in storage - look it up in the input_beef
                 if let Some(beef_tx) = beef.find_txid_text(&txid) {
@@ -139,7 +143,7 @@ pub(super) async fn validate_and_extend_inputs(
 
             let unlocking_script_length = input
                 .unlocking_script_length
-                .or_else(|| input.unlocking_script.as_ref().map(|s| s.len() as u32))
+                .or_else(|| input.unlocking_script.as_ref().map(|s| counted(s.len())))
                 .ok_or_else(|| {
                     Error::ValidationError(format!(
                         "inputs[{}]: unlockingScript or unlockingScriptLength required",
@@ -148,7 +152,7 @@ pub(super) async fn validate_and_extend_inputs(
                 })?;
 
             extended.push(ExtendedInput {
-                vin: i as u32,
+                vin: counted(i),
                 txid,
                 vout,
                 satoshis,
@@ -174,27 +178,28 @@ async fn apply_stored_input_script(
     txid: &str,
     vout: u32,
     scripts: &mut KeptScripts,
-) -> Result<(TableOutput, Vec<u8>)> {
-    if row.get::<bool, _>("change") {
+) -> Result<Vec<u8>> {
+    if get::<bool>(row, "change")? {
         return Err(Error::ValidationError(format!(
             "The inputs[{}] parameter must be an unmanaged input. Change outputs are managed by your wallet.",
             vin
         )));
     }
-    let script = match row.get("locking_script") {
+    let script = match get(row, "locking_script")? {
         Some(script) => Some(script),
-        None => match scripts.read_back(conn, row.get("output_id")).await? {
+        None => match scripts.read_back(conn, get(row, "output_id")?).await? {
             KeptScript::Whole(script) => Some(script),
             KeptScript::NotSigned | KeptScript::NotHeld(_) => None,
         },
     };
-    let satoshis = row.try_get::<Option<i64>, _>("satoshis").ok().flatten();
-    let Some(script) = script.filter(|_| satoshis.is_some()) else {
+    // Missing, not another value than an amount: the caller names that.
+    let missing = row.try_get_raw("satoshis")?.is_null();
+    let Some(script) = script.filter(|_| !missing) else {
         return Err(Error::ValidationError(format!(
             "The {txid}.{vout} parameter must be output with valid lockingScript and satoshis"
         )));
     };
-    Ok((output_from_row(row)?, script))
+    Ok(script)
 }
 
 // createAction.ts:503-509: `new WERR_REVIEW_ACTIONS([{ txid: '', status:

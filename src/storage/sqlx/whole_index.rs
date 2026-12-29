@@ -242,7 +242,7 @@ impl StorageSqlx {
         let mut read = HashSet::new();
         for (table, id) in HOLDERS {
             let (rows, last) = rows_since_on(&mut conn, table, id).await?;
-            since.rows += rows.len();
+            since.rows = since.rows.saturating_add(rows.len());
             since.marks.extend(last.map(|last| (mark(table), last)));
             for rows in rows.chunks(READ_ROWS) {
                 let missing = not_indexed_on(&mut conn, table, id, rows, &mut read).await?;
@@ -316,7 +316,7 @@ impl StorageSqlx {
 
     /// Reads what is noted as written and not read.
     async fn read_noted_in(&self) -> Result<()> {
-        let mut read = 0;
+        let mut read = 0usize;
         loop {
             let mut write = self.write_tx().await?;
             let now = read_written_on(&mut write, NOTED).await?;
@@ -328,7 +328,7 @@ impl StorageSqlx {
             if now == 0 {
                 break;
             }
-            read += now;
+            read = read.saturating_add(now);
         }
         if read > 0 {
             tracing::info!(
@@ -371,7 +371,7 @@ impl StorageSqlx {
             .fetch_one(self.pool())
             .await?;
             while let Some((rows, to)) = self.index_a_batch(table, id).await? {
-                read += rows;
+                read = read.saturating_add(rows);
                 if told.elapsed() >= TELL_EVERY {
                     told = Instant::now();
                     tracing::info!(
@@ -541,7 +541,7 @@ async fn index_on(
     let mut rows = sqlx::query_as::<_, (i64, String, Option<Vec<u8>>)>(sqlx::AssertSqlSafe(sql))
         .bind(BATCH)
         .fetch(&mut *conn);
-    let (mut read, mut to) = (0, 0);
+    let (mut read, mut to) = (0u64, 0);
     // In the index's own order, so that the write passes over it once.
     let mut inputs: BTreeSet<InputRow> = BTreeSet::new();
     let mut unread = BTreeSet::new();
@@ -549,7 +549,7 @@ async fn index_on(
         let Some((row, txid, raw)) = rows.try_next().await? else {
             break;
         };
-        (read, to) = (read + 1, row);
+        (read, to) = (read.saturating_add(1), row);
         let txid = txid.to_ascii_lowercase();
         let Some(raw) = raw.filter(|raw| !raw.is_empty() && !txid.is_empty()) else {
             continue;

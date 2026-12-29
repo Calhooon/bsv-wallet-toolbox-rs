@@ -25,6 +25,7 @@
 use sqlx::SqliteConnection;
 
 use super::held_receipts::{checked_proof_condition, reachable_condition, received_take};
+use super::stored_rows::get;
 use crate::storage::ReceivedTake;
 use crate::Result;
 
@@ -144,17 +145,18 @@ impl ReceivedRule {
         transaction_id: i64,
     ) -> Result<std::result::Result<(), String>> {
         let sql = format!(
-            "SELECT t.status, {} FROM transactions t WHERE t.transaction_id = ?",
+            "SELECT t.transaction_id, t.status, {} AS may \
+             FROM transactions t WHERE t.transaction_id = ?",
             self.may_spend()
         );
-        let (status, may): (String, bool) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(transaction_id)
             .fetch_one(&mut *conn)
             .await?;
-        Ok(if may {
+        Ok(if get(&row, "may")? {
             Ok(())
         } else {
-            Err(self.refusal(&status))
+            Err(self.refusal(get(&row, "status")?))
         })
     }
 }

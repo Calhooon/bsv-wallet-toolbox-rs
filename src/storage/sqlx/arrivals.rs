@@ -15,6 +15,7 @@ use bsv_rs::transaction::beef_stream::{Element, Hash32};
 use bsv_rs::transaction::BeefStream;
 use sqlx::SqliteConnection;
 
+use super::stored_rows::{get, Unreadable};
 use super::StorageSqlx;
 use crate::storage::beef_verification::over_unproven;
 use crate::Result;
@@ -80,17 +81,23 @@ pub(super) async fn record_on(
 async fn unread_on(conn: &mut SqliteConnection) -> Result<Vec<(i64, String, bool)>> {
     let rows: Vec<i64> = sqlx::query_scalar(UNREAD).fetch_all(&mut *conn).await?;
     let mut read = Vec::new();
+    let mut left = Unreadable::default();
     for id in rows {
-        let (txid, beef): (Option<String>, Vec<u8>) =
-            sqlx::query_as("SELECT txid, input_beef FROM transactions WHERE transaction_id = ?")
-                .bind(id)
-                .fetch_one(&mut *conn)
-                .await?;
-        let txid = txid.unwrap_or_default();
-        if let Some(over) = read_bundle(&beef, &txid) {
-            read.push((id, txid, over));
+        let row = sqlx::query(
+            "SELECT transaction_id, txid, input_beef FROM transactions WHERE transaction_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let held = get::<Option<String>>(&row, "txid")
+            .and_then(|txid| Ok((txid.unwrap_or_default(), get::<&[u8]>(&row, "input_beef")?)));
+        if let Some((txid, beef)) = left.or_left(held)? {
+            if let Some(over) = read_bundle(beef, &txid) {
+                read.push((id, txid, over));
+            }
         }
     }
+    left.warn();
     Ok(read)
 }
 

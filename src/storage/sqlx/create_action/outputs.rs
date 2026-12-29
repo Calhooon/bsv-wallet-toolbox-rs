@@ -2,10 +2,10 @@ use crate::error::Result;
 use crate::rng::RandomSource;
 use crate::storage::entities::{TableOutputBasket, TableOutputTag, TableTxLabel};
 use crate::storage::sqlx::received_rule::RECEIVED_RULE;
+use crate::storage::sqlx::stored_rows::{self, get, DESIRED_UTXOS, LEAST_UTXO};
 use crate::storage::traits::StorageProvidedBy;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
-use sqlx::Row;
 
 /// Extended output with additional context for transaction creation.
 #[derive(Debug, Clone)]
@@ -29,9 +29,9 @@ pub(super) fn validate_and_extend_outputs(
     let mut extended = Vec::new();
 
     if let Some(ref outputs) = args.outputs {
-        for (i, output) in outputs.iter().enumerate() {
+        for (vout, output) in (0..).zip(outputs) {
             extended.push(ExtendedOutput {
-                vout: i as u32,
+                vout,
                 satoshis: output.satoshis,
                 locking_script: output.locking_script.clone(),
                 output_description: output.output_description.clone(),
@@ -57,8 +57,8 @@ pub(super) async fn create_transaction_record(
 ) -> Result<i64> {
     let now = Utc::now();
     let reference = rng.base64(12);
-    let version = args.version.unwrap_or(1) as i32;
-    let lock_time = args.lock_time.unwrap_or(0) as i64;
+    let version = args.version.unwrap_or(1).cast_signed();
+    let lock_time = i64::from(args.lock_time.unwrap_or(0));
 
     let result = sqlx::query(
         r#"
@@ -89,7 +89,7 @@ pub(super) async fn get_transaction_reference(
         .fetch_one(&mut *conn)
         .await?;
 
-    Ok(row.get("reference"))
+    get(&row, "reference")
 }
 
 /// Updates transaction satoshis.
@@ -128,11 +128,11 @@ pub(super) async fn find_or_insert_tx_label(
 
     if let Some(row) = row {
         return Ok(TableTxLabel {
-            label_id: row.get("tx_label_id"),
-            user_id: row.get("user_id"),
-            label: row.get("label"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
+            label_id: get(&row, "tx_label_id")?,
+            user_id: get(&row, "user_id")?,
+            label: get(&row, "label")?,
+            created_at: get(&row, "created_at")?,
+            updated_at: get(&row, "updated_at")?,
         });
     }
 
@@ -171,7 +171,7 @@ pub(super) async fn find_or_insert_tx_label_map(
     .await?;
 
     if let Some(row) = row {
-        return Ok(row.get("tx_label_map_id"));
+        return get(&row, "tx_label_map_id");
     }
 
     let now = Utc::now();
@@ -212,7 +212,7 @@ pub(in crate::storage::sqlx) async fn find_or_insert_output_basket(
         SELECT basket_id, user_id, name, number_of_desired_utxos, minimum_desired_utxo_value,
                created_at, updated_at
         FROM output_baskets
-        WHERE user_id = ? AND name = ? AND is_deleted = 0
+        WHERE user_id = ? AND name = ? AND is_deleted <> 1
         ORDER BY updated_at ASC
         LIMIT 1
         "#,
@@ -223,26 +223,20 @@ pub(in crate::storage::sqlx) async fn find_or_insert_output_basket(
     .await?;
 
     if let Some(row) = row {
-        return Ok(TableOutputBasket {
-            basket_id: row.get("basket_id"),
-            user_id: row.get("user_id"),
-            name: row.get("name"),
-            number_of_desired_utxos: row.get("number_of_desired_utxos"),
-            minimum_desired_utxo_value: row.get("minimum_desired_utxo_value"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        });
+        return stored_rows::basket(&row);
     }
 
     let now = Utc::now();
     let result = sqlx::query(
         r#"
         INSERT INTO output_baskets (user_id, name, number_of_desired_utxos, minimum_desired_utxo_value, created_at, updated_at)
-        VALUES (?, ?, 6, 10000, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(user_id)
     .bind(name)
+    .bind(DESIRED_UTXOS)
+    .bind(LEAST_UTXO)
     .bind(now)
     .bind(now)
     .execute(&mut *conn)
@@ -252,8 +246,8 @@ pub(in crate::storage::sqlx) async fn find_or_insert_output_basket(
         basket_id: result.last_insert_rowid(),
         user_id,
         name: name.to_string(),
-        number_of_desired_utxos: 6,
-        minimum_desired_utxo_value: 10000,
+        number_of_desired_utxos: DESIRED_UTXOS,
+        minimum_desired_utxo_value: LEAST_UTXO,
         created_at: now,
         updated_at: now,
     })
@@ -275,11 +269,11 @@ pub(super) async fn find_or_insert_output_tag(
 
     if let Some(row) = row {
         return Ok(TableOutputTag {
-            tag_id: row.get("output_tag_id"),
-            user_id: row.get("user_id"),
-            tag: row.get("tag"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
+            tag_id: get(&row, "output_tag_id")?,
+            user_id: get(&row, "user_id")?,
+            tag: get(&row, "tag")?,
+            created_at: get(&row, "created_at")?,
+            updated_at: get(&row, "updated_at")?,
         });
     }
 
@@ -318,7 +312,7 @@ pub(super) async fn find_or_insert_output_tag_map(
     .await?;
 
     if let Some(row) = row {
-        return Ok(row.get("output_tag_map_id"));
+        return get(&row, "output_tag_map_id");
     }
 
     let now = Utc::now();
@@ -342,7 +336,7 @@ pub(super) async fn insert_output(
     user_id: i64,
     transaction_id: i64,
     basket_id: Option<i64>,
-    vout: i32,
+    vout: u32,
     satoshis: i64,
     locking_script: &[u8],
     output_description: &str,

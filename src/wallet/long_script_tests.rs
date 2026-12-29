@@ -1019,34 +1019,33 @@ async fn the_bytes_say_which_script_an_output_has_and_not_its_row() {
     assert_eq!(asked(wallet.services(), &txid), ["script_len=12000"]);
 }
 
-/// A place no `i32` holds: the readers that answer no place give the script,
-/// and the ones that carry the place refuse by name, without a panic.
+/// A place no `i32` holds is one not set: every reader gives the script, from
+/// the transaction's bytes, and those that carry the place carry 0.
 #[tokio::test]
-async fn a_place_out_of_range_is_an_error_that_names_the_row() {
+async fn a_place_out_of_range_is_one_not_set() {
     let lock = long_lock(12_000);
     let (_dir, wallet, txid) = made(vec![lock.clone()]).await;
     let (store, auth) = (wallet.storage(), auth(&wallet));
     let id = row_id(store, &txid, 0).await;
     let huge = i64::MAX;
-    for (column, offset, length) in [
-        ("script_length", 164, huge),
-        ("script_offset", huge, 12_000),
-        ("script_length", huge, i64::MIN),
+    for (offset, length, read) in [
+        (164, huge, (164, 0)),
+        (huge, 12_000, (0, 12_000)),
+        (huge, i64::MIN, (0, 0)),
     ] {
         place(store, &txid, 0, Some(offset), Some(length)).await;
         assert!(listed(store, &auth, &txid).await == [Some(lock.clone())]);
         let found = store.find_outputs(&auth, FindOutputsArgs::default()).await;
-        assert!(found.unwrap_err().to_string().contains(column));
-        spend(&wallet, &[(&txid, 0)]).await.unwrap_err();
         let chunk = store
             .get_sync_chunk(chunk_args(wallet.identity_key()))
             .await;
-        let refused = chunk.unwrap_err().to_string();
-        assert!(
-            refused.contains(column) && refused.contains(&format!("output {id}")),
-            "{refused}"
-        );
+        for rows in [found.unwrap(), chunk.unwrap().outputs.unwrap()] {
+            let row = rows.iter().find(|row| row.output_id == id).unwrap();
+            assert_eq!((row.script_offset, row.script_length), read);
+            assert!(row.locking_script == Some(lock.clone()));
+        }
     }
+    spend(&wallet, &[(&txid, 0)]).await.unwrap();
 }
 
 /// A transaction of 300 outputs, the long one first, in the middle and last,
@@ -1109,7 +1108,7 @@ async fn an_output_the_bytes_do_not_have_is_not_held() {
             .map(|listed| listed.outputs[0].locking_script.as_ref().unwrap().len())
             .map_err(|refused| refused.to_string())
     };
-    for vout in [outputs, outputs + 1, i64::from(i32::MAX), -1] {
+    for vout in [outputs, outputs + 1, i64::from(i32::MAX)] {
         sqlx::query("UPDATE outputs SET vout = ? WHERE output_id = ?")
             .bind(vout)
             .bind(id)
@@ -1125,7 +1124,7 @@ async fn an_output_the_bytes_do_not_have_is_not_held() {
     let other = hex::encode(hash);
     for (change, bytes) in [
         (
-            "UPDATE outputs SET vout = 0, txid = ?1 WHERE txid = ?2 AND vout = -1",
+            "UPDATE outputs SET vout = 0, txid = ?1 WHERE txid = ?2 AND vout = 2147483647",
             false,
         ),
         (

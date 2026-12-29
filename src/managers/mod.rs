@@ -37,6 +37,21 @@
 //! - `SimpleWalletManager` matches TypeScript's two-factor authentication pattern
 //! - `CWIStyleWalletManager` matches TypeScript's CWI multi-profile pattern
 //! - `WalletLogger` matches TypeScript's WalletLogger interface
+//!
+//! ## Numbers
+//!
+//! What another store answers may be any number: no cast that can change one and
+//! no arithmetic that can overflow, outside the tests, as in `src/storage`. A
+//! site that cannot go wrong says why.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::arithmetic_side_effects
+    )
+)]
 
 use serde::{Deserialize, Serialize};
 
@@ -121,14 +136,12 @@ impl WalletLogger {
     /// Start a new log group (increases indentation).
     pub fn group(&mut self, name: &str) {
         self.log("info", name);
-        self.indent += 1;
+        self.indent = self.indent.saturating_add(1);
     }
 
     /// End the current log group (decreases indentation).
     pub fn group_end(&mut self) {
-        if self.indent > 0 {
-            self.indent -= 1;
-        }
+        self.indent = self.indent.saturating_sub(1);
     }
 
     /// Log a message at the given level.

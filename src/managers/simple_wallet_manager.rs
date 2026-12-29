@@ -249,7 +249,11 @@ impl SimpleWalletManager {
 
         // Build payload: version (1 byte) + length (varint) + primary key
         let mut payload = vec![1u8]; // Version 1
-        payload.push(primary_key.len() as u8); // Simple length encoding
+
+        // One byte says the length.
+        let length = u8::try_from(primary_key.len())
+            .map_err(|_| Error::InvalidArgument("Primary key longer than 255 bytes".to_string()))?;
+        payload.push(length);
         payload.extend_from_slice(primary_key);
 
         // Encrypt payload
@@ -303,14 +307,14 @@ impl SimpleWalletManager {
             ));
         }
 
-        let pk_len = decrypted[1] as usize;
-        if decrypted.len() < 2 + pk_len {
+        let end = usize::from(decrypted[1]).saturating_add(2);
+        if decrypted.len() < end {
             return Err(Error::InvalidArgument(
                 "Primary key data truncated".to_string(),
             ));
         }
 
-        Ok(decrypted[2..2 + pk_len].to_vec())
+        Ok(decrypted[2..end].to_vec())
     }
 }
 

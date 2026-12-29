@@ -16,8 +16,17 @@ use bsv_rs::transaction::BeefStream;
 // Constants
 // =============================================================================
 
+/// The figure of [`MAX_SATOSHIS`], for the SQL text that names it too.
+macro_rules! supply {
+    () => {
+        2_100_000_000_000_000
+    };
+}
+#[cfg(feature = "sqlite")]
+pub(crate) use supply;
+
 /// Maximum satoshi value (total BTC supply in satoshis).
-pub(crate) const MAX_SATOSHIS: u64 = 2_100_000_000_000_000;
+pub(crate) const MAX_SATOSHIS: u64 = supply!();
 
 /// Special satoshi value indicating "use maximum possible".
 pub(crate) const MAX_POSSIBLE_SATOSHIS: u64 = 2_099_999_999_999_999;
@@ -81,15 +90,45 @@ pub(crate) fn refuse_no_send_beside_send_with(no_send: bool, named: usize) -> Re
     Ok(())
 }
 
+/// The total of the request's outputs, at most [`MAX_SATOSHIS`]: the rule of
+/// the validation, and the amount a spending permission is asked for. This
+/// crate holds the total to it beside each output, where it differs from the
+/// reference's `validationHelpers.ts`.
+pub(crate) fn outputs_total(args: &bsv_rs::wallet::CreateActionArgs) -> Result<u64> {
+    let outputs = args.outputs.as_deref().unwrap_or_default();
+    total_of_outputs(outputs.iter().map(|output| output.satoshis))
+}
+
+/// The total of outputs of `amounts`, at most [`MAX_SATOSHIS`].
+pub(crate) fn total_of_outputs(amounts: impl IntoIterator<Item = u64>) -> Result<u64> {
+    amounts
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .filter(|total| *total <= MAX_SATOSHIS)
+        .ok_or_else(|| {
+            Error::ValidationError(format!(
+                "The outputs parameter must be outputs that total at most {MAX_SATOSHIS} satoshis"
+            ))
+        })
+}
+
+/// The refusal of output `at`, of more than [`MAX_SATOSHIS`].
+pub(crate) fn past_the_supply(at: impl std::fmt::Display) -> Error {
+    Error::ValidationError(format!(
+        "outputs[{at}]: satoshis exceeds maximum value of {MAX_SATOSHIS}"
+    ))
+}
+
 /// Validates create action arguments.
 pub(crate) fn validate_create_action_args(args: &bsv_rs::wallet::CreateActionArgs) -> Result<()> {
     validate_description(&args.description)?;
 
     // ts-stack@edf6e03 validationHelpers.ts validateCreateActionArgs order
     // (749-808): description (755), inputs (758), outputs (759, each
-    // output's tags last at 639), labels (762), options (763), the inputBEEF
-    // envelope (775), then the duplicate input outpoints (784). Each array's
-    // validateArray bound (105-114) runs ahead of its items.
+    // output's tags last at 639; then their total, this crate's own),
+    // labels (762), options (763), the inputBEEF envelope (775), then the
+    // duplicate input outpoints (784). Each array's validateArray bound
+    // (105-114) runs ahead of its items.
 
     // Validate inputs
     if let Some(ref inputs) = args.inputs {
@@ -146,10 +185,7 @@ pub(crate) fn validate_create_action_args(args: &bsv_rs::wallet::CreateActionArg
 
             // Validate satoshis
             if output.satoshis > MAX_SATOSHIS && output.satoshis != MAX_POSSIBLE_SATOSHIS {
-                return Err(Error::ValidationError(format!(
-                    "outputs[{}]: satoshis exceeds maximum value of {}",
-                    i, MAX_SATOSHIS
-                )));
+                return Err(past_the_supply(i));
             }
 
             // Validate output description
@@ -184,6 +220,7 @@ pub(crate) fn validate_create_action_args(args: &bsv_rs::wallet::CreateActionArg
             }
         }
     }
+    outputs_total(args)?;
 
     // Validate labels
     if let Some(ref labels) = args.labels {

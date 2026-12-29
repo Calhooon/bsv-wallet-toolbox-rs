@@ -184,7 +184,7 @@ fn answer_of(word: &PostBeefResult, txid: &str) -> Option<String> {
     };
     let mut end = answer.len().min(ANSWER_KEPT);
     while !answer.is_char_boundary(end) {
-        end -= 1;
+        end = end.saturating_sub(1);
     }
     Some(answer[..end].to_string())
 }
@@ -624,9 +624,13 @@ pub(super) async fn standings_on(
         standing.request = request.is_some();
         standing.waits = request == Some(1);
         if let (Some(id), Some(status)) = (id, status) {
-            standing.rows += 1;
-            standing.failed += usize::from(status == "failed");
-            standing.taken += usize::from(matches!(&status[..], "unproven" | "completed"));
+            standing.rows = standing.rows.saturating_add(1);
+            standing.failed = standing
+                .failed
+                .saturating_add(usize::from(status == "failed"));
+            standing.taken = standing
+                .taken
+                .saturating_add(usize::from(matches!(&status[..], "unproven" | "completed")));
             if unwritten {
                 standings.unwritten.push((id, txid));
             }
