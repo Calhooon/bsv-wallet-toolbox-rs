@@ -142,15 +142,13 @@ impl StorageSqlx {
 mod tests {
     use crate::{StorageSqlx, WalletStorageWriter};
 
-    /// A bundle that cannot be read is read at the first opening alone, and
-    /// its payment is recorded as one that waits for its proof.
-    #[tokio::test]
-    async fn a_bundle_that_cannot_be_read_is_read_once() {
-        let store = StorageSqlx::in_memory().await.unwrap();
+    /// Four received payments with no record of how they arrived, each beside
+    /// a bundle that cannot be read: bytes that are no bundle, a cut one, a
+    /// text, and one beside no txid.
+    async fn seed(store: &StorageSqlx) {
         store.migrate("arrivals", &"0".repeat(64)).await.unwrap();
         store.make_available().await.unwrap();
         let (user, _) = store.find_or_insert_user(&"a".repeat(66)).await.unwrap();
-        // Bytes that are no bundle, a cut one, a text, and one beside no txid.
         for (n, (txid, beef)) in [
             ("'11'", "X'DEADBEEF'"),
             ("printf('%064d', 1)", "X'0100BEEF00'"),
@@ -170,13 +168,47 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// How many payments are recorded as over a parent with no proof.
+    async fn recorded(store: &StorageSqlx) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM action_records WHERE over_unproven = 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    }
+
+    /// A bundle that cannot be read is read at the first opening alone, and
+    /// its payment is recorded as one that waits for its proof.
+    #[tokio::test]
+    async fn a_bundle_that_cannot_be_read_is_read_once() {
+        let store = StorageSqlx::in_memory().await.unwrap();
+        seed(&store).await;
         assert_eq!(store.read_arrivals().await.unwrap(), 4);
         assert_eq!(store.read_arrivals().await.unwrap(), 0, "read again");
-        let waits: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM action_records WHERE over_unproven = 1")
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(waits, 4);
+        assert_eq!(recorded(&store).await, 4);
+    }
+
+    /// A store opened read-only cannot record what a bundle tells, so no
+    /// opening of it reads one. The next that can write reads each once.
+    #[tokio::test]
+    async fn a_store_opened_read_only_reads_no_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet.db").display().to_string();
+        let store = StorageSqlx::open(&path).await.unwrap();
+        seed(&store).await;
+        drop(store);
+        for opening in 1..=2 {
+            let url = format!("sqlite:{path}?mode=ro");
+            let store = StorageSqlx::new(&url).await.unwrap();
+            store.make_available().await.unwrap();
+            let read = store.read_arrivals().await.unwrap();
+            assert_eq!(read, 0, "bundles read, opening {opening}");
+            assert_eq!(recorded(&store).await, 0);
+        }
+        let store = StorageSqlx::open(&path).await.unwrap();
+        assert_eq!(store.read_arrivals().await.unwrap(), 4);
+        assert_eq!(store.read_arrivals().await.unwrap(), 0, "read again");
+        assert_eq!(recorded(&store).await, 4);
     }
 }

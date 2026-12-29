@@ -23,10 +23,11 @@ use bsv_rs::wallet::{CreateActionOutput, InternalizeActionArgs, ListOutputsArgs,
 use bsv_wallet_toolbox_rs::monitor::{reprove_anchor, ReproveOutcome};
 use bsv_wallet_toolbox_rs::services::TakenBy;
 use bsv_wallet_toolbox_rs::{
-    BroadcastOutcome, MonitorStorage, ReceivedTake, WalletStorageProvider, WalletStorageWriter,
+    BroadcastOutcome, MonitorStorage, ReceivedTake, StorageSqlx, Wallet, WalletStorageProvider,
+    WalletStorageWriter,
 };
 use common::{
-    args, beef_paying_parts, derived_key, other_lock, p2pkh_bytes, paying_out, payment,
+    args, beef_paying_parts, derived_key, other_lock, p2pkh_bytes, paying_out, payment, services,
     spend_beef_apart, Payment, Post, World, ORIGIN, RULE, WORTH,
 };
 use roads::{insertion, Did, Road, KEPT, OUT, ROADS};
@@ -455,6 +456,66 @@ async fn a_payment_an_earlier_version_or_a_sync_wrote_is_spent_on_a_nodes_word()
         .mark_transaction_seen_on_network_by(&synced.paid.txid, "arc");
     word.await.unwrap();
     assert_eq!(synced.does(Road::Pick, &[]).await, spent);
+}
+
+/// Two payments a node holds, one over proven parents and one over a parent
+/// with no proof, in a store that has no record of how either arrived. Opened
+/// read-only it cannot read and record it: neither coin is offered, and one
+/// named is refused as a coin that waits for its proof. Opened writable once,
+/// the first is spent and the second waits still.
+#[tokio::test]
+async fn a_store_opened_read_only_holds_a_payment_whose_arrival_is_not_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    for unproven in [false, true] {
+        let path = dir.path().join(format!("{unproven}.db"));
+        let url = format!("sqlite:{}", path.display());
+        // The world of `w` over the file, opened by `url`.
+        let opened = |w: World, url: String| async move {
+            let store = StorageSqlx::new(&url).await.unwrap();
+            if !url.ends_with("ro") {
+                store.migrate("received", &"3".repeat(64)).await.unwrap();
+            }
+            store.make_available().await.unwrap();
+            let services = services(&w.paid, &[NODE], &["unknown"]);
+            let wallet = Wallet::new(Some(w.root.clone()), store, services);
+            World {
+                wallet: wallet.await.unwrap(),
+                ..w
+            }
+        };
+        let mut w = World::new(&[NODE], &["unknown"]).await;
+        w = opened(w, format!("{url}?mode=rwc")).await;
+        if unproven {
+            let (paid, txid) = over_an_unproven_parent(&w.root);
+            w.receives(paid, &txid).await;
+            w.paid.txid = txid;
+        } else {
+            assert_eq!(w.presented().await, "accepted");
+        }
+        w.run("DELETE FROM action_records").await;
+
+        for (mode, on_record) in [("ro", vec![]), ("ro", vec![]), ("rw", vec![unproven])] {
+            let name = format!("unproven={unproven} {mode}");
+            w = opened(w, format!("{url}?mode={mode}")).await;
+            let records: Vec<bool> = sqlx::query_scalar("SELECT over_unproven FROM action_records")
+                .fetch_all(w.store().pool())
+                .await
+                .unwrap();
+            assert_eq!(records, on_record, "{name}");
+
+            if on_record == [false] {
+                let spent = Did::Spent { labelled: true };
+                assert_eq!(w.does(Road::Pick, &[]).await, spent, "{name}");
+                continue;
+            }
+            for labels in [&[][..], &[RULE]] {
+                let did = w.does(Road::Pick, labels).await;
+                assert_eq!(did, Did::NotOffered, "{name} {labels:?}");
+                let did = w.does(Road::MustSpend, labels).await;
+                assert_eq!(did, Did::PaymentHeld, "{name} {labels:?}");
+            }
+        }
+    }
 }
 
 /// A coin of a held payment that has no purpose on its row (an earlier sync
