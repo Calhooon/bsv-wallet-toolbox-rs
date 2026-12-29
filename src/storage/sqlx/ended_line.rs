@@ -16,10 +16,12 @@
 //! [`StorageSqlx::settle_ended`] asks once it is committed: a service is never
 //! asked while the write is held.
 
+use crate::storage::sqlx::amounts::and_held;
+use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt};
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 use super::contested_change::shown_mined_on;
 use super::held::{lost_on, Lost};
@@ -79,7 +81,8 @@ pub(crate) struct Settled {
 /// Ends `roots` and what is built on them, on the caller's write. `line` holds
 /// them (`spends::built_on`), and says afterwards that they have ended.
 ///
-/// Of a root: its row `failed`, the record that it ended and the mark of each
+/// Of a root: its row `failed`, its request stamped where that reads ended
+/// already, the record that it ended and the mark of each
 /// coin it holds that a proof shows lost. Of each one ended
 /// with it: also its free outputs closed and its request `invalid`, one that
 /// reads `doubleSpend` or `completed` as it is. One that had ended before is
@@ -166,14 +169,16 @@ pub(crate) async fn end_rows_on(
     if all.is_empty() {
         return Ok(ended);
     }
-    sqlx::query(
+    let turned: Vec<Option<String>> = sqlx::query_scalar(
         "UPDATE transactions SET status = 'failed', updated_at = ? \
-         WHERE transaction_id IN (SELECT value FROM json_each(?)) AND status <> 'failed'",
+         WHERE transaction_id IN (SELECT value FROM json_each(?)) AND status <> 'failed' \
+         RETURNING txid",
     )
     .bind(now)
     .bind(serde_json::to_string(&all)?)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
+    stamp_ended_requests_on(conn, &turned, now).await?;
     ended.dead = all.iter().chain(&before).copied().collect();
     let shown = double_spends_of(conn, &before).await?;
     before.retain(|id| !shown.contains(id));
@@ -199,6 +204,34 @@ pub(crate) async fn end_rows_on(
     Ok(ended)
 }
 
+/// The request of each of `turned`, the txids of the rows this write turned
+/// `failed`, that reads ended already is stamped `now`, once no row of its txid
+/// is live: the purge counts its age from the end of the payment
+/// (`maintenance::PURGE_ENDED_REQUESTS`). One that reads another word is
+/// stamped by the write that ends it.
+async fn stamp_ended_requests_on(
+    conn: &mut SqliteConnection,
+    turned: &[Option<String>],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let txids: Vec<&String> = turned.iter().flatten().collect();
+    if txids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET updated_at = ? \
+         WHERE txid IN (SELECT value FROM json_each(?)) \
+           AND status IN ('failed', 'invalid', 'doubleSpend') \
+           AND NOT EXISTS (SELECT 1 FROM transactions t \
+             WHERE t.txid = proven_tx_reqs.txid AND t.status NOT IN ('failed', 'completed'))",
+    )
+    .bind(now)
+    .bind(serde_json::to_string(&txids)?)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// The free outputs of `ids` closed and their requests ended, one while no row
 /// of its txid stands.
 async fn close_on(conn: &mut SqliteConnection, ids: &[i64], now: DateTime<Utc>) -> Result<()> {
@@ -211,14 +244,16 @@ async fn close_on(conn: &mut SqliteConnection, ids: &[i64], now: DateTime<Utc>) 
     .bind(&ids)
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
-        "UPDATE proven_tx_reqs SET status = 'invalid', attempts = attempts + 1, updated_at = ? \
+    sqlx::query(concat!(
+        "UPDATE proven_tx_reqs SET status = 'invalid', ",
+        one_more_attempt!(),
+        ", updated_at = ? \
          WHERE txid IN (SELECT t.txid FROM json_each(?) j \
                         CROSS JOIN transactions t ON t.transaction_id = j.value) \
            AND status NOT IN ('completed', 'doubleSpend') \
            AND NOT EXISTS (SELECT 1 FROM transactions s \
-                           WHERE s.txid = proven_tx_reqs.txid AND s.status <> 'failed')",
-    )
+                           WHERE s.txid = proven_tx_reqs.txid AND s.status <> 'failed')"
+    ))
     .bind(now)
     .bind(&ids)
     .execute(&mut *conn)
@@ -347,30 +382,43 @@ impl StorageSqlx {
         let mut unspent: Vec<(i64, i64)> = Vec::new();
         let mut scripts = KeptScripts::default();
         for input in &inputs {
-            let source: String = input
-                .get::<Option<String>, _>("source_txid")
-                .unwrap_or_default();
-            if ended.dead.contains(&input.get("maker"))
+            let output_id: i64 = get(input, "output_id")?;
+            let coin = stored_rows::vout(input).and_then(|vout| {
+                let satoshis: i64 = get(input, "satoshis")?;
+                let source: Option<String> = get(input, "source_txid")?;
+                let script: Option<Vec<u8>> = get(input, "locking_script")?;
+                Ok((vout, satoshis, source.unwrap_or_default(), script))
+            });
+            let (vout, satoshis, source, script) = match coin {
+                Ok(coin) => coin,
+                // Asked of nobody and given back by nothing.
+                Err(e) => {
+                    settled.kept = settled.kept.saturating_add(1);
+                    not_settled(id, &e);
+                    self.schedule_locked_input_check(output_id, LOCKED_VERDICT_UNKNOWN)
+                        .await;
+                    continue;
+                }
+            };
+            if ended.dead.contains(&get(input, "maker")?)
                 || ended.dead_txids.contains(&source.to_ascii_lowercase())
             {
                 continue;
             }
-            let output_id: i64 = input.get("output_id");
-            let vout: i64 = input.get("vout");
             // With no services there is no one to ask, and no script to read.
             let script = match services {
                 Some(_) => {
-                    self.script_to_ask_with(&mut scripts, output_id, input.get("locking_script"))
+                    self.script_to_ask_with(&mut scripts, output_id, script)
                         .await?
                 }
                 None => None,
             };
-            let verdict = coin_verdict(services, &source, vout as u32, script.as_deref()).await;
+            let verdict = coin_verdict(services, &source, vout, script.as_deref()).await;
             if verdict == UtxoVerdict::UnspentHint {
-                unspent.push((output_id, input.get("satoshis")));
+                unspent.push((output_id, satoshis));
                 continue;
             }
-            settled.kept += 1;
+            settled.kept = settled.kept.saturating_add(1);
             // Only a proven spend is written as terminal; a hint and an
             // unknown are asked again.
             self.schedule_locked_input_check(output_id, locked_verdict_label(verdict))
@@ -392,10 +440,10 @@ impl StorageSqlx {
         };
         for (output_id, satoshis) in &unspent {
             if given.contains(output_id) {
-                settled.restored += 1;
-                settled.restored_sats += (*satoshis).max(0);
+                settled.restored = settled.restored.saturating_add(1);
+                settled.restored_sats = and_held(settled.restored_sats, *satoshis);
             } else {
-                settled.kept += 1;
+                settled.kept = settled.kept.saturating_add(1);
             }
         }
         tracing::warn!(

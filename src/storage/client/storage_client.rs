@@ -531,7 +531,7 @@ impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
             .to_peer(
                 &payload,
                 server_key_hex.as_deref(),
-                Some(self.timeout.as_millis() as u64),
+                Some(u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX)),
             )
             .await;
 
@@ -1367,8 +1367,23 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
         self.rpc_call("unFail", vec![]).await
     }
 
+    /// Refused: the wire has the whole pass alone, and the host that keeps
+    /// the store chooses what its own pass does.
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        Err(Error::InvalidOperation(
+            "a remote store runs the unfail pass whole: the host that keeps it leaves the re-check of locked inputs out".to_string(),
+        ))
+    }
+
     async fn review_status(&self) -> Result<ReviewStatusResult> {
         self.rpc_call("monitorReviewStatus", vec![]).await
+    }
+
+    /// Refused, as [`Self::un_fail_without_recheck`] is.
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        Err(Error::InvalidOperation(
+            "a remote store runs the status review whole: the host that keeps it has it give no coin back".to_string(),
+        ))
     }
 
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {

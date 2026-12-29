@@ -91,6 +91,7 @@ where
 - `new(storage, services)` - Create with default options
 - `with_options(storage, services, options)` - Create with custom configuration
 - `with_offer_pace(storage, services, options, pace)` - The same with the host's threshold, cap and count for offering a payment again (`offer_pace.rs`, #943); refuses a wait below one second
+- `unfail_without_recheck()` - This monitor with the `unfail` task run without the re-check of locked inputs; `review_status_without_give_back()` - with the `review_status` task giving no coin back. Each is chained on a constructor, holds for `start()` and `run_once()`, and is no field of `MonitorOptions`, which hosts write out in full (#1085)
 - `start()` - Spawn all 12 enabled tasks as background tokio tasks
 - `stop()` - Cancel all running tasks
 - `is_running()` - Check daemon status
@@ -359,7 +360,12 @@ Recovers transactions that were incorrectly marked as failed.
 2. For each transaction, check if it has a merkle path on chain
 3. If proof found: update status to 'unmined', restore UTXOs
 4. If not found: mark as 'invalid'
-5. Re-check the inputs a failed transaction still holds, each on its own 1 to 64 minute back-off; one a provider answers unspent, and nothing the store holds spends, is spendable again
+5. Open the withheld outputs of a recovered payment, and ask for the bytes of a payment that cannot be read
+6. Re-check the inputs a failed transaction still holds, each on its own 1 to 64 minute back-off; one a provider answers unspent, and nothing the store holds spends, is spendable again
+
+`UnfailTask::new(storage, services).without_recheck()` leaves step 6 out and nothing else (`MonitorStorage::un_fail_without_recheck`; a remote store refuses it). The default is the whole pass.
+
+Beside `purge`: a host may leave it on. It leaves the request of a payment that still stands, and deletes one reading `failed`, `invalid` or `doubleSpend` at its age (30 days), counted from the payment's end: the write that ends a payment stamps its request. Steps 1 to 4 need them, but a pass stamps each request it asks about (hourly, then daily; 20 a pass), so one that is asked about never reaches that age. One nobody asked about for 30 days from its end (the task off, or the host stopped) may be deleted before its turn, and that payment is then raised by nothing but its own proof or a take. Keep `max_age_days` at 2 or more. The records of withheld outputs and the notes of unreadable payments are left by it. Witnesses: `tests/unfail_without_recheck_tests.rs`.
 
 ### Extended Tasks
 
@@ -496,6 +502,10 @@ Synchronizes transaction status with ProvenTxReq status.
 1. Check 1, one `write_tx()`: a transaction a broadcaster may have taken (`unproven`, `sending`, `completed`) whose request is `invalid` and that has no proof row is marked `failed` and its created outputs voided; then every output still `spendable = 1` whose creator is `failed` with no request that could still reconcile (none, or `invalid` / `doubleSpend`) is voided (`spendable = 0`, `spent_by` kept, `updated_at` advanced), so a store from 0.13.0 heals its failed-beside-spendable rows on the pass after upgrade (#175; the reference's `reviewStatus.ts:93-119` at ts-stack edf6e03). Unbounded, as the reference's; a repeat pass writes nothing. Consumed inputs are never released here (check 2 was removed).
 2. Check 3: a transaction beside a proof row of its txid (its request `completed` or `invalid`, or one no task asks, or none) is marked `completed` once that proof's root is checked; 100 header reads and 1,000 proof rows a pass at most
 3. Check 4: the unproven descendants of a failed root (request `invalid` / `doubleSpend`, no chain evidence) are retired
+
+Check 1 ends a received payment only on checked evidence against it: beside a stored proof of another spender whose root no tracker has confirmed the payment stands, and the next pass asks again. Checks 1 and 4 then ask an explorer about the coins that what they ended held from outside, and give back those it lists unspent.
+
+`ReviewStatusTask::new(storage).without_give_back()` leaves that asking out and nothing else (`MonitorStorage::review_status_without_give_back`; a remote store refuses it): those coins wait for the re-check of locked inputs. The default is the whole review. Witnesses: `tests/review_without_give_back_tests.rs`.
 
 **Constructors:**
 - `ReviewStatusTask::new(storage)` - Create with default threshold

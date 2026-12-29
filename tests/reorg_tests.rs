@@ -5,6 +5,10 @@
 //! deactivated, proofs are invalidated, and transactions need re-verification.
 
 #[cfg(feature = "sqlite")]
+#[path = "common/warnings.rs"]
+mod warnings;
+
+#[cfg(feature = "sqlite")]
 mod reorg {
     use std::sync::Arc;
     use std::time::Duration;
@@ -1297,6 +1301,61 @@ mod reorg_m19 {
         let (proven, _, _) = state(&storage, COINBASE_TXID).await;
         assert_eq!(proven, Some((965771, ORPHAN.to_string())), "retained");
         assert_eq!(task.pending_count().await, 1, "retried");
+    }
+
+    /// Seven proofs of the deactivated block, one of them a row whose height is
+    /// no block's: the six others are settled by the pass (their providers hold
+    /// no proof of them now, so each asks again), and the seventh is named in
+    /// one warning and left as it is.
+    #[tokio::test]
+    async fn a_row_of_no_height_holds_up_no_other_proof_of_its_block() {
+        let (heard, _guard) = crate::warnings::Warnings::heard();
+        for held in [-1, i64::MIN, 1 << 32] {
+            let (storage, auth) = setup().await;
+            let txids: Vec<_> = (1..=7).map(|n| format!("{n:02x}").repeat(32)).collect();
+            for txid in &txids {
+                seed_proven(&storage, auth.user_id.unwrap(), txid, 965771, ORPHAN).await;
+            }
+            sqlx::query("UPDATE proven_txs SET height = ? WHERE txid = ?")
+                .bind(held)
+                .bind(&txids[3])
+                .execute(storage.writer())
+                .await
+                .unwrap();
+            let clean = no_path_answer(vec![
+                ("WoC", "getMerklePathNoData", None),
+                ("Bitails", "getMerklePathNoData", None),
+            ]);
+            let services = Arc::new(
+                super::reorg::MockServices::with_proof(clean).with_tracker(tracker_with_roots(&[])),
+            );
+            active(&services, 965771, &"c".repeat(64));
+            let task = ReorgTask::new(storage.clone(), services.clone());
+            task.queue_deactivated_header(ORPHAN.to_string(), 965771)
+                .await;
+            // Four a run, then the rest: the header waits for its next run.
+            for settled in [4, 2] {
+                let result = task.run_now().await.unwrap();
+                assert_eq!(result.errors, Vec::<String>::new(), "{held}");
+                assert_eq!(result.items_processed, settled, "{held}");
+                let named = heard.with("the row of ");
+                assert_eq!(named.len(), 1, "{held}: {named:?}");
+                assert!(
+                    named[0].contains("the row of provenTx 4 cannot be read"),
+                    "{held}: {named:?}"
+                );
+            }
+            for (n, txid) in txids.iter().enumerate() {
+                let (proven, _, req) = state(&storage, txid).await;
+                if n == 3 {
+                    assert_eq!(proven, Some((held, ORPHAN.to_string())), "{held}");
+                    assert_eq!(req, "completed", "{held}");
+                } else {
+                    assert_eq!((proven, req.as_str()), (None, "unmined"), "{held}, {n}");
+                }
+            }
+            assert_eq!(task.pending_count().await, 0, "{held}");
+        }
     }
 
     /// F14: requeue and starvation. An unreadable header retries the

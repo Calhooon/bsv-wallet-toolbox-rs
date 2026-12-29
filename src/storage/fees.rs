@@ -22,6 +22,10 @@ pub fn fee_for_size(size: u64) -> u64 {
 }
 
 /// `size` bytes at `rate` satoshis per 1,000 bytes, rounded up.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "the product of two 64-bit numbers is held in 128 bits"
+)]
 pub(crate) fn fee_at_rate(size: u64, rate: u64) -> u64 {
     let fee = (u128::from(size) * u128::from(rate)).div_ceil(1000);
     u64::try_from(fee).unwrap_or(u64::MAX)
@@ -30,6 +34,10 @@ pub(crate) fn fee_at_rate(size: u64, rate: u64) -> u64 {
 /// The size in bytes of a transaction with inputs of these unlocking script
 /// lengths and outputs of these locking script lengths, as `createAction`
 /// sizes one.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "lengths of 32 bits held in memory: 2^31 of them are needed to fill 64 bits"
+)]
 pub fn calculate_transaction_size(
     input_script_lengths: &[u32],
     output_script_lengths: &[u32],

@@ -133,7 +133,7 @@ async fn read_once_path(bytes: &[u8], headers: &Headers, network: &str) -> Answe
 /// Both paths agree on `bytes` under every context: how many readings each
 /// accepted, or the earliest difference, named.
 pub async fn differential(name: &str, bytes: &[u8]) -> Result<usize, String> {
-    let mut accepted = 0;
+    let mut accepted = 0usize;
     for (context, headers, network) in contexts() {
         let expected = oracle(bytes, &headers, network).await;
         let actual = read_once_path(bytes, &headers, network).await;
@@ -151,7 +151,7 @@ pub async fn differential(name: &str, bytes: &[u8]) -> Result<usize, String> {
                 short(&actual)
             ));
         }
-        accepted += usize::from(expected.is_ok());
+        accepted = accepted.saturating_add(usize::from(expected.is_ok()));
     }
     Ok(accepted)
 }

@@ -273,7 +273,8 @@ const ENTITY_NAMES: [&str; 12] = [
 ];
 
 fn entity_row_count(chunk: &SyncChunk, entity: &str) -> u32 {
-    let len = |n: usize| n as u32;
+    // The length of a list this process holds.
+    let len = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     match entity {
         "outputBasket" => chunk.output_baskets.as_ref().map(|v| len(v.len())),
         "provenTx" => chunk.proven_txs.as_ref().map(|v| len(v.len())),
@@ -343,6 +344,16 @@ async fn drain_sync_chunks(
     crate::storage::sync_scope::scope(drain).await
 }
 
+/// `sum` and `more`; where that is past what a count holds, an error that names
+/// the chunk of this sync that brought `more`, by its place from 1.
+fn added(sum: u32, more: u32, what: &str, chunk: u64) -> Result<u32> {
+    sum.checked_add(more).ok_or_else(|| {
+        Error::SyncError(format!(
+            "chunk {chunk} of the sync: {what}, {more}, are past what a count holds beside the {sum} before it"
+        ))
+    })
+}
+
 async fn drain_chunks(
     reader: Arc<dyn MonitorStorage>,
     reader_settings: TableSettings,
@@ -376,7 +387,7 @@ async fn drain_chunks(
     let mut updates = 0u32;
     let mut sync_map = SyncMap::default();
 
-    loop {
+    for chunk_number in 1u64.. {
         let args = RequestSyncChunkArgs {
             from_storage_identity_key: reader_settings.storage_identity_key.clone(),
             to_storage_identity_key: writer_settings.storage_identity_key.clone(),
@@ -406,8 +417,9 @@ async fn drain_chunks(
         let mut carried = 0u32;
         for off in offsets.iter_mut() {
             let rows = entity_row_count(&chunk, &off.name);
-            off.offset += rows;
-            carried += rows;
+            let of = "the rows it carries";
+            off.offset = added(off.offset, rows, of, chunk_number)?;
+            carried = added(carried, rows, of, chunk_number)?;
         }
 
         let result = writer
@@ -427,8 +439,11 @@ async fn drain_chunks(
                     .to_string(),
             ));
         }
-        inserts += result.inserts;
-        updates += result.updates;
+        // The writer's own numbers, a remote store's among them.
+        let of = "the inserts its answer counts";
+        inserts = added(inserts, result.inserts, of, chunk_number)?;
+        let of = "the updates its answer counts";
+        updates = added(updates, result.updates, of, chunk_number)?;
 
         if result.done {
             break;
@@ -2339,14 +2354,14 @@ impl MonitorStorage for WalletStorageManager {
         let mut service_stores = self.lock_service_stores();
         service_stores.pace = Some(pace);
         let mut refused = None;
-        let mut taken = 0;
+        let mut taken = false;
         for storage in &service_stores.all {
             match storage.set_offer_pace(pace) {
-                Ok(()) => taken += 1,
+                Ok(()) => taken = true,
                 Err(e) => refused = Some(e),
             }
         }
-        refused.filter(|_| taken == 0).map_or(Ok(()), Err)
+        refused.filter(|_| !taken).map_or(Ok(()), Err)
     }
 
     fn reask_is_due(&self) -> bool {
@@ -2483,6 +2498,16 @@ impl MonitorStorage for WalletStorageManager {
             |active| async move { MonitorStorage::review_status(active.as_ref()).await },
         )
         .await
+    }
+
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        self.run_as_writer(|active| async move { active.un_fail_without_recheck().await })
+            .await
+    }
+
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        self.run_as_writer(|active| async move { active.review_status_without_give_back().await })
+            .await
     }
 
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {

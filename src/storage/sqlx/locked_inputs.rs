@@ -28,10 +28,11 @@
 
 use super::storage_sqlx::WriteOne;
 use chrono::{DateTime, Utc};
-use sqlx::Row;
 
 use crate::error::Result;
 use crate::services::WalletServices;
+use crate::storage::sqlx::amounts::and_held;
+use crate::storage::sqlx::stored_rows::{self, counted, get, one_more};
 
 use super::kept_script::KeptScripts;
 use super::poisoned_chain::{coin_verdict, UtxoVerdict};
@@ -158,7 +159,7 @@ pub struct LockedInputReport {
 struct DueRow {
     output_id: i64,
     attempts: u32,
-    vout: i64,
+    vout: u32,
     satoshis: i64,
     locking_script: Option<Vec<u8>>,
     spendable: bool,
@@ -202,12 +203,13 @@ impl StorageSqlx {
 
     async fn schedule_locked_input_check_inner(&self, output_id: i64, verdict: &str) -> Result<()> {
         self.ensure_locked_inputs_schema().await?;
-        let existing: Option<(i64,)> =
-            sqlx::query_as("SELECT attempts FROM locked_input_checks WHERE output_id = ?")
-                .bind(output_id)
-                .fetch_optional(self.pool())
-                .await?;
-        let attempts = existing.map(|(a,)| a as u32 + 1).unwrap_or(1);
+        let existing: Option<(i64,)> = sqlx::query_as(
+            "SELECT CAST(attempts AS INTEGER) FROM locked_input_checks WHERE output_id = ?",
+        )
+        .bind(output_id)
+        .fetch_optional(self.pool())
+        .await?;
+        let attempts = existing.map_or(1, |(stored,)| one_more(stored).unsigned_abs());
         let minutes = locked_input_backoff_minutes(attempts);
         sqlx::query(
             "INSERT INTO locked_input_checks (output_id, attempts, last_verdict, last_checked_at, next_check_at) \
@@ -218,7 +220,7 @@ impl StorageSqlx {
              WHERE locked_input_checks.last_verdict IS NOT ?5 OR excluded.last_verdict = ?5",
         )
         .bind(output_id)
-        .bind(attempts as i64)
+        .bind(i64::from(attempts))
         .bind(verdict)
         .bind(format!("+{} minutes", minutes))
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
@@ -273,12 +275,13 @@ impl StorageSqlx {
         )
         .write_on(self)
         .await?;
-        Ok(result.rows_affected() as u32)
+        Ok(counted(result.rows_affected()))
     }
 
     /// The rows due for a re-check (not terminal, `next_check_at` passed),
-    /// oldest due first.
-    async fn locked_inputs_due(&self, limit: usize) -> Result<Vec<DueRow>> {
+    /// oldest due first: each one's output, and its row or why it cannot be
+    /// read.
+    async fn locked_inputs_due(&self, limit: usize) -> Result<Vec<(i64, Result<DueRow>)>> {
         let rows = sqlx::query(
             "SELECT c.output_id, c.attempts, o.vout, o.satoshis, o.locking_script, o.spendable, o.spent_by, \
                     src.txid AS source_txid, src.status AS source_status, \
@@ -293,25 +296,27 @@ impl StorageSqlx {
         )
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
         .bind(LOCKED_VERDICT_BESIDE_UNREADABLE)
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(self.pool())
         .await?;
-        Ok(rows
-            .iter()
-            .map(|r| DueRow {
-                output_id: r.get("output_id"),
-                attempts: r.get::<i64, _>("attempts").max(0) as u32,
-                vout: r.get("vout"),
-                satoshis: r.get("satoshis"),
-                locking_script: r.get("locking_script"),
-                spendable: r.get("spendable"),
-                spent_by: r.get("spent_by"),
-                source_txid: r.get("source_txid"),
-                source_status: r.get("source_status"),
-                locked_by: r.get("locked_by"),
-                spender_status: r.get("spender_status"),
+        let due = |row| {
+            Ok(DueRow {
+                output_id: get(row, "output_id")?,
+                attempts: stored_rows::attempts_of(row)?.unsigned_abs(),
+                vout: stored_rows::vout(row)?,
+                satoshis: get(row, "satoshis")?,
+                locking_script: get(row, "locking_script")?,
+                spendable: get(row, "spendable")?,
+                spent_by: get(row, "spent_by")?,
+                source_txid: get(row, "source_txid")?,
+                source_status: get(row, "source_status")?,
+                locked_by: get(row, "locked_by")?,
+                spender_status: get(row, "spender_status")?,
             })
-            .collect())
+        };
+        rows.iter()
+            .map(|row| Ok((get(row, "output_id")?, due(row))))
+            .collect()
     }
 
     /// Number of rows still waiting for a decision (not terminal).
@@ -324,7 +329,7 @@ impl StorageSqlx {
         .bind(LOCKED_VERDICT_SPENT_PROVEN)
         .fetch_one(self.pool())
         .await?;
-        Ok(count.max(0) as u32)
+        Ok(counted(count))
     }
 
     /// Re-check up to `limit` due locked inputs (see the module docs). With
@@ -344,24 +349,38 @@ impl StorageSqlx {
         report.due = due.len();
 
         let mut scripts = KeptScripts::default();
-        for (index, row) in due.iter().enumerate() {
+        for (index, (output_id, row)) in due.iter().enumerate() {
+            let row = match row {
+                Ok(row) => row,
+                // Asked of nobody and opened by nothing; put off as a coin
+                // nobody could answer for, so it keeps no other from its turn.
+                Err(e) => {
+                    report.unknown = report.unknown.saturating_add(1);
+                    if execute {
+                        self.schedule_locked_input_check(*output_id, LOCKED_VERDICT_UNKNOWN)
+                            .await;
+                    }
+                    tracing::warn!(output_id, error = %e, "locked input: left locked");
+                    continue;
+                }
+            };
             let source_txid = row.source_txid.clone().unwrap_or_default();
             let locked_by = row.locked_by.clone().unwrap_or_default();
             let mut check = LockedInputCheck {
                 output_id: row.output_id,
                 source_txid: source_txid.clone(),
-                vout: row.vout.max(0) as u32,
+                vout: row.vout,
                 satoshis: row.satoshis,
                 locked_by: locked_by.clone(),
                 verdict: LockedInputVerdict::Unknown,
-                attempts: row.attempts + 1,
+                attempts: row.attempts.saturating_add(1),
                 next_check_minutes: None,
             };
 
             let live_lock = row.spender_status.as_deref().is_some_and(|s| s != "failed");
             if row.spendable || row.spent_by.is_none() || live_lock {
                 check.verdict = LockedInputVerdict::Released;
-                report.dropped += 1;
+                report.dropped = report.dropped.saturating_add(1);
                 if execute {
                     self.drop_locked_input_check(row.output_id).await?;
                 }
@@ -375,7 +394,7 @@ impl StorageSqlx {
             }
             if row.source_status == "failed" {
                 check.verdict = LockedInputVerdict::Phantom;
-                report.dropped += 1;
+                report.dropped = report.dropped.saturating_add(1);
                 if execute {
                     self.drop_locked_input_check(row.output_id).await?;
                 }
@@ -414,8 +433,8 @@ impl StorageSqlx {
             match verdict {
                 UtxoVerdict::UnspentHint if returns => {
                     check.verdict = LockedInputVerdict::Restored;
-                    report.restored += 1;
-                    report.restored_sats += row.satoshis.max(0);
+                    report.restored = report.restored.saturating_add(1);
+                    report.restored_sats = and_held(report.restored_sats, row.satoshis);
                     if execute {
                         self.drop_locked_input_check(row.output_id).await?;
                     }
@@ -431,14 +450,14 @@ impl StorageSqlx {
                 }
                 UtxoVerdict::Spent => {
                     check.verdict = LockedInputVerdict::Spent;
-                    report.spent += 1;
+                    report.spent = report.spent.saturating_add(1);
                     if execute {
                         sqlx::query(
                             "UPDATE locked_input_checks SET attempts = MAX(attempts, ?), \
                              last_verdict = ?, last_checked_at = CURRENT_TIMESTAMP \
                              WHERE output_id = ?",
                         )
-                        .bind(check.attempts as i64)
+                        .bind(i64::from(check.attempts))
                         .bind(LOCKED_VERDICT_SPENT_PROVEN)
                         .bind(row.output_id)
                         .write_on(self)
@@ -460,11 +479,11 @@ impl StorageSqlx {
                     let minutes = locked_input_backoff_minutes(check.attempts);
                     let label = if undecided == UtxoVerdict::SpentHint {
                         check.verdict = LockedInputVerdict::SpentHint;
-                        report.spent_hints += 1;
+                        report.spent_hints = report.spent_hints.saturating_add(1);
                         LOCKED_VERDICT_SPENT_HINT
                     } else {
                         check.verdict = LockedInputVerdict::Unknown;
-                        report.unknown += 1;
+                        report.unknown = report.unknown.saturating_add(1);
                         LOCKED_VERDICT_UNKNOWN
                     };
                     check.next_check_minutes = Some(minutes);
@@ -477,7 +496,7 @@ impl StorageSqlx {
                              last_checked_at = CURRENT_TIMESTAMP, next_check_at = datetime('now', ?3) \
                              WHERE output_id = ?4 AND attempts <= ?1 AND last_verdict IS NOT ?5",
                         )
-                        .bind(check.attempts as i64)
+                        .bind(i64::from(check.attempts))
                         .bind(label)
                         .bind(format!("+{} minutes", minutes))
                         .bind(row.output_id)

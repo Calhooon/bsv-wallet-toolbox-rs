@@ -59,10 +59,12 @@ impl WalkAsks {
         let began = *self.began.get_or_insert(now);
         let deadline = match self.left {
             0 => began,
-            _ => began + PROOF_FETCH_TIME_PER_WALK,
+            _ => began
+                .checked_add(PROOF_FETCH_TIME_PER_WALK)
+                .unwrap_or(began),
         };
         if now < deadline {
-            self.left -= 1;
+            self.left = self.left.saturating_sub(1);
         }
         Turn {
             began: began.into_std(),
@@ -141,7 +143,7 @@ impl ProofAsks {
             Some(ask) if ask.stands() => return false,
             Some(ask) if ask.waiting => ask.place,
             _ => {
-                asks.next_place += 1;
+                asks.next_place = asks.next_place.saturating_add(1);
                 asks.next_place
             }
         };

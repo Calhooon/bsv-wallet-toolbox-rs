@@ -106,11 +106,19 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn un_fail(&self) -> Result<()> {
-        self.un_fail_impl().await
+        self.un_fail_impl(true).await
+    }
+
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        self.un_fail_impl(false).await
     }
 
     async fn review_status(&self) -> Result<ReviewStatusResult> {
-        self.review_status_impl().await
+        self.review_status_impl(true).await
+    }
+
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        self.review_status_impl(false).await
     }
 
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {
@@ -128,6 +136,8 @@ impl MonitorStorage for StorageSqlx {
         ttl: Duration,
     ) -> Result<bool> {
         let now = std::time::Instant::now();
+        // One no clock can hold ends at once.
+        let until = now.checked_add(ttl).unwrap_or(now);
         let mut locks = self.task_locks.write().await;
 
         // Check if there's an existing lock
@@ -136,7 +146,7 @@ impl MonitorStorage for StorageSqlx {
                 // Lock is still valid
                 if holder == instance_id {
                     // We already hold it - extend the TTL
-                    locks.insert(task_name.to_string(), (instance_id.to_string(), now + ttl));
+                    locks.insert(task_name.to_string(), (instance_id.to_string(), until));
                     return Ok(true);
                 }
                 // Another instance holds it
@@ -146,7 +156,7 @@ impl MonitorStorage for StorageSqlx {
         }
 
         // Acquire the lock
-        locks.insert(task_name.to_string(), (instance_id.to_string(), now + ttl));
+        locks.insert(task_name.to_string(), (instance_id.to_string(), until));
         Ok(true)
     }
 

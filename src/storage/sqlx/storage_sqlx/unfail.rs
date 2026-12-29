@@ -1,10 +1,12 @@
 use super::WriteOne;
 use super::{
-    FindProvenTxReqsArgs, ProvenTxReqStatus, Result, Row, StorageSqlx, UtxoVerdict, WalletServices,
+    FindProvenTxReqsArgs, ProvenTxReqStatus, Result, StorageSqlx, UtxoVerdict, WalletServices,
     WalletStorageReader,
 };
+use crate::error::Error;
 use crate::services::cadence::STRANGER_SPEND_LOOKUP_PACE;
 use crate::storage::sqlx::kept_script::KeptScripts;
+use crate::storage::sqlx::stored_rows::{self, get, one_more_attempt, readable, Unreadable};
 use crate::storage::sqlx::stored_spenders::{
     drop_withheld, parse_withheld, record_withheld_of, renew_withheld, withheld_to_try,
     ClosedOutput, Opening, StoredSpenders,
@@ -52,8 +54,10 @@ impl StorageSqlx {
         // transaction (and its inputs) forever. Past the window only the
         // live read below decides. That a block which left the chain held it
         // is no word of now.
-        let fresh_after =
-            chrono::Utc::now() - chrono::Duration::seconds(MEMORY_EVIDENCE_MAX_AGE_SECS);
+        let fresh_after = super::before(
+            chrono::Utc::now(),
+            chrono::Duration::seconds(MEMORY_EVIDENCE_MAX_AGE_SECS),
+        );
         records.into_iter().find_map(|r| {
             if Some(r.provider.as_str()) == refusing
                 || r.provider == REPLACED_BLOCK
@@ -190,12 +194,14 @@ impl StorageSqlx {
     /// store busy) leaves it for the next pass. The store's reads come
     /// before the provider: one is asked only when the store holds no
     /// spender and no unread row, `STRANGER_SPEND_LOOKUP_PACE` after the ask before
-    /// it. Answers whether a provider was asked.
+    /// it. A record whose output's row cannot be read is kept, the row noted in
+    /// `left`. Answers whether a provider was asked.
     async fn try_withheld_outputs(
         &self,
         services: &dyn WalletServices,
         records: &[(i64, String)],
         now: chrono::DateTime<chrono::Utc>,
+        left: &mut Unreadable,
     ) -> Result<bool> {
         let mut asked = false;
         let mut scripts = KeptScripts::default();
@@ -205,8 +211,8 @@ impl StorageSqlx {
                 continue;
             };
             let row = sqlx::query(
-                "SELECT o.txid, o.vout, o.locking_script, o.spendable, o.spent_by, t.status \
-                 FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+                "SELECT o.output_id, o.txid, o.vout, o.locking_script, o.spendable, o.spent_by, t.status \
+                 FROM outputs o LEFT JOIN transactions t ON t.transaction_id = o.transaction_id \
                  WHERE o.output_id = ?",
             )
             .bind(output_id)
@@ -216,11 +222,25 @@ impl StorageSqlx {
                 self.drop_withheld(*event_id).await?;
                 continue;
             };
-            let txid: Option<String> = row.get("txid");
-            let vout: i32 = row.get("vout");
-            let spendable: bool = row.get("spendable");
-            let spent_by: Option<i64> = row.get("spent_by");
-            let status: String = row.get("status");
+            let read = stored_rows::vout(&row).and_then(|vout| {
+                let txid: Option<String> = get(&row, "txid")?;
+                let spent_by: Option<i64> = get(&row, "spent_by")?;
+                let status: Option<String> = get(&row, "status")?;
+                let status = status.ok_or_else(|| {
+                    Error::StorageError(format!(
+                        "the row of output {output_id} cannot be read: it names no transaction held"
+                    ))
+                })?;
+                let script: Option<Vec<u8>> = get(&row, "locking_script")?;
+                let spendable: bool = get(&row, "spendable")?;
+                Ok((vout, txid, spendable, spent_by, status, script))
+            });
+            // Asked of nobody and not opened; tried again in its turn.
+            let Some((vout, txid, spendable, spent_by, status, script)) = left.or_left(read)?
+            else {
+                self.renew_withheld(*event_id, now).await?;
+                continue;
+            };
             let Some(txid) = txid.filter(|t| !t.is_empty()) else {
                 self.drop_withheld(*event_id).await?;
                 continue;
@@ -232,16 +252,20 @@ impl StorageSqlx {
             let output = ClosedOutput {
                 output_id,
                 txid: &txid,
-                vout: vout as u32,
+                vout,
                 spent_by: None,
             };
-            let held = self.stored_spenders_of(&output).await?;
+            let held = left.or_left(self.stored_spenders_of(&output).await)?;
+            let Some(held) = held else {
+                self.renew_withheld(*event_id, now).await?;
+                continue;
+            };
             if !held.none_held() {
                 self.keep_withheld(*event_id, &output, &held, now).await?;
                 continue;
             }
             let script = self
-                .script_to_ask_with(&mut scripts, output_id, row.get("locking_script"))
+                .script_to_ask_with(&mut scripts, output_id, script)
                 .await?;
             let Some(script) = script else {
                 self.renew_withheld(*event_id, now).await?;
@@ -251,7 +275,7 @@ impl StorageSqlx {
                 tokio::time::sleep(STRANGER_SPEND_LOOKUP_PACE).await;
             }
             asked = true;
-            match services.is_utxo(&txid, vout as u32, &script).await {
+            match services.is_utxo(&txid, vout, &script).await {
                 UtxoVerdict::UnspentHint => {
                     match self.open_if_unspent_here(&output, Some(*event_id)).await? {
                         // The record went in the opening's write.
@@ -319,9 +343,11 @@ impl StorageSqlx {
         req_id: i64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?",
-        )
+        sqlx::query(concat!(
+            "UPDATE proven_tx_reqs SET ",
+            one_more_attempt!(),
+            ", updated_at = ? WHERE proven_tx_req_id = ?"
+        ))
         .bind(now)
         .bind(req_id)
         .write_on(self)
@@ -334,31 +360,43 @@ impl StorageSqlx {
     /// One pass of the unfail task: the transactions failed on a false word
     /// are recovered, the payments whose bytes cannot be read are asked for,
     /// then the closed coins are asked about. An error in one leaves the
-    /// others their turn.
-    pub(super) async fn un_fail_impl(&self) -> Result<()> {
+    /// others their turn. Without `recheck` the locked inputs are left out:
+    /// not read, not asked about, not changed.
+    pub(super) async fn un_fail_impl(&self, recheck: bool) -> Result<()> {
         let now = chrono::Utc::now();
         let recovered = self.recover_false_failures(now).await;
         let read = self.see_to_unreadable(now).await;
-        recovered.and(read).and(self.return_closed_coins(now).await)
+        let returned = self.return_closed_coins(now, recheck).await;
+        recovered.and(read).and(returned)
     }
 
     /// A pass's asks about closed coins, all of them: at most
     /// `WITHHELD_PER_PASS` withheld outputs, those this pass recorded
     /// included, `STRANGER_SPEND_LOOKUP_PACE` apart, then at most
     /// `LOCKED_INPUTS_PER_PASS` locked inputs due by their own
-    /// back-off, at the re-check's pace (`locked_inputs`). An error in one
+    /// back-off, at the re-check's pace (`locked_inputs`), where `recheck`
+    /// asks for them. An error in one
     /// leaves the other its turn. A store with no services set has no one to
     /// ask, an error only where an output waits.
-    async fn return_closed_coins(&self, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    async fn return_closed_coins(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        recheck: bool,
+    ) -> Result<()> {
         let withheld = withheld_to_try(self.pool()).await?;
         let services = match self.get_services() {
             Ok(services) => services,
             Err(_) if withheld.is_empty() => return Ok(()),
             Err(e) => return Err(e),
         };
+        let mut left = Unreadable::default();
         let tried = self
-            .try_withheld_outputs(services.as_ref(), &withheld, now)
+            .try_withheld_outputs(services.as_ref(), &withheld, now, &mut left)
             .await;
+        left.warn();
+        if !recheck {
+            return tried.map(|_| ());
+        }
         if !matches!(tried, Ok(false)) {
             tokio::time::sleep(STRANGER_SPEND_LOOKUP_PACE).await;
         }
@@ -407,8 +445,8 @@ impl StorageSqlx {
              ORDER BY r.updated_at ASC \
              LIMIT 20",
         )
-        .bind(now - chrono::Duration::hours(1))
-        .bind(now - chrono::Duration::days(1))
+        .bind(super::before(now, chrono::Duration::hours(1)))
+        .bind(super::before(now, chrono::Duration::days(1)))
         .fetch_all(self.pool())
         .await?;
 
@@ -426,9 +464,10 @@ impl StorageSqlx {
         }
         let services = self.get_services()?;
 
-        for row in &candidates {
-            let req_id: i64 = row.get("proven_tx_req_id");
-            let txid: String = row.get("txid");
+        let candidates: Vec<(i64, String)> = readable(&candidates, |row| {
+            Ok((get(row, "proven_tx_req_id")?, get(row, "txid")?))
+        })?;
+        for (req_id, txid) in candidates {
             if txid.is_empty() {
                 continue;
             }

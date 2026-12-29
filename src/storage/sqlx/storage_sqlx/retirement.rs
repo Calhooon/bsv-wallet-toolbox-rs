@@ -1,4 +1,5 @@
-use super::{Result, Row, StorageSqlx, WalletServices, LOCKED_VERDICT_UNKNOWN};
+use super::{Result, StorageSqlx, WalletServices, LOCKED_VERDICT_UNKNOWN};
+use crate::storage::sqlx::stored_rows::{self, counted, get, one_more};
 
 use super::super::competitor_proof::TakeRows;
 use super::super::ended_line::{end_on, mark_lost_on, Ended, With};
@@ -69,7 +70,7 @@ struct RetireRows<'a> {
 }
 
 /// A retired transaction's input: `output_id`, source txid, `vout`.
-type RetireInput = (i64, String, i32);
+type RetireInput = (i64, String, u32);
 
 impl StorageSqlx {
     /// THE RELEASE RULE (2026-08-29) — the ONE path that may give a
@@ -195,7 +196,7 @@ impl StorageSqlx {
                 "retire: input stays LOCKED (no explorer's word releases it)"
             );
         }
-        let kept = inputs.len() as u32;
+        let kept = counted(inputs.len());
 
         // No provider skips it again. No services: the outside inputs of what
         // ended with it are kept and scheduled, never released on an
@@ -205,7 +206,7 @@ impl StorageSqlx {
 
         Ok(RetireOutcome::Retired {
             restored: settled.restored,
-            kept: kept + settled.kept,
+            kept: kept.saturating_add(settled.kept),
         })
     }
 
@@ -280,10 +281,8 @@ impl StorageSqlx {
             .fail_rows_on(&mut db_tx, &ended, "AND spent_by IS NULL", with, rows.now)
             .await?;
         // The coins the named competitor's proof spends, at whatever depth.
-        let named = |source: &str, vout: i32| {
-            let same = |(t, v): &(String, u32)| {
-                i64::from(*v) == i64::from(vout) && t.eq_ignore_ascii_case(source)
-            };
+        let named = |source: &str, vout: u32| {
+            let same = |(t, v): &(String, u32)| *v == vout && t.eq_ignore_ascii_case(source);
             rows.lost.iter().any(same)
         };
         let lost = inputs
@@ -409,7 +408,7 @@ impl StorageSqlx {
             services,
             txid,
             proven_tx_req_id,
-            attempts.saturating_add(1),
+            i64::from(one_more(attempts)),
             req_status,
             RetireBasis::Undelivered,
             Some(RETIRE_OPERATION),
@@ -433,7 +432,7 @@ async fn retired_rows_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
     let candidates: Vec<(i64, String, bool)> = sqlx::query_as(
-        "SELECT transaction_id, txid, is_outgoing FROM transactions \
+        "SELECT transaction_id, txid, is_outgoing = 1 FROM transactions \
          WHERE txid = ? AND status IN ('sending', 'unproven') \
          ORDER BY is_outgoing DESC, transaction_id",
     )
@@ -443,17 +442,20 @@ async fn retired_rows_on(
     match word {
         None => Ok(candidates.into_iter().map(|(id, ..)| id).collect()),
         Some(ask) => {
-            super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, now).await
+            let unchecked = super::super::word_scope::BesideUnchecked::Ends;
+            super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, unchecked, now)
+                .await
         }
     }
 }
 
-/// The inputs a retired transaction spends, read on its write transaction.
+/// The inputs a retired transaction spends, read on its write transaction. One
+/// whose row cannot be read is named and left as it is: closed.
 async fn retire_inputs(
     conn: &mut sqlx::SqliteConnection,
     transaction_id: i64,
 ) -> Result<Vec<RetireInput>> {
-    Ok(sqlx::query(
+    let rows = sqlx::query(
         r#"
         SELECT o.output_id, t.txid AS source_txid, o.vout
         FROM outputs o
@@ -463,16 +465,18 @@ async fn retire_inputs(
     )
     .bind(transaction_id)
     .fetch_all(&mut *conn)
-    .await?
-    .iter()
-    .map(|row| {
-        (
-            row.get("output_id"),
-            row.get("source_txid"),
-            row.get("vout"),
-        )
-    })
-    .collect())
+    .await?;
+    let mut inputs = Vec::new();
+    for row in &rows {
+        let output_id = get(row, "output_id")?;
+        match (get(row, "source_txid"), stored_rows::vout(row)) {
+            (Ok(source), Ok(vout)) => inputs.push((output_id, source, vout)),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(output_id, error = %e, "retire: an input stays closed");
+            }
+        }
+    }
+    Ok(inputs)
 }
 
 impl StorageSqlx {
