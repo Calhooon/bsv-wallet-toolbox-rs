@@ -4,18 +4,30 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The least word a received payment is taken on (`WalletOptions`'
-/// `received_take`). Below it the payment is held: `sending`, in no balance
-/// and no list, and not offered. No value takes one on a broadcaster's own
-/// receipt of its bytes.
+/// When a received payment is counted, and when any action may spend it
+/// (`WalletOptions`' `received_take`). Until it is counted it is held:
+/// `sending`, in no balance and no list, and not offered. No value takes one
+/// on a broadcaster's own receipt of its bytes.
+///
+/// An action that names the rule (the label `underReceivedRule`) may spend the
+/// coin once a node holds the payment, whatever the value. One that arrived
+/// over a transaction with no proof is spent by no action before its own proof
+/// is checked. The word and the value are asked when a coin is named or picked:
+/// a prepared action is sent as it was built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReceivedTake {
-    /// A node holds it: a word that follows a node's own validation, or a
-    /// proof this wallet checked. The earliest such word is enough.
+    /// A payment is shown and can be spent once a node has it.
+    ///
+    /// A node has it on a word that follows a node's own validation, or on a
+    /// proof this wallet checked.
     #[default]
     Node,
-    /// It is mined, with a proof this wallet checked.
+    /// A payment is shown once a node has it, and can be spent once it is
+    /// mined, with a proof this wallet checked.
+    NodeCounted,
+    /// A payment is shown and can be spent once it is mined, with a proof this
+    /// wallet checked.
     CheckedProof,
 }
 

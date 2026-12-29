@@ -443,6 +443,7 @@ pub async fn process_sync_chunk_internal(
     let mut ids = super::sync_map::ids_before(&state.sync_map, &args, sync_map)?;
     let (result, after) =
         apply_chunk(storage, &mut write, user.user_id, &checked, &mut ids).await?;
+    super::arrivals::read_unread_on(&mut write).await?;
     let stored = super::sync_map::stored_after(ids.clone(), &args, &checked.chunk, result.done)?;
     sqlx::query("UPDATE sync_states SET sync_map = ?, updated_at = ? WHERE sync_state_id = ?")
         .bind(stored)

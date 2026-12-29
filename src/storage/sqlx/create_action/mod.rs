@@ -32,6 +32,7 @@ use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 
 use super::kept_script::KeptScripts;
+use super::received_rule::{ReceivedRule, RECEIVED_RULE};
 use super::stored_rows::counted;
 use super::{amounts, beef_verification, proof_root_checks, StorageSqlx};
 #[cfg(test)]
@@ -55,7 +56,7 @@ pub(super) use beef_graph::*;
 pub(super) use beef_storage::*;
 pub(super) use beef_walk::*;
 pub(super) use broadcast::rebuild_beef_for_broadcast;
-pub(super) use outputs::find_or_insert_output_basket;
+pub(super) use outputs::{find_or_insert_output_basket, record_received_rule};
 pub(super) use own_word::{judge_own_tx, own_word_tip, OwnTip};
 pub(crate) use proof_asks::ProofAsks;
 
@@ -332,13 +333,13 @@ impl std::fmt::Display for Again {
 }
 
 impl Door<'_> {
-    /// The received-coin rule (R1 (d)) read as every label is stored (#437).
-    fn allows_received(&self) -> bool {
-        self.args.labels.as_ref().is_some_and(|labels| {
-            labels
-                .iter()
-                .any(|label| super::label::normalize_label(label) == "underreceivedrule")
-        })
+    /// The received-coin rule (R1 (d)) this action is read under: the store's
+    /// setting, and whether the action names the rule, its label read as every
+    /// label is stored (#437).
+    async fn received_rule(&self, conn: &mut sqlx::SqliteConnection) -> Result<ReceivedRule> {
+        let mut labels = self.args.labels.iter().flatten();
+        let named = labels.any(|label| super::label::normalize_label(label) == RECEIVED_RULE);
+        ReceivedRule::read_on(conn, named).await
     }
 
     fn options(&self) -> Option<&bsv_rs::wallet::CreateActionOptions> {
@@ -395,17 +396,13 @@ impl Door<'_> {
         let extended_outputs = validate_and_extend_outputs(args)?;
 
         // Step 4: Process caller-provided inputs
+        let rule = self.received_rule(&mut tx).await?;
         let extended_inputs =
-            validate_and_extend_inputs(self.storage, &mut tx, user_id, args, scripts).await?;
+            validate_and_extend_inputs(self.storage, &mut tx, user_id, args, rule, scripts).await?;
 
         // Step 5: Count available change outputs for targeting
-        let available_change_count = count_change_inputs_under_rule(
-            &mut tx,
-            user_id,
-            change_basket.basket_id,
-            self.allows_received(),
-        )
-        .await?;
+        let available_change_count =
+            count_change_inputs_under_rule(&mut tx, user_id, change_basket.basket_id, rule).await?;
 
         // Step 6: Create transaction record in DB
         let transaction_id =
@@ -433,7 +430,7 @@ impl Door<'_> {
             available_change_count,
             &mut ChangePick::Within {
                 allowed: &allowed,
-                allow_received: self.allows_received(),
+                rule,
                 must_spend: self.must_spend,
             },
             &self.storage.rng,
@@ -459,6 +456,13 @@ impl Door<'_> {
                 super::spends::record_named_on(&mut tx, transaction_id, &input.txid, input.vout)
                     .await?;
             }
+        }
+
+        // The record: an action given a received coin below its proof carries
+        // the rule's label, whether or not its caller named it.
+        let mut picked = change_result.allocated_change_inputs.iter();
+        if picked.any(|i| i.received) || extended_inputs.iter().any(|i| i.received) {
+            record_received_rule(&mut tx, user_id, transaction_id).await?;
         }
 
         // Step 10: Calculate net satoshis (change received - change spent)

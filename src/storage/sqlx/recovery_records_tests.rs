@@ -93,6 +93,8 @@ async fn a_store_of_0_13_10_gets_the_tables_and_keeps_its_rows() {
         let rows = match table {
             "writer_floor" => 1,
             "tx_inputs" => 5,
+            // How its one received payment that waits for a proof arrived.
+            "action_records" => 1,
             _ => 0,
         };
         assert_eq!(count(&mut c, table).await, rows, "{table}");

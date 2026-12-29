@@ -1,6 +1,7 @@
 //! `WalletOptions::received_take`, the least word a received payment is taken
-//! on: a node's, the default, or a proof this wallet checked. No value of it
-//! takes one on a broadcaster's receipt of its bytes.
+//! on: a node's, the default and `NodeCounted`, or a proof this wallet
+//! checked. No value of it takes one on a broadcaster's receipt of its bytes.
+//! What each lets an action spend: `received_table_tests.rs`.
 
 #![cfg(feature = "sqlite")]
 
@@ -65,7 +66,11 @@ async fn a_change_of_the_option_moves_only_what_the_word_now_takes() {
 
     let w = World::new(&[BYTES], &["unknown"]).await;
     assert_eq!(w.presented().await, "held");
-    for least in [ReceivedTake::CheckedProof, ReceivedTake::Node] {
+    for least in [
+        ReceivedTake::CheckedProof,
+        ReceivedTake::NodeCounted,
+        ReceivedTake::Node,
+    ] {
         w.store().set_received_take(least).await.unwrap();
         assert_eq!(w.seen().await, held(Broadcaster), "{least:?}");
     }
@@ -92,11 +97,15 @@ async fn a_manager_hands_the_word_to_each_of_its_stores() {
     let added = manager.add_wallet_storage_provider(Arc::new(later.clone()));
     added.await.unwrap();
     let kept = "SELECT value FROM monitor_state WHERE key = 'received_take'";
-    let kept: Option<i64> = sqlx::query_scalar(kept)
-        .fetch_optional(later.pool())
-        .await
-        .unwrap();
-    assert_eq!(kept, Some(1));
+    let kept = || async {
+        let kept = sqlx::query_scalar(kept).fetch_optional(later.pool()).await;
+        kept.unwrap() as Option<i64>
+    };
+    assert_eq!(kept().await, Some(1));
+    let named = manager.set_received_take(ReceivedTake::NodeCounted);
+    named.await.unwrap();
+    assert_eq!(kept().await, Some(2));
+    assert_eq!(w.seen().await, taken(Node), "counted as at the default");
 }
 
 /// A remote store keeps no word of its own to take a payment on: it serves
@@ -109,12 +118,17 @@ async fn a_remote_store_takes_the_default_alone() {
     let wallet = bsv_rs::wallet::ProtoWallet::new(None);
     let client = StorageClient::new_unauthenticated(wallet, "http://127.0.0.1:9");
     client.set_received_take(ReceivedTake::Node).await.unwrap();
-    let stricter = client.set_received_take(ReceivedTake::CheckedProof).await;
-    assert_eq!(
-        stricter.unwrap_err().to_string(),
-        "Invalid operation: a remote store does not keep the least word a received payment is \
-         taken on"
-    );
+    for stricter in [ReceivedTake::NodeCounted, ReceivedTake::CheckedProof] {
+        assert_eq!(
+            client
+                .set_received_take(stricter)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "Invalid operation: a remote store does not keep the least word a received payment is \
+             taken on"
+        );
+    }
     let read = client.received_standing(&AuthId::new("02aa"), "aa").await;
     assert_eq!(
         read.unwrap_err().to_string(),

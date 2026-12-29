@@ -145,9 +145,15 @@ pub async fn seen(store: &StorageSqlx, txid: &str) {
 
 /// A proof this store checks.
 pub async fn mined(store: &StorageSqlx, txid: &str) {
-    let path = path_of(txid);
+    mined_at(store, txid, HEIGHT).await;
+}
+
+/// The same in the block at `height`: one block has one root, so coins that
+/// one bundle carries are each proven in a block of their own.
+pub async fn mined_at(store: &StorageSqlx, txid: &str, height: u32) {
+    let path = path_at(txid, height);
     let stored = store
-        .ingest_merkle_proof(txid, &path, HEIGHT, &"cc".repeat(32), None)
+        .ingest_merkle_proof(txid, &path, height, &"cc".repeat(32), None)
         .await
         .unwrap();
     assert!(
@@ -156,9 +162,20 @@ pub async fn mined(store: &StorageSqlx, txid: &str) {
     );
 }
 
+/// The wallet's `coins`, each mined in a block of its own.
+pub async fn each_mined(store: &StorageSqlx, coins: &[String]) {
+    for (height, coin) in (HEIGHT + 1..).zip(coins) {
+        mined_at(store, coin, height).await;
+    }
+}
+
 pub fn path_of(txid: &str) -> Vec<u8> {
+    path_at(txid, HEIGHT)
+}
+
+fn path_at(txid: &str, height: u32) -> Vec<u8> {
     let txid = bsv_rs::Txid::from_hex(txid).unwrap();
-    MerklePath::from_coinbase_txid(txid, HEIGHT)
+    MerklePath::from_coinbase_txid(txid, height)
         .to_binary()
         .unwrap()
 }

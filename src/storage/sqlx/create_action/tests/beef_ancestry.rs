@@ -63,6 +63,7 @@ async fn test_build_input_beef_recursive_ancestor() {
 
     // Now build BEEF for txid2 - it should include both txid2 (unproven) and txid1 (proven with proof)
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid2.to_string(),
         vout: 0,
@@ -170,6 +171,7 @@ async fn test_build_beef_includes_unconfirmed_parent() {
 
     // 3. Build BEEF for the grandchild (which spends from child)
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: child_txid.clone(),
         vout: 0,
@@ -230,6 +232,7 @@ async fn test_build_beef_errors_on_missing_direct_input() {
     let missing_txid = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
 
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: missing_txid.to_string(),
         vout: 0,
@@ -369,6 +372,7 @@ async fn test_build_beef_refuses_missing_deep_ancestor() {
     // Build BEEF for child_tx — depth 0 = child_tx (found), depth 1 = parent_tx (found),
     // depth 2 = missing_ancestor (NOT found — should warn, not error)
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: child_txid.clone(),
         vout: 0,
@@ -446,6 +450,7 @@ async fn test_input_beef_with_a_bump_carrying_its_txid_unflagged_is_linked_not_r
     let mut tracker = bsv_rs::transaction::MockChainTracker::new(1_000_000);
     tracker.add_root(HEIGHT, x.root.clone());
     let inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: x.t.1.clone(),
         vout: 0,
@@ -502,6 +507,7 @@ async fn test_build_input_beef_trims_known_txids_to_txid_only() {
     seed_unproven_tx(&storage, &chain[1].1, &chain[1].0, None).await;
 
     let inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: chain[1].1.clone(),
         vout: 0,
@@ -588,6 +594,7 @@ async fn test_build_input_beef_ten_hops_stops_at_the_proven_hop() {
     }
 
     let inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: chain[9].1.clone(),
         vout: 0,

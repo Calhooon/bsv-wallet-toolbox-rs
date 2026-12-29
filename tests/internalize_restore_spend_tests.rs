@@ -248,7 +248,10 @@ async fn a_restored_change_row_with_the_wallets_identity_key_is_spent() {
 
     // The restored row's purpose is `receive`: while its transaction is
     // unproven an action without the `underReceivedRule` label does not
-    // select it.
+    // select it, where the host spends a received coin on its proof.
+    let least = bsv_wallet_toolbox_rs::ReceivedTake::NodeCounted;
+    let store: &dyn bsv_wallet_toolbox_rs::WalletStorageProvider = wallet.storage();
+    store.set_received_take(least).await.unwrap();
     let mut ordinary = spend_args(true);
     ordinary.labels = None;
     let unselected = wallet
