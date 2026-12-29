@@ -1478,7 +1478,7 @@ impl Services {
     ) -> HashSet<String> {
         use crate::services::broadcast_memory::{
             oldest_stale_ancestor, seen_set_from_records, BroadcastStatus,
-            BROADCAST_SEEN_STALE_SECS, BROADCAST_STATUS_REJECTED, BROADCAST_STATUS_UNKNOWN,
+            BROADCAST_SEEN_STALE_SECS, BROADCAST_STATUS_UNKNOWN,
         };
 
         let mut seen = seen_set_from_records(provider_name, unproven_ancestors, records);
@@ -1525,10 +1525,9 @@ impl Services {
                     );
                     record(status.as_str()).await;
                 } else {
-                    let recorded = if status == BroadcastStatus::Rejected {
-                        BROADCAST_STATUS_REJECTED
-                    } else {
-                        BROADCAST_STATUS_UNKNOWN
+                    let recorded = match status {
+                        BroadcastStatus::Rejected | BroadcastStatus::DoubleSpend => status.as_str(),
+                        _ => BROADCAST_STATUS_UNKNOWN,
                     };
                     tracing::warn!(
                         name = %provider_name,
