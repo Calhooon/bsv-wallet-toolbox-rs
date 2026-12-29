@@ -131,6 +131,7 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
 ///
 /// # Errors
 /// * `ValidationError` - If BEEF structure is invalid or merkle roots don't match chain
+/// * `ServiceError`, or the tracker's own transport fault - If the tracker could not answer for a root
 /// * `TransactionError` - If a direct input (depth 0) cannot be found in any source
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn assemble_input_beef(
@@ -382,14 +383,9 @@ async fn verify_roots(tracker: &dyn ChainTracker, roots: &[(u32, String)]) -> Re
                     root, height
                 )));
             }
-            Err(e) => {
-                // ChainTracker error (network, block not found, etc.)
-                // Match Go/TypeScript behavior: treat as validation failure
-                return Err(Error::ValidationError(format!(
-                    "inputBEEF: failed to verify merkle root at height {}: {}",
-                    height, e
-                )));
-            }
+            // Nobody looked the root up: a fault the caller may ask again
+            // after, never a refusal of its argument (#1091).
+            Err(e) => return Err(super::beef_verification::tracker_fault(e)),
         }
     }
     Ok(())

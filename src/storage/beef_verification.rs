@@ -107,7 +107,7 @@ pub(super) async fn reachable_tracker<'a>(
 }
 
 /// Keep a tracker's transport class, status and detail for the host.
-fn tracker_fault(error: ChainTrackerError) -> Error {
+pub(super) fn tracker_fault(error: ChainTrackerError) -> Error {
     if error.transport_fault().is_some() {
         Error::SdkError(error.into())
     } else {

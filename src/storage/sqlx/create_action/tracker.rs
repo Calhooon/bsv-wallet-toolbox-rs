@@ -28,8 +28,8 @@ pub(super) fn caller_beef_roots(input_beef: Option<&[u8]>) -> Vec<(u32, String)>
 
 /// Read every root of the caller's `inputBEEF` against `tracker`, before
 /// the write lock. Returns the confirmed `(height, root)` pairs; a refused
-/// root, or a tracker fault, fails the call with the error the assembly's
-/// own verification gives. Bytes that do not parse, or a bump whose root
+/// root is a refusal and a tracker that does not answer is a fault, each the
+/// error the assembly's own verification gives. Bytes that do not parse, or a bump whose root
 /// does not compute, are left to the assembly to refuse.
 pub(super) async fn confirm_caller_beef_roots(
     tracker: Option<&dyn ChainTracker>,
@@ -53,12 +53,7 @@ pub(super) async fn confirm_caller_beef_roots(
                     root, height
                 )));
             }
-            Err(e) => {
-                return Err(Error::ValidationError(format!(
-                    "inputBEEF: failed to verify merkle root at height {}: {}",
-                    height, e
-                )));
-            }
+            Err(e) => return Err(super::beef_verification::tracker_fault(e)),
         }
     }
     Ok(confirmed)
