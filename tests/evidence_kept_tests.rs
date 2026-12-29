@@ -12,6 +12,7 @@ mod standing;
 
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::transaction::Transaction;
+use bsv_rs::wallet::WalletInterface;
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::GetStatusForTxidsResult;
 use bsv_wallet_toolbox_rs::storage::PurgeParams;
@@ -432,4 +433,109 @@ async fn a_store_whose_requests_hold_the_only_bytes_keeps_them() {
         }
     }
     assert!(wrong.is_empty(), "no copy is left:\n{wrong}");
+}
+
+// ---- what a payment that left the wallet was
+
+/// A payment to somebody, told as its caller tells it.
+async fn told(w: &W, n: usize) -> String {
+    let mut args = payment_of(700, true, true);
+    args.description = format!("payment {n}");
+    args.labels.as_mut().unwrap().push(format!("order-{n}"));
+    let output = &mut args.outputs.as_mut().unwrap()[0];
+    output.output_description = format!("to somebody, {n}");
+    output.custom_instructions = Some(format!("{{\"payee\":\"02{n:064x}\"}}"));
+    output.basket = Some("paid".into());
+    output.tags = Some(vec![format!("payee-{n}")]);
+    let paid = w.create_action(args, APP).await.unwrap();
+    paid.txid.unwrap().to_string()
+}
+
+/// What the store says of what `txid` paid: each output's rows with its tags,
+/// the payment's description and labels, and its proof.
+async fn paid_and_proven(store: &StorageSqlx, txid: &str) -> Vec<String> {
+    let outputs = "SELECT json_array(o.vout, o.satoshis, hex(o.locking_script), \
+          o.output_description, o.custom_instructions, o.derivation_prefix, \
+          o.derivation_suffix, o.sender_identity_key, o.type, o.purpose, o.change, o.txid, \
+          (SELECT json_group_array(g.tag) FROM output_tags_map m \
+             JOIN output_tags g USING (output_tag_id) WHERE m.output_id = o.output_id)) \
+        FROM outputs o JOIN transactions t USING (transaction_id) WHERE t.txid = ?1 \
+        ORDER BY o.vout";
+    let payment = "SELECT json_array(t.description, t.reference, t.satoshis, \
+          (SELECT json_group_array(l.label) FROM tx_labels_map m \
+             JOIN tx_labels l USING (tx_label_id) WHERE m.transaction_id = t.transaction_id)) \
+        FROM transactions t WHERE t.txid = ?1";
+    let proof = "SELECT json_array(height, block_hash, merkle_root, hex(merkle_path)) \
+        FROM proven_txs WHERE txid = ?1";
+    let mut said = Vec::new();
+    for read in [payment, outputs, proof] {
+        let rows: Vec<String> = sqlx::query_scalar(read)
+            .bind(txid)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+        said.extend(rows);
+    }
+    said
+}
+
+/// A payment of every word a row reads, and mined ones with their proof: after
+/// both purges, at thirty days and at none, each has its signed bytes, the
+/// rows of what it paid with all its caller said of them, the derivation of
+/// the wallet's own output, and once mined its proof.
+#[tokio::test]
+async fn every_payment_keeps_its_bytes_what_it_paid_and_its_proof() {
+    for days in [30, 0] {
+        for first in ORDERS {
+            let root = PrivateKey::random();
+            let (store, w) = open(&root, "1").await;
+            let mut payments = Vec::new();
+            for (n, (row, request)) in [
+                ("nosend", "nosend"),
+                ("unprocessed", "unprocessed"),
+                ("sending", "unsent"),
+                ("unproven", "unmined"),
+                ("nonfinal", "nonfinal"),
+                ("failed", "invalid"),
+                ("failed", "failed"),
+                ("failed", "doubleSpend"),
+                ("unfail", "unfail"),
+                ("completed", "completed"),
+                ("completed", "invalid"),
+                // Mined by an older store's word: no proof row.
+                ("completed", "failed"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let suffix = bsv_rs::primitives::to_base64(format!("suffix-{n}").as_bytes());
+                fund(&root, &w, &suffix).await;
+                let txid = told(&w, n).await;
+                if (row, request) == ("completed", "completed") {
+                    seen(&store, &txid).await;
+                    mined(&store, &txid).await;
+                } else {
+                    set_words(&store, &txid, row, request).await;
+                }
+                payments.push((txid, row, request));
+            }
+            pass(&store, YEAR).await;
+            let mut before = Vec::new();
+            for (txid, row, request) in &payments {
+                assert_eq!(word(&store, txid).await, *row);
+                let said = paid_and_proven(&store, txid).await;
+                // The payment, what it paid and its change; a proof if mined.
+                let proven = usize::from(*request == "completed");
+                assert_eq!(said.len(), 3 + proven, "{said:?}");
+                assert!(said[1].contains("payee") && said[1].contains("somebody"));
+                before.push(said);
+            }
+            purges(&store, first, days).await;
+            for ((txid, row, request), before) in payments.iter().zip(before) {
+                let cell = format!("{row}/{request}, {days} days, {first:?} first");
+                assert!(has_a_copy(&store, txid).await, "{cell}: the bytes");
+                assert_eq!(paid_and_proven(&store, txid).await, before, "{cell}");
+            }
+        }
+    }
 }
