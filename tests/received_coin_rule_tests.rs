@@ -123,7 +123,7 @@ async fn empty_wallet(root: &PrivateKey) -> TestWallet {
     store.make_available().await.unwrap();
     let services = MockWalletServices::builder().post_beef_success().build();
     let options = WalletOptions {
-        received_take: ReceivedTake::NodeCounted,
+        received_take: Some(ReceivedTake::NodeCounted),
         ..Default::default()
     };
     Wallet::with_options(Some(root.clone()), store, services, options)

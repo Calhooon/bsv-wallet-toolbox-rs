@@ -239,7 +239,8 @@ pub struct WalletStorageManager {
 
     /// The least word a received payment is taken on, once a wallet has
     /// named it (`set_received_take`): handed to each store as it opens, so
-    /// it holds on whichever becomes the active.
+    /// it holds on whichever becomes the active. `None`, as in
+    /// `WalletOptions`: nobody has, and each store keeps its own.
     received_take: std::sync::Mutex<Option<crate::storage::ReceivedTake>>,
 }
 
@@ -2284,6 +2285,12 @@ impl WalletStorageProvider for WalletStorageManager {
             .lock()
             .unwrap_or_else(|held| held.into_inner()) = Some(least);
         Ok(())
+    }
+
+    /// The active store's: the one that takes the next payment.
+    async fn received_take(&self) -> Result<crate::storage::ReceivedTake> {
+        self.run_as_reader(|active| async move { active.received_take().await })
+            .await
     }
 
     async fn report_host_post(

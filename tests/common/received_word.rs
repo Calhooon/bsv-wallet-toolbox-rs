@@ -109,6 +109,14 @@ pub fn services(paid: &Payment, posts: &[Post], statuses: &[&str]) -> MockWallet
         .build()
 }
 
+/// A store in memory of the identity `identity`, open.
+async fn in_memory(identity: &str) -> StorageSqlx {
+    let store = StorageSqlx::in_memory().await.unwrap();
+    store.migrate("received", identity).await.unwrap();
+    store.make_available().await.unwrap();
+    store
+}
+
 /// A wallet and a payment to it, its broadcaster and status source as said.
 pub struct World {
     pub root: PrivateKey,
@@ -140,8 +148,8 @@ impl World {
     pub async fn asking(posts: &[Post], statuses: &[&str], least: ReceivedTake) -> Self {
         let root = PrivateKey::random();
         let paid = Payment::to(&root);
-        let store = root.public_key().to_hex();
-        Self::over(&store, root, paid, posts, statuses, least).await
+        let store = in_memory(&root.public_key().to_hex()).await;
+        Self::over(store, root, paid, posts, statuses, least).await
     }
 
     /// The wallet and the payment of `from` over another store, which a sync
@@ -149,7 +157,8 @@ impl World {
     pub async fn synced(from: &Self, posts: &[Post], statuses: &[&str]) -> Self {
         let (root, paid) = (from.root.clone(), from.paid.clone());
         let least = ReceivedTake::Node;
-        let to = Self::over(&"2".repeat(64), root, paid, posts, statuses, least).await;
+        let store = in_memory(&"2".repeat(64)).await;
+        let to = Self::over(store, root, paid, posts, statuses, least).await;
         let names = "provenTx outputBasket outputTag txLabel transaction output txLabelMap \
                      outputTagMap certificate certificateField commission provenTxReq";
         let args = RequestSyncChunkArgs {
@@ -172,10 +181,9 @@ impl World {
         to
     }
 
-    /// The payment `paid` to `root`'s wallet over a store of the identity
-    /// `store`.
-    async fn over(
-        store: &str,
+    /// The payment `paid` to `root`'s wallet over `store`, which is open.
+    pub async fn over(
+        store: StorageSqlx,
         root: PrivateKey,
         paid: Payment,
         posts: &[Post],
@@ -183,16 +191,12 @@ impl World {
         least: ReceivedTake,
     ) -> Self {
         let services = services(&paid, posts, statuses);
-        let identity = store;
-        let store = StorageSqlx::in_memory().await.unwrap();
-        store.migrate("received", identity).await.unwrap();
-        store.make_available().await.unwrap();
         store
             .set_max_acceptable_proof_height(u32::MAX)
             .await
             .unwrap();
         let options = WalletOptions {
-            received_take: least,
+            received_take: Some(least),
             ..Default::default()
         };
         let wallet = Wallet::with_options(Some(root.clone()), store, services, options)

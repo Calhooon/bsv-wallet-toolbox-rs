@@ -26,8 +26,12 @@
 //! At `Node` a received coin below its proof is picked last, only while the
 //! proven coins and the wallet's own change do not cover the action, and the
 //! action given one has the label written on it. What it makes is the
-//! wallet's own change. At the other two settings what is built on such a
-//! coin is held to the label too, to any depth.
+//! wallet's own change. At the other two settings the change built on such a
+//! coin is held to the label too, to any depth: by the pick, its count and the
+//! must-spend list ([`ReceivedRule::offered_clause`]). A coin of the wallet's
+//! own action kept in a basket and named in `inputs` is no change and asks for
+//! no label at any setting: [`ReceivedRule::ask_on`] asks of it only that what
+//! it is built on is neither lost nor held.
 
 use sqlx::SqliteConnection;
 

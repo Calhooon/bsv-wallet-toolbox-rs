@@ -330,7 +330,10 @@ transaction is `completed` is any coin; below a node's word, and where the
 payment arrived over a parent with no proof (`arrivals.rs`) or its arrival is
 not known, no action reaches one before its proof, the label or not
 (`held_receipts::spendable_condition`, `Error::PaymentHeld`). Between the two,
-by `WalletOptions::received_take`:
+by the store's value of `WalletOptions::received_take` (`held_receipts.rs`,
+`keep_received_take`: written only where a host names one, a change said once
+by the marker `received_take_changed`, read by `received_take()`; a wallet
+given none leaves it, #1101):
 
 | setting | counted and listed from | spent by an action that names no rule from | by one that names `underReceivedRule` from |
 |---|---|---|---|
@@ -344,7 +347,9 @@ proven coins and the wallet's own change first and such a coin only while they
 do not cover the action; what the action makes is the wallet's own change. At
 the other two settings change that stands on such a coin, back to a
 `completed` transaction (`tx_inputs`), is taken under the rule alone, and is
-counted and listed meanwhile. At every setting, named or not, what stands on a
+counted and listed meanwhile; a coin of the wallet's own action, kept in a
+basket and named in `inputs`, asks for no label at any setting. At every
+setting, named or not, what stands on a
 payment that another's checked proof has beaten, or that is held (`sending`)
 with no node's word, is taken by no action (`built_on_no_ground`), and is
 counted and listed meanwhile. The word and
