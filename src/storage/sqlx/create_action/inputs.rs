@@ -67,18 +67,19 @@ pub(super) async fn validate_and_extend_inputs(
             // A received payment's coin, by its transaction and not by the
             // output's `purpose`: a coin kept in a basket of its own, or an
             // insertion over a row held before, is one too. Below a node's
-            // word no action reaches it.
+            // word, or over an unproven parent, no action reaches it.
             let mut received = false;
             if let Some(ref row) = output_row {
+                let transaction_id: i64 = get(row, "transaction_id")?;
                 received = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM transactions WHERE transaction_id = ? \
                      AND is_outgoing = 0 AND status IN ('unproven', 'sending'))",
                 )
-                .bind(get::<i64>(row, "transaction_id")?)
+                .bind(transaction_id)
                 .fetch_one(&mut *conn)
                 .await?;
                 if received {
-                    refuse_unreachable(conn, &txid).await?;
+                    refuse_unreachable(conn, transaction_id, &txid).await?;
                 }
             }
 

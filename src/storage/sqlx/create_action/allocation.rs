@@ -764,6 +764,8 @@ mod received_rule_tests {
         for sql in [
             "UPDATE outputs SET purpose = 'receive'",
             "UPDATE transactions SET is_outgoing = 0",
+            "INSERT INTO action_records (transaction_id, over_unproven) \
+             SELECT transaction_id, 0 FROM transactions",
         ] {
             sqlx::query(sql).execute(storage.writer()).await.unwrap();
         }

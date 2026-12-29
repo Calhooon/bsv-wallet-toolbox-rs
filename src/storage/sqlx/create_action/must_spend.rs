@@ -114,8 +114,8 @@ impl NamedCoin {
 
     /// Reads the coin, refusing by name one that is not this user's, not
     /// wallet-managed change of the default basket, spent or reserved, a
-    /// received coin whose transaction no node holds yet
-    /// (`Error::PaymentHeld`), one whose transaction is not `completed`, or
+    /// received coin whose transaction no node holds yet, or that waits for
+    /// its proof (`Error::PaymentHeld`), one whose transaction is not `completed`, or
     /// change that stands on one, when the action does not name the rule, one
     /// whose transaction is neither `completed` nor `unproven` (nor a held
     /// receipt a node holds), or withheld change (the pick's own set).
@@ -151,11 +151,11 @@ impl NamedCoin {
         // A payment merged into the wallet's own action is that action's.
         let received: bool = get(&row, "received")?;
         let below_proof = received && (status == "unproven" || status == "sending");
-        if below_proof {
-            // Below a node's word no action reaches it, whatever it names.
-            refuse_unreachable(conn, &txid).await?;
-        }
         let of = get(&row, "transaction_id")?;
+        if below_proof {
+            // Whatever the action names.
+            refuse_unreachable(conn, of, &txid).await?;
+        }
         if let Err(why) = self.rule.ask_on(conn, of).await? {
             return Err(refusal(index, outpoint, why));
         }

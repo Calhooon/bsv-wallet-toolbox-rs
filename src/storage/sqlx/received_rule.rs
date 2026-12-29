@@ -5,19 +5,17 @@
 //! A received coin is one whose transaction the wallet did not make
 //! (`transactions.is_outgoing = 0`), whatever purpose its row holds: a sync
 //! stores the purpose its source sent. A payment merged into the wallet's own
-//! action is that action's. Once
-//! that transaction is `completed` it is any coin. Before, the answer is the
-//! store's setting ([`ReceivedTake`]), the payment's word, whether the action
-//! names the rule (the label `underReceivedRule`), and how the payment
-//! arrived:
+//! action is that action's. Once that transaction is `completed` it is any
+//! coin. Before, the answer is the store's setting ([`ReceivedTake`]), the
+//! payment's word, whether the action names the rule (the label
+//! `underReceivedRule`), and how the payment arrived:
 //!
-//! - below a node's word no action reaches it
-//!   ([`super::held_receipts::refuse_unreachable`], asked first);
-//! - from a node's word on, an action that names the rule spends it;
-//! - one that names none spends it from a node's word on where the setting is
-//!   `Node`, but not a payment that arrived over a parent with no proof
-//!   (`arrivals.rs`), which waits for its own proof; at the other two settings
-//!   it waits for its proof.
+//! - below a node's word, and where the payment arrived over a parent with no
+//!   proof (`arrivals.rs`) until its own proof is checked, no action reaches it
+//!   ([`super::held_receipts::spendable_condition`]);
+//! - otherwise, from a node's word on, an action that names the rule spends it,
+//!   and so does one that names none where the setting is `Node`; at the other
+//!   two settings that one waits for the proof.
 //!
 //! WHAT IS BUILT ON A PAYMENT THAT IS LOST OR HELD ([`built_on_no_ground`]):
 //! from the moment another's checked proof has beaten the payment, and while
@@ -34,7 +32,7 @@
 use sqlx::SqliteConnection;
 
 use super::beaten::beaten_condition;
-use super::held_receipts::{checked_proof_condition, reachable_condition, received_take};
+use super::held_receipts::{reachable_condition, received_take, spendable_condition};
 use super::stored_rows::get;
 use crate::storage::ReceivedTake;
 use crate::Result;
@@ -101,30 +99,19 @@ impl ReceivedRule {
         self.least == ReceivedTake::Node
     }
 
-    /// THE PREDICATE, in SQL: "the action may spend a coin of the received
-    /// transaction `t`, which is not `completed`".
-    fn may_spend(self) -> String {
-        let reachable = reachable_condition("t.txid");
-        match (self.named, self.least) {
-            (true, _) => reachable,
-            // Not known how it arrived (no record) is not offered either.
-            (false, ReceivedTake::Node) => format!(
-                "({reachable} AND (EXISTS (SELECT 1 FROM action_records a \
-                 WHERE a.transaction_id = t.transaction_id AND a.over_unproven = 0) OR {}))",
-                checked_proof_condition("t.txid")
-            ),
-            (false, ReceivedTake::NodeCounted | ReceivedTake::CheckedProof) => "0".to_string(),
-        }
+    /// Does the action spend a received coin from a node's word on?
+    fn from_a_nodes_word(self) -> bool {
+        self.named || self.is_default()
     }
 
     /// The clause "the action may be offered the coin `o` of `t`", for a query
     /// that joins the two: every coin of a `completed` transaction, the
     /// wallet's own change, and the received coins the predicate gives.
     pub(super) fn offered_clause(self) -> String {
-        if self.named || self.is_default() {
+        if self.from_a_nodes_word() {
             return format!(
                 "AND (NOT {RECEIVED_BELOW_PROOF} OR {}) AND NOT {}",
-                self.may_spend(),
+                spendable_condition(),
                 built_on_no_ground()
             );
         }
@@ -155,24 +142,8 @@ impl ReceivedRule {
         }
     }
 
-    /// Why the predicate refuses a coin a node holds, for the message that
-    /// names the coin.
-    pub(super) fn refusal(self, status: &str) -> String {
-        if self.is_default() {
-            format!(
-                "is a received coin whose transaction is {status}, not completed, and arrived \
-                 over a transaction with no proof; the action does not name underReceivedRule"
-            )
-        } else {
-            format!(
-                "is a received coin whose transaction is {status}, not completed; \
-                 the action does not name underReceivedRule"
-            )
-        }
-    }
-
-    /// May the action spend a coin of the row `transaction_id`, one a node
-    /// holds where it is a received payment's? `Err` is why not.
+    /// May the action spend a coin of the row `transaction_id`, asked after
+    /// [`super::held_receipts::refuse_unreachable`]? `Err` is why not.
     pub(super) async fn ask_on(
         self,
         conn: &mut SqliteConnection,
@@ -180,10 +151,9 @@ impl ReceivedRule {
     ) -> Result<std::result::Result<(), String>> {
         let sql = format!(
             "SELECT t.transaction_id, t.status, COALESCE({}, 0) AS no_ground, \
-             (NOT {RECEIVED_BELOW_PROOF} OR {}) AS may \
+             {RECEIVED_BELOW_PROOF} AS received \
              FROM transactions t WHERE t.transaction_id = ?",
-            built_on_no_ground(),
-            self.may_spend()
+            built_on_no_ground()
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(transaction_id)
@@ -192,10 +162,13 @@ impl ReceivedRule {
         if get(&row, "no_ground")? {
             return Ok(Err(BUILT_ON_NO_GROUND.to_string()));
         }
-        Ok(if get(&row, "may")? {
-            Ok(())
-        } else {
-            Err(self.refusal(get(&row, "status")?))
-        })
+        if !get::<bool>(&row, "received")? || self.from_a_nodes_word() {
+            return Ok(Ok(()));
+        }
+        let status: String = get(&row, "status")?;
+        Ok(Err(format!(
+            "is a received coin whose transaction is {status}, not completed; \
+             the action does not name underReceivedRule"
+        )))
     }
 }

@@ -34,6 +34,7 @@
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
 use super::beaten::beaten_condition;
+use super::stored_rows::get;
 use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
 use crate::storage::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
 use crate::Result;
@@ -99,16 +100,29 @@ pub(crate) fn taken_condition(txid_expr: &str) -> String {
     )
 }
 
-/// The SQL condition "an action that names the received rule can spend the
-/// coin of `txid_expr`": a node's word of it is on record and no proof in this
-/// store has beaten it, or its own proof is checked, whatever this store takes
-/// a payment on.
+/// The SQL condition "the received payment `txid_expr` stands": a node's word
+/// of it is on record and no proof in this store has beaten it, or its own
+/// proof is checked, whatever this store takes a payment on.
 pub(crate) fn reachable_condition(txid_expr: &str) -> String {
     format!(
         "({} OR ({} AND NOT {}))",
         checked_proof_condition(txid_expr),
         node_condition(txid_expr),
         beaten_condition(txid_expr)
+    )
+}
+
+/// The SQL condition "an action may spend a coin of the received payment `t`,
+/// a row of `transactions`": its proof is checked, or a node holds it, no proof
+/// in this store has beaten it, and it arrived over proven parents alone. One
+/// over a parent with no proof, or whose arrival is not known (`arrivals.rs`),
+/// waits for its own proof, whatever the action names and the host asks.
+pub(crate) fn spendable_condition() -> String {
+    format!(
+        "({} OR ({} AND EXISTS (SELECT 1 FROM action_records a \
+         WHERE a.transaction_id = t.transaction_id AND a.over_unproven = 0)))",
+        checked_proof_condition("t.txid"),
+        reachable_condition("t.txid")
     )
 }
 
@@ -131,27 +145,32 @@ pub(crate) async fn a_node_holds(conn: &mut SqliteConnection, txid: &str) -> Res
         .await?)
 }
 
-/// Refuses the coin of a received payment `txid` that no action reaches
-/// ([`reachable_condition`]): [`crate::Error::PaymentHeld`], with the word the
-/// payment stands on.
-pub(crate) async fn refuse_unreachable(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+/// Refuses the coin of the received payment `txid`, the row `transaction_id`,
+/// where no action may spend it ([`spendable_condition`]):
+/// [`crate::Error::PaymentHeld`], with the word the payment stands on.
+pub(crate) async fn refuse_unreachable(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+    txid: &str,
+) -> Result<()> {
     let sql = format!(
-        "SELECT {}, {}, \
-           EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = ?1 AND status = 'accepted')",
-        reachable_condition("?1"),
-        node_condition("?1")
+        "SELECT t.transaction_id, {} AS spendable, {} AS node, \
+           EXISTS (SELECT 1 FROM broadcast_seen \
+                   WHERE txid = t.txid AND status = 'accepted') AS broadcaster \
+         FROM transactions t WHERE t.transaction_id = ?",
+        spendable_condition(),
+        node_condition("t.txid")
     );
-    let (reachable, node, broadcaster): (bool, bool, bool) =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(txid)
-            .fetch_one(&mut *conn)
-            .await?;
-    if reachable {
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(transaction_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if get(&row, "spendable")? {
         return Ok(());
     }
     Err(crate::Error::PaymentHeld {
         txid: txid.to_string(),
-        word: match (node, broadcaster) {
+        word: match (get(&row, "node")?, get(&row, "broadcaster")?) {
             (true, _) => ReceivedWord::Node,
             (_, true) => ReceivedWord::Broadcaster,
             _ => ReceivedWord::NoBroadcaster,

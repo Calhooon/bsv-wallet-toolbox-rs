@@ -515,6 +515,15 @@ mod sync_received {
         let basket_id = output.get("basket_id");
         let output_id = output.get("output_id");
         let mut conn = storage.pool().acquire().await.unwrap();
+        // The chunk's row keeps no bundle that tells how the payment arrived:
+        // over proven parents alone, or no action reaches its coin.
+        sqlx::query(
+            "INSERT OR REPLACE INTO action_records (transaction_id, over_unproven) \
+             SELECT transaction_id, 0 FROM transactions",
+        )
+        .execute(storage.writer())
+        .await
+        .unwrap();
         // A host that spends a coin on its proof: under the rule, from a
         // node's word on; a sync brings none.
         sqlx::query("DELETE FROM broadcast_seen")

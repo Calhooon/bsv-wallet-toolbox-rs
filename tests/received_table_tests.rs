@@ -11,9 +11,14 @@ mod common;
 #[path = "common/received_roads.rs"]
 mod roads;
 
+use std::sync::Arc;
+
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
-use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
+use bsv_rs::transaction::{
+    Beef, ChainTracker, ChainTrackerError, MerklePath, Transaction, TransactionInput,
+    TransactionOutput,
+};
 use bsv_rs::wallet::{CreateActionOutput, InternalizeActionArgs, ListOutputsArgs, WalletInterface};
 use bsv_wallet_toolbox_rs::monitor::{reprove_anchor, ReproveOutcome};
 use bsv_wallet_toolbox_rs::services::TakenBy;
@@ -334,52 +339,96 @@ async fn a_received_coin_is_taken_after_the_proven_ones_and_the_wallets_own() {
     }
 }
 
+/// Every root stands.
+struct AnyRoot;
+
+#[async_trait::async_trait]
+impl ChainTracker for AnyRoot {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, ChainTrackerError> {
+        Ok(true)
+    }
+
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        Ok(HEIGHT + 100)
+    }
+}
+
 /// A payment whose bundle carried a parent with no proof is counted on a
-/// node's word, and no action that names no rule spends it before it is mined.
-/// An action that names the rule does.
+/// node's word, and spent by no action before its own proof is checked: not by
+/// one that names the rule, on no road, at no setting. One that names its coin
+/// is told that the coin waits for that proof.
 #[tokio::test]
 async fn a_payment_over_an_unproven_parent_waits_for_its_proof() {
-    for road in [Road::Pick, Road::MustSpend, Road::Inputs] {
-        let mut w = World::new(&[BYTES], &["unknown"]).await;
-        let (mut paid, txid) = over_an_unproven_parent(&w.root);
-        if road == Road::Inputs {
-            paid.outputs = vec![insertion()];
-        }
-        w.receives(paid, &txid).await;
-        w.paid.txid = txid;
-        assert_eq!(w.counted(road == Road::Inputs).await, 4_000);
-        let refused = match road {
-            Road::Pick => Did::NotOffered,
-            _ => Did::NotNamed,
-        };
-        assert_eq!(w.does(road, &[]).await, refused, "{road:?}");
+    for least in [
+        ReceivedTake::Node,
+        ReceivedTake::NodeCounted,
+        ReceivedTake::CheckedProof,
+    ] {
+        for road in ROADS {
+            let mut w = World::asking(&[BYTES], &["unknown"], least).await;
+            let (mut paid, txid) = over_an_unproven_parent(&w.root);
+            let kept = road == Road::Inputs;
+            if kept {
+                paid.outputs = vec![insertion()];
+            }
+            w.receives(paid, &txid).await;
+            w.paid.txid = txid.clone();
+            let counted = if least == ReceivedTake::CheckedProof {
+                0
+            } else {
+                4_000
+            };
+            assert_eq!(w.counted(kept).await, counted, "{least:?} {road:?}");
+            let waits = |w: World, at: &'static str| async move {
+                let refused = if road.picks() {
+                    Did::NotOffered
+                } else {
+                    Did::PaymentHeld
+                };
+                for labels in [&[][..], &[RULE]] {
+                    let did = w.does(road, labels).await;
+                    assert_eq!(did, refused, "{least:?} {road:?} {labels:?}: {at}");
+                }
+                w
+            };
+            w = waits(w, "a node holds it").await;
+            // The record gone, as a store an earlier version wrote holds none:
+            // the opening reads it from the bundle.
+            for sql in [
+                "UPDATE action_records SET over_unproven = NULL",
+                "DELETE FROM action_records",
+            ] {
+                w.run(sql).await;
+                w = waits(w, "not known").await;
+                w.store().make_available().await.unwrap();
+                w = waits(w, sql).await;
+            }
+            if road == Road::MustSpend {
+                let coin = [w.coin_of(&txid, road).await.0];
+                let named = paying_out(OUT, &[RULE]);
+                let named = w
+                    .wallet
+                    .create_action_offering(named, Some(ORIGIN), &coin, &coin);
+                assert_eq!(
+                    named.await.unwrap_err().to_string(),
+                    format!(
+                        "Payment held: {txid} is valid and held: a node holds it. \
+                         Its coin can be spent once its proof is checked"
+                    )
+                );
+            }
 
-        // The record gone, as a store an earlier version wrote holds none:
-        // the opening reads it from the bundle.
-        for sql in [
-            "UPDATE action_records SET over_unproven = NULL",
-            "DELETE FROM action_records",
-        ] {
-            sqlx::query(sql).execute(w.store().writer()).await.unwrap();
-            assert_eq!(w.does(road, &[]).await, refused, "{road:?}: not known");
-            w.store().make_available().await.unwrap();
-            assert_eq!(w.does(road, &[]).await, refused, "{road:?}: {sql}");
+            w.store().set_chain_tracker(Arc::new(AnyRoot)).await;
+            let id = bsv_rs::Txid::from_hex(&txid).unwrap();
+            let path = MerklePath::from_coinbase_txid(id, HEIGHT).to_binary();
+            let hash = "cd".repeat(32);
+            w.store()
+                .ingest_merkle_proof(&txid, &path.unwrap(), HEIGHT, &hash, None)
+                .await
+                .unwrap();
+            let mined = w.does(road, &[]).await;
+            assert_eq!(mined, Did::Spent { labelled: false }, "{least:?} {road:?}");
         }
-
-        let named = w.does(road, &[RULE]).await;
-        assert_eq!(named, Did::Spent { labelled: true }, "{road:?}");
-        sqlx::query("UPDATE outputs SET spendable = 1, spent_by = NULL WHERE txid = ?")
-            .bind(&w.paid.txid)
-            .execute(w.store().writer())
-            .await
-            .unwrap();
-        sqlx::query("UPDATE transactions SET status = 'completed' WHERE txid = ?")
-            .bind(&w.paid.txid)
-            .execute(w.store().writer())
-            .await
-            .unwrap();
-        let mined = w.does(road, &[]).await;
-        assert_eq!(mined, Did::Spent { labelled: false }, "{road:?}");
     }
 }
 
