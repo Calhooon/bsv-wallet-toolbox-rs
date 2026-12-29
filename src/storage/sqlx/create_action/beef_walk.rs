@@ -11,7 +11,7 @@ use super::proof_asks::WalkAsks;
 use super::StorageSqlx;
 use crate::error::{Error, Result};
 use crate::txid_text::BeefText;
-use bsv_rs::transaction::{Beef, ChainTracker, MerklePath};
+use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use std::collections::HashSet;
 
@@ -112,6 +112,10 @@ async fn waiting_ancestors(
     waiting
 }
 
+/// The stored bundles a walk left out because the tracker did not answer for
+/// a root of theirs, each with the tracker's fault (#1091).
+pub(super) type Unread = Vec<(Beef, ChainTrackerError)>;
+
 pub(in crate::storage::sqlx) async fn beef_bfs_walk(
     conn: &mut SqliteConnection,
     writer: Option<&SqlitePool>,
@@ -120,6 +124,33 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
     processed_txids: &mut HashSet<String>,
     storage: Option<&StorageSqlx>,
     chain_tracker: Option<&dyn ChainTracker>,
+) -> Result<()> {
+    walk_noting_unread(
+        conn,
+        writer,
+        beef,
+        pending_txids,
+        processed_txids,
+        storage,
+        chain_tracker,
+        None,
+    )
+    .await
+}
+
+/// `beef_bfs_walk`, the bundles it left out for want of the tracker's answer
+/// kept in `unread`: createAction reads there whether what it lacks is the
+/// answer or the ancestor (`beef::fault_for_unread`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn walk_noting_unread(
+    conn: &mut SqliteConnection,
+    writer: Option<&SqlitePool>,
+    beef: &mut Beef,
+    pending_txids: &mut Vec<(String, usize)>,
+    processed_txids: &mut HashSet<String>,
+    storage: Option<&StorageSqlx>,
+    chain_tracker: Option<&dyn ChainTracker>,
+    mut unread: Option<&mut Unread>,
 ) -> Result<()> {
     let mut proof_asks = WalkAsks::new();
     if let Some(storage) = storage {
@@ -258,7 +289,18 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
                 let stored_beef_valid = if let Some(tracker) = read_check_tracker {
                     validate_stored_beef(&mut stored_beef, tracker, &txid).await
                 } else {
-                    stored_beef.verify_valid(true).valid
+                    Ok(stored_beef.verify_valid(true).valid)
+                };
+
+                let stored_beef_valid = match stored_beef_valid {
+                    Ok(valid) => valid,
+                    Err(fault) => {
+                        if let Some(unread) = unread.as_deref_mut() {
+                            let left_out = std::mem::replace(&mut stored_beef, Beef::new());
+                            unread.push((left_out, fault));
+                        }
+                        false
+                    }
                 };
 
                 if stored_beef_valid {
