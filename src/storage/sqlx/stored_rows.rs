@@ -84,22 +84,33 @@ impl Unreadable {
         match read {
             Ok(held) => Ok(Some(held)),
             Err(Error::StorageError(said) | Error::ValidationError(said)) => {
-                self.rows = self.rows.saturating_add(1);
-                if self.first.len() < Self::NAMED {
-                    self.first.push(said);
-                }
+                self.leave(said);
                 Ok(None)
             }
             Err(fault) => Err(fault),
         }
     }
 
+    /// Notes one that is left, and what was said of it.
+    pub(super) fn leave(&mut self, said: String) {
+        self.rows = self.rows.saturating_add(1);
+        if self.first.len() < Self::NAMED {
+            self.first.push(said);
+        }
+    }
+
+    /// How many were left and what was said of the first of them; `None`
+    /// where none was.
+    pub(super) fn told(self) -> Option<(usize, String)> {
+        (self.rows > 0).then(|| (self.rows, self.first.join("; ")))
+    }
+
     /// The one warning, where a row was left.
     pub(super) fn warn(self) {
-        if self.rows > 0 {
+        if let Some((left, rows)) = self.told() {
             tracing::warn!(
-                left = self.rows,
-                rows = %self.first.join("; "),
+                left,
+                rows = %rows,
                 "stored rows that cannot be read are left as they are, and the others go on"
             );
         }
