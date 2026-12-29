@@ -25,6 +25,7 @@ use crate::services::providers::node_word;
 use crate::services::providers::pace::Clock;
 use crate::services::providers::pace::RateGate;
 
+use crate::services::post_answer::{PostAnswer, PostAnswers, Posted, StatusWord, Tally};
 #[cfg(feature = "break-glass-script-history")]
 use crate::services::traits::{
     validate_script_hash, GetScriptHashHistoryResult, ScriptHistoryItem,
@@ -93,9 +94,28 @@ pub const BITAILS_LEAD_PAGE: usize = 1000;
 /// How long a 429 without a Retry-After closes the Bitails rung.
 const BITAILS_DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
 
+/// The fault of a broadcast, and whether any byte of it left.
+struct PostFault {
+    error: Error,
+    never_left: bool,
+}
+
+impl From<Error> for PostFault {
+    /// A fault met once the request was made.
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            never_left: false,
+        }
+    }
+}
+
 /// Bitails service provider.
 pub struct Bitails {
     client: Client,
+    /// The client of every broadcast: one request a call
+    /// ([`http_client::posting_client`]).
+    post_client: Client,
     base_url: String,
     #[allow(dead_code)]
     chain: Chain,
@@ -117,10 +137,9 @@ impl Bitails {
         };
 
         let timeout = config.timeout_secs.unwrap_or(30);
-        let client = http_client::door_client(
-            Duration::from_secs(timeout),
-            http_client::TX_ANSWER_MAX_BYTES,
-        )?;
+        let timeout = Duration::from_secs(timeout);
+        let client = http_client::door_client(timeout, http_client::TX_ANSWER_MAX_BYTES)?;
+        let post_client = http_client::posting_client(timeout, http_client::TX_ANSWER_MAX_BYTES)?;
 
         let headers = Self::headers_of(config.api_key.as_deref())?;
         let gate_key = match config.api_key.as_deref().filter(|k| !k.is_empty()) {
@@ -132,6 +151,7 @@ impl Bitails {
         };
         Ok(Self {
             client,
+            post_client,
             base_url,
             chain,
             headers,
@@ -322,21 +342,37 @@ impl Bitails {
     /// proof or index answers the question) does not apply. This explorer
     /// is a last rung of `postBeef`, behind Arcade and the ARC broadcasters.
     pub async fn post_raws(&self, raws: &[String]) -> Result<Vec<BitailsBroadcastResult>> {
+        self.post_raws_heard(raws)
+            .await
+            .map_err(|fault| fault.error)
+    }
+
+    /// [`Self::post_raws`], its fault saying whether any byte left.
+    async fn post_raws_heard(
+        &self,
+        raws: &[String],
+    ) -> std::result::Result<Vec<BitailsBroadcastResult>, PostFault> {
         let url = format!("{}tx/broadcast/multi", self.base_url);
 
         let body = serde_json::json!({ "raws": raws });
 
-        self.gate.admit()?;
+        self.gate.admit().map_err(|error| PostFault {
+            error,
+            never_left: true,
+        })?;
 
         let response = self
-            .client
+            .post_client
             .post(&url)
             .headers(self.headers.clone())
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::NetworkError(format!("Request failed: {}", e)))?;
+            .map_err(|e| PostFault {
+                never_left: e.never_left(),
+                error: Error::NetworkError(format!("Request failed: {}", e)),
+            })?;
 
         self.gate.check(response.status(), response.headers())?;
 
@@ -351,32 +387,47 @@ impl Bitails {
             status => Err(Error::ServiceError(format!(
                 "Bitails broadcast failed with status {}",
                 status
-            ))),
+            ))
+            .into()),
         }
     }
 
     /// Broadcast a single raw transaction.
     pub async fn broadcast(&self, raw_tx: &[u8]) -> Result<PostTxResultForTxid> {
+        self.broadcast_heard(raw_tx)
+            .await
+            .map(|(result, _)| result)
+            .map_err(|fault| fault.error)
+    }
+
+    /// [`Self::broadcast`], and what the answer says of the transaction.
+    async fn broadcast_heard(
+        &self,
+        raw_tx: &[u8],
+    ) -> std::result::Result<(PostTxResultForTxid, Posted), PostFault> {
         let raw_hex = hex::encode(raw_tx);
         let txid = crate::services::traits::txid_from_raw_tx(raw_tx);
 
-        let results = self.post_raws(std::slice::from_ref(&raw_hex)).await?;
+        let results = self.post_raws_heard(std::slice::from_ref(&raw_hex)).await?;
 
         if results.len() != 1 {
-            return Ok(PostTxResultForTxid {
-                txid: txid.clone(),
-                status: "error".to_string(),
-                double_spend: false,
-                orphan_mempool: false,
-                competing_txs: None,
-                data: Some(format!("Expected 1 result, got {}", results.len())),
-                service_error: true,
-                taken_by: TakenBy::Broadcaster,
-                holding: Holding::NotKnown,
-                block_hash: None,
-                block_height: None,
-                notes: vec![make_note("postRawsResultCount")],
-            });
+            return Ok((
+                PostTxResultForTxid {
+                    txid: txid.clone(),
+                    status: "error".to_string(),
+                    double_spend: false,
+                    orphan_mempool: false,
+                    competing_txs: None,
+                    data: Some(format!("Expected 1 result, got {}", results.len())),
+                    service_error: true,
+                    taken_by: TakenBy::Broadcaster,
+                    holding: Holding::NotKnown,
+                    block_hash: None,
+                    block_height: None,
+                    notes: vec![make_note("postRawsResultCount")],
+                },
+                Posted::default(),
+            ));
         }
 
         let result = &results[0];
@@ -384,20 +435,23 @@ impl Bitails {
         // Verify txid matches
         if let Some(ref returned_txid) = result.txid {
             if returned_txid != &txid {
-                return Ok(PostTxResultForTxid {
-                    txid: txid.clone(),
-                    status: "error".to_string(),
-                    double_spend: false,
-                    orphan_mempool: false,
-                    competing_txs: None,
-                    data: Some(format!("txid mismatch: {} != {}", returned_txid, txid)),
-                    service_error: true,
-                    taken_by: TakenBy::Broadcaster,
-                    holding: Holding::NotKnown,
-                    block_hash: None,
-                    block_height: None,
-                    notes: vec![make_note("postRawsTxidMismatch")],
-                });
+                return Ok((
+                    PostTxResultForTxid {
+                        txid: txid.clone(),
+                        status: "error".to_string(),
+                        double_spend: false,
+                        orphan_mempool: false,
+                        competing_txs: None,
+                        data: Some(format!("txid mismatch: {} != {}", returned_txid, txid)),
+                        service_error: true,
+                        taken_by: TakenBy::Broadcaster,
+                        holding: Holding::NotKnown,
+                        block_hash: None,
+                        block_height: None,
+                        notes: vec![make_note("postRawsTxidMismatch")],
+                    },
+                    Posted::default(),
+                ));
             }
         }
 
@@ -406,26 +460,32 @@ impl Bitails {
             let code = &error.code;
             let message = &error.message;
             let holding = error.holding();
+            let posted = |took: Option<StatusWord>| {
+                Posted::of_explorer(holding, took, Some(message), Some(code))
+            };
 
             match code.as_str() {
                 // The node has it already: `-27`, or its own word for that,
                 // whole, under a code it refuses with (`-26`,
                 // `257: txn-already-known`).
                 _ if error.takes() => {
-                    return Ok(PostTxResultForTxid {
-                        txid,
-                        status: "success".to_string(),
-                        double_spend: false,
-                        orphan_mempool: false,
-                        competing_txs: None,
-                        data: Some("already-in-mempool".to_string()),
-                        service_error: false,
-                        taken_by: TakenBy::Node,
-                        holding: Holding::Holds,
-                        block_hash: None,
-                        block_height: None,
-                        notes: vec![make_note("postRawsSuccessAlreadyInMempool")],
-                    });
+                    return Ok((
+                        PostTxResultForTxid {
+                            txid,
+                            status: "success".to_string(),
+                            double_spend: false,
+                            orphan_mempool: false,
+                            competing_txs: None,
+                            data: Some("already-in-mempool".to_string()),
+                            service_error: false,
+                            taken_by: TakenBy::Node,
+                            holding: Holding::Holds,
+                            block_hash: None,
+                            block_height: None,
+                            notes: vec![make_note("postRawsSuccessAlreadyInMempool")],
+                        },
+                        posted(Some(StatusWord::ExplorerHasIt)),
+                    ));
                 }
                 error_codes::DOUBLE_SPEND_OR_MISSING_INPUTS => {
                     // -25 can be either double spend or missing inputs.
@@ -434,58 +494,67 @@ impl Bitails {
                     let is_double_spend = message.to_lowercase().contains("double")
                         || message.to_lowercase().contains("mempool conflict");
                     let is_orphan = !is_double_spend;
-                    return Ok(PostTxResultForTxid {
-                        txid,
-                        status: "error".to_string(),
-                        double_spend: is_double_spend,
-                        orphan_mempool: is_orphan,
-                        competing_txs: None,
-                        data: Some(format!("code={}, msg={}", code, message)),
-                        service_error: false,
-                        taken_by: TakenBy::Broadcaster,
-                        holding,
-                        block_hash: None,
-                        block_height: None,
-                        notes: vec![make_note(if is_double_spend {
-                            "postRawsErrorDoubleSpend"
-                        } else {
-                            "postRawsErrorMissingInputs"
-                        })],
-                    });
+                    return Ok((
+                        PostTxResultForTxid {
+                            txid,
+                            status: "error".to_string(),
+                            double_spend: is_double_spend,
+                            orphan_mempool: is_orphan,
+                            competing_txs: None,
+                            data: Some(format!("code={}, msg={}", code, message)),
+                            service_error: false,
+                            taken_by: TakenBy::Broadcaster,
+                            holding,
+                            block_hash: None,
+                            block_height: None,
+                            notes: vec![make_note(if is_double_spend {
+                                "postRawsErrorDoubleSpend"
+                            } else {
+                                "postRawsErrorMissingInputs"
+                            })],
+                        },
+                        posted(None),
+                    ));
                 }
                 _ => {
-                    return Ok(PostTxResultForTxid {
-                        txid,
-                        status: "error".to_string(),
-                        double_spend: false,
-                        orphan_mempool: false,
-                        competing_txs: None,
-                        data: Some(format!("code={}, msg={}", code, message)),
-                        service_error: true,
-                        taken_by: TakenBy::Broadcaster,
-                        holding,
-                        block_hash: None,
-                        block_height: None,
-                        notes: vec![make_note("postRawsError")],
-                    });
+                    return Ok((
+                        PostTxResultForTxid {
+                            txid,
+                            status: "error".to_string(),
+                            double_spend: false,
+                            orphan_mempool: false,
+                            competing_txs: None,
+                            data: Some(format!("code={}, msg={}", code, message)),
+                            service_error: true,
+                            taken_by: TakenBy::Broadcaster,
+                            holding,
+                            block_hash: None,
+                            block_height: None,
+                            notes: vec![make_note("postRawsError")],
+                        },
+                        posted(None),
+                    ));
                 }
             }
         }
 
-        Ok(PostTxResultForTxid {
-            txid,
-            status: "success".to_string(),
-            double_spend: false,
-            orphan_mempool: false,
-            competing_txs: None,
-            data: None,
-            service_error: false,
-            taken_by: TakenBy::Node,
-            holding: Holding::Holds,
-            block_hash: None,
-            block_height: None,
-            notes: vec![make_note("postRawsSuccess")],
-        })
+        Ok((
+            PostTxResultForTxid {
+                txid,
+                status: "success".to_string(),
+                double_spend: false,
+                orphan_mempool: false,
+                competing_txs: None,
+                data: None,
+                service_error: false,
+                taken_by: TakenBy::Node,
+                holding: Holding::Holds,
+                block_hash: None,
+                block_height: None,
+                notes: vec![make_note("postRawsSuccess")],
+            },
+            Posted::of_explorer(Holding::Holds, Some(StatusWord::ExplorerTook), None, None),
+        ))
     }
 
     /// Post BEEF transaction.
@@ -496,6 +565,7 @@ impl Bitails {
         use bsv_rs::transaction::Beef;
 
         let mut result = PostBeefResult {
+            answers: Default::default(),
             name: "Bitails".to_string(),
             status: "success".to_string(),
             txid_results: Vec::new(),
@@ -509,9 +579,14 @@ impl Bitails {
             Err(e) => {
                 result.status = "error".to_string();
                 result.error = Some(format!("Failed to parse BEEF: {}", e));
+                result.answers = PostAnswers::never_left(txids);
                 return Ok(result);
             }
         };
+
+        // Only the named transactions are sent, each alone: every other one
+        // of the bundle never left for this instance.
+        let mut tally = Tally::default();
 
         // Broadcast each requested txid
         for txid in txids {
@@ -519,52 +594,61 @@ impl Bitails {
             let beef_tx = parsed_beef.find_txid_text(txid);
             let raw_tx = beef_tx.and_then(|btx| btx.tx()).map(|tx| tx.to_binary());
 
-            let tx_result = match raw_tx {
+            let (tx_result, posted) = match raw_tx {
                 Some(tx_bytes) => {
                     // Broadcast the raw transaction
-                    match self.broadcast(&tx_bytes).await {
-                        Ok(broadcast_result) => broadcast_result,
-                        Err(e) => {
-                            let err_msg = e.to_string();
-                            PostTxResultForTxid {
-                                txid: txid.clone(),
-                                status: "error".to_string(),
-                                double_spend: false,
-                                orphan_mempool: false,
-                                competing_txs: None,
-                                data: Some(err_msg),
-                                service_error: true,
-                                taken_by: TakenBy::Broadcaster,
-                                holding: Holding::NotKnown,
-                                block_hash: None,
-                                block_height: None,
-                                notes: vec![make_note("postBeefBroadcastError")],
-                            }
+                    match self.broadcast_heard(&tx_bytes).await {
+                        Ok(answered) => answered,
+                        Err(fault) => {
+                            let err_msg = fault.error.to_string();
+                            (
+                                PostTxResultForTxid {
+                                    txid: txid.clone(),
+                                    status: "error".to_string(),
+                                    double_spend: false,
+                                    orphan_mempool: false,
+                                    competing_txs: None,
+                                    data: Some(err_msg),
+                                    service_error: true,
+                                    taken_by: TakenBy::Broadcaster,
+                                    holding: Holding::NotKnown,
+                                    block_hash: None,
+                                    block_height: None,
+                                    notes: vec![make_note("postBeefBroadcastError")],
+                                },
+                                Posted::unanswered(fault.never_left),
+                            )
                         }
                     }
                 }
-                None => PostTxResultForTxid {
-                    txid: txid.clone(),
-                    status: "error".to_string(),
-                    double_spend: false,
-                    orphan_mempool: false,
-                    competing_txs: None,
-                    data: Some(format!("Transaction {} not found in BEEF", txid)),
-                    service_error: true,
-                    taken_by: TakenBy::Broadcaster,
-                    holding: Holding::NotKnown,
-                    block_hash: None,
-                    block_height: None,
-                    notes: vec![make_note("postBeefTxNotFound")],
-                },
+                None => (
+                    PostTxResultForTxid {
+                        txid: txid.clone(),
+                        status: "error".to_string(),
+                        double_spend: false,
+                        orphan_mempool: false,
+                        competing_txs: None,
+                        data: Some(format!("Transaction {} not found in BEEF", txid)),
+                        service_error: true,
+                        taken_by: TakenBy::Broadcaster,
+                        holding: Holding::NotKnown,
+                        block_hash: None,
+                        block_height: None,
+                        notes: vec![make_note("postBeefTxNotFound")],
+                    },
+                    PostAnswer::NeverLeft.into(),
+                ),
             };
 
             if tx_result.status != "success" {
                 result.status = "error".to_string();
             }
             result.txid_results.push(tx_result);
+            tally.hear(txid, posted, false);
         }
 
+        let unproven = parsed_beef.unproven_txids();
+        result.answers = tally.finish(unproven.iter().chain(txids));
         Ok(result)
     }
 

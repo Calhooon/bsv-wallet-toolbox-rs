@@ -299,6 +299,7 @@ fn test_get_merkle_path_result() {
 #[test]
 fn test_post_beef_result() {
     let result = PostBeefResult {
+        answers: Default::default(),
         name: "arcTaal".to_string(),
         status: "success".to_string(),
         txid_results: vec![PostTxResultForTxid {

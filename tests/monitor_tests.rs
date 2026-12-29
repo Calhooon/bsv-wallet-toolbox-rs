@@ -562,6 +562,7 @@ mod monitor_integration {
         // Mock that returns success for post_beef.
         let mock = MockWalletServices::builder()
             .post_beef_response(MockResponse::Success(vec![PostBeefResult {
+                answers: Default::default(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 txid_results: vec![],
@@ -1238,6 +1239,7 @@ mod monitor_integration {
     ) -> bsv_wallet_toolbox_rs::PostBeefResult {
         use bsv_wallet_toolbox_rs::services::PostTxResultForTxid;
         bsv_wallet_toolbox_rs::PostBeefResult {
+            answers: Default::default(),
             name: "MockProvider".to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -1502,6 +1504,7 @@ mod monitor_integration {
         match pass % 3 {
             0 => builder.post_beef_response(MockResponse::Success(vec![
                 bsv_wallet_toolbox_rs::PostBeefResult {
+                    answers: Default::default(),
                     name: "ARC".to_string(),
                     status: "error".to_string(),
                     txid_results: vec![PostTxResultForTxid {

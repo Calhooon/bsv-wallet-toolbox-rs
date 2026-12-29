@@ -41,6 +41,9 @@
 //! first postBeef provider.
 
 use crate::services::broadcast_memory::HeldAncestors;
+use crate::services::post_answer::{
+    txids_or_none, PostAnswer, PostAnswers, Posted, Said, StatusWord, Tally,
+};
 use crate::services::providers::arc::taken_by_word;
 use crate::services::providers::http_client::{self, AnswerRead, Client};
 use bsv_rs::transaction::MerklePath;
@@ -187,6 +190,26 @@ pub fn arcade_verdict(tx_status: &str) -> ArcadeVerdict {
     }
 }
 
+/// What a status document or a submit answer of Arcade's says. A word that
+/// Arcade does not define is [`StatusWord::Undefined`], though ARC defines
+/// it: no take is read from it. A refusing one stays what it says.
+fn arcade_said(
+    word: &str,
+    text: Option<&str>,
+    code: Option<u16>,
+    competing_txs: Option<&[String]>,
+) -> Said {
+    let mut said = Said::of_status(word, text, code, competing_txs);
+    if arcade_verdict(word) == ArcadeVerdict::Invalid {
+        said.word = said.word.map(|w| match w {
+            refusing if refusing.is_refusal() => refusing,
+            undefined @ StatusWord::Undefined(_) => undefined,
+            _ => StatusWord::Undefined(word.trim().to_ascii_uppercase()),
+        });
+    }
+    said
+}
+
 /// Arcade's reorg-correction markers in `extraInfo` (arcade@1ae1208
 /// `models/transaction.go:319-332`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +289,9 @@ impl ArcadeConfig {
 /// Arcade V2 service provider (EF-only broadcaster).
 pub struct Arcade {
     client: Client,
+    /// The client of every submit: one request a call
+    /// ([`http_client::posting_client`]).
+    post_client: Client,
     name: String,
     url: String,
     callback_token: Option<String>,
@@ -286,20 +312,28 @@ impl Arcade {
         let config = config.unwrap_or_default();
 
         let timeout = config.timeout_secs.unwrap_or(30);
-        let client = http_client::door_client(
-            Duration::from_secs(timeout),
-            http_client::STATUS_ANSWER_MAX_BYTES,
-        )?;
+        let timeout = Duration::from_secs(timeout);
+        let client = http_client::door_client(timeout, http_client::STATUS_ANSWER_MAX_BYTES)?;
+        let post_client =
+            http_client::posting_client(timeout, http_client::STATUS_ANSWER_MAX_BYTES)?;
 
         let name = name.unwrap_or("ArcadeV2").to_string();
         Ok(Self {
             client,
+            post_client,
             submit_headers: Self::submit_headers_of(&name, &config)?,
             read_headers: Self::read_headers_of(&name, &config)?,
             name,
             url: url.trim_end_matches('/').to_string(),
             callback_token: config.callback_token,
         })
+    }
+
+    /// This provider, its submits made with `client`.
+    #[cfg(test)]
+    pub(crate) fn posting_with(mut self, client: Client) -> Self {
+        self.post_client = client;
+        self
     }
 
     /// Create a provider for the live mainnet endpoint.
@@ -423,6 +457,7 @@ impl Arcade {
         held: &HeldAncestors,
     ) -> Result<(PostBeefResult, PostBeefDelivery)> {
         let mut result = PostBeefResult {
+            answers: Default::default(),
             name: self.name.clone(),
             status: "success".to_string(),
             txid_results: Vec::new(),
@@ -459,6 +494,7 @@ impl Arcade {
                     block_height: None,
                     notes: vec![make_note(&self.name, "postBeefEfConversionError")],
                 });
+                result.answers = PostAnswers::never_left(txids);
                 return Ok((result, delivery));
             }
         };
@@ -474,14 +510,25 @@ impl Arcade {
             result
                 .notes
                 .push(make_note(&self.name, "postBeefAllProven"));
+            result.answers = PostAnswers::never_left(txids);
             return Ok((result, delivery));
         }
 
         let ef_ms = submit_started.elapsed().as_millis();
         delivery.reduced = !batch.skipped.is_empty();
         let mut delivered = batch;
+        // What each try answered of each transaction it carried; one left
+        // out of every try never left for this Arcade.
+        let mut tally = Tally::default();
+        let left_out = delivered.skipped.clone();
         let mut submit_outcome = self
-            .submit_ef_batch(&delivered, ef_ms, delivery.reduced, &mut delivery)
+            .submit_ef_batch(
+                &delivered,
+                ef_ms,
+                delivery.reduced,
+                &mut delivery,
+                &mut tally,
+            )
             .await;
 
         if delivery.reduced && reads_as_missing_parent(&submit_outcome) {
@@ -498,7 +545,9 @@ impl Arcade {
                         .notes
                         .push(make_note(&self.name, "postBeefFallbackFull"));
                     delivery.fallback_full = true;
-                    submit_outcome = self.submit_ef_batch(&full, 0, false, &mut delivery).await;
+                    submit_outcome = self
+                        .submit_ef_batch(&full, 0, false, &mut delivery, &mut tally)
+                        .await;
                     delivered = full;
                 }
                 Err(e) => {
@@ -512,6 +561,7 @@ impl Arcade {
             }
         }
         let subject_txid = delivered.subject_txid.clone();
+        result.answers = tally.finish(left_out.iter().chain(txids));
 
         match submit_outcome {
             Ok(SubmitOutcome::Accepted {
@@ -722,7 +772,12 @@ impl Arcade {
                 break;
             };
             unread -= 1;
-            entries.extend(entry.map(|e| (place, e)));
+            if let Some((entry, said)) = entry {
+                if let Some(tx) = result.answers.txs.iter_mut().find(|t| t.txid == entry.txid) {
+                    tx.heard = Some(said);
+                }
+                entries.push((place, entry));
+            }
         }
         entries.sort_by_key(|(place, _)| *place);
         for (_, entry) in entries {
@@ -738,8 +793,9 @@ impl Arcade {
     /// retry), judged by the word table of a submit answer
     /// ([`submit_outcome_for_word`]): accepting, refusing or a fault. A
     /// read that fails, a document Arcade does not hold, or one naming
-    /// another txid gives no entry.
-    async fn member_entry(&self, txid: &str) -> Option<PostTxResultForTxid> {
+    /// another txid gives no entry. Beside it, what the document says: heard
+    /// at a question, so no answer to the post.
+    async fn member_entry(&self, txid: &str) -> Option<(PostTxResultForTxid, Said)> {
         let info = match self.get_tx_status(txid).await {
             Ok(Some(info)) => info,
             Ok(None) => return None,
@@ -775,48 +831,52 @@ impl Arcade {
                 notes: vec![make_note(&self.name, what)],
             }
         };
-        Some(
-            match submit_outcome_for_word(info.tx_status.clone(), Some(txid.to_string())) {
-                SubmitOutcome::Accepted { .. } => {
-                    entry("success", "postBeefMemberStatus", false, false, false)
-                }
-                SubmitOutcome::Fatal { double_spend, .. } => entry(
-                    crate::storage::broadcast::STATUS_REJECTED,
-                    "postBeefMemberFatalStatus",
-                    double_spend,
-                    false,
-                    false,
-                ),
-                SubmitOutcome::Orphan { .. } => {
-                    entry("error", "postBeefMemberOrphan", false, true, false)
-                }
-                SubmitOutcome::Rejected { .. } | SubmitOutcome::ServiceError { .. } => {
-                    entry("error", "postBeefMemberInvalidStatus", false, false, true)
-                }
-            },
-        )
+        let entry = match submit_outcome_for_word(info.tx_status.clone(), Some(txid.to_string())) {
+            SubmitOutcome::Accepted { .. } => {
+                entry("success", "postBeefMemberStatus", false, false, false)
+            }
+            SubmitOutcome::Fatal { double_spend, .. } => entry(
+                crate::storage::broadcast::STATUS_REJECTED,
+                "postBeefMemberFatalStatus",
+                double_spend,
+                false,
+                false,
+            ),
+            SubmitOutcome::Orphan { .. } => {
+                entry("error", "postBeefMemberOrphan", false, true, false)
+            }
+            SubmitOutcome::Rejected { .. } | SubmitOutcome::ServiceError { .. } => {
+                entry("error", "postBeefMemberInvalidStatus", false, false, true)
+            }
+        };
+        Some((entry, info.said()))
     }
 
     /// Submit one EF batch: a single EF to `POST /tx`, several as a binary
     /// concat to `POST /txs`. Logs the submit timing at info and adds the
-    /// bytes sent to `delivery`.
+    /// bytes sent to `delivery` and what the try answered of each
+    /// transaction it carried to `tally`.
     async fn submit_ef_batch(
         &self,
         batch: &EfBatch,
         ef_ms: u128,
         reduced: bool,
         delivery: &mut PostBeefDelivery,
+        tally: &mut Tally,
     ) -> Result<SubmitOutcome> {
         let ef_bytes: usize = batch.entries.iter().map(|e| e.ef.len()).sum();
         delivery.bytes_sent += ef_bytes;
         let http_started = std::time::Instant::now();
-        let outcome = if batch.entries.len() == 1 {
-            self.post_single_ef(&batch.entries[0].ef, &batch.subject_txid)
+        let (outcome, posted) = if batch.entries.len() == 1 {
+            self.post_single_ef(&batch.entries[0], &batch.subject_txid)
                 .await
         } else {
             self.post_ef_batch(&batch.entries, &batch.subject_txid)
                 .await
         };
+        for entry in &batch.entries {
+            tally.hear(&entry.txid, posted.clone(), false);
+        }
         tracing::info!(
             name = %self.name,
             txid = %batch.subject_txid,
@@ -832,22 +892,30 @@ impl Arcade {
         outcome
     }
 
-    /// Submit one EF binary to `POST /tx`.
-    async fn post_single_ef(&self, ef: &[u8], subject_txid: &str) -> Result<SubmitOutcome> {
+    /// Submit one EF binary to `POST /tx`: the outcome, and what the answer
+    /// says of the one transaction the request carried.
+    async fn post_single_ef(
+        &self,
+        entry: &EfBatchEntry,
+        subject_txid: &str,
+    ) -> (Result<SubmitOutcome>, Posted) {
         let url = format!("{}/tx", self.url);
         let response = self
-            .client
+            .post_client
             .post(&url)
             .headers(self.submit_headers.clone())
-            .body(ef.to_vec())
+            .body(entry.ef.clone())
             .send()
             .await;
 
         match response {
             Ok(resp) if resp.status().is_success() => {
-                let data: ArcadeSubmitResponse = resp.json().await.or_door(|e| {
+                let data: ArcadeSubmitResponse = match resp.json().await.or_door(|e| {
                     Error::ServiceError(format!("Failed to parse Arcade response: {}", e))
-                })?;
+                }) {
+                    Ok(data) => data,
+                    Err(e) => return (Err(e), Posted::default()),
+                };
                 tracing::debug!(
                     name = %self.name,
                     txid = %data.txid,
@@ -861,34 +929,59 @@ impl Arcade {
                 // The status is the answer's own txid's; an answer that
                 // names none speaks of no transaction.
                 let named = Some(data.txid.to_ascii_lowercase()).filter(|t| !t.is_empty());
-                Ok(submit_outcome_for_word(data.tx_status, named))
+                // A refusing word here may stand on a row an earlier post
+                // left: the post was accepted, and is not refused by it.
+                let posted = if named.as_deref() == Some(entry.txid.as_str()) {
+                    Posted::of_word(arcade_said(
+                        &data.tx_status,
+                        data.extra_info.as_deref(),
+                        data.status_code,
+                        data.competing_txs.as_deref(),
+                    ))
+                } else {
+                    Posted::default()
+                };
+                (Ok(submit_outcome_for_word(data.tx_status, named)), posted)
             }
             Ok(resp) => {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 tracing::warn!(name = %self.name, %status, body = %body, txid = %subject_txid, "Arcade /tx error");
+                // Arcade answers every intake refusal with 400 and keeps
+                // nothing of it, a non-final one (476) included.
+                let posted = if status == reqwest::StatusCode::BAD_REQUEST {
+                    let said = Said::of_refusal(status.as_u16(), &body);
+                    Posted::new(PostAnswer::Refused, Some(said))
+                } else {
+                    Posted::default()
+                };
                 // The request carried this one transaction: its refusal.
-                Ok(match classify_http_error("Arcade error", status, body) {
+                let outcome = match classify_http_error("Arcade error", status, body) {
                     SubmitOutcome::Rejected { code, detail, .. } => SubmitOutcome::Rejected {
                         code,
                         detail,
                         named: Some(subject_txid.to_string()),
                     },
                     other => other,
-                })
+                };
+                (Ok(outcome), posted)
             }
-            Err(e) => Ok(SubmitOutcome::ServiceError {
-                detail: format!("Request failed: {}", e),
-            }),
+            Err(e) => (
+                Ok(SubmitOutcome::ServiceError {
+                    detail: format!("Request failed: {}", e),
+                }),
+                Posted::unanswered(e.never_left()),
+            ),
         }
     }
 
-    /// Submit multiple EF binaries as binary concat to `POST /txs`.
+    /// Submit multiple EF binaries as binary concat to `POST /txs`: the
+    /// outcome, and what the answer says of each member, all alike.
     async fn post_ef_batch(
         &self,
         entries: &[EfBatchEntry],
         subject_txid: &str,
-    ) -> Result<SubmitOutcome> {
+    ) -> (Result<SubmitOutcome>, Posted) {
         let url = format!("{}/txs", self.url);
         let total_len: usize = entries.iter().map(|e| e.ef.len()).sum();
         let mut body = Vec::with_capacity(total_len);
@@ -897,7 +990,7 @@ impl Arcade {
         }
 
         let response = self
-            .client
+            .post_client
             .post(&url)
             .headers(self.submit_headers.clone())
             .body(body)
@@ -906,9 +999,12 @@ impl Arcade {
 
         match response {
             Ok(resp) if resp.status().is_success() => {
-                let data: ArcadeBatchResponse = resp.json().await.or_door(|e| {
+                let data: ArcadeBatchResponse = match resp.json().await.or_door(|e| {
                     Error::ServiceError(format!("Failed to parse Arcade batch response: {}", e))
-                })?;
+                }) {
+                    Ok(data) => data,
+                    Err(e) => return (Err(e), Posted::default()),
+                };
                 tracing::debug!(
                     name = %self.name,
                     submitted = data.submitted,
@@ -919,14 +1015,15 @@ impl Arcade {
                 );
                 // /txs is summary-only (no per-tx results, upstream issue #210).
                 // 202 means the batch was accepted; verdicts arrive via SSE/webhook.
-                Ok(SubmitOutcome::Accepted {
+                let outcome = SubmitOutcome::Accepted {
                     note: format!(
                         "postTxsEfBatch:submitted={},duplicates={},total={}",
                         data.submitted, data.duplicates, data.total
                     ),
                     named: None,
                     taken_by: TakenBy::Broadcaster,
-                })
+                };
+                (Ok(outcome), Posted::from(PostAnswer::Has))
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -935,11 +1032,17 @@ impl Arcade {
                 // A refused batch does not say which of its transactions
                 // it refuses: no transaction's rejection (`named` none), a
                 // fault for the subject.
-                Ok(classify_http_error("Arcade batch error", status, body))
+                (
+                    Ok(classify_http_error("Arcade batch error", status, body)),
+                    Posted::default(),
+                )
             }
-            Err(e) => Ok(SubmitOutcome::ServiceError {
-                detail: format!("Request failed: {}", e),
-            }),
+            Err(e) => (
+                Ok(SubmitOutcome::ServiceError {
+                    detail: format!("Request failed: {}", e),
+                }),
+                Posted::unanswered(e.never_left()),
+            ),
         }
     }
 
@@ -1644,7 +1747,9 @@ pub struct ArcadeStatusEvent {
 
 /// Read `status` as an ARC code when it is a number in range; anything else
 /// (absent, a string, out of range) is no code.
-fn arc_code_or_none<'de, D>(deserializer: D) -> std::result::Result<Option<u16>, D::Error>
+pub(crate) fn arc_code_or_none<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u16>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -1773,6 +1878,10 @@ struct ArcadeSubmitResponse {
     tx_status: String,
     #[serde(rename = "extraInfo", default)]
     extra_info: Option<String>,
+    #[serde(rename = "status", default, deserialize_with = "arc_code_or_none")]
+    status_code: Option<u16>,
+    #[serde(rename = "competingTxs", default, deserialize_with = "txids_or_none")]
+    competing_txs: Option<Vec<String>>,
 }
 
 /// Response to `POST /txs` (summary only — no per-tx results).
@@ -1817,6 +1926,39 @@ pub struct ArcadeTxInfo {
     /// against their own headers before latching.
     #[serde(rename = "merklePath", default)]
     pub merkle_path: Option<String>,
+    /// `status`: the ARC code on the row. It can be an old refusal's beside
+    /// a newer word, so read `tx_status` first.
+    #[serde(rename = "status", default, deserialize_with = "arc_code_or_none")]
+    pub status_code: Option<u16>,
+    /// `competingTxs`: the transactions that own the inputs of a conflict.
+    #[serde(rename = "competingTxs", default, deserialize_with = "txids_or_none")]
+    pub competing_txs: Option<Vec<String>>,
+}
+
+impl ArcadeTxInfo {
+    /// What the document says of the transaction: its word, its reason, its
+    /// code and the competitors it names.
+    pub fn said(&self) -> Said {
+        arcade_said(
+            &self.tx_status,
+            self.extra_info.as_deref(),
+            self.status_code,
+            self.competing_txs.as_deref(),
+        )
+    }
+}
+
+impl ArcadeStatusEvent {
+    /// What the pushed status says of the transaction, as
+    /// [`ArcadeTxInfo::said`].
+    pub fn said(&self) -> Said {
+        arcade_said(
+            &self.tx_status,
+            self.extra_info.as_deref(),
+            self.status_code,
+            self.competing_txs.as_deref(),
+        )
+    }
 }
 
 /// The byte decodings of an Arcade merkle path worth trying, in order.
@@ -2103,6 +2245,8 @@ mod tests {
 
     fn mined_doc(txid: &str, height: u32) -> ArcadeTxInfo {
         ArcadeTxInfo {
+            status_code: None,
+            competing_txs: None,
             txid: txid.to_string(),
             tx_status: statuses::MINED.to_string(),
             block_hash: Some("bb".repeat(32)),

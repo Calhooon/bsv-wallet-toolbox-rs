@@ -50,6 +50,7 @@ mod network_isolation_tests;
 mod network_post_tests;
 #[cfg(test)]
 mod outward_bounds_tests;
+pub mod post_answer;
 #[cfg(test)]
 mod provider_entry_tests;
 pub mod providers;
@@ -178,6 +179,11 @@ pub use traits::{
     PostBeefResult, PostTxResultForTxid, ScriptHistoryItem, ServicesCallHistory, TakenBy,
     TxStatusDetail, UnspentPages, UtxoDetail, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices,
     LEAD_PAGES_MAX, TX_STATUS_ORPHAN,
+};
+
+pub use post_answer::{
+    PostAnswer, PostAnswers, PostInstance, PostInstanceKind, Said, StatusWord, TxAnswer,
+    SAID_TEXT_MAX_BYTES,
 };
 
 pub use collection::{

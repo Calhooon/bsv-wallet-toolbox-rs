@@ -401,6 +401,7 @@ impl Default for MockWalletServicesBuilder {
             height: 880_000,
             roots_valid: true,
             post_beef_response: MockResponse::Success(vec![PostBeefResult {
+                answers: Default::default(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 txid_results: vec![],
@@ -465,6 +466,7 @@ impl MockWalletServicesBuilder {
     /// Set post_beef to return a simple success.
     pub fn post_beef_success(self) -> Self {
         self.post_beef_response(MockResponse::Success(vec![PostBeefResult {
+            answers: Default::default(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             txid_results: vec![],
@@ -484,6 +486,7 @@ impl MockWalletServicesBuilder {
     /// Set post_beef to return a double-spend rejection.
     pub fn post_beef_double_spend(self, txid: &str, competing_tx: &str) -> Self {
         self.post_beef_response(MockResponse::Success(vec![PostBeefResult {
+            answers: Default::default(),
             name: "MockProvider".to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -508,6 +511,7 @@ impl MockWalletServicesBuilder {
     /// Set post_beef to return "already known" (treated as success).
     pub fn post_beef_already_known(self, txid: &str) -> Self {
         self.post_beef_response(MockResponse::Success(vec![PostBeefResult {
+            answers: Default::default(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -665,6 +669,7 @@ impl MockWalletServicesBuilder {
 /// Create a successful PostBeefResult for given txids.
 pub fn success_post_beef_result(name: &str, txids: &[&str]) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: "success".to_string(),
         txid_results: txids
@@ -692,6 +697,7 @@ pub fn success_post_beef_result(name: &str, txids: &[&str]) -> PostBeefResult {
 /// Create a failed PostBeefResult with a service error.
 pub fn error_post_beef_result(name: &str, error_msg: &str) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: "error".to_string(),
         txid_results: vec![],
@@ -703,6 +709,7 @@ pub fn error_post_beef_result(name: &str, error_msg: &str) -> PostBeefResult {
 /// Create a double-spend PostBeefResult.
 pub fn double_spend_post_beef_result(name: &str, txid: &str, competing_tx: &str) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: "error".to_string(),
         txid_results: vec![PostTxResultForTxid {
@@ -727,6 +734,7 @@ pub fn double_spend_post_beef_result(name: &str, txid: &str, competing_tx: &str)
 /// Create an "already known" PostBeefResult (treated as success).
 pub fn already_known_post_beef_result(name: &str, txid: &str) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: "success".to_string(),
         txid_results: vec![PostTxResultForTxid {
@@ -1570,6 +1578,7 @@ mod tests {
     async fn test_post_beefs_multiple_transactions() {
         let mock = MockWalletServices::builder()
             .post_beef_response(MockResponse::Success(vec![PostBeefResult {
+                answers: Default::default(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 txid_results: vec![

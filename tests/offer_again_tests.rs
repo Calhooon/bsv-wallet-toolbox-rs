@@ -77,6 +77,7 @@ fn post_answer(post: Post, txid: &str) -> MockResponse<Vec<PostBeefResult>> {
         _ => "error",
     };
     MockResponse::Success(vec![PostBeefResult {
+        answers: Default::default(),
         name: "arcade".to_string(),
         status: if post == Post::Takes {
             "success"

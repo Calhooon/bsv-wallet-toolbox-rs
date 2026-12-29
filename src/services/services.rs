@@ -17,6 +17,7 @@ use crate::services::broadcast_memory::{
     BROADCAST_STATUS_HANDED, PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_ARCADE_V2, PROVIDER_BITAILS,
     PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC, PROVIDER_WHATSONCHAIN,
 };
+use crate::services::post_answer::{PostInstance, PostInstanceKind};
 use crate::services::providers::http_client::{configured_header, AnswerRead};
 #[cfg(feature = "break-glass-script-history")]
 use crate::services::traits::GetScriptHashHistoryResult;
@@ -127,13 +128,24 @@ pub enum PostBeefMode {
     PromiseAll,
 }
 
+/// A post to `provider`, by its one name ([`PostInstance::name`]), that
+/// ended in an error: whether its bytes left is not known.
 fn post_beef_fault(provider: &str, error: &Error) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: provider.to_string(),
         status: "error".to_string(),
         txid_results: Vec::new(),
         error: Some(error.to_string()),
         notes: Vec::new(),
+    }
+}
+
+/// Names in the last of `results` the instances that a post, over with it,
+/// did not call.
+fn not_called_after(results: &mut [PostBeefResult], rest: &[String]) {
+    if let Some(last) = results.last_mut() {
+        last.answers.not_called = rest.to_vec();
     }
 }
 
@@ -160,11 +172,12 @@ const NODE_WORD_READS_AT_MS: [u64; 5] = [250, 750, 1_750, 3_000, 4_250];
 /// One provider's answer to a post.
 type PostAnswer = Result<(PostBeefResult, PostBeefDelivery)>;
 
-/// Counts one provider's answer to a parallel post in the call history, and
-/// is it as a result.
+/// Counts one provider's answer to a parallel post in the call history, by
+/// its `name` there, and is it as a result, by its `instance`'s.
 fn count_post(
     providers: &RwLock<PostBeefServiceCollection>,
     name: &str,
+    instance: &str,
     answer: PostAnswer,
 ) -> Result<PostBeefResult> {
     let mut call = ServiceCall::new();
@@ -182,7 +195,7 @@ fn count_post(
         Err(e) => {
             call.mark_error(&e.to_string(), call_error_code(&e));
             lock_write(providers)?.add_call_error(name, call);
-            post_beef_fault(name, &e)
+            post_beef_fault(instance, &e)
         }
     })
 }
@@ -190,6 +203,7 @@ fn count_post(
 /// A status source's word that it holds `txid`, as a post's result.
 fn held_by_a_status_source(txid: &str) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: BROADCAST_PROVIDER_CHAIN.to_string(),
         status: "success".to_string(),
         txid_results: vec![PostTxResultForTxid {
@@ -214,7 +228,10 @@ fn held_by_a_status_source(txid: &str) -> PostBeefResult {
 /// One post to every broadcaster at once: what each has answered so far, by
 /// its place in the order they were named.
 struct ParallelPost {
+    /// In the call history and in the memory.
     names: Vec<String>,
+    /// In a result.
+    instances: Vec<String>,
     answers: Vec<Option<PostBeefResult>>,
     providers: StdArc<RwLock<PostBeefServiceCollection>>,
     memory: Option<StdArc<dyn BroadcastMemory>>,
@@ -227,7 +244,12 @@ impl ParallelPost {
     /// Counts and keeps the answer at `place`, and is whose word it is for the
     /// post's subject, where it is one that took it.
     fn heard(&mut self, place: usize, answer: PostAnswer) -> Result<Option<TakenBy>> {
-        let result = count_post(&self.providers, &self.names[place], answer)?;
+        let result = count_post(
+            &self.providers,
+            &self.names[place],
+            &self.instances[place],
+            answer,
+        )?;
         let subject = self.txids.last().map(String::as_str).unwrap_or_default();
         let word = result.taken_by(subject);
         self.answers[place] = Some(result);
@@ -409,6 +431,9 @@ trait RawTxService {
 
 #[async_trait]
 trait PostBeefService {
+    /// The instance the posts go to, by the name its results carry.
+    fn instance(&self) -> PostInstance;
+
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<PostBeefResult>;
 
     /// `post_beef` with what the attached `BroadcastMemory` holds of the
@@ -581,6 +606,10 @@ impl RawTxService for Bitails {
 
 #[async_trait]
 impl PostBeefService for WhatsOnChain {
+    fn instance(&self) -> PostInstance {
+        PostInstance::new("WoC", PostInstanceKind::Explorer)
+    }
+
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<PostBeefResult> {
         self.post_beef(beef, txids).await
     }
@@ -588,6 +617,10 @@ impl PostBeefService for WhatsOnChain {
 
 #[async_trait]
 impl PostBeefService for Bitails {
+    fn instance(&self) -> PostInstance {
+        PostInstance::new("Bitails", PostInstanceKind::Explorer)
+    }
+
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<PostBeefResult> {
         self.post_beef(beef, txids).await
     }
@@ -595,6 +628,10 @@ impl PostBeefService for Bitails {
 
 #[async_trait]
 impl PostBeefService for Arc {
+    fn instance(&self) -> PostInstance {
+        PostInstance::new(self.name(), PostInstanceKind::ClassicArc)
+    }
+
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<PostBeefResult> {
         self.post_beef(beef, txids).await
     }
@@ -622,6 +659,10 @@ impl PostBeefService for Arc {
 
 #[async_trait]
 impl PostBeefService for Arcade {
+    fn instance(&self) -> PostInstance {
+        PostInstance::new(self.name(), PostInstanceKind::Arcade)
+    }
+
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Result<PostBeefResult> {
         self.post_beef(beef, txids).await
     }
@@ -1175,7 +1216,11 @@ impl Services {
 
         match self.post_beef_mode {
             PostBeefMode::UntilSuccess => {
-                for (_service_name, provider_name, service) in all_services {
+                let names: Vec<String> = all_services
+                    .iter()
+                    .map(|(_, _, service)| service.instance().name)
+                    .collect();
+                for (place, (_, provider_name, service)) in all_services.into_iter().enumerate() {
                     // One record query per provider actually tried (usually
                     // one per broadcast), plus at most one Arcade status
                     // probe when the oldest evidence is stale.
@@ -1199,6 +1244,10 @@ impl Services {
                             biased;
                             answer = service.post_beef_to_a_node(beef, txids, &ancestors) => answer,
                             found = &mut reads, if received => {
+                                // This one's post was cut short, so what
+                                // left is not known; those after it were
+                                // not called.
+                                not_called_after(&mut results, &names[place + 1..]);
                                 held = Some(found);
                                 break;
                             }
@@ -1254,6 +1303,7 @@ impl Services {
                             let done = (is_success && enough) || result.sent_nothing();
                             results.push(result);
                             if done {
+                                not_called_after(&mut results, &names[place + 1..]);
                                 return Ok(results);
                             }
                             received |= ends == PostEnds::AtANode && word.is_some();
@@ -1262,7 +1312,7 @@ impl Services {
                             call.mark_error(&e.to_string(), call_error_code(&e));
                             lock_write(&self.post_beef_services)?
                                 .add_call_error(&provider_name, call);
-                            results.push(post_beef_fault(&provider_name, &e));
+                            results.push(post_beef_fault(&names[place], &e));
                         }
                     }
                 }
@@ -1304,7 +1354,12 @@ impl Services {
                     .iter()
                     .map(|(_, name, _)| name.clone())
                     .collect();
+                let instances = all_services
+                    .iter()
+                    .map(|(_, _, service)| service.instance().name)
+                    .collect();
                 let mut pass = ParallelPost {
+                    instances,
                     answers: names.iter().map(|_| None).collect(),
                     names,
                     providers: StdArc::clone(&self.post_beef_services),
@@ -3341,6 +3396,16 @@ impl WalletServices for Services {
         })
     }
 
+    fn post_instances(&self) -> Option<Vec<PostInstance>> {
+        let services = lock_read(&self.post_beef_services).ok()?;
+        let instances: Vec<PostInstance> = services
+            .all_services_owned()
+            .iter()
+            .map(|(_, _, service)| service.instance())
+            .collect();
+        (!instances.is_empty()).then_some(instances)
+    }
+
     async fn get_broadcaster_statuses(&self, txid: &str) -> Vec<(String, BroadcastStatus)> {
         // Arcade's status document and each classic ARC's `GET /v1/tx`, all
         // at once. In Arcade mode no classic ARC exists, so Arcade alone
@@ -3411,6 +3476,10 @@ mod header_ladder_tests;
 mod ladder_fixtures_tests;
 
 #[cfg(test)]
+#[path = "post_answer_tests.rs"]
+mod post_answer_tests;
+
+#[cfg(test)]
 #[path = "arcade_ladder_tests.rs"]
 mod arcade_ladder_tests;
 
@@ -3441,12 +3510,17 @@ mod tests {
 
     #[async_trait]
     impl PostBeefService for RecordedPostService {
+        fn instance(&self) -> PostInstance {
+            PostInstance::new(&self.name, PostInstanceKind::Host)
+        }
+
         async fn post_beef(&self, _beef: &[u8], _txids: &[String]) -> Result<PostBeefResult> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.status == "transportError" {
                 return Err(Error::ServiceError("recorded transport fault".into()));
             }
             Ok(PostBeefResult {
+                answers: Default::default(),
                 name: self.name.clone(),
                 status: self.status.clone(),
                 txid_results: vec![],

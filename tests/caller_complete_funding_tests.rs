@@ -463,6 +463,7 @@ async fn definitive_rejection_is_a_hint_that_keeps_the_action_sending() {
     let seeded = seed(1).await;
     let mock = MockWalletServices::builder()
         .post_beef_response(MockResponse::Success(vec![PostBeefResult {
+            answers: Default::default(),
             name: "arc".to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {

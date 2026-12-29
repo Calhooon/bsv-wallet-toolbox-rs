@@ -120,6 +120,7 @@ impl Bundle {
             Post::AcceptedBesideDoubleSpend => ("success", vec![entry(txid, "success")]),
         };
         let answer = |name: &str, status: &str, entries| PostBeefResult {
+            answers: Default::default(),
             name: name.to_string(),
             status: status.to_string(),
             txid_results: entries,

@@ -155,6 +155,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
         ),
     };
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: status.to_string(),
         txid_results,

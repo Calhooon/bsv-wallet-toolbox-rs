@@ -3096,6 +3096,7 @@ mod tests {
 
     fn make_success_result(name: &str) -> PostBeefResult {
         PostBeefResult {
+            answers: Default::default(),
             name: name.to_string(),
             status: "success".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3124,6 +3125,7 @@ mod tests {
         status: &str,
     ) -> PostBeefResult {
         PostBeefResult {
+            answers: Default::default(),
             name: name.to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3214,6 +3216,7 @@ mod tests {
 
     fn make_orphan_result(name: &str) -> PostBeefResult {
         PostBeefResult {
+            answers: Default::default(),
             name: name.to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3924,6 +3927,7 @@ mod tests {
     #[test]
     fn test_classify_orphan_mempool_from_arc() {
         let results = vec![PostBeefResult {
+            answers: Default::default(),
             name: "arc".to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3951,6 +3955,7 @@ mod tests {
     #[test]
     fn test_classify_real_double_spend_not_orphan() {
         let results = vec![PostBeefResult {
+            answers: Default::default(),
             name: "arc".to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3979,6 +3984,7 @@ mod tests {
     fn test_classify_double_spend_overrides_orphan() {
         let results = vec![
             PostBeefResult {
+                answers: Default::default(),
                 name: "arc1".to_string(),
                 status: "error".to_string(),
                 txid_results: vec![PostTxResultForTxid {
@@ -3999,6 +4005,7 @@ mod tests {
                 notes: vec![],
             },
             PostBeefResult {
+                answers: Default::default(),
                 name: "arc2".to_string(),
                 status: "error".to_string(),
                 txid_results: vec![PostTxResultForTxid {
@@ -4031,6 +4038,7 @@ mod tests {
     fn test_classify_success_overrides_orphan() {
         let results = vec![
             PostBeefResult {
+                answers: Default::default(),
                 name: "arc1".to_string(),
                 status: "error".to_string(),
                 txid_results: vec![PostTxResultForTxid {

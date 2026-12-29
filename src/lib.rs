@@ -132,9 +132,10 @@ pub use services::{
     BhsConfig, Bitails, BitailsConfig, BlockHeader, BlockHeaderService, BsvExchangeRate, Chain,
     FallbackChainTracker, FiatCurrency, FiatExchangeRates, GetMerklePathResult, GetRawTxResult,
     GetScriptHashHistoryResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
-    GetUtxoStatusResult, Holding, NLockTimeInput, PostBeefResult, PostTxResultForTxid,
-    ScriptHistoryItem, ServiceCallHistory, ServiceCollection, Services, ServicesOptions, TakenBy,
-    TxStatusDetail, UtxoDetail, UtxoLead, UtxoLeads, WalletServices, WhatsOnChain,
+    GetUtxoStatusResult, Holding, NLockTimeInput, PostAnswer, PostAnswers, PostBeefResult,
+    PostInstance, PostInstanceKind, PostTxResultForTxid, Said, ScriptHistoryItem,
+    ServiceCallHistory, ServiceCollection, Services, ServicesOptions, StatusWord, TakenBy,
+    TxAnswer, TxStatusDetail, UtxoDetail, UtxoLead, UtxoLeads, WalletServices, WhatsOnChain,
     WhatsOnChainConfig, ARCADE_V2_MAINNET, TX_STATUS_ORPHAN,
 };
 

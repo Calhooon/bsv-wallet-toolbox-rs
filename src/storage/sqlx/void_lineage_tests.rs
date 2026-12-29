@@ -172,6 +172,7 @@ async fn seed(s: &StorageSqlx, child: Option<&str>) -> Lineage {
 
 fn courier(name: &str, txid: &str, status: &str, orphan: bool) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: "error".to_string(),
         txid_results: vec![PostTxResultForTxid {

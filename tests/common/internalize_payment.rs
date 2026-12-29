@@ -90,6 +90,7 @@ pub fn args(tx: Vec<u8>, output: InternalizeOutput) -> InternalizeActionArgs {
 /// A broadcaster's acceptance of `txid`.
 pub fn accepted(txid: &str) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: "arc".to_string(),
         status: "success".to_string(),
         txid_results: vec![PostTxResultForTxid {

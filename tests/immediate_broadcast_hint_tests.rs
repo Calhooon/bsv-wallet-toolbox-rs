@@ -168,6 +168,7 @@ fn pay_args(sign_and_process: bool) -> CreateActionArgs {
 /// One broadcaster's word on the post.
 fn word(status: &str, double_spend: bool, competitor: Option<&str>) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: "arc".to_string(),
         status: "error".to_string(),
         txid_results: vec![PostTxResultForTxid {
