@@ -40,15 +40,16 @@ async fn invalid_word_rows_on(
 /// word that ends the payment later is judged beside it. Left too, however
 /// old, is every request the unfail pass asks about
 /// (`unfail::asked_about_by_unfail`): it alone finds a failed payment that was
-/// mined after all.
+/// mined after all. That is asked first: the rows it keeps are read again by
+/// every purge.
 const PURGE_ENDED_REQUESTS: &str = concat!(
     "DELETE FROM proven_tx_reqs AS r \
     WHERE status IN ('failed', 'invalid', 'doubleSpend') \
       AND updated_at < ? \
-      AND NOT EXISTS (SELECT 1 FROM transactions t \
-        WHERE t.txid = r.txid AND t.status NOT IN ('failed', 'completed')) \
       AND NOT ",
     asked_about_by_unfail!(),
+    " AND NOT EXISTS (SELECT 1 FROM transactions t \
+        WHERE t.txid = r.txid AND t.status NOT IN ('failed', 'completed'))",
 );
 
 /// Check 1's candidates: every row a broadcaster may have taken
