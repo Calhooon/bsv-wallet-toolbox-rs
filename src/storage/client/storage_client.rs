@@ -797,6 +797,16 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         ))
     }
 
+    /// Refused as [`Self::received_standing`] is, and nothing is sent.
+    async fn received_payments(
+        &self,
+        _auth: &AuthId,
+    ) -> Result<Vec<crate::storage::ReceivedPayment>> {
+        Err(Error::InvalidOperation(
+            "a remote store does not answer where a received payment stands".to_string(),
+        ))
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,

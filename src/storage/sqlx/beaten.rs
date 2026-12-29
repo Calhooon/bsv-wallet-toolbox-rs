@@ -45,7 +45,7 @@ use crate::Result;
 
 /// `action_relations.kind`: the received payment spends a coin that the other
 /// transaction spends.
-const BEATEN_BY: &str = "beatenBy";
+pub(super) const BEATEN_BY: &str = "beatenBy";
 
 /// A live received row of a txid the wallet has no row of its own of. An
 /// expression over `transactions t`.

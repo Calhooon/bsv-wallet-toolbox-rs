@@ -707,7 +707,8 @@ pub trait WalletStorageReader: Send + Sync {
     }
 
     /// Where the received payment `txid` stands (#1010): held, taken or
-    /// ended, and the strongest word it stands on. `None` for a txid the
+    /// ended, the strongest word it stands on, and whether an action may
+    /// spend its coin, from which word, and why not (#1102). `None` for a txid the
     /// wallet holds no received payment of. It reads only and asks no
     /// service. A storage that keeps no such record answers
     /// `InvalidOperation`, and so does a remote store (`StorageClient`): the
@@ -718,6 +719,23 @@ pub trait WalletStorageReader: Send + Sync {
         txid: &str,
     ) -> Result<Option<crate::storage::ReceivedStanding>> {
         let _ = (auth, txid);
+        Err(crate::Error::InvalidOperation(
+            "this storage does not answer where a received payment stands".to_string(),
+        ))
+    }
+
+    /// Every received payment of the wallet that stands (#1102), the oldest
+    /// first: held or taken, not ended, the mined ones among them. Of each,
+    /// its txid, the amount of its coins the wallet holds, and what
+    /// [`Self::received_standing`] answers of it: which are counted, which an
+    /// action may spend, and why the others wait. It reads only and asks no
+    /// service. A storage that keeps no such record answers
+    /// `InvalidOperation`, and so does a remote store (`StorageClient`).
+    async fn received_payments(
+        &self,
+        auth: &AuthId,
+    ) -> Result<Vec<crate::storage::ReceivedPayment>> {
+        let _ = auth;
         Err(crate::Error::InvalidOperation(
             "this storage does not answer where a received payment stands".to_string(),
         ))

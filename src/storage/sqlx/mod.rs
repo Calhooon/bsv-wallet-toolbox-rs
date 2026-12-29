@@ -106,6 +106,7 @@ mod proof_root_checks;
 #[cfg(test)]
 mod proof_root_tests;
 mod received_rule;
+mod received_standing;
 mod recovery_reads;
 #[cfg(test)]
 mod recovery_reads_tests;

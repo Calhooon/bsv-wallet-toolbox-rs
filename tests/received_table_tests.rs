@@ -10,15 +10,15 @@
 mod common;
 #[path = "common/received_roads.rs"]
 mod roads;
+#[path = "common/received_scenes.rs"]
+mod scenes;
 
 use std::sync::Arc;
 
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::script::{LockingScript, ProtocolEra};
+use bsv_rs::script::LockingScript;
 use bsv_rs::transaction::{ChainTracker, ChainTrackerError, MerklePath};
 use bsv_rs::wallet::{CreateActionOutput, InternalizeActionArgs, ListOutputsArgs, WalletInterface};
-use bsv_wallet_toolbox_rs::monitor::{reprove_anchor, ReproveOutcome};
-use bsv_wallet_toolbox_rs::services::TakenBy;
 use bsv_wallet_toolbox_rs::{
     BroadcastOutcome, MonitorStorage, ReceivedTake, StorageSqlx, Wallet, WalletStorageProvider,
     WalletStorageWriter,
@@ -28,22 +28,7 @@ use common::{
     Payment, Post, World, ORIGIN, RULE, WORTH,
 };
 use roads::{insertion, over_an_unproven_parent, Did, Road, KEPT, OUT, ROADS};
-
-const NODE: Post = Post::Takes(TakenBy::Node);
-const BYTES: Post = Post::Takes(TakenBy::Broadcaster);
-/// The block of the payment's proof.
-const HEIGHT: u32 = ProtocolEra::MAINNET_GENESIS_HEIGHT + 102;
-
-/// The payment's word.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
-enum Word {
-    Nobody,
-    Broadcaster,
-    Node,
-    /// A block held it by a checked proof, and left the chain.
-    BlockGone,
-    Proof,
-}
+use scenes::{Word, BYTES, HEIGHT, NODE};
 
 /// Another payment of [`WORTH`] to `root`, of coins no other spends.
 fn another(root: &PrivateKey) -> (InternalizeActionArgs, String) {
@@ -55,36 +40,6 @@ fn another(root: &PrivateKey) -> (InternalizeActionArgs, String) {
 }
 
 impl World {
-    /// A wallet at `least` whose payment stands on `word`; `kept`, its coin
-    /// is in the basket [`KEPT`].
-    async fn standing_on(least: ReceivedTake, word: Word, kept: bool) -> Self {
-        let post = match word {
-            Word::Nobody => Post::Silent,
-            Word::Broadcaster => BYTES,
-            _ => NODE,
-        };
-        let mut w = Self::asking(&[post], &["unknown"], least).await;
-        if kept {
-            w.paid.unmined.outputs = vec![insertion()];
-            w.paid.mined.outputs = vec![insertion()];
-        }
-        match word {
-            Word::Nobody | Word::Broadcaster | Word::Node => {
-                w.presented().await;
-            }
-            Word::BlockGone | Word::Proof => {
-                assert_eq!(w.presented_mined().await, "accepted");
-            }
-        }
-        if word == Word::BlockGone {
-            let read = w.store().find_proven_txs_in_heights(HEIGHT, HEIGHT);
-            let anchors = read.await.unwrap();
-            let done = reprove_anchor(w.store(), w.wallet.services(), &anchors[0]).await;
-            assert!(matches!(done, ReproveOutcome::Demoted { .. }), "{done:?}");
-        }
-        w
-    }
-
     /// The satoshis of the payment that are counted: in the balance, or in
     /// the list of the basket its coin is kept in.
     async fn counted(&self, kept: bool) -> u64 {
