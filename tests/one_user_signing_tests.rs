@@ -15,7 +15,11 @@
 //! carried. Left out: the columns named `*_at`, all times, the times
 //! within a history (each reads `<time>`), and the record of a post in a
 //! request's history (#945, the `posts` key and the `submissionStarted`
-//! note: `abort_post_record_tests.rs` holds it).
+//! note: `abort_post_record_tests.rs` holds it), and what an end and a
+//! hand-over leave on record (#948, #1000, the columns [`ON_RECORD`] names:
+//! `ended_record_tests.rs` and `recovery_records_fed_tests.rs` hold them). An
+//! abort's mark names its outputs by their indexes; it is read here as the rows
+//! it closed, which is what that version wrote.
 //!
 //! THE KEPT ANSWERS, `tests/fixtures/data/one_user_*.json`, are that
 //! version's; those of an ancestor whose coin is lost are `a6f1547b`'s. Where
@@ -718,18 +722,39 @@ impl Scene {
                 .fetch_all(self.store.writer())
                 .await
                 .unwrap();
+            let records = table == "action_records";
             for cells in rows {
                 let cells: Vec<String> = serde_json::from_str(&cells).unwrap();
                 let (key, row): (Vec<_>, Vec<_>) =
                     kept.iter().zip(cells).partition(|((_, pk), _)| *pk > 0);
                 let key: Vec<String> = key.into_iter().map(|(_, cell)| cell).collect();
                 let row = row.into_iter().map(|((c, _), cell)| (c.clone(), cell));
-                all.insert((table.clone(), key.join(" ")), row.collect());
+                let mut row: BTreeMap<String, String> = row.collect();
+                if records {
+                    row.retain(|column, _| !ON_RECORD.contains(&column.as_str()));
+                    // Nothing else on record of it: that version had no row.
+                    if row.iter().all(|(c, cell)| c == "txid" || cell == "NULL") {
+                        continue;
+                    }
+                }
+                all.insert((table.clone(), key.join(" ")), row);
             }
         }
         all
     }
 }
+
+/// The columns of `action_records` written since the version these answers are
+/// held to: why a payment ended, and that its bytes were handed over.
+const ON_RECORD: &[&str] = &[
+    "bytes_returned",
+    "ended",
+    "ended_from",
+    "end_cause",
+    "end_detail",
+    "ended_by_txid",
+    "ended_height",
+];
 
 /// Rows by table and primary key, each its cells by column.
 type Rows = BTreeMap<(String, String), BTreeMap<String, String>>;
@@ -861,6 +886,31 @@ fn without_post_record(mut history: Value) -> Value {
     history
 }
 
+/// `history` with the abort's mark as the version these answers are held to
+/// wrote it: the rows of the outputs it closed, in place of their indexes, and
+/// neither who gave the payment up nor the action's reference.
+async fn with_the_rows_closed(s: &Scene, mut history: Value) -> Value {
+    let Some(mark) = history.get_mut("abort").and_then(Value::as_object_mut) else {
+        return history;
+    };
+    let Some(outputs) = mark.remove("outputs") else {
+        return history;
+    };
+    mark.remove("by");
+    mark.remove("reference");
+    let closed: Vec<i64> = sqlx::query_scalar(
+        "SELECT output_id FROM outputs WHERE transaction_id = ? \
+         AND vout IN (SELECT value FROM json_each(?)) ORDER BY output_id",
+    )
+    .bind(mark["transactionId"].as_i64())
+    .bind(outputs.to_string())
+    .fetch_all(s.store.writer())
+    .await
+    .unwrap();
+    mark.insert("closed".to_string(), closed.into());
+    history
+}
+
 /// Everything the call left.
 async fn left(s: &Scene, names: &Names, before: &Rows, told: Told) -> String {
     let mut out = format!("answer: {}", names.told(told));
@@ -885,6 +935,7 @@ async fn left(s: &Scene, names: &Names, before: &Rows, told: Told) -> String {
             }
         };
         let history = without_post_record(serde_json::from_str(&history).unwrap());
+        let history = with_the_rows_closed(s, history).await;
         write!(
             out,
             "\nrequest {}: {word}, raw_tx {}, input_beef {}, batch {batch}, notify {notify}, \
