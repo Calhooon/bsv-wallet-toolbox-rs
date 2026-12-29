@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 ///
 /// An action that names the rule (the label `underReceivedRule`) may spend the
 /// coin once a node holds the payment, whatever the value. One that arrived
-/// over a transaction with no proof is spent by no action before its own proof
-/// is checked. The word and the value are asked when a coin is named or picked:
-/// a prepared action is sent as it was built.
+/// over a transaction with no proof is spent by no action that names no rule
+/// before its own proof is checked. The word and the value are asked when a
+/// coin is named or picked: a prepared action is sent as it was built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReceivedTake {
