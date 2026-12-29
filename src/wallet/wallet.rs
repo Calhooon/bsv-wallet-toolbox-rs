@@ -73,6 +73,10 @@ mod long_script_spend_tests;
 #[path = "own_word_tests.rs"]
 mod own_word_tests;
 
+#[cfg(all(test, feature = "sqlite"))]
+#[path = "create_header_fault_tests.rs"]
+mod create_header_fault_tests;
+
 #[cfg(all(test, feature = "sqlite", feature = "remote"))]
 #[path = "remote_refusal_tests.rs"]
 mod remote_refusal_tests;
