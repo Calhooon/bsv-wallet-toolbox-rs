@@ -683,3 +683,78 @@ async fn the_purge_leaves_what_the_pass_asks_about_and_what_a_failed_payment_has
     }
     assert_eq!(asked.len(), 6, "{asked:?}");
 }
+
+/// Services by which a source knows each of `txids`.
+fn knows(txids: &[String]) -> Arc<MockWalletServices> {
+    let results = txids.iter().map(|t| TxStatusDetail::new(t, "known", None));
+    Arc::new(
+        MockWalletServices::builder()
+            .get_merkle_path_response(MockResponse::Error(
+                MockErrorKind::ServiceError,
+                "no proof".into(),
+            ))
+            .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
+                name: "status".into(),
+                status: "success".into(),
+                error: None,
+                results: results.collect(),
+            }))
+            .build(),
+    )
+}
+
+/// A source knows every one of 21 failed payments, and the take of twenty is
+/// not applied (their bytes are not theirs): an hour later the pass asks about
+/// the one it did not reach, not about the twenty again (#1104).
+#[tokio::test]
+async fn a_known_payment_whose_take_is_not_applied_holds_up_no_other() {
+    let m = many(21).await;
+    let every: Vec<String> = sqlx::query_scalar("SELECT txid FROM proven_tx_reqs")
+        .fetch_all(m.store.pool())
+        .await
+        .unwrap();
+    let source = knows(&every);
+    for passes in 1..=30 {
+        run(&m.store, &source, By::Store, false).await;
+        if asked_about(&source).contains(&m.last) {
+            assert_eq!(word(&m.store, &m.last).await, "unproven");
+            assert_eq!(passes, 2, "the pass that reached the last");
+            let failed: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE status = 'failed'")
+                    .fetch_one(m.store.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(failed, 20, "their takes are not applied");
+            return;
+        }
+        pass(&m.store, 61).await;
+    }
+    panic!("the last was asked about at no pass of 30");
+}
+
+/// Such a payment is asked about once an hour for its first day, then once a
+/// day, with the pass run every ten minutes.
+#[tokio::test]
+async fn a_known_payment_whose_take_is_not_applied_is_asked_about_by_the_clock() {
+    let m = many(2).await;
+    mined(&m.store, &m.last).await;
+    let every: Vec<String> = sqlx::query_scalar("SELECT txid FROM proven_tx_reqs")
+        .fetch_all(m.store.pool())
+        .await
+        .unwrap();
+    let source = knows(&every);
+    let mut days = Vec::new();
+    let mut before = 0;
+    for _ in 0..3 {
+        for _ in 0..144 {
+            run(&m.store, &source, By::Store, false).await;
+            pass(&m.store, 10).await;
+        }
+        let asks = source.call_count("get_status_for_txids");
+        days.push(asks - before);
+        before = asks;
+    }
+    println!("asks a day: {days:?}");
+    assert!(days[0] <= 24 && days[1] <= 2 && days[2] <= 1, "{days:?}");
+}

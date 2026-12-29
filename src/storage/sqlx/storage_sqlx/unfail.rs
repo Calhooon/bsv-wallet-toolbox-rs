@@ -34,6 +34,25 @@ const MEMORY_EVIDENCE_MAX_AGE_SECS: i64 = 2 * 60 * 60;
 /// The most locked inputs one pass re-checks, of those due.
 const LOCKED_INPUTS_PER_PASS: usize = 20;
 
+/// The request `req_id` was asked about at `now` and stays as it is: one more
+/// attempt, by which its next turn comes (`recover_false_failures`).
+async fn restamp_on(
+    conn: &mut sqlx::SqliteConnection,
+    req_id: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    sqlx::query(concat!(
+        "UPDATE proven_tx_reqs SET ",
+        one_more_attempt!(),
+        ", updated_at = ? WHERE proven_tx_req_id = ?"
+    ))
+    .bind(now)
+    .bind(req_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Private helpers for the `MonitorStorage::un_fail` recovery path.
 impl StorageSqlx {
     /// THE FINAL-VERSUS-TRANSIENT RULE for one broadcaster's refusal
@@ -146,7 +165,9 @@ impl StorageSqlx {
     /// tries the recorded outputs after its recoveries
     /// (`return_closed_coins`).
     /// Shared by the Phase A canary and Phase B explicit-'unfail' requests.
-    async fn recover_false_failed_req(&self, req_id: i64, txid: &str) -> Result<()> {
+    /// `false`: the take is not applied, and the request is stamped as asked
+    /// about.
+    async fn recover_false_failed_req(&self, req_id: i64, txid: &str) -> Result<bool> {
         // The chain evidence that recovered it, through the one write that
         // applies a take (`competitor_proof::apply_take_on`, the rows rule
         // that lifts `failed`; 'completed' rows never move backward), the
@@ -168,8 +189,12 @@ impl StorageSqlx {
         )
         .await?;
         if !applied.applied() {
+            // Asked about, as one no source holds: the stamp goes with the
+            // note, or the pass would ask about it first at every turn and
+            // never reach the ones behind it.
+            restamp_on(&mut tx, req_id, now).await?;
             super::commit(tx).await?;
-            return Ok(());
+            return Ok(false);
         }
         sqlx::query(
             "UPDATE proven_tx_reqs SET attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
@@ -188,7 +213,7 @@ impl StorageSqlx {
         super::commit(tx).await?;
 
         tracing::info!("un_fail: restored transaction {}", txid);
-        Ok(())
+        Ok(true)
     }
 
     /// The outputs withheld (`stored_spenders::WITHHELD_EVENT` records),
@@ -358,16 +383,9 @@ impl StorageSqlx {
         req_id: i64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        sqlx::query(concat!(
-            "UPDATE proven_tx_reqs SET ",
-            one_more_attempt!(),
-            ", updated_at = ? WHERE proven_tx_req_id = ?"
-        ))
-        .bind(now)
-        .bind(req_id)
-        .write_on(self)
-        .await?;
-        Ok(())
+        let mut tx = self.write_tx().await?;
+        restamp_on(&mut tx, req_id, now).await?;
+        super::commit(tx).await
     }
 }
 
@@ -507,12 +525,13 @@ impl StorageSqlx {
             };
             match evidence {
                 Some(evidence) => {
-                    self.recover_false_failed_req(req_id, &txid).await?;
-                    tracing::warn!(
-                        "un_fail canary: false-failed tx is on network ({}) — recovered txid={}",
-                        evidence,
-                        txid
-                    );
+                    if self.recover_false_failed_req(req_id, &txid).await? {
+                        tracing::warn!(
+                            "un_fail canary: false-failed tx is on network ({}) — recovered txid={}",
+                            evidence,
+                            txid
+                        );
+                    }
                 }
                 None => {
                     // No source holds it — factually failed (so far).
