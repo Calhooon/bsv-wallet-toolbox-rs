@@ -10,43 +10,25 @@
 mod common;
 #[path = "common/received_roads.rs"]
 mod roads;
+#[path = "common/received_scenes.rs"]
+mod scenes;
 
 use std::sync::Arc;
 
 use bsv_rs::primitives::PrivateKey;
-use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
-use bsv_rs::transaction::{
-    Beef, ChainTracker, ChainTrackerError, MerklePath, Transaction, TransactionInput,
-    TransactionOutput,
-};
+use bsv_rs::script::LockingScript;
+use bsv_rs::transaction::{ChainTracker, ChainTrackerError, MerklePath};
 use bsv_rs::wallet::{CreateActionOutput, InternalizeActionArgs, ListOutputsArgs, WalletInterface};
-use bsv_wallet_toolbox_rs::monitor::{reprove_anchor, ReproveOutcome};
-use bsv_wallet_toolbox_rs::services::TakenBy;
 use bsv_wallet_toolbox_rs::{
     BroadcastOutcome, MonitorStorage, ReceivedTake, StorageSqlx, Wallet, WalletStorageProvider,
     WalletStorageWriter,
 };
 use common::{
-    args, beef_paying_parts, derived_key, other_lock, p2pkh_bytes, paying_out, payment, services,
-    spend_beef_apart, Payment, Post, World, ORIGIN, RULE, WORTH,
+    args, derived_key, other_lock, p2pkh_bytes, paying_out, payment, services, spend_beef_apart,
+    Payment, Post, World, ORIGIN, RULE, WORTH,
 };
 use roads::{insertion, Did, Road, KEPT, OUT, ROADS};
-
-const NODE: Post = Post::Takes(TakenBy::Node);
-const BYTES: Post = Post::Takes(TakenBy::Broadcaster);
-/// The block of the payment's proof.
-const HEIGHT: u32 = ProtocolEra::MAINNET_GENESIS_HEIGHT + 102;
-
-/// The payment's word.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
-enum Word {
-    Nobody,
-    Broadcaster,
-    Node,
-    /// A block held it by a checked proof, and left the chain.
-    BlockGone,
-    Proof,
-}
+use scenes::{over_an_unproven_parent, Word, BYTES, HEIGHT, NODE};
 
 /// Another payment of [`WORTH`] to `root`, of coins no other spends.
 fn another(root: &PrivateKey) -> (InternalizeActionArgs, String) {
@@ -57,61 +39,7 @@ fn another(root: &PrivateKey) -> (InternalizeActionArgs, String) {
     (args(beef, payment(&sender, "cHJlZml4", "c3VmZml4")), txid)
 }
 
-/// A payment to `root` whose bundle carries its parent with no proof.
-fn over_an_unproven_parent(root: &PrivateKey) -> (InternalizeActionArgs, String) {
-    let anyone = LockingScript::from_hex(&format!("14{}757551", "00".repeat(20))).unwrap();
-    let parent = beef_paying_parts(anyone);
-    let sender = PrivateKey::random().public_key();
-    let key = derived_key(root, &sender, "cHJlZml4", "c3VmZml4");
-    let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent.txid).unwrap(), 0);
-    input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
-    tx.inputs_mut().push(input);
-    tx.outputs_mut().push(TransactionOutput {
-        satoshis: Some(4_000),
-        locking_script: LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap(),
-        change: false,
-    });
-    let txid = tx.id();
-    let mut beef = Beef::from_binary(&parent.beef).unwrap();
-    beef.merge_raw_tx(tx.to_binary(), None).unwrap();
-    let beef = beef
-        .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-        .unwrap();
-    (args(beef, payment(&sender, "cHJlZml4", "c3VmZml4")), txid)
-}
-
 impl World {
-    /// A wallet at `least` whose payment stands on `word`; `kept`, its coin
-    /// is in the basket [`KEPT`].
-    async fn standing_on(least: ReceivedTake, word: Word, kept: bool) -> Self {
-        let post = match word {
-            Word::Nobody => Post::Silent,
-            Word::Broadcaster => BYTES,
-            _ => NODE,
-        };
-        let mut w = Self::asking(&[post], &["unknown"], least).await;
-        if kept {
-            w.paid.unmined.outputs = vec![insertion()];
-            w.paid.mined.outputs = vec![insertion()];
-        }
-        match word {
-            Word::Nobody | Word::Broadcaster | Word::Node => {
-                w.presented().await;
-            }
-            Word::BlockGone | Word::Proof => {
-                assert_eq!(w.presented_mined().await, "accepted");
-            }
-        }
-        if word == Word::BlockGone {
-            let read = w.store().find_proven_txs_in_heights(HEIGHT, HEIGHT);
-            let anchors = read.await.unwrap();
-            let done = reprove_anchor(w.store(), w.wallet.services(), &anchors[0]).await;
-            assert!(matches!(done, ReproveOutcome::Demoted { .. }), "{done:?}");
-        }
-        w
-    }
-
     /// The satoshis of the payment that are counted: in the balance, or in
     /// the list of the basket its coin is kept in.
     async fn counted(&self, kept: bool) -> u64 {

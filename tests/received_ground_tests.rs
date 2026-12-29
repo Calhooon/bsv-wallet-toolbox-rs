@@ -11,19 +11,17 @@
 mod common;
 #[path = "common/received_roads.rs"]
 mod roads;
+#[path = "common/received_scenes.rs"]
+mod scenes;
 
-use std::sync::Arc;
-
-use bsv_rs::transaction::{Beef, MerklePath, MockChainTracker, Transaction};
 use bsv_rs::wallet::{CreateActionOutput, ListOutputsArgs, WalletInterface};
-use bsv_wallet_toolbox_rs::services::TakenBy;
 use bsv_wallet_toolbox_rs::{
     BroadcastOutcome, MonitorStorage, ProofIngestOutcome, ReceivedTake, WalletStorageWriter,
 };
-use common::{other_lock, paying_out, Post, World, ORIGIN, RULE};
+use common::{other_lock, paying_out, World, ORIGIN, RULE};
 use roads::{Did, Road, KEPT};
+use scenes::{NODE, RIVAL_HEIGHT};
 
-const NODE: Post = Post::Takes(TakenBy::Node);
 const SETTINGS: [ReceivedTake; 3] = [
     ReceivedTake::Node,
     ReceivedTake::NodeCounted,
@@ -31,16 +29,6 @@ const SETTINGS: [ReceivedTake; 3] = [
 ];
 /// The coin of `InputsDefault` is the payment's own; here each is an action's.
 const ROADS: [Road; 4] = [Road::Pick, Road::MustSpend, Road::Inputs, Road::Allocator];
-/// The block of the proof that beats the payment.
-const RIVAL_HEIGHT: u32 = bsv_rs::script::ProtocolEra::MAINNET_GENESIS_HEIGHT + 150;
-
-/// A stranger's transaction on the payment's first coin, and its proof.
-struct Rival {
-    txid: String,
-    path: Vec<u8>,
-    root: String,
-}
-
 impl World {
     async fn word_of(&self, txid: &str) -> String {
         sqlx::query_scalar("SELECT status FROM transactions WHERE txid = ?")
@@ -94,60 +82,6 @@ impl World {
         let listed = self.wallet.list_outputs(list, Some(ORIGIN)).await.unwrap();
         let balance = self.wallet.balance().await.unwrap().total;
         (balance, listed.outputs.len())
-    }
-
-    /// The store knows a rival of the payment, with no proof yet; the depth it
-    /// asks of a proof is one short of the rival's block.
-    async fn with_a_rival(&self) -> Rival {
-        let of = Beef::from_binary(&self.paid.unmined.tx).unwrap();
-        let paid = bsv_rs::Txid::from_hex(&self.paid.txid).unwrap();
-        let paid = of.find_txid(paid).unwrap().raw_tx().unwrap();
-        let paid = Transaction::from_binary(paid).unwrap();
-        let coin = &paid.inputs()[0];
-        let source = coin.get_source_txid().unwrap().to_string();
-        let tx = common::competitor_of(&source, coin.source_output_index);
-        let txid = bsv_rs::Txid::from_hex(&tx.id()).unwrap();
-        let path = MerklePath::from_coinbase_txid(txid, RIVAL_HEIGHT);
-        let root = path.compute_root(None).unwrap().to_string();
-
-        let mut headers = MockChainTracker::new(RIVAL_HEIGHT + 10);
-        headers.add_root(RIVAL_HEIGHT, root.clone());
-        for proof in of.bumps() {
-            let root = proof.compute_root(None).unwrap().to_string();
-            headers.add_root(proof.block_height, root);
-        }
-        self.store().set_chain_tracker(Arc::new(headers)).await;
-        let depth = self
-            .store()
-            .set_max_acceptable_proof_height(RIVAL_HEIGHT - 1);
-        depth.await.unwrap();
-        for sql in [
-            "INSERT INTO transactions (user_id, txid, raw_tx, status, reference, description, \
-             is_outgoing) SELECT user_id, ?, ?, 'unproven', 'rival', 'a rival', 1 FROM users",
-            "INSERT INTO proven_tx_reqs (txid, raw_tx, status, history, notify) \
-             VALUES (?, ?, 'unmined', '{}', '{}')",
-        ] {
-            sqlx::query(sql)
-                .bind(tx.id())
-                .bind(tx.to_binary())
-                .execute(self.store().writer())
-                .await
-                .unwrap();
-        }
-        self.store().index_inputs_again().await.unwrap();
-        Rival {
-            txid: tx.id(),
-            path: path.to_binary().unwrap(),
-            root,
-        }
-    }
-
-    async fn proves(&self, rival: &Rival) -> ProofIngestOutcome {
-        let (path, hash) = (&rival.path, "bb".repeat(32));
-        self.store()
-            .ingest_merkle_proof(&rival.txid, path, RIVAL_HEIGHT, &hash, Some(&rival.root))
-            .await
-            .unwrap()
     }
 
     /// No road reaches the coin of [`World::paid`], the label named or not.
