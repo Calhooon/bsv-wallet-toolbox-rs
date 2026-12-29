@@ -676,6 +676,18 @@ pub async fn cell_with(act: Act, cause: Cause, other_live: bool) -> Reading {
 /// [`cell_with`], and with `review` the monitor's status review run after
 /// the take, the second row read again after it.
 pub async fn cell_full(act: Act, cause: Cause, other_live: bool, review: bool) -> Reading {
+    cell_over(act, cause, other_live, review, false).await
+}
+
+/// [`cell_full`], and with `returned` the record that the payment's signed
+/// bytes were given to its caller, written ahead of everything.
+pub async fn cell_over(
+    act: Act,
+    cause: Cause,
+    other_live: bool,
+    review: bool,
+    returned: bool,
+) -> Reading {
     let root = PrivateKey::random();
     let sender = PrivateKey::random().public_key();
     let key = common::derived_key(&root, &sender, PREFIX, SUFFIX);
@@ -721,6 +733,12 @@ pub async fn cell_full(act: Act, cause: Cause, other_live: bool, review: bool) -
         .unwrap();
 
     let fixture = Arc::new(seed(&store, &parts, cause).await);
+    if returned {
+        let record = "INSERT INTO action_records (transaction_id, txid, bytes_returned) \
+                      SELECT transaction_id, txid, 1 FROM transactions WHERE txid = ?";
+        let record = sqlx::query(record).bind(&fixture.txid);
+        record.execute(store.writer()).await.unwrap();
+    }
     let other = if other_live {
         Some(
             insert_tx(

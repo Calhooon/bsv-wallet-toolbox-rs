@@ -298,7 +298,7 @@ impl Scene {
 
     /// What every door leaves: `posts` posts so far, the wallet's own of what
     /// they carried whole recorded as posted and nothing else, no record of a
-    /// thing that did not happen or of bytes given to a caller, and every
+    /// thing that did not happen, and every
     /// input of every transaction whose bytes the store holds in its place.
     async fn settled(&self, posts: usize) -> BTreeSet<String> {
         let kept = self.posts.lock().unwrap().clone();
@@ -306,16 +306,26 @@ impl Scene {
         let carried: BTreeSet<String> = kept.into_iter().flatten().collect();
         let recorded = recorded(&self.store).await;
         assert_eq!(recorded, owned(&self.store, carried).await);
-        let (no, returned): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(CASE WHEN posted IS NOT 1 THEN 1 END), COUNT(bytes_returned) \
-             FROM action_records",
+        let no: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM action_records \
+             WHERE posted IS NOT 1 AND bytes_returned IS NOT 1",
         )
         .fetch_one(self.store.pool())
         .await
         .unwrap();
-        assert_eq!((no, returned), (0, 0));
+        assert_eq!(no, 0);
         inputs_recorded(&self.store).await;
         recorded
+    }
+
+    /// The payments whose bytes are recorded as given to their caller.
+    async fn returned(&self) -> BTreeSet<String> {
+        let rows = "SELECT txid FROM action_records WHERE bytes_returned = 1";
+        let rows: Vec<String> = sqlx::query_scalar(rows)
+            .fetch_all(self.store.pool())
+            .await
+            .unwrap();
+        rows.into_iter().collect()
     }
 
     /// An action posted by an earlier version, which records nothing: its
@@ -448,6 +458,81 @@ async fn the_create_door() {
             assert_eq!(s.settled(posts).await.len(), own);
         }
     }
+}
+
+/// A `noSend` payment whose signed bytes a call hands to its caller is
+/// recorded, by `createAction` and by `signAction` (which answers with them
+/// whatever its options say); one posted or queued, one answered by its txid
+/// alone and one not signed are not. Sent later, the record stays.
+#[tokio::test]
+async fn bytes_given_to_the_caller() {
+    for (ask, given) in [
+        (no_send(), true),
+        (Ask::default(), false),
+        (queued(), false),
+        (
+            Ask {
+                txid_only: true,
+                ..no_send()
+            },
+            false,
+        ),
+    ] {
+        let s = scene().await;
+        let made = s
+            .wallet
+            .create_action(pay(&ask), Some(ORIGIN))
+            .await
+            .unwrap();
+        let txid = made.txid.unwrap().to_string();
+        assert_eq!(made.tx.is_some(), !ask.txid_only);
+        let expected: BTreeSet<String> = given.then_some(txid).into_iter().collect();
+        assert_eq!(s.returned().await, expected);
+    }
+    for kept in [true, false] {
+        let s = scene().await;
+        let ask = Ask {
+            deferred: true,
+            no_send: kept,
+            ..Ask::default()
+        };
+        let made = s
+            .wallet
+            .create_action(pay(&ask), Some(ORIGIN))
+            .await
+            .unwrap();
+        assert!(s.returned().await.is_empty(), "nothing is signed yet");
+        let signed = s
+            .wallet
+            .sign_action(
+                SignActionArgs {
+                    spends: std::collections::HashMap::default(),
+                    reference: bsv_rs::primitives::to_base64(
+                        &made.signable_transaction.unwrap().reference,
+                    ),
+                    options: Some(SignActionOptions {
+                        return_txid_only: Some(true),
+                        ..Default::default()
+                    }),
+                },
+                Some(ORIGIN),
+            )
+            .await
+            .unwrap();
+        assert!(signed.tx.is_some());
+        let txid = signed.txid.unwrap().to_string();
+        let expected: BTreeSet<String> = kept.then_some(txid).into_iter().collect();
+        assert_eq!(s.returned().await, expected);
+    }
+    let s = scene().await;
+    let named = s.create(&no_send()).await;
+    let with = Ask {
+        with: vec![named.clone()],
+        ..Ask::default()
+    };
+    s.create(&with).await;
+    s.settled(1).await;
+    assert_eq!(s.returned().await, BTreeSet::from([named]));
 }
 
 /// An ancestor `knownTxids` names is posted by its txid alone, and what lies

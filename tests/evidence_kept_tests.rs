@@ -539,3 +539,82 @@ async fn every_payment_keeps_its_bytes_what_it_paid_and_its_proof() {
         }
     }
 }
+
+// ---- the record of a hand-over is evidence for a person alone
+
+/// A `noSend` payment is recorded as given to its caller. With the record and
+/// with it taken away: the abort, the pick, the listing, a sync's merge, each
+/// pass of the Monitor and both purges answer the same.
+#[tokio::test]
+async fn the_record_of_a_hand_over_decides_nothing() {
+    let mut answers = Vec::new();
+    for recorded in [true, false] {
+        let root = PrivateKey::random();
+        let identity = root.public_key().to_hex();
+        let (store, w) = open(&root, "1").await;
+        let mut payments = Vec::new();
+        for suffix in &SUFFIXES[..2] {
+            fund(&root, &w, suffix).await;
+            let made = w.create_action(payment_of(1000, true, true), APP).await;
+            payments.push(made.unwrap().txid.unwrap().to_string());
+        }
+        let count = "SELECT COUNT(*) FROM action_records WHERE bytes_returned = 1";
+        let given: i64 = sqlx::query_scalar(count)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(given, 2);
+        if !recorded {
+            for txid in &payments {
+                let gone = "DELETE FROM action_records WHERE txid = ?";
+                sql(&store, gone, txid).await;
+            }
+        }
+        let [kept, given_up] = [&payments[0], &payments[1]];
+        serve(&store, knows_nothing());
+        let mut said = vec![format!("{:?}", try_abort(&w, given_up).await)];
+        let (other, _) = open(&root, "2").await;
+        sync(&store, &other, &identity).await;
+        for step in 0..4 {
+            match step {
+                0 => {}
+                1 => {
+                    pass(&store, 60 * 24).await;
+                    MonitorStorage::abort_abandoned(&store, std::time::Duration::ZERO)
+                        .await
+                        .unwrap();
+                    MonitorStorage::send_waiting_transactions(&store, std::time::Duration::ZERO)
+                        .await
+                        .unwrap();
+                    MonitorStorage::synchronize_transaction_statuses(&store)
+                        .await
+                        .unwrap();
+                    MonitorStorage::un_fail(&store).await.unwrap();
+                    MonitorStorage::review_status(&store).await.unwrap();
+                }
+                2 => {
+                    pass(&store, YEAR).await;
+                    purges(&store, First::Monitors, 0).await;
+                }
+                _ => {
+                    let made = w.create_action(payment_of(700, true, true), APP).await;
+                    said.push(format!("a payment: {}", made.is_ok()));
+                    said.push(format!("{:?}", try_abort(&w, kept).await));
+                }
+            }
+            for store in [&store, &other] {
+                for txid in [kept, given_up] {
+                    said.push(format!(
+                        "{} {:?} {}",
+                        word(store, txid).await,
+                        request(store, txid).await,
+                        coin(store, txid).await.0,
+                    ));
+                }
+            }
+            said.push(listed(&w).await.len().to_string());
+        }
+        answers.push(said);
+    }
+    assert_eq!(answers[0], answers[1]);
+}

@@ -165,3 +165,22 @@ async fn the_host_reads_its_abort_undone_and_why() {
 fn the_matrix_names_every_act_and_cause() {
     assert_eq!(ACTS.len() * CAUSES.len(), 24);
 }
+
+/// A hand-over is no take (#1000): with the record that the payment's bytes
+/// were given to its caller, every cell answers as it does without it.
+#[tokio::test]
+async fn the_record_of_a_hand_over_changes_no_answer() {
+    let mut wrong = Vec::new();
+    for act in [Act::SendWaiting, Act::Retire, Act::Unfail, Act::OwnPost] {
+        for cause in CAUSES {
+            for other_live in [false, true] {
+                let with = cell_over(act, cause, other_live, other_live, true).await;
+                let without = cell_over(act, cause, other_live, other_live, false).await;
+                if with != without {
+                    wrong.push(format!("{act:?} {cause:?}: {without:?} -> {with:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
