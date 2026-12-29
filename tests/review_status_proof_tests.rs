@@ -163,6 +163,7 @@ async fn rows(s: &StorageSqlx, txid: &str) -> String {
 
 fn status_mined(txid: &str) -> MockResponse<GetStatusForTxidsResult> {
     MockResponse::Success(GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "MockProvider".to_string(),
         status: "success".to_string(),
         error: None,

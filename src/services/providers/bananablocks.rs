@@ -38,6 +38,7 @@ use crate::services::providers::http_client::{self, AnswerRead, Client};
 use reqwest::StatusCode;
 use std::time::Duration;
 
+use crate::services::post_answer::{ByIdAnswer, Heard, StatusWord};
 #[cfg(test)]
 use crate::services::providers::pace::Clock;
 use crate::services::providers::pace::RateGate;
@@ -453,14 +454,23 @@ impl BananaBlocks {
     /// out (no word), and a batch where nothing was looked at is the fault.
     pub async fn get_status_for_txids(&self, txids: &[String]) -> Result<GetStatusForTxidsResult> {
         let mut results = Vec::new();
+        let mut heard = Vec::new();
         let mut fault: Option<Error> = None;
         for txid in txids {
             let answer = match self.get(&format!("{}/tx/{}", self.base_url, txid)).await {
                 Ok((StatusCode::OK, body)) => parse_tx_block(&body, txid).map(|b| match b {
-                    Some(_) => ("mined", Some(1)),
-                    None => ("known", Some(0)),
+                    Some(_) => (
+                        "mined",
+                        Some(1),
+                        ByIdAnswer::of_explorer(StatusWord::ExplorerMined),
+                    ),
+                    None => (
+                        "known",
+                        Some(0),
+                        ByIdAnswer::of_explorer(StatusWord::ExplorerHasIt),
+                    ),
                 }),
-                Ok((StatusCode::NOT_FOUND, _)) => Ok(("unknown", None)),
+                Ok((StatusCode::NOT_FOUND, _)) => Ok(("unknown", None, ByIdAnswer::DoesNotHaveIt)),
                 Ok((status, _)) => Err(Error::ServiceError(format!(
                     "BananaBlocks tx failed with status {}",
                     status
@@ -468,12 +478,14 @@ impl BananaBlocks {
                 Err(e) => Err(e),
             };
             match answer {
-                Ok((status, depth)) => results.push(TxStatusDetail {
-                    txid: txid.clone(),
-                    status: status.to_string(),
-                    depth,
-                    ..Default::default()
-                }),
+                Ok((status, depth, answer)) => {
+                    heard.push(Heard {
+                        txid: txid.clone(),
+                        instance: BANANABLOCKS_NAME.to_string(),
+                        answer,
+                    });
+                    results.push(TxStatusDetail::new(txid.clone(), status, depth));
+                }
                 Err(e) => {
                     fault = Some(e);
                     break;
@@ -486,6 +498,7 @@ impl BananaBlocks {
             }
         }
         Ok(GetStatusForTxidsResult {
+            heard,
             name: BANANABLOCKS_NAME.to_string(),
             status: "success".to_string(),
             error: fault.map(|e| format!("stopped early: {}", e)),

@@ -366,7 +366,7 @@ pub fn courier_word(statuses: &[(String, BroadcastStatus)]) -> CourierWord {
     }
     let refusing: Vec<String> = statuses
         .iter()
-        .filter(|(_, s)| *s == BroadcastStatus::Rejected)
+        .filter(|(_, s)| matches!(s, BroadcastStatus::Rejected | BroadcastStatus::DoubleSpend))
         .map(|(p, _)| p.clone())
         .collect();
     if !refusing.is_empty() {

@@ -19,6 +19,7 @@ impl Records {
     /// Every post is taken; no source knows a transaction or its proof.
     pub fn new() -> Arc<Self> {
         let nothing_known = MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "chain".into(),
             status: "success".into(),
             error: None,

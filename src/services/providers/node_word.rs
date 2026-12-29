@@ -50,7 +50,7 @@ const CONFLICTS: [&str; 2] = ["txn-mempool-conflict", "txn-mempool-conflict: dou
 
 /// The reject code at the head of `text`, where a reason follows it
 /// (`16: mandatory-script-verify-flag-failed`).
-fn reject_code(text: &str) -> Option<&str> {
+pub(super) fn reject_code(text: &str) -> Option<&str> {
     let (code, reason) = text.split_once(": ")?;
     let is_code = !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit());
     (is_code && !reason.trim().is_empty()).then_some(code)

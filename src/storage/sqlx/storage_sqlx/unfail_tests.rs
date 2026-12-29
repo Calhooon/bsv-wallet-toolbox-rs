@@ -128,6 +128,7 @@ mod tests {
 
         fn status_response(txid: &str, status: &str) -> MockResponse<GetStatusForTxidsResult> {
             MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "mock".to_string(),
                 status: "success".to_string(),
                 error: None,

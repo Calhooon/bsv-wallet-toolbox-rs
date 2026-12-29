@@ -3096,6 +3096,7 @@ mod tests {
 
     fn make_success_result(name: &str) -> PostBeefResult {
         PostBeefResult {
+            answers: Default::default(),
             name: name.to_string(),
             status: "success".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3124,6 +3125,7 @@ mod tests {
         status: &str,
     ) -> PostBeefResult {
         PostBeefResult {
+            answers: Default::default(),
             name: name.to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3214,6 +3216,7 @@ mod tests {
 
     fn make_orphan_result(name: &str) -> PostBeefResult {
         PostBeefResult {
+            answers: Default::default(),
             name: name.to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3372,6 +3375,7 @@ mod tests {
         // get_status_for_txids returns no results (reconcile won't override)
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3474,6 +3478,7 @@ mod tests {
     async fn test_reconciliation_double_spend_found_in_mempool() {
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3492,6 +3497,7 @@ mod tests {
         // (We need to re-set services because we now know the txid)
         let mock2 = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3556,6 +3562,7 @@ mod tests {
 
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3610,6 +3617,7 @@ mod tests {
 
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3685,6 +3693,7 @@ mod tests {
         // Set up mock that would return "known" if called — but it should NOT be called
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3830,6 +3839,7 @@ mod tests {
         // This simulates: input 1 is still a UTXO, input 2 was consumed by competitor.
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3924,6 +3934,7 @@ mod tests {
     #[test]
     fn test_classify_orphan_mempool_from_arc() {
         let results = vec![PostBeefResult {
+            answers: Default::default(),
             name: "arc".to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3951,6 +3962,7 @@ mod tests {
     #[test]
     fn test_classify_real_double_spend_not_orphan() {
         let results = vec![PostBeefResult {
+            answers: Default::default(),
             name: "arc".to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -3979,6 +3991,7 @@ mod tests {
     fn test_classify_double_spend_overrides_orphan() {
         let results = vec![
             PostBeefResult {
+                answers: Default::default(),
                 name: "arc1".to_string(),
                 status: "error".to_string(),
                 txid_results: vec![PostTxResultForTxid {
@@ -3999,6 +4012,7 @@ mod tests {
                 notes: vec![],
             },
             PostBeefResult {
+                answers: Default::default(),
                 name: "arc2".to_string(),
                 status: "error".to_string(),
                 txid_results: vec![PostTxResultForTxid {
@@ -4031,6 +4045,7 @@ mod tests {
     fn test_classify_success_overrides_orphan() {
         let results = vec![
             PostBeefResult {
+                answers: Default::default(),
                 name: "arc1".to_string(),
                 status: "error".to_string(),
                 txid_results: vec![PostTxResultForTxid {

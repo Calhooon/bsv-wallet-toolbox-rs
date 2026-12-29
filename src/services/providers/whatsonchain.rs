@@ -25,6 +25,9 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 use crate::lock_utils::{lock_read, lock_write};
+use crate::services::post_answer::{
+    ByIdAnswer, Heard, PostAnswer, PostAnswers, Posted, StatusWord, Tally,
+};
 use crate::services::providers::node_word;
 #[cfg(test)]
 use crate::services::providers::pace::Clock;
@@ -80,25 +83,38 @@ impl WhatsOnChainConfig {
 /// The word a refused broadcast's body gives for a transaction the node
 /// already holds: `already-in-mempool` for "already in the mempool" (the
 /// reference's `postRawTxSuccessAlreadyInMempool` body), `already-known`
-/// for "already in block chain". `None` for every other body, the node's
+/// for "already in block chain", and beside it what the node says of the
+/// transaction as a typed word. `None` for every other body, the node's
 /// `txn-already-known` reject reason included, and for a longer text that
 /// only contains the node's ([`node_word::takes`]).
-fn already_known_word(body: &str) -> Option<&'static str> {
+fn already_known_word(body: &str) -> Option<(&'static str, StatusWord)> {
     let text = refused_text(body);
     if !node_word::takes(text.strip_prefix(NODE_ANSWERED).unwrap_or(&text)) {
         return None;
     }
     ALREADY_KNOWN_BODIES
         .iter()
-        .find(|(text, _)| body.contains(text))
-        .map(|(_, word)| *word)
+        .find(|(text, ..)| body.contains(text))
+        .map(|(_, word, held)| (*word, held.clone()))
 }
 
-/// The texts of [`already_known_word`], each with the word it gives.
-const ALREADY_KNOWN_BODIES: [(&str, &str); 3] = [
-    ("already-in-mempool", "already-in-mempool"),
-    ("already in the mempool", "already-in-mempool"),
-    ("already in block chain", "already-known"),
+/// The texts of [`already_known_word`], each with the words it gives.
+const ALREADY_KNOWN_BODIES: [(&str, &str, StatusWord); 3] = [
+    (
+        "already-in-mempool",
+        "already-in-mempool",
+        StatusWord::ExplorerHasIt,
+    ),
+    (
+        "already in the mempool",
+        "already-in-mempool",
+        StatusWord::ExplorerHasIt,
+    ),
+    (
+        "already in block chain",
+        "already-known",
+        StatusWord::ExplorerMined,
+    ),
 ];
 
 /// What `WhatsOnChain` writes ahead of the word its node answered: the node
@@ -137,6 +153,9 @@ fn relayed_holding(status: StatusCode, body: &str) -> Holding {
 /// WhatsOnChain service provider.
 pub struct WhatsOnChain {
     client: Client,
+    /// The client of every broadcast: one request a call
+    /// ([`http_client::posting_client`]).
+    post_client: Client,
     base_url: String,
     #[allow(dead_code)]
     chain: Chain,
@@ -157,15 +176,15 @@ impl WhatsOnChain {
         };
 
         let timeout = config.timeout_secs.unwrap_or(30);
-        let client = http_client::door_client(
-            Duration::from_secs(timeout),
-            http_client::TX_ANSWER_MAX_BYTES,
-        )?;
+        let timeout = Duration::from_secs(timeout);
+        let client = http_client::door_client(timeout, http_client::TX_ANSWER_MAX_BYTES)?;
+        let post_client = http_client::posting_client(timeout, http_client::TX_ANSWER_MAX_BYTES)?;
 
         let headers = Self::headers_of(config.api_key.as_deref())?;
         let gate = Self::shared_gate(&base_url, config.api_key.as_deref());
         Ok(Self {
             client,
+            post_client,
             base_url,
             chain,
             headers,
@@ -437,6 +456,13 @@ impl WhatsOnChain {
     /// proof or index answers the question) does not apply. This explorer
     /// is a last rung of `postBeef`, behind Arcade and the ARC broadcasters.
     pub async fn post_raw_tx(&self, raw_tx_hex: &str) -> Result<PostTxResultForTxid> {
+        self.post_raw_tx_heard(raw_tx_hex)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// [`Self::post_raw_tx`], and what the answer says of the transaction.
+    async fn post_raw_tx_heard(&self, raw_tx_hex: &str) -> Result<(PostTxResultForTxid, Posted)> {
         let url = format!("{}/tx/raw", self.base_url);
 
         // Compute txid
@@ -464,11 +490,12 @@ impl WhatsOnChain {
             notes: vec![make_note("postRawTxRateLimited")],
         };
         if let Err(e) = self.gate.turn().await {
-            return Ok(rate_limited(e));
+            // Closed ahead of the request: nothing was sent.
+            return Ok((rate_limited(e), PostAnswer::NeverLeft.into()));
         }
 
         let response = self
-            .client
+            .post_client
             .post(&url)
             .headers(self.headers.clone())
             .header("Content-Type", "application/json")
@@ -478,109 +505,133 @@ impl WhatsOnChain {
             .await;
 
         match response {
-            Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
-                Ok(rate_limited(self.gate.close(resp.headers())))
-            }
-            Ok(resp) if resp.status().is_success() => Ok(PostTxResultForTxid {
-                txid: txid.clone(),
-                status: "success".to_string(),
-                double_spend: false,
-                orphan_mempool: false,
-                competing_txs: None,
-                data: None,
-                service_error: false,
-                taken_by: TakenBy::Node,
-                holding: Holding::Holds,
-                block_hash: None,
-                block_height: None,
-                notes: vec![make_note("postRawTxSuccess")],
-            }),
+            Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => Ok((
+                rate_limited(self.gate.close(resp.headers())),
+                Posted::default(),
+            )),
+            Ok(resp) if resp.status().is_success() => Ok((
+                PostTxResultForTxid {
+                    txid: txid.clone(),
+                    status: "success".to_string(),
+                    double_spend: false,
+                    orphan_mempool: false,
+                    competing_txs: None,
+                    data: None,
+                    service_error: false,
+                    taken_by: TakenBy::Node,
+                    holding: Holding::Holds,
+                    block_hash: None,
+                    block_height: None,
+                    notes: vec![make_note("postRawTxSuccess")],
+                },
+                Posted::of_explorer(Holding::Holds, Some(StatusWord::ExplorerTook), None, None),
+            )),
             Ok(resp) => {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 let holding = relayed_holding(status, &body);
+                let text = refused_text(&body);
+                let word = text.strip_prefix(NODE_ANSWERED).unwrap_or(&text);
+                let posted = |took: Option<StatusWord>| {
+                    Posted::of_explorer(holding, took, Some(word), node_word::reject_code(word))
+                };
                 if body.contains("mempool-conflict") {
-                    return Ok(PostTxResultForTxid {
-                        txid: txid.clone(),
-                        status: "error".to_string(),
-                        double_spend: true,
-                        orphan_mempool: false,
-                        competing_txs: None,
-                        data: Some("txn-mempool-conflict".to_string()),
-                        service_error: false,
-                        taken_by: TakenBy::Broadcaster,
-                        holding,
-                        block_hash: None,
-                        block_height: None,
-                        notes: vec![make_note("postRawTxDoubleSpend")],
-                    });
+                    return Ok((
+                        PostTxResultForTxid {
+                            txid: txid.clone(),
+                            status: "error".to_string(),
+                            double_spend: true,
+                            orphan_mempool: false,
+                            competing_txs: None,
+                            data: Some("txn-mempool-conflict".to_string()),
+                            service_error: false,
+                            taken_by: TakenBy::Broadcaster,
+                            holding,
+                            block_hash: None,
+                            block_height: None,
+                            notes: vec![make_note("postRawTxDoubleSpend")],
+                        },
+                        posted(None),
+                    ));
                 } else if body.contains("Missing inputs") {
                     // Missing inputs = orphan mempool (parent not propagated),
                     // NOT a double-spend.
-                    return Ok(PostTxResultForTxid {
-                        txid: txid.clone(),
-                        status: "error".to_string(),
-                        double_spend: false,
-                        orphan_mempool: true,
-                        competing_txs: None,
-                        data: Some("Missing inputs".to_string()),
-                        service_error: false,
-                        taken_by: TakenBy::Broadcaster,
-                        holding,
-                        block_hash: None,
-                        block_height: None,
-                        notes: vec![make_note("postRawTxOrphanMempool")],
-                    });
-                } else if let Some(known) = already_known_word(&body) {
+                    return Ok((
+                        PostTxResultForTxid {
+                            txid: txid.clone(),
+                            status: "error".to_string(),
+                            double_spend: false,
+                            orphan_mempool: true,
+                            competing_txs: None,
+                            data: Some("Missing inputs".to_string()),
+                            service_error: false,
+                            taken_by: TakenBy::Broadcaster,
+                            holding,
+                            block_hash: None,
+                            block_height: None,
+                            notes: vec![make_note("postRawTxOrphanMempool")],
+                        },
+                        posted(None),
+                    ));
+                } else if let Some((known, held)) = already_known_word(&body) {
                     // The node already holds the transaction (in its
                     // mempool, known to it, or in a block): its own answer
                     // that it has it, a take. Read after the conflict and
                     // missing-inputs words, which stay what they are.
-                    return Ok(PostTxResultForTxid {
+                    return Ok((
+                        PostTxResultForTxid {
+                            txid: txid.clone(),
+                            status: "success".to_string(),
+                            double_spend: false,
+                            orphan_mempool: false,
+                            competing_txs: None,
+                            data: Some(known.to_string()),
+                            service_error: false,
+                            taken_by: TakenBy::Node,
+                            holding: Holding::Holds,
+                            block_hash: None,
+                            block_height: None,
+                            notes: vec![make_note("postRawTxSuccessAlreadyInMempool")],
+                        },
+                        posted(Some(held)),
+                    ));
+                }
+
+                Ok((
+                    PostTxResultForTxid {
                         txid: txid.clone(),
-                        status: "success".to_string(),
+                        status: "error".to_string(),
                         double_spend: false,
                         orphan_mempool: false,
                         competing_txs: None,
-                        data: Some(known.to_string()),
-                        service_error: false,
-                        taken_by: TakenBy::Node,
-                        holding: Holding::Holds,
+                        data: Some(body.clone()),
+                        service_error: true,
+                        taken_by: TakenBy::Broadcaster,
+                        holding,
                         block_hash: None,
                         block_height: None,
-                        notes: vec![make_note("postRawTxSuccessAlreadyInMempool")],
-                    });
-                }
-
-                Ok(PostTxResultForTxid {
+                        notes: vec![make_note("postRawTxError")],
+                    },
+                    posted(None),
+                ))
+            }
+            Err(e) => Ok((
+                PostTxResultForTxid {
                     txid: txid.clone(),
                     status: "error".to_string(),
                     double_spend: false,
                     orphan_mempool: false,
                     competing_txs: None,
-                    data: Some(body),
+                    data: Some(e.to_string()),
                     service_error: true,
                     taken_by: TakenBy::Broadcaster,
-                    holding,
+                    holding: Holding::NotKnown,
                     block_hash: None,
                     block_height: None,
-                    notes: vec![make_note("postRawTxError")],
-                })
-            }
-            Err(e) => Ok(PostTxResultForTxid {
-                txid: txid.clone(),
-                status: "error".to_string(),
-                double_spend: false,
-                orphan_mempool: false,
-                competing_txs: None,
-                data: Some(e.to_string()),
-                service_error: true,
-                taken_by: TakenBy::Broadcaster,
-                holding: Holding::NotKnown,
-                block_hash: None,
-                block_height: None,
-                notes: vec![make_note("postRawTxCatch")],
-            }),
+                    notes: vec![make_note("postRawTxCatch")],
+                },
+                Posted::unanswered(e.never_left()),
+            )),
         }
     }
 
@@ -593,6 +644,7 @@ impl WhatsOnChain {
         use bsv_rs::transaction::Beef;
 
         let mut result = PostBeefResult {
+            answers: Default::default(),
             name: "WoC".to_string(),
             status: "success".to_string(),
             txid_results: Vec::new(),
@@ -606,9 +658,14 @@ impl WhatsOnChain {
             Err(e) => {
                 result.status = "error".to_string();
                 result.error = Some(format!("Failed to parse BEEF: {}", e));
+                result.answers = PostAnswers::never_left(txids);
                 return Ok(result);
             }
         };
+
+        // Only the named transactions are sent, each alone: every other one
+        // of the bundle never left for this instance.
+        let mut tally = Tally::default();
 
         // Broadcast each requested txid
         for (i, txid) in txids.iter().enumerate() {
@@ -621,53 +678,63 @@ impl WhatsOnChain {
             let beef_tx = parsed_beef.find_txid_text(txid);
             let raw_tx = beef_tx.and_then(|btx| btx.tx()).map(|tx| tx.to_binary());
 
-            let tx_result = match raw_tx {
+            let (tx_result, posted) = match raw_tx {
                 Some(tx_bytes) => {
                     // Broadcast the raw transaction
                     let tx_hex = hex::encode(&tx_bytes);
-                    match self.post_raw_tx(&tx_hex).await {
-                        Ok(broadcast_result) => broadcast_result,
+                    match self.post_raw_tx_heard(&tx_hex).await {
+                        Ok(answered) => answered,
                         // `post_raw_tx` answers every HTTP outcome as `Ok`
                         // (its words are read there); an `Err` is no
-                        // broadcaster's word, only a fault.
-                        Err(e) => PostTxResultForTxid {
-                            txid: txid.clone(),
-                            status: "error".to_string(),
-                            double_spend: false,
-                            orphan_mempool: false,
-                            competing_txs: None,
-                            data: Some(e.to_string()),
-                            service_error: true,
-                            taken_by: TakenBy::Broadcaster,
-                            holding: Holding::NotKnown,
-                            block_hash: None,
-                            block_height: None,
-                            notes: vec![make_note("broadcastError")],
-                        },
+                        // broadcaster's word, only a fault, met ahead of the
+                        // request.
+                        Err(e) => (
+                            PostTxResultForTxid {
+                                txid: txid.clone(),
+                                status: "error".to_string(),
+                                double_spend: false,
+                                orphan_mempool: false,
+                                competing_txs: None,
+                                data: Some(e.to_string()),
+                                service_error: true,
+                                taken_by: TakenBy::Broadcaster,
+                                holding: Holding::NotKnown,
+                                block_hash: None,
+                                block_height: None,
+                                notes: vec![make_note("broadcastError")],
+                            },
+                            PostAnswer::NeverLeft.into(),
+                        ),
                     }
                 }
-                None => PostTxResultForTxid {
-                    txid: txid.clone(),
-                    status: "error".to_string(),
-                    double_spend: false,
-                    orphan_mempool: false,
-                    competing_txs: None,
-                    data: Some(format!("Transaction {} not found in BEEF", txid)),
-                    service_error: true,
-                    taken_by: TakenBy::Broadcaster,
-                    holding: Holding::NotKnown,
-                    block_hash: None,
-                    block_height: None,
-                    notes: vec![make_note("txNotInBeef")],
-                },
+                None => (
+                    PostTxResultForTxid {
+                        txid: txid.clone(),
+                        status: "error".to_string(),
+                        double_spend: false,
+                        orphan_mempool: false,
+                        competing_txs: None,
+                        data: Some(format!("Transaction {} not found in BEEF", txid)),
+                        service_error: true,
+                        taken_by: TakenBy::Broadcaster,
+                        holding: Holding::NotKnown,
+                        block_hash: None,
+                        block_height: None,
+                        notes: vec![make_note("txNotInBeef")],
+                    },
+                    PostAnswer::NeverLeft.into(),
+                ),
             };
 
             if tx_result.status != "success" {
                 result.status = "error".to_string();
             }
             result.txid_results.push(tx_result);
+            tally.hear(txid, posted, false);
         }
 
+        let unproven = parsed_beef.unproven_txids();
+        result.answers = tally.finish(unproven.iter().chain(txids));
         Ok(result)
     }
 
@@ -898,24 +965,41 @@ impl WhatsOnChain {
             }
         }
 
+        let mut heard = Vec::new();
         let results: Vec<TxStatusDetail> = txids[..answered]
             .iter()
             .filter_map(|txid| {
                 let entry = all_data.iter().find(|d| d.txid == *txid)?;
-                let (status, depth) = match (entry.error_word(), entry.confirmations) {
-                    (Some(word), None) if says_not_held(word) => ("unknown", None),
+                let (status, depth, answer) = match (entry.error_word(), entry.confirmations) {
+                    (Some(word), None) if says_not_held(word) => {
+                        ("unknown", None, ByIdAnswer::DoesNotHaveIt)
+                    }
                     // An entry with an error word is no word that the
                     // transaction is held or mined, whatever else it
                     // carries, as at the reference.
                     (Some(_), _) => return None,
-                    (None, None) => ("known", Some(0)),
-                    (None, confirmations) => ("mined", confirmations),
+                    (None, None) => (
+                        "known",
+                        Some(0),
+                        ByIdAnswer::of_explorer(StatusWord::ExplorerHasIt),
+                    ),
+                    (None, confirmations) => (
+                        "mined",
+                        confirmations,
+                        ByIdAnswer::of_explorer(StatusWord::ExplorerMined),
+                    ),
                 };
+                heard.push(Heard {
+                    txid: txid.clone(),
+                    instance: "WoC".to_string(),
+                    answer,
+                });
                 Some(TxStatusDetail::new(txid.clone(), status, depth))
             })
             .collect();
 
         Ok(GetStatusForTxidsResult {
+            heard,
             name: "WoC".to_string(),
             status: "success".to_string(),
             error: fault,

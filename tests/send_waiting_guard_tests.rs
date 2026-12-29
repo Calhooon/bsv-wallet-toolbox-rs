@@ -90,6 +90,7 @@ async fn scene(road: Road, count: usize) -> (Vec<Arc<Fixture>>, Arc<AbortsInFlig
     let inner = MockWalletServices::builder()
         .post_beef_response(MockResponse::Success(vec![answer(road, &txids)]))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".to_string(),
             status: "success".to_string(),
             error: None,

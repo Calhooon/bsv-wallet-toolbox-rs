@@ -77,6 +77,7 @@ fn post_answer(post: Post, txid: &str) -> MockResponse<Vec<PostBeefResult>> {
         _ => "error",
     };
     MockResponse::Success(vec![PostBeefResult {
+        answers: Default::default(),
         name: "arcade".to_string(),
         status: if post == Post::Takes {
             "success"
@@ -121,6 +122,7 @@ fn status_answer(status: Status, txids: &[String]) -> MockResponse<GetStatusForT
         _ => "unknown",
     };
     MockResponse::Success(GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "mock".to_string(),
         status: if status == Status::Gap {
             "error"

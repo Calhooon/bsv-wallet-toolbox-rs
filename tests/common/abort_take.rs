@@ -687,6 +687,7 @@ pub async fn cell_full(act: Act, cause: Cause, other_live: bool, review: bool) -
     let inner = MockWalletServices::builder()
         .post_beef_response(MockResponse::Success(vec![taken.clone()]))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".to_string(),
             status: "success".to_string(),
             error: None,

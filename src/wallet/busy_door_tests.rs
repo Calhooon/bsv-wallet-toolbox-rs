@@ -1310,6 +1310,7 @@ async fn a_word_heard_beside_a_busy_store_takes_the_payment_at_the_next_repeat()
     let services = MockWalletServices::builder()
         .post_beef_response(MockResponse::Success(vec![]))
         .get_status_for_txids_response(MockResponse::Success(crate::GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "a source".to_string(),
             status: "success".to_string(),
             error: None,

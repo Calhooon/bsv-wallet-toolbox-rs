@@ -224,6 +224,7 @@ pub fn chain_holds(n: u8) -> MockWalletServices {
     let (txid, _, path, root) = mined(n);
     MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             error: None,

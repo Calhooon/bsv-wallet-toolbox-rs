@@ -45,6 +45,7 @@ async fn test_post_beef_result_double_spend_fields() {
 
     // Wrap in a PostBeefResult
     let result = PostBeefResult {
+        answers: Default::default(),
         name: "arcTaal".to_string(),
         status: "error".to_string(),
         txid_results: vec![txid_result],
@@ -80,6 +81,7 @@ async fn test_post_beef_result_success() {
     assert!(txid_result.competing_txs.is_none());
 
     let result = PostBeefResult {
+        answers: Default::default(),
         name: "arcGorillaPool".to_string(),
         status: "success".to_string(),
         txid_results: vec![txid_result],
@@ -119,6 +121,7 @@ async fn test_post_beef_result_serialization() {
     };
 
     let result = PostBeefResult {
+        answers: Default::default(),
         name: "arcTaal".to_string(),
         status: "error".to_string(),
         txid_results: vec![txid_result],
@@ -223,6 +226,7 @@ async fn test_double_spend_result_handling() {
     // Create a PostBeefResult indicating double-spend and verify it can be
     // pattern-matched and checked programmatically.
     let result = PostBeefResult {
+        answers: Default::default(),
         name: "arcTaal".to_string(),
         status: "error".to_string(),
         txid_results: vec![

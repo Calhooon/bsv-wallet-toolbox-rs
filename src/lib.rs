@@ -129,12 +129,13 @@ pub use bsv_rs::wallet::{
 pub use services::{
     arcade_status_rank, beef_to_ef_batch, is_fatal_status, AdaptiveTimeoutConfig, Arc, ArcConfig,
     Arcade, ArcadeConfig, ArcadeSseClient, ArcadeStatusEvent, ArcadeTxInfo, BananaBlocks,
-    BhsConfig, Bitails, BitailsConfig, BlockHeader, BlockHeaderService, BsvExchangeRate, Chain,
-    FallbackChainTracker, FiatCurrency, FiatExchangeRates, GetMerklePathResult, GetRawTxResult,
-    GetScriptHashHistoryResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
-    GetUtxoStatusResult, Holding, NLockTimeInput, PostBeefResult, PostTxResultForTxid,
-    ScriptHistoryItem, ServiceCallHistory, ServiceCollection, Services, ServicesOptions, TakenBy,
-    TxStatusDetail, UtxoDetail, UtxoLead, UtxoLeads, WalletServices, WhatsOnChain,
+    BhsConfig, Bitails, BitailsConfig, BlockHeader, BlockHeaderService, BsvExchangeRate,
+    ByIdAnswer, Chain, FallbackChainTracker, FiatCurrency, FiatExchangeRates, GetMerklePathResult,
+    GetRawTxResult, GetScriptHashHistoryResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
+    GetUtxoStatusResult, Heard, Holding, NLockTimeInput, PostAnswer, PostAnswers, PostBeefResult,
+    PostInstance, PostInstanceKind, PostTxResultForTxid, Said, ScriptHistoryItem,
+    ServiceCallHistory, ServiceCollection, Services, ServicesOptions, StatusWord, TakenBy,
+    TxAnswer, TxStatusDetail, UtxoDetail, UtxoLead, UtxoLeads, WalletServices, WhatsOnChain,
     WhatsOnChainConfig, ARCADE_V2_MAINNET, TX_STATUS_ORPHAN,
 };
 
@@ -145,10 +146,10 @@ pub use services::{
     BroadcastMemory, BroadcastSeenRecord, BroadcastStatus, EfBatch, EfBatchEntry,
     InMemoryBroadcastMemory, LadderStep, PostBeefDelivery, BROADCAST_PROVIDER_CHAIN,
     BROADCAST_PROVIDER_NETWORK, BROADCAST_SEEN_STALE_SECS, BROADCAST_STATUS_ACCEPTED,
-    BROADCAST_STATUS_HANDED, BROADCAST_STATUS_MINED, BROADCAST_STATUS_REJECTED,
-    BROADCAST_STATUS_SEEN, BROADCAST_STATUS_UNKNOWN, PREF_LAST_ACCEPTED_PROVIDER,
-    PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
-    PROVIDER_WHATSONCHAIN,
+    BROADCAST_STATUS_DOUBLE_SPEND, BROADCAST_STATUS_HANDED, BROADCAST_STATUS_MINED,
+    BROADCAST_STATUS_REJECTED, BROADCAST_STATUS_SEEN, BROADCAST_STATUS_UNKNOWN,
+    PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC,
+    PROVIDER_TAAL_ARC, PROVIDER_WHATSONCHAIN,
 };
 
 // Re-export Wallet types

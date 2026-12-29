@@ -178,6 +178,7 @@ fn mined(txid: &str, unspent: MockResponse<bool>, proven: bool) -> MockWalletSer
     MockWalletServices::builder()
         .spends_are_proven(proven)
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "mock".to_string(),
             status: "success".to_string(),
             error: None,
@@ -714,6 +715,7 @@ async fn late_row(recorded: bool) {
     }
     let services = MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "mock".to_string(),
             status: "success".to_string(),
             error: None,
@@ -1007,6 +1009,7 @@ async fn run(s: &StorageSqlx, sql: &str) {
 fn nothing_known() -> MockWalletServices {
     MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "mock".to_string(),
             status: "success".to_string(),
             error: None,
