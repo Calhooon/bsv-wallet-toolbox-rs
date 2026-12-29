@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use bsv_rs::transaction::{Beef, ChainTracker};
+use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError};
 use std::collections::{HashMap, HashSet};
 
 // =============================================================================
@@ -28,8 +28,8 @@ pub(super) fn caller_beef_roots(input_beef: Option<&[u8]>) -> Vec<(u32, String)>
 
 /// Read every root of the caller's `inputBEEF` against `tracker`, before
 /// the write lock. Returns the confirmed `(height, root)` pairs; a refused
-/// root, or a tracker fault, fails the call with the error the assembly's
-/// own verification gives. Bytes that do not parse, or a bump whose root
+/// root is a refusal and a tracker that does not answer is a fault, each the
+/// error the assembly's own verification gives. Bytes that do not parse, or a bump whose root
 /// does not compute, are left to the assembly to refuse.
 pub(super) async fn confirm_caller_beef_roots(
     tracker: Option<&dyn ChainTracker>,
@@ -53,21 +53,17 @@ pub(super) async fn confirm_caller_beef_roots(
                     root, height
                 )));
             }
-            Err(e) => {
-                return Err(Error::ValidationError(format!(
-                    "inputBEEF: failed to verify merkle root at height {}: {}",
-                    height, e
-                )));
-            }
+            Err(e) => return Err(super::beef_verification::tracker_fault(e)),
         }
     }
     Ok(confirmed)
 }
 
 /// Every answer the chain tracker gave this call before the write lock, by
-/// `(height, root)`: `Ok(verdict)`, or the fault's text.
+/// `(height, root)`: the verdict, or the fault as the tracker gave it, so a
+/// second read under the lock answers it with its class (#1091).
 pub(super) struct TrackerAnswers(
-    std::sync::Mutex<HashMap<(u32, String), std::result::Result<bool, String>>>,
+    std::sync::Mutex<HashMap<(u32, String), std::result::Result<bool, ChainTrackerError>>>,
 );
 
 impl TrackerAnswers {
@@ -78,7 +74,7 @@ impl TrackerAnswers {
         ))
     }
 
-    fn get(&self, height: u32, root: &str) -> Option<std::result::Result<bool, String>> {
+    fn get(&self, height: u32, root: &str) -> Option<std::result::Result<bool, ChainTrackerError>> {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -86,7 +82,7 @@ impl TrackerAnswers {
             .cloned()
     }
 
-    fn put(&self, height: u32, root: &str, answer: std::result::Result<bool, String>) {
+    fn put(&self, height: u32, root: &str, answer: std::result::Result<bool, ChainTrackerError>) {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -107,22 +103,16 @@ impl ChainTracker for RecordingTracker<'_> {
         &self,
         root: &str,
         height: u32,
-    ) -> std::result::Result<bool, bsv_rs::transaction::ChainTrackerError> {
+    ) -> std::result::Result<bool, ChainTrackerError> {
         if let Some(Ok(true)) = self.answers.get(height, root) {
             return Ok(true);
         }
         let answer = self.inner.is_valid_root_for_height(root, height).await;
-        self.answers.put(
-            height,
-            root,
-            answer.as_ref().map(|v| *v).map_err(ToString::to_string),
-        );
+        self.answers.put(height, root, answer.clone());
         answer
     }
 
-    async fn current_height(
-        &self,
-    ) -> std::result::Result<u32, bsv_rs::transaction::ChainTrackerError> {
+    async fn current_height(&self) -> std::result::Result<u32, ChainTrackerError> {
         self.inner.current_height().await
     }
 }
@@ -158,11 +148,9 @@ impl ChainTracker for CachedTracker<'_> {
         &self,
         root: &str,
         height: u32,
-    ) -> std::result::Result<bool, bsv_rs::transaction::ChainTrackerError> {
-        use bsv_rs::transaction::ChainTrackerError;
+    ) -> std::result::Result<bool, ChainTrackerError> {
         match self.answers.get(height, root) {
-            Some(Ok(verdict)) => Ok(verdict),
-            Some(Err(fault)) => Err(ChainTrackerError::Other(fault)),
+            Some(answer) => answer,
             None => {
                 self.missed
                     .lock()
@@ -176,10 +164,8 @@ impl ChainTracker for CachedTracker<'_> {
         }
     }
 
-    async fn current_height(
-        &self,
-    ) -> std::result::Result<u32, bsv_rs::transaction::ChainTrackerError> {
-        Err(bsv_rs::transaction::ChainTrackerError::Other(
+    async fn current_height(&self) -> std::result::Result<u32, ChainTrackerError> {
+        Err(ChainTrackerError::Other(
             "the chain tracker is not asked under the write lock".to_string(),
         ))
     }

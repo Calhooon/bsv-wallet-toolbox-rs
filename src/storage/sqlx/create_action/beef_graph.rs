@@ -1,23 +1,24 @@
 use super::beef_storage::parse_input_txids;
 use crate::error::Result;
 use crate::storage::sqlx::stored_rows::get;
-use bsv_rs::transaction::{Beef, ChainTracker, MerklePath, Txid};
+use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath, Txid};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use std::collections::HashSet;
 
 /// Validate a stored BEEF's merkle proofs against ChainTracker.
 ///
 /// Returns `true` if the stored BEEF is valid (safe to merge), `false` if any
-/// merkle root is invalid or the BEEF structure is corrupt. Invalid BEEFs are
-/// discarded so the caller can fall through to individual tx+proof lookup and
-/// network fallback paths.
+/// merkle root is invalid or the BEEF structure is corrupt, and the tracker's
+/// fault where it did not answer for a root (#1091). Only a valid one is
+/// merged; any other is discarded so the caller can fall through to individual
+/// tx+proof lookup and network fallback paths.
 ///
 /// Matches Go's `VerifyBeef()` call in `create_process_inputs.go:144-150`.
 pub(super) async fn validate_stored_beef(
     stored_beef: &mut Beef,
     tracker: &dyn ChainTracker,
     txid: &str,
-) -> bool {
+) -> std::result::Result<bool, ChainTrackerError> {
     let validation = stored_beef.verify_valid(true);
     if !validation.valid {
         tracing::warn!(
@@ -26,7 +27,7 @@ pub(super) async fn validate_stored_beef(
             "Discarding stored input_beef: BEEF structure is invalid. \
              Will fall through to individual tx lookup / network fallback."
         );
-        return false;
+        return Ok(false);
     }
 
     for (height, root) in &validation.roots {
@@ -41,7 +42,7 @@ pub(super) async fn validate_stored_beef(
                      Will fall through to individual tx lookup / network fallback.",
                     height,
                 );
-                return false;
+                return Ok(false);
             }
             Err(e) => {
                 tracing::warn!(
@@ -52,12 +53,12 @@ pub(super) async fn validate_stored_beef(
                      Will fall through to fallback.",
                     height,
                 );
-                return false;
+                return Err(e);
             }
         }
     }
 
-    true
+    Ok(true)
 }
 
 /// Mark the level-0 leaf whose hash is `txid` as a txid leaf. A BUMP merged

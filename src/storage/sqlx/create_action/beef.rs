@@ -2,11 +2,12 @@ use super::beef_graph::{
     describe_invalid_beef, merge_beef_linked, needed_by_roots, prune_beef_to_roots,
 };
 use super::beef_storage::get_tx_with_proof;
-use super::beef_verification::{one_coin_once, read_once, ReadOnce};
-use super::beef_walk::beef_bfs_walk;
+use super::beef_verification::{one_coin_once, read_once, tracker_fault, ReadOnce};
+use super::beef_walk::{walk_noting_unread, Unread};
 use super::inputs::ExtendedInput;
 use super::AllocatedChangeInput;
 use crate::error::{Error, Result};
+use crate::txid_text::BeefText;
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
 use bsv_rs::transaction::{Beef, BeefTx, ChainTracker};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
@@ -131,6 +132,7 @@ fn split_txid_only_entries(user_beef: &Beef, roots: &[String]) -> Result<(Beef, 
 ///
 /// # Errors
 /// * `ValidationError` - If BEEF structure is invalid or merkle roots don't match chain
+/// * `ServiceError`, or the tracker's own transport fault - If the tracker could not answer for a root
 /// * `TransactionError` - If a direct input (depth 0) cannot be found in any source
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn assemble_input_beef(
@@ -230,7 +232,8 @@ pub(super) async fn assemble_input_beef(
 
     // Delegate the BFS ancestor walk to the shared core function. No
     // storage: the walk asks no provider and finds no tracker of its own.
-    beef_bfs_walk(
+    let mut unread = Unread::new();
+    walk_noting_unread(
         &mut *conn,
         writer,
         &mut beef,
@@ -238,8 +241,10 @@ pub(super) async fn assemble_input_beef(
         &mut processed_txids,
         None,
         chain_tracker.or(read_check_tracker),
+        Some(&mut unread),
     )
-    .await?;
+    .await
+    .map_err(|refusal| fault_for_refusal(refusal, &beef, &unread, &root_txids))?;
 
     // One root transaction plus only its recursive proof dependencies: drop
     // everything a merged BEEF dragged along that no root reaches through an
@@ -256,6 +261,9 @@ pub(super) async fn assemble_input_beef(
     beef.sort_txs();
     let validation = beef.verify_valid(true);
     if !validation.valid {
+        if let Some(fault) = fault_for_unread(&beef, &unread, &root_txids) {
+            return Err(fault);
+        }
         let missing = beef.sort_txs().missing_inputs;
         let not_stored = if missing.is_empty() {
             String::new()
@@ -292,7 +300,7 @@ pub(super) async fn assemble_input_beef(
 
     // Gap #2: Trim known_txids to txid-only format
     // This reduces BEEF size when the recipient already has these transactions
-    crate::txid_text::BeefText::make_txids_only(&mut beef, known_txids);
+    beef.make_txids_only(known_txids);
 
     // Serialize BEEF to binary
     let beef_bytes = beef.to_binary()?;
@@ -382,14 +390,9 @@ async fn verify_roots(tracker: &dyn ChainTracker, roots: &[(u32, String)]) -> Re
                     root, height
                 )));
             }
-            Err(e) => {
-                // ChainTracker error (network, block not found, etc.)
-                // Match Go/TypeScript behavior: treat as validation failure
-                return Err(Error::ValidationError(format!(
-                    "inputBEEF: failed to verify merkle root at height {}: {}",
-                    height, e
-                )));
-            }
+            // Nobody looked the root up: a fault the caller may ask again
+            // after, never a refusal of its argument (#1091).
+            Err(e) => return Err(tracker_fault(e)),
         }
     }
     Ok(())
@@ -602,21 +605,84 @@ fn caller_hash(txid: &str) -> Option<Hash32> {
     Some(hash)
 }
 
+/// The fault that stands where the walk's BEEF for `roots` is not whole: with
+/// the stored bundles the tracker did not answer for (`unread`) it would be,
+/// so what is missing is the tracker's answer, never an ancestor (#1091).
+/// `None` where it lacks something whatever the headers say.
+fn fault_for_unread(beef: &Beef, unread: &Unread, roots: &[String]) -> Option<Error> {
+    let (_, fault) = unread.first()?;
+    let mut whole = beef.clone();
+    for (bundle, _) in unread {
+        merge_beef_linked(&mut whole, bundle).ok()?;
+    }
+    let holds = |root: &String| whole.find_txid_text(root).is_some();
+    if !roots.iter().all(holds) {
+        return None;
+    }
+    prune_beef_to_roots(&mut whole, roots).ok()?;
+    whole.sort_txs();
+    let whole = whole.verify_valid(true).valid;
+    whole.then(|| tracker_fault(fault.clone()))
+}
+
+/// `fault_for_unread` in place of a walk's refusal of a row it came to only
+/// because a bundle was left out: a `failed` ancestor, or bytes it cannot
+/// use. Any other error stands.
+fn fault_for_refusal(refusal: Error, beef: &Beef, unread: &Unread, roots: &[String]) -> Error {
+    match refusal {
+        Error::FailedAncestor { .. } | Error::TransactionError(_) => {
+            fault_for_unread(beef, unread, roots).unwrap_or(refusal)
+        }
+        other => other,
+    }
+}
+
+/// Why a change coin cannot be spent now (`change_coin_gap`).
+pub(super) struct CoinGap {
+    /// The ancestors not stored.
+    missing: Vec<String>,
+    /// The tracker's fault, where its answer is all the coin lacks (#1091).
+    fault: Option<Error>,
+}
+
+impl CoinGap {
+    pub(super) fn missing(&self) -> &[String] {
+        &self.missing
+    }
+
+    /// Is the tracker's answer all the coin lacks?
+    pub(super) fn is_fault(&self) -> bool {
+        self.fault.is_some()
+    }
+
+    /// The call's error where `coin` alone covers the action.
+    pub(super) fn into_error(self, coin: &AllocatedChangeInput) -> Error {
+        self.fault.unwrap_or_else(|| Error::UnspendableCoin {
+            outpoint: format!("{}.{}", coin.txid, coin.vout),
+            missing: self.missing,
+        })
+    }
+}
+
 /// The gap in a change coin's stored ancestry: the BEEF for `txid` alone,
 /// walked from stored bytes as `build_input_beef` walks it, is invalid.
 /// Returns the ancestors it lacks (the coin's own txid when its bytes are
-/// not stored, or when the walk reaches no proof with no input missing), or
-/// `None` when the coin's BEEF is complete.
+/// not stored, or when the walk reaches no proof with no input missing), with
+/// the tracker's fault where that is all it lacks, or `None` when the coin's
+/// BEEF is complete.
 pub(super) async fn change_coin_gap(
     conn: &mut SqliteConnection,
     writer: Option<&SqlitePool>,
     tracker: Option<&dyn ChainTracker>,
     txid: &str,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<CoinGap>> {
+    let roots = [txid.to_string()];
+    let gap = |missing, fault| Ok(Some(CoinGap { missing, fault }));
+    let mut unread = Unread::new();
     let mut beef = Beef::new();
     let mut pending = vec![(txid.to_string(), 0)];
     let mut processed = HashSet::new();
-    match beef_bfs_walk(
+    let walked = walk_noting_unread(
         &mut *conn,
         writer,
         &mut beef,
@@ -624,26 +690,30 @@ pub(super) async fn change_coin_gap(
         &mut processed,
         None,
         tracker,
+        Some(&mut unread),
     )
-    .await
-    {
+    .await;
+    match walked {
         Ok(()) => {}
         // The coin's own transaction is not stored.
-        Err(Error::TransactionError(_)) => return Ok(Some(vec![txid.to_string()])),
-        Err(e) => return Err(e),
+        Err(Error::TransactionError(_)) => {
+            let fault = fault_for_unread(&beef, &unread, &roots);
+            return gap(roots.to_vec(), fault);
+        }
+        Err(e) => return Err(fault_for_refusal(e, &beef, &unread, &roots)),
     }
-    prune_beef_to_roots(&mut beef, &[txid.to_string()])?;
+    prune_beef_to_roots(&mut beef, &roots)?;
     // Judged in the order `to_binary` writes, as the assembly above is.
     beef.sort_txs();
     if beef.verify_valid(true).valid {
         return Ok(None);
     }
+    let fault = fault_for_unread(&beef, &unread, &roots);
     let missing = beef.sort_txs().missing_inputs;
-    Ok(Some(if missing.is_empty() {
-        vec![txid.to_string()]
-    } else {
-        crate::txid_text::texts(&missing)
-    }))
+    if missing.is_empty() {
+        return gap(roots.to_vec(), fault);
+    }
+    gap(crate::txid_text::texts(&missing), fault)
 }
 #[cfg(test)]
 #[path = "tests/beef_inputs.rs"]

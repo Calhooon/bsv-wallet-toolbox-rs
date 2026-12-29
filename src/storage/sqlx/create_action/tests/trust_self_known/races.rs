@@ -370,3 +370,128 @@ async fn a_coin_taken_after_the_precheck_with_none_left_refuses_with_nothing_wri
     before[0] = Some(format!("{coin}:0:{outsider}"));
     assert_eq!(the_store(&storage).await, before);
 }
+
+/// Answers the root `silent` with a transport fault, always, and every
+/// other as `proving` does.
+struct SilentOnOne {
+    silent: String,
+    proving: StagedProvingTracker,
+}
+
+#[async_trait::async_trait]
+impl ChainTracker for SilentOnOne {
+    async fn is_valid_root_for_height(
+        &self,
+        root: &str,
+        height: u32,
+    ) -> std::result::Result<bool, bsv_rs::transaction::ChainTrackerError> {
+        if root == self.silent {
+            return Err(bsv_rs::transaction::ChainTrackerError::TransportFault {
+                fault: bsv_rs::TransportFault::MayHaveBeenReceived,
+                status: Some(503),
+                detail: "headers unavailable".into(),
+            });
+        }
+        self.proving.is_valid_root_for_height(root, height).await
+    }
+
+    async fn current_height(
+        &self,
+    ) -> std::result::Result<u32, bsv_rs::transaction::ChainTrackerError> {
+        self.proving.current_height().await
+    }
+}
+
+/// A change coin whose parent's proof is in the coin's stored bundle alone.
+async fn coin_over_a_bundled_parent(
+    storage: &StorageSqlx,
+    user_id: i64,
+    parent: &Transaction,
+) -> Transaction {
+    let funding = tx_spending(Some(&parent.id()), 0x73, 50_000);
+    let coin = seed_change_coin(storage, user_id, &funding, false).await;
+    sqlx::query(
+        "UPDATE transactions SET input_beef = ? \
+         WHERE transaction_id = (SELECT transaction_id FROM outputs WHERE output_id = ?)",
+    )
+    .bind(caller_beef(parent, &[]))
+    .bind(coin)
+    .execute(storage.writer())
+    .await
+    .unwrap();
+    funding
+}
+
+/// #1091: a fault the pre-check heard is remembered whole. The pre-check
+/// leaves out a stored bundle whose root nobody could look up and builds the
+/// coin's ancestry another way; the parent's proof is stored before the write
+/// lock, so the step reads that root again, from memory. It answers the
+/// transport fault the tracker gave, with its status and detail.
+#[tokio::test]
+async fn a_fault_remembered_under_the_write_lock_keeps_its_class() {
+    let (storage, user_id) = setup().await;
+    want_one_change_coin(&storage).await;
+    let grandparent = tx_spending(None, 0x71, 70_000);
+    seed_known(&storage, user_id, &grandparent, true).await;
+    let parent = tx_spending(Some(&grandparent.id()), 0x72, 60_000);
+    seed_known(&storage, user_id, &parent, false).await;
+    coin_over_a_bundled_parent(&storage, user_id, &parent).await;
+
+    let tracker = SilentOnOne {
+        silent: parent.id(),
+        proving: StagedProvingTracker {
+            writer: storage.writer().clone(),
+            stages: vec![(
+                grandparent.id(),
+                parent.id(),
+                parent.to_binary(),
+                bump_for(&parent.id(), 800).to_binary().unwrap(),
+                800,
+            )],
+            stored: Default::default(),
+        },
+    };
+    // Every row an action writes; not the id counters, the tracker here
+    // storing a proof of its own.
+    let mut before = the_store(&storage).await;
+    before.pop();
+    let error = create_action_internal(&storage, Some(&tracker), user_id, funded_args())
+        .await
+        .expect_err("nobody looked the parent's root up");
+    assert!(
+        matches!(&error, Error::SdkError(bsv_rs::Error::TransportFault {
+            fault: bsv_rs::TransportFault::MayHaveBeenReceived,
+            status: Some(503),
+            detail,
+        }) if detail == "headers unavailable"),
+        "{error:?}"
+    );
+    let mut after = the_store(&storage).await;
+    after.pop();
+    assert_eq!(after, before, "nothing written");
+}
+
+/// #1091: a coin the tracker's silence leaves unread is passed over, as one
+/// whose ancestry is not stored, where another coin covers the action.
+#[tokio::test]
+async fn a_coin_nobody_could_look_up_is_passed_over_for_one_that_covers() {
+    let (storage, user_id) = setup().await;
+    want_one_change_coin(&storage).await;
+    let parent = tx_spending(None, 0x75, 60_000);
+    let unread = coin_over_a_bundled_parent(&storage, user_id, &parent).await;
+    let proven = tx_spending(None, 0x76, 900_000);
+    seed_change_coin(&storage, user_id, &proven, true).await;
+    let tracker = SilentOnOne {
+        silent: parent.id(),
+        proving: StagedProvingTracker {
+            writer: storage.writer().clone(),
+            stages: vec![],
+            stored: Default::default(),
+        },
+    };
+    let made = create_action_internal(&storage, Some(&tracker), user_id, funded_args())
+        .await
+        .expect("the proven coin covers the action");
+    let sources: Vec<String> = made.inputs.into_iter().map(|i| i.source_txid).collect();
+    assert_eq!(sources, [proven.id()], "not {}", unread.id());
+}

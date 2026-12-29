@@ -17,7 +17,9 @@ async fn test_validate_stored_beef_valid_roots() {
     let mut tracker = MockChainTracker::new(1000);
     tracker.add_root(*height, root.clone());
 
-    let result = validate_stored_beef(&mut beef, &tracker, "test_txid").await;
+    let result = validate_stored_beef(&mut beef, &tracker, "test_txid")
+        .await
+        .unwrap();
     assert!(
         result,
         "Valid BEEF with matching root should pass validation"
@@ -40,7 +42,9 @@ async fn test_validate_stored_beef_invalid_root_rejected() {
         "e6bcdfaf6cdc58d1b98dd9ccd67608b0cea09c08873b6ad4d88aa51f597fc69a".to_string(),
     );
 
-    let result = validate_stored_beef(&mut beef, &tracker, "test_txid").await;
+    let result = validate_stored_beef(&mut beef, &tracker, "test_txid")
+        .await
+        .unwrap();
     assert!(!result, "BEEF with invalid merkle root should be rejected");
 }
 
@@ -56,7 +60,9 @@ async fn test_validate_stored_beef_unknown_height_rejected() {
     // Tracker has NO root for height 999 → is_valid_root_for_height returns false
     let tracker = MockChainTracker::new(1000);
 
-    let result = validate_stored_beef(&mut beef, &tracker, "test_txid").await;
+    let result = validate_stored_beef(&mut beef, &tracker, "test_txid")
+        .await
+        .unwrap();
     assert!(!result, "BEEF with unknown height should be rejected");
 }
 
@@ -68,7 +74,9 @@ async fn test_validate_stored_beef_no_bumps_passes() {
     let mut beef = Beef::new();
     let tracker = MockChainTracker::new(1000);
 
-    let result = validate_stored_beef(&mut beef, &tracker, "test_txid").await;
+    let result = validate_stored_beef(&mut beef, &tracker, "test_txid")
+        .await
+        .unwrap();
     assert!(result, "BEEF with no bumps should pass validation");
 }
 
@@ -99,8 +107,8 @@ async fn test_validate_stored_beef_tracker_error_rejects() {
 
     let result = validate_stored_beef(&mut beef, &ErrorTracker, "test_txid").await;
     assert!(
-        !result,
-        "ChainTracker error should cause stored BEEF to be rejected (fail-safe)"
+        matches!(result, Err(ChainTrackerError::NetworkError(_))),
+        "ChainTracker error is no word on the stored BEEF: {result:?}"
     );
 }
 

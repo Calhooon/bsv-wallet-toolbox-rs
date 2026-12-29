@@ -39,8 +39,7 @@ use std::sync::Arc;
 use abort_take::*;
 use bsv_rs::primitives::PrivateKey;
 use bsv_rs::script::LockingScript;
-use bsv_wallet_toolbox_rs::storage::PurgeParams;
-use bsv_wallet_toolbox_rs::{BroadcastOutcome, MonitorStorage, StorageSqlx, WalletStorageWriter};
+use bsv_wallet_toolbox_rs::{BroadcastOutcome, StorageSqlx, WalletStorageWriter};
 
 async fn word(store: &StorageSqlx, sql: &str, id: &str) -> Option<String> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -74,8 +73,8 @@ enum Posted {
     NoRequest,
     /// No request beside a row never signed: no txid, no bytes.
     NeverSigned,
-    /// The wallet's own post's note, on a request the purge task then
-    /// deletes (ended, older than the purge's age) ahead of R's take.
+    /// The wallet's own post's note, on a request the purge of an earlier
+    /// version then deleted (#1097) ahead of R's take.
     PurgedAfterPost,
     /// A request whose older history is kept whole under `previous`.
     PreviousHistory,
@@ -222,35 +221,14 @@ async fn scene(posted: Posted, grand: bool) -> Scene {
         .unwrap();
     }
     if posted == Posted::PurgedAfterPost {
-        // D's ended request ages past the purge's 30 days; the real purge
-        // deletes it, and with it the note of D's post.
-        let old = chrono::Utc::now() - chrono::Duration::days(40);
-        sqlx::query("UPDATE proven_tx_reqs SET updated_at = ? WHERE txid = ?")
-            .bind(old)
+        // The purge of a version before #1097 deleted D's ended request at
+        // its age, and with it the note of D's post.
+        let purged = sqlx::query("DELETE FROM proven_tx_reqs WHERE txid = ?")
             .bind(&d_txid)
             .execute(store.writer())
             .await
             .unwrap();
-        let purged = MonitorStorage::purge_data(
-            &store,
-            PurgeParams {
-                max_age_days: 30,
-                purge_completed: true,
-                purge_failed: true,
-            },
-        )
-        .await
-        .unwrap();
-        println!("the purge: {}", purged.log.trim());
-        assert_eq!(
-            word(
-                &store,
-                "SELECT status FROM proven_tx_reqs WHERE txid = ?",
-                &d_txid
-            )
-            .await,
-            None
-        );
+        assert_eq!(purged.rows_affected(), 1);
     }
 
     if posted == Posted::NeverButSpentProven {

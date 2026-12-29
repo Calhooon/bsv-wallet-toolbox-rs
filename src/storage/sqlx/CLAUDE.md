@@ -40,10 +40,10 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `create_action/signing.rs` | Caller signature commitments and funding permission |
 | `create_action/validation.rs` | Calls the create-action argument validator, `src/wallet/create_args.rs` (#416), which the wallet runs ahead of storage |
 | `create_action/inputs.rs` | Caller input preparation and spent-input writes |
-| `create_action/review_beef.rs` | Double-spend review BEEF from `proven_txs` and served `proven_tx_reqs` bytes, proofs and ancestry, prepared on a reader before the writer (#389) |
+| `create_action/review_beef.rs` | Double-spend review BEEF from `proven_txs` and served `proven_tx_reqs` bytes, proofs and ancestry, prepared on a reader before the writer (#389); of the txid alone where the bytes have not left the wallet (`has_left`) |
 | `create_action/outputs.rs` | Output preparation, action records, baskets, labels, and tags |
-| `create_action/tracker.rs` | Precheck tracker answers, recording tracker, and cached tracker |
-| `create_action/beef.rs` | Input BEEF assembly, known entries, and ancestry gaps |
+| `create_action/tracker.rs` | Precheck tracker answers, recording tracker, and cached tracker. A root the tracker does not answer for, the caller's or an assembled one, is a fault through `beef_verification::tracker_fault` (the transport fault as given, else `ServiceError`), a refused one a `ValidationError`; a fault is remembered whole for the step under the lock (#1091). Witnesses `src/wallet/create_header_fault_tests.rs`, `create_action/tests/trust_self_known/races.rs` |
+| `create_action/beef.rs` | Input BEEF assembly, known entries, and ancestry gaps. A stored bundle the walk left out because the tracker did not answer for its root (`walk_noting_unread`) is no missing ancestor: where the BEEF is whole with it, the assembly and the coin's gap (`CoinGap`) answer the tracker's fault (`fault_for_unread`), and the pre-check answers it ahead of `UnspendableCoin` (#1091) |
 | `create_action/beef_graph.rs` | Proof linking, graph pruning, and stored BEEF validation/compaction |
 | `create_action/beef_storage.rs` | Stored transaction/proof lookup and raw-transaction parsing |
 | `create_action/beef_walk.rs` | Shared ancestor walk; its asks for the proofs of held ancestors share one second a walk, those an earlier walk did not reach first |
@@ -248,7 +248,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `update_transaction_status_after_broadcast()` | Update tx status after broadcast success/failure (delegates to process_action.rs) |
 | `update_transaction_status_after_post()` | The wallet's post (the composition's, and `sign_action`'s since #330): the `processActionPost` note with the per-instance words, then the statuses as `update_transaction_status_after_broadcast()` (#187) |
 | `review_status()` | Sync proven_tx_req completion status to transaction table |
-| `purge_data()` | Purge old failed/invalid proven_tx_reqs, but of a payment that still stands, clean completed raw data |
+| `purge_data()` | Purge old ended proven_tx_reqs, but of a payment that still stands and those the unfail pass asks about, clean completed raw data |
 | `begin_transaction()` | Begin a TrxToken transaction scope; returns opaque u64 token |
 | `commit_transaction()` | Commit a TrxToken transaction scope |
 | `rollback_transaction()` | Rollback a TrxToken transaction scope |
@@ -276,7 +276,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `abort_abandoned()` | Query unsigned/unprocessed outgoing transactions older than timeout, abort each via `abort_action` |
 | `un_fail()` | Re-check failed transactions and `unfail` requests against the chain; found, restore to unmined/unproven; an `unfail` request with no proof goes to `invalid` only while it still reads `unfail`. An output of a recovered transaction opens only when a provider answers it unspent, its row records no spender and `stored_spenders` finds none (read inside the write that opens it). Each output the recovery leaves closed is recorded as withheld in the recovery's own write; the record goes in the write that opens the output, or once a completed spender is held or a provider answers it spent with proof; with no answer, a hint, any other spender, an unread row, an output's row that cannot be read or a busy store it stays and a later pass tries again (`try_withheld_outputs`, one call and at most 20 records a pass). The pass ends with the re-check of the inputs a failed transaction still holds (`recheck_locked_inputs`, at most 20 of those due) |
 | `review_status()` | Monitor-level status review (no AuthId required); an invalid request fails its outgoing rows that no broadcaster may hold (`held.rs`; beside a held one the request goes back to `unmined`, or to `unsent` where no take is on record, and a row never broadcast keeps its word; a received row only on evidence against its transaction on record, `word_scope.rs`) and voids their created outputs atomically, leaving consumed inputs unchanged; every terminal failed creator's outputs still `spendable = 1` are voided each pass, so a store from 0.13.0 heals on the pass after upgrade (#175) |
-| `purge_data()` | Monitor-level purge (no AuthId required); as the user's, it leaves the request of a payment that still stands (a row of its txid neither `failed` nor `completed`) |
+| `purge_data()` | Monitor-level purge (no AuthId required); as the user's, it leaves the request of a payment that still stands (a row of its txid neither `failed` nor `completed`), and every request the unfail pass asks about, however old: `unfail::asked_about_by_unfail`, the one definition both read (#1097). Witnesses `tests/unfail_without_recheck_tests.rs` |
 | `try_acquire_task_lock()` | Acquire in-memory task lock for multi-instance monitor support (lock TTL = 2x task interval) |
 | `release_task_lock()` | Release a previously acquired task lock |
 | `update_proven_tx_req_status()` | Update proven_tx_req status directly |
@@ -952,8 +952,14 @@ With `sign_and_process` the template is signed and processed inside the create s
   no provider or tracker and writes nothing. If the locked check finds a
   different competitor, the action rolls back and repeats the pre-check;
   another change answers `StoreBusy { MovedUnderUs }`.
-  `ReviewActionResult.competing_beef` carries the prepared bytes. Where the
-  stores lack the competitor or an ancestor, the BEEF is txid-only. This
+  `ReviewActionResult.competing_beef` is always there. It carries the
+  competitor's bytes with their ancestry where they have left the wallet
+  (`has_left`, asked of every transaction the bundle carries whole): written
+  as leaving (`post_record.rs`), or a node's word or a proof whose root this
+  store checked on record (`held_receipts::was_taken`; a proof's mark in the
+  bundle counts for nothing); no status is read for it, and no record is a no.
+  Else it is a BEEF of the txid alone, as it is where the stores lack the
+  competitor or an ancestor. This crate differs from the reference here. The second case also
   differs from `getCompetingBeefForReview` (`createAction.ts:528-539`): with
   options `{}`, `resolveBeefForTransaction` (`getBeefForTransaction.ts:436-476`)
   asks services through `getProvenOrRawTxFromServices` (:465) when storage
@@ -962,7 +968,8 @@ With `sign_and_process` the template is signed and processed inside the create s
   reference would have asked services. A stored competitor with a missing
   ancestor agrees: `getValidBeefForKnownTxid` throws INVALID_PARAMETER and the
   reference falls back to txid-only too. The result's own zero txid stays
-  under D14 / ts-stack #1436. Door witnesses: `create_action/tests/review.rs`.
+  under D14 / ts-stack #1436. Door witnesses: `create_action/tests/review.rs`,
+  `tests/kept_payment_review_tests.rs`.
 - Validation (`src/wallet/create_args.rs` since #416, compiled under every feature set; `Wallet::create_action` runs the same function before any storage call, as `Wallet.ts:1154` does, and the door runs it again here; the constants `MAX_SATOSHIS`, `MAX_POSSIBLE_SATOSHIS`, `MIN_DESCRIPTION_LENGTH` and `MAX_DESCRIPTION_LENGTH` live there) in ts-stack@edf6e03 validateCreateActionArgs order (749-808): description, inputs, outputs (each output's tags last), labels, options (knownTxids, noSendChange and its duplicates, sendWith); before #309 it ran labels, outputs, inputs, so a request with several bad arguments now answers the inputs' texts ahead of the outputs' and the labels'. After the options it checks every supplied `inputBEEF`'s envelope (`refuse_invalid_beef_bytes`, `Invalid BEEF at byte {offset}: {kind:?}`, an empty one included) ahead of the duplicate input outpoints; `build_input_beef` has no envelope call of its own since #451, as every door path runs the validator on the same args ahead of it (witnesses `test_create_action_refuses_invalid_user_beef_at_its_version` and `test_create_action_refuses_a_transaction_with_no_input_at_its_offset`, `create_action/tests/beef_options.rs`)
 - The description (#383) uses `validate_description` from `src/wallet/internalize_args.rs`,
   shared with the internalize door: 5 to 2000 untrimmed UTF-8 bytes, as
@@ -1193,7 +1200,7 @@ All MonitorStorage methods are fully implemented:
 
 The `review_status` and `purge_data` methods on `WalletStorageWriter` are also fully implemented:
 - `review_status` - syncs completed proven_tx_req status to associated transactions
-- `purge_data` - deletes old failed/invalid proven_tx_reqs, cleans raw data from completed ones
+- `purge_data` - deletes old ended proven_tx_reqs, as the monitor's does, cleans raw data from completed ones
 
 ### Services Dependency
 Operations requiring blockchain access (BEEF verification, broadcasting, header lookups, MonitorStorage methods) require `WalletServices` to be set via `set_services()`. Calling `get_services()` before setting returns an error.
