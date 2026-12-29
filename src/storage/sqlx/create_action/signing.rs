@@ -60,6 +60,10 @@ fn input_commitment(unlocking_script: &[u8]) -> InputCommitment {
 /// The data pushes of a script, in order: direct pushes (0x01..0x4b) and
 /// OP_PUSHDATA1/2/4. Every other opcode carries no payload and is skipped.
 /// Stops at the first push that runs past the end of the script.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "places in a script in memory; a push is added to one with a check"
+)]
 fn script_pushes(script: &[u8]) -> Vec<&[u8]> {
     let mut pushes = Vec::new();
     let mut i = 0usize;
@@ -89,17 +93,24 @@ fn script_pushes(script: &[u8]) -> Vec<&[u8]> {
             }
             _ => continue,
         };
-        let Some(data) = script.get(i..i + len) else {
+        let Some((end, data)) = i
+            .checked_add(len)
+            .and_then(|end| Some((end, script.get(i..end)?)))
+        else {
             break;
         };
         pushes.push(data);
-        i += len;
+        i = end;
     }
     pushes
 }
 
 /// If `data` is `<DER signature><sighash byte>` (`0x30 len 0x02 rlen r 0x02
 /// slen s flags` with a valid base type), return the sighash byte.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "9 to 73 bytes, whose lengths are one byte each"
+)]
 fn der_signature_sighash(data: &[u8]) -> Option<u8> {
     let n = data.len();
     // 8-byte minimal DER body (1-byte r and s) .. 72-byte maximal (33 + 33), plus flags.

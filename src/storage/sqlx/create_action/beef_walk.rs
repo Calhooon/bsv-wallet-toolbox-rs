@@ -385,7 +385,7 @@ pub(in crate::storage::sqlx) async fn beef_bfs_walk(
                     if !processed_txids.contains(&input_txid)
                         && !pending_txids.iter().any(|(t, _)| t == &input_txid)
                     {
-                        pending_txids.push((input_txid, depth + 1));
+                        pending_txids.push((input_txid, depth.saturating_add(1)));
                     }
                 }
             }

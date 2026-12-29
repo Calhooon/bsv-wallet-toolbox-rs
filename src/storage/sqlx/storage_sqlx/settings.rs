@@ -1,8 +1,9 @@
 use super::WriteOne;
 use super::{
-    async_trait, lock_read, lock_write, Arc, Error, Result, Row, StorageSqlx, TableSettings, Utc,
+    async_trait, lock_read, lock_write, Arc, Error, Result, StorageSqlx, TableSettings, Utc,
     WalletServices, WalletStorageProvider, DEFAULT_MAX_OUTPUT_SCRIPT,
 };
+use crate::storage::sqlx::stored_rows::get;
 use crate::storage::sqlx::writer_floor;
 
 impl StorageSqlx {
@@ -24,19 +25,19 @@ impl StorageSqlx {
 
         match row {
             Some(row) => Ok(Some(TableSettings {
-                settings_id: row.get("settings_id"),
-                storage_identity_key: row.get("storage_identity_key"),
-                storage_name: row.get("storage_name"),
-                chain: match row.get::<String, _>("chain").as_str() {
+                settings_id: get(&row, "settings_id")?,
+                storage_identity_key: get(&row, "storage_identity_key")?,
+                storage_name: get(&row, "storage_name")?,
+                chain: match get::<String>(&row, "chain")?.as_str() {
                     "mainnet" => "main",
                     "testnet" => "test",
                     chain => chain,
                 }
                 .to_string(),
-                max_output_script: row.get("max_output_script"),
+                max_output_script: get(&row, "max_output_script")?,
                 dbtype: None,
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
+                created_at: get(&row, "created_at")?,
+                updated_at: get(&row, "updated_at")?,
             })),
             None => Ok(None),
         }

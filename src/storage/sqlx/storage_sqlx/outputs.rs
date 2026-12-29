@@ -3,20 +3,67 @@ use super::WriteOne;
 use super::{
     AuthId, FindOutputsArgs, RelinquishOutputArgs, Result, Row, StorageSqlx, TableOutput, Utc,
 };
+use crate::storage::sqlx::amounts::{NotAmounts, IS_COIN};
 use crate::storage::sqlx::kept_script::KeptScripts;
+use crate::storage::sqlx::stored_rows::{counted, flag, read_row, readable, script_figure};
+use crate::storage::sqlx::sync::entity_names;
 
 impl StorageSqlx {
     // =========================================================================
     // Output Repository
     // =========================================================================
 
-    /// Find outputs matching the given criteria.
+    /// Find outputs matching the given criteria. One that is no coin
+    /// (`amounts::IS_COIN`) is left out, and named with the first page.
     pub async fn find_outputs_internal(
         &self,
         user_id: i64,
         args: &FindOutputsArgs,
     ) -> Result<Vec<TableOutput>> {
-        let mut sql = String::from(
+        let statuses = args.tx_status.as_deref().unwrap_or_default();
+        let mut asked = String::from(
+            "FROM outputs o JOIN transactions t ON o.transaction_id = t.transaction_id \
+             WHERE o.user_id = ?",
+        );
+        for (given, condition) in [
+            (args.basket_id.is_some(), " AND o.basket_id = ?"),
+            (args.txid.is_some(), " AND o.txid = ?"),
+            (args.vout.is_some(), " AND o.vout = ?"),
+            (args.base.since.is_some(), " AND o.updated_at > ?"),
+        ] {
+            if given {
+                asked.push_str(condition);
+            }
+        }
+        if !statuses.is_empty() {
+            let placeholders = vec!["?"; statuses.len()].join(",");
+            asked.push_str(&format!(" AND t.status IN ({placeholders})"));
+        }
+        let find = |sql: String, page: Vec<i64>| {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id);
+            if let Some(basket_id) = args.basket_id {
+                query = query.bind(basket_id);
+            }
+            if let Some(txid) = &args.txid {
+                query = query.bind(txid.clone());
+            }
+            if let Some(vout) = args.vout {
+                query = query.bind(i64::from(vout));
+            }
+            if let Some(since) = args.base.since {
+                query = query.bind(since);
+            }
+            for status in statuses {
+                query = query.bind(status.as_str());
+            }
+            bind_all(query, page).fetch_all(&self.reader)
+        };
+
+        let order = match args.base.order_descending.unwrap_or(false) {
+            true => "DESC",
+            false => "ASC",
+        };
+        let mut sql = format!(
             r#"
             SELECT o.output_id, o.user_id, o.transaction_id, o.basket_id, o.txid, o.vout,
                    o.satoshis, o.locking_script, o.script_length, o.script_offset,
@@ -24,85 +71,25 @@ impl StorageSqlx {
                    o.sequence_number, o.spending_description, o.spendable, o.change,
                    o.derivation_prefix, o.derivation_suffix,
                    o.sender_identity_key, o.custom_instructions, o.created_at, o.updated_at
-            FROM outputs o
-            JOIN transactions t ON o.transaction_id = t.transaction_id
-            WHERE o.user_id = ?
+            {asked} AND {IS_COIN}
+            ORDER BY o.updated_at {order}
             "#,
         );
-
-        let mut binds: Vec<String> = vec![user_id.to_string()];
-
-        if let Some(basket_id) = args.basket_id {
-            sql.push_str(" AND o.basket_id = ?");
-            binds.push(basket_id.to_string());
-        }
-
-        if let Some(txid) = &args.txid {
-            sql.push_str(" AND o.txid = ?");
-            binds.push(txid.clone());
-        }
-
-        if let Some(vout) = args.vout {
-            sql.push_str(" AND o.vout = ?");
-            binds.push(vout.to_string());
-        }
-
-        if let Some(statuses) = &args.tx_status {
-            if !statuses.is_empty() {
-                let placeholders: Vec<&str> = statuses.iter().map(|_| "?").collect();
-                sql.push_str(&format!(" AND t.status IN ({})", placeholders.join(",")));
-                for status in statuses {
-                    binds.push(status.as_str().to_string());
-                }
+        let paged = args.base.paged.as_ref();
+        let page = push_page(&mut sql, paged);
+        let rows = find(sql, page).await?;
+        if paged.and_then(|paged| paged.offset).unwrap_or(0) == 0 {
+            let sql = format!("SELECT o.output_id, o.satoshis, o.vout {asked} AND NOT {IS_COIN}");
+            let mut no_amounts = NotAmounts::default();
+            for row in &find(sql, Vec::new()).await? {
+                no_amounts.read(row)?;
             }
+            no_amounts.warn("find outputs");
         }
-
-        if let Some(ref base) = args.base.since {
-            sql.push_str(" AND o.updated_at > ?");
-            binds.push(base.to_rfc3339());
-        }
-
-        // Order by updated_at
-        if args.base.order_descending.unwrap_or(false) {
-            sql.push_str(" ORDER BY o.updated_at DESC");
-        } else {
-            sql.push_str(" ORDER BY o.updated_at ASC");
-        }
-
-        // Pagination
-        let page = push_page(&mut sql, args.base.paged.as_ref());
-
-        // Build the query dynamically - we need to use a different approach
-        // since sqlx doesn't support dynamic binding easily
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-
-        // Bind user_id first
-        query = query.bind(user_id);
-
-        // Bind other parameters based on what was added
-        if let Some(basket_id) = args.basket_id {
-            query = query.bind(basket_id);
-        }
-        if let Some(ref txid) = args.txid {
-            query = query.bind(txid);
-        }
-        if let Some(vout) = args.vout {
-            query = query.bind(vout as i32);
-        }
-        if let Some(statuses) = &args.tx_status {
-            for status in statuses {
-                query = query.bind(status.as_str());
-            }
-        }
-        if let Some(ref since) = args.base.since {
-            query = query.bind(since);
-        }
-        let rows = bind_all(query, page).fetch_all(&self.reader).await?;
 
         let mut scripts = KeptScripts::default();
         let mut outputs = Vec::new();
-        for row in rows {
-            let mut output = output_from_row(&row)?;
+        for mut output in readable(&rows, whole_output)? {
             if args.no_script.unwrap_or(false) {
                 output.locking_script = None;
             } else {
@@ -129,7 +116,7 @@ impl StorageSqlx {
         else {
             return Ok(None);
         };
-        let mut output = output_from_row(&row)?;
+        let mut output = whole_output(&row)?;
         output.locking_script = self
             .whole_script(
                 &mut KeptScripts::default(),
@@ -160,7 +147,7 @@ impl StorageSqlx {
         )
         .bind(user_id)
         .bind(txid)
-        .bind(vout as i32)
+        .bind(i64::from(vout))
         .fetch_optional(&self.reader)
         .await?;
 
@@ -180,7 +167,7 @@ impl StorageSqlx {
 
         // Get txid (convert from [u8; 32] to hex string) and vout from the Outpoint struct
         let txid = args.output.txid.to_string();
-        let vout: i32 = args.output.vout as i32;
+        let vout = i64::from(args.output.vout);
 
         // Remove from basket by setting basket_id to NULL
         let result = sqlx::query(
@@ -197,8 +184,13 @@ impl StorageSqlx {
         .write_on(&store)
         .await?;
 
-        Ok(result.rows_affected() as i64)
+        Ok(counted(result.rows_affected()).into())
     }
+}
+
+/// [`output_from_row`]; where the row cannot be read, an error that names it.
+fn whole_output(row: &sqlx::sqlite::SqliteRow) -> Result<TableOutput> {
+    read_row(row, entity_names::OUTPUT, "output_id", output_from_row)
 }
 
 /// One `outputs` row as a `TableOutput`, every column the SELECT lists; the
@@ -216,8 +208,8 @@ pub(crate) fn output_from_row(
         vout: row.try_get("vout")?,
         satoshis: row.try_get("satoshis")?,
         locking_script: row.try_get("locking_script")?,
-        script_length: row.try_get("script_length")?,
-        script_offset: row.try_get("script_offset")?,
+        script_length: script_figure(row, "script_length")?,
+        script_offset: script_figure(row, "script_offset")?,
         output_type: row.try_get("type")?,
         provided_by: row.try_get("provided_by")?,
         purpose: row.try_get("purpose")?,
@@ -225,8 +217,8 @@ pub(crate) fn output_from_row(
         spent_by: row.try_get("spent_by")?,
         sequence_number: sequence_number_from_row(row)?,
         spending_description: row.try_get("spending_description")?,
-        spendable: row.try_get("spendable")?,
-        change: row.try_get("change")?,
+        spendable: flag(row, "spendable")?,
+        change: flag(row, "change")?,
         derivation_prefix: row.try_get("derivation_prefix")?,
         derivation_suffix: row.try_get("derivation_suffix")?,
         sender_identity_key: row.try_get("sender_identity_key")?,
@@ -247,7 +239,7 @@ pub(crate) fn sequence_number_from_row(
         return Ok(None);
     };
     u32::try_from(stored)
-        .or_else(|_| i32::try_from(stored).map(|legacy| legacy as u32))
+        .or_else(|_| i32::try_from(stored).map(|legacy| legacy.cast_unsigned()))
         .map(Some)
         .map_err(|source| sqlx::Error::ColumnDecode {
             index: "\"sequence_number\"".into(),

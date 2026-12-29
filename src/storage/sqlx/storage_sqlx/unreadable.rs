@@ -35,7 +35,8 @@ impl StorageSqlx {
         }
         let services = self.get_services()?;
         // Every one gets its turn, whatever the others answer.
-        let turn = (now.timestamp() / 60) as usize % unread.len();
+        let minute = usize::try_from(now.timestamp() / 60).unwrap_or(0);
+        let turn = minute.checked_rem(unread.len()).unwrap_or(0);
         unread.rotate_left(turn);
         let mut met = Ok(());
         for (at, txid) in unread.iter().take(ASKED_PER_PASS).enumerate() {

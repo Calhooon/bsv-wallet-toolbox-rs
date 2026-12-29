@@ -18,20 +18,31 @@ pub(super) fn seed_raw_tx() -> Vec<u8> {
 
 // Helper function to seed a change output for testing
 pub(super) async fn seed_change_output(storage: &StorageSqlx, user_id: i64, satoshis: i64) {
-    seed_change_output_of(storage, user_id, satoshis, seed_raw_tx()).await;
+    seed_change_output_of(storage, user_id, satoshis, seed_raw_tx(), 100_000).await;
 }
 
 /// A change output whose row states what its transaction's bytes hold: the
 /// value and the locking script of output 0. A wallet signs such a coin, where
 /// it refuses one whose row states another value than its bytes.
 pub(super) async fn seed_true_change_output(storage: &StorageSqlx, user_id: i64, satoshis: i64) {
+    seed_true_change_output_at(storage, user_id, satoshis, 100_000).await;
+}
+
+/// The same, its transaction mined at `height`: two coins of one action are
+/// proven at two heights, as each one's proof is a block of its own.
+pub(super) async fn seed_true_change_output_at(
+    storage: &StorageSqlx,
+    user_id: i64,
+    satoshis: i64,
+    height: u32,
+) {
     let script = hex::decode("76a914dbc0a7c84983c5bf199b7b2d41b3acf0408ee5aa88ac").unwrap();
     let mut raw_tx = seed_raw_tx()[..54].to_vec(); // up to the first output
     raw_tx.extend((satoshis as u64).to_le_bytes());
     raw_tx.push(script.len() as u8);
     raw_tx.extend(script);
     raw_tx.extend([0; 4]);
-    seed_change_output_of(storage, user_id, satoshis, raw_tx).await;
+    seed_change_output_of(storage, user_id, satoshis, raw_tx, height).await;
 }
 
 async fn seed_change_output_of(
@@ -39,6 +50,7 @@ async fn seed_change_output_of(
     user_id: i64,
     satoshis: i64,
     raw_tx: Vec<u8>,
+    height: u32,
 ) {
     let now = Utc::now();
     let basket = storage
@@ -48,7 +60,7 @@ async fn seed_change_output_of(
 
     // Seed matching transaction bytes and a valid proof for the funding parent.
     let txid = txid_of(&raw_tx);
-    seed_proven_chain_tx(storage, &txid, &raw_tx, 100_000).await;
+    seed_proven_chain_tx(storage, &txid, &raw_tx, height).await;
     let tx_result = sqlx::query(
             r#"
             INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, lock_time, description, txid, raw_tx, created_at, updated_at)
