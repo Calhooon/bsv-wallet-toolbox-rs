@@ -65,6 +65,7 @@
 //! }
 //! ```
 
+mod confiscation;
 pub mod error;
 pub mod lock_utils;
 pub mod managers;

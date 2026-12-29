@@ -173,6 +173,25 @@ fn a_coin_mined_before_genesis_is_left_to_the_node() {
     judge(&child, &parent, Some(GENESIS - 1)).unwrap();
 }
 
+/// What a door does not judge of a confiscation transaction the signer
+/// leaves to the node, as a coin made before Genesis: one the wallet signs,
+/// and an early spend of a proven one's coin.
+#[test]
+fn a_confiscation_transaction_and_its_coin_are_left_to_the_node() {
+    let form = LockingScript::from_hex("006a0463667478").unwrap();
+    let (parent, mut child) = (source(&[0x51]), spend(&source(&[0x51]), 0, Some(&[])));
+    child
+        .outputs_mut()
+        .insert(0, TransactionOutput::new(0, form.clone()));
+    judge(&child, &parent, Some(GENESIS)).unwrap();
+    let mut young = source(&[0x51]);
+    young
+        .outputs_mut()
+        .insert(0, TransactionOutput::new(0, form));
+    let child = spend(&young, 1, Some(&[]));
+    judge(&child, &young, Some(tip().height - 5)).unwrap();
+}
+
 /// A source is read for its output alone: a mined coinbase's bytes, without
 /// their BUMP, still supply the coin.
 #[test]

@@ -1,8 +1,10 @@
 use super::beef::{
-    assemble_input_beef, change_coin_gap, judge_caller_beef, AssemblyTrackers, CoinGap,
+    assemble_beef, change_coin_gap, judge_caller_beef, refuse_one_coin, AssemblyTrackers, CoinGap,
 };
+use super::beef_verification::CoinSpends;
 use super::change::plan_change;
-use super::inputs::validate_and_extend_inputs;
+use super::inputs::{validate_and_extend_inputs, ExtendedInput};
+use super::one_spender::Rivals;
 use super::outputs::validate_and_extend_outputs;
 use super::tracker::RecordingTracker;
 use super::Door;
@@ -12,6 +14,8 @@ use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, AN
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
 use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
 use crate::storage::sqlx::stored_rows::{self, fits, get};
+use crate::txid_text::txid_of;
+use bsv_rs::transaction::beef_stream::Hash32;
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -532,6 +536,40 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 impl Door<'_> {
+    /// Of two transactions that spend one coin in what the action would hold,
+    /// passes over the `picked` coins that stand on the one not kept; `false`
+    /// where what the call names or brings holds both (`Rivals::pass_over`).
+    fn pass_over(
+        &self,
+        rivals: &mut Rivals,
+        spends: &CoinSpends,
+        inputs: &[ExtendedInput],
+        picked: &[AllocatedChangeInput],
+    ) -> Result<bool> {
+        let named = |coin: &&AllocatedChangeInput| self.must_spend.contains(&coin.output_id);
+        let (named, picked): (Vec<_>, Vec<_>) = picked.iter().partition(named);
+        let names = inputs.iter().map(|input| &input.txid);
+        let names = names.chain(named.iter().map(|coin| &coin.txid));
+        let mut brought: Vec<Hash32> = names
+            .filter_map(|txid| txid_of(txid))
+            .map(|txid| *txid.as_wire_bytes())
+            .collect();
+        if let Some(caller) = self.args.input_beef.as_deref() {
+            let mut theirs = CoinSpends::default();
+            theirs.add_bytes(caller)?;
+            brought.extend(theirs.proven().chain(theirs.unproven()).map(|(_, by)| by));
+        }
+        let passed = rivals.pass_over(spends, &brought, &picked);
+        if passed {
+            tracing::info!(
+                passed_over = ?rivals.passed().collect::<Vec<_>>(),
+                marker = "create_action_rival_passed_over",
+                "create_action: two of the coins picked stand on transactions that spend one coin; picking again without the one side"
+            );
+        }
+        Ok(passed)
+    }
+
     /// The pre-check's pick: a dry run within the host's offer, never `skip`,
     /// the named coins ahead of it (#353).
     fn dry_run<'b>(
@@ -606,9 +644,14 @@ impl Door<'_> {
         // round skips at least one more coin, so the loop ends within the
         // number of coins.
         let mut unspendable: Vec<(AllocatedChangeInput, CoinGap)> = Vec::new();
+        // Those that stand on a rival of a transaction the action holds are
+        // passed over in the same way; with none left that covers, the
+        // action is short of what can be spent together.
+        let mut rivals = Rivals::default();
         loop {
             reserved.release_all();
-            let skip: Vec<i64> = unspendable.iter().map(|(c, _)| c.output_id).collect();
+            let gaps = unspendable.iter().map(|(c, _)| c.output_id);
+            let skip: Vec<i64> = gaps.chain(rivals.passed()).collect();
             let planned = plan_change(
                 &mut conn,
                 self.user_id,
@@ -667,32 +710,39 @@ impl Door<'_> {
                 Err(e) => return Err(e),
             };
 
-            // The pre-check's bytes are judged, never returned: no known
-            // txid is trimmed, so the word reads every ancestry whole.
+            // The pre-check's BEEF is judged, never returned: no known txid
+            // is trimmed, so the word reads every ancestry whole.
             let trackers = AssemblyTrackers {
                 verify: caller,
                 read_check: own,
                 roots,
             };
-            let built = assemble_input_beef(
+            let built = assemble_beef(
                 &mut conn,
                 Some(self.storage.writer()),
                 trackers,
                 &extended_inputs,
                 &change_result.allocated_change_inputs,
                 self.args.input_beef.as_deref(),
-                &[],
                 self.trust_self(),
             )
             .await;
             let refusal = match built {
-                Ok(assembled) => {
+                Ok(mut assembled) => {
                     // The judged set does not depend on the returned format:
                     // every option assembles the inputs (#454, #463).
                     let caller_beef = self.args.input_beef.as_deref();
-                    judge_caller_beef(&mut conn, assembled.as_deref(), caller_beef, &self.word)
-                        .await?;
-                    return Ok(reserved.mine().to_vec());
+                    let held = assembled.as_mut();
+                    let spends =
+                        judge_caller_beef(&mut conn, held, caller_beef, &self.word).await?;
+                    let Err(refusal) = spends.refuse_a_second_spender() else {
+                        return Ok(reserved.mine().to_vec());
+                    };
+                    let picked = &change_result.allocated_change_inputs;
+                    if self.pass_over(&mut rivals, &spends, &extended_inputs, picked)? {
+                        continue;
+                    }
+                    return Err(refuse_one_coin(refusal, assembled.as_mut(), caller_beef));
                 }
                 Err(refusal) => refusal,
             };
@@ -746,6 +796,7 @@ mod received_rule_tests {
             least: crate::ReceivedTake::NodeCounted,
             named,
             any_lost_or_held: false,
+            no_confiscation: false,
         }
     }
 
