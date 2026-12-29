@@ -1,0 +1,550 @@
+//! The kind of every answer of every service: each real provider client
+//! against a local server in the place of its service, and a host's own
+//! results, which no provider of this crate makes, by hand.
+
+use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+
+use super::HeardKind::{
+    DoubleSpend, FeeOrPolicy, Invalid, Mined, MissingInputs, NoAnswer, NotHere, Refused,
+    SeenByANode, Taken, Unclear,
+};
+use super::*;
+use crate::services::already_known_tests::one;
+use crate::services::provider_entry_tests::bundle;
+use crate::services::providers::arcade::Arcade;
+use crate::services::{
+    arcade_test_options, mock_server, Arc, BananaBlocks, Bitails, Chain, Holding, MockServer,
+    PostTxResultForTxid, Services, ServicesOptions, WalletServices, WhatsOnChain,
+    PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
+    PROVIDER_WHATSONCHAIN,
+};
+
+const RIVAL: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+fn at() -> DateTime<Utc> {
+    DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+}
+
+/// What the real provider client of `name` hands on of a post of `txids` to
+/// its service at `url`.
+async fn posted(name: &str, url: &str, beef: &[u8], txids: &[String]) -> PostBeefResult {
+    match name {
+        "ArcadeV2" => {
+            let arcade = Arcade::new(url, None, None).unwrap();
+            arcade.post_beef(beef, txids).await
+        }
+        "ARC" => {
+            let arc = Arc::new(url, None, None).unwrap();
+            arc.post_beef(beef, txids).await
+        }
+        "WoC" => {
+            let woc = WhatsOnChain::with_base_url(Chain::Main, url);
+            woc.post_beef(beef, txids).await
+        }
+        "Bitails" => {
+            let bitails = Bitails::with_base_url(Chain::Main, &format!("{url}/"));
+            bitails.post_beef(beef, txids).await
+        }
+        other => panic!("no service {other}"),
+    }
+    .unwrap()
+}
+
+/// A server that answers every request of `method` with `http` and `body`.
+async fn answering(method: &str, http: usize, body: &str) -> MockServer {
+    let mut server = mock_server().await;
+    server
+        .mock(method, mockito::Matcher::Any)
+        .with_status(http)
+        .with_header("content-type", "application/json")
+        .with_body(body)
+        .create_async()
+        .await;
+    server
+}
+
+/// The word a person may be shown where `name` answers a post of one
+/// transaction with `http` and `body`.
+async fn heard(name: &str, http: usize, body: &str) -> HeardWord {
+    let (beef, txid, _) = one();
+    let server = answering("POST", http, body).await;
+    let result = posted(name, &server.url(), &beef, std::slice::from_ref(&txid)).await;
+    HeardWord::of_post(&result, &txid, at())
+}
+
+/// A broadcaster's document about the posted transaction: a status word, a
+/// code where there is one, and the text `why`.
+fn document(word: &str, code: impl Into<Option<u16>>) -> String {
+    let mut document = json!({"txid": one().1, "txStatus": word, "extraInfo": "why"});
+    if let Some(code) = code.into() {
+        document["status"] = json!(code);
+    }
+    document.to_string()
+}
+
+/// A broadcaster's refusal with a code and no word.
+fn refusal(code: u16, text: &str) -> String {
+    json!({"status": code, "detail": text}).to_string()
+}
+
+/// What `WhatsOnChain` relays of its node's answer.
+fn relayed(text: &str) -> String {
+    json!(format!("unexpected response code 500: {text}")).to_string()
+}
+
+/// What Bitails relays of its node's answer.
+fn bitails(code: impl Into<Value>, text: &str) -> String {
+    json!([{"error": {"code": code.into(), "message": text}}]).to_string()
+}
+
+/// (the service, the HTTP code, the body, the kind, the text shown)
+type Case = (&'static str, usize, String, HeardKind, Option<&'static str>);
+
+/// Every answer about a transaction that a post of it alone can be given.
+#[rustfmt::skip]
+fn answers() -> Vec<Case> {
+    let why = Some("why");
+    let mut cases = Vec::new();
+    // ARC and Arcade, a 2xx: the word, and its code where the word refuses.
+    for name in ["ARC", "ArcadeV2"] {
+        let arc = name == "ARC";
+        for (word, kind, text) in [
+            ("SEEN_ON_NETWORK", SeenByANode, None),
+            ("SEEN_MULTIPLE_NODES", SeenByANode, None),
+            ("MINED", Mined, None),
+            ("IMMUTABLE", Mined, None),
+            ("STUMP_PROCESSING", Mined, None),
+            ("RECEIVED", Taken, None),
+            ("PENDING_RETRY", Taken, None),
+            ("SENT_TO_NETWORK", Taken, None),
+            ("ACCEPTED_BY_NETWORK", Taken, None),
+            ("DOUBLE_SPEND_ATTEMPTED", DoubleSpend, why),
+            ("SEEN_IN_ORPHAN_MEMPOOL", MissingInputs, None),
+            ("UNKNOWN", Unclear, None),
+            ("MINED_IN_STALE_BLOCK", Unclear, None),
+            ("NEVER_HEARD_OF", Unclear, None),
+            ("", Unclear, None),
+        ] {
+            cases.push((name, 200, document(word, 200), kind, text));
+        }
+        // Words that ARC alone defines.
+        for word in ["QUEUED", "STORED", "ANNOUNCED_TO_NETWORK", "REQUESTED_BY_NETWORK"] {
+            let kind = if arc { Taken } else { Unclear };
+            cases.push((name, 200, document(word, 200), kind, None));
+        }
+        let no_ground = if arc { (Refused, why) } else { (Unclear, None) };
+        for word in ["REJECTED", "INVALID", "MALFORMED"] {
+            cases.push((name, 200, document(word, None), no_ground.0, no_ground.1));
+        }
+        cases.push((name, 200, document("REJECTED", 200), no_ground.0, no_ground.1));
+        for (code, kind, text) in [
+            (460, Refused, why),
+            (461, Invalid, why),
+            (462, Invalid, why),
+            (463, Invalid, why),
+            (464, Invalid, why),
+            (465, FeeOrPolicy, why),
+            (466, DoubleSpend, why),
+            (467, Refused, why),
+            (468, Refused, why),
+            (469, Refused, why),
+            (471, FeeOrPolicy, why),
+            (472, FeeOrPolicy, why),
+            (473, FeeOrPolicy, why),
+            (475, Refused, why),
+            (476, Unclear, None),
+            (500, Unclear, None),
+        ] {
+            cases.push((name, 200, document("REJECTED", code), kind, text));
+        }
+    }
+    cases.push(("ArcadeV2", 200, document("REJECTED", 0), Unclear, None));
+
+    // A refused post. ARC gives the code as the HTTP status, Arcade under 400.
+    for (code, kind, text) in [
+        (460, Refused, why),
+        (461, Invalid, why),
+        (462, Invalid, why),
+        (463, Invalid, why),
+        (464, Invalid, why),
+        (465, FeeOrPolicy, why),
+        (466, DoubleSpend, why),
+        (467, Refused, why),
+        (468, Refused, why),
+        (469, Refused, why),
+    ] {
+        cases.push(("ARC", code.into(), refusal(code, "why"), kind, text));
+        cases.push(("ArcadeV2", 400, refusal(code, "why"), kind, text));
+    }
+    let timed_out = refusal(469, "BEEF verification timed out");
+    cases.push(("ARC", 469, timed_out.clone(), Unclear, None));
+    cases.push(("ArcadeV2", 400, timed_out, Unclear, None));
+    // The codes the provider does not read as ARC's refusal of the post.
+    for code in [400, 401, 403, 404, 408, 409, 413, 422, 429, 471, 472, 473, 500, 503] {
+        cases.push(("ARC", code.into(), refusal(code, "why"), Unclear, None));
+    }
+    for code in [471, 472, 473] {
+        cases.push(("ArcadeV2", 400, refusal(code, "why"), FeeOrPolicy, why));
+    }
+    cases.push(("ArcadeV2", 400, refusal(476, "why"), Refused, why));
+    cases.push(("ArcadeV2", 400, r#"{"error":"why"}"#.into(), Refused, why));
+    cases.push(("ArcadeV2", 400, String::new(), Refused, None));
+    for http in [429, 500, 503] {
+        cases.push(("ArcadeV2", http, refusal(465, "why"), Unclear, None));
+    }
+
+    // The explorers: a success, and the node's own word under a refusal.
+    cases.push(("WoC", 200, json!(one().1).to_string(), SeenByANode, None));
+    cases.push(("Bitails", 201, json!([{"txid": one().1}]).to_string(), SeenByANode, None));
+    for (text, kind) in [
+        ("Transaction already in the mempool", SeenByANode),
+        ("16: mandatory-script-verify-flag-failed", Invalid),
+        ("64: scriptpubkey", FeeOrPolicy),
+        ("65: dust", FeeOrPolicy),
+        ("66: mempool min fee not met", FeeOrPolicy),
+        ("258: txn-mempool-conflict", DoubleSpend),
+        ("txn-mempool-conflict", DoubleSpend),
+        ("Missing inputs", MissingInputs),
+        ("txn-mempool-conflict check timed out", Unclear),
+        ("18: txn-double-spend-detected", Unclear),
+        ("256: absurdly-high-fee", Unclear),
+        ("Work queue depth exceeded", Unclear),
+    ] {
+        let shown = (!matches!(kind, SeenByANode | Unclear)).then_some(text);
+        cases.push(("WoC", 400, relayed(text), kind, shown));
+        let code = if kind == MissingInputs { -25 } else { -26 };
+        cases.push(("Bitails", 201, bitails(code, text), kind, shown));
+    }
+    cases.push(("WoC", 400, relayed("Transaction already in block chain"), Mined, None));
+    cases.push(("Bitails", 201, bitails(-27, "already-in-mempool"), SeenByANode, None));
+    cases.push(("Bitails", 201, bitails("ECONNRESET", "16: reset"), Unclear, None));
+    for http in [429, 500, 502] {
+        cases.push(("WoC", http, relayed("66: mempool min fee not met"), Unclear, None));
+        cases.push(("Bitails", http, bitails(-26, "66: mempool min fee not met"), Unclear, None));
+    }
+    cases
+}
+
+/// Every answer has its kind, and the text a person is shown is there where
+/// the kind allows one and nowhere else.
+#[tokio::test]
+async fn every_answer_of_every_service_has_its_kind() {
+    for (name, http, body, kind, text) in answers() {
+        let word = heard(name, http, &body).await;
+        assert_eq!(word.kind, kind, "{name} {http} {body}");
+        assert_eq!(word.text.as_deref(), text, "{name} {http} {body}");
+        assert_eq!(word.at, at());
+    }
+}
+
+/// The members of a batch: the word is the one the question after the post
+/// was given, and with none there is no answer about the payment.
+#[tokio::test]
+async fn a_batch_members_kind_is_the_question_afters() {
+    let b = bundle();
+    let batch = r#"{"duplicates":0,"submitted":2,"total":2}"#;
+    let named = std::slice::from_ref(&b.t);
+    for (word, code, kind) in [
+        ("SEEN_ON_NETWORK", 0, SeenByANode),
+        ("REJECTED", 465, FeeOrPolicy),
+        ("REJECTED", 476, Unclear),
+        ("", 404, NoAnswer),
+        ("", 503, NoAnswer),
+    ] {
+        let mut server = answering("POST", 202, batch).await;
+        let http = if word.is_empty() { code } else { 200 };
+        let body = json!({"txid": b.t, "txStatus": word, "status": code, "extraInfo": "why"});
+        server
+            .mock("GET", format!("/tx/{}", b.t).as_str())
+            .with_status(http)
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let result = posted("ArcadeV2", &server.url(), &b.beef, named).await;
+        let word = HeardWord::of_post(&result, &b.t, at());
+        assert_eq!(word.kind, kind, "{body}");
+        assert_eq!(word.text.is_some(), kind == FeeOrPolicy, "{body}");
+        // The other member was asked nothing: accepted, and no word of it.
+        let other = HeardWord::of_post(&result, &b.a, at());
+        assert_eq!((other.kind, other.text), (NoAnswer, None), "{body}");
+    }
+    // A batch refused whole names nobody.
+    let server = answering("POST", 400, &refusal(465, "why")).await;
+    let result = posted("ArcadeV2", &server.url(), &b.beef, named).await;
+    for txid in [&b.a, &b.t] {
+        let word = HeardWord::of_post(&result, txid, at());
+        assert_eq!((word.kind, word.text), (Unclear, None));
+    }
+}
+
+/// No byte left is no answer; a connection that ends with no answer cannot
+/// be told from a service's fault, whichever service it is.
+#[tokio::test]
+async fn silence_shows_no_reason() {
+    let (beef, txid, _) = one();
+    let named = std::slice::from_ref(&txid);
+    for name in ["ArcadeV2", "ARC", "WoC", "Bitails"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let silent = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 1024]).await;
+        });
+        let result = posted(name, &url, &beef, named).await;
+        silent.await.unwrap();
+        let word = HeardWord::of_post(&result, &txid, at());
+        assert_eq!((word.kind, word.text), (Unclear, None), "{name}");
+
+        // Nobody listens there any more.
+        let result = posted(name, &url, &beef, named).await;
+        let word = HeardWord::of_post(&result, &txid, at());
+        assert_eq!((word.kind, word.text), (NoAnswer, None), "{name}");
+    }
+}
+
+/// Asked by the id: not having it is a kind of its own at every source, a
+/// word has the kind it has at a post, and a fault is unclear.
+#[tokio::test]
+async fn a_question_by_the_id_has_its_kind() {
+    let txid = one().1;
+    let named = std::slice::from_ref(&txid);
+    let ask = |name: &'static str, url: String| async move {
+        let asked = match name {
+            "ARC" => {
+                return Arc::new(url, None, None)
+                    .unwrap()
+                    .ask_by_id(&named[0])
+                    .await
+            }
+            "ArcadeV2" => {
+                let arcade = Arcade::new(url, None, None).unwrap();
+                arcade.get_status_for_txids(named).await
+            }
+            "WoC" => {
+                let woc = WhatsOnChain::with_base_url(Chain::Main, &url);
+                woc.get_status_for_txids(named).await
+            }
+            "Bitails" => {
+                let bitails = Bitails::with_base_url(Chain::Main, &format!("{url}/"));
+                bitails.get_status_for_txids(named).await
+            }
+            _ => {
+                let index = BananaBlocks::with_base_unshared(&url);
+                index.get_status_for_txids(named).await
+            }
+        };
+        asked.map_or(ByIdAnswer::CannotSay, |a| a.answer_by_id(name, &named[0]))
+    };
+    let unknown = json!([{"txid": txid, "error": "unknown"}]).to_string();
+    for (name, method, http, body, kind) in [
+        ("ArcadeV2", "GET", 404, String::new(), NotHere),
+        ("ARC", "GET", 404, String::new(), NotHere),
+        ("WoC", "POST", 200, unknown, NotHere),
+        ("Bitails", "GET", 404, String::new(), NotHere),
+        ("BananaBlocks", "GET", 404, String::new(), NotHere),
+        ("ArcadeV2", "GET", 503, String::new(), Unclear),
+        ("ARC", "GET", 200, document("MINED", 200), Mined),
+        (
+            "ArcadeV2",
+            "GET",
+            200,
+            document("REJECTED", 465),
+            FeeOrPolicy,
+        ),
+        ("ArcadeV2", "GET", 200, document("REJECTED", None), Unclear),
+    ] {
+        let server = answering(method, http, &body).await;
+        let answer = ask(name, server.url()).await;
+        let word = HeardWord::of_question(name, &answer, at());
+        assert_eq!(word.kind, kind, "{name} {http} {body}");
+        assert_eq!(word.text.is_some(), kind == FeeOrPolicy, "{name} {body}");
+    }
+}
+
+/// An answer that cannot be told from a fault shows nothing the service
+/// wrote: no text, and no word it made up.
+#[tokio::test]
+async fn an_unclear_answer_carries_no_text() {
+    let mut unclear = 0;
+    for (name, http, body, kind, _) in answers() {
+        if kind != Unclear {
+            continue;
+        }
+        unclear += 1;
+        let word = heard(name, http, &body).await;
+        assert_eq!(word.kind, Unclear, "{name} {http} {body}");
+        let shown = serde_json::to_string(&word).unwrap();
+        for written in ["why", "timed out", "min fee", "NEVER_HEARD_OF", "txn-"] {
+            assert!(!shown.contains(written), "{name} {http}: {shown}");
+        }
+    }
+    assert!(unclear > 40, "{unclear}");
+}
+
+/// The word is read first: an old refusal's code and text beside a newer
+/// accepting word make no refusal, and are not shown as one.
+#[tokio::test]
+async fn an_accepting_word_beside_an_old_refusals_code_is_a_take() {
+    for name in ["ArcadeV2", "ARC"] {
+        for (word, kind) in [
+            ("RECEIVED", Taken),
+            ("SEEN_ON_NETWORK", SeenByANode),
+            ("MINED", Mined),
+        ] {
+            let word = heard(name, 200, &document(word, 465)).await;
+            assert_eq!((word.kind, word.text), (kind, None), "{name}");
+        }
+    }
+}
+
+/// A refusal that gives no ground says that it is one and no more.
+#[tokio::test]
+async fn a_refusal_that_gives_no_ground_is_not_called_invalid() {
+    for (name, http, body) in [
+        ("ArcadeV2", 400, "why".to_string()),
+        ("ArcadeV2", 400, r#"{"error":"why"}"#.to_string()),
+        ("ARC", 200, document("REJECTED", None)),
+        ("ARC", 200, document("INVALID", None)),
+        ("ARC", 467, refusal(467, "why")),
+    ] {
+        let word = heard(name, http, &body).await;
+        assert_eq!(word.kind, Refused, "{name} {http} {body}");
+        assert_eq!(word.text.as_deref(), Some("why"), "{name} {http} {body}");
+    }
+}
+
+/// The node's fee refusal, relayed, is a reason; the same words in a timeout
+/// of the explorer's own are none.
+#[tokio::test]
+async fn an_explorers_fee_refusal_is_told_from_its_timeout() {
+    let fee = "66: mempool min fee not met";
+    for (name, http, refused, late, timeout) in [
+        ("WoC", 400, relayed(fee), 504, format!("{fee}: timed out")),
+        (
+            "Bitails",
+            201,
+            bitails(-26, fee),
+            201,
+            bitails("ETIMEDOUT", fee),
+        ),
+    ] {
+        let word = heard(name, http, &refused).await;
+        assert_eq!(word.kind, FeeOrPolicy, "{name}");
+        assert_eq!(word.text.as_deref(), Some(fee), "{name}");
+        let word = heard(name, late, &timeout).await;
+        assert_eq!((word.kind, word.text), (Unclear, None), "{name}");
+    }
+}
+
+/// A text is cut at its bound, at a character's end; of the rivals named, at
+/// most four are kept, and only what is a transaction's id.
+#[tokio::test]
+async fn a_long_text_is_cut_on_a_character() {
+    let long = format!("x{}", "é".repeat(TEXT_MAX_BYTES));
+    let word = heard("ArcadeV2", 400, &refusal(461, &long)).await;
+    let text = word.text.unwrap();
+    assert_eq!(text.len(), TEXT_MAX_BYTES - 1);
+    assert!(long.starts_with(&text));
+
+    let mut named = vec![RIVAL.to_string(), "<b>pay here</b>".to_string()];
+    named.extend((1..6).map(|n| format!("{n:064x}")));
+    let body = json!({"status": 466, "detail": "why", "competingTxs": named}).to_string();
+    for (name, http) in [("ArcadeV2", 400), ("ARC", 466)] {
+        let word = heard(name, http, &body).await;
+        assert_eq!(word.kind, DoubleSpend, "{name}");
+        assert_eq!(word.rivals.len(), RIVALS_MAX, "{name}");
+        assert_eq!(word.rivals[0], RIVAL, "{name}");
+        assert_eq!(word.rivals[1], format!("{:064x}", 1), "{name}");
+    }
+    // A double spend with none named has none.
+    let word = heard("ARC", 466, &refusal(466, "why")).await;
+    assert_eq!((word.kind, word.rivals), (DoubleSpend, vec![]));
+}
+
+/// A host's own service says only what it marks on an entry.
+#[test]
+fn a_hosts_own_result_has_the_kind_it_marks() {
+    let txid = one().1;
+    let entry = |status: &str, holding, taken_by, double_spend, orphan_mempool| {
+        vec![PostTxResultForTxid {
+            txid: txid.clone(),
+            status: status.to_string(),
+            double_spend,
+            orphan_mempool,
+            competing_txs: double_spend.then(|| vec![RIVAL.to_string()]),
+            data: Some("why".to_string()),
+            service_error: false,
+            taken_by,
+            holding,
+            block_hash: None,
+            block_height: None,
+            notes: Vec::new(),
+        }]
+    };
+    let ok = |taken_by| entry("success", Holding::Holds, taken_by, false, false);
+    let no = |double_spend, orphan| {
+        let holding = Holding::DoesNotHold;
+        entry("error", holding, TakenBy::Broadcaster, double_spend, orphan)
+    };
+    let unmarked = entry("error", Holding::NotKnown, TakenBy::Broadcaster, true, true);
+    let why = Some("why");
+    for (txid_results, kind, text) in [
+        (ok(TakenBy::Broadcaster), Taken, None),
+        (ok(TakenBy::Node), SeenByANode, None),
+        (ok(TakenBy::Block), Mined, None),
+        (no(true, false), DoubleSpend, why),
+        (no(false, true), MissingInputs, why),
+        (no(false, false), Refused, why),
+        (unmarked, Unclear, None),
+        // A call that ended in an error, or an answer about others.
+        (Vec::new(), NoAnswer, None),
+    ] {
+        let result = PostBeefResult {
+            answers: Default::default(),
+            name: "a host's".to_string(),
+            status: "error".to_string(),
+            txid_results,
+            error: None,
+            notes: Vec::new(),
+        };
+        let word = HeardWord::of_post(&result, &txid, at());
+        assert_eq!((word.kind, word.text.as_deref()), (kind, text));
+        assert_eq!(word.rivals.len(), usize::from(kind == DoubleSpend));
+        assert_eq!(word.service, "a host's");
+    }
+}
+
+/// A service is shown by one name, whichever of its names it is given by,
+/// and every instance a post goes to is in the table with its own kind.
+#[test]
+#[allow(deprecated)]
+fn a_service_is_shown_by_one_name() {
+    let nobody = "http://127.0.0.1:9";
+    let classic = ServicesOptions::mainnet()
+        .with_classic_arc(nobody, None)
+        .with_gorillapool(nobody, None);
+    let mut shown = Vec::new();
+    for options in [arcade_test_options(), classic] {
+        let services = Services::with_options(Chain::Main, options).unwrap();
+        for instance in services.post_instances().unwrap() {
+            let (name, kind) = service(&instance.name);
+            assert_eq!(kind, instance.kind, "{}", instance.name);
+            shown.push(name.to_string());
+        }
+    }
+    let kept = [
+        PROVIDER_ARCADE_V2,
+        PROVIDER_BITAILS,
+        PROVIDER_WHATSONCHAIN,
+        PROVIDER_TAAL_ARC,
+        PROVIDER_GORILLAPOOL_ARC,
+        PROVIDER_BITAILS,
+        PROVIDER_WHATSONCHAIN,
+    ];
+    assert_eq!(shown, kept.map(|name| service(name).0));
+    let names = ["Arcade", "Bitails", "WhatsOnChain", "TAAL", "GorillaPool"];
+    assert_eq!(shown[..5], names);
+    assert_eq!(service("a host's"), ("a host's", PostInstanceKind::Host));
+}

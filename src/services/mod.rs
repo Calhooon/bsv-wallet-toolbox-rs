@@ -35,7 +35,7 @@
 //! ```
 
 #[cfg(test)]
-mod already_known_tests;
+pub(crate) mod already_known_tests;
 pub mod broadcast_memory;
 pub mod cadence;
 pub mod collection;
@@ -52,7 +52,7 @@ mod network_post_tests;
 mod outward_bounds_tests;
 pub mod post_answer;
 #[cfg(test)]
-mod provider_entry_tests;
+pub(crate) mod provider_entry_tests;
 pub mod providers;
 #[allow(clippy::module_inception)]
 pub mod services;
