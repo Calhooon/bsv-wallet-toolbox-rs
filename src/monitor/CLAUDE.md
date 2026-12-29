@@ -365,7 +365,7 @@ Recovers transactions that were incorrectly marked as failed.
 
 `UnfailTask::new(storage, services).without_recheck()` leaves step 6 out and nothing else (`MonitorStorage::un_fail_without_recheck`; a remote store refuses it). The default is the whole pass.
 
-Beside `purge`: a host may leave it on. It deletes a request reading `failed`, `invalid` or `doubleSpend` untouched for its age (30 days), but that of a payment that still stands; steps 1 to 4 need them, but a pass stamps each request it asks about (hourly, then daily; 20 a pass), so one that is asked about never reaches that age. One nobody asked about for 30 days (the task off, or the host stopped) may be deleted before its turn, and that payment is then raised by nothing but its own proof or a take. Keep `max_age_days` at 2 or more. The records of withheld outputs and the notes of unreadable payments are left by it. Witnesses: `tests/unfail_without_recheck_tests.rs`.
+Beside `purge`: a host may leave it on. It leaves the request of a payment that still stands, and deletes one reading `failed`, `invalid` or `doubleSpend` at its age (30 days), counted from the payment's end: the write that ends a payment stamps its request. Steps 1 to 4 need them, but a pass stamps each request it asks about (hourly, then daily; 20 a pass), so one that is asked about never reaches that age. One nobody asked about for 30 days from its end (the task off, or the host stopped) may be deleted before its turn, and that payment is then raised by nothing but its own proof or a take. Keep `max_age_days` at 2 or more. The records of withheld outputs and the notes of unreadable payments are left by it. Witnesses: `tests/unfail_without_recheck_tests.rs`.
 
 ### Extended Tasks
 
