@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::monitor::ArcadeMonitorConfig;
 use crate::services::mock::MockWalletServices;
+use crate::storage::sqlx::stream_take_tests::PanickingServices;
 use crate::storage::{StorageSqlx, WalletStorageProvider, WalletStorageWriter};
 
 type TestMonitor = Monitor<StorageSqlx, MockWalletServices>;
@@ -241,10 +242,7 @@ async fn a_proof_pass_that_panics_is_made_again_without_a_new_header() {
     assert!(!task.trigger_flag().load(Ordering::SeqCst));
 
     a_request(&storage, &"ab".repeat(32), "unmined").await;
-    sqlx::query("UPDATE proven_tx_reqs SET history = X'ff'")
-        .execute(storage.writer())
-        .await
-        .unwrap();
+    storage.set_services(Arc::new(PanickingServices));
     task.trigger();
     caught(task.run()).await.expect_err("the pass panics");
     assert!(task.trigger_flag().load(Ordering::SeqCst));

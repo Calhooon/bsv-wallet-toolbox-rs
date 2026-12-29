@@ -1,0 +1,309 @@
+//! A pass over many rows leaves the one it cannot read, whatever column cannot
+//! be read, names it in one warning, and does the others.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::ended_line::Ended;
+use super::proof_attempt_backstop_tests::{attempts_of, nobody_holds, seed_broadcast};
+use super::reorg_tests::{insert_proven, single_leaf_bump, storage};
+use super::stored_index_tests::warnings::Warnings;
+use super::stored_index_tests::{free, two_coins, unspent, write};
+use super::{monitor_state, stored_spenders, StorageSqlx};
+use crate::services::mock::MockWalletServices;
+use crate::storage::{
+    AuthId, FindOutputBasketsArgs, FindProvenTxReqsArgs, MonitorStorage, WalletStorageProvider,
+    WalletStorageReader, WalletStorageWriter,
+};
+
+/// Each column of a coin's row that a pass over closed coins reads, holding
+/// what is none of its own.
+const COINS: [&str; 5] = [
+    "vout = -1",
+    "vout = 0.5",
+    "satoshis = 0.5",
+    "locking_script = 7",
+    "txid = X'01'",
+];
+
+/// The one warning heard names `row`.
+fn named(heard: &Warnings, row: &str, of: &str) {
+    let said = heard.with("cannot be read");
+    assert_eq!(said.len(), 1, "{of}: {said:?}");
+    assert!(
+        said[0].contains(&format!("the row of {row} cannot be read")),
+        "{of}: {said:?}"
+    );
+}
+
+async fn count(s: &StorageSqlx, sql: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {sql}")))
+        .fetch_one(s.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_ended_payment_gives_back_every_coin_but_the_one_that_cannot_be_read() {
+    let (heard, _guard) = Warnings::heard();
+    // The amount too, which a coin given back is counted by.
+    for change in COINS
+        .into_iter()
+        .filter(|change| !change.starts_with("txid"))
+    {
+        let s = two_coins("6", true).await;
+        let services = unspent(&s);
+        write(
+            &s,
+            &format!("UPDATE outputs SET {change} WHERE output_id = 1"),
+        )
+        .await;
+        let mut ended = Ended::default();
+        ended.with_it.push((2, Some("b2".repeat(32))));
+        let settled = s.settle_ended(Some(services.as_ref()), &ended).await;
+        assert_eq!((settled.restored, settled.kept), (1, 1), "{change}");
+        assert_eq!(free(&s).await, [2], "{change}");
+        named(&heard, "output 1", change);
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_opens_every_closed_output_but_the_one_that_cannot_be_read() {
+    let (heard, _guard) = Warnings::heard();
+    for change in COINS
+        .into_iter()
+        .filter(|change| !change.starts_with("satoshis"))
+    {
+        let s = two_coins("6", false).await;
+        let mut conn = s.writer().acquire().await.unwrap();
+        let now = chrono::Utc::now();
+        stored_spenders::record_withheld_of(&mut conn, &"a1".repeat(32), now)
+            .await
+            .unwrap();
+        drop(conn);
+        unspent(&s);
+        write(
+            &s,
+            &format!("UPDATE outputs SET {change} WHERE output_id = 1"),
+        )
+        .await;
+        s.un_fail()
+            .await
+            .unwrap_or_else(|e| panic!("{change}: {e}"));
+        assert_eq!(free(&s).await, [2], "{change}");
+        named(&heard, "output 1", change);
+        // Its record stays, for the pass after its row is put right.
+        let kept = "monitor_events WHERE event = 'outputWithheld'";
+        assert_eq!(count(&s, kept).await, 1, "{change}");
+    }
+}
+
+/// The passes over requests: the one that sends, the one that asks for proofs
+/// and the listing, each over three requests of which the first cannot be read.
+#[tokio::test]
+async fn a_request_that_cannot_be_read_holds_up_no_other() {
+    let (heard, _guard) = Warnings::heard();
+    for change in [
+        "notified = 0.5",
+        "notified = 'x'",
+        "history = X'01'",
+        "created_at = 'x'",
+    ] {
+        for pass in ["send", "proof"] {
+            let s = storage().await;
+            let mut txids = Vec::new();
+            for seed in ["c1", "c2", "c3"] {
+                txids.push(seed_broadcast(&s, seed, 0).await.txid);
+            }
+            nobody_holds(&s, &txids[0]);
+            if pass == "send" {
+                // What they are built on is not held: a bundle was kept with each.
+                let kept = hex::encode(bsv_rs::transaction::Beef::new().to_binary().unwrap());
+                write(
+                    &s,
+                    &format!("UPDATE proven_tx_reqs SET input_beef = X'{kept}'"),
+                )
+                .await;
+                write(
+                    &s,
+                    "UPDATE transactions SET status = 'sending' WHERE status = 'unproven'",
+                )
+                .await;
+                write(&s, "UPDATE proven_tx_reqs SET status = 'unsent', created_at = '2020-01-01T00:00:00Z', updated_at = '2020-01-01T00:00:00Z'").await;
+            }
+            write(
+                &s,
+                &format!("UPDATE proven_tx_reqs SET {change} WHERE proven_tx_req_id = 1"),
+            )
+            .await;
+            heard.with("");
+            if pass == "send" {
+                s.send_waiting_transactions(Duration::ZERO).await.unwrap();
+            } else {
+                s.ask_for_proof_next(&txids[1]).await.unwrap();
+                s.ask_for_proof_next(&txids[2]).await.unwrap();
+                s.synchronize_transaction_statuses().await.unwrap();
+            }
+            named(&heard, "provenTxReq 1", &format!("{change} {pass}"));
+            let mut done = Vec::new();
+            for txid in &txids {
+                let (word, attempts) = attempts_of(&s, txid).await;
+                done.push(if pass == "send" {
+                    word
+                } else {
+                    attempts.to_string()
+                });
+            }
+            let all = match pass {
+                "send" => ["unsent", "unmined", "unmined"],
+                _ => ["0", "1", "1"],
+            };
+            assert_eq!(done, all, "{change} {pass}");
+            let read = s.find_proven_tx_reqs(FindProvenTxReqsArgs::default()).await;
+            let read = read.unwrap().into_iter().map(|req| req.proven_tx_req_id);
+            let read: Vec<_> = read.filter(|id| *id < 4).collect();
+            assert_eq!(read, [2, 3], "{change} {pass}");
+            named(&heard, "provenTxReq 1", &format!("{change}, a listing"));
+        }
+    }
+}
+
+/// The unfail pass over ended requests, asked of a request whose txid is none.
+#[tokio::test]
+async fn an_ended_request_of_no_txid_holds_up_no_other() {
+    let (heard, _guard) = Warnings::heard();
+    let s = storage().await;
+    for seed in ["c1", "c2"] {
+        seed_broadcast(&s, seed, 0).await;
+    }
+    let services = Arc::new(MockWalletServices::new());
+    WalletStorageProvider::set_services(&s, services);
+    write(
+        &s,
+        "UPDATE proven_tx_reqs SET status = 'doubleSpend', updated_at = '2020-01-01T00:00:00Z'",
+    )
+    .await;
+    write(
+        &s,
+        "UPDATE proven_tx_reqs SET txid = X'01' WHERE proven_tx_req_id = 1",
+    )
+    .await;
+    s.un_fail().await.unwrap();
+    named(&heard, "provenTxReq 1", "unfail");
+    let waits = "proven_tx_reqs WHERE status = 'doubleSpend' AND proven_tx_req_id = 1";
+    assert_eq!(count(&s, waits).await, 1);
+    let recovered = "proven_tx_reqs WHERE status = 'unmined' AND proven_tx_req_id = 2";
+    assert_eq!(count(&s, recovered).await, 1);
+}
+
+/// The proofs owed a second look, and the paths a compaction takes.
+#[tokio::test]
+async fn a_note_and_a_path_that_cannot_be_read_hold_up_no_other() {
+    let (heard, _guard) = Warnings::heard();
+    let s = storage().await;
+    for (n, txid) in ["c3".repeat(32), "c5".repeat(32)].iter().enumerate() {
+        insert_proven(
+            &s,
+            txid,
+            50,
+            &"d4".repeat(32),
+            &[1],
+            &single_leaf_bump(50, txid),
+        )
+        .await;
+        let key = format!("proof_to_confirm:{txid}");
+        write(
+            &s,
+            &format!("INSERT INTO monitor_state (key, value) VALUES ('{key}', {n} + 1)"),
+        )
+        .await;
+    }
+    write(&s, "UPDATE monitor_state SET value = 0.5 WHERE value = 1").await;
+    let mut conn = s.pool().acquire().await.unwrap();
+    let owed = monitor_state::owed_proof_checks_on(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(owed, [("c5".repeat(32), 2)]);
+    named(&heard, &format!("txid {}", "c3".repeat(32)), "a note");
+}
+
+/// The commissions still owed, one of them of no amount.
+#[tokio::test]
+async fn a_commission_that_cannot_be_read_is_left_out_of_what_is_owed() {
+    let (heard, _guard) = Warnings::heard();
+    for held in ["-1", "2100000000000001", "0.5"] {
+        let s = storage().await;
+        seed_broadcast(&s, "c1", 0).await;
+        for (of, satoshis) in [(1, 5), (2, 6)] {
+            s.insert_commission(1, of, satoshis, &[0x51], "k")
+                .await
+                .unwrap();
+        }
+        write(
+            &s,
+            &format!("UPDATE commissions SET satoshis = {held} WHERE commission_id = 1"),
+        )
+        .await;
+        let owed = s.get_unredeemed_commissions(1).await.unwrap();
+        let owed: Vec<_> = owed.iter().map(|c| c.satoshis).collect();
+        assert_eq!(owed, [6], "{held}");
+        named(&heard, "commission 1", held);
+    }
+}
+
+/// The certificates, the baskets and the monitor's events, one row of each with
+/// a column that cannot be read, a certificate's field among them: the others
+/// are listed.
+#[tokio::test]
+async fn a_listing_answers_every_row_but_the_one_that_cannot_be_read() {
+    let (heard, _guard) = Warnings::heard();
+    for (change, row) in [
+        (
+            "certificates SET signature = X'01' WHERE certificate_id = 2",
+            "certificate 2",
+        ),
+        (
+            "certificate_fields SET field_value = X'01' WHERE certificate_id = 2",
+            "certificate 2",
+        ),
+        (
+            "output_baskets SET updated_at = 'no date' WHERE basket_id = 2",
+            "outputBasket 2",
+        ),
+        (
+            "monitor_events SET details = X'01' WHERE event_id = 2",
+            "event 2",
+        ),
+    ] {
+        let s = storage().await;
+        let (user, _) = s.find_or_insert_user("02aa").await.unwrap();
+        let (user, auth) = (user.user_id, AuthId::with_user_id("02aa", user.user_id));
+        for i in 1..=3 {
+            for sql in [
+                format!("INSERT INTO certificates (user_id, type, serial_number, certifier, subject, revocation_outpoint, signature) VALUES ({user}, 't', 's{i}', 'c', 'j', 'o', 'g')"),
+                format!("INSERT INTO certificate_fields (user_id, certificate_id, field_name, field_value, master_key) VALUES ({user}, {i}, 'n', 'v', 'k')"),
+                format!("INSERT INTO output_baskets (basket_id, user_id, name) VALUES ({i}, {user}, 'b{i}') ON CONFLICT DO UPDATE SET name = 'b{i}'"),
+                format!("INSERT INTO monitor_events (event, details) VALUES ('e{i}', 'd')"),
+            ] {
+                write(&s, &sql).await;
+            }
+        }
+        write(&s, &format!("UPDATE {change}")).await;
+        let args = serde_json::from_str(r#"{"certifiers": [], "types": []}"#).unwrap();
+        let listed = s.list_certificates(&auth, args).await.unwrap().certificates;
+        let baskets = s
+            .find_output_baskets(&auth, FindOutputBasketsArgs::default())
+            .await
+            .unwrap();
+        let events = s.get_monitor_events(10, None).await.unwrap();
+        let left = |table: &str| 3 - usize::from(change.starts_with(table));
+        let read = (listed.len(), baskets.len(), events.len());
+        let all = (
+            left("certificate"),
+            left("output_baskets"),
+            left("monitor_events"),
+        );
+        assert_eq!(read, all, "{change}");
+        named(&heard, row, change);
+    }
+}

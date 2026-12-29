@@ -16,6 +16,7 @@
 use super::offers::{waiting_after_post, whose_on, Met};
 use super::send_waiting::{history_object, keep_newest_notes};
 use super::{commit, Result, StorageSqlx};
+use crate::storage::sqlx::stored_rows::{self, one_more};
 
 /// The `what` of the door's note.
 pub(crate) const DOOR_POST_NOTE: &str = "doorPost";
@@ -85,7 +86,11 @@ impl StorageSqlx {
         };
         let sends = matches!(status.as_str(), "unsent" | "sending" | "unprocessed");
         let clock = own_request && sends;
-        let attempts = attempts.saturating_add(i64::from(clock));
+        let attempts = if clock {
+            one_more(attempts)
+        } else {
+            stored_rows::attempts(attempts)
+        };
         let now = chrono::Utc::now();
         let notes = instances
             .iter()

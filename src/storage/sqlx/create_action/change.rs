@@ -11,11 +11,24 @@ use crate::storage::fees::{
     calculate_transaction_size, fee_at_rate, DEFAULT_FEE_RATE_SAT_PER_KB,
     P2PKH_UNLOCKING_SCRIPT_LENGTH,
 };
+use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::kept_script::KeptScripts;
+use crate::storage::sqlx::stored_rows::{counted, fits};
 use sqlx::sqlite::SqliteConnection;
+
+/// What a sum that cannot be held is named by.
+const INPUTS: &str = "the action's inputs";
+const OUTPUTS: &str = "the action's outputs";
 
 /// P2PKH locking script length (25 bytes).
 pub(super) const P2PKH_LOCKING_SCRIPT_LENGTH: u32 = 25;
+
+/// The most change outputs one action makes, whatever its basket asks. Below
+/// it they end where the action's coins do; above it the later actions make
+/// the rest. A wallet signs a draft of this many by default
+/// (`WalletOptions::max_change_outputs`). This crate's own bound, where it
+/// differs from the reference's `generateChangeSdk.ts`.
+const MOST_CHANGE_OUTPUTS: usize = 1_000;
 
 /// A fixed input for fee calculation.
 #[derive(Debug, Clone)]
@@ -40,7 +53,25 @@ pub(super) struct GenerateChangeParams {
     pub(super) change_first_satoshis: u64,
     pub(super) change_locking_script_length: u32,
     pub(super) change_unlocking_script_length: u32,
-    pub(super) target_net_count: Option<i32>,
+    pub(super) target_net_count: Option<i64>,
+}
+
+/// A count of rows or of things in memory, never below 0: the difference of
+/// two is held.
+fn count(things: usize) -> i64 {
+    i64::try_from(things).unwrap_or(i64::MAX)
+}
+
+/// The index of the output of change after `made`, which come after the ones
+/// the caller asked for.
+fn next_vout(params: &GenerateChangeParams, made: &[ChangeOutput]) -> u32 {
+    counted(params.fixed_outputs.len().saturating_add(made.len()))
+}
+
+/// How many coins of change are wanted beside the `held` ones by a basket that
+/// asks `desired`; a count below nothing asks for none.
+fn change_wanted(desired: i32, held: usize) -> i64 {
+    i64::from(desired.max(0)).saturating_sub(count(held))
 }
 
 /// Result of change generation.
@@ -77,6 +108,12 @@ pub(super) async fn plan_change(
     scripts: &mut KeptScripts,
 ) -> Result<(GenerateChangeResult, String)> {
     let fee_rate = DEFAULT_FEE_RATE_SAT_PER_KB;
+    let minimum = change_basket.minimum_desired_utxo_value;
+    let minimum: u64 = fits(
+        format_args!("outputBasket {}", change_basket.basket_id),
+        "minimum_desired_utxo_value",
+        minimum,
+    )?;
 
     let params = GenerateChangeParams {
         fixed_inputs: extended_inputs
@@ -90,20 +127,19 @@ pub(super) async fn plan_change(
             .iter()
             .map(|o| FixedOutput {
                 satoshis: o.satoshis,
-                locking_script_length: o.locking_script.len() as u32,
+                locking_script_length: counted(o.locking_script.len()),
             })
             .collect(),
         fee_rate,
-        change_initial_satoshis: change_basket.minimum_desired_utxo_value as u64,
-        change_first_satoshis: std::cmp::max(
-            1,
-            (change_basket.minimum_desired_utxo_value / 4) as u64,
-        ),
+        // An output of change holds something, whatever its basket asks.
+        change_initial_satoshis: std::cmp::max(1, minimum),
+        change_first_satoshis: std::cmp::max(1, minimum / 4),
         change_locking_script_length: P2PKH_LOCKING_SCRIPT_LENGTH,
         change_unlocking_script_length: P2PKH_UNLOCKING_SCRIPT_LENGTH,
-        target_net_count: Some(
-            change_basket.number_of_desired_utxos - available_change_count as i32,
-        ),
+        target_net_count: Some(change_wanted(
+            change_basket.number_of_desired_utxos,
+            available_change_count,
+        )),
     };
 
     let derivation_prefix = rng.base64(16);
@@ -139,8 +175,8 @@ pub(super) async fn plan_change(
         .unwrap_or(false);
 
     let change_result = if caller_complete {
-        let in_sats: u64 = extended_inputs.iter().map(|i| i.satoshis).sum();
-        let out_sats: u64 = extended_outputs.iter().map(|o| o.satoshis).sum();
+        let in_sats = amounts::total(INPUTS, extended_inputs.iter().map(|i| i.satoshis))?;
+        let out_sats = amounts::total(OUTPUTS, extended_outputs.iter().map(|o| o.satoshis))?;
         let fundable = caller_inputs_permit_funding(args.inputs.as_deref().unwrap_or(&[]));
         let fee_required = caller_fixed_fee_required(&params);
         let plan = caller_complete_plan(in_sats, out_sats, fee_required, fundable);
@@ -279,8 +315,8 @@ fn caller_complete_plan(
     fee_required: u64,
     fundable: bool,
 ) -> CallerCompletePlan {
-    let covers_outputs = in_sats >= out_sats;
-    let self_sufficient = covers_outputs && (!fundable || in_sats - out_sats >= fee_required);
+    let left = in_sats.checked_sub(out_sats);
+    let self_sufficient = left.is_some_and(|left| !fundable || left >= fee_required);
     if self_sufficient {
         CallerCompletePlan::Verbatim
     } else if fundable {
@@ -317,17 +353,19 @@ async fn generate_change(
     let mut change_outputs: Vec<ChangeOutput> = Vec::new();
 
     // Calculate initial funding requirement
-    let fixed_input_sats: u64 = params.fixed_inputs.iter().map(|i| i.satoshis).sum();
-    let fixed_output_sats: u64 = params.fixed_outputs.iter().map(|o| o.satoshis).sum();
+    let fixed_inputs = params.fixed_inputs.iter().map(|i| i.satoshis);
+    let fixed_input_sats = amounts::total(INPUTS, fixed_inputs)?;
+    let fixed_outputs = params.fixed_outputs.iter().map(|o| o.satoshis);
+    let fixed_output_sats = amounts::total(OUTPUTS, fixed_outputs)?;
 
     // Helper closure to calculate current state
     let calculate_state = |alloc_inputs: &[AllocatedChangeInput],
                            change_outs: &[ChangeOutput]|
-     -> (u64, u64, u64, i64) {
-        let input_sats: u64 =
-            fixed_input_sats + alloc_inputs.iter().map(|i| i.satoshis).sum::<u64>();
-        let output_sats: u64 =
-            fixed_output_sats + change_outs.iter().map(|o| o.satoshis).sum::<u64>();
+     -> Result<(u64, u64, u64, i64)> {
+        let coins = alloc_inputs.iter().map(|i| i.satoshis);
+        let input_sats = amounts::total(INPUTS, coins.chain([fixed_input_sats]))?;
+        let change = change_outs.iter().map(|o| o.satoshis);
+        let output_sats = amounts::total(OUTPUTS, change.chain([fixed_output_sats]))?;
 
         let input_script_lengths: Vec<u32> = params
             .fixed_inputs
@@ -352,28 +390,35 @@ async fn generate_change(
         let size = calculate_transaction_size(&input_script_lengths, &output_script_lengths);
         let fee_required = fee_at_rate(size, params.fee_rate);
 
-        let fee_excess = input_sats as i64 - output_sats as i64 - fee_required as i64;
+        let fee_excess = amounts::less(input_sats, [output_sats, fee_required]);
+        let fee_excess = amounts::signed("what the action has over or lacks", fee_excess)?;
 
-        (input_sats, output_sats, fee_required, fee_excess)
+        Ok((input_sats, output_sats, fee_required, fee_excess))
     };
 
     let target_net = params.target_net_count.unwrap_or(0);
     let has_target_net_count = params.target_net_count.is_some();
 
     // Calculate current net change (outputs created - inputs consumed)
-    let net_change_count = |outputs: &[ChangeOutput], inputs: &[AllocatedChangeInput]| -> i32 {
-        outputs.len() as i32 - inputs.len() as i32
+    let net_change_count = |outputs: &[ChangeOutput], inputs: &[AllocatedChangeInput]| -> i64 {
+        count(outputs.len()).saturating_sub(count(inputs.len()))
+    };
+    // Whether an action of that net change and `made` change outputs wants
+    // one more.
+    let wants_more = |net: i64, made: usize| {
+        has_target_net_count && made < MOST_CHANGE_OUTPUTS && net < target_net
     };
 
     // Initial state calculation
-    let (_, _, _, mut fee_excess) = calculate_state(&allocated_inputs, &change_outputs);
+    let (_, _, _, mut fee_excess) = calculate_state(&allocated_inputs, &change_outputs)?;
 
     // Step 1: Create change outputs based on targetNetCount first
     // "If we'd like to have more change outputs create them now.
     //  They may be removed if it turns out we can't fund them."
-    while (has_target_net_count
-        && target_net > net_change_count(&change_outputs, &allocated_inputs))
-        || (change_outputs.is_empty() && fee_excess > 0)
+    while wants_more(
+        net_change_count(&change_outputs, &allocated_inputs),
+        change_outputs.len(),
+    ) || (change_outputs.is_empty() && fee_excess > 0)
     {
         let satoshis = if change_outputs.is_empty() {
             params.change_first_satoshis
@@ -383,13 +428,13 @@ async fn generate_change(
 
         change_outputs.push(ChangeOutput {
             satoshis,
-            vout: (params.fixed_outputs.len() + change_outputs.len()) as u32,
+            vout: next_vout(params, &change_outputs),
             derivation_prefix: derivation_prefix.to_string(),
             derivation_suffix: rng.base64(16),
         });
 
         // Recalculate fee_excess with new output
-        let (_, _, _, new_excess) = calculate_state(&allocated_inputs, &change_outputs);
+        let (_, _, _, new_excess) = calculate_state(&allocated_inputs, &change_outputs)?;
         fee_excess = new_excess;
     }
 
@@ -403,7 +448,7 @@ async fn generate_change(
         }
 
         // Recalculate after releasing
-        let (_, _, _, initial_excess) = calculate_state(&allocated_inputs, &change_outputs);
+        let (_, _, _, initial_excess) = calculate_state(&allocated_inputs, &change_outputs)?;
         fee_excess = initial_excess;
 
         // Funding loop: add one change input at a time, the coins the
@@ -413,8 +458,10 @@ async fn generate_change(
         let mut named = pick.must_spend().iter().enumerate();
         loop {
             // Check if we should add an output to balance a new input
-            let add_output = has_target_net_count
-                && (net_change_count(&change_outputs, &allocated_inputs) - 1) < target_net;
+            let add_output = wants_more(
+                net_change_count(&change_outputs, &allocated_inputs).saturating_sub(1),
+                change_outputs.len(),
+            );
 
             let allocated = if let Some((index, output_id)) = named.next() {
                 Some(
@@ -432,11 +479,18 @@ async fn generate_change(
                 )
             } else if fee_excess < 0 {
                 let extra_for_output = if add_output {
-                    2 * params.change_initial_satoshis
+                    params.change_initial_satoshis
                 } else {
                     0
                 };
-                let target_sats = (-fee_excess) as u64 + extra_for_output;
+                let target_sats = amounts::total(
+                    "what the action lacks and its next change",
+                    [
+                        fee_excess.unsigned_abs(),
+                        extra_for_output,
+                        extra_for_output,
+                    ],
+                )?;
 
                 allocate_change_input_by(
                     &mut *conn,
@@ -454,13 +508,13 @@ async fn generate_change(
 
             if let Some(input) = allocated {
                 allocated_inputs.push(input);
-                let (_, _, _, new_excess) = calculate_state(&allocated_inputs, &change_outputs);
+                let (_, _, _, new_excess) = calculate_state(&allocated_inputs, &change_outputs)?;
                 fee_excess = new_excess;
 
                 // If we have excess and should add output (or need at least one)
                 if fee_excess > 0 && (add_output || change_outputs.is_empty()) {
                     let satoshis = std::cmp::min(
-                        fee_excess as u64,
+                        fee_excess.unsigned_abs(),
                         if change_outputs.is_empty() {
                             params.change_first_satoshis
                         } else {
@@ -469,11 +523,12 @@ async fn generate_change(
                     );
                     change_outputs.push(ChangeOutput {
                         satoshis,
-                        vout: (params.fixed_outputs.len() + change_outputs.len()) as u32,
+                        vout: next_vout(params, &change_outputs),
                         derivation_prefix: derivation_prefix.to_string(),
                         derivation_suffix: rng.base64(16),
                     });
-                    let (_, _, _, new_excess) = calculate_state(&allocated_inputs, &change_outputs);
+                    let (_, _, _, new_excess) =
+                        calculate_state(&allocated_inputs, &change_outputs)?;
                     fee_excess = new_excess;
                 }
             } else {
@@ -490,7 +545,7 @@ async fn generate_change(
         // Remove change outputs one at a time (starvation)
         while !change_outputs.is_empty() && fee_excess < 0 {
             change_outputs.pop();
-            let (_, _, _, new_excess) = calculate_state(&allocated_inputs, &change_outputs);
+            let (_, _, _, new_excess) = calculate_state(&allocated_inputs, &change_outputs)?;
             fee_excess = new_excess;
         }
 
@@ -506,11 +561,11 @@ async fn generate_change(
         if change_outputs.is_empty() && fee_excess > 0 {
             change_outputs.push(ChangeOutput {
                 satoshis: 1, // Minimum; Step 3 will distribute the real excess
-                vout: params.fixed_outputs.len() as u32,
+                vout: next_vout(params, &[]),
                 derivation_prefix: derivation_prefix.to_string(),
                 derivation_suffix: rng.base64(16),
             });
-            let (_, _, _, new_excess) = calculate_state(&allocated_inputs, &change_outputs);
+            let (_, _, _, new_excess) = calculate_state(&allocated_inputs, &change_outputs)?;
             if new_excess >= 0 {
                 fee_excess = new_excess;
             } else {
@@ -525,42 +580,19 @@ async fn generate_change(
     // Check if we still can't fund the transaction
     if fee_excess < 0 {
         let (input_sats, output_sats, fee_required, _) =
-            calculate_state(&allocated_inputs, &change_outputs);
-
-        // Check if it's because we need more change outputs to capture excess
-        if change_outputs.is_empty() && fee_excess > 0 {
-            return Err(Error::InsufficientFunds {
-                needed: output_sats + fee_required + params.change_first_satoshis,
-                available: input_sats,
-            });
-        }
+            calculate_state(&allocated_inputs, &change_outputs)?;
 
         return Err(Error::InsufficientFunds {
-            needed: output_sats + fee_required,
+            needed: amounts::total("the outputs and the fee", [output_sats, fee_required])?,
             available: input_sats,
         });
     }
 
-    // Step 3: Distribute excess fee across change outputs
-    while !change_outputs.is_empty() && fee_excess > 0 {
-        if change_outputs.len() == 1 {
-            // Give all excess to the single change output
-            change_outputs[0].satoshis += fee_excess as u64;
-            fee_excess = 0;
-        } else if change_outputs[0].satoshis < params.change_initial_satoshis {
-            // Fill first output up to initial amount
-            let add = std::cmp::min(
-                fee_excess as u64,
-                params.change_initial_satoshis - change_outputs[0].satoshis,
-            );
-            change_outputs[0].satoshis += add;
-            fee_excess -= add as i64;
-        } else {
-            // Distribute randomly (simplified: just add to first output)
-            let add = std::cmp::max(1, fee_excess / 2);
-            change_outputs[0].satoshis += add as u64;
-            fee_excess -= add;
-        }
+    // Step 3: Distribute excess fee across change outputs. All of it goes to
+    // the first one.
+    if let Some(first) = change_outputs.first_mut() {
+        let whole = [first.satoshis, fee_excess.unsigned_abs()];
+        first.satoshis = amounts::total("the first change output", whole)?;
     }
 
     Ok(GenerateChangeResult {
@@ -571,3 +603,7 @@ async fn generate_change(
 #[cfg(test)]
 #[path = "tests/change.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/sums.rs"]
+mod sums_tests;

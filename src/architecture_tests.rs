@@ -132,6 +132,38 @@ fn sql_stays_in_storage_sqlx() {
     enforce("SQL outside storage/sqlx", sites, &[]);
 }
 
+/// A column its type cannot hold panics by `get`: `row.get(`, of any name a row
+/// goes by, `Row::get(`, and a column by its name or place asked of what a call
+/// answered or a list holds (`.await?.get("n")`, `rows[0].get(0)`).
+fn row_get_sites(t: &[Token<'_>]) -> Vec<usize> {
+    let column = |i: usize| {
+        t.get(i).is_some_and(|v| {
+            v.kind == Kind::String || v.text.starts_with(|first: char| first.is_ascii_digit())
+        })
+    };
+    (0..t.len())
+        .filter(|&i| {
+            let row = t[i].text == "row" || t[i].text == "r" || t[i].text.ends_with("_row");
+            let answered = t[i].kind == Kind::Code && matches!(t[i].text, ")" | "?" | "]");
+            row && sequence(t, i + 1, &[".", "get"])
+                || sequence(t, i, &[".", "get", "::", "<"])
+                || sequence(t, i, &["Row", "::", "get"])
+                || answered && sequence(t, i + 1, &[".", "get", "("]) && column(i + 4)
+        })
+        .map(|i| t[i].line)
+        .collect()
+}
+
+#[test]
+fn a_stored_row_is_read_by_a_call_that_can_fail() {
+    let sample = "row.get(\"a\");\nlet v = o_row\n.get::<i64, _>(\"a\");\nmap.get(\"a\");\nrow.try_get(\"a\");\nget::<i64>(&row, \"a\")?;";
+    assert_eq!(row_get_sites(&lex(sample)), [1, 2, 3]);
+    let sample = "sqlx::Row::get(&v, \"a\");\nRow::get(&v, 0);\nq.await?\n.get(\"n\");\nq.unwrap().get(0);\nrows[0].get(\"a\");\nRow::try_get(&v, \"a\");\nq.unwrap().get(&key);\nq.lock().get(index);";
+    assert_eq!(row_get_sites(&lex(sample)), [1, 2, 3, 5, 6]);
+    let sites = scan(row_get_sites, |p| !p.starts_with("src/storage/sqlx/"));
+    enforce("rows read by stored_rows::get", sites, &[]);
+}
+
 fn env_sites(t: &[Token<'_>]) -> Vec<usize> {
     (0..t.len())
         .filter(|&i| {

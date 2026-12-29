@@ -54,7 +54,9 @@ pub(super) fn has_waited(
     wait: std::time::Duration,
     now: DateTime<Utc>,
 ) -> bool {
-    (now - last).to_std().is_ok_and(|passed| passed >= wait)
+    now.signed_duration_since(last)
+        .to_std()
+        .is_ok_and(|passed| passed >= wait)
 }
 
 /// What the schedule knows of one payment no broadcaster has taken.
@@ -243,7 +245,8 @@ impl StorageSqlx {
         Ok(match self.broadcasters_silence().await? {
             None => true,
             Some((silences, at)) => {
-                now - at >= chrono::Duration::minutes(send_waiting_reask_minutes(silences))
+                now.signed_duration_since(at)
+                    >= chrono::Duration::minutes(send_waiting_reask_minutes(silences))
             }
         })
     }
@@ -295,7 +298,10 @@ impl StorageSqlx {
             let offers = Offers::read(&req.history);
             let is_due = if offers.tried.is_none() {
                 let doors = send_waiting_reask_minutes(u32::from(req.attempts > 0));
-                req.updated_at + chrono::Duration::minutes(doors) <= now
+                // A wait past the last date there is never ends.
+                req.updated_at
+                    .checked_add_signed(chrono::Duration::minutes(doors))
+                    .is_some_and(|due| due <= now)
             } else {
                 let whose = {
                     let mut conn = self.pool().acquire().await?;

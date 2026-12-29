@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use sqlx::{Pool, Row, Sqlite, SqliteConnection};
+use sqlx::{Pool, Sqlite, SqliteConnection};
 use tokio::sync::OnceCell;
 
 use crate::error::{Error, Result};
@@ -20,6 +20,7 @@ use crate::services::broadcast_memory::{
 
 use super::one_wallet::OneWallet;
 use super::storage_sqlx::StorageSqlx;
+use crate::storage::sqlx::stored_rows::get;
 
 /// Migration `002_broadcast_seen` (additive, idempotent).
 pub const MIGRATION_002_BROADCAST_SEEN_SQL: &str =
@@ -144,6 +145,10 @@ pub(crate) fn data_statement_guard(statement: &str) -> Option<String> {
 }
 
 /// The text after the earliest whole word `WHERE` of `statement`, trimmed.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "places in a statement of this crate, each inside it"
+)]
 fn where_condition(statement: &str) -> Option<&str> {
     let upper = statement.to_ascii_uppercase();
     let bytes = upper.as_bytes();
@@ -356,11 +361,11 @@ impl SqlxBroadcastMemory {
                 query = query.bind(txid);
             }
             for row in query.fetch_all(&self.pool).await? {
-                let seen_at: String = row.get("seen_at");
+                let seen_at: String = get(&row, "seen_at")?;
                 out.push(BroadcastSeenRecord {
-                    txid: row.get("txid"),
-                    provider: row.get("provider"),
-                    status: row.get("status"),
+                    txid: get(&row, "txid")?,
+                    provider: get(&row, "provider")?,
+                    status: get(&row, "status")?,
                     seen_at: parse_db_timestamp(&seen_at),
                 });
             }

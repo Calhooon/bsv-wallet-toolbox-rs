@@ -1,19 +1,19 @@
 use super::WriteOne;
 use super::{
-    lock_read, lock_write, AuthId, Error, Result, Row, StorageSqlx, TableUser, Utc,
-    WalletStorageReader,
+    lock_read, lock_write, AuthId, Error, Result, StorageSqlx, TableUser, Utc, WalletStorageReader,
 };
 use crate::storage::sqlx::one_wallet::{has_users_on, refusal_on, the_one_on, Served};
+use crate::storage::sqlx::stored_rows::get;
 
 /// The `users` row as the entity.
-fn user_of(row: &sqlx::sqlite::SqliteRow) -> TableUser {
-    TableUser {
-        user_id: row.get("user_id"),
-        identity_key: row.get("identity_key"),
-        active_storage: row.get("active_storage"),
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
-    }
+fn user_of(row: &sqlx::sqlite::SqliteRow) -> Result<TableUser> {
+    Ok(TableUser {
+        user_id: get(row, "user_id")?,
+        identity_key: get(row, "identity_key")?,
+        active_storage: get(row, "active_storage")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
 }
 
 impl StorageSqlx {
@@ -44,7 +44,7 @@ impl StorageSqlx {
         .fetch_optional(&self.reader)
         .await?;
 
-        Ok(row.as_ref().map(user_of))
+        row.as_ref().map(user_of).transpose()
     }
 
     /// Find the store's user by its number.
@@ -60,7 +60,7 @@ impl StorageSqlx {
         .fetch_optional(&self.reader)
         .await?;
 
-        let Some(user) = row.as_ref().map(user_of) else {
+        let Some(user) = row.as_ref().map(user_of).transpose()? else {
             return Ok(None);
         };
         match self.served().await? {
@@ -269,7 +269,7 @@ impl StorageSqlx {
         .bind(identity_key)
         .fetch_one(&mut *tx)
         .await?;
-        let user = user_of(&row);
+        let user = user_of(&row)?;
         if inserted {
             super::baskets::insert_default_basket_on(&mut tx, user.user_id, now).await?;
         }

@@ -33,7 +33,10 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `create_action/mod.rs` | Private door, write transaction, signing callback, and result assembly |
 | `create_action/allocation.rs` | Change-coin selection, reservations, and precheck |
 | `create_action/must_spend.rs` | The offering call's must-spend list: the listed checks and the named coin's allocation ahead of the pick (#353) |
-| `create_action/change.rs` | Change planning, funding, and starvation loop |
+| `create_action/change.rs` | Change planning, funding, and starvation loop; one action makes at most `MOST_CHANGE_OUTPUTS` |
+| `amounts.rs` | Every sum of amounts in `create_action/` and of a received payment, checked (`total`, `less`), and the one conversion to a row's signed amount (`signed`) and back (`of_row`); what cannot be held is a `ValidationError`. AN AMOUNT IS A WHOLE NUMBER FROM 0 TO THE SUPPLY, defined here once: `held`, in SQL `IS_AMOUNT` (a row aliased `o`), a coin, which has an index too, `IS_COIN`, a net one `net_held` and `IS_NET`, a proof's height and place `IS_PROOF` (a row aliased `p`). An amount and an index are each asked in one comparison, no `typeof`: every row a listing counts pays for it, and `amounts_tests.rs` holds the SQL to the reader's answer. A row that is no coin is in no pick and no count, in no `list_outputs`, no `find_outputs` and no action's outputs or inputs, which name it in one warning a call (`NotAmounts`), and in no copy (`left_out.rs`); a new reader of `satoshis` asks here. The outputs a request or a payment brings are held to the whole supply ahead of it (`src/wallet/create_args.rs`, `total_of_outputs`). Witnesses `create_action/tests/sums.rs`, `tests/outputs_total_tests.rs`, `tests/received_amount_tests.rs`, `tests/stored_amount_tests.rs`, `tests/stored_number_tests.rs` |
+| `stored_rows.rs` | The one way a stored row is read: `get`, `read_row` and `fits` answer an error that names the row where its field cannot hold the value, never a panic (`architecture_tests` refuses `row.get(` here) and never another number in its place; `whole` is a number or none, `vout` an index. `one_more_attempt!` (SQL) and `one_more` are the only additions to a stored `attempts`, ended at `i32::MAX`. A basket's figure that is none is a new basket's (`basket`, `DESIRED_UTXOS`, `LEAST_UTXO`). A pass or a listing over several rows reads them by `readable` (`Unreadable` in a loop of its own): the row it cannot read is left out as it is, named in one warning, and the others go on; the call fails only where it is about that row. A yes or no that is none is no (`flag`), as the SQL `= 1` reads it. The casts and sums that can change a number are refused by the lints at the head of `src/storage/mod.rs`; a site that cannot go wrong says why in an `expect`. Witnesses `stored_counter_tests.rs`, `stored_index_tests.rs`, `stored_pass_tests.rs`, `tests/stored_number_tests.rs` |
+| `left_out.rs` | The one warning a copy gives of the rows it leaves out (an output that is no coin, a commission of no amount, a proof of no height) and of the figures it sends as ones not set, a coin's flags and sequence and a request's `notified` among them. Witnesses `tests/stored_amount_sync_tests.rs` |
 | `create_action/signing.rs` | Caller signature commitments and funding permission |
 | `create_action/validation.rs` | Calls the create-action argument validator, `src/wallet/create_args.rs` (#416), which the wallet runs ahead of storage |
 | `create_action/inputs.rs` | Caller input preparation and spent-input writes |
@@ -304,7 +307,8 @@ returns the claimed row's `type` column as `TableOutput.output_type`.
 The create door uses the separate allocator in `create_action/allocation.rs`,
 whose inputs are returned with the `P2PKH` type.
 
-Both allocators and both counts take only wallet-managed change, the
+Both allocators and both counts take only a row that is a coin
+(`amounts::IS_COIN`) and only wallet-managed change, the
 reference's filters (`StorageKnex.allocateChangeInput` 2241-2250 at
 ts-stack edf6e03; `MANAGED_CHANGE_CLAUSE`, #295): `change = 1`,
 `type = 'P2PKH'`, `provided_by = 'storage'`, `purpose` `change` or
@@ -446,7 +450,7 @@ pub async fn internalize_action_internal(
 - AtomicBEEF parsing with atomic_txid validation
 - An entry the BEEF names by its txid alone is refused once the structure passed, whether or not the store holds the transaction (`The tx parameter must be valid AtomicBEEF: transaction <txid> is carried by txid alone`); one no BUMP proves is an invalid BEEF ahead of it (#913, `tests/internalize_txid_alone_tests.rs`)
 - BEEF verification against ChainTracker (if set)
-- Output extraction (satoshis, locking scripts)
+- Output extraction (satoshis, locking scripts); what is taken totals at most the supply (`total_of_outputs`), which the structure pass has held the whole transaction to
 - Merge support for existing transactions (completed/unproven/nosend)
 - Balance tracking with net satoshi change calculation
 - Label and tag support for transaction/output organization
@@ -498,7 +502,7 @@ Constants for sync offsets (exported as `entity_names` module):
 
 ### Key Features
 - **get_sync_chunk**: the reference's order whatever order the offsets are listed in (proofs first, requests last, so a request's `notify` ids name transactions already sent), the user's own proofs and requests alone, a transaction's proof link sent as the proof's txid, a block hash that is not 64 hexadecimal characters sent empty; offset-based resumption, size/item limiting, since filtering (`tests/sync_rows_tests.rs`)
-- **process_sync_chunk**: `check_chunk` judges what needs no store (whatever asks a service or a tracker goes there, ahead of the writer), then `apply_chunk` writes the user row and every row on one `write_tx`, with the sync state and the id map: a chunk is stored whole or not at all. INSERT/UPDATE by `updated_at`, compared inside that write; requests last, their `notify` ids mapped. The user must exist (`find_or_insert_user` first). Refused: a chunk not bound to its request, a user row of another identity, an output whose basket is not mapped, one source id for two rows (`tests/sync_writer_tests.rs`)
+- **process_sync_chunk**: `check_chunk` judges what needs no store (whatever asks a service or a tracker goes there, ahead of the writer), then `apply_chunk` writes the user row and every row on one `write_tx`, with the sync state and the id map: a chunk is stored whole or not at all. INSERT/UPDATE by `updated_at`, compared inside that write; requests last, their `notify` ids mapped. The user must exist (`find_or_insert_user` first). Refused: a chunk not bound to its request, a user row of another identity, an output whose basket is not mapped, one source id for two rows (`tests/sync_writer_tests.rs`), an output, a commission, an action, a proof, a basket or a request whose figure is out of its range (`check_amounts`, `tests/stored_amount_tests.rs`)
 - **The stored map** (`sync_map.rs`): each chunk starts with the ids the last one stored, so a peer that calls `process_sync_chunk` chunk by chunk finds its parents; a run with no `since` and every offset 0 starts with none. The counts are the offsets a peer asks next, 0 again when the run ends. `process_sync_chunk_mapped`'s own map is added to it
 
 Output sync preserves all 25 `TableOutput` columns, including
