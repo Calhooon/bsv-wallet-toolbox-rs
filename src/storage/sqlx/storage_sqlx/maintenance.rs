@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use super::super::contested_change::ask_for_proof_on;
+use super::super::end_record::{EndCause, Why};
 use super::super::ended_line::{end_on, Ended, With};
 use super::super::held::HeldWord;
 use super::super::spends::built_on;
@@ -104,7 +105,8 @@ async fn fail_invalid_word_rows_on(
     }
     failed_ids.retain(|id| !left.contains(id));
     let with = With::WhatNobodyHolds;
-    let ended = end_on(storage, conn, &mut line, &failed_ids, with, now).await?;
+    let why = Why::of(EndCause::RequestInvalid);
+    let ended = end_on(storage, conn, &mut line, &failed_ids, with, why, now).await?;
     Ok((failed_ids, ended))
 }
 

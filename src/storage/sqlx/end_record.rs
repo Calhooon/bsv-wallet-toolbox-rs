@@ -1,0 +1,436 @@
+//! WHY A PAYMENT ENDED, kept beside its row in `action_records` (migration
+//! 010, #948): what its row read before, the cause, the transaction whose
+//! proof beat it with its height, and when. `end_detail` holds, as JSON, what
+//! a cause needs more:
+//!
+//! - `words`: the last word of each service that had one of the payment (`by`,
+//!   `said`, `at`), taken before the end writes `rejected` over them;
+//! - `outputs`: of an abort, the indexes of the payment's outputs it closed,
+//!   and `undone`, when a take has undone it since;
+//! - `told`: the word a host or a broadcaster ended it with;
+//! - `over`, `because`: of a payment that ended with one it is built on, the
+//!   txid of that one, and the cause of the first end;
+//! - `bySync`: another store ended it, and a sync brought that.
+//!
+//! WRITTEN in the write that ends the payment, for each row that write turns
+//! `failed` (`ended_line::end_rows_on`, and a sync's, which writes the status
+//! it carries); CLEARED in each write that brings one back
+//! ([`brought_back_on`]). It is evidence for a person: no rule reads it. The
+//! read is `recovery_reads::end_of`.
+//!
+//! An earlier version writes none of this. Where it brought a payment back,
+//! the record stands beside a row that lives and is not read; where it then
+//! ended that payment again, the record is of the end before.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Map, Value};
+use sqlx::SqliteConnection;
+
+use super::amounts::IS_INDEX;
+use super::spends::Line;
+use crate::error::Result;
+
+/// Why a payment ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndCause {
+    /// Its user gave it up (`abortAction`).
+    AbortedByUser,
+    /// Never sent, the Monitor gave it up at its age.
+    AgedOut,
+    /// It was given up; an earlier version's mark does not say by whom.
+    Aborted,
+    /// Another transaction's checked proof spends a coin it spends.
+    RivalProven,
+    /// A host retired it: nobody holds it.
+    Retired,
+    /// A broadcaster refused it for good.
+    Refused,
+    /// A received payment that no broadcaster took.
+    NobodyTookIt,
+    /// The status review found its request ended.
+    RequestInvalid,
+    /// A received payment whose post failed at the door.
+    PostFailed,
+    /// Built on a payment that ended.
+    BuiltOnEnded,
+    /// Nothing says why.
+    NotKnown,
+}
+
+impl EndCause {
+    pub(crate) const ALL: [Self; 11] = [
+        Self::AbortedByUser,
+        Self::AgedOut,
+        Self::Aborted,
+        Self::RivalProven,
+        Self::Retired,
+        Self::Refused,
+        Self::NobodyTookIt,
+        Self::RequestInvalid,
+        Self::PostFailed,
+        Self::BuiltOnEnded,
+        Self::NotKnown,
+    ];
+
+    /// The word of `end_cause`.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::AbortedByUser => "abortedByUser",
+            Self::AgedOut => "agedOut",
+            Self::Aborted => "aborted",
+            Self::RivalProven => "rivalProven",
+            Self::Retired => "retired",
+            Self::Refused => "refused",
+            Self::NobodyTookIt => "nobodyTookIt",
+            Self::RequestInvalid => "requestInvalid",
+            Self::PostFailed => "postFailed",
+            Self::BuiltOnEnded => "builtOnEnded",
+            Self::NotKnown => "notKnown",
+        }
+    }
+
+    /// The cause a stored word names; a word of a later version is not known.
+    pub(crate) fn of(word: &str) -> Self {
+        let named = Self::ALL.into_iter().find(|cause| cause.word() == word);
+        named.unwrap_or(Self::NotKnown)
+    }
+}
+
+/// Why a road ends its payment, for the write that ends it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Why<'a> {
+    pub cause: EndCause,
+    /// The transaction whose checked proof ends it, and the proof's height.
+    pub rival: Option<(&'a str, u32)>,
+    /// The word a host or a broadcaster gave.
+    pub told: Option<&'a str>,
+    /// The indexes of the outputs an abort closes.
+    pub outputs: Option<&'a [u32]>,
+    /// The txid of the payment that ended, where the store holds no row of it.
+    pub root: Option<&'a str>,
+}
+
+impl Why<'_> {
+    pub(crate) const fn of(cause: EndCause) -> Self {
+        Self {
+            cause,
+            rival: None,
+            told: None,
+            outputs: None,
+            root: None,
+        }
+    }
+}
+
+/// A row this write turned `failed`: its id and its txid.
+pub(crate) type Turned = (i64, Option<String>);
+
+/// What one end is recorded with.
+struct End<'a> {
+    id: i64,
+    txid: Option<&'a str>,
+    from: Option<&'a str>,
+    cause: EndCause,
+    rival: Option<(String, u32)>,
+    detail: Map<String, Value>,
+}
+
+/// Records why each of `turned`, the rows this write turned `failed`, ended:
+/// one of `roots` as `why` says, one of `built`, the nearest first, by the one
+/// it is built on. `line` holds them as they read before; `lost` names, by the
+/// row that spent it, a coin another transaction's checked proof spends.
+pub(super) async fn record_ends_on(
+    conn: &mut SqliteConnection,
+    line: &Line,
+    (roots, built): (&[i64], &[i64]),
+    turned: &[Turned],
+    why: Why<'_>,
+    lost: &HashMap<i64, i64>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    if turned.is_empty() {
+        return Ok(());
+    }
+    // The story of each payment of the line that ended: the first cause, and
+    // the rival. One built on others takes the story of one of them.
+    let mut stories: HashMap<i64, (EndCause, Option<(String, u32)>)> = HashMap::new();
+    let mut ends = Vec::with_capacity(turned.len());
+    let by_id: HashMap<i64, Option<&str>> =
+        turned.iter().map(|(id, t)| (*id, t.as_deref())).collect();
+    for root in roots {
+        let turned_now = by_id.get(root);
+        let story = match turned_now {
+            Some(_) => {
+                let rival = match (why.rival, lost.get(root)) {
+                    (Some((txid, height)), _) => Some((txid.to_string(), height)),
+                    (None, Some(coin)) => rival_at(conn, *coin, *root).await?,
+                    (None, None) => None,
+                };
+                (why.cause, rival)
+            }
+            // It ended before: what is on record of it.
+            None => story_of(conn, *root).await?,
+        };
+        if let Some(txid) = turned_now {
+            let mut detail = Map::new();
+            if let Some(told) = why.told {
+                detail.insert("told".into(), json!(told));
+            }
+            if let Some(outputs) = why.outputs {
+                detail.insert("outputs".into(), json!(outputs));
+            }
+            ends.push(End {
+                id: *root,
+                txid: *txid,
+                from: from_of(line, *root),
+                cause: story.0,
+                rival: story.1.clone(),
+                detail,
+            });
+        }
+        stories.insert(*root, story);
+    }
+    if ends.len() < turned.len() {
+        let mut makers: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (maker, _, by) in &line.spends {
+            makers.entry(*by).or_default().push(*maker);
+        }
+        // The nearest first, so the one it is built on has its story by then.
+        let walked = line.walk(roots).into_iter().map(|(id, _)| id);
+        for id in walked.chain(built.iter().copied()) {
+            if stories.contains_key(&id) {
+                continue;
+            }
+            let over = makers.get(&id).into_iter().flatten();
+            let over = over.copied().find(|maker| stories.contains_key(maker));
+            let story = match over {
+                Some(over) => stories[&over].clone(),
+                None => (why.cause, why.rival.map(|(t, h)| (t.to_string(), h))),
+            };
+            if let Some(txid) = by_id.get(&id) {
+                let named = over.and_then(|over| line.members.get(&over)?.txid.as_deref());
+                let mut detail = Map::new();
+                if let Some(over) = named.or(why.root) {
+                    detail.insert("over".into(), json!(over.to_ascii_lowercase()));
+                }
+                detail.insert("because".into(), json!(story.0.word()));
+                ends.push(End {
+                    id,
+                    txid: *txid,
+                    from: from_of(line, id),
+                    cause: EndCause::BuiltOnEnded,
+                    rival: story.1.clone(),
+                    detail,
+                });
+            }
+            stories.insert(id, story);
+        }
+    }
+    write_on(conn, &ends, now).await
+}
+
+fn from_of(line: &Line, id: i64) -> Option<&str> {
+    line.members.get(&id).map(|member| member.status.as_str())
+}
+
+/// The first cause and the rival of a payment that ended before.
+async fn story_of(
+    conn: &mut SqliteConnection,
+    id: i64,
+) -> Result<(EndCause, Option<(String, u32)>)> {
+    let Some(end) = super::recovery_reads::end_of(conn, id).await? else {
+        return Ok((EndCause::NotKnown, None));
+    };
+    let first = end.because.unwrap_or(end.cause);
+    Ok((first, end.rival.map(|(t, h)| (t, h.unwrap_or_default()))))
+}
+
+/// The transaction whose checked proof spends the coin `output_id`, and the
+/// proof's height, but the one of the row `not`.
+async fn rival_at(
+    conn: &mut SqliteConnection,
+    output_id: i64,
+    not: i64,
+) -> Result<Option<(String, u32)>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT p.txid, p.height FROM outputs o \
+         CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
+         CROSS JOIN tx_inputs i ON i.source_txid = lower(COALESCE(NULLIF(o.txid, ''), m.txid)) \
+           AND i.source_vout = o.vout AND i.vin IS NOT NULL \
+         CROSS JOIN {} \
+         WHERE o.output_id = ?1 AND p.txid = i.txid AND i.txid IS NOT \
+           (SELECT lower(txid) FROM transactions WHERE transaction_id = ?2) \
+         ORDER BY p.height LIMIT 1",
+        super::held_receipts::CHECKED_PROOF_JOIN
+    )))
+    .bind(output_id)
+    .bind(not)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Writes `ends`, each with the services' last words of it, and, where no
+/// rival is named, the one on record that beat it (`beaten`).
+async fn write_on(conn: &mut SqliteConnection, ends: &[End<'_>], now: DateTime<Utc>) -> Result<()> {
+    if ends.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<Value> = ends
+        .iter()
+        .map(|end| {
+            let (rival, height) = end.rival.as_ref().map(|(t, h)| (t, h)).unzip();
+            let rival = rival.map(|txid| txid.to_ascii_lowercase());
+            let txid = end.txid.filter(|txid| !txid.is_empty());
+            json!([
+                end.id,
+                txid,
+                end.from,
+                end.cause.word(),
+                rival,
+                height,
+                end.detail
+            ])
+        })
+        .collect();
+    sqlx::query(WRITE_SQL)
+        .bind(serde_json::to_string(&rows)?)
+        .bind(now)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+const WRITE_SQL: &str = "\
+    WITH ends AS (SELECT value ->> 0 AS id, value ->> 1 AS txid, value ->> 2 AS was, \
+        value ->> 3 AS cause, value ->> 5 AS height, value -> 6 AS detail, \
+        COALESCE(value ->> 4, (SELECT b.other_txid FROM action_relations b \
+           WHERE b.transaction_id = value ->> 0 AND b.kind = 'beatenBy' LIMIT 1)) AS rival, \
+        (SELECT json_group_array(json_object('by', s.provider, 'said', s.status, \
+           'at', s.seen_at)) FROM broadcast_seen s WHERE s.txid = value ->> 1) AS words \
+      FROM json_each(?1)) \
+    INSERT INTO action_records (transaction_id, txid, ended, ended_from, end_cause, \
+      end_detail, ended_by_txid, ended_height, ended_at) \
+    SELECT id, lower(txid), 1, was, cause, \
+      NULLIF(iif(words = '[]', detail, json_set(detail, '$.words', json(words))), '{}'), \
+      rival, COALESCE(height, (SELECT p.height FROM proven_txs p WHERE p.txid = rival)), ?2 \
+    FROM ends WHERE true \
+    ON CONFLICT(transaction_id) DO UPDATE SET txid = COALESCE(excluded.txid, txid), \
+      ended = 1, ended_from = excluded.ended_from, end_cause = excluded.end_cause, \
+      end_detail = excluded.end_detail, ended_by_txid = excluded.ended_by_txid, \
+      ended_height = excluded.ended_height, ended_at = excluded.ended_at";
+
+/// Those of `rows` that read `failed` no more have not ended: their records
+/// are cleared, in the write that brought them back. Of an abort the outputs
+/// it closed stay, with when it was undone.
+pub(crate) async fn brought_back_on(
+    conn: &mut SqliteConnection,
+    rows: &[i64],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE action_records SET ended = NULL, ended_from = NULL, end_cause = NULL, \
+           ended_by_txid = NULL, ended_height = NULL, ended_at = NULL, \
+           end_detail = CASE WHEN json_valid(end_detail) \
+             AND json_type(end_detail, '$.outputs') = 'array' \
+             THEN json_object('outputs', json_extract(end_detail, '$.outputs'), 'undone', ?2) END \
+         WHERE transaction_id IN (SELECT value FROM json_each(?1)) AND ended = 1 \
+           AND NOT EXISTS (SELECT 1 FROM transactions t \
+             WHERE t.transaction_id = action_records.transaction_id AND t.status = 'failed')",
+    )
+    .bind(serde_json::to_string(rows)?)
+    .bind(now.to_rfc3339())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A sync wrote `failed` on the row `id`, which read `from` here (`None`: it
+/// was not held), at `at` by the store that sent it. The cause is not known
+/// until its request is read ([`name_aborts_on`]).
+pub(super) async fn ended_by_sync_on(
+    conn: &mut SqliteConnection,
+    id: i64,
+    txid: Option<&str>,
+    from: Option<&str>,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    let mut detail = Map::new();
+    detail.insert("bySync".into(), json!(true));
+    let end = End {
+        id,
+        txid,
+        from,
+        cause: EndCause::NotKnown,
+        rival: None,
+        detail,
+    };
+    write_on(conn, &[end], at).await
+}
+
+/// The ended payments of `user_id` among `txids`, requests a sync brought,
+/// whose cause is not known: one whose request holds an abort's mark that no
+/// take has undone was given up, by whom the mark says.
+pub(super) async fn name_aborts_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    txids: &[&str],
+) -> Result<()> {
+    if txids.is_empty() {
+        return Ok(());
+    }
+    let held: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT t.transaction_id, t.reference, r.history FROM json_each(?1) brought \
+         CROSS JOIN transactions t ON t.txid = brought.value \
+         CROSS JOIN action_records a ON a.transaction_id = t.transaction_id \
+         CROSS JOIN proven_tx_reqs r ON r.txid = t.txid \
+         WHERE +t.user_id = ?2 AND t.status = 'failed' AND a.ended = 1 AND a.end_cause = ?3",
+    )
+    .bind(serde_json::to_string(txids)?)
+    .bind(user_id)
+    .bind(EndCause::NotKnown.word())
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, reference, history) in held {
+        let mark = super::abort_recovery::AbortMark::of(&history);
+        let Some(mark) = mark.filter(|mark| mark.may_be_of(&reference)) else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE action_records SET end_cause = ?2, ended_at = COALESCE(?3, ended_at), \
+               end_detail = iif(?4 IS NULL, end_detail, \
+                 json_set(COALESCE(end_detail, '{}'), '$.outputs', json(?4))) \
+             WHERE transaction_id = ?1",
+        )
+        .bind(id)
+        .bind(mark.cause().word())
+        .bind(mark.when)
+        .bind(
+            mark.outputs
+                .map(|o| serde_json::to_string(&o))
+                .transpose()?,
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The indexes of the outputs of `transaction_id` that are open. One whose
+/// index is none has no place in the transaction and is not named.
+pub(crate) async fn open_outputs_of(
+    conn: &mut SqliteConnection,
+    transaction_id: i64,
+) -> Result<Vec<u32>> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT o.vout FROM outputs o \
+         WHERE o.transaction_id = ? AND o.spendable = 1 AND {IS_INDEX} ORDER BY o.vout"
+    )))
+    .bind(transaction_id)
+    .fetch_all(conn)
+    .await?)
+}

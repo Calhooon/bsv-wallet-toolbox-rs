@@ -62,6 +62,9 @@ mod checked_word_route_tests;
 mod competitor_proof;
 mod contested_change;
 mod create_action;
+mod end_record;
+#[cfg(test)]
+mod end_record_tests;
 mod ended_line;
 mod handed_pass;
 mod held;

@@ -2,6 +2,7 @@ use super::{Result, StorageSqlx, WalletServices, LOCKED_VERDICT_UNKNOWN};
 use crate::storage::sqlx::stored_rows::{self, counted, get, one_more};
 
 use super::super::competitor_proof::TakeRows;
+use super::super::end_record::{EndCause, Why};
 use super::super::ended_line::{end_on, mark_lost_on, Ended, With};
 use super::super::held::{Held, Lost};
 use super::super::process_action::AliveCheck;
@@ -277,8 +278,25 @@ impl StorageSqlx {
         } else {
             With::WhatNobodyHolds
         };
+        let why = match rows.competitor {
+            Some((competitor, proof)) => Why {
+                rival: Some((competitor, proof.height)),
+                ..Why::of(EndCause::RivalProven)
+            },
+            None => Why {
+                told: Some(rows.req_status),
+                ..Why::of(EndCause::Retired)
+            },
+        };
         let ended = self
-            .fail_rows_on(&mut db_tx, &ended, "AND spent_by IS NULL", with, rows.now)
+            .fail_rows_on(
+                &mut db_tx,
+                &ended,
+                "AND spent_by IS NULL",
+                with,
+                why,
+                rows.now,
+            )
             .await?;
         // The coins the named competitor's proof spends, at whatever depth.
         let named = |source: &str, vout: u32| {
@@ -489,6 +507,7 @@ impl StorageSqlx {
         ids: &[i64],
         outputs_clause: &str,
         with: With,
+        why: Why<'_>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Ended> {
         let outputs = format!(
@@ -501,7 +520,7 @@ impl StorageSqlx {
             .execute(&mut *conn)
             .await?;
         let mut line = super::super::spends::built_on(conn, ids).await?;
-        end_on(self, conn, &mut line, ids, with, now).await
+        end_on(self, conn, &mut line, ids, with, why, now).await
     }
 
     /// A word's ask for `txid` (`word_scope`), read before the write: the
@@ -598,7 +617,13 @@ impl StorageSqlx {
         // the reconcile sweep, which has the services for the per-input chain
         // verification.
         let with = With::WhatNobodyHolds;
-        let with_them = self.fail_rows_on(&mut tx, &ended, "", with, now).await?;
+        let why = Why {
+            told: Some(req_status),
+            ..Why::of(EndCause::Refused)
+        };
+        let with_them = self
+            .fail_rows_on(&mut tx, &ended, "", with, why, now)
+            .await?;
         super::commit(tx).await?;
         self.settle_ended(None, &with_them).await;
 

@@ -143,7 +143,8 @@ async fn a_coin_a_sync_brings_beside_its_spender_is_not_offered() {
 
 /// The abort's mark as an earlier version left it: naming no output.
 const NAMES_NONE: &str = "UPDATE proven_tx_reqs SET \
-     history = json_set(history, '$.abort.closed', json('[]')) WHERE txid = ?";
+     history = json_set(json_remove(history, '$.abort.by', '$.abort.reference', \
+     '$.abort.outputs'), '$.abort.closed', json('[]')) WHERE txid = ?";
 
 #[tokio::test]
 async fn an_earlier_versions_abort_gives_the_change_back() {

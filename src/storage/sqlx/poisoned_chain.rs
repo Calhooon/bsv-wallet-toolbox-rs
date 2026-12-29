@@ -63,6 +63,7 @@ use crate::services::broadcast_memory::{
 use crate::services::WalletServices;
 
 use super::competitor_proof::{take_applies_on, TakeRows};
+use super::end_record::{EndCause, Why};
 use super::ended_line::{double_spends_of, end_rows_on, end_these_on, ending_of, With};
 use super::held::{beaten_at_depth_on, Held};
 use super::spends::Line;
@@ -669,8 +670,13 @@ impl StorageSqlx {
             .await?;
         }
         let (line, with) = (&mut chain.line, With::WhatNobodyHolds);
-        let mut ended =
-            end_these_on(self, &mut write, line, &roots, &chain.walked, with, now).await?;
+        let why = Why {
+            told: Some(req_status),
+            root: Some(root_txid),
+            ..Why::of(EndCause::Retired)
+        };
+        let these = (&roots[..], &chain.walked[..]);
+        let mut ended = end_these_on(self, &mut write, line, these, with, why, now).await?;
         super::storage_sqlx::commit(write).await?;
 
         ended.and_dead(root_txid);
@@ -727,7 +733,9 @@ impl StorageSqlx {
             super::storage_sqlx::commit(write).await?;
             return Ok(0);
         }
-        let ended = end_rows_on(&mut write, &mut line, &[root], ending, now).await?;
+        // Of `root` nothing is written: it ended before.
+        let why = Why::of(EndCause::NotKnown);
+        let ended = end_rows_on(&mut write, &mut line, &[root], ending, why, now).await?;
         super::storage_sqlx::commit(write).await?;
         let settled = self.settle_ended(services, &ended).await;
         tracing::warn!(

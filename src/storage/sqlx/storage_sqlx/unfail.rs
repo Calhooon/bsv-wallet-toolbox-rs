@@ -16,7 +16,7 @@ use crate::storage::sqlx::stored_spenders::{
 /// its transaction's, as the SQL condition on a row of `proven_tx_reqs`
 /// aliased `r`. The pass selects by it, adding its own clock, order and count
 /// (`recover_false_failures`); the purge leaves every row it holds for, however
-/// old (`maintenance::PURGE_ENDED_REQUESTS`). A `doubleSpend` request counts
+/// old (`last_copy::ENDED_REQUESTS`). A `doubleSpend` request counts
 /// whatever its transaction reads, or with none: the write that fails the
 /// transaction may have been missed.
 macro_rules! asked_about_by_unfail {

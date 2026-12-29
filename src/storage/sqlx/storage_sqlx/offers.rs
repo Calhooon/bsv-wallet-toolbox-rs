@@ -18,6 +18,7 @@
 use super::WriteOne;
 use chrono::{DateTime, Utc};
 
+use super::super::end_record::{EndCause, Why};
 use super::super::ended_line::With;
 use super::send_waiting::{append_req_history_note, history_object};
 use super::{
@@ -428,8 +429,9 @@ impl StorageSqlx {
         .fetch_all(&mut *tx)
         .await?;
         let unspent = "AND spent_by IS NULL";
+        let why = Why::of(EndCause::NobodyTookIt);
         let ended = self
-            .fail_rows_on(&mut tx, &ids, unspent, With::WhatNobodyHolds, now)
+            .fail_rows_on(&mut tx, &ids, unspent, With::WhatNobodyHolds, why, now)
             .await?;
         let history = append_req_history_note(
             &history,

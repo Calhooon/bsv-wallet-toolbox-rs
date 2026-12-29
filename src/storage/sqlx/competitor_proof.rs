@@ -828,6 +828,12 @@ async fn lift_rows_on(
         .await?;
     }
     if rows == TakeRows::LiftFailed {
+        let lifted: Vec<i64> =
+            sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+                .bind(txid)
+                .fetch_all(&mut *conn)
+                .await?;
+        super::end_record::brought_back_on(conn, &lifted, now).await?;
         // The one recovery of a failed transaction's inputs, in this write.
         super::abort_recovery::remark_inputs_spent_on(conn, txid, &[], now).await?;
     }
