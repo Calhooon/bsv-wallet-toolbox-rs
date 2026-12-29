@@ -1,8 +1,8 @@
-//! The request of a received payment the status review leaves standing beside
-//! another transaction whose stored proof is not checked, or was refused by
-//! the headers: each review that asks stamps it, so the purge does not take it from under the asking,
-//! and the review after the proof is checked ends the payment. A request the
-//! review works on no more is purged at its age.
+//! The request of a payment that still stands is left by the purge, however
+//! old: beside another transaction whose stored proof is not checked, or was
+//! refused by the headers, the review after the proof is checked ends the
+//! payment. Once no row of its transaction stands it is purged at its age.
+//! Nothing is written to keep it, so a sync sends nothing for it.
 
 use std::sync::{Arc, Mutex};
 
@@ -10,11 +10,19 @@ use bsv_rs::transaction::{ChainTracker, ChainTrackerError};
 use chrono::{DateTime, Utc};
 
 use super::checked_evidence_tests::{checked, z_r_proven_unrecorded};
-use super::held_receipt_scope_tests::{r_raw, seed, Cell, HEIGHT, P_HEIGHT};
-use super::reorg_tests::single_leaf_bump;
+use super::held_receipt_scope_tests::{output, r_raw, row, seed, Cell, HEIGHT, P_HEIGHT};
+use super::reorg_tests::{
+    child_spending, insert_proven, single_leaf_bump, txid_of, COINBASE_HEX, COINBASE_TXID,
+};
+use super::sync::entity_names as entity;
 use super::void_lineage_tests::serving;
+use super::StorageSqlx;
+use crate::managers::WalletStorageManager;
 use crate::monitor::tasks::{MonitorTask, PurgeTask, ReviewStatusTask, UnfailTask};
-use crate::storage::traits::WalletStorageProvider;
+use crate::storage::traits::{
+    PurgeParams, RequestSyncChunkArgs, SyncOffset, WalletStorageProvider, WalletStorageSync,
+    WalletStorageWriter,
+};
 use crate::storage::MonitorStorage;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +85,7 @@ async fn older(c: &Cell, hours: i64) {
         ("transactions", "created_at"),
         ("transactions", "updated_at"),
         ("outputs", "updated_at"),
+        ("output_baskets", "updated_at"),
         ("proven_txs", "updated_at"),
         ("proven_tx_reqs", "created_at"),
         ("proven_tx_reqs", "updated_at"),
@@ -98,10 +107,15 @@ async fn review(c: &Cell) {
     assert!(ran.errors.is_empty(), "{:?}", ran.errors);
 }
 
-/// An hour later: the review, the unfail pass without its re-check where
-/// `unfail`, the proof pass, and the purge at its default age.
+/// An hour later: every pass.
 async fn an_hour(c: &Cell, unfail: bool) {
-    older(c, 1).await;
+    after(c, 1, unfail).await;
+}
+
+/// `hours` later: the review, the unfail pass without its re-check where
+/// `unfail`, the proof pass, and the purge at its default age.
+async fn after(c: &Cell, hours: i64, unfail: bool) {
+    older(c, hours).await;
     review(c).await;
     let store = Arc::new(c.s.clone());
     if unfail {
@@ -128,8 +142,12 @@ async fn payment(c: &Cell) -> (String, bool) {
 }
 
 async fn request(c: &Cell) -> Option<(String, i64, DateTime<Utc>)> {
+    request_of(c, &c.p).await
+}
+
+async fn request_of(c: &Cell, txid: &str) -> Option<(String, i64, DateTime<Utc>)> {
     sqlx::query_as("SELECT status, attempts, updated_at FROM proven_tx_reqs WHERE txid = ?")
-        .bind(&c.p)
+        .bind(txid)
         .fetch_optional(c.s.pool())
         .await
         .unwrap()
@@ -177,7 +195,7 @@ async fn a_payment_beside_a_proof_the_headers_refuse_ends_once_they_carry_it() {
     forty_days_then_carried(Says::Refuses).await;
 }
 
-/// What the store holds of P where the review asks about it no more.
+/// What the store holds of P where no proof is left to ask about.
 #[derive(Clone, Copy, Debug)]
 enum Over {
     /// Ended beside the checked proof.
@@ -188,12 +206,13 @@ enum Over {
     Alone,
 }
 
-/// Forty days where nothing stands beside a proof: P's request is gone, but
-/// where the payment ended and the unfail pass asks about it. `all` is every
+/// Forty days where nothing stands beside a proof: P's request is gone where
+/// the payment is over, but where it ended and the unfail pass asks about it,
+/// and is there where the payment stands. `all` is every
 /// request of the store: that of the coin's source, which holds no proof here,
 /// among them.
 #[tokio::test]
-async fn a_request_the_review_works_on_no_more_is_purged_at_its_age() {
+async fn a_request_is_purged_at_its_age_once_its_payment_is_over() {
     for (over, unfail, left, all) in [
         (Over::Ended, false, false, 1),
         (Over::Ended, true, true, 2),
@@ -237,22 +256,258 @@ async fn a_request_the_review_works_on_no_more_is_purged_at_its_age() {
     }
 }
 
-/// The wallet's own row of the same transaction, ended: its request is the
-/// unfail pass's to ask about and to stamp, an hour after the last time. The
-/// review leaves the stamp, or that hour would never be over.
+/// The review writes nothing on the request of a payment it leaves standing,
+/// the wallet's own row of the same transaction beside it or not. (Where that
+/// row has ended the unfail pass asks an hour after the last write.)
 #[tokio::test]
-async fn a_review_leaves_the_stamp_of_a_request_the_unfail_pass_asks_about() {
-    let c = seed("sending").await;
-    word(&c, "invalid").await;
-    z_r_proven_unrecorded(&c, HEIGHT).await;
-    c.s.index_inputs_again().await.unwrap();
-    let headers = Headers(Mutex::new(Says::Silent));
-    c.s.set_chain_tracker(Arc::new(headers)).await;
-    for pass in 0..2 {
-        older(&c, 2).await;
-        let before = request(&c).await;
-        review(&c).await;
-        assert_eq!(request(&c).await, before, "pass {pass}");
-        assert_eq!(payment(&c).await, ("sending".to_string(), true));
+async fn a_review_writes_nothing_on_the_request_of_a_standing_payment() {
+    for alone in [true, false] {
+        let c = if alone {
+            received().await.0
+        } else {
+            let c = seed("sending").await;
+            word(&c, "invalid").await;
+            let headers = Headers(Mutex::new(Says::Silent));
+            c.s.set_chain_tracker(Arc::new(headers)).await;
+            // The first pass ends the wallet's own row.
+            review(&c).await;
+            c
+        };
+        z_r_proven_unrecorded(&c, HEIGHT).await;
+        c.s.index_inputs_again().await.unwrap();
+        for pass in 0..2 {
+            older(&c, 2).await;
+            let before = request(&c).await;
+            review(&c).await;
+            assert_eq!(request(&c).await, before, "alone {alone}, pass {pass}");
+            assert_eq!(payment(&c).await, ("sending".to_string(), true));
+        }
     }
+}
+
+/// Another spend of the coin P spends, neither P nor R.
+fn s_raw() -> Vec<u8> {
+    let mut raw = child_spending(COINBASE_TXID);
+    let value_at = 4 + 1 + 36 + 1 + 4 + 1;
+    raw[value_at..value_at + 8].copy_from_slice(&778u64.to_le_bytes());
+    raw
+}
+
+/// S spends the coin and is mined, its proof not checked yet.
+async fn s_is_mined(c: &Cell) {
+    let (coinbase, s) = (hex::decode(COINBASE_HEX).unwrap(), txid_of(&s_raw()));
+    let basket: i64 = sqlx::query_scalar("SELECT basket_id FROM outputs WHERE output_id = ?")
+        .bind(c.y_out)
+        .fetch_one(c.s.pool())
+        .await
+        .unwrap();
+    let maker = row(&c.s, &c.x, COINBASE_TXID, "completed", &coinbase, false).await;
+    let spender = row(&c.s, &c.x, &s, "unproven", &s_raw(), true).await;
+    let coin = (false, Some(spender));
+    output(
+        &c.s,
+        &c.x,
+        basket,
+        maker,
+        COINBASE_TXID,
+        0,
+        5000,
+        "change",
+        coin,
+    )
+    .await;
+    let bump = single_leaf_bump(HEIGHT, &s);
+    insert_proven(&c.s, &s, HEIGHT, &"0".repeat(64), &s_raw(), &bump).await;
+    c.s.index_inputs_again().await.unwrap();
+}
+
+/// How many rows of `txid` read `status`.
+async fn rows_reading(c: &Cell, txid: &str, status: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE txid = ? AND status = ?")
+        .bind(txid)
+        .bind(status)
+        .fetch_one(c.s.pool())
+        .await
+        .unwrap()
+}
+
+/// Two received payments of one coin, neither proven, both requests `invalid`:
+/// eighty days on both stand and both requests are there. A third spend is
+/// mined and both end; the next purge takes both requests, each past its age.
+#[tokio::test]
+async fn two_standing_payments_of_one_coin_keep_their_requests_until_they_end() {
+    let (c, headers) = received().await;
+    let r = txid_of(&r_raw());
+    row(&c.s, &c.y, &r, "sending", &r_raw(), false).await;
+    sqlx::query(
+        "INSERT INTO proven_tx_reqs (txid, status, attempts, history, notified, notify, raw_tx, created_at, updated_at) \
+         VALUES (?1, 'invalid', 0, '{}', 0, '{}', ?2, ?3, ?3)",
+    )
+    .bind(&r)
+    .bind(r_raw())
+    .bind(Utc::now())
+    .execute(c.s.writer())
+    .await
+    .unwrap();
+    c.s.index_inputs_again().await.unwrap();
+    for quarter in 1..=80 * 4 {
+        after(&c, 6, false).await;
+        for txid in [&c.p, &r] {
+            let there = request_of(&c, txid).await.is_some();
+            assert!(there, "{txid}: gone on day {}", quarter / 4);
+            assert_eq!(rows_reading(&c, txid, "sending").await, 1);
+        }
+    }
+
+    s_is_mined(&c).await;
+    *headers.0.lock().unwrap() = Says::Carries;
+    review(&c).await;
+    for txid in [&c.p, &r] {
+        assert_eq!(rows_reading(&c, txid, "failed").await, 1);
+        assert!(request_of(&c, txid).await.is_some(), "{txid}");
+    }
+    after(&c, 1, false).await;
+    for txid in [&c.p, &r] {
+        assert_eq!(request_of(&c, txid).await, None, "{txid}");
+    }
+}
+
+/// The wallet's own row of the transaction beside the received one, whatever
+/// it reads: the request is there while the received row stands, and purged at
+/// its age once neither does. A `nosend` row stands until it is aborted.
+#[tokio::test]
+async fn a_request_is_kept_for_the_received_row_whatever_the_wallets_own_row_reads() {
+    for own in ["sending", "nosend", "failed"] {
+        let c = seed("sending").await;
+        sqlx::query("UPDATE transactions SET status = ? WHERE transaction_id = ?")
+            .bind(own)
+            .bind(c.x_row)
+            .execute(c.s.writer())
+            .await
+            .unwrap();
+        word(&c, "invalid").await;
+        z_r_proven_unrecorded(&c, HEIGHT).await;
+        c.s.index_inputs_again().await.unwrap();
+        let headers = Arc::new(Headers(Mutex::new(Says::Silent)));
+        c.s.set_chain_tracker(headers.clone()).await;
+        WalletStorageProvider::set_services(&c.s, Arc::new(serving(&r_raw(), None).build()));
+        for quarter in 1..=40 * 4 {
+            after(&c, 6, false).await;
+            let there = request(&c).await.map(|(status, ..)| status);
+            let day = quarter / 4;
+            assert_eq!(there.as_deref(), Some("invalid"), "{own}, day {day}");
+            assert_eq!(payment(&c).await, ("sending".to_string(), true), "{own}");
+        }
+
+        *headers.0.lock().unwrap() = Says::Carries;
+        review(&c).await;
+        assert_eq!(payment(&c).await, ("failed".to_string(), false), "{own}");
+        for _ in 0..31 * 4 {
+            after(&c, 6, false).await;
+        }
+        assert_eq!(request(&c).await.is_some(), own == "nosend", "{own}");
+    }
+}
+
+/// The purge a host calls for its user leaves the same requests.
+#[tokio::test]
+async fn a_users_own_purge_leaves_the_request_of_a_standing_payment() {
+    let (c, _) = received().await;
+    older(&c, 40 * 24).await;
+    let params = || PurgeParams {
+        max_age_days: 30,
+        purge_completed: true,
+        purge_failed: true,
+    };
+    for (reads, there) in [("sending", true), ("failed", false)] {
+        sqlx::query("UPDATE transactions SET status = ? WHERE transaction_id = ?")
+            .bind(reads)
+            .bind(c.y_row)
+            .execute(c.s.writer())
+            .await
+            .unwrap();
+        WalletStorageWriter::purge_data(&c.s, &c.y, params())
+            .await
+            .unwrap();
+        assert_eq!(request(&c).await.is_some(), there, "{reads}");
+    }
+}
+
+/// The rows each of 24 syncs sends a backup store that asks for what changed
+/// since the last, a review an hour ahead of each.
+async fn rows_sent(standing: bool) -> Vec<usize> {
+    let (c, _) = received().await;
+    z_r_proven_unrecorded(&c, HEIGHT).await;
+    if !standing {
+        for of_the_payment in [
+            "DELETE FROM outputs WHERE transaction_id = ?1",
+            "DELETE FROM proven_tx_reqs WHERE txid = \
+             (SELECT txid FROM transactions WHERE transaction_id = ?1)",
+            "DELETE FROM transactions WHERE transaction_id = ?1",
+        ] {
+            let gone = sqlx::query(of_the_payment).bind(c.y_row);
+            gone.execute(c.s.writer()).await.unwrap();
+        }
+    }
+    c.s.index_inputs_again().await.unwrap();
+    let backup = Arc::new(StorageSqlx::in_memory().await.unwrap());
+    backup.migrate("backup", &"9".repeat(64)).await.unwrap();
+    backup.make_available().await.unwrap();
+    let key = c.y.identity_key.clone();
+    let active: Arc<dyn MonitorStorage> = Arc::new(c.s.clone());
+    let manager = WalletStorageManager::new(key.clone(), Some(active), None);
+    let mut since = Utc::now();
+    let first = manager.sync_to_writer(&key, backup.clone()).await.unwrap();
+    assert!(first.inserts > 0);
+
+    let mut sent = Vec::new();
+    for _ in 0..24 {
+        older(&c, 1).await;
+        since -= chrono::Duration::hours(1);
+        review(&c).await;
+        let offset = |name: &str| SyncOffset {
+            name: name.to_string(),
+            offset: 0,
+        };
+        let args = RequestSyncChunkArgs {
+            from_storage_identity_key: c.s.storage_identity_key().to_string(),
+            to_storage_identity_key: "9".repeat(64),
+            identity_key: key.clone(),
+            since: Some(since),
+            max_rough_size: 10_000_000,
+            max_items: 1000,
+            offsets: [
+                entity::PROVEN_TX,
+                entity::OUTPUT_BASKET,
+                entity::TRANSACTION,
+                entity::OUTPUT,
+                entity::PROVEN_TX_REQ,
+            ]
+            .map(offset)
+            .to_vec(),
+        };
+        since = Utc::now();
+        let chunk = c.s.get_sync_chunk(args.clone()).await.unwrap();
+        let rows = serde_json::to_value(&chunk).unwrap();
+        let lists = rows.as_object().unwrap().values();
+        sent.push(lists.filter_map(|l| l.as_array()).map(Vec::len).sum());
+        backup.process_sync_chunk(args, chunk).await.unwrap();
+    }
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
+            .bind(&c.p)
+            .fetch_optional(backup.pool())
+            .await
+            .unwrap();
+    assert_eq!(kept.as_deref(), standing.then_some("invalid"));
+    sent
+}
+
+/// A payment that stands and did not change is sent by no sync.
+#[tokio::test]
+async fn a_sync_sends_nothing_for_a_standing_payment_that_did_not_change() {
+    let (without, with) = (rows_sent(false).await, rows_sent(true).await);
+    println!("rows each sync sent: none standing {without:?}, one standing {with:?}");
+    assert_eq!(with, without);
+    assert_eq!(with, vec![0; 24]);
 }
