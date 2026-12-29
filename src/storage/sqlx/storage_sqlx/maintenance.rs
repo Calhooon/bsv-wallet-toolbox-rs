@@ -31,7 +31,8 @@ async fn invalid_word_rows_on(
     super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, unchecked, now).await
 }
 
-/// Both purges' delete of ended requests, by their age. The request of a
+/// Both purges' delete of ended requests, by their age, which runs from the end
+/// of the payment (`ended_line` stamps the request). The request of a
 /// payment that still stands is left, however old: one with a row that is
 /// live, neither `failed` nor `completed`, whoever's (the condition
 /// `held_receipts::only_held_receipts` counts live rows by). The proof or the
