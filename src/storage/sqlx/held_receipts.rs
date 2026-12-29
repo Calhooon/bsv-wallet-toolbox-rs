@@ -34,9 +34,11 @@
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
 use super::beaten::beaten_condition;
+use crate::confiscation::is_one;
 use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
 use crate::storage::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
 use crate::Result;
+use bsv_rs::transaction::Transaction;
 
 /// The `broadcast_seen` words that follow a node's own validation: a node
 /// holds it, or a block does.
@@ -52,6 +54,11 @@ pub(crate) const REPLACED_BLOCK: &str = "replaced-block";
 /// `1` for a checked proof alone. No row, and any other value: a node's.
 const RECEIVED_TAKE_KEY: &str = "received_take";
 const CHECKED_PROOF_ALONE: i64 = 1;
+
+/// The `monitor_state` key, the txid after it, that says a transaction whose
+/// bytes this store holds is a confiscation transaction
+/// ([`note_confiscation_on`]).
+const CONFISCATION_PREFIX: &str = "confiscation:";
 
 /// The SQL condition "`txid_expr` has a stored proof whose root was
 /// checked": a `proven_txs` row of the txid that `proof_root_checks`
@@ -100,14 +107,33 @@ pub(crate) fn taken_condition(txid_expr: &str) -> String {
 /// The SQL condition "an action that names the received rule can spend the
 /// coin of `txid_expr`": a node's word of it is on record and no proof in this
 /// store has beaten it, or its own proof is checked, whatever this store takes
-/// a payment on.
+/// a payment on. The coin of a confiscation transaction asks for its checked
+/// proof: a node spends it 1,000 blocks after the one that holds it, and with
+/// no proof that stands there is no block to count from. It stays counted.
 pub(crate) fn reachable_condition(txid_expr: &str) -> String {
     format!(
-        "({} OR ({} AND NOT {}))",
+        "({} OR ({} AND NOT {} AND NOT EXISTS (SELECT 1 FROM monitor_state \
+         WHERE key = '{CONFISCATION_PREFIX}' || lower({txid_expr}))))",
         checked_proof_condition(txid_expr),
         node_condition(txid_expr),
         beaten_condition(txid_expr)
     )
+}
+
+/// Keeps that `txid` is a confiscation transaction, for
+/// [`reachable_condition`]: what the library read of its bytes, in the write
+/// that stores them, or that takes its proof back. It stays true, so nothing
+/// takes it away.
+pub(crate) async fn note_confiscation_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO monitor_state (key, value, updated_at) \
+         VALUES (? || lower(?), 1, CURRENT_TIMESTAMP) ON CONFLICT(key) DO NOTHING",
+    )
+    .bind(CONFISCATION_PREFIX)
+    .bind(txid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// The SQL condition "a node's word of `txid_expr`, or a checked proof, is on
@@ -165,6 +191,14 @@ pub(crate) async fn refuse_unreachable(conn: &mut SqliteConnection, txid: &str) 
 /// nothing is kept. Called ahead of the write that removes the proof and its
 /// check; [`settle_received_on`] follows it.
 pub(crate) async fn keep_block_word_on(conn: &mut SqliteConnection, txid: &str) -> Result<()> {
+    // Of a row an earlier version stored, nobody has asked yet.
+    let raw: Option<Vec<u8>> = sqlx::query_scalar("SELECT raw_tx FROM proven_txs WHERE txid = ?")
+        .bind(txid)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if raw.is_some_and(|raw| Transaction::from_binary(&raw).is_ok_and(|tx| is_one(&tx))) {
+        note_confiscation_on(conn, txid).await?;
+    }
     let sql = format!(
         "SELECT {} AND EXISTS (SELECT 1 FROM transactions WHERE txid = ?1 AND is_outgoing = 0)",
         checked_proof_condition("?1")

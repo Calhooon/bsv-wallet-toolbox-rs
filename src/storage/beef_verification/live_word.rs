@@ -18,7 +18,10 @@ use bsv_rs::script::{
 use bsv_rs::transaction::beef_stream::{
     display_hex, ChainTip, Element, Hash32, SpendRefusal, TxBody,
 };
-use bsv_rs::transaction::BeefStream;
+use bsv_rs::transaction::{
+    check_inputs, BeefStream, CoinFacts, CoinOrigin, CoinsRefusal, Transaction, TransactionInput,
+    TransactionOutput, Txid,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -90,7 +93,11 @@ pub(super) struct Coin {
 #[derive(Default)]
 struct Entry {
     raw: bool,
-    coinbase_height: Option<u64>,
+    /// The height of the block its proof names.
+    mined: Option<u64>,
+    coinbase: bool,
+    /// Asked only of one whose outputs are kept.
+    confiscation: bool,
     outputs: HashMap<u32, Coin>,
 }
 
@@ -133,7 +140,7 @@ struct WordPass<'a> {
     ready: BTreeSet<u64>,
 }
 
-fn refused(offset: u64, txid: Hash32, input: Option<u32>, why: SpendRefusal) -> Error {
+pub(super) fn refused(offset: u64, txid: Hash32, input: Option<u32>, why: SpendRefusal) -> Error {
     Error::SpendRefused {
         offset,
         txid: display_hex(&txid),
@@ -330,19 +337,19 @@ impl<'a> WordPass<'a> {
         let outputs = self.retain_outputs(txid, body);
         let coinbase =
             matches!(body.inputs.as_slice(), [i] if i.prev == [0; 32] && i.vout == u32::MAX);
-        let coinbase_height = if coinbase {
-            bump.and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| self.bumps.get(index).copied())
-        } else {
-            None
-        };
+        let mined = bump
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.bumps.get(index).copied());
+        let confiscation = !outputs.is_empty() && crate::confiscation::is_one(&facts_of(body)?);
         let new = self
             .entries
             .insert(
                 txid,
                 Entry {
                     raw: true,
-                    coinbase_height,
+                    mined,
+                    coinbase,
+                    confiscation,
                     outputs,
                 },
             )
@@ -444,7 +451,7 @@ impl<'a> WordPass<'a> {
                 .outputs
                 .get(&input.vout)
                 .ok_or_else(|| refusal(SpendRefusal::OutputNotAvailable { vout: input.vout }))?;
-            if let Some(height) = parent.coinbase_height {
+            if let Some(height) = parent.mined.filter(|_| parent.coinbase) {
                 let tip = self.tip.ok_or_else(|| {
                     super::header_fault(
                         "the supplied mining context could not answer CoinbaseMaturity",
@@ -466,7 +473,50 @@ impl<'a> WordPass<'a> {
         Ok((sources, total))
     }
 
+    /// The library's `check_inputs`, for the two answers no check below
+    /// gives: a confiscation transaction, and a coin one made spent fewer than
+    /// 1,000 blocks after it. This wallet judges neither, since it does not
+    /// hold the node's list; both are its one cause. Every other refusal is
+    /// left to `sources` and `spends`, which name it with their own words.
+    fn confiscations(&self, txid: Hash32, body: &TxBody) -> Result<()> {
+        let next = self.tip.map(|tip| tip.height.saturating_add(1));
+        let coin_of = |prev: &Txid, vout| {
+            let maker = self.entries.get(prev.as_wire_bytes())?;
+            let origin = match (maker.mined, next) {
+                (None, _) => CoinOrigin::Unmined,
+                (Some(height), Some(_)) => {
+                    u32::try_from(height).map_or(CoinOrigin::Unknown, CoinOrigin::MinedAt)
+                }
+                (Some(_), None) => CoinOrigin::Unknown,
+            };
+            let coin = CoinFacts::new(maker.outputs.get(&vout)?.satoshis, origin);
+            Some(
+                coin.with_coinbase(maker.coinbase)
+                    .with_confiscation(maker.confiscation),
+            )
+        };
+        let (at, input) = match check_inputs(&facts_of(body)?, next.unwrap_or(0), coin_of) {
+            Err(CoinsRefusal::ConfiscationNotJudged) => (body.outputs[0].at, 0),
+            Err(CoinsRefusal::PrematureConfiscation { input, .. }) => {
+                (body.inputs[input].at, input)
+            }
+            Err(CoinsRefusal::MaturityNotJudged { input })
+                if !self.entries[&body.inputs[input].prev].coinbase =>
+            {
+                return Err(super::header_fault(
+                    "the supplied mining context could not answer ConfiscationMaturity",
+                ));
+            }
+            _ => return Ok(()),
+        };
+        let input = u32::try_from(input).unwrap_or(u32::MAX);
+        let cause = NotJudgedCause::Confiscation;
+        let why = SpendRefusal::NotJudged { input, cause };
+        Err(refused(at, txid, Some(input), why))
+    }
+
     fn spends(&mut self, offset: u64, txid: Hash32, body: &TxBody) -> Result<()> {
+        self.confiscations(txid, body)?;
         let (sources, input_total) = self.sources(txid, body)?;
         // One sighash cache per transaction, shared by all of its inputs.
         let mut judgements = super::own_word::InputJudgements::new(txid, body, self.verifier)
@@ -484,6 +534,28 @@ impl<'a> WordPass<'a> {
         }
         Ok(())
     }
+}
+
+/// What `check_inputs` reads of a transaction: the coins it names, its amounts
+/// and its first output's script.
+fn facts_of(body: &TxBody) -> Result<Transaction> {
+    let inputs = body.inputs.iter();
+    let inputs = inputs.map(|i| TransactionInput::new(Txid::from_wire_bytes(i.prev), i.vout));
+    let mut outputs = Vec::with_capacity(body.outputs.len());
+    for output in &body.outputs {
+        let script = match outputs.is_empty() {
+            true => LockingScript::from_binary(&body.raw[output.script.clone()])?,
+            false => LockingScript::new(),
+        };
+        outputs.push(TransactionOutput::new(output.satoshis, script));
+    }
+    let (version, lock_time) = (body.version, body.lock_time);
+    Ok(Transaction::with_params(
+        version,
+        inputs.collect(),
+        outputs,
+        lock_time,
+    ))
 }
 
 // The doors' one work policy and its test seam (`DOOR_WORK_BUDGET`) live

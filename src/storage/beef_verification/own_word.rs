@@ -82,7 +82,9 @@ fn source_output(raw: &[u8], vout: u32) -> Result<Option<(u64, &[u8])>> {
 /// was made before Genesis (`input_word`'s `PreGenesisCoin`) is skipped
 /// too, under the keeper's amended reading of #461: the signer skips it and
 /// the node's verdict at broadcast is the backstop, while the doors refuse it
-/// (a skip there could hold a phantom coin). A refusal is
+/// (a skip there could hold a phantom coin). A confiscation transaction and
+/// the coin of one are left to the node in the same way: the scripts alone are
+/// asked here, and the doors refuse both as not judged. A refusal is
 /// [`Error::SpendRefused`], its offset within `raw_tx`; an input bsv-rs
 /// cannot judge for another cause is `SpendRefusal::NotJudged`.
 pub(crate) fn verify_own(

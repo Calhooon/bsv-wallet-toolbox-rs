@@ -498,8 +498,8 @@ async fn not_indexed_on(
             continue;
         }
         match input_rows(&txid, &raw) {
-            Some(rows) => {
-                inputs.extend(rows);
+            Some(held) => {
+                inputs.extend(held.inputs);
                 read.insert(txid);
             }
             None => unread.push(txid),
@@ -544,7 +544,7 @@ async fn index_on(
     let (mut read, mut to) = (0u64, 0);
     // In the index's own order, so that the write passes over it once.
     let mut inputs: BTreeSet<InputRow> = BTreeSet::new();
-    let mut unread = BTreeSet::new();
+    let (mut unread, mut confiscations) = (BTreeSet::new(), BTreeSet::new());
     while inputs.len() < BATCH_INPUTS {
         let Some((row, txid, raw)) = rows.try_next().await? else {
             break;
@@ -555,7 +555,12 @@ async fn index_on(
             continue;
         };
         match input_rows(&txid, &raw) {
-            Some(rows) => inputs.extend(rows),
+            Some(read) => {
+                if read.confiscation {
+                    confiscations.insert(txid);
+                }
+                inputs.extend(read.inputs);
+            }
             None => {
                 unread.insert(txid);
             }
@@ -567,6 +572,9 @@ async fn index_on(
     }
     let inputs: Vec<InputRow> = inputs.into_iter().collect();
     write_inputs_on(conn, &inputs).await?;
+    for txid in &confiscations {
+        super::held_receipts::note_confiscation_on(conn, txid).await?;
+    }
     for txid in &unread {
         // Another table may hold them whole.
         super::unread_bytes::note_written_on(conn, txid).await?;
