@@ -62,6 +62,7 @@ pub enum ReceivedWord {
 /// (`WalletStorageReader::received_standing`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ReceivedStanding {
     /// Held, taken or ended.
     pub state: ReceivedState,
@@ -72,6 +73,90 @@ pub struct ReceivedStanding {
     /// store holds the checked proof of another transaction that spends a
     /// coin it spends.
     pub taken_on: ReceivedTake,
+    /// Its coin, for an action that names no rule.
+    pub plain: ReceivedSpend,
+    /// Its coin, for an action that names the rule (`underReceivedRule`).
+    pub named: ReceivedSpend,
+}
+
+/// May an action spend the coin of a received payment, and from which word:
+/// what the store's own rule answers now, for one kind of action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ReceivedSpend {
+    /// The least word such an action spends it from.
+    pub from: ReceivedWord,
+    /// Why such an action is refused the coin now. `None`: it may spend it.
+    pub waits: Option<ReceivedWait>,
+}
+
+/// Why the coin of a received payment waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceivedWait {
+    /// The host's setting ([`ReceivedTake`]) alone: it asks for the checked
+    /// proof, and an action that names the rule does not wait for it.
+    Setting,
+    /// It is held and not counted yet, which the wallet's own pick passes
+    /// over; an action that names the coin may spend it
+    /// ([`ReceivedStanding::pick_waits`]).
+    NotCounted,
+    /// It arrived over a transaction with no proof: it waits for its own
+    /// checked proof, whatever the setting and the label.
+    OverUnproven,
+    /// The store cannot tell how it arrived, and it waits the same way.
+    ArrivalNotKnown,
+    /// The checked proof of another transaction has beaten it.
+    Beaten,
+    /// No node's word of it is known: it is held, or held again.
+    NoNode,
+    /// It is built on another received payment that is beaten, or that no
+    /// node holds.
+    BuiltOnLost,
+    /// It is over ([`ReceivedState::Ended`]).
+    Ended,
+}
+
+impl ReceivedStanding {
+    /// Why the wallet's own pick does not offer the coin to an action, one
+    /// that names the rule or one that names none; `None`: it is offered. The
+    /// pick takes only what is counted, so beside [`ReceivedSpend::waits`],
+    /// which answers for an action that names the coin, this one has
+    /// [`ReceivedWait::NotCounted`].
+    pub fn pick_waits(&self, names_the_rule: bool) -> Option<ReceivedWait> {
+        let spend = if names_the_rule {
+            self.named
+        } else {
+            self.plain
+        };
+        let held = self.state == ReceivedState::Held;
+        spend.waits.or(held.then_some(ReceivedWait::NotCounted))
+    }
+}
+
+impl ReceivedWait {
+    /// The reason in a sentence, for a message a person reads.
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::Setting => "this wallet is set to spend a payment once its proof is checked",
+            Self::NotCounted => {
+                "it is not counted yet, so only an action that names its coin may spend it"
+            }
+            Self::OverUnproven => {
+                "it arrived over a transaction with no proof, so it waits for its own proof"
+            }
+            Self::ArrivalNotKnown => "how it arrived is not known, so it waits for its own proof",
+            Self::Beaten => {
+                "the proof of another transaction that spends the same coin has beaten it"
+            }
+            Self::NoNode => "no node is known to hold it",
+            Self::BuiltOnLost => {
+                "it is built on a received payment that no node holds, or that another has beaten"
+            }
+            Self::Ended => "it is over",
+        }
+    }
 }
 
 impl ReceivedWord {

@@ -81,7 +81,9 @@ pub use host_post::HostPost;
 pub use in_flight::PostInFlight;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use in_flight::{Own, PostsInFlight};
-pub use received::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
+pub use received::{
+    ReceivedSpend, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWait, ReceivedWord,
+};
 pub use traits::*;
 
 // Re-export storage implementations

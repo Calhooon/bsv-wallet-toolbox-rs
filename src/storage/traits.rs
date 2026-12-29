@@ -707,7 +707,8 @@ pub trait WalletStorageReader: Send + Sync {
     }
 
     /// Where the received payment `txid` stands (#1010): held, taken or
-    /// ended, and the strongest word it stands on. `None` for a txid the
+    /// ended, the strongest word it stands on, and whether an action may
+    /// spend its coin, from which word, and why not (#1102). `None` for a txid the
     /// wallet holds no received payment of. It reads only and asks no
     /// service. A storage that keeps no such record answers
     /// `InvalidOperation`, and so does a remote store (`StorageClient`): the
