@@ -219,7 +219,7 @@ pub(super) async fn seed_change_output_with_status(
     let tx_result = sqlx::query(
             r#"
             INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, lock_time, description, txid, raw_tx, created_at, updated_at)
-            VALUES (?, ?, 'seed_ref', 0, ?, 1, 0, 'Seed transaction', ?, ?, ?, ?)
+            VALUES (?, ?, 'seed_ref', 1, ?, 1, 0, 'Seed transaction', ?, ?, ?, ?)
             "#,
         )
         .bind(user_id)
@@ -287,7 +287,7 @@ pub(super) async fn seed_tagged_change_output(
     let tx_result = sqlx::query(
             r#"
             INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, lock_time, description, txid, raw_tx, created_at, updated_at)
-            VALUES (?, ?, ?, 0, ?, 1, 0, 'Seed transaction', ?, ?, ?, ?)
+            VALUES (?, ?, ?, 1, ?, 1, 0, 'Seed transaction', ?, ?, ?, ?)
             "#,
         )
         .bind(user_id)
@@ -602,6 +602,7 @@ pub(super) async fn seed_unproven_tx(
 // Synthetic witnesses for public toolbox issue #23. No captured bytes.
 pub(super) fn l2_23_input(txid: &str) -> ExtendedInput {
     ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid.to_string(),
         vout: 0,

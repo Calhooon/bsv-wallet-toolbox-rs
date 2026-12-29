@@ -1,6 +1,7 @@
 use crate::error::Result;
 use crate::rng::RandomSource;
 use crate::storage::entities::{TableOutputBasket, TableOutputTag, TableTxLabel};
+use crate::storage::sqlx::received_rule::RECEIVED_RULE;
 use crate::storage::sqlx::stored_rows::{self, get, DESIRED_UTXOS, LEAST_UTXO};
 use crate::storage::traits::StorageProvidedBy;
 use chrono::Utc;
@@ -185,6 +186,17 @@ pub(super) async fn find_or_insert_tx_label_map(
     .await?;
 
     Ok(result.last_insert_rowid())
+}
+
+/// Writes the received rule's label on the action, as a caller's is.
+pub(in crate::storage::sqlx) async fn record_received_rule(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    transaction_id: i64,
+) -> Result<()> {
+    let label = find_or_insert_tx_label(&mut *conn, user_id, RECEIVED_RULE).await?;
+    find_or_insert_tx_label_map(conn, transaction_id, label.label_id).await?;
+    Ok(())
 }
 
 /// Finds or creates an output basket. The read runs on `conn`, the caller's

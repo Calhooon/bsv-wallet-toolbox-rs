@@ -184,7 +184,7 @@ async fn seed_change_coin(
     let row = sqlx::query(
                 r#"
                 INSERT INTO transactions (user_id, status, reference, is_outgoing, satoshis, version, lock_time, description, txid, raw_tx, created_at, updated_at)
-                VALUES (?, 'completed', ?, 0, ?, 1, 0, 'funding', ?, ?, ?, ?)
+                VALUES (?, 'completed', ?, 1, ?, 1, 0, 'funding', ?, ?, ?, ?)
                 "#,
             )
             .bind(user_id)

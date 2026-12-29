@@ -233,8 +233,8 @@ async fn a_host_that_waits_for_a_proof_holds_a_payment_whose_proof_the_pass_take
 
 /// The payment came with its proof, and no node's word of it was on record.
 /// The reorganisation's task takes the proof back: it stays counted, on the
-/// word of the block that held it, and is offered under the received rule
-/// alone.
+/// word of the block that held it, and a plain action spends it as any
+/// payment a node holds.
 #[tokio::test]
 async fn a_payment_that_came_with_its_proof_stays_counted_after_a_reorganisation() {
     let w = World::new(&[NODE], &["unknown"]).await;
@@ -255,8 +255,7 @@ async fn a_payment_that_came_with_its_proof_stays_counted_after_a_reorganisation
         let seen = w.store().broadcast_seen_for(provider, txids).await;
         assert!(seen.unwrap().is_empty(), "{provider}");
     }
-    w.asserts_no_pick_reaches(&[]).await;
-    assert_eq!(w.spend(&[RULE], true).await, Ok(vec![w.paid.txid.clone()]));
+    assert_eq!(w.spend(&[], true).await, Ok(vec![w.paid.txid.clone()]));
 
     assert_eq!(w.presented_mined().await, "accepted");
     assert_eq!(w.words().await.0, "completed");
@@ -332,13 +331,15 @@ async fn a_linked_proof_nobody_checked_leaves_the_payment_to_its_other_words() {
 
 /// The payment was proven, a plain action spent its coin, and the proof is
 /// taken back. Nothing of the action is ended or released; its change is
-/// counted, and offered under the received rule alone until the payment is
+/// counted: at the default it is the wallet's own, offered to any action; at
+/// the other two settings under the received rule alone until the payment is
 /// proven again.
 #[tokio::test]
 async fn the_change_of_an_action_over_a_payment_whose_proof_is_taken_back_waits_for_it() {
-    for (least, row) in [
-        (ReceivedTake::Node, "unproven"),
-        (ReceivedTake::CheckedProof, "sending"),
+    for (least, row, plain) in [
+        (ReceivedTake::Node, "unproven", true),
+        (ReceivedTake::NodeCounted, "unproven", false),
+        (ReceivedTake::CheckedProof, "sending", false),
     ] {
         let w = World::asking(&[NODE], &["unknown"], least).await;
         assert_eq!(w.presented_mined().await, "accepted");
@@ -366,8 +367,13 @@ async fn the_change_of_an_action_over_a_payment_whose_proof_is_taken_back_waits_
         after[0].1 = row.to_string();
         assert_eq!(read().await, after, "the payment's word alone moved");
         assert_eq!(w.wallet.balance().await.unwrap().total, kept);
-        w.asserts_no_pick_reaches(&[]).await;
-        let spends = w.spend(&[RULE], false).await.unwrap();
+        let labels: &[&str] = if plain {
+            &[]
+        } else {
+            w.asserts_no_pick_reaches(&[]).await;
+            &[RULE]
+        };
+        let spends = w.spend(labels, false).await.unwrap();
         assert_eq!(spends, [action], "{least:?}: the change alone");
     }
 }

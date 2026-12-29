@@ -5,14 +5,13 @@
 //! refuses it by name. A named coin is allocated as a picked coin is, so the
 //! signer sees one path: storage-provided change, the wallet's derivation.
 
-use super::allocation::{
-    coin_script, received_coin_clause, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE,
-};
+use super::allocation::{coin_script, AllocatedChangeInput, ChangePick, MANAGED_CHANGE_CLAUSE};
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::amounts;
 use crate::storage::sqlx::contested_change::withheld_change_on;
 use crate::storage::sqlx::held_receipts::refuse_unreachable;
 use crate::storage::sqlx::kept_script::KeptScripts;
+use crate::storage::sqlx::received_rule::ReceivedRule;
 use crate::storage::sqlx::stored_rows::{self, get};
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
@@ -54,7 +53,7 @@ pub(super) async fn allocate_named_change_input(
         output_id,
         user_id,
         basket_id,
-        allow_received: pick.allows_received(),
+        rule: pick.rule(),
     };
     let input = named.read(conn, scripts).await?;
     if let ChangePick::DryRun { reserved, .. } = pick {
@@ -89,22 +88,21 @@ struct NamedCoin {
     output_id: i64,
     user_id: i64,
     basket_id: i64,
-    allow_received: bool,
+    rule: ReceivedRule,
 }
 
 impl NamedCoin {
     /// The coin's row, its parent's status and whether it is managed change
     /// of the default basket (#295's clause) that this action's received rule
     /// offers.
-    fn sql() -> String {
-        let received = received_coin_clause();
+    fn sql(rule: ReceivedRule) -> String {
+        let received = rule.offered_clause();
         format!(
             r"
-            SELECT o.output_id, o.user_id, o.satoshis, o.txid, o.vout, o.locking_script,
+            SELECT o.output_id, o.transaction_id, o.user_id, o.satoshis, o.txid, o.vout, o.locking_script,
                    o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
                    o.spendable, o.spent_by, t.status AS tx_status,
-                   COALESCE(o.purpose, '') = 'receive' AS received,
-                   t.is_outgoing,
+                   t.is_outgoing = 0 AS received,
                    (1 = 1 {received}) AS offered,
                    COALESCE((o.change = 1 AND o.basket_id = ? {MANAGED_CHANGE_CLAUSE}), 0) AS managed
             FROM outputs o
@@ -116,8 +114,8 @@ impl NamedCoin {
 
     /// Reads the coin, refusing by name one that is not this user's, not
     /// wallet-managed change of the default basket, spent or reserved, a
-    /// received coin whose transaction no node holds yet
-    /// (`Error::PaymentHeld`), one whose transaction is not `completed`, or
+    /// received coin whose transaction no node holds yet, or that waits for
+    /// its proof (`Error::PaymentHeld`), one whose transaction is not `completed`, or
     /// change that stands on one, when the action does not name the rule, one
     /// whose transaction is neither `completed` nor `unproven` (nor a held
     /// receipt a node holds), or withheld change (the pick's own set).
@@ -126,8 +124,7 @@ impl NamedCoin {
         conn: &mut SqliteConnection,
         scripts: &mut KeptScripts,
     ) -> Result<AllocatedChangeInput> {
-        let row = sqlx::query(sqlx::AssertSqlSafe(Self::sql()))
-            .bind(self.allow_received)
+        let row = sqlx::query(sqlx::AssertSqlSafe(Self::sql(self.rule)))
             .bind(self.basket_id)
             .bind(self.output_id)
             .fetch_optional(&mut *conn)
@@ -151,31 +148,32 @@ impl NamedCoin {
         }
         let status: String = get(&row, "tx_status")?;
         // R1 (d): the list names a coin; it does not bypass the received rule.
+        // A payment merged into the wallet's own action is that action's.
         let received: bool = get(&row, "received")?;
-        // A payment to the wallet, not one merged into its own action.
-        let paid = received && !get::<bool>(&row, "is_outgoing")?;
-        if paid && (status == "unproven" || status == "sending") {
-            // Below a node's word no action reaches it, whatever it names.
-            refuse_unreachable(conn, &txid).await?;
+        let below_proof = received && (status == "unproven" || status == "sending");
+        let of = get(&row, "transaction_id")?;
+        if below_proof {
+            // Whatever the action names.
+            refuse_unreachable(conn, of, &txid).await?;
         }
-        if !get::<bool>(&row, "offered")? && !self.allow_received {
-            let what = if received {
-                "is a received coin whose transaction is"
-            } else {
-                "stands on a received coin not yet proven, its own transaction"
-            };
+        if let Err(why) = self.rule.ask_on(conn, of).await? {
+            return Err(refusal(index, outpoint, why));
+        }
+        // A coin of the wallet's own that waits, at the settings that ask it.
+        let waits = !received && !self.rule.named && !self.rule.is_default();
+        if waits && !get::<bool>(&row, "offered")? {
             return Err(refusal(
                 index,
                 outpoint,
                 format!(
-                    "{what} {status}, not completed; \
-                     the action does not name underReceivedRule"
+                    "stands on a received coin not yet proven, its own transaction {status}, \
+                     not completed; the action does not name underReceivedRule"
                 ),
             ));
         }
         // A received payment a node holds is spent by the action that names
         // it while the host still waits for its proof (`sending`).
-        if status != "completed" && status != "unproven" && !(paid && status == "sending") {
+        if status != "completed" && status != "unproven" && !(received && status == "sending") {
             return Err(refusal(
                 index,
                 outpoint,
@@ -204,6 +202,7 @@ impl NamedCoin {
             derivation_prefix: get(&row, "derivation_prefix")?,
             derivation_suffix: get(&row, "derivation_suffix")?,
             sender_identity_key: get(&row, "sender_identity_key")?,
+            received: below_proof,
         })
     }
 }

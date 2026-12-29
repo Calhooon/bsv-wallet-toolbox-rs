@@ -319,7 +319,7 @@ pub struct CreateActionDoor<'a> {
     /// allocated ahead of the pick and counts toward the target, or the
     /// call refuses it by name (outside the offer, named twice, not this
     /// user's, not wallet-managed change, spent or reserved, or a received
-    /// unproven coin without the action's `underReceivedRule`). Empty: the
+    /// coin the store's `ReceivedTake` does not give this action). Empty: the
     /// pick alone, as before.
     pub must_spend: &'a [i64],
     /// Sign and process in the create step's own write transaction: one
@@ -1165,11 +1165,12 @@ pub trait WalletStorageProvider: WalletStorageSync {
     /// and every handle on it, from the next take on. The default storage,
     /// and a remote store, whose wire has no method for it, answer the
     /// default ([`ReceivedTake::Node`](crate::storage::ReceivedTake::Node))
-    /// and refuse the other by name; nothing is sent.
+    /// and refuse the others by name; nothing is sent.
     async fn set_received_take(&self, least: crate::storage::ReceivedTake) -> Result<()> {
         match least {
             crate::storage::ReceivedTake::Node => Ok(()),
-            crate::storage::ReceivedTake::CheckedProof => Err(crate::Error::InvalidOperation(
+            crate::storage::ReceivedTake::NodeCounted
+            | crate::storage::ReceivedTake::CheckedProof => Err(crate::Error::InvalidOperation(
                 "this storage does not keep the least word a received payment is taken on"
                     .to_string(),
             )),

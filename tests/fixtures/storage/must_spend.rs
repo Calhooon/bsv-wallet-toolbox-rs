@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use bsv_rs::transaction::Transaction;
 use bsv_rs::wallet::CreateActionArgs;
 use bsv_wallet_toolbox_rs::storage::StorageCreateActionResult;
+use bsv_wallet_toolbox_rs::{ReceivedTake, WalletStorageProvider};
 use serde_json::json;
 
 use super::{model::Fixture, rows, seed, Replay};
@@ -209,10 +210,13 @@ async fn a_coin_named_twice_is_refused_by_name() -> Result<()> {
     Ok(())
 }
 
-/// R1 (d): the list does not bypass the received rule.
+/// R1 (d): the list does not bypass the received rule, where the host has an
+/// action that names none wait for the proof.
 #[tokio::test]
 async fn a_named_received_unproven_coin_without_the_rule_is_refused_by_name() -> Result<()> {
     let replay = seeded().await?;
+    let least = ReceivedTake::NodeCounted;
+    replay.storage.set_received_take(least).await?;
     let (txid, _) = outpoint(&replay, "receipt.0");
     let error = refusal(
         &replay,
