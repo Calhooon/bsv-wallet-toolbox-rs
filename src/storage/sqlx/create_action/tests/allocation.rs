@@ -541,6 +541,7 @@ mod sync_received {
                 least: crate::ReceivedTake::NodeCounted,
                 named: allow_received,
                 any_lost_or_held: false,
+                no_confiscation: false,
             };
             let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
                 .await

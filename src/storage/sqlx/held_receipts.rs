@@ -142,15 +142,32 @@ pub(crate) async fn note_confiscation_on(conn: &mut SqliteConnection, txid: &str
 /// waits for its own proof, whatever the action names and the host asks. So
 /// does the coin of a confiscation transaction: a node spends it 1,000 blocks
 /// after the one that holds it, and with no proof that stands there is no block
-/// to count from. It stays counted.
-pub(crate) fn spendable_condition() -> String {
+/// to count from. It stays counted. `no_confiscation` is
+/// [`no_confiscation_condition`]'s answer: nearly every store holds none, and
+/// its statements, one a coin picked, are written without that question.
+pub(crate) fn spendable_condition(no_confiscation: bool) -> String {
+    let confiscation = if no_confiscation {
+        String::new()
+    } else {
+        format!(
+            " AND NOT EXISTS (SELECT 1 FROM monitor_state \
+             WHERE key = '{CONFISCATION_PREFIX}' || lower(t.txid))"
+        )
+    };
     format!(
         "({} OR ({} AND EXISTS (SELECT 1 FROM action_records a \
-         WHERE a.transaction_id = t.transaction_id AND a.over_unproven = 0) \
-         AND NOT EXISTS (SELECT 1 FROM monitor_state \
-         WHERE key = '{CONFISCATION_PREFIX}' || lower(t.txid))))",
+         WHERE a.transaction_id = t.transaction_id AND a.over_unproven = 0){confiscation}))",
         checked_proof_condition("t.txid"),
         reachable_condition("t.txid")
+    )
+}
+
+/// The SQL condition "no transaction whose bytes this store holds is noted as
+/// a confiscation transaction": one seek of the keys that begin so.
+pub(crate) fn no_confiscation_condition() -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM monitor_state WHERE key > '{CONFISCATION_PREFIX}' \
+         AND key < '{CONFISCATION_PREFIX}g')"
     )
 }
 
@@ -186,7 +203,7 @@ pub(crate) async fn refuse_unreachable(
            EXISTS (SELECT 1 FROM broadcast_seen \
                    WHERE txid = t.txid AND status = 'accepted') AS broadcaster \
          FROM transactions t WHERE t.transaction_id = ?",
-        spendable_condition(),
+        spendable_condition(false),
         node_condition("t.txid")
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))

@@ -32,7 +32,9 @@
 use sqlx::SqliteConnection;
 
 use super::beaten::beaten_condition;
-use super::held_receipts::{reachable_condition, received_take, spendable_condition};
+use super::held_receipts::{
+    no_confiscation_condition, reachable_condition, received_take, spendable_condition,
+};
 use super::stored_rows::get;
 use crate::storage::ReceivedTake;
 use crate::Result;
@@ -94,6 +96,8 @@ pub(super) struct ReceivedRule {
     /// A received payment is [`lost_or_held`], so what is built on one is
     /// asked of each coin: nearly every wallet holds none and pays nothing.
     pub(super) any_lost_or_held: bool,
+    /// The store holds no confiscation transaction, so no coin is asked.
+    pub(super) no_confiscation: bool,
 }
 
 impl ReceivedRule {
@@ -102,16 +106,18 @@ impl ReceivedRule {
         let least = received_take(conn).await?;
         let sql = format!(
             "SELECT EXISTS (SELECT 1 FROM transactions r WHERE r.is_outgoing = 0 \
-             AND r.status IN ('unproven', 'sending') AND {})",
-            lost_or_held()
+             AND r.status IN ('unproven', 'sending') AND {}), {}",
+            lost_or_held(),
+            no_confiscation_condition()
         );
-        let any_lost_or_held = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        let (any_lost_or_held, no_confiscation) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_one(&mut *conn)
             .await?;
         Ok(Self {
             least,
             named,
             any_lost_or_held,
+            no_confiscation,
         })
     }
 
@@ -131,7 +137,7 @@ impl ReceivedRule {
         if self.spends_on_a_nodes_word() {
             return format!(
                 "AND (NOT {RECEIVED_BELOW_PROOF} OR {}) {}",
-                spendable_condition(),
+                spendable_condition(self.no_confiscation),
                 if self.any_lost_or_held {
                     format!("AND NOT {}", built_on_no_ground())
                 } else {

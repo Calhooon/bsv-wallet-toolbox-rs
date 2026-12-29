@@ -796,6 +796,7 @@ mod received_rule_tests {
             least: crate::ReceivedTake::NodeCounted,
             named,
             any_lost_or_held: false,
+            no_confiscation: false,
         }
     }
 
