@@ -155,6 +155,7 @@ fn word(name: &str, word: Word, txids: &[String]) -> PostBeefResult {
         ),
     };
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: status.to_string(),
         txid_results,
@@ -251,6 +252,7 @@ impl WalletServices for Net {
             ..Default::default()
         };
         Ok(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "mock".to_string(),
             status: "success".to_string(),
             error: None,

@@ -50,6 +50,7 @@ mod network_isolation_tests;
 mod network_post_tests;
 #[cfg(test)]
 mod outward_bounds_tests;
+pub mod post_answer;
 #[cfg(test)]
 mod provider_entry_tests;
 pub mod providers;
@@ -116,10 +117,10 @@ pub use broadcast_memory::{
     seen_set_from_records, unproven_ancestors_in_beef, BroadcastMemory, BroadcastSeenRecord,
     BroadcastStatus, InMemoryBroadcastMemory, LadderStep, BROADCAST_PROVIDER_CHAIN,
     BROADCAST_PROVIDER_NETWORK, BROADCAST_SEEN_STALE_SECS, BROADCAST_STATUS_ACCEPTED,
-    BROADCAST_STATUS_HANDED, BROADCAST_STATUS_MINED, BROADCAST_STATUS_REJECTED,
-    BROADCAST_STATUS_SEEN, BROADCAST_STATUS_UNKNOWN, PREF_LAST_ACCEPTED_PROVIDER,
-    PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC, PROVIDER_TAAL_ARC,
-    PROVIDER_WHATSONCHAIN,
+    BROADCAST_STATUS_DOUBLE_SPEND, BROADCAST_STATUS_HANDED, BROADCAST_STATUS_MINED,
+    BROADCAST_STATUS_REJECTED, BROADCAST_STATUS_SEEN, BROADCAST_STATUS_UNKNOWN,
+    PREF_LAST_ACCEPTED_PROVIDER, PROVIDER_ARCADE_V2, PROVIDER_BITAILS, PROVIDER_GORILLAPOOL_ARC,
+    PROVIDER_TAAL_ARC, PROVIDER_WHATSONCHAIN,
 };
 
 /// Network chain identifier.
@@ -178,6 +179,11 @@ pub use traits::{
     PostBeefResult, PostTxResultForTxid, ScriptHistoryItem, ServicesCallHistory, TakenBy,
     TxStatusDetail, UnspentPages, UtxoDetail, UtxoLead, UtxoLeads, UtxoVerdict, WalletServices,
     LEAD_PAGES_MAX, TX_STATUS_ORPHAN,
+};
+
+pub use post_answer::{
+    ByIdAnswer, Heard, PostAnswer, PostAnswers, PostInstance, PostInstanceKind, Said, StatusWord,
+    TxAnswer, SAID_TEXT_MAX_BYTES,
 };
 
 pub use collection::{

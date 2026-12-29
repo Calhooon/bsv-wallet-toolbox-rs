@@ -98,6 +98,7 @@ async fn rows(s: &StorageSqlx, txid: &str) -> (String, String) {
 fn chain_holds(txid: &str, path: &[u8], root: &str) -> MockWalletServices {
     MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             error: None,

@@ -299,6 +299,7 @@ fn test_get_merkle_path_result() {
 #[test]
 fn test_post_beef_result() {
     let result = PostBeefResult {
+        answers: Default::default(),
         name: "arcTaal".to_string(),
         status: "success".to_string(),
         txid_results: vec![PostTxResultForTxid {
@@ -369,6 +370,7 @@ fn test_get_utxo_status_result() {
 #[test]
 fn test_get_status_for_txids_result() {
     let result = GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "WoC".to_string(),
         status: "success".to_string(),
         error: None,
@@ -1033,6 +1035,7 @@ async fn test_triage_flow_filters_confirmed_txids() {
     // Set up mock to return mixed statuses
     let mock = MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             error: None,
@@ -1140,6 +1143,7 @@ async fn test_triage_flow_non_success_status_skips_sync() {
 
     let mock = MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "MockProvider".to_string(),
             status: "error".to_string(), // Non-success status
             error: Some("Internal server error".to_string()),
@@ -1170,6 +1174,7 @@ async fn test_triage_flow_confirmed_txids_get_proofs() {
 
     let mock = MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             error: None,

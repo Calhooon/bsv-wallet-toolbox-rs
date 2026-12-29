@@ -24,6 +24,7 @@ fn chain_holds(txid: &str) -> MockWalletServices {
     let (path, root) = path_of(txid);
     MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "mock".to_string(),
             status: "success".to_string(),
             error: None,

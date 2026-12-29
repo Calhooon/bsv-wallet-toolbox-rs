@@ -77,6 +77,7 @@ async fn test_beef_result_types() {
 
     // 1. Full success
     let success = PostBeefResult {
+        answers: Default::default(),
         name: "arcTaal".to_string(),
         status: "success".to_string(),
         txid_results: vec![PostTxResultForTxid {
@@ -100,6 +101,7 @@ async fn test_beef_result_types() {
 
     // 2. Overall error with error message
     let error = PostBeefResult {
+        answers: Default::default(),
         name: "arcTaal".to_string(),
         status: "error".to_string(),
         txid_results: Vec::new(),
@@ -111,6 +113,7 @@ async fn test_beef_result_types() {
 
     // 3. Partial success (one tx succeeds, another fails)
     let partial = PostBeefResult {
+        answers: Default::default(),
         name: "arcGorillaPool".to_string(),
         status: "error".to_string(),
         txid_results: vec![
@@ -245,6 +248,7 @@ async fn test_beef_broadcast_result_serialization() {
     );
 
     let result = PostBeefResult {
+        answers: Default::default(),
         name: "arcTaal".to_string(),
         status: "success".to_string(),
         txid_results: vec![PostTxResultForTxid {

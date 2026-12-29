@@ -16,8 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
+use crate::services::post_answer::{ByIdAnswer, PostAnswer, Posted, Said, Tally};
 use crate::services::providers::arcade::{
-    beef_to_ef_batch_skipping, missing_parent_hint, EfBatchEntry,
+    arc_code_or_none, beef_to_ef_batch_skipping, missing_parent_hint, EfBatchEntry,
 };
 use crate::services::traits::{
     GetMerklePathResult, Holding, PostBeefDelivery, PostBeefResult, PostTxResultForTxid, TakenBy,
@@ -216,9 +217,19 @@ impl ArcConfig {
     }
 }
 
+/// A post's bundle, and the transactions the post names, its subject last.
+#[derive(Clone, Copy)]
+struct Package<'a> {
+    beef: &'a [u8],
+    txids: &'a [String],
+}
+
 /// ARC service provider.
 pub struct Arc {
     client: Client,
+    /// The client of every submit: one request a call
+    /// ([`http_client::posting_client`]).
+    post_client: Client,
     name: String,
     url: String,
     /// The headers of every request, built from the config.
@@ -236,14 +247,15 @@ impl Arc {
         let config = config.unwrap_or_default();
 
         let timeout = config.timeout_secs.unwrap_or(30);
-        let client = http_client::door_client(
-            Duration::from_secs(timeout),
-            http_client::STATUS_ANSWER_MAX_BYTES,
-        )?;
+        let timeout = Duration::from_secs(timeout);
+        let client = http_client::door_client(timeout, http_client::STATUS_ANSWER_MAX_BYTES)?;
+        let post_client =
+            http_client::posting_client(timeout, http_client::STATUS_ANSWER_MAX_BYTES)?;
 
         let name = name.unwrap_or("ARC").to_string();
         Ok(Self {
             client,
+            post_client,
             url,
             headers: Self::headers_of(&name, config)?,
             name,
@@ -261,6 +273,7 @@ impl Arc {
         }
         Self {
             client: self.client.clone(),
+            post_client: self.post_client.clone(),
             name: self.name.clone(),
             url: self.url.clone(),
             headers,
@@ -328,6 +341,17 @@ impl Arc {
         raw_tx_hex: &str,
         txids: Option<&[String]>,
     ) -> Result<PostTxResultForTxid> {
+        self.post_raw_tx_heard(raw_tx_hex, txids)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// [`Self::post_raw_tx`], and what the answer says of that transaction.
+    async fn post_raw_tx_heard(
+        &self,
+        raw_tx_hex: &str,
+        txids: Option<&[String]>,
+    ) -> Result<(PostTxResultForTxid, Posted)> {
         let url = format!("{}/v1/tx", self.url);
 
         // Determine txid - use last provided txid or compute from raw
@@ -342,7 +366,7 @@ impl Arc {
         let body = serde_json::json!({ "rawTx": raw_tx_hex });
 
         let response = self
-            .client
+            .post_client
             .post(&url)
             .headers(self.headers.clone())
             .timeout(Duration::from_secs(30))
@@ -358,7 +382,11 @@ impl Arc {
     /// raw transaction) as `application/octet-stream` to `/v1/tx`, the third
     /// of the content types ARC's intake reads (arc@e7efc5b
     /// `internal/api/handler/parsers.go:20-61`).
-    async fn post_tx_bytes(&self, bytes: &[u8], txid: String) -> Result<PostTxResultForTxid> {
+    async fn post_tx_bytes(
+        &self,
+        bytes: &[u8],
+        txid: String,
+    ) -> Result<(PostTxResultForTxid, Posted)> {
         let url = format!("{}/v1/tx", self.url);
         let mut headers = self.headers.clone();
         headers.insert(
@@ -367,7 +395,7 @@ impl Arc {
         );
 
         let response = self
-            .client
+            .post_client
             .post(&url)
             .headers(headers)
             .timeout(Duration::from_secs(30))
@@ -387,7 +415,7 @@ impl Arc {
         >,
         txid: String,
         bytes_sent: usize,
-    ) -> Result<PostTxResultForTxid> {
+    ) -> Result<(PostTxResultForTxid, Posted)> {
         match response {
             Ok(resp) if resp.status().is_success() => {
                 let data: ArcResponse = resp.json().await.or_door(|e| {
@@ -404,14 +432,25 @@ impl Arc {
                     "ARC response"
                 );
 
-                Ok(self.classify_arc_response(data))
+                // A refusing word here may stand on a row an earlier post
+                // left: the post was accepted, and is not refused by it.
+                let posted = if data.txid.eq_ignore_ascii_case(&txid) {
+                    Posted::of_word(data.said())
+                } else {
+                    Posted::default()
+                };
+                Ok((self.classify_arc_response(data), posted))
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
-                Ok(self.classify_arc_http_error(txid, code, &body))
+                let posted = refused_by_http(code, &body);
+                Ok((self.classify_arc_http_error(txid, code, &body), posted))
             }
-            Err(e) => Ok(self.request_failed(txid, &e.to_string(), "postRawTxCatch")),
+            Err(e) => Ok((
+                self.request_failed(txid, &e.to_string(), "postRawTxCatch"),
+                Posted::unanswered(e.never_left()),
+            )),
         }
     }
 
@@ -671,7 +710,7 @@ impl Arc {
             .collect();
 
         let response = self
-            .client
+            .post_client
             .post(&url)
             .headers(self.headers.clone())
             .timeout(Duration::from_secs(30))
@@ -688,6 +727,8 @@ impl Arc {
                         return ArcBatchPost {
                             unnamed: Vec::new(),
                             http_code: Some(code),
+                            posted: Vec::new(),
+                            never_left: false,
                             items: vec![self.service_error_result(
                                 subject.to_string(),
                                 match e {
@@ -713,6 +754,7 @@ impl Arc {
 
                 let mut items = Vec::with_capacity(items_json.len());
                 let mut unnamed = Vec::new();
+                let mut posted = Vec::new();
                 for item in items_json {
                     let parsed: ArcBatchItem = match serde_json::from_value(item) {
                         Ok(p) => p,
@@ -742,8 +784,14 @@ impl Arc {
                         detail = ?parsed.detail,
                         "ARC batch item"
                     );
+                    // Each item is the answer about the transaction it
+                    // names: its status document, or its own refusal.
+                    if let Some(txid) = &named {
+                        posted.push((txid.clone(), parsed.posted()));
+                    }
                     let result = match parsed.tx_status.filter(|s| !s.is_empty()) {
                         Some(tx_status) => self.classify_arc_response(ArcResponse {
+                            status: parsed.status,
                             txid,
                             extra_info: parsed.extra_info,
                             tx_status,
@@ -774,6 +822,8 @@ impl Arc {
                 }
                 ArcBatchPost {
                     http_code: Some(code),
+                    posted,
+                    never_left: false,
                     items,
                     unnamed,
                 }
@@ -783,6 +833,8 @@ impl Arc {
                 let body = resp.text().await.unwrap_or_default();
                 ArcBatchPost {
                     http_code: Some(code),
+                    posted: Vec::new(),
+                    never_left: false,
                     items: vec![self.classify_arc_http_error(subject.to_string(), code, &body)],
                     unnamed: Vec::new(),
                 }
@@ -790,6 +842,8 @@ impl Arc {
             Err(e) => ArcBatchPost {
                 unnamed: Vec::new(),
                 http_code: None,
+                posted: Vec::new(),
+                never_left: e.never_left(),
                 items: vec![self.request_failed(
                     subject.to_string(),
                     &e.to_string(),
@@ -876,6 +930,7 @@ impl Arc {
         delivery: &mut PostBeefDelivery,
     ) -> Result<PostBeefResult> {
         let mut result = PostBeefResult {
+            answers: Default::default(),
             name: self.name.clone(),
             status: "success".to_string(),
             txid_results: Vec::new(),
@@ -883,6 +938,13 @@ impl Arc {
             notes: Vec::new(),
         };
         let subject = txids.last().cloned().unwrap_or_default();
+        let package = Package { beef, txids };
+        // What each try answered of each transaction it carried, and the
+        // unproven ones of the bundle, which a try can leave out. Where the
+        // bundle does not parse, its bytes go as they are and may carry any
+        // transaction the post names.
+        let mut tally = Tally::of_package(txids.to_vec());
+        let mut unproven: Vec<String> = Vec::new();
 
         // Strategy: use EF (Extended Format) when all BEEF ancestors are proven
         // (have merkle proofs), which avoids ARC BEEF parsing bugs. But when the
@@ -915,6 +977,21 @@ impl Arc {
                         })
                         .map(|btx| btx.txid().to_string())
                         .collect();
+
+                    unproven.clone_from(&unproven_ancestors);
+                    unproven.extend(new_txid.clone());
+                    tally = Tally::of_package(
+                        beef_parsed
+                            .txs()
+                            .iter()
+                            .filter(|btx| !btx.is_txid_only())
+                            .map(|btx| btx.txid().to_string())
+                            .filter(|txid| {
+                                unproven.contains(txid)
+                                    || txids.iter().any(|t| t.eq_ignore_ascii_case(txid))
+                            })
+                            .collect(),
+                    );
 
                     // ANY unproven ancestor ⇒ full BEEF (no cap) unless this ARC has
                     // already seen the ancestors. Full BEEF is the ONLY correct path
@@ -958,7 +1035,21 @@ impl Arc {
                                                 .notes
                                                 .push(make_note(&self.name, "postBeefAsEF"));
                                             delivery.bytes_sent += ef_hex.len() / 2;
-                                            let r = self.post_raw_tx(&ef_hex, Some(txids)).await?;
+                                            let (r, posted) = self
+                                                .post_raw_tx_heard(&ef_hex, Some(txids))
+                                                .await?;
+                                            // The EF carries the one unproven
+                                            // transaction alone; the answer is
+                                            // read for the subject.
+                                            if let Some(txid) = &new_txid {
+                                                let posted = if *txid == subject {
+                                                    posted.clone()
+                                                } else {
+                                                    posted.of_a_member()
+                                                };
+                                                let unread = is_request_fault_result(&r);
+                                                tally.hear(txid, posted, unread);
+                                            }
                                             if is_request_fault_result(&r) {
                                                 // ARC could not read the EF:
                                                 // the plain BEEF, its other form.
@@ -967,8 +1058,10 @@ impl Arc {
                                                     .notes
                                                     .push(make_note(&self.name, "postBeefFull"));
                                                 (
-                                                    self.post_full_beef(beef, txids, delivery)
-                                                        .await?,
+                                                    self.post_full_beef(
+                                                        package, delivery, &mut tally,
+                                                    )
+                                                    .await?,
                                                     vec![subject.clone()],
                                                 )
                                             } else {
@@ -978,7 +1071,8 @@ impl Arc {
                                         Err(e) => {
                                             tracing::warn!(name = %self.name, error = %e, "EF serialization failed — falling back to BEEF");
                                             (
-                                                self.post_full_beef(beef, txids, delivery).await?,
+                                                self.post_full_beef(package, delivery, &mut tally)
+                                                    .await?,
                                                 vec![subject.clone()],
                                             )
                                         }
@@ -986,13 +1080,13 @@ impl Arc {
                                 } else {
                                     tracing::warn!(name = %self.name, "Hydration failed — falling back to BEEF");
                                     (
-                                        self.post_full_beef(beef, txids, delivery).await?,
+                                        self.post_full_beef(package, delivery, &mut tally).await?,
                                         vec![subject.clone()],
                                     )
                                 }
                             }
                             None => (
-                                self.post_full_beef(beef, txids, delivery).await?,
+                                self.post_full_beef(package, delivery, &mut tally).await?,
                                 vec![subject.clone()],
                             ),
                         }
@@ -1032,16 +1126,19 @@ impl Arc {
                                 // ancestor of a BEEF to the submitted set, not just the subject.
                                 let mut accepted = vec![subject.clone()];
                                 accepted.extend(unproven_ancestors.iter().cloned());
-                                (self.post_full_beef(beef, txids, delivery).await?, accepted)
+                                (
+                                    self.post_full_beef(package, delivery, &mut tally).await?,
+                                    accepted,
+                                )
                             }
                             SendPlan::EfSubject | SendPlan::EfBatch { .. } => {
                                 self.post_reduced(
-                                    beef,
-                                    txids,
+                                    package,
                                     seen,
                                     &unproven_ancestors,
                                     &mut result.notes,
                                     delivery,
+                                    &mut tally,
                                 )
                                 .await?
                             }
@@ -1052,12 +1149,14 @@ impl Arc {
                     // Can't parse BEEF: send its bytes, the AtomicBEEF prefix
                     // stripped when it carries one (`post_full_beef`).
                     (
-                        self.post_full_beef(beef, txids, delivery).await?,
+                        self.post_full_beef(package, delivery, &mut tally).await?,
                         vec![subject.clone()],
                     )
                 }
             }
         };
+
+        result.answers = tally.finish(unproven.iter().chain(txids));
 
         result.status = post_result.status.clone();
         result.txid_results.push(post_result.clone());
@@ -1077,6 +1176,11 @@ impl Arc {
 
             match self.get_tx_data(txid).await {
                 Ok(Some(data)) => {
+                    // Heard at a question right after the post: no answer to
+                    // the post itself.
+                    if let Some(tx) = result.answers.txs.iter_mut().find(|t| t.txid == *txid) {
+                        tx.heard = Some(data.said());
+                    }
                     // The same judgment as the submit answer.
                     let verdict = arc_status_verdict(&data.tx_status);
                     let status = match verdict {
@@ -1166,16 +1270,21 @@ impl Arc {
     /// reference posts the same BEEF without the prefix (ts-stack@edf6e03
     /// `packages/wallet/wallet-toolbox/src/services/providers/
     /// ARC.ts:320-340`).
+    ///
+    /// `tally` hears each try's answer about each transaction the BEEF
+    /// carries whole.
     async fn post_full_beef(
         &self,
-        beef: &[u8],
-        txids: &[String],
+        package: Package<'_>,
         delivery: &mut PostBeefDelivery,
+        tally: &mut Tally,
     ) -> Result<PostTxResultForTxid> {
+        let Package { beef, txids } = package;
         let body = plain_beef(beef);
         delivery.bytes_sent += body.len();
         let subject = txids.last().cloned().unwrap_or_default();
-        let r = self.post_tx_bytes(body, subject).await?;
+        let (r, posted) = self.post_tx_bytes(body, subject).await?;
+        tally.hear_whole(txids.last(), &posted, is_request_fault_result(&r));
         if !is_request_fault_result(&r) {
             return Ok(r);
         }
@@ -1188,7 +1297,10 @@ impl Arc {
             "ARC could not read the plain BEEF as bytes (400); re-posting it once as JSON hex"
         );
         delivery.bytes_sent += body.len();
-        let mut retried = self.post_raw_tx(&hex::encode(body), Some(txids)).await?;
+        let (mut retried, posted) = self
+            .post_raw_tx_heard(&hex::encode(body), Some(txids))
+            .await?;
+        tally.hear_whole(txids.last(), &posted, is_request_fault_result(&retried));
         retried.notes.splice(0..0, r.notes);
         retried
             .notes
@@ -1205,13 +1317,14 @@ impl Arc {
     /// Returns the subject's result and the txids this ARC accepted.
     async fn post_reduced(
         &self,
-        beef: &[u8],
-        txids: &[String],
+        package: Package<'_>,
         seen: &HashSet<String>,
         unproven_ancestors: &[String],
         notes: &mut Vec<HashMap<String, serde_json::Value>>,
         delivery: &mut PostBeefDelivery,
+        tally: &mut Tally,
     ) -> Result<(PostTxResultForTxid, Vec<String>)> {
+        let Package { beef, txids } = package;
         let subject = txids.last().cloned().unwrap_or_default();
         let full_accepted = |accepted: bool| -> Vec<String> {
             if accepted {
@@ -1233,7 +1346,7 @@ impl Arc {
                     "EF batch conversion failed — falling back to full BEEF"
                 );
                 notes.push(make_note(&self.name, "postBeefFull"));
-                let r = self.post_full_beef(beef, txids, delivery).await?;
+                let r = self.post_full_beef(package, delivery, tally).await?;
                 let accepted = full_accepted(r.is_success());
                 return Ok((r, accepted));
             }
@@ -1253,7 +1366,10 @@ impl Arc {
                 );
                 notes.push(make_note(&self.name, "postBeefReducedEF"));
                 delivery.bytes_sent += ef.len();
-                let r = self.post_raw_tx(&hex::encode(ef), Some(txids)).await?;
+                let (r, posted) = self
+                    .post_raw_tx_heard(&hex::encode(ef), Some(txids))
+                    .await?;
+                tally.hear(&subject, posted, is_request_fault_result(&r));
                 let refused = r.orphan_mempool
                     || is_request_fault_result(&r)
                     || (!r.is_success() && missing_parent_hint(r.data.as_deref().unwrap_or("")));
@@ -1291,6 +1407,10 @@ impl Arc {
                         )
                     });
                 let endpoint_unsupported = matches!(post.http_code, Some(404 | 405 | 415 | 501));
+                let unread = endpoint_unsupported || is_request_fault_result(&subject_result);
+                for entry in &batch.entries {
+                    tally.hear(&entry.txid, post.posted_of(&entry.txid), unread);
+                }
                 let refused = subject_result.orphan_mempool
                     || endpoint_unsupported
                     || is_request_fault_result(&subject_result)
@@ -1327,7 +1447,7 @@ impl Arc {
         );
         notes.push(make_note(&self.name, "postBeefFallbackFull"));
         delivery.fallback_full = true;
-        let r = self.post_full_beef(beef, txids, delivery).await?;
+        let r = self.post_full_beef(package, delivery, tally).await?;
         let accepted = full_accepted(r.is_success());
         Ok((r, accepted))
     }
@@ -1342,6 +1462,26 @@ impl Arc {
     /// whose own txid is not `txid` (letter case aside) is no word about it:
     /// `None`, as for a transaction ARC does not hold.
     pub async fn get_tx_data(&self, txid: &str) -> Result<Option<ArcTxInfo>> {
+        let document = self.status_document(txid).await?;
+        Ok(document.filter(|d| d.txid.eq_ignore_ascii_case(txid)))
+    }
+
+    /// What ARC answers now to a question about `txid` by its id. Its 404 is
+    /// its word that it does not have it; a document about another
+    /// transaction is no word about this one.
+    pub async fn ask_by_id(&self, txid: &str) -> ByIdAnswer {
+        match self.status_document(txid).await {
+            Ok(None) => ByIdAnswer::DoesNotHaveIt,
+            Ok(Some(info)) if info.txid.eq_ignore_ascii_case(txid) => {
+                ByIdAnswer::of_said(info.said())
+            }
+            Ok(Some(_)) | Err(_) => ByIdAnswer::CannotSay,
+        }
+    }
+
+    /// The document ARC answers for `txid`, whichever transaction it names;
+    /// `None` is its 404.
+    async fn status_document(&self, txid: &str) -> Result<Option<ArcTxInfo>> {
         let url = format!("{}/v1/tx/{}", self.url, txid);
 
         let response = self
@@ -1358,7 +1498,7 @@ impl Arc {
                     .json()
                     .await
                     .or_door(|e| Error::ServiceError(format!("Failed to parse response: {}", e)))?;
-                Ok(Some(data).filter(|d| d.txid.eq_ignore_ascii_case(txid)))
+                Ok(Some(data))
             }
             StatusCode::NOT_FOUND => Ok(None),
             status => Err(Error::ServiceError(format!(
@@ -1457,6 +1597,31 @@ struct ArcResponse {
     tx_status: String,
     #[serde(rename = "competingTxs")]
     competing_txs: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "arc_code_or_none")]
+    status: Option<u16>,
+}
+
+impl ArcResponse {
+    fn said(&self) -> Said {
+        Said::of_status(
+            &self.tx_status,
+            self.extra_info.as_deref(),
+            self.status,
+            self.competing_txs.as_deref(),
+        )
+    }
+}
+
+/// What a non-2xx answer to a post of one transaction says of it: a refusal
+/// of ARC's own (460 to 469), but where the text says that ARC's check timed
+/// out. Every other code does not say.
+fn refused_by_http(code: u16, body: &str) -> Posted {
+    if matches!(code, 460..=469) && !status_codes::is_transient_beef_validation_timeout(code, body)
+    {
+        Posted::new(PostAnswer::Refused, Some(Said::of_refusal(code, body)))
+    } else {
+        Posted::default()
+    }
 }
 
 /// One item of ARC's `/v1/txs` answer: a `TransactionResponse` (has
@@ -1480,6 +1645,31 @@ struct ArcBatchItem {
     competing_txs: Option<Vec<String>>,
 }
 
+impl ArcBatchItem {
+    /// What the item says of the transaction it names.
+    fn posted(&self) -> Posted {
+        let text = [&self.extra_info, &self.detail, &self.title]
+            .into_iter()
+            .find_map(|t| t.as_deref().filter(|t| !t.is_empty()));
+        let said = Said::of_status(
+            self.tx_status.as_deref().unwrap_or_default(),
+            text,
+            self.status,
+            self.competing_txs.as_deref(),
+        );
+        if said.word.is_some() {
+            return Posted::of_word(said);
+        }
+        match self.status {
+            Some(code) => Posted {
+                said: Some(said),
+                ..refused_by_http(code, text.unwrap_or_default())
+            },
+            None => Posted::default(),
+        }
+    }
+}
+
 /// Whether a batch item that names no transaction reads as a missing
 /// parent: a word about the batch, never a posted transaction's entry.
 fn unnamed_missing_parent(unnamed: &[PostTxResultForTxid]) -> bool {
@@ -1498,6 +1688,24 @@ struct ArcBatchPost {
     /// never an entry under a posted txid; read only as a word about the
     /// batch (a missing parent sends the full BEEF once).
     unnamed: Vec<PostTxResultForTxid>,
+    /// What each item says of the transaction it names. A batch refused
+    /// whole names none.
+    posted: Vec<(String, Posted)>,
+    /// No byte of the batch left.
+    never_left: bool,
+}
+
+impl ArcBatchPost {
+    /// What the batch's answer says of `txid`, which it carried.
+    fn posted_of(&self, txid: &str) -> Posted {
+        self.posted
+            .iter()
+            .find(|(named, _)| named == txid)
+            .map_or_else(
+                || Posted::unanswered(self.never_left),
+                |(_, posted)| posted.clone(),
+            )
+    }
 }
 
 /// ARC transaction info response.
@@ -1538,6 +1746,19 @@ pub struct ArcTxInfo {
     /// Transaction status.
     #[serde(rename = "txStatus")]
     pub tx_status: String,
+}
+
+impl ArcTxInfo {
+    /// What the document says of the transaction: its word, its reason, its
+    /// code and the competitors it names.
+    pub fn said(&self) -> Said {
+        Said::of_status(
+            &self.tx_status,
+            self.extra_info.as_deref(),
+            self.status,
+            self.competing_txs.as_deref(),
+        )
+    }
 }
 
 /// ARC API error response.
@@ -1702,6 +1923,7 @@ mod tests {
             &timeout
         ));
         let outcome = crate::storage::broadcast::classify_broadcast_results(&[PostBeefResult {
+            answers: Default::default(),
             name: "arc".to_string(),
             status: "error".to_string(),
             txid_results: vec![timeout],

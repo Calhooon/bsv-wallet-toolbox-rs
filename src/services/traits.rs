@@ -13,6 +13,7 @@ use bsv_rs::primitives::{sha256, sha256d};
 use bsv_rs::transaction::{ChainTracker, Transaction};
 
 use super::collection::ServiceCallHistory;
+use super::post_answer::{ByIdAnswer, Heard, PostAnswer, PostAnswers, PostInstance};
 
 // =============================================================================
 // nLockTime Input Types
@@ -467,6 +468,18 @@ pub trait WalletServices: Send + Sync {
         _txid: &str,
     ) -> Vec<(String, crate::services::BroadcastStatus)> {
         Vec::new()
+    }
+
+    /// Each instance that a post of a transaction goes to, as these services
+    /// are configured now: one name an instance, the one the result of a
+    /// post to it carries ([`PostBeefResult::name`]).
+    ///
+    /// `None`, the default, is "not known", and it closes nothing: a reader
+    /// must not take it for "nobody". A host's own services answer it unless
+    /// they say otherwise. The list is never empty: services with no
+    /// broadcaster, or whose configuration cannot be read, answer `None`.
+    fn post_instances(&self) -> Option<Vec<PostInstance>> {
+        None
     }
 }
 
@@ -971,6 +984,12 @@ pub struct PostBeefResult {
     /// Notes about the posting process.
     #[serde(default)]
     pub notes: Vec<HashMap<String, serde_json::Value>>,
+
+    /// What the broadcaster answered to this post, a transaction at a time.
+    /// Empty where the services do not say; read it through
+    /// [`Self::answer_to`].
+    #[serde(default, skip_serializing_if = "PostAnswers::is_empty")]
+    pub answers: PostAnswers,
 }
 
 impl PostBeefResult {
@@ -993,6 +1012,34 @@ impl PostBeefResult {
     /// an acceptance nor a refusal: no broadcaster was asked.
     pub fn sent_nothing(&self) -> bool {
         self.status == POST_BEEF_NOTHING_SENT
+    }
+
+    /// What this broadcaster answered to this post of `txid`. Where the
+    /// services give no [`Self::answers`] (a host's own), only what they
+    /// mark on every entry of `txid` is read: a success, or
+    /// [`Holding::DoesNotHold`]. Everything else is not known.
+    pub fn answer_to(&self, txid: &str) -> PostAnswer {
+        if let Some(tx) = self.answers.of(txid) {
+            return tx.answer;
+        }
+        if self.sent_nothing() {
+            return PostAnswer::NeverLeft;
+        }
+        let mut entries = self
+            .txid_results
+            .iter()
+            .filter(|r| r.txid == txid)
+            .peekable();
+        if !self.answers.txs.is_empty() || entries.peek().is_none() {
+            return PostAnswer::NotKnown;
+        }
+        if entries.clone().all(PostTxResultForTxid::is_success) {
+            PostAnswer::Took
+        } else if entries.all(|r| r.holding == Holding::DoesNotHold) {
+            PostAnswer::Refused
+        } else {
+            PostAnswer::NotKnown
+        }
     }
 }
 
@@ -1364,6 +1411,26 @@ pub struct GetStatusForTxidsResult {
     /// Status for each requested txid.
     #[serde(default)]
     pub results: Vec<TxStatusDetail>,
+
+    /// What each instance asked answered of each txid, in the order asked:
+    /// a provider's own from a provider, every one heard from the services,
+    /// a txid that `results` leaves out included. An instance that could not
+    /// say may be left out; read it through [`Self::answer_by_id`]. Not
+    /// serialized.
+    #[serde(skip)]
+    pub heard: Vec<Heard>,
+}
+
+impl GetStatusForTxidsResult {
+    /// What `instance` (the name of `WalletServices::post_instances`, or a
+    /// status source's own) answered of `txid`. One that is not on record
+    /// could not say.
+    pub fn answer_by_id(&self, instance: &str, txid: &str) -> ByIdAnswer {
+        self.heard
+            .iter()
+            .find(|h| h.instance == instance && h.txid == txid)
+            .map_or(ByIdAnswer::CannotSay, |h| h.answer.clone())
+    }
 }
 
 /// The status of a transaction a node holds as an orphan, its parent

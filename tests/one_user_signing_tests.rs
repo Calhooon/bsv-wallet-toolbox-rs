@@ -228,6 +228,7 @@ impl WalletServices for Net {
             ..Default::default()
         };
         Ok(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "a-source".to_string(),
             status: "success".to_string(),
             error: None,

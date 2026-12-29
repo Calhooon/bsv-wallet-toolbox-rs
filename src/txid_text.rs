@@ -20,6 +20,8 @@ pub(crate) trait BeefText {
     /// `make_txid_only` for each text that is a txid.
     #[cfg(feature = "sqlite")]
     fn make_txids_only(&mut self, txids: &[String]);
+    /// The transactions the bundle carries whole and with no proof.
+    fn unproven_txids(&self) -> Vec<String>;
 }
 
 impl BeefText for Beef {
@@ -36,6 +38,14 @@ impl BeefText for Beef {
         for txid in txids.iter().filter_map(|t| txid_of(t)) {
             self.make_txid_only(txid);
         }
+    }
+
+    fn unproven_txids(&self) -> Vec<String> {
+        self.txs()
+            .iter()
+            .filter(|btx| btx.bump_index().is_none() && !btx.is_txid_only())
+            .map(|btx| btx.txid().to_string())
+            .collect()
     }
 }
 

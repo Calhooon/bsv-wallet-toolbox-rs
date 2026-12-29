@@ -880,6 +880,7 @@ mod tests {
 
     fn word(entries: Vec<PostTxResultForTxid>) -> PostBeefResult {
         PostBeefResult {
+            answers: Default::default(),
             name: "arcade".to_string(),
             status: "error".to_string(),
             txid_results: entries,

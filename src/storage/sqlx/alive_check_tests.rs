@@ -30,6 +30,7 @@ fn answering(read: Read) -> Arc<dyn WalletServices> {
     let p = txid_of(&p_raw());
     let answer = |results: Vec<TxStatusDetail>, status: &str| {
         MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".to_string(),
             status: status.to_string(),
             error: None,
@@ -119,6 +120,7 @@ fn absent_is_only_an_unknown_that_was_answered() {
     use crate::storage::sqlx::process_action::AliveCheck;
     let read = |status: &str, txid: &str, word: &str| {
         let answer = Ok(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".to_string(),
             status: status.to_string(),
             error: None,

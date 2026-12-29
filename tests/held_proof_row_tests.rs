@@ -70,6 +70,7 @@ fn chain_answers(raw: &[u8], bytes: Option<Vec<u8>>) -> Arc<MockWalletServices> 
     let (path, root) = path_of(&txid);
     let services = MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "mock".to_string(),
             status: "success".to_string(),
             error: None,

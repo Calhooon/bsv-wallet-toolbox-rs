@@ -46,6 +46,7 @@ const PAID: u64 = 4500;
 /// One instance's refusal of `txid` (a 465, a definitive word).
 fn refused(name: &str, txid: &str) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: "error".to_string(),
         txid_results: vec![PostTxResultForTxid {

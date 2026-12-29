@@ -398,6 +398,7 @@ async fn no_post_without_its_record() {
                 .post_beef_success()
                 .broadcaster_statuses(vec![("arc".to_string(), BroadcastStatus::Unknown)])
                 .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                    heard: Vec::new(),
                     name: "mock".to_string(),
                     status: "success".to_string(),
                     error: None,

@@ -30,6 +30,7 @@ const ORIGIN: &str = "test.local";
 /// One instance's answer: `status` for `txid` with `data`.
 fn answer(name: &str, overall: &str, txid: &str, status: &str, data: &str) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: overall.to_string(),
         txid_results: vec![PostTxResultForTxid {

@@ -121,6 +121,7 @@ pub(super) async fn seed_broadcast(s: &StorageSqlx, seed: &str, attempts: i64) -
 
 fn status(detail: TxStatusDetail) -> MockResponse<GetStatusForTxidsResult> {
     MockResponse::Success(GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "mock".to_string(),
         status: "success".to_string(),
         error: None,

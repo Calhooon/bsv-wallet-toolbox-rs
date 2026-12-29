@@ -57,6 +57,7 @@ fn word(
     competitor: Option<&str>,
 ) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: name.to_string(),
         status: "error".to_string(),
         txid_results: vec![PostTxResultForTxid {
