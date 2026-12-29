@@ -37,7 +37,7 @@ use super::beaten::beaten_condition;
 use super::stored_rows::get;
 use crate::confiscation::is_one;
 use crate::services::broadcast_memory::BROADCAST_STATUS_SEEN;
-use crate::storage::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
+use crate::storage::{ReceivedTake, ReceivedWord};
 use crate::Result;
 use bsv_rs::transaction::Transaction;
 
@@ -54,7 +54,7 @@ pub(crate) const REPLACED_BLOCK: &str = "replaced-block";
 /// The `monitor_state` key of the store's [`ReceivedTake`]: `1` for a checked
 /// proof alone, `2` for a node's word to count and a proof to spend. No row,
 /// and any other value: a node's word for both.
-const RECEIVED_TAKE_KEY: &str = "received_take";
+pub(super) const RECEIVED_TAKE_KEY: &str = "received_take";
 const CHECKED_PROOF_ALONE: i64 = 1;
 const NODE_COUNTED: i64 = 2;
 
@@ -111,10 +111,14 @@ pub(crate) fn taken_condition(txid_expr: &str) -> String {
 /// of it is on record and no proof in this store has beaten it, or its own
 /// proof is checked, whatever this store takes a payment on.
 pub(crate) fn reachable_condition(txid_expr: &str) -> String {
+    reachable_where(txid_expr, &node_condition(txid_expr))
+}
+
+/// [`reachable_condition`], `node` standing for "a node's word is on record".
+fn reachable_where(txid_expr: &str, node: &str) -> String {
     format!(
-        "({} OR ({} AND NOT {}))",
+        "({} OR ({node} AND NOT {}))",
         checked_proof_condition(txid_expr),
-        node_condition(txid_expr),
         beaten_condition(txid_expr)
     )
 }
@@ -136,16 +140,38 @@ pub(crate) async fn note_confiscation_on(conn: &mut SqliteConnection, txid: &str
 }
 
 /// The SQL condition "an action may spend a coin of the received payment `t`,
-/// a row of `transactions`": its proof is checked, or a node holds it, no proof
-/// in this store has beaten it, and it arrived over proven parents alone. One
-/// over a parent with no proof, or whose arrival is not known (`arrivals.rs`),
-/// waits for its own proof, whatever the action names and the host asks. So
-/// does the coin of a confiscation transaction: a node spends it 1,000 blocks
-/// after the one that holds it, and with no proof that stands there is no block
-/// to count from. It stays counted. `no_confiscation` is
-/// [`no_confiscation_condition`]'s answer: nearly every store holds none, and
-/// its statements, one a coin picked, are written without that question.
-pub(crate) fn spendable_condition(no_confiscation: bool) -> String {
+/// a row of `transactions`": its proof is checked, or a node holds it and no
+/// proof in this store has beaten it. Where the action is not `named`, naming
+/// no rule, the payment also arrived over proven parents alone: one over a
+/// parent with no proof, or whose arrival is not known (`arrivals.rs`), waits
+/// for its own proof then, whatever the host asks.
+///
+/// The coin of a confiscation transaction waits for its own proof whatever the
+/// action names: a node spends it 1,000 blocks after the one that holds it, and
+/// with no proof that stands there is no block to count from. It stays counted.
+/// `no_confiscation` is [`no_confiscation_condition`]'s answer: nearly every
+/// store holds none, and its statements, one a coin picked, are written without
+/// that question.
+pub(crate) fn spendable_condition(named: bool, no_confiscation: bool) -> String {
+    spendable_where(named, no_confiscation, &node_condition("t.txid"))
+}
+
+/// [`spendable_condition`] of a payment a node holds, whether or not one does.
+pub(super) fn spendable_on_a_nodes_word(named: bool) -> String {
+    spendable_where(named, false, "1")
+}
+
+fn spendable_where(named: bool, no_confiscation: bool, node: &str) -> String {
+    let reachable = reachable_where("t.txid", node);
+    if named && no_confiscation {
+        return reachable;
+    }
+    let arrived = if named {
+        ""
+    } else {
+        " AND EXISTS (SELECT 1 FROM action_records a \
+         WHERE a.transaction_id = t.transaction_id AND a.over_unproven = 0)"
+    };
     let confiscation = if no_confiscation {
         String::new()
     } else {
@@ -155,10 +181,8 @@ pub(crate) fn spendable_condition(no_confiscation: bool) -> String {
         )
     };
     format!(
-        "({} OR ({} AND EXISTS (SELECT 1 FROM action_records a \
-         WHERE a.transaction_id = t.transaction_id AND a.over_unproven = 0){confiscation}))",
-        checked_proof_condition("t.txid"),
-        reachable_condition("t.txid")
+        "({} OR ({reachable}{arrived}{confiscation}))",
+        checked_proof_condition("t.txid")
     )
 }
 
@@ -191,19 +215,21 @@ pub(crate) async fn a_node_holds(conn: &mut SqliteConnection, txid: &str) -> Res
 }
 
 /// Refuses the coin of the received payment `txid`, the row `transaction_id`,
-/// where no action may spend it ([`spendable_condition`]):
-/// [`crate::Error::PaymentHeld`], with the word the payment stands on.
+/// where the action, `named` or not, may not spend it
+/// ([`spendable_condition`]): [`crate::Error::PaymentHeld`], with the word the
+/// payment stands on.
 pub(crate) async fn refuse_unreachable(
     conn: &mut SqliteConnection,
     transaction_id: i64,
     txid: &str,
+    named: bool,
 ) -> Result<()> {
     let sql = format!(
         "SELECT t.transaction_id, {} AS spendable, {} AS node, \
            EXISTS (SELECT 1 FROM broadcast_seen \
                    WHERE txid = t.txid AND status = 'accepted') AS broadcaster \
          FROM transactions t WHERE t.transaction_id = ?",
-        spendable_condition(false),
+        spendable_condition(named, false),
         node_condition("t.txid")
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -324,75 +350,42 @@ pub(crate) async fn held_on_its_bytes(conn: &mut SqliteConnection, txid: &str) -
     Ok(received && only_held_receipts(conn, txid).await? && !a_node_holds(conn, txid).await?)
 }
 
-/// Where the user's received payment `txid` stands, and the strongest word
-/// on record for it; `None` where the user holds no received row of it.
-pub(crate) async fn standing_on(
-    conn: &mut SqliteConnection,
-    user_id: i64,
-    txid: &str,
-) -> Result<Option<ReceivedStanding>> {
-    let sql = format!(
-        "SELECT t.status, {}, {}, \
-                EXISTS (SELECT 1 FROM broadcast_seen WHERE txid = t.txid AND status = 'accepted'), {} \
-         FROM transactions t WHERE t.user_id = ? AND t.txid = ? AND t.is_outgoing = 0 \
-         ORDER BY t.status = 'failed', t.transaction_id DESC LIMIT 1",
-        checked_proof_condition("t.txid"),
-        node_condition("t.txid"),
-        beaten_condition("t.txid")
-    );
-    let least = received_take(conn).await?;
-    let row: Option<(String, bool, bool, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(user_id)
-        .bind(txid)
-        .fetch_optional(&mut *conn)
-        .await?;
-    Ok(row.map(
-        |(status, proven, node, accepted, beaten)| ReceivedStanding {
-            taken_on: if beaten {
-                ReceivedTake::CheckedProof
-            } else {
-                least
-            },
-            state: match status.as_str() {
-                "failed" => ReceivedState::Ended,
-                "unproven" | "completed" => ReceivedState::Taken,
-                _ => ReceivedState::Held,
-            },
-            word: match (proven, node, accepted) {
-                (true, _, _) => ReceivedWord::CheckedProof,
-                (_, true, _) => ReceivedWord::Node,
-                (_, _, true) => ReceivedWord::Broadcaster,
-                _ => ReceivedWord::NoBroadcaster,
-            },
-        },
-    ))
-}
-
 /// The least word this store takes a received payment on.
 pub(crate) async fn received_take(conn: &mut SqliteConnection) -> Result<ReceivedTake> {
     let value: Option<i64> = sqlx::query_scalar("SELECT value FROM monitor_state WHERE key = ?")
         .bind(RECEIVED_TAKE_KEY)
         .fetch_optional(&mut *conn)
         .await?;
-    Ok(match value {
+    Ok(take_of(value))
+}
+
+/// The [`ReceivedTake`] a stored value is.
+pub(super) fn take_of(value: Option<i64>) -> ReceivedTake {
+    match value {
         Some(CHECKED_PROOF_ALONE) => ReceivedTake::CheckedProof,
         Some(NODE_COUNTED) => ReceivedTake::NodeCounted,
         _ => ReceivedTake::Node,
-    })
+    }
 }
 
 impl super::storage_sqlx::StorageSqlx {
     /// Keep `least` as the least word a received payment is taken on, for
     /// every handle and process on this store, from the next take on: a
     /// payment taken before stays taken, and one held for its proof alone is
-    /// taken where the word is a node's again. Written only where it differs.
+    /// taken where the word is a node's again. Written only where it differs,
+    /// and then said, once, with what stood before.
     pub(super) async fn keep_received_take(&self, least: ReceivedTake) -> Result<()> {
-        if received_take(&mut *self.pool().acquire().await?).await? == least {
+        if self.kept_received_take().await? == least {
             return Ok(());
         }
         // A row a sync or an earlier version wrote is met before any is taken.
         self.hold_beaten_received().await?;
         let mut tx = self.write_tx().await?;
+        // Read again under the lock: another process may have written it.
+        let before = received_take(&mut tx).await?;
+        if before == least {
+            return Ok(());
+        }
         let kept = match least {
             ReceivedTake::Node => None,
             ReceivedTake::NodeCounted => Some(NODE_COUNTED),
@@ -417,7 +410,19 @@ impl super::storage_sqlx::StorageSqlx {
         .bind(chrono::Utc::now())
         .execute(&mut *tx)
         .await?;
-        super::storage_sqlx::commit(tx).await
+        super::storage_sqlx::commit(tx).await?;
+        tracing::warn!(
+            old = ?before,
+            new = ?least,
+            marker = "received_take_changed",
+            "the least word this store takes a received payment on is changed, for every wallet and process on it"
+        );
+        Ok(())
+    }
+
+    /// What [`Self::keep_received_take`] last kept, by whichever process.
+    pub(super) async fn kept_received_take(&self) -> Result<ReceivedTake> {
+        received_take(&mut *self.pool().acquire().await?).await
     }
 }
 

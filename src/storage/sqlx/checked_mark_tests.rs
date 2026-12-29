@@ -154,6 +154,7 @@ pub(super) fn asking(raw: &[u8], height: u32) -> Arc<dyn WalletServices> {
 
 pub(super) fn status_unknown(b: MockWalletServicesBuilder) -> MockWalletServicesBuilder {
     b.get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "status".to_string(),
         status: "success".to_string(),
         error: None,

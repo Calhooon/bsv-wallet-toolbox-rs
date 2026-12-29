@@ -131,6 +131,7 @@ fn services(known: Option<&str>, bytes: Option<Vec<u8>>) -> Arc<MockWalletServic
                 could_not_look: false,
             }))
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "status".into(),
                 status: "success".into(),
                 error: None,

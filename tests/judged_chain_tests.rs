@@ -24,6 +24,7 @@ fn says(txid: &str, word: &str) -> MockWalletServices {
     MockWalletServices::builder()
         .is_utxo_response(MockResponse::Success(true))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".into(),
             status: "success".into(),
             error: None,

@@ -797,6 +797,16 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageReader for StorageClient
         ))
     }
 
+    /// Refused as [`Self::received_standing`] is, and nothing is sent.
+    async fn received_payments(
+        &self,
+        _auth: &AuthId,
+    ) -> Result<Vec<crate::storage::ReceivedPayment>> {
+        Err(Error::InvalidOperation(
+            "a remote store does not answer where a received payment stands".to_string(),
+        ))
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,
@@ -1272,6 +1282,11 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
                     .to_string(),
             )),
         }
+    }
+
+    /// The default, the one value a remote store takes; nothing is sent.
+    async fn received_take(&self) -> Result<crate::storage::ReceivedTake> {
+        Ok(crate::storage::ReceivedTake::Node)
     }
 
     /// Refused, and nothing is sent: the storage wire has no method for it.

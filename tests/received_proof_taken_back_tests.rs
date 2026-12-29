@@ -200,6 +200,7 @@ async fn a_host_that_waits_for_a_proof_holds_a_payment_whose_proof_the_pass_take
     });
     let source = MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "a source".to_string(),
             status: "success".to_string(),
             error: None,

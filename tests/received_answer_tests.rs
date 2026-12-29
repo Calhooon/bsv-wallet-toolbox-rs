@@ -112,7 +112,7 @@ async fn the_answer_names_the_word_the_store_takes_it_on_whichever_wallet_answer
     ] {
         let w = World::asking(&[post], &["unknown"], first).await;
         let options = WalletOptions {
-            received_take: then,
+            received_take: Some(then),
             ..Default::default()
         };
         let services = services(&w.paid, &[post], &["unknown"]);

@@ -432,6 +432,7 @@ mod tests {
 
     fn provider(name: &str, tr: PostTxResultForTxid) -> PostBeefResult {
         PostBeefResult {
+            answers: Default::default(),
             name: name.to_string(),
             status: if tr.is_success() { "success" } else { "error" }.to_string(),
             txid_results: vec![tr],

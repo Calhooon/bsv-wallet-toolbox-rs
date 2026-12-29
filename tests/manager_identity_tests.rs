@@ -389,6 +389,7 @@ async fn a_row_that_names_another_number_is_refused() {
 fn refusing(name: &str, txid: &str, words: &str) -> MockWalletServices {
     MockWalletServices::builder()
         .post_beef_response(MockResponse::Success(vec![PostBeefResult {
+            answers: Default::default(),
             name: name.to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {

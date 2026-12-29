@@ -216,6 +216,7 @@ async fn memory_status(storage: &StorageSqlx, txid: &str, provider: &str) -> Opt
 fn alive_oracle(txid: &str) -> MockWalletServices {
     MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             error: None,
@@ -580,6 +581,7 @@ async fn backdate(storage: &StorageSqlx, minutes: i64) {
 /// The status service's answer: `known` mined, everything else unknown.
 fn known_as_mined(known: &[&str]) -> MockResponse<GetStatusForTxidsResult> {
     MockResponse::Success(GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "MockProvider".to_string(),
         status: "success".to_string(),
         error: None,
@@ -805,6 +807,7 @@ async fn a_spent_locked_input_is_left_locked_and_never_rechecked_again() {
             error: None,
         }))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             error: None,
@@ -870,6 +873,7 @@ async fn two_explorers_agreeing_never_writes_a_locked_input_off() {
             error: None,
         }))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             error: None,

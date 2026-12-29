@@ -155,6 +155,7 @@ fn absent(txid: &str) -> MockWalletServices {
             "down".into(),
         ))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".into(),
             status: "success".into(),
             error: None,

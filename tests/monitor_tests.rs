@@ -302,6 +302,7 @@ mod monitor_integration {
         // otherwise synchronize_transaction_statuses skips the proof fetch.
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -407,6 +408,7 @@ mod monitor_integration {
 
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -562,6 +564,7 @@ mod monitor_integration {
         // Mock that returns success for post_beef.
         let mock = MockWalletServices::builder()
             .post_beef_response(MockResponse::Success(vec![PostBeefResult {
+                answers: Default::default(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 txid_results: vec![],
@@ -798,6 +801,7 @@ mod monitor_integration {
             .expect("compute_root");
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -957,6 +961,7 @@ mod monitor_integration {
         let txid = super::sixty_four::txid_of(&raw);
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -1238,6 +1243,7 @@ mod monitor_integration {
     ) -> bsv_wallet_toolbox_rs::PostBeefResult {
         use bsv_wallet_toolbox_rs::services::PostTxResultForTxid;
         bsv_wallet_toolbox_rs::PostBeefResult {
+            answers: Default::default(),
             name: "MockProvider".to_string(),
             status: "error".to_string(),
             txid_results: vec![PostTxResultForTxid {
@@ -1456,6 +1462,7 @@ mod monitor_integration {
                 "every broadcaster down".to_string(),
             ))
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -1502,6 +1509,7 @@ mod monitor_integration {
         match pass % 3 {
             0 => builder.post_beef_response(MockResponse::Success(vec![
                 bsv_wallet_toolbox_rs::PostBeefResult {
+                    answers: Default::default(),
                     name: "ARC".to_string(),
                     status: "error".to_string(),
                     txid_results: vec![PostTxResultForTxid {

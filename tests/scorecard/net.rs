@@ -452,6 +452,7 @@ fn down<T>() -> Result<T> {
 
 fn fault(name: &str, why: &str) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: name.into(),
         status: "error".into(),
         txid_results: vec![],
@@ -705,6 +706,7 @@ impl WalletServices for Net {
                 }
             }
             words.push(PostBeefResult {
+                answers: Default::default(),
                 name: name.into(),
                 status: if ok { "success" } else { "error" }.into(),
                 txid_results: results.clone(),
@@ -767,6 +769,7 @@ impl WalletServices for Net {
             })
             .collect();
         Ok(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "WhatsOnChain".into(),
             status: "success".into(),
             error: None,

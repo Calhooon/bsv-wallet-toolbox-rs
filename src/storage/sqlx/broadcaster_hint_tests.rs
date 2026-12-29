@@ -123,6 +123,7 @@ async fn seed_announced(s: &StorageSqlx) -> Announced {
 /// One broadcaster's definitive word on `txid`.
 fn word(txid: &str, status: &str, double_spend: bool, competitor: Option<&str>) -> PostBeefResult {
     PostBeefResult {
+        answers: Default::default(),
         name: "ARC".to_string(),
         status: "error".to_string(),
         txid_results: vec![PostTxResultForTxid {

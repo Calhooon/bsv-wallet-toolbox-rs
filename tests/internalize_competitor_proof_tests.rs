@@ -389,6 +389,7 @@ async fn cell(word: Option<&str>, proof: Proof, act: Act) -> Reading {
     let services = MockWalletServices::builder()
         .post_beef_response(MockResponse::Success(vec![taken.clone()]))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".to_string(),
             status: "success".to_string(),
             error: None,

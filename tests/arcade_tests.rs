@@ -1421,6 +1421,7 @@ mod triage_inline_proofs {
         let mock = Arc::new(
             MockWalletServices::builder()
                 .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                    heard: Vec::new(),
                     name: "ArcadeV2".to_string(),
                     status: "success".to_string(),
                     error: None,
@@ -1485,6 +1486,7 @@ mod triage_inline_proofs {
         let mock = Arc::new(
             MockWalletServices::builder()
                 .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                    heard: Vec::new(),
                     name: "ArcadeV2".to_string(),
                     status: "success".to_string(),
                     error: None,
@@ -1537,6 +1539,7 @@ mod triage_inline_proofs {
         let mock = Arc::new(
             MockWalletServices::builder()
                 .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                    heard: Vec::new(),
                     name: "ArcadeV2".to_string(),
                     status: "success".to_string(),
                     error: None,
@@ -1587,6 +1590,7 @@ mod triage_inline_proofs {
         let mock = Arc::new(
             MockWalletServices::builder()
                 .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                    heard: Vec::new(),
                     name: "ArcadeV2".to_string(),
                     status: "success".to_string(),
                     error: None,

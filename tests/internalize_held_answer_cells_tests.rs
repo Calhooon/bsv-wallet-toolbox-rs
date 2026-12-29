@@ -176,6 +176,7 @@ async fn a_take_beats_a_refusal_but_no_double_spend_word() {
         let mut took = common::accepted(&txid);
         took.name = "arcade".into();
         let no = PostBeefResult {
+            answers: Default::default(),
             name: "bitails".into(),
             status: "error".into(),
             txid_results: vec![PostTxResultForTxid {

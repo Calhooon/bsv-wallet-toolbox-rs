@@ -707,7 +707,8 @@ pub trait WalletStorageReader: Send + Sync {
     }
 
     /// Where the received payment `txid` stands (#1010): held, taken or
-    /// ended, and the strongest word it stands on. `None` for a txid the
+    /// ended, the strongest word it stands on, and whether an action may
+    /// spend its coin, from which word, and why not (#1102). `None` for a txid the
     /// wallet holds no received payment of. It reads only and asks no
     /// service. A storage that keeps no such record answers
     /// `InvalidOperation`, and so does a remote store (`StorageClient`): the
@@ -718,6 +719,23 @@ pub trait WalletStorageReader: Send + Sync {
         txid: &str,
     ) -> Result<Option<crate::storage::ReceivedStanding>> {
         let _ = (auth, txid);
+        Err(crate::Error::InvalidOperation(
+            "this storage does not answer where a received payment stands".to_string(),
+        ))
+    }
+
+    /// Every received payment of the wallet that stands (#1102), the oldest
+    /// first: held or taken, not ended, the mined ones among them. Of each,
+    /// its txid, the amount of its coins the wallet holds, and what
+    /// [`Self::received_standing`] answers of it: which are counted, which an
+    /// action may spend, and why the others wait. It reads only and asks no
+    /// service. A storage that keeps no such record answers
+    /// `InvalidOperation`, and so does a remote store (`StorageClient`).
+    async fn received_payments(
+        &self,
+        auth: &AuthId,
+    ) -> Result<Vec<crate::storage::ReceivedPayment>> {
+        let _ = auth;
         Err(crate::Error::InvalidOperation(
             "this storage does not answer where a received payment stands".to_string(),
         ))
@@ -1166,7 +1184,9 @@ pub trait WalletStorageProvider: WalletStorageSync {
     }
 
     /// Keep the least word a received payment is taken on, for this store
-    /// and every handle on it, from the next take on. The default storage,
+    /// and every handle on it, from the next take on. A call that changes
+    /// what the store keeps says so in one warning (marker
+    /// `received_take_changed`). The default storage,
     /// and a remote store, whose wire has no method for it, answer the
     /// default ([`ReceivedTake::Node`](crate::storage::ReceivedTake::Node))
     /// and refuse the others by name; nothing is sent.
@@ -1179,6 +1199,17 @@ pub trait WalletStorageProvider: WalletStorageSync {
                     .to_string(),
             )),
         }
+    }
+
+    /// The least word this store takes a received payment on now, for every
+    /// handle and process on it: what
+    /// [`set_received_take`](Self::set_received_take) last kept, by whichever
+    /// host. A store never given one answers the default
+    /// ([`ReceivedTake::Node`](crate::storage::ReceivedTake::Node)), and so
+    /// does a storage that keeps none, a remote store among them; nothing is
+    /// sent.
+    async fn received_take(&self) -> Result<crate::storage::ReceivedTake> {
+        Ok(crate::storage::ReceivedTake::Node)
     }
 
     /// The start of a host's own post (#1020): `beef` is about to be handed

@@ -241,6 +241,10 @@ impl WalletStorageProvider for StorageSqlx {
         self.keep_received_take(least).await
     }
 
+    async fn received_take(&self) -> Result<crate::storage::ReceivedTake> {
+        self.kept_received_take().await
+    }
+
     async fn host_post(
         &self,
         beef: &[u8],

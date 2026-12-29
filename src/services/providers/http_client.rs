@@ -5,7 +5,9 @@
 pub(crate) use isolated::check_url;
 #[cfg(test)]
 pub(crate) use isolated::shared::{share_clients_on_this_thread, SharedClients};
-pub(crate) use isolated::{AnswerRead, Client, RequestBuilder, RequestError, Response};
+pub(crate) use isolated::{
+    AnswerRead, Client, ClientBuilder, RequestBuilder, RequestError, Response,
+};
 // A host's tests reach the table through `benchmark_support` (#683).
 #[cfg(feature = "bench-support")]
 pub use loopback_table::{LoopbackAnswer, LoopbackTable};
@@ -28,6 +30,29 @@ pub(crate) fn door_client(
         .answer_limit(answer_limit)
         .build()
         .map_err(|e| crate::Error::NetworkError(format!("Failed to create HTTP client: {}", e)))
+}
+
+/// The client a provider posts a transaction with: a door's client that
+/// makes one request a call. It follows no redirect (a 307 would send the
+/// bytes again elsewhere) and never tries again by itself (reqwest does on
+/// two HTTP/2 answers), so a failure to connect is the failure of the only
+/// connection the post tried, and [`RequestError::NotSent`] is true.
+pub(crate) fn posting_client(
+    total: std::time::Duration,
+    answer_limit: usize,
+) -> crate::Result<Client> {
+    posting_builder(total, answer_limit)
+        .build()
+        .map_err(|e| crate::Error::NetworkError(format!("Failed to create HTTP client: {}", e)))
+}
+
+/// The settings of [`posting_client`].
+pub(crate) fn posting_builder(total: std::time::Duration, answer_limit: usize) -> ClientBuilder {
+    Client::builder()
+        .timeout(total)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .answer_limit(answer_limit)
+        .one_request_a_call()
 }
 
 /// `value`, the provider's configured `field`, as a header's value. One a
@@ -220,6 +245,12 @@ mod isolated {
     pub(crate) enum RequestError {
         #[error(transparent)]
         Transport(#[from] reqwest::Error),
+        /// No byte of the request left this process: it was never built, or
+        /// no connection was made for it. Only a client that makes one
+        /// request a call says so ([`super::posting_client`]); every other
+        /// client's failure to connect is a [`Self::Transport`].
+        #[error(transparent)]
+        NotSent(reqwest::Error),
         #[cfg(any(test, feature = "bench-support"))]
         #[error(transparent)]
         Isolated(#[from] Error),
@@ -237,10 +268,27 @@ mod isolated {
         Decode,
     }
 
+    impl RequestError {
+        /// Does this prove that no byte of the request left?
+        pub(crate) fn never_left(&self) -> bool {
+            matches!(self, Self::NotSent(_))
+        }
+
+        /// A request's own fault, where it is made. `one_request`: the
+        /// client followed no redirect and tried nothing again.
+        fn of_request(error: reqwest::Error, one_request: bool) -> Self {
+            if one_request && (error.is_builder() || error.is_connect()) {
+                Self::NotSent(error)
+            } else {
+                Self::Transport(error)
+            }
+        }
+    }
+
     impl From<RequestError> for Error {
         fn from(error: RequestError) -> Self {
             match error {
-                RequestError::Transport(error) => error.into(),
+                RequestError::Transport(error) | RequestError::NotSent(error) => error.into(),
                 #[cfg(any(test, feature = "bench-support"))]
                 RequestError::Isolated(error) => error,
                 #[cfg(any(test, feature = "bench-support"))]
@@ -292,6 +340,8 @@ mod isolated {
     pub(crate) struct Client {
         inner: reqwest::Client,
         limit: Option<usize>,
+        /// It follows no redirect and never tries again by itself.
+        one_request: bool,
         #[cfg(any(test, feature = "bench-support"))]
         table: Option<Arc<LoopbackTable>>,
     }
@@ -306,6 +356,7 @@ mod isolated {
             ClientBuilder {
                 inner: reqwest::Client::builder(),
                 limit: None,
+                one_request: false,
             }
         }
 
@@ -334,6 +385,7 @@ mod isolated {
                         }
                     })),
                 limit: None,
+                one_request: false,
                 #[cfg(test)]
                 timeouts: (None, None),
             }
@@ -351,6 +403,7 @@ mod isolated {
             RequestBuilder {
                 inner,
                 limit: self.limit,
+                one_request: self.one_request,
                 #[cfg(any(test, feature = "bench-support"))]
                 table: self.table.clone(),
             }
@@ -363,6 +416,7 @@ mod isolated {
             Self {
                 inner: reqwest::Client::new(),
                 limit: None,
+                one_request: false,
             }
         }
 
@@ -396,9 +450,11 @@ mod isolated {
     pub(crate) struct ClientBuilder {
         inner: reqwest::ClientBuilder,
         limit: Option<usize>,
-        /// The two settings a builder can differ in (`timeout`,
-        /// `connect_timeout`): the key of a shared client. The answer
-        /// bound is the wrapper's, not reqwest's, so it is not in the key.
+        one_request: bool,
+        /// With `one_request`, the settings a builder can differ in
+        /// (`timeout`, `connect_timeout`): the key of a shared client. The
+        /// answer bound is the wrapper's, not reqwest's, so it is not in
+        /// the key.
         #[cfg(test)]
         timeouts: (Option<Duration>, Option<Duration>),
     }
@@ -408,6 +464,7 @@ mod isolated {
             Self {
                 inner: self.inner.timeout(timeout),
                 limit: self.limit,
+                one_request: self.one_request,
                 #[cfg(test)]
                 timeouts: (Some(timeout), self.timeouts.1),
             }
@@ -417,8 +474,30 @@ mod isolated {
             Self {
                 inner: self.inner.connect_timeout(timeout),
                 limit: self.limit,
+                one_request: self.one_request,
                 #[cfg(test)]
                 timeouts: (self.timeouts.0, Some(timeout)),
+            }
+        }
+
+        /// No redirect followed and no second try: a call is one request.
+        pub(crate) fn one_request_a_call(self) -> Self {
+            Self {
+                inner: self
+                    .inner
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never()),
+                one_request: true,
+                ..self
+            }
+        }
+
+        /// HTTP/2 with no TLS, which a test's own server speaks.
+        #[cfg(test)]
+        pub(crate) fn http2(self) -> Self {
+            Self {
+                inner: self.inner.http2_prior_knowledge(),
+                ..self
             }
         }
 
@@ -436,6 +515,7 @@ mod isolated {
             Ok(Client {
                 inner: self.inner.build()?,
                 limit: self.limit,
+                one_request: self.one_request,
             })
         }
 
@@ -443,20 +523,24 @@ mod isolated {
         pub(crate) fn build(self) -> std::result::Result<Client, reqwest::Error> {
             let table = loopback_table::current();
             #[cfg(test)]
-            if let Some(client) = shared::lookup(self.timeouts) {
+            let key = (self.timeouts, self.one_request);
+            #[cfg(test)]
+            if let Some(client) = shared::lookup(key) {
                 return Ok(Client {
                     inner: client.inner,
                     limit: self.limit,
+                    one_request: self.one_request,
                     table,
                 });
             }
             let client = Client {
                 inner: self.inner.build()?,
                 limit: self.limit,
+                one_request: self.one_request,
                 table,
             };
             #[cfg(test)]
-            shared::keep(self.timeouts, &client);
+            shared::keep(key, &client);
             Ok(client)
         }
     }
@@ -464,6 +548,7 @@ mod isolated {
     pub(crate) struct RequestBuilder {
         inner: reqwest::RequestBuilder,
         limit: Option<usize>,
+        one_request: bool,
         #[cfg(any(test, feature = "bench-support"))]
         table: Option<Arc<LoopbackTable>>,
     }
@@ -496,7 +581,11 @@ mod isolated {
 
         #[cfg(not(any(test, feature = "bench-support")))]
         pub(crate) async fn send(self) -> std::result::Result<Response, RequestError> {
-            let inner = self.inner.send().await?;
+            let inner = self
+                .inner
+                .send()
+                .await
+                .map_err(|error| RequestError::of_request(error, self.one_request))?;
             Ok(Response {
                 inner,
                 limit: self.limit,
@@ -507,7 +596,8 @@ mod isolated {
         pub(crate) async fn send(self) -> std::result::Result<Response, RequestError> {
             let limit = self.limit;
             let (client, request) = self.inner.build_split();
-            let request = request?;
+            let request =
+                request.map_err(|error| RequestError::of_request(error, self.one_request))?;
             // A table client opens no socket for any host, so nothing it
             // sends can leave the machine: #182 holds without the check.
             if let Some(table) = self.table {
@@ -533,7 +623,7 @@ mod isolated {
                                 .unwrap_or_default()
                         )))
                     } else {
-                        RequestError::Transport(error)
+                        RequestError::of_request(error, self.one_request)
                     }
                 })
         }
@@ -654,7 +744,8 @@ mod isolated {
     /// OpenSSL; cheap on macOS): in run 41578469987 a test that builds one
     /// `Services` took 0.28 s, the 27-row status table 11.2 s for its 54,
     /// and the 81-row table 164 s for its 648. Every client this builder
-    /// makes is the same but for its two timeouts, so a table's providers
+    /// makes is the same but for its two timeouts and whether it makes one
+    /// request a call, so a table's providers with the same settings
     /// can share one; each row still builds its own `Services`, gates and
     /// collections.
     #[cfg(test)]
@@ -666,7 +757,8 @@ mod isolated {
 
         use super::Client;
 
-        type Key = (Option<Duration>, Option<Duration>);
+        /// The two timeouts, and whether a call is one request.
+        type Key = ((Option<Duration>, Option<Duration>), bool);
 
         thread_local! {
             static CLIENTS: RefCell<Option<SharedClients>> = const { RefCell::new(None) };

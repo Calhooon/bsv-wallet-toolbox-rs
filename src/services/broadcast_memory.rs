@@ -32,7 +32,7 @@
 //! network. Acceptance is not network evidence; only `SEEN_ON_NETWORK`,
 //! `SEEN_MULTIPLE_NODES`, `MINED` or a chain proof are.
 //!
-//! So the memory keeps five statuses on a ladder ([`BroadcastStatus`]):
+//! So the memory keeps six statuses on a ladder ([`BroadcastStatus`]):
 //! `accepted` is remembered but NEVER skips an ancestor; only `seen` and
 //! `mined` do ([`BroadcastStatus::is_network_evidence`]). A provider-specific
 //! `rejected` / `unknown` row vetoes the network's row for that provider. A
@@ -91,10 +91,15 @@ pub const BROADCAST_STATUS_SEEN: &str = "seen";
 /// downgraded by a later record.
 pub const BROADCAST_STATUS_MINED: &str = "mined";
 
-/// `broadcast_seen.status`: a definitive negative verdict (`REJECTED`,
-/// `DOUBLE_SPEND_ATTEMPTED`, or the wallet retired the transaction as a
-/// phantom). Overrides `accepted` and `seen`; only `mined` survives it.
+/// `broadcast_seen.status`: a definitive negative verdict (`REJECTED`, or
+/// the wallet retired the transaction as a phantom). Overrides `accepted` and
+/// `seen`; only `mined` survives it.
 pub const BROADCAST_STATUS_REJECTED: &str = "rejected";
+
+/// `broadcast_seen.status`: the broadcaster's word `DOUBLE_SPEND_ATTEMPTED`.
+/// It keeps both transactions, so this is no refusal and no take: the
+/// ancestor goes back into the package, as beside `rejected`.
+pub const BROADCAST_STATUS_DOUBLE_SPEND: &str = "doubleSpend";
 
 /// `broadcast_seen.status`: a probe found the txid absent (404) or not seen
 /// where the memory said it was. The memory was stale: the ancestor goes
@@ -199,14 +204,17 @@ pub const PROVIDER_WHATSONCHAIN: &str = "WhatsOnChain";
 
 /// The status ladder of one `(txid, provider)` row.
 ///
-/// Ordered by how much the row proves: `Unknown < Rejected < Accepted < Seen
-/// < Mined`. Only `Seen` and `Mined` are network evidence.
+/// Ordered by how much the row proves: `Unknown < Rejected < DoubleSpend <
+/// Accepted < Seen < Mined`. Only `Seen` and `Mined` are network evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BroadcastStatus {
     /// Absent on a probe where the memory expected presence.
     Unknown,
     /// Definitively rejected / retired.
     Rejected,
+    /// The provider holds it beside another transaction that spends the same
+    /// coin. Neither refused nor taken.
+    DoubleSpend,
     /// The provider took it on a submit. Not network evidence.
     Accepted,
     /// Seen on the network by a node.
@@ -221,6 +229,7 @@ impl BroadcastStatus {
         match status {
             BROADCAST_STATUS_UNKNOWN => Some(Self::Unknown),
             BROADCAST_STATUS_REJECTED => Some(Self::Rejected),
+            BROADCAST_STATUS_DOUBLE_SPEND => Some(Self::DoubleSpend),
             BROADCAST_STATUS_ACCEPTED => Some(Self::Accepted),
             BROADCAST_STATUS_SEEN => Some(Self::Seen),
             BROADCAST_STATUS_MINED => Some(Self::Mined),
@@ -233,6 +242,7 @@ impl BroadcastStatus {
         match self {
             Self::Unknown => BROADCAST_STATUS_UNKNOWN,
             Self::Rejected => BROADCAST_STATUS_REJECTED,
+            Self::DoubleSpend => BROADCAST_STATUS_DOUBLE_SPEND,
             Self::Accepted => BROADCAST_STATUS_ACCEPTED,
             Self::Seen => BROADCAST_STATUS_SEEN,
             Self::Mined => BROADCAST_STATUS_MINED,
@@ -246,38 +256,41 @@ impl BroadcastStatus {
         matches!(self, Self::Seen | Self::Mined)
     }
 
-    /// A negative verdict (`rejected` / `unknown`): for the provider that
+    /// No word that the network has it (`rejected`, `doubleSpend`,
+    /// `unknown`): for the provider that
     /// recorded it, the ancestor goes back into the package whatever the
     /// network row says.
     pub fn is_negative(self) -> bool {
-        matches!(self, Self::Unknown | Self::Rejected)
+        matches!(self, Self::Unknown | Self::Rejected | Self::DoubleSpend)
     }
 
     /// The ladder status an Arcade V2 `txStatus` maps to: `SEEN_ON_NETWORK` /
     /// `SEEN_MULTIPLE_NODES` are `Seen`, `STUMP_PROCESSING`, `MINED` and
-    /// `IMMUTABLE` are `Mined`, `REJECTED` /
-    /// `DOUBLE_SPEND_ATTEMPTED` are `Rejected`, everything else (`RECEIVED`,
+    /// `IMMUTABLE` are `Mined`, `REJECTED` is `Rejected`,
+    /// `DOUBLE_SPEND_ATTEMPTED` is `DoubleSpend`, everything else (`RECEIVED`,
     /// `SENT_TO_NETWORK`, `ACCEPTED_BY_NETWORK`, ...) is `Accepted`: the
     /// broadcaster holds it, the network has not vouched for it.
     pub fn from_arcade_status(tx_status: &str) -> Self {
         match tx_status {
             "SEEN_ON_NETWORK" | "SEEN_MULTIPLE_NODES" => Self::Seen,
             "STUMP_PROCESSING" | "MINED" | "IMMUTABLE" => Self::Mined,
-            "REJECTED" | "DOUBLE_SPEND_ATTEMPTED" => Self::Rejected,
+            "REJECTED" => Self::Rejected,
+            "DOUBLE_SPEND_ATTEMPTED" => Self::DoubleSpend,
             _ => Self::Accepted,
         }
     }
 
     /// The ladder status a classic ARC `txStatus` maps to. `SEEN_ON_NETWORK`
-    /// is `Seen`; `MINED` / `CONFIRMED` are `Mined`; `REJECTED` /
-    /// `DOUBLE_SPEND_ATTEMPTED` are `Rejected`. `SEEN_IN_ORPHAN_MEMPOOL` is
+    /// is `Seen`; `MINED` / `CONFIRMED` are `Mined`; `REJECTED` is
+    /// `Rejected`; `DOUBLE_SPEND_ATTEMPTED` is `DoubleSpend`. `SEEN_IN_ORPHAN_MEMPOOL` is
     /// deliberately `Accepted`: the node holds the bytes but NOT the parent,
     /// which is the very failure the memory must never mistake for presence.
     pub fn from_arc_status(tx_status: &str) -> Self {
         match tx_status {
             "SEEN_ON_NETWORK" => Self::Seen,
             "MINED" | "CONFIRMED" => Self::Mined,
-            "REJECTED" | "DOUBLE_SPEND_ATTEMPTED" => Self::Rejected,
+            "REJECTED" => Self::Rejected,
+            "DOUBLE_SPEND_ATTEMPTED" => Self::DoubleSpend,
             _ => Self::Accepted,
         }
     }
@@ -296,7 +309,7 @@ pub enum LadderStep {
 
 /// THE LADDER. Monotone on the positive side (`accepted < seen < mined`, a
 /// later weaker report never downgrades), `mined` terminal, negative verdicts
-/// (`rejected`, `unknown`) overriding the positives below `mined`, and only
+/// (`rejected`, `doubleSpend`, `unknown`) overriding the positives below `mined`, and only
 /// NETWORK evidence (`seen`, `mined`) superseding a negative verdict: a
 /// provider accepting a re-sent package says nothing about a transaction
 /// it rejected or lost, and must not reset the absence clock.
@@ -322,11 +335,11 @@ pub fn ladder_step(existing: Option<BroadcastStatus>, incoming: BroadcastStatus)
     }
     match incoming {
         Mined => LadderStep::Set(Mined),
-        Rejected => {
-            if existing == Rejected {
+        Rejected | DoubleSpend => {
+            if existing == incoming {
                 LadderStep::Keep
             } else {
-                LadderStep::Set(Rejected)
+                LadderStep::Set(incoming)
             }
         }
         Unknown => {
@@ -345,7 +358,7 @@ pub fn ladder_step(existing: Option<BroadcastStatus>, incoming: BroadcastStatus)
         }
         Accepted => match existing {
             Accepted => LadderStep::Refresh,
-            Unknown | Rejected | Seen | Mined => LadderStep::Keep,
+            Unknown | Rejected | DoubleSpend | Seen | Mined => LadderStep::Keep,
         },
     }
 }
@@ -899,6 +912,34 @@ mod tests {
         assert_eq!(ladder_step(Some(Unknown), Mined), LadderStep::Set(Mined));
     }
 
+    /// A broadcaster that names a double spend keeps both transactions: the
+    /// word is no refusal in the memory, no take, and leaves no ancestor out
+    /// of a send. It stands where a refusal would.
+    #[test]
+    fn a_double_spend_word_is_neither_refused_nor_taken_in_the_memory() {
+        use BroadcastStatus::*;
+        for word in [
+            BroadcastStatus::from_arcade_status("DOUBLE_SPEND_ATTEMPTED"),
+            BroadcastStatus::from_arc_status("DOUBLE_SPEND_ATTEMPTED"),
+        ] {
+            assert_ne!(word, Rejected);
+            assert_ne!(word.as_str(), BROADCAST_STATUS_REJECTED);
+            assert!(word < Accepted && !word.is_network_evidence());
+            assert!(word.is_negative(), "the ancestor is sent again");
+        }
+        let after = |held, word| ladder_step(Some(held), word);
+        for held in [Unknown, Rejected, Accepted, Seen] {
+            assert_eq!(after(held, DoubleSpend), LadderStep::Set(DoubleSpend));
+        }
+        assert_eq!(after(Mined, DoubleSpend), LadderStep::Keep);
+        for kept in [Unknown, DoubleSpend, Accepted] {
+            assert_eq!(after(DoubleSpend, kept), LadderStep::Keep);
+        }
+        for word in [Rejected, Seen, Mined] {
+            assert_eq!(after(DoubleSpend, word), LadderStep::Set(word));
+        }
+    }
+
     #[test]
     fn status_mapping_from_provider_verdicts() {
         use BroadcastStatus::*;
@@ -916,7 +957,11 @@ mod tests {
         assert_eq!(BroadcastStatus::from_arcade_status("REJECTED"), Rejected);
         assert_eq!(
             BroadcastStatus::from_arcade_status("DOUBLE_SPEND_ATTEMPTED"),
-            Rejected
+            DoubleSpend
+        );
+        assert_eq!(
+            BroadcastStatus::from_arc_status("DOUBLE_SPEND_ATTEMPTED"),
+            DoubleSpend
         );
         assert_eq!(BroadcastStatus::from_arc_status("SEEN_ON_NETWORK"), Seen);
         assert_eq!(BroadcastStatus::from_arc_status("MINED"), Mined);
@@ -930,7 +975,7 @@ mod tests {
             Accepted
         );
         assert_eq!(BroadcastStatus::from_arc_status("REJECTED"), Rejected);
-        for s in [Accepted, Seen, Mined, Rejected, Unknown] {
+        for s in [Accepted, Seen, Mined, DoubleSpend, Rejected, Unknown] {
             assert_eq!(BroadcastStatus::parse(s.as_str()), Some(s));
         }
         assert_eq!(BroadcastStatus::parse("bogus"), None);
