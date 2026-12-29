@@ -393,7 +393,10 @@ impl StorageSqlx {
         Ok(PurgeResults { count, log })
     }
 
-    pub(super) async fn review_status_impl(&self) -> Result<ReviewStatusResult> {
+    /// The monitor's review. Without `give_back` what it ends is settled as
+    /// an ordinary end is, with nobody asked: the coins it held from outside
+    /// stay locked, for the re-check (`locked_inputs`).
+    pub(super) async fn review_status_impl(&self, give_back: bool) -> Result<ReviewStatusResult> {
         let mut log = String::new();
         let now = chrono::Utc::now();
 
@@ -454,7 +457,7 @@ impl StorageSqlx {
         .rows_affected();
         commit(tx).await?;
         let failed_count = failed_ids.len();
-        let services = self.get_services().ok();
+        let services = self.get_services().ok().filter(|_| give_back);
         self.settle_ended(services.as_deref(), &ended).await;
 
         if swept > 0 {

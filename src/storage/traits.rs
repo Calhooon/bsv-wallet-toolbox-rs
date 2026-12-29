@@ -1658,6 +1658,18 @@ pub trait MonitorStorage: WalletStorageProvider {
     /// that may need status corrections.
     async fn review_status(&self) -> Result<ReviewStatusResult>;
 
+    /// [`MonitorStorage::review_status`] that gives no coin back: no explorer
+    /// is asked about a coin, and those that what it ends held from outside
+    /// stay locked, for the re-check of locked inputs. The rest of the review
+    /// runs unchanged.
+    ///
+    /// A storage that does not have it refuses, and runs nothing.
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        Err(Error::InvalidOperation(
+            "this storage has no status review that gives no coin back".to_string(),
+        ))
+    }
+
     /// Purge old data from storage.
     ///
     /// This is the monitor-level purge that operates across all users

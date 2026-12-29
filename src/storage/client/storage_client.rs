@@ -1379,6 +1379,13 @@ impl<W: WalletInterface + Clone + 'static> MonitorStorage for StorageClient<W> {
         self.rpc_call("monitorReviewStatus", vec![]).await
     }
 
+    /// Refused, as [`Self::un_fail_without_recheck`] is.
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        Err(Error::InvalidOperation(
+            "a remote store runs the status review whole: the host that keeps it has it give no coin back".to_string(),
+        ))
+    }
+
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {
         self.rpc_call("monitorPurgeData", vec![Self::to_value(&params)?])
             .await

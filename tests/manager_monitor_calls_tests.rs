@@ -125,6 +125,7 @@ async fn every_call(
         un_fail();
         un_fail_without_recheck();
         review_status();
+        review_status_without_give_back();
         purge_data(purge.clone());
         compact_input_beefs();
         try_acquire_task_lock("a_task", "an_instance", age);

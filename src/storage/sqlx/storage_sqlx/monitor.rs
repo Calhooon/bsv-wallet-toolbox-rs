@@ -114,7 +114,11 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn review_status(&self) -> Result<ReviewStatusResult> {
-        self.review_status_impl().await
+        self.review_status_impl(true).await
+    }
+
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        self.review_status_impl(false).await
     }
 
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {
