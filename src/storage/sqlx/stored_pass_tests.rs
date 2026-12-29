@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use super::ended_line::Ended;
 use super::proof_attempt_backstop_tests::{attempts_of, nobody_holds, seed_broadcast, word_of};
-use super::reorg_tests::{insert_proven, single_leaf_bump, storage};
+use super::reorg_tests::{insert_proven, insert_req, mark_checked, single_leaf_bump, storage};
+use super::spends::tests::spending;
 use super::stored_index_tests::warnings::Warnings;
 use super::stored_index_tests::{free, two_coins, unspent, write};
 use super::{monitor_state, stored_spenders, StorageSqlx};
@@ -146,6 +147,68 @@ async fn a_closed_output_whose_row_cannot_be_read_keeps_its_record_and_opens_onc
             s.un_fail().await.unwrap();
             assert_eq!(free(&s).await, [1, 2], "{unread}: mended");
             assert_eq!(count(&s, kept).await, 0, "{unread}: mended");
+        }
+    }
+}
+
+/// Two received payments, each beaten by a transaction whose proof is stored,
+/// beside a payment whose proof is owed: the one whose competitor's proof row
+/// cannot be read stays as it is, the other ends, and the proof is asked for.
+#[tokio::test]
+async fn a_competitors_proof_that_cannot_be_read_holds_up_no_other() {
+    let (heard, _guard) = Warnings::heard();
+    for (unread, mended) in [
+        ("idx = 0.5", "idx = 0"),
+        ("idx = 'x'", "idx = 0"),
+        ("merkle_path = 7", ""),
+    ] {
+        let s = storage().await;
+        let owed = seed_broadcast(&s, "c1", 0).await.txid;
+        nobody_holds(&s, &owed);
+        s.set_chain_tracker(Arc::new(
+            bsv_rs::transaction::MockChainTracker::always_valid(1000),
+        ))
+        .await;
+        let mut lost = Vec::new();
+        for coin in ["e1", "e2"] {
+            let coin = coin.repeat(32);
+            let (paid, raw) = spending(&[(&coin, 0)], 1);
+            let (winner, theirs) = spending(&[(&coin, 0)], 2);
+            let path = single_leaf_bump(50, &winner);
+            insert_proven(&s, &winner, 50, &"d4".repeat(32), &theirs, &path).await;
+            mark_checked(&s, &winner, 50).await;
+            insert_req(&s, &paid, &raw, "unsent", 0, None, chrono::Utc::now()).await;
+            let raw = hex::encode(raw);
+            write(&s, &format!("INSERT INTO transactions (user_id, status, reference, is_outgoing, description, txid, raw_tx, satoshis) \
+                                VALUES (1, 'sending', '{paid}', 0, 'received', '{paid}', X'{raw}', 0)")).await;
+            write(&s, &format!("INSERT INTO action_relations (transaction_id, other_txid, kind, holds) \
+                                SELECT transaction_id, '{winner}', 'beatenBy', 1 FROM transactions WHERE txid = '{paid}'")).await;
+            lost.push(paid);
+        }
+        write(
+            &s,
+            &format!("UPDATE proven_txs SET {unread} WHERE proven_tx_id = 1"),
+        )
+        .await;
+        s.ask_for_proof_next(&owed).await.unwrap();
+        heard.with("");
+        s.synchronize_transaction_statuses()
+            .await
+            .unwrap_or_else(|e| panic!("{unread}: {e}"));
+        named(&heard, "provenTx 1", unread);
+        assert_eq!(attempts_of(&s, &owed).await.1, 1, "{unread}: asked for");
+        let ended =
+            |txid: &str| format!("transactions WHERE status = 'failed' AND txid = '{txid}'");
+        assert_eq!(count(&s, &ended(&lost[0])).await, 0, "{unread}");
+        assert_eq!(count(&s, &ended(&lost[1])).await, 1, "{unread}");
+        if !mended.is_empty() {
+            write(
+                &s,
+                &format!("UPDATE proven_txs SET {mended} WHERE proven_tx_id = 1"),
+            )
+            .await;
+            s.synchronize_transaction_statuses().await.unwrap();
+            assert_eq!(count(&s, &ended(&lost[0])).await, 1, "{unread}: mended");
         }
     }
 }

@@ -37,7 +37,7 @@ use super::held_receipts::{checked_proof_condition, write_by_definition_on, CHEC
 use super::spends::Outpoint;
 use super::storage_sqlx::competitors::CheckedCompetitorProof;
 use super::storage_sqlx::{commit, RetireBasis, RetireOutcome};
-use super::stored_rows::{attempts_of, get, readable};
+use super::stored_rows::{attempts_of, get, Unreadable};
 use super::StorageSqlx;
 use crate::storage::entities::ProvenTxReqStatus;
 use crate::storage::traits::{MonitorStorage, TxSynchronizedStatus, WalletStorageReader};
@@ -302,7 +302,8 @@ impl StorageSqlx {
             return Ok(Vec::new());
         }
         let services = self.get_services()?;
-        let beaten: Vec<Beaten> = readable(&beaten, |row| {
+        let mut left = Unreadable::default();
+        let beaten: Vec<Beaten> = left.each(&beaten, |row| {
             let id = get(row, "proven_tx_req_id")?;
             let attempts = attempts_of(row)?.into();
             Ok((id, attempts, get(row, "txid")?, get(row, "other_txid")?))
@@ -313,7 +314,8 @@ impl StorageSqlx {
             if judged.contains(&txid) {
                 continue;
             }
-            let Some((lost, proof)) = self.stored_proof_against(&txid, &competitor).await? else {
+            let against = self.stored_proof_against(&txid, &competitor).await;
+            let Some((lost, proof)) = left.or_left(against)?.flatten() else {
                 continue;
             };
             let basis = RetireBasis::CompetitorProven {
@@ -345,11 +347,13 @@ impl StorageSqlx {
                 });
             }
         }
+        left.warn();
         Ok(ended)
     }
 
     /// The coins of `txid` that `competitor` spends, and the proof the store
-    /// holds of that one, where our headers carry its root now.
+    /// holds of that one, where our headers carry its root now; an error that
+    /// names the proof's row where it cannot be read.
     async fn stored_proof_against(
         &self,
         txid: &str,
@@ -359,18 +363,20 @@ impl StorageSqlx {
             let mut conn = self.pool().acquire().await?;
             let ours = super::abort_recovery::held_transaction_on(&mut conn, txid).await?;
             let theirs = super::abort_recovery::held_transaction_on(&mut conn, competitor).await?;
-            let row: Option<(i64, i64, Vec<u8>)> =
-                sqlx::query_as("SELECT height, idx, merkle_path FROM proven_txs WHERE txid = ?")
-                    .bind(competitor)
-                    .fetch_optional(&mut *conn)
-                    .await?;
+            let row = sqlx::query(
+                "SELECT proven_tx_id, height, idx, merkle_path FROM proven_txs WHERE txid = ?",
+            )
+            .bind(competitor)
+            .fetch_optional(&mut *conn)
+            .await?;
             (ours, theirs, row)
         };
-        let (Some(ours), Some(theirs), Some((height, idx, merkle_path))) = (ours, theirs, row)
-        else {
+        let (Some(ours), Some(theirs), Some(row)) = (ours, theirs, row) else {
             return Ok(None);
         };
-        let Ok(height) = u32::try_from(height) else {
+        let idx: i64 = get(&row, "idx")?;
+        let merkle_path: Vec<u8> = get(&row, "merkle_path")?;
+        let Ok(height) = u32::try_from(get::<i64>(&row, "height")?) else {
             return Ok(None);
         };
         let taken = super::competitor_proof::inputs_of(&theirs);
