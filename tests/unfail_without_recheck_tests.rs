@@ -2,7 +2,7 @@
 //! failed payment the network holds, opens a recovered payment's withheld
 //! outputs and asks for the bytes of a payment that cannot be read, as the
 //! whole pass does, and neither asks about an input a failed payment holds
-//! nor changes it.
+//! nor changes it. And what `purge` leaves of what those need.
 #![cfg(feature = "sqlite")]
 
 #[path = "common/received_spend.rs"]
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bsv_rs::primitives::{to_base64, PrivateKey};
-use bsv_wallet_toolbox_rs::monitor::tasks::UnfailTask;
+use bsv_wallet_toolbox_rs::monitor::tasks::{PurgeTask, UnfailTask};
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::{GetRawTxResult, GetStatusForTxidsResult, TxStatusDetail};
 use bsv_wallet_toolbox_rs::{
@@ -316,4 +316,68 @@ async fn a_monitors_one_run_without_the_recheck_leaves_a_locked_input() {
 #[tokio::test]
 async fn a_started_monitor_without_the_recheck_leaves_a_locked_input() {
     both_passes(By::Started).await;
+}
+
+/// `txid`'s request, as it was `days` ago.
+async fn aged(store: &StorageSqlx, txid: &str, days: u32) {
+    let at = chrono::Utc::now() - chrono::Duration::days(i64::from(days));
+    sqlx::query("UPDATE proven_tx_reqs SET updated_at = ? WHERE txid = ?")
+        .bind(at)
+        .bind(txid)
+        .execute(store.writer())
+        .await
+        .unwrap();
+}
+
+/// The purge task as the monitor runs it.
+async fn purge(store: &StorageSqlx) {
+    let ran = PurgeTask::new(Arc::new(store.clone())).run().await.unwrap();
+    assert!(ran.errors.is_empty(), "{:?}", ran.errors);
+}
+
+/// The purge deletes the request of an ended payment that nobody has asked
+/// about for its thirty days, and with it the asking. A pass stamps each
+/// request it asks about, so beside the pass the request stays, and the
+/// payment is raised once a source holds it.
+#[tokio::test]
+async fn a_pass_keeps_from_the_purge_the_request_it_asks_about() {
+    for passes in [false, true] {
+        let s = seeded().await;
+        aged(&s.store, &s.failed, 40).await;
+        if passes {
+            run(&s.store, &services(None, None), By::Task, false).await;
+        }
+        purge(&s.store).await;
+        let left = request(&s.store, &s.failed).await;
+        assert_eq!(left.is_some(), passes, "{left:?}");
+        // The slowest it is asked about is once a day.
+        aged(&s.store, &s.failed, 2).await;
+        purge(&s.store).await;
+        let source = services(Some(&s.failed), Some(s.bytes.clone()));
+        run(&s.store, &source, By::Task, false).await;
+        let raised = if passes { "unproven" } else { "failed" };
+        assert_eq!(word(&s.store, &s.failed).await, raised);
+    }
+}
+
+/// Withheld outputs and an unreadable payment, a year old and more, outlast
+/// the purge: a later pass asks for the bytes and opens the outputs.
+#[tokio::test]
+async fn the_purge_leaves_withheld_outputs_and_unreadable_payments_to_the_pass() {
+    let s = seeded().await;
+    // The unread bytes could spend them, so the outputs stay withheld.
+    run(&s.store, &services(Some(&s.failed), None), By::Task, false).await;
+    assert_eq!(word(&s.store, &s.failed).await, "unproven");
+    let (open, all) = open_outputs(&s.store, &s.failed).await;
+    assert_eq!(open, 0, "of {all}");
+
+    pass(&s.store, 60 * 24 * 400).await;
+    let older = "UPDATE monitor_events SET created_at = datetime('now', ?)";
+    sql(&s.store, older, "-400 days").await;
+    purge(&s.store).await;
+
+    let source = services(None, Some(s.bytes.clone()));
+    run(&s.store, &source, By::Task, false).await;
+    assert_eq!(source.call_count("get_raw_tx"), 1);
+    assert_eq!(open_outputs(&s.store, &s.failed).await, (all, all));
 }
