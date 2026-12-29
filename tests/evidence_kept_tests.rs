@@ -10,6 +10,8 @@ mod end_roads;
 #[path = "common/standing.rs"]
 mod standing;
 
+use bsv_rs::primitives::PrivateKey;
+use bsv_rs::transaction::Transaction;
 use bsv_wallet_toolbox_rs::services::mock::{MockErrorKind, MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::services::GetStatusForTxidsResult;
 use bsv_wallet_toolbox_rs::storage::PurgeParams;
@@ -188,4 +190,246 @@ async fn both_purges_leave_the_request_of_an_ended_payment_whole() {
         }
     }
     assert!(lost.is_empty(), "requests deleted:\n{}", lost.join("\n"));
+}
+
+// ---- the last copy of a transaction's bytes
+
+/// One transaction of a store: what its row and its request read, and where
+/// its bytes are.
+#[derive(Debug, Clone, Copy)]
+struct Kind {
+    /// The row's word; no row where `None`.
+    row: Option<&'static str>,
+    row_has_bytes: bool,
+    /// The request's word; no request where `None`.
+    request: Option<&'static str>,
+    proof: Proof,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Proof {
+    None,
+    /// A proof row with the bytes, which the payment's row does not name.
+    Unnamed,
+    /// The same, named by the row and by the request.
+    Named,
+}
+
+/// The `n`th transaction: bytes no other has.
+fn nth(n: usize) -> Transaction {
+    let mut tx = competitor(&format!("{:064x}", n + 1));
+    tx.outputs_mut()[0].satoshis = Some(1_000 + n as u64);
+    tx
+}
+
+const BUNDLE: &[u8] = b"a bundle";
+
+/// A store of one transaction a kind, last touched `days` ago, and the txids
+/// in that order.
+async fn store_of(kinds: &[Kind], days: i64) -> (StorageSqlx, Vec<String>) {
+    let root = PrivateKey::random();
+    let (store, _) = open(&root, "1").await;
+    store
+        .find_or_insert_user(&root.public_key().to_hex())
+        .await
+        .unwrap();
+    let at = chrono::Utc::now() - chrono::Duration::days(days);
+    let mut txids = Vec::new();
+    let mut write = store.write_tx().await.unwrap();
+    for (n, kind) in kinds.iter().enumerate() {
+        let tx = nth(n);
+        let (raw, txid) = (tx.to_binary(), tx.id());
+        if kind.proof != Proof::None {
+            sqlx::query(
+                "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, \
+                 merkle_path, raw_tx) VALUES (?, 900000, 0, 'bb', 'cc', x'00', ?)",
+            )
+            .bind(&txid)
+            .bind(&raw)
+            .execute(&mut *write)
+            .await
+            .unwrap();
+        }
+        if let Some(word) = kind.row {
+            sqlx::query(
+                "INSERT INTO transactions (user_id, status, reference, is_outgoing, description, \
+                 txid, raw_tx, input_beef, proven_tx_id, created_at, updated_at) \
+                 SELECT MIN(user_id), ?1, ?2, 1, 'a payment', ?3, ?4, ?5, \
+                 iif(?6, (SELECT proven_tx_id FROM proven_txs WHERE txid = ?3), NULL), ?7, ?7 \
+                 FROM users",
+            )
+            .bind(word)
+            .bind(format!("kind-{n}"))
+            .bind(&txid)
+            .bind(kind.row_has_bytes.then_some(raw.clone()))
+            .bind(kind.row_has_bytes.then_some(BUNDLE))
+            .bind(kind.proof == Proof::Named)
+            .bind(at)
+            .execute(&mut *write)
+            .await
+            .unwrap();
+        }
+        if let Some(word) = kind.request {
+            sqlx::query(
+                "INSERT INTO proven_tx_reqs (status, txid, raw_tx, input_beef, proven_tx_id, \
+                 created_at, updated_at) VALUES (?1, ?2, ?3, ?4, \
+                 iif(?5, (SELECT proven_tx_id FROM proven_txs WHERE txid = ?2), NULL), ?6, ?6)",
+            )
+            .bind(word)
+            .bind(&txid)
+            .bind(&raw)
+            .bind(BUNDLE)
+            .bind(kind.proof == Proof::Named)
+            .bind(at)
+            .execute(&mut *write)
+            .await
+            .unwrap();
+        }
+        txids.push(txid);
+    }
+    write.commit().await.unwrap();
+    (store, txids)
+}
+
+/// Whether the store holds a copy of `txid` that hashes to it.
+async fn has_a_copy(store: &StorageSqlx, txid: &str) -> bool {
+    let copies: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT raw_tx FROM transactions WHERE txid = ?1 AND raw_tx IS NOT NULL \
+         UNION ALL SELECT raw_tx FROM proven_tx_reqs WHERE txid = ?1 \
+         UNION ALL SELECT raw_tx FROM proven_txs WHERE txid = ?1",
+    )
+    .bind(txid)
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    let mut copies = copies.iter();
+    copies.any(|raw| Transaction::from_binary(raw).is_ok_and(|tx| tx.id() == txid))
+}
+
+async fn has_a_bundle(store: &StorageSqlx, txid: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM transactions WHERE txid = ?1 AND input_beef = ?2) \
+         OR EXISTS (SELECT 1 FROM proven_tx_reqs WHERE txid = ?1 AND input_beef = ?2)",
+    )
+    .bind(txid)
+    .bind(BUNDLE)
+    .fetch_one(store.pool())
+    .await
+    .unwrap()
+}
+
+/// The kinds of `kinds` the store holds no copy of, or, with no proof, no
+/// bundle of, each with its count.
+async fn without_a_copy(
+    store: &StorageSqlx,
+    kinds: &[Kind],
+    txids: &[String],
+) -> std::collections::BTreeMap<String, usize> {
+    let mut without = std::collections::BTreeMap::new();
+    for (kind, txid) in kinds.iter().zip(txids) {
+        if !has_a_copy(store, txid).await {
+            *without.entry(format!("{kind:?}")).or_default() += 1;
+        }
+        let bundled = kind.row_has_bytes || kind.request.is_some();
+        if bundled && kind.proof == Proof::None && !has_a_bundle(store, txid).await {
+            *without
+                .entry(format!("the bundle of {kind:?}"))
+                .or_default() += 1;
+        }
+    }
+    without
+}
+
+/// Every word a row reads beside every word a request reads, wherever the
+/// bytes are: after both purges, in both orders, at thirty days and at none,
+/// each transaction the store held bytes of has a copy that hashes to it.
+#[tokio::test]
+async fn no_purge_removes_the_last_copy_of_a_transactions_bytes() {
+    let rows = [
+        None,
+        Some("nosend"),
+        Some("unsigned"),
+        Some("unprocessed"),
+        Some("sending"),
+        Some("unproven"),
+        Some("completed"),
+        Some("failed"),
+        Some("nonfinal"),
+        Some("unfail"),
+    ];
+    let requests = [
+        None,
+        Some("nosend"),
+        Some("unsent"),
+        Some("unmined"),
+        Some("completed"),
+        Some("failed"),
+        Some("invalid"),
+        Some("doubleSpend"),
+    ];
+    let mut kinds = Vec::new();
+    for row in rows {
+        for request in requests {
+            for proof in [Proof::None, Proof::Unnamed, Proof::Named] {
+                for row_has_bytes in [false, true] {
+                    let bytes = row_has_bytes || request.is_some() || proof != Proof::None;
+                    if !bytes || (row.is_none() && row_has_bytes) {
+                        continue;
+                    }
+                    kinds.push(Kind {
+                        row,
+                        row_has_bytes,
+                        request,
+                        proof,
+                    });
+                }
+            }
+        }
+    }
+    let mut wrong = String::new();
+    for days in [30, 0] {
+        for first in ORDERS {
+            let (store, txids) = store_of(&kinds, 60).await;
+            purges(&store, first, days).await;
+            // And again, over what the first left.
+            purges(&store, first, days).await;
+            for (kind, n) in without_a_copy(&store, &kinds, &txids).await {
+                wrong += &format!("{days} days, {first:?} first: {n} of {kind}\n");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "no copy is left:\n{wrong}");
+}
+
+/// A store as one of an older version is: 756 transactions with no bytes on
+/// their own row, whose requests hold them.
+#[tokio::test]
+async fn a_store_whose_requests_hold_the_only_bytes_keeps_them() {
+    let kind = |row, request, proof| Kind {
+        row: Some(row),
+        row_has_bytes: false,
+        request: Some(request),
+        proof,
+    };
+    let mut kinds = Vec::new();
+    for n in 0..714 {
+        let proof = [Proof::Named, Proof::Unnamed, Proof::None][n % 3];
+        let word = ["completed", "invalid", "failed"][n / 3 % 3];
+        kinds.push(kind("completed", word, proof));
+    }
+    kinds.extend([kind("failed", "doubleSpend", Proof::None)].repeat(30));
+    kinds.extend([kind("failed", "invalid", Proof::None)].repeat(11));
+    kinds.push(kind("nosend", "nosend", Proof::None));
+    assert_eq!(kinds.len(), 756);
+    let mut wrong = String::new();
+    for days in [30, 0] {
+        for first in ORDERS {
+            let (store, txids) = store_of(&kinds, 60).await;
+            purges(&store, first, days).await;
+            for (kind, n) in without_a_copy(&store, &kinds, &txids).await {
+                wrong += &format!("{days} days, {first:?} first: {n} of {kind}\n");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "no copy is left:\n{wrong}");
 }
