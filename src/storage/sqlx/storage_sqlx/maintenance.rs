@@ -4,6 +4,7 @@ use super::super::contested_change::ask_for_proof_on;
 use super::super::ended_line::{end_on, Ended, With};
 use super::super::held::HeldWord;
 use super::super::spends::built_on;
+use super::super::word_scope::BesideUnchecked;
 use super::stale_proofs::may_be_taken;
 use super::WriteOne;
 use super::{
@@ -17,14 +18,16 @@ mod review_proofs;
 /// Check 1's rows, read on its write: every candidate
 /// ([`invalid_word_candidates_on`]), kept where the word ends it
 /// (`word_scope::rows_a_word_ends_on`: an outgoing row; a received row only
-/// on evidence against its transaction).
+/// on checked evidence against its transaction: beside a proof whose root no
+/// tracker answered for it stands, and the next pass asks again).
 async fn invalid_word_rows_on(
     conn: &mut sqlx::SqliteConnection,
     ask: &super::super::competitor_proof::WordAsk,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<i64>> {
     let candidates = invalid_word_candidates_on(conn).await?;
-    super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, now).await
+    let unchecked = BesideUnchecked::Stands;
+    super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, unchecked, now).await
 }
 
 /// Check 1's candidates: every row a broadcaster may have taken
