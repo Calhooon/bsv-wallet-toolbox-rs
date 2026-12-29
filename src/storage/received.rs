@@ -94,6 +94,7 @@ pub struct ReceivedSpend {
 /// Why the coin of a received payment waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum ReceivedWait {
     /// The host's setting ([`ReceivedTake`]) alone: it asks for the checked
     /// proof, and an action that names the rule does not wait for it.
@@ -115,6 +116,14 @@ pub enum ReceivedWait {
     /// It is built on another received payment that is beaten, or that no
     /// node holds.
     BuiltOnLost,
+    /// The store holds its change back, from every action and out of the
+    /// balance and the list: another transaction of the wallet that stands
+    /// spends a coin that it spends, or that a payment it is built on spends,
+    /// so one of the two is lost; or a payment it is built on is over. It is
+    /// offered again once the other ends or its own proof completes it. Said
+    /// of the payment's change alone: a coin of it kept in a basket and named
+    /// by an action is not held back.
+    Withheld,
     /// It is over ([`ReceivedState::Ended`]).
     Ended,
 }
@@ -129,7 +138,7 @@ pub struct ReceivedPayment {
     pub txid: String,
     /// The amount of its coins the wallet holds, in every basket: those not
     /// spent, as a listing counts them once the payment is taken. 0 where all
-    /// are spent.
+    /// are spent, or held back ([`ReceivedWait::Withheld`]).
     pub satoshis: u64,
     /// Where it stands.
     pub standing: ReceivedStanding,
@@ -170,6 +179,10 @@ impl ReceivedWait {
             Self::NoNode => "no node is known to hold it",
             Self::BuiltOnLost => {
                 "it is built on a received payment that no node holds, or that another has beaten"
+            }
+            Self::Withheld => {
+                "another payment of this wallet spends the same coin, or a payment it is built on \
+                 is over, so it may never be mined"
             }
             Self::Ended => "it is over",
         }

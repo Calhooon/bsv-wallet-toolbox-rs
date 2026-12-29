@@ -262,7 +262,8 @@ pub(super) fn spend_columns() -> String {
     )
 }
 
-/// What `row` ([`spend_columns`], with `status` and `beaten`) says of a
+/// What `row` ([`spend_columns`], with `status`, `beaten` and `withheld`, the
+/// store holding its change back, `contested_change.rs`) says of a
 /// payment that stands on `word`, where the store asks `least`: for an action
 /// that names no rule, and for one that names it.
 pub(super) fn spends_of(
@@ -275,6 +276,7 @@ pub(super) fn spends_of(
     let no_ground: bool = get(row, "no_ground")?;
     let over_unproven: Option<bool> = get(row, "over_unproven")?;
     let reached = !ended && !no_ground;
+    let withheld = reached && !beaten && get(row, "withheld")?;
     let on_its_proof: bool = get(row, "offered_on_its_proof")?;
     let spend = |named, offered: bool, were_it_held: bool| {
         let rule = ReceivedRule {
@@ -285,6 +287,8 @@ pub(super) fn spends_of(
         let on_a_nodes_word = rule.spends_on_a_nodes_word();
         let waits = if ended {
             Some(ReceivedWait::Ended)
+        } else if withheld {
+            Some(ReceivedWait::Withheld)
         } else if reached && offered {
             (!on_a_nodes_word && !on_its_proof).then_some(ReceivedWait::Setting)
         } else if beaten {
@@ -298,7 +302,7 @@ pub(super) fn spends_of(
         } else {
             Some(ReceivedWait::ArrivalNotKnown)
         };
-        let from = if on_a_nodes_word && reached && were_it_held {
+        let from = if on_a_nodes_word && reached && were_it_held && !withheld {
             ReceivedWord::Node
         } else {
             ReceivedWord::CheckedProof

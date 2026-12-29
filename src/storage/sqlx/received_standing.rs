@@ -1,6 +1,8 @@
 //! THE READS OF WHERE A RECEIVED PAYMENT STANDS, for a host: one by its txid,
 //! and every one that stands. Which action may spend its coin, and why not, is
-//! `received_rule.rs`' answer, asked in the same statement. They read only.
+//! `received_rule.rs`' answer, asked in the same statement. The change the
+//! store withholds (`contested_change.rs`) is read ahead of it, as a listing
+//! has it. They read only.
 //!
 //! The bound values are written `+?`: SQLite plans `= ?` by the value bound
 //! and compiles the statement again at every call, which here costs more than
@@ -10,7 +12,7 @@ use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
 use super::amounts::IS_COIN;
 use super::beaten::beaten_condition;
-use super::contested_change::{leaving_out, withheld_change_on};
+use super::contested_change::{leaving_out, withheld_of};
 use super::held_receipts::{checked_proof_condition, node_condition, take_of, RECEIVED_TAKE_KEY};
 use super::received_rule::{spend_columns, spends_of};
 use super::stored_rows::{fits, get, Unreadable};
@@ -19,17 +21,19 @@ use crate::storage::{
 };
 use crate::Result;
 
-/// What [`standing_of`] reads of a received row `t`.
-fn columns() -> String {
+/// What [`standing_of`] reads of a received row `t`; `withheld` is the change
+/// the store holds back.
+fn columns(withheld: &[i64]) -> String {
     format!(
         "t.transaction_id, t.status, {} AS proven, {} AS node, \
          EXISTS (SELECT 1 FROM broadcast_seen \
                  WHERE txid = t.txid AND status = 'accepted') AS accepted, \
-         {} AS beaten, \
+         {} AS beaten, {} AS withheld, \
          (SELECT value FROM monitor_state WHERE key = '{RECEIVED_TAKE_KEY}') AS least, {}",
         checked_proof_condition("t.txid"),
         node_condition("t.txid"),
         beaten_condition("t.txid"),
+        withheld_of(withheld),
         spend_columns()
     )
 }
@@ -70,13 +74,14 @@ fn standing_of(row: &SqliteRow) -> Result<ReceivedStanding> {
 pub(super) async fn standing_on(
     conn: &mut SqliteConnection,
     user_id: i64,
+    withheld: &[i64],
     txid: &str,
 ) -> Result<Option<ReceivedStanding>> {
     let sql = format!(
         "SELECT {} FROM transactions t \
          WHERE t.user_id = +? AND t.txid = +? AND t.is_outgoing = 0 \
          ORDER BY t.status = 'failed', t.transaction_id DESC LIMIT 1",
-        columns()
+        columns(withheld)
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(user_id)
@@ -92,8 +97,9 @@ pub(super) async fn standing_on(
 pub(super) async fn payments_on(
     conn: &mut SqliteConnection,
     user_id: i64,
+    withheld: &[i64],
 ) -> Result<Vec<ReceivedPayment>> {
-    let not_withheld = leaving_out(&withheld_change_on(conn, user_id).await?);
+    let not_withheld = leaving_out(withheld);
     let sql = format!(
         "SELECT t.txid, \
            (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
@@ -103,7 +109,7 @@ pub(super) async fn payments_on(
          WHERE t.user_id = +? AND t.is_outgoing = 0 AND t.status <> 'failed' \
            AND t.txid IS NOT NULL \
          ORDER BY t.transaction_id",
-        columns()
+        columns(withheld)
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(user_id)

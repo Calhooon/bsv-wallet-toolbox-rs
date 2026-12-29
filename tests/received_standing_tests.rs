@@ -16,13 +16,19 @@ mod scenes;
 
 use std::sync::Arc;
 
-use bsv_rs::wallet::WalletInterface;
+use bsv_rs::primitives::PrivateKey;
+use bsv_rs::script::{LockingScript, UnlockingScript};
+use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
+use bsv_rs::wallet::{AbortActionArgs, WalletInterface};
 use bsv_wallet_toolbox_rs::{
     MonitorStorage, ReceivedPayment, ReceivedState, ReceivedTake, ReceivedWait, ReceivedWord,
     WalletStorageManager, WalletStorageReader,
 };
-use common::{Payment, World, ORIGIN, RULE, WORTH};
-use roads::{insertion, over_an_unproven_parent, Did, Road, ROADS};
+use common::{
+    args, derived_key, p2pkh_bytes, payment, proven_beef_paying, Payment, World, ORIGIN, RULE,
+    WORTH,
+};
+use roads::{insertion, naming, over_an_unproven_parent, Did, Road, OUT, ROADS};
 use scenes::{Word, NODE};
 
 /// Where the payment stands, and how it came to.
@@ -195,6 +201,7 @@ fn refusal(why: ReceivedWait) -> Did {
     match why {
         ReceivedWait::Setting => Did::NotNamed,
         ReceivedWait::BuiltOnLost => Did::NoGround,
+        ReceivedWait::Withheld => Did::Withheld,
         _ => Did::PaymentHeld,
     }
 }
@@ -284,6 +291,133 @@ async fn the_read_tells_the_truth_where_a_payment_is_counted_ahead_of_its_proof(
 #[tokio::test]
 async fn the_read_tells_the_truth_where_a_payment_waits_for_its_proof() {
     the_read_beside_the_doors(ReceivedTake::CheckedProof).await;
+}
+
+/// A coin kept in a basket, which anyone may spend, taken by an action of the
+/// wallet, not sent, and by a payment to the wallet that a node holds, its own
+/// coin `kept` in a basket too. Answers the wallet and the action's reference.
+async fn beside_an_own_action(least: ReceivedTake, kept: bool) -> (World, String) {
+    let mut w = World::asking(&[NODE], &["unknown"], least).await;
+    let anyone = LockingScript::from_hex(&format!("14{}757551", "00".repeat(20))).unwrap();
+    let (mined, coin) = proven_beef_paying(anyone);
+    let brought = w
+        .wallet
+        .internalize_action(args(mined.clone(), insertion()), Some(ORIGIN));
+    assert!(brought.await.unwrap().accepted);
+
+    let mut own = naming(&coin, 0, OUT, &[]);
+    let input = &mut own.inputs.as_mut().unwrap()[0];
+    input.unlocking_script = Some(vec![0]);
+    input.unlocking_script_length = None;
+    let own = w.wallet.create_action(own, Some(ORIGIN)).await.unwrap();
+    let own = own.txid.unwrap().to_string();
+    let reference = sqlx::query_scalar("SELECT reference FROM transactions WHERE txid = ?")
+        .bind(own)
+        .fetch_one(w.store().pool())
+        .await
+        .unwrap();
+
+    let sender = PrivateKey::random().public_key();
+    let key = derived_key(&w.root, &sender, "cHJlZml4", "c3VmZml4");
+    let mut tx = Transaction::new();
+    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&coin).unwrap(), 0);
+    input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
+    tx.inputs_mut().push(input);
+    tx.outputs_mut().push(TransactionOutput {
+        satoshis: Some(4_000),
+        locking_script: LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap(),
+        change: false,
+    });
+    w.paid.txid = tx.id();
+    let mut beef = Beef::from_binary(&mined).unwrap();
+    beef.merge_raw_tx(tx.to_binary(), None).unwrap();
+    let id = bsv_rs::Txid::from_hex(&tx.id()).unwrap();
+    let output = if kept {
+        insertion()
+    } else {
+        payment(&sender, "cHJlZml4", "c3VmZml4")
+    };
+    let paid = args(beef.to_binary_atomic(id).unwrap(), output);
+    let _ = w.wallet.internalize_action(paid, Some(ORIGIN)).await;
+    w.push().await;
+    (w, reference)
+}
+
+/// A payment whose change the store holds back, an action of the wallet
+/// spending the coin that it spends: the read says so, to an action that names
+/// the rule and to one that names none, and no road reaches the change. Its
+/// coin kept in a basket is not held back. The action over, the payment is
+/// read and offered as any other.
+#[tokio::test]
+async fn a_payment_whose_change_is_held_back_beside_an_own_action_says_why() {
+    let mut cells = 0;
+    for least in [
+        ReceivedTake::Node,
+        ReceivedTake::NodeCounted,
+        ReceivedTake::CheckedProof,
+    ] {
+        for road in [Road::Pick, Road::MustSpend, Road::Allocator, Road::Inputs] {
+            for labels in [&[][..], &[RULE]] {
+                let kept = road == Road::Inputs;
+                let named = !labels.is_empty() && road != Road::Allocator;
+                let name = format!("{least:?} {road:?} named={named}");
+                let (w, reference) = beside_an_own_action(least, kept).await;
+                let auth = w.auth().await;
+                let read = || async {
+                    let standing = w.standing().await;
+                    let all = w.store().received_payments(&auth).await.unwrap();
+                    let this = all.iter().find(|p| p.txid == w.paid.txid).unwrap();
+                    assert_eq!(this.standing, standing, "{name}");
+                    let why = if road.picks() {
+                        standing.pick_waits(named)
+                    } else if named {
+                        standing.named.waits
+                    } else {
+                        standing.plain.waits
+                    };
+                    (this.satoshis, why, standing)
+                };
+                let spent_on_a_nodes_word = named || least == ReceivedTake::Node;
+                let mut free = (!spent_on_a_nodes_word).then_some(ReceivedWait::Setting);
+                if free.is_none() && road.picks() && least == ReceivedTake::CheckedProof {
+                    free = Some(ReceivedWait::NotCounted);
+                }
+                let (satoshis, why, standing) = read().await;
+                assert_eq!(standing.word, ReceivedWord::Node, "{name}");
+                if kept {
+                    assert_eq!((satoshis, why), (4_000, free), "{name}");
+                } else {
+                    let held_back = Some(ReceivedWait::Withheld);
+                    assert_eq!((satoshis, why), (0, held_back), "{name}");
+                    for spend in [standing.plain, standing.named] {
+                        assert_eq!(spend.waits, held_back, "{name}");
+                        assert_eq!(spend.from, ReceivedWord::CheckedProof, "{name}");
+                    }
+                    let did = w.does(road, labels).await;
+                    // The setting is asked ahead of it, in the refusal's words.
+                    let refused = match free {
+                        _ if road.picks() => Did::NotOffered,
+                        Some(setting) => refusal(setting),
+                        None => Did::Withheld,
+                    };
+                    assert_eq!(did, refused, "{name}");
+                    let over = AbortActionArgs { reference };
+                    let over = w.wallet.abort_action(over, Some(ORIGIN)).await;
+                    assert!(over.unwrap().aborted, "{name}");
+                    let (satoshis, why, _) = read().await;
+                    assert_eq!((satoshis, why), (4_000, free), "{name}");
+                }
+                let did = w.does(road, labels).await;
+                match free {
+                    None => assert!(matches!(did, Did::Spent { .. }), "{name}: {did:?}"),
+                    Some(_) if road.picks() => assert_eq!(did, Did::NotOffered, "{name}"),
+                    Some(why) => assert_eq!(did, refusal(why), "{name}"),
+                }
+                cells += 1;
+            }
+        }
+    }
+    assert_eq!(cells, 24);
 }
 
 /// Every payment that stands, the oldest first: one that ended and the
