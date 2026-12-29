@@ -10,15 +10,14 @@ use serde::{Deserialize, Serialize};
 /// on a broadcaster's own receipt of its bytes.
 ///
 /// An action that names the rule (the label `underReceivedRule`) may spend the
-/// coin once a node holds the payment, whatever the value. The word and the
-/// value are asked when a coin is named or picked: a prepared action is sent
-/// as it was built.
+/// coin once a node holds the payment, whatever the value. One that arrived
+/// over a transaction with no proof is spent by no action before its own proof
+/// is checked. The word and the value are asked when a coin is named or picked:
+/// a prepared action is sent as it was built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReceivedTake {
-    /// A payment is shown and can be spent once a node has it. One that
-    /// arrived over a transaction with no proof is shown then, and spent once
-    /// it is mined.
+    /// A payment is shown and can be spent once a node has it.
     ///
     /// A node has it on a word that follows a node's own validation, or on a
     /// proof this wallet checked.
