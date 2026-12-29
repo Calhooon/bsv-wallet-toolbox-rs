@@ -12,6 +12,21 @@ use crate::storage::sqlx::stored_spenders::{
     ClosedOutput, Opening, StoredSpenders,
 };
 
+/// A REQUEST THE UNFAIL PASS ASKS ABOUT: the one definition, by its word and
+/// its transaction's, as the SQL condition on a row of `proven_tx_reqs`
+/// aliased `r`. The pass selects by it, adding its own clock, order and count
+/// (`recover_false_failures`); the purge leaves every row it holds for, however
+/// old (`maintenance::PURGE_ENDED_REQUESTS`). A `doubleSpend` request counts
+/// whatever its transaction reads, or with none: the write that fails the
+/// transaction may have been missed.
+macro_rules! asked_about_by_unfail {
+    () => {
+        "(r.status = 'doubleSpend' OR (r.status = 'invalid' AND EXISTS \
+           (SELECT 1 FROM transactions f WHERE f.txid = r.txid AND f.status = 'failed')))"
+    };
+}
+pub(super) use asked_about_by_unfail;
+
 /// How long a broadcast-memory row counts as another source holding a
 /// transaction one broadcaster refused (Calgooon/zanaadu-v2#357).
 const MEMORY_EVIDENCE_MAX_AGE_SECS: i64 = 2 * 60 * 60;
@@ -431,20 +446,17 @@ impl StorageSqlx {
         // write space-format — a raw string compare silently breaks the
         // backoff windows.
         //
-        // The LEFT JOIN + OR arm: a 'doubleSpend' req whose transactions
-        // row missed its 'failed' write (partial batch) must still be
-        // re-checked.
-        let candidates = sqlx::query(
-            "SELECT DISTINCT r.proven_tx_req_id, r.txid \
+        // Which requests: `asked_about_by_unfail`, which the purge reads too.
+        let candidates = sqlx::query(concat!(
+            "SELECT r.proven_tx_req_id, r.txid \
              FROM proven_tx_reqs r \
-             LEFT JOIN transactions t ON t.txid = r.txid \
-             WHERE r.status IN ('invalid', 'doubleSpend') \
-               AND (t.status = 'failed' OR r.status = 'doubleSpend') \
-               AND julianday(r.updated_at) < julianday(?) \
+             WHERE ",
+            asked_about_by_unfail!(),
+            "  AND julianday(r.updated_at) < julianday(?) \
                AND (r.attempts < 24 OR julianday(r.updated_at) < julianday(?)) \
              ORDER BY r.updated_at ASC \
              LIMIT 20",
-        )
+        ))
         .bind(super::before(now, chrono::Duration::hours(1)))
         .bind(super::before(now, chrono::Duration::days(1)))
         .fetch_all(self.pool())

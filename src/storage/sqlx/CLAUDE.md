@@ -248,7 +248,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `update_transaction_status_after_broadcast()` | Update tx status after broadcast success/failure (delegates to process_action.rs) |
 | `update_transaction_status_after_post()` | The wallet's post (the composition's, and `sign_action`'s since #330): the `processActionPost` note with the per-instance words, then the statuses as `update_transaction_status_after_broadcast()` (#187) |
 | `review_status()` | Sync proven_tx_req completion status to transaction table |
-| `purge_data()` | Purge old failed/invalid proven_tx_reqs, but of a payment that still stands, clean completed raw data |
+| `purge_data()` | Purge old ended proven_tx_reqs, but of a payment that still stands and those the unfail pass asks about, clean completed raw data |
 | `begin_transaction()` | Begin a TrxToken transaction scope; returns opaque u64 token |
 | `commit_transaction()` | Commit a TrxToken transaction scope |
 | `rollback_transaction()` | Rollback a TrxToken transaction scope |
@@ -276,7 +276,7 @@ MonitorStorage          - Background monitoring operations (+ task locking)
 | `abort_abandoned()` | Query unsigned/unprocessed outgoing transactions older than timeout, abort each via `abort_action` |
 | `un_fail()` | Re-check failed transactions and `unfail` requests against the chain; found, restore to unmined/unproven; an `unfail` request with no proof goes to `invalid` only while it still reads `unfail`. An output of a recovered transaction opens only when a provider answers it unspent, its row records no spender and `stored_spenders` finds none (read inside the write that opens it). Each output the recovery leaves closed is recorded as withheld in the recovery's own write; the record goes in the write that opens the output, or once a completed spender is held or a provider answers it spent with proof; with no answer, a hint, any other spender, an unread row, an output's row that cannot be read or a busy store it stays and a later pass tries again (`try_withheld_outputs`, one call and at most 20 records a pass). The pass ends with the re-check of the inputs a failed transaction still holds (`recheck_locked_inputs`, at most 20 of those due) |
 | `review_status()` | Monitor-level status review (no AuthId required); an invalid request fails its outgoing rows that no broadcaster may hold (`held.rs`; beside a held one the request goes back to `unmined`, or to `unsent` where no take is on record, and a row never broadcast keeps its word; a received row only on evidence against its transaction on record, `word_scope.rs`) and voids their created outputs atomically, leaving consumed inputs unchanged; every terminal failed creator's outputs still `spendable = 1` are voided each pass, so a store from 0.13.0 heals on the pass after upgrade (#175) |
-| `purge_data()` | Monitor-level purge (no AuthId required); as the user's, it leaves the request of a payment that still stands (a row of its txid neither `failed` nor `completed`) |
+| `purge_data()` | Monitor-level purge (no AuthId required); as the user's, it leaves the request of a payment that still stands (a row of its txid neither `failed` nor `completed`), and every request the unfail pass asks about, however old: `unfail::asked_about_by_unfail`, the one definition both read (#1097). Witnesses `tests/unfail_without_recheck_tests.rs` |
 | `try_acquire_task_lock()` | Acquire in-memory task lock for multi-instance monitor support (lock TTL = 2x task interval) |
 | `release_task_lock()` | Release a previously acquired task lock |
 | `update_proven_tx_req_status()` | Update proven_tx_req status directly |
@@ -1193,7 +1193,7 @@ All MonitorStorage methods are fully implemented:
 
 The `review_status` and `purge_data` methods on `WalletStorageWriter` are also fully implemented:
 - `review_status` - syncs completed proven_tx_req status to associated transactions
-- `purge_data` - deletes old failed/invalid proven_tx_reqs, cleans raw data from completed ones
+- `purge_data` - deletes old ended proven_tx_reqs, as the monitor's does, cleans raw data from completed ones
 
 ### Services Dependency
 Operations requiring blockchain access (BEEF verification, broadcasting, header lookups, MonitorStorage methods) require `WalletServices` to be set via `set_services()`. Calling `get_services()` before setting returns an error.

@@ -20,7 +20,6 @@ use super::held_receipt_scope_tests::{
 use super::reorg_tests::{single_leaf_bump, txid_of, COINBASE_TXID};
 use super::void_lineage_tests::{apply_rejected_naming, serving};
 use crate::services::WalletServices;
-use crate::storage::traits::PurgeParams;
 use crate::storage::traits::WalletStorageProvider;
 use crate::storage::MonitorStorage;
 use crate::AuthId;
@@ -65,32 +64,18 @@ pub(super) async fn request(c: &Cell, raw: &[u8], word: &str) {
     .unwrap();
 }
 
-/// P retired on R's checked proof; the purge deletes P's request past its
-/// age; P is presented again (a held received row and a fresh
-/// request, as the door writes them): a take of P is refused on R's
-/// checked proof, read by the outpoint.
+/// P retired on R's checked proof; P's request is gone, as the purge of a
+/// version before #1097 left it; P is presented again (a held received row
+/// and a fresh request, as the door writes them): a take of P is refused on
+/// R's checked proof, read by the outpoint.
 #[tokio::test]
 async fn a_purged_request_leaves_the_checked_spender_on_record() {
     let c = seed("sending").await;
     write_word(&c, Writer::Competitor).await;
     assert_eq!(status_of(&c, c.x_row).await, "failed");
-    let purged = MonitorStorage::purge_data(
-        &c.s,
-        PurgeParams {
-            max_age_days: 0,
-            purge_completed: false,
-            purge_failed: true,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(purged.count >= 1, "{purged:?}");
-    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proven_tx_reqs WHERE txid = ?")
-        .bind(&c.p)
-        .fetch_one(c.s.pool())
-        .await
-        .unwrap();
-    assert_eq!(left, 0, "the purge deleted P's request");
+    let purge = "DELETE FROM proven_tx_reqs WHERE txid = ?";
+    let purged = sqlx::query(purge).bind(&c.p).execute(c.s.writer());
+    assert_eq!(purged.await.unwrap().rows_affected(), 1);
 
     let (w, wb) = user(&c.s).await;
     let w_row = row(&c.s, &w, &c.p, "sending", &p_raw(), false).await;

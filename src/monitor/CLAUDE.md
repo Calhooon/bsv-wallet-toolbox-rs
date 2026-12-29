@@ -365,7 +365,7 @@ Recovers transactions that were incorrectly marked as failed.
 
 `UnfailTask::new(storage, services).without_recheck()` leaves step 6 out and nothing else (`MonitorStorage::un_fail_without_recheck`; a remote store refuses it). The default is the whole pass.
 
-Beside `purge`: a host may leave it on. It leaves the request of a payment that still stands, and deletes one reading `failed`, `invalid` or `doubleSpend` at its age (30 days), counted from the payment's end: the write that ends a payment stamps its request. Steps 1 to 4 need them, but a pass stamps each request it asks about (hourly, then daily; 20 a pass), so one that is asked about never reaches that age. One nobody asked about for 30 days from its end (the task off, or the host stopped) may be deleted before its turn, and that payment is then raised by nothing but its own proof or a take. Keep `max_age_days` at 2 or more. The records of withheld outputs and the notes of unreadable payments are left by it. Witnesses: `tests/unfail_without_recheck_tests.rs`.
+Beside `purge`: a host may leave it on. It leaves the request of a payment that still stands, and every request steps 1 to 4 may ask about, however old and whether a pass has reached it or not (#1097): one reading `invalid` whose transaction reads `failed`, or reading `doubleSpend`. Both read one definition (`unfail.rs`, `asked_about_by_unfail`). It deletes at its age (30 days), counted from the payment's end, a request reading `failed`, or `invalid` with no `failed` row of its transaction. The records of withheld outputs and the notes of unreadable payments are left by it. Witnesses: `tests/unfail_without_recheck_tests.rs`.
 
 ### Extended Tasks
 
@@ -479,10 +479,9 @@ pub struct PurgeConfig {
 ```
 
 **Workflow:**
-1. Query failed/invalid transactions older than `failed_age`
-2. Delete old failed transaction records entirely
-3. Query completed transactions older than `completed_data_age`
-4. Remove raw_tx, input_beef, mapi responses (keep record for history)
+1. Delete the ended requests older than the age, but of a payment that stands and those the unfail task may ask about (`UnfailTask`, above)
+2. Query completed transactions older than `completed_data_age`
+3. Remove raw_tx, input_beef, mapi responses (keep record for history)
 
 **Constructors:**
 - `PurgeTask::new(storage)` - Create with default config

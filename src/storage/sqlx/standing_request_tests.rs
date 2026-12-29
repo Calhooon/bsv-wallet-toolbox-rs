@@ -2,9 +2,9 @@
 //! old: beside another transaction whose stored proof is not checked, or was
 //! refused by the headers, the review after the proof is checked ends the
 //! payment. The write that ends it stamps its request, whatever that reads, so
-//! the purge takes it at its age from the end and the pass for ended payments
-//! asks about it first. Nothing is written to keep the request of one that
-//! stands, so a sync sends nothing for it.
+//! the purge counts its age from the end; one the pass for ended payments asks
+//! about it leaves, however old (#1097). Nothing is written to keep the request
+//! of one that stands, so a sync sends nothing for it.
 
 use std::sync::{Arc, Mutex};
 
@@ -214,14 +214,14 @@ enum Over {
 }
 
 /// Forty days where nothing stands beside a proof: P's request is gone where
-/// the payment is over, but where it ended and the unfail pass asks about it,
-/// and is there where the payment stands. `all` is every
+/// the payment completed, and is there where it stands and where it ended, the
+/// unfail pass run or not: that pass asks about it. `all` is every
 /// request of the store: that of the coin's source, which holds no proof here,
 /// among them.
 #[tokio::test]
 async fn a_request_is_purged_at_its_age_once_its_payment_is_over() {
     for (over, unfail, left, all) in [
-        (Over::Ended, false, false, 1),
+        (Over::Ended, false, true, 2),
         (Over::Ended, true, true, 2),
         (Over::Completed, true, false, 1),
         (Over::Alone, true, true, 2),
@@ -340,7 +340,8 @@ async fn rows_reading(c: &Cell, txid: &str, status: &str) -> i64 {
 
 /// Two received payments of one coin, neither proven, both requests `invalid`:
 /// eighty days on both stand and both requests are there. A third spend is
-/// mined and both end: each request goes once its age has passed from there.
+/// mined and both end: each request is there past its age, for the pass for
+/// ended payments.
 #[tokio::test]
 async fn two_standing_payments_of_one_coin_keep_their_requests_until_they_end() {
     let (c, headers) = received().await;
@@ -373,11 +374,11 @@ async fn two_standing_payments_of_one_coin_keep_their_requests_until_they_end() 
         assert_eq!(rows_reading(&c, txid, "failed").await, 1);
         assert!(request_of(&c, txid).await.is_some(), "{txid}");
     }
-    for (hours, there) in [(1, true), (29 * 24, true), (24, false)] {
+    for hours in [1, 29 * 24, 24, 400 * 24] {
         after(&c, hours, false).await;
         for txid in [&c.p, &r] {
             let kept = request_of(&c, txid).await.is_some();
-            assert_eq!(kept, there, "{txid}, {hours} hours on");
+            assert!(kept, "{txid}, {hours} hours on");
         }
     }
 }
@@ -400,7 +401,7 @@ async fn a_monitors_pass(c: &Cell, hours: i64, unfail: bool) {
 /// A received payment stands 31 days beside another's proof nobody checked,
 /// and the pass in which it is checked ends it: the request is there after
 /// that same pass, the next pass for ended payments asks about it, and with
-/// nobody asking it is purged once its age has passed from the end.
+/// nobody asking it is there past its age, not asked about yet.
 #[tokio::test]
 async fn a_payment_that_ends_after_a_month_is_asked_about_before_its_request_is_purged() {
     for asks in [true, false] {
@@ -429,7 +430,7 @@ async fn a_payment_that_ends_after_a_month_is_asked_about_before_its_request_is_
         a_monitors_pass(&c, 29 * 24, false).await;
         assert_eq!(request(&c).await.unwrap().1, 0, "29 days from the end");
         a_monitors_pass(&c, 2 * 24, false).await;
-        assert_eq!(request(&c).await, None, "31 days from the end");
+        assert_eq!(request(&c).await.unwrap().1, 0, "31 days from the end");
     }
 }
 
@@ -606,8 +607,8 @@ async fn a_request_is_stamped_by_the_end_of_the_last_row_that_stood() {
 }
 
 /// The wallet's own row of the transaction beside the received one, whatever
-/// it reads: the request is there while the received row stands, and purged at
-/// its age once neither does. A `nosend` row stands until it is aborted.
+/// it reads: the request is there while the received row stands, and past its
+/// age once that has ended, which the pass for ended payments asks about.
 #[tokio::test]
 async fn a_request_is_kept_for_the_received_row_whatever_the_wallets_own_row_reads() {
     for own in ["sending", "nosend", "failed"] {
@@ -638,11 +639,12 @@ async fn a_request_is_kept_for_the_received_row_whatever_the_wallets_own_row_rea
         for _ in 0..31 * 4 {
             after(&c, 6, false).await;
         }
-        assert_eq!(request(&c).await.is_some(), own == "nosend", "{own}");
+        assert!(request(&c).await.is_some(), "{own}");
     }
 }
 
-/// The purge a host calls for its user leaves the same requests.
+/// The purge a host calls for its user leaves the same requests: of a payment
+/// that stands, and of one that failed.
 #[tokio::test]
 async fn a_users_own_purge_leaves_the_request_of_a_standing_payment() {
     let (c, _) = received().await;
@@ -652,7 +654,7 @@ async fn a_users_own_purge_leaves_the_request_of_a_standing_payment() {
         purge_completed: true,
         purge_failed: true,
     };
-    for (reads, there) in [("sending", true), ("failed", false)] {
+    for (reads, there) in [("sending", true), ("failed", true), ("completed", false)] {
         sqlx::query("UPDATE transactions SET status = ? WHERE transaction_id = ?")
             .bind(reads)
             .bind(c.y_row)
