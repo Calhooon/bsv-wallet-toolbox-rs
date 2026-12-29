@@ -365,7 +365,7 @@ Recovers transactions that were incorrectly marked as failed.
 
 `UnfailTask::new(storage, services).without_recheck()` leaves step 6 out and nothing else (`MonitorStorage::un_fail_without_recheck`; a remote store refuses it). The default is the whole pass.
 
-Beside `purge`: a host may leave it on. It leaves the request of a payment that still stands, and every request steps 1 to 4 may ask about, however old and whether a pass has reached it or not (#1097): one reading `invalid` whose transaction reads `failed`, or reading `doubleSpend`. Both read one definition (`unfail.rs`, `asked_about_by_unfail`). It deletes at its age (30 days), counted from the payment's end, a request reading `failed`, or `invalid` with no `failed` row of its transaction. The records of withheld outputs and the notes of unreadable payments are left by it. Witnesses: `tests/unfail_without_recheck_tests.rs`.
+Beside `purge`: a host may leave it on. It leaves the request of a payment that stands or ended, whatever it reads, and every request steps 1 to 4 may ask about, however old and whether a pass has reached it or not (#1097, #1000): one reading `invalid` whose transaction reads `failed`, or reading `doubleSpend`. Both read one definition (`unfail.rs`, `asked_about_by_unfail`). It deletes at its age (30 days) an ended request whose transaction is `completed`, or has no row, where its proof holds the bytes. The records of withheld outputs and the notes of unreadable payments are left by it. Witnesses: `tests/unfail_without_recheck_tests.rs`, `tests/evidence_kept_tests.rs`.
 
 ### Extended Tasks
 
@@ -479,9 +479,9 @@ pub struct PurgeConfig {
 ```
 
 **Workflow:**
-1. Delete the ended requests older than the age, but of a payment that stands and those the unfail task may ask about (`UnfailTask`, above)
+1. Delete the ended requests older than the age, but of a payment that stands or ended and those the unfail task may ask about (`UnfailTask`, above)
 2. Query completed transactions older than `completed_data_age`
-3. Remove raw_tx, input_beef, mapi responses (keep record for history)
+3. Remove their raw_tx and input_beef. Every step removes a transaction's bytes only where its proof holds a copy that hashes to its txid (#1000)
 
 **Constructors:**
 - `PurgeTask::new(storage)` - Create with default config

@@ -1,0 +1,10 @@
+### Fixed
+
+- What an ended payment leaves behind is kept, so its owner can show the other side what was signed, what was said of it and why it ended (#1000, #948).
+  - The purge and `purgeData` remove a copy of a transaction's signed bytes, or the bundle that came with it, only where its stored proof holds the same bytes. Before, a payment that read `completed` with no proof beside it, or whose bytes sat on its request alone, could lose the last copy.
+  - They leave the request of a payment that ended for as long as the payment is stored, with its bytes, its bundle and every word heard of it. An ended request is deleted at its age only beside a `completed` transaction, or beside none. The store keeps more than it did: about 0.25 KB for each payment that ends, and up to 5 KB where the request would have been deleted.
+  - An end is now recorded with the payment, in the same write: what it read before, the cause (given up by its user, given up by the monitor at its age, refused, retired, beaten by another transaction, built on a payment that ended, and the like), the transaction whose proof beat it and at what height, the last word of each service, and when. A payment that comes back has its record cleared. One that an earlier version ended has none, and its cause is not known.
+  - The mark an abort leaves on the request says who gave the payment up and names the closed outputs by their place in the transaction, so it means the same in every store it is copied to. Copied to another store, an abort is recorded there as one. The mark an earlier version wrote is read as before.
+  - A `noSend` payment whose signed bytes are handed to its caller, by `createAction` or `signAction`, is recorded as handed over. Nothing is decided by it.
+  - The bytes of a transaction that beat a payment are kept when its block later leaves the chain.
+  - The `unfail` task asks about every failed payment in its turn. One that a source knew, and that could not be brought back, kept its place at the head and was asked about at every pass, and twenty of them held up all others (#1104).
