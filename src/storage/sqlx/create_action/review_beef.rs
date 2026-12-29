@@ -81,9 +81,10 @@ impl PreparedReviews {
 //
 // Differs from the reference: the review always names the competing
 // transaction, and carries its
-// bytes where they have left the wallet ([`has_left`]), those of every
-// unproven ancestor carried with them too. It stays a BEEF of
-// the txid, never none: the storage client drops a review with neither
+// bytes where they have left the wallet ([`has_left`]), asked of every
+// transaction the bundle carries whole: a proof counts where this store
+// checked its root, and its mark in the bundle for nothing. It stays a BEEF
+// of the txid, never none: the storage client drops a review with neither
 // (`client/json_rpc.rs`).
 async fn build_competing_beef(
     storage: &StorageSqlx,

@@ -947,12 +947,12 @@ With `sign_and_process` the template is signed and processed inside the create s
   another change answers `StoreBusy { MovedUnderUs }`.
   `ReviewActionResult.competing_beef` is always there. It carries the
   competitor's bytes with their ancestry where they have left the wallet
-  (`has_left`, asked of the competitor and of every unproven ancestor the
-  bundle carries whole): written as leaving (`post_record.rs`), or a node's
-  word or a checked proof on record (`held_receipts::was_taken`); no status is
-  read for it, and no record is a no. Else it is a BEEF of the txid alone, as
-  it is where the stores lack the competitor or an ancestor. This crate
-  differs from the reference here. The second case also
+  (`has_left`, asked of every transaction the bundle carries whole): written
+  as leaving (`post_record.rs`), or a node's word or a proof whose root this
+  store checked on record (`held_receipts::was_taken`; a proof's mark in the
+  bundle counts for nothing); no status is read for it, and no record is a no.
+  Else it is a BEEF of the txid alone, as it is where the stores lack the
+  competitor or an ancestor. This crate differs from the reference here. The second case also
   differs from `getCompetingBeefForReview` (`createAction.ts:528-539`): with
   options `{}`, `resolveBeefForTransaction` (`getBeefForTransaction.ts:436-476`)
   asks services through `getProvenOrRawTxFromServices` (:465) when storage
