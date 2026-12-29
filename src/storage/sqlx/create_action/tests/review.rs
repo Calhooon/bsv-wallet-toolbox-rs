@@ -18,6 +18,9 @@ struct Fixture {
     raw: Vec<u8>,
 }
 
+/// A stored action that spends a stored coin. The root of the coin's own
+/// proof is recorded as checked, so what the review carries turns on the
+/// action alone.
 async fn fixture() -> Fixture {
     let storage = StorageSqlx::in_memory().await.unwrap();
     let key = PrivateKey::random();
@@ -45,14 +48,16 @@ async fn fixture() -> Fixture {
         .execute(storage.writer())
         .await
         .unwrap();
-    Fixture {
+    let fixture = Fixture {
         wallet: Wallet::new(Some(key), storage, MockWalletServices::new())
             .await
             .unwrap(),
         source,
         competitor,
         raw,
-    }
+    };
+    fixture.checked(&fixture.source).await;
+    fixture
 }
 
 impl Fixture {
@@ -446,6 +451,10 @@ async fn create_review_crosses_the_storage_wire_as_the_review() {
             f.leaving(&f.competitor).await;
         }
         let review = f.refuse().await;
+        let beef = Beef::from_binary(review.competing_beef.as_deref().unwrap()).unwrap();
+        let entry = beef.find_txid(crate::tid(&f.competitor)).unwrap();
+        assert_eq!(entry.raw_tx(), left.then_some(f.raw.as_slice()));
+        assert_eq!(beef.txs().len(), if left { 2 } else { 1 });
         let mut wire = serde_json::to_value(&review).unwrap();
         assert_eq!(wire["txid"], "", "the key library writes no txid as ''");
         wire["competingBeef"] = serde_json::json!(review.competing_beef);
@@ -553,6 +562,7 @@ async fn create_review_carries_the_bytes_of_a_competitor_written_as_leaving() {
         let f = fixture().await;
         f.action("sending").await;
         f.request("unsent", None).await;
+        f.txid_only_beef().await;
         match history {
             None => f.leaving(&f.competitor).await,
             Some(history) => {
@@ -640,6 +650,18 @@ impl Fixture {
         (parent, parent_raw)
     }
 
+    /// The transaction `with_unproven_ancestor`'s bundle carries with a path,
+    /// of which the store holds no row, gets a stored proof whose root is
+    /// recorded as checked. Answers its txid.
+    async fn grandparent_checked(&self) -> String {
+        let raw = seed_raw_tx();
+        let txid = super::test_support::txid_of(&raw);
+        let path = synth_bump(100_005, &txid).to_binary().unwrap();
+        seed_proven_tx(self.wallet.storage(), &txid, &raw, &path).await;
+        self.checked(&txid).await;
+        txid
+    }
+
     /// The wallet's own action of `raw`, kept `nosend`.
     async fn kept(&self, txid: &str, raw: &[u8]) {
         sqlx::query(
@@ -663,13 +685,14 @@ impl Fixture {
     }
 }
 
-/// The question is asked of every transaction the bundle carries whole with
-/// no proof: one the store has no record of having left leaves the txid alone.
+/// The question is asked of every transaction the bundle carries whole: one
+/// the store has no record of having left leaves the txid alone.
 #[tokio::test]
 async fn create_review_carries_no_ancestry_that_has_not_left() {
     // The ancestor is an action of the wallet's own, kept.
     let mut f = fixture().await;
     let (ancestor, raw) = f.with_unproven_ancestor().await;
+    f.grandparent_checked().await;
     f.kept(&ancestor, &raw).await;
     f.txid_only_beef().await;
     f.leaving(&ancestor).await;
@@ -680,12 +703,9 @@ async fn create_review_carries_no_ancestry_that_has_not_left() {
     // The store holds no row of the ancestor: the stored bundle alone has it.
     let mut f = fixture().await;
     let (ancestor, raw) = f.with_unproven_ancestor().await;
+    f.grandparent_checked().await;
     f.txid_only_beef().await;
-    let mut conn = f.wallet.storage().writer().acquire().await.unwrap();
-    record_take_on(&mut conn, &ancestor, "arcade", "seen")
-        .await
-        .unwrap();
-    drop(conn);
+    f.seen(&ancestor).await;
     let beef = f.whole_beef().await;
     let carried = beef.find_txid(crate::tid(&ancestor)).unwrap();
     assert_eq!(carried.raw_tx(), Some(raw.as_slice()));
@@ -716,14 +736,8 @@ async fn create_review_carries_no_ancestor_whose_path_is_the_request_bundles() {
     f.seen(&ancestor).await;
     f.txid_only_beef().await;
 
-    f.seen(&bundled_grandparent()).await;
+    let grandparent = f.grandparent_checked().await;
     let beef = f.whole_beef().await;
-    let carried = beef.find_txid(crate::tid(&bundled_grandparent())).unwrap();
+    let carried = beef.find_txid(crate::tid(&grandparent)).unwrap();
     assert!(carried.raw_tx().is_some());
-}
-
-/// The txid of the transaction `with_unproven_ancestor`'s bundle carries with
-/// a path; the store holds no row of it.
-fn bundled_grandparent() -> String {
-    super::test_support::txid_of(&seed_raw_tx())
 }
