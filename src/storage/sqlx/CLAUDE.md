@@ -43,7 +43,7 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `create_action/review_beef.rs` | Double-spend review BEEF from `proven_txs` and served `proven_tx_reqs` bytes, proofs and ancestry, prepared on a reader before the writer (#389) |
 | `create_action/outputs.rs` | Output preparation, action records, baskets, labels, and tags |
 | `create_action/tracker.rs` | Precheck tracker answers, recording tracker, and cached tracker. A root the tracker does not answer for, the caller's or an assembled one, is a fault through `beef_verification::tracker_fault` (the transport fault as given, else `ServiceError`), a refused one a `ValidationError`; a fault is remembered whole for the step under the lock (#1091). Witnesses `src/wallet/create_header_fault_tests.rs`, `create_action/tests/trust_self_known/races.rs` |
-| `create_action/beef.rs` | Input BEEF assembly, known entries, and ancestry gaps |
+| `create_action/beef.rs` | Input BEEF assembly, known entries, and ancestry gaps. A stored bundle the walk left out because the tracker did not answer for its root (`walk_noting_unread`) is no missing ancestor: where the BEEF is whole with it, the assembly and the coin's gap (`CoinGap`) answer the tracker's fault (`fault_for_unread`), and the pre-check answers it ahead of `UnspendableCoin` (#1091) |
 | `create_action/beef_graph.rs` | Proof linking, graph pruning, and stored BEEF validation/compaction |
 | `create_action/beef_storage.rs` | Stored transaction/proof lookup and raw-transaction parsing |
 | `create_action/beef_walk.rs` | Shared ancestor walk; its asks for the proofs of held ancestors share one second a walk, those an earlier walk did not reach first |

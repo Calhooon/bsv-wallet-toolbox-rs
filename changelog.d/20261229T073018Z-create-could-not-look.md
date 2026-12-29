@@ -9,8 +9,10 @@
   the storage receives `SdkError` or `ServiceError` where it was
   `ValidationError`. Nothing is written and no coin is taken, so a host may make
   the same call again, unchanged, after a wait. A root the headers refuse is
-  still the refusal it was, its text unchanged. This answer is this crate's own:
-  it differs here from the reference (`storage/methods/createAction.ts`).
-  One case is not covered: an unproven coin whose ancestor's bytes and proof are
-  only in its stored bundle is still answered `Unspendable coin` while the
-  header service does not answer.
+  still the refusal it was, its text unchanged. The same holds for a coin whose
+  ancestor's bytes and proof are only in its stored bundle: while the header
+  service does not answer for that root the call answers the fault, where it was
+  `Unspendable coin` (or `Failed ancestor`, or, for a coin the caller names, a
+  refused `inputBEEF`); a coin that lacks an ancestor whatever the headers say
+  is still refused, and one another coin can stand in for is still passed over.
+  This answer is this crate's own: it differs here from the reference.
