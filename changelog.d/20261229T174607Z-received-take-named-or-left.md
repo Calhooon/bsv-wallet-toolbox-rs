@@ -1,0 +1,8 @@
+### Changed, breaking
+
+- A wallet you open with default options no longer changes when the store's payments are counted and spent. `WalletOptions::received_take` is an `Option<ReceivedTake>`, `None` by default.
+  - `None` leaves the store's value as it is, for a second wallet, a one-off command or another process on the same store alike. A store never given a value reads `ReceivedTake::Node`. Before, each wallet built wrote its own value, the default among them: over a store at `CheckedProof` or `NodeCounted` a second one with default options put `Node` in its place, with nothing said, and the next plain `createAction` could spend a received coin that no block holds; a payment held for its proof was counted, and stayed so once the stricter value was named again.
+  - `Some(value)` writes it, as before, for every wallet, monitor and process on the store. A host that names a value writes `Some(...)` around it. A host that relied on the default to take a stricter value back names `Some(ReceivedTake::Node)`.
+  - A call that changes the stored value says so in one `tracing` line at `warn`, marker `received_take_changed`, with `old` and `new`; one that names the value in force says nothing.
+  - `WalletStorageProvider::received_take()` is new: the value in force, for a host to show. `StorageSqlx` reads the store, `WalletStorageManager` its active store, and a remote store answers `Node`, the one value it takes, with nothing sent. A storage of your own that keeps a value overrides it.
+  - A store an earlier beta's default already moved to `Node` reads `Node`: a host that wants a stricter value names it once more.
