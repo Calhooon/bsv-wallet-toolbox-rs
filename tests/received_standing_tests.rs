@@ -22,8 +22,8 @@ use bsv_wallet_toolbox_rs::{
     WalletStorageManager, WalletStorageReader,
 };
 use common::{Payment, World, ORIGIN, RULE, WORTH};
-use roads::{insertion, Did, Road, ROADS};
-use scenes::{over_an_unproven_parent, Word, NODE};
+use roads::{insertion, over_an_unproven_parent, Did, Road, ROADS};
+use scenes::{Word, NODE};
 
 /// Where the payment stands, and how it came to.
 #[derive(Clone, Copy, Debug, PartialEq)]

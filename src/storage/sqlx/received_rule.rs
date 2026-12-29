@@ -10,12 +10,14 @@
 //! payment's word, whether the action names the rule (the label
 //! `underReceivedRule`), and how the payment arrived:
 //!
-//! - below a node's word, and where the payment arrived over a parent with no
-//!   proof (`arrivals.rs`) until its own proof is checked, no action reaches it
+//! - below a node's word no action reaches it
 //!   ([`super::held_receipts::spendable_condition`]);
-//! - otherwise, from a node's word on, an action that names the rule spends it,
-//!   and so does one that names none where the setting is `Node`; at the other
-//!   two settings that one waits for the proof.
+//! - from a node's word on, an action that names the rule spends it, however
+//!   the payment arrived and whatever the setting;
+//! - so does one that names none where the setting is `Node`, unless the
+//!   payment arrived over a parent with no proof, or its arrival is not known
+//!   (`arrivals.rs`): that one, and every one at the other two settings, waits
+//!   for the payment's own proof.
 //!
 //! WHAT IS BUILT ON A PAYMENT THAT IS LOST OR HELD ([`built_on_no_ground`]):
 //! from the moment another's checked proof has beaten the payment, and while
@@ -137,7 +139,7 @@ impl ReceivedRule {
     /// that joins the two: every coin of a `completed` transaction, the
     /// wallet's own change, and the received coins the predicate gives.
     pub(super) fn offered_clause(self) -> String {
-        format!("AND {}", self.offers(&spendable_condition()))
+        format!("AND {}", self.offers(&spendable_condition(self.named)))
     }
 
     /// The condition of [`Self::offered_clause`]; `spendable` says of a
@@ -244,9 +246,9 @@ pub(super) fn spend_columns() -> String {
          {} AS no_ground, \
          (SELECT a.over_unproven FROM action_records a \
           WHERE a.transaction_id = t.transaction_id) AS over_unproven",
-        told(on_a_nodes_word.offers(&spendable_condition())),
-        told(on_a_nodes_word.offers(&spendable_on_a_nodes_word())),
-        told(on_its_proof.offers(&spendable_condition())),
+        told(on_a_nodes_word.offers(&spendable_condition(false))),
+        told(on_a_nodes_word.offers(&spendable_on_a_nodes_word(false))),
+        told(on_its_proof.offers(&spendable_condition(false))),
         told(format!(
             "t.status <> 'completed' AND {} AND {}",
             may_be_lost_or_held(),

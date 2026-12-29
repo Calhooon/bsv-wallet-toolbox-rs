@@ -1,5 +1,5 @@
 //! How a received payment comes to stand where a test needs it: on each word,
-//! over a parent with no proof, beside a rival whose proof beats it. Beside
+//! beside a rival whose proof beats it. Beside
 //! `received_word.rs`, whose [`World`] it extends, and `received_roads.rs`.
 //! Included next to them, as `common`, `roads` and `scenes`.
 
@@ -7,19 +7,13 @@
 
 use std::sync::Arc;
 
-use bsv_rs::primitives::PrivateKey;
-use bsv_rs::script::{LockingScript, ProtocolEra, UnlockingScript};
-use bsv_rs::transaction::{
-    Beef, MerklePath, MockChainTracker, Transaction, TransactionInput, TransactionOutput,
-};
-use bsv_rs::wallet::InternalizeActionArgs;
+use bsv_rs::script::ProtocolEra;
+use bsv_rs::transaction::{Beef, MerklePath, MockChainTracker, Transaction};
 use bsv_wallet_toolbox_rs::monitor::{reprove_anchor, ReproveOutcome};
 use bsv_wallet_toolbox_rs::services::TakenBy;
 use bsv_wallet_toolbox_rs::{MonitorStorage, ProofIngestOutcome, ReceivedTake};
 
-use crate::common::{
-    args, beef_paying_parts, competitor_of, derived_key, p2pkh_bytes, payment, Post, World,
-};
+use crate::common::{competitor_of, Post, World};
 use crate::roads::insertion;
 
 pub const NODE: Post = Post::Takes(TakenBy::Node);
@@ -36,30 +30,6 @@ pub enum Word {
     /// A block held it by a checked proof, and left the chain.
     BlockGone,
     Proof,
-}
-
-/// A payment to `root` whose bundle carries its parent with no proof.
-pub fn over_an_unproven_parent(root: &PrivateKey) -> (InternalizeActionArgs, String) {
-    let anyone = LockingScript::from_hex(&format!("14{}757551", "00".repeat(20))).unwrap();
-    let parent = beef_paying_parts(anyone);
-    let sender = PrivateKey::random().public_key();
-    let key = derived_key(root, &sender, "cHJlZml4", "c3VmZml4");
-    let mut tx = Transaction::new();
-    let mut input = TransactionInput::new(bsv_rs::Txid::from_hex(&parent.txid).unwrap(), 0);
-    input.unlocking_script = Some(UnlockingScript::from_hex("00").unwrap());
-    tx.inputs_mut().push(input);
-    tx.outputs_mut().push(TransactionOutput {
-        satoshis: Some(4_000),
-        locking_script: LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap(),
-        change: false,
-    });
-    let txid = tx.id();
-    let mut beef = Beef::from_binary(&parent.beef).unwrap();
-    beef.merge_raw_tx(tx.to_binary(), None).unwrap();
-    let beef = beef
-        .to_binary_atomic(bsv_rs::Txid::from_hex(&txid).unwrap())
-        .unwrap();
-    (args(beef, payment(&sender, "cHJlZml4", "c3VmZml4")), txid)
 }
 
 /// The block of the proof that beats the payment.

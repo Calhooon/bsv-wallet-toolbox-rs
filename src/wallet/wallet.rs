@@ -73,6 +73,10 @@ mod long_script_spend_tests;
 #[path = "own_word_tests.rs"]
 mod own_word_tests;
 
+#[cfg(all(test, feature = "sqlite"))]
+#[path = "create_header_fault_tests.rs"]
+mod create_header_fault_tests;
+
 #[cfg(all(test, feature = "sqlite", feature = "remote"))]
 #[path = "remote_refusal_tests.rs"]
 mod remote_refusal_tests;
@@ -1440,8 +1444,8 @@ where
     /// be wallet-managed change inside the offer, unspent and this user's;
     /// a received coin meets the rule a picked one does
     /// ([`WalletOptions::received_take`]: at the default a node holds its
-    /// payment; `underReceivedRule` where the host waits for the proof; its
-    /// checked proof where it arrived over a transaction with no proof).
+    /// payment; `underReceivedRule` where the host waits for the proof, or where
+    /// it arrived over a transaction with no proof and that is not checked).
     /// Any other is refused by name, nothing written. Empty: the
     /// offer alone, as before.
     pub async fn create_action_offering(
