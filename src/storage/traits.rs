@@ -395,7 +395,11 @@ pub struct SendWithResult {
 pub struct ReviewActionResult {
     pub txid: String,
     pub status: ReviewActionResultStatus,
+    /// The transactions that spend the same coin, by txid.
     pub competing_txs: Option<Vec<String>>,
+    /// A BEEF of the competing transaction. `createAction`'s review of a coin
+    /// another action of the wallet spends carries its bytes where they have
+    /// left the wallet, and otherwise its txid alone.
     pub competing_beef: Option<Vec<u8>>,
 }
 

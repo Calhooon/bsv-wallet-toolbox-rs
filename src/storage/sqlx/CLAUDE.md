@@ -40,7 +40,7 @@ This module provides a production-ready storage backend for BSV wallet state usi
 | `create_action/signing.rs` | Caller signature commitments and funding permission |
 | `create_action/validation.rs` | Calls the create-action argument validator, `src/wallet/create_args.rs` (#416), which the wallet runs ahead of storage |
 | `create_action/inputs.rs` | Caller input preparation and spent-input writes |
-| `create_action/review_beef.rs` | Double-spend review BEEF from `proven_txs` and served `proven_tx_reqs` bytes, proofs and ancestry, prepared on a reader before the writer (#389) |
+| `create_action/review_beef.rs` | Double-spend review BEEF from `proven_txs` and served `proven_tx_reqs` bytes, proofs and ancestry, prepared on a reader before the writer (#389); of the txid alone where the bytes have not left the wallet (`has_left`) |
 | `create_action/outputs.rs` | Output preparation, action records, baskets, labels, and tags |
 | `create_action/tracker.rs` | Precheck tracker answers, recording tracker, and cached tracker |
 | `create_action/beef.rs` | Input BEEF assembly, known entries, and ancestry gaps |
@@ -945,8 +945,14 @@ With `sign_and_process` the template is signed and processed inside the create s
   no provider or tracker and writes nothing. If the locked check finds a
   different competitor, the action rolls back and repeats the pre-check;
   another change answers `StoreBusy { MovedUnderUs }`.
-  `ReviewActionResult.competing_beef` carries the prepared bytes. Where the
-  stores lack the competitor or an ancestor, the BEEF is txid-only. This
+  `ReviewActionResult.competing_beef` is always there. It carries the
+  competitor's bytes with their ancestry where they have left the wallet
+  (`has_left`, asked of every transaction the bundle carries whole): written
+  as leaving (`post_record.rs`), or a node's word or a proof whose root this
+  store checked on record (`held_receipts::was_taken`; a proof's mark in the
+  bundle counts for nothing); no status is read for it, and no record is a no.
+  Else it is a BEEF of the txid alone, as it is where the stores lack the
+  competitor or an ancestor. This crate differs from the reference here. The second case also
   differs from `getCompetingBeefForReview` (`createAction.ts:528-539`): with
   options `{}`, `resolveBeefForTransaction` (`getBeefForTransaction.ts:436-476`)
   asks services through `getProvenOrRawTxFromServices` (:465) when storage
@@ -955,7 +961,8 @@ With `sign_and_process` the template is signed and processed inside the create s
   reference would have asked services. A stored competitor with a missing
   ancestor agrees: `getValidBeefForKnownTxid` throws INVALID_PARAMETER and the
   reference falls back to txid-only too. The result's own zero txid stays
-  under D14 / ts-stack #1436. Door witnesses: `create_action/tests/review.rs`.
+  under D14 / ts-stack #1436. Door witnesses: `create_action/tests/review.rs`,
+  `tests/kept_payment_review_tests.rs`.
 - Validation (`src/wallet/create_args.rs` since #416, compiled under every feature set; `Wallet::create_action` runs the same function before any storage call, as `Wallet.ts:1154` does, and the door runs it again here; the constants `MAX_SATOSHIS`, `MAX_POSSIBLE_SATOSHIS`, `MIN_DESCRIPTION_LENGTH` and `MAX_DESCRIPTION_LENGTH` live there) in ts-stack@edf6e03 validateCreateActionArgs order (749-808): description, inputs, outputs (each output's tags last), labels, options (knownTxids, noSendChange and its duplicates, sendWith); before #309 it ran labels, outputs, inputs, so a request with several bad arguments now answers the inputs' texts ahead of the outputs' and the labels'. After the options it checks every supplied `inputBEEF`'s envelope (`refuse_invalid_beef_bytes`, `Invalid BEEF at byte {offset}: {kind:?}`, an empty one included) ahead of the duplicate input outpoints; `build_input_beef` has no envelope call of its own since #451, as every door path runs the validator on the same args ahead of it (witnesses `test_create_action_refuses_invalid_user_beef_at_its_version` and `test_create_action_refuses_a_transaction_with_no_input_at_its_offset`, `create_action/tests/beef_options.rs`)
 - The description (#383) uses `validate_description` from `src/wallet/internalize_args.rs`,
   shared with the internalize door: 5 to 2000 untrimmed UTF-8 bytes, as

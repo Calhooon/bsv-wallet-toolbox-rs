@@ -4,6 +4,7 @@ use super::beef_graph::merge_beef_linked;
 use super::beef_storage::parse_input_txids;
 use super::StorageSqlx;
 use crate::error::Result;
+use crate::storage::sqlx::held_receipts::was_taken;
 use crate::storage::sqlx::storage_sqlx::RAW_TX_REQ_STATUSES;
 use crate::storage::sqlx::stored_rows::get;
 use crate::txid_text::BeefText;
@@ -40,7 +41,7 @@ impl PreparedReviews {
             .await?;
             if let Some(txid) = competing {
                 if let Entry::Vacant(entry) = prepared.entry(txid.clone()) {
-                    let beef = build_competing_beef(&mut conn, &txid).await;
+                    let beef = build_competing_beef(storage, &mut conn, &txid).await;
                     entry.insert(beef);
                 }
             }
@@ -77,7 +78,22 @@ impl PreparedReviews {
 // INVALID_PARAMETER, StorageProvider.ts:1239); for an unstored competitor it
 // asks services before that fallback. Create asks no provider, so both
 // answer txid-only here.
-async fn build_competing_beef(conn: &mut SqliteConnection, root: &str) -> Result<Vec<u8>> {
+//
+// Differs from the reference: the review always names the competing
+// transaction, and carries its
+// bytes where they have left the wallet ([`has_left`]), asked of every
+// transaction the bundle carries whole: a proof counts where this store
+// checked its root, and its mark in the bundle for nothing. It stays a BEEF
+// of the txid, never none: the storage client drops a review with neither
+// (`client/json_rpc.rs`).
+async fn build_competing_beef(
+    storage: &StorageSqlx,
+    conn: &mut SqliteConnection,
+    root: &str,
+) -> Result<Vec<u8>> {
+    if !has_left(storage, conn, root).await? {
+        return txid_only(root);
+    }
     let mut beef = Beef::new();
     let mut pending = vec![root.to_owned()];
     let mut visited = HashSet::new();
@@ -109,7 +125,30 @@ async fn build_competing_beef(conn: &mut SqliteConnection, root: &str) -> Result
     if !beef.verify_valid(false).valid {
         return txid_only(root);
     }
+    // An ancestor's bytes may not have left either, and a proof's mark in the
+    // bundle is no word that they have. The root was asked above.
+    let ancestors: Vec<String> = beef
+        .txs()
+        .iter()
+        .filter(|tx| !tx.is_txid_only())
+        .map(|tx| tx.txid().to_string())
+        .filter(|txid| !txid.eq_ignore_ascii_case(root))
+        .collect();
+    for txid in ancestors {
+        if !has_left(storage, conn, &txid).await? {
+            return txid_only(root);
+        }
+    }
     Ok(beef.to_binary()?)
+}
+
+/// Does the store's own record say that the bytes of `txid` have left the
+/// wallet: written as leaving ahead of a post (`post_record.rs`), or a node's
+/// word or a checked proof of it on record (`held_receipts.rs`)? Neither the
+/// action's status nor its request's says so, and no record is a no.
+async fn has_left(storage: &StorageSqlx, conn: &mut SqliteConnection, txid: &str) -> Result<bool> {
+    Ok(storage.post_record_on(conn, txid).await?.written_as_leaving
+        || was_taken(conn, &txid.to_ascii_lowercase()).await?)
 }
 
 fn txid_only(txid: &str) -> Result<Vec<u8>> {
