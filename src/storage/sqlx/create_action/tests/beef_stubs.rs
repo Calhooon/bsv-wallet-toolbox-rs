@@ -135,7 +135,12 @@ async fn l2_23_stored_bumpless_structure_is_checked() {
     let chain = synth_chain(2);
     let mut stub = Beef::new();
     stub.merge_raw_tx(chain[1].0.clone(), None).unwrap();
-    assert!(!validate_stored_beef(&mut stub, &MockChainTracker::new(101), &chain[1].1).await);
+    assert_eq!(
+        validate_stored_beef(&mut stub, &MockChainTracker::new(101), &chain[1].1)
+            .await
+            .ok(),
+        Some(false)
+    );
 }
 
 #[tokio::test]
