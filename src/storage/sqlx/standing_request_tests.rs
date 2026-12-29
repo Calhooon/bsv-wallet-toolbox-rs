@@ -198,7 +198,7 @@ async fn a_request_the_review_works_on_no_more_is_purged_at_its_age() {
         (Over::Ended, false, false, 1),
         (Over::Ended, true, true, 2),
         (Over::Completed, true, false, 1),
-        (Over::Alone, true, false, 1),
+        (Over::Alone, true, true, 2),
     ] {
         let (c, headers) = received().await;
         *headers.0.lock().unwrap() = Says::Carries;

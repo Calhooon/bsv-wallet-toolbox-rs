@@ -5,7 +5,7 @@ use super::super::ended_line::{end_on, Ended, With};
 use super::super::held::HeldWord;
 use super::super::spends::built_on;
 use super::super::word_scope::BesideUnchecked;
-use super::may_be_taken;
+use super::stale_proofs::may_be_taken;
 use super::WriteOne;
 use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
@@ -30,6 +30,18 @@ async fn invalid_word_rows_on(
     let unchecked = BesideUnchecked::Stands;
     super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, unchecked, now).await
 }
+
+/// Both purges' delete of ended requests, by their age. The request of a
+/// payment that still stands is left, however old: one with a row that is
+/// live, neither `failed` nor `completed`, whoever's (the condition
+/// `held_receipts::only_held_receipts` counts live rows by). The proof or the
+/// word that ends the payment later is judged beside it.
+const PURGE_ENDED_REQUESTS: &str = "\
+    DELETE FROM proven_tx_reqs \
+    WHERE status IN ('failed', 'invalid', 'doubleSpend') \
+      AND updated_at < ? \
+      AND NOT EXISTS (SELECT 1 FROM transactions t \
+        WHERE t.txid = proven_tx_reqs.txid AND t.status NOT IN ('failed', 'completed'))";
 
 /// Check 1's candidates: every row a broadcaster may have taken
 /// (`stale_proofs::may_be_taken`) of a txid whose request reads `invalid`
@@ -359,18 +371,12 @@ impl StorageSqlx {
             }
         }
 
-        // 2. Delete proven_tx_reqs for old failed transactions
+        // 2. Delete old ended proven_tx_reqs, but of what stands
         if params.purge_failed {
-            let result = sqlx::query(
-                r#"
-                DELETE FROM proven_tx_reqs
-                WHERE status IN ('failed', 'invalid', 'doubleSpend')
-                  AND updated_at < ?
-                "#,
-            )
-            .bind(cutoff)
-            .write_on(&store)
-            .await?;
+            let result = sqlx::query(PURGE_ENDED_REQUESTS)
+                .bind(cutoff)
+                .write_on(&store)
+                .await?;
             let rows = counted(result.rows_affected());
             if rows > 0 {
                 log.push_str(&format!("Deleted {} failed proven_tx_reqs.\n", rows));
@@ -620,17 +626,11 @@ impl StorageSqlx {
         let cutoff = super::before(now, chrono::Duration::days(i64::from(params.max_age_days)));
 
         if params.purge_failed {
-            // Delete old failed/invalid proven_tx_reqs
-            let result = sqlx::query(
-                r#"
-                DELETE FROM proven_tx_reqs
-                WHERE status IN ('failed', 'invalid', 'doubleSpend')
-                  AND updated_at < ?
-                "#,
-            )
-            .bind(cutoff)
-            .write_on(self)
-            .await?;
+            // Delete old failed/invalid proven_tx_reqs, but of what stands
+            let result = sqlx::query(PURGE_ENDED_REQUESTS)
+                .bind(cutoff)
+                .write_on(self)
+                .await?;
 
             let deleted = counted(result.rows_affected());
             count = count.saturating_add(deleted);
@@ -783,11 +783,7 @@ mod tests {
     /// The failed proven_tx_reqs DELETE targets the correct statuses.
     #[test]
     fn test_monitor_purge_failed_delete_targets_correct_statuses() {
-        let sql = r#"
-                DELETE FROM proven_tx_reqs
-                WHERE status IN ('failed', 'invalid', 'doubleSpend')
-                  AND updated_at < ?
-                "#;
+        let sql = super::PURGE_ENDED_REQUESTS;
         assert!(sql.contains("DELETE FROM proven_tx_reqs"));
         assert!(sql.contains("'failed'"));
         assert!(sql.contains("'invalid'"));
