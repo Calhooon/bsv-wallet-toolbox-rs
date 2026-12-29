@@ -83,25 +83,38 @@ impl WhatsOnChainConfig {
 /// The word a refused broadcast's body gives for a transaction the node
 /// already holds: `already-in-mempool` for "already in the mempool" (the
 /// reference's `postRawTxSuccessAlreadyInMempool` body), `already-known`
-/// for "already in block chain". `None` for every other body, the node's
+/// for "already in block chain", and beside it what the node says of the
+/// transaction as a typed word. `None` for every other body, the node's
 /// `txn-already-known` reject reason included, and for a longer text that
 /// only contains the node's ([`node_word::takes`]).
-fn already_known_word(body: &str) -> Option<&'static str> {
+fn already_known_word(body: &str) -> Option<(&'static str, StatusWord)> {
     let text = refused_text(body);
     if !node_word::takes(text.strip_prefix(NODE_ANSWERED).unwrap_or(&text)) {
         return None;
     }
     ALREADY_KNOWN_BODIES
         .iter()
-        .find(|(text, _)| body.contains(text))
-        .map(|(_, word)| *word)
+        .find(|(text, ..)| body.contains(text))
+        .map(|(_, word, held)| (*word, held.clone()))
 }
 
-/// The texts of [`already_known_word`], each with the word it gives.
-const ALREADY_KNOWN_BODIES: [(&str, &str); 3] = [
-    ("already-in-mempool", "already-in-mempool"),
-    ("already in the mempool", "already-in-mempool"),
-    ("already in block chain", "already-known"),
+/// The texts of [`already_known_word`], each with the words it gives.
+const ALREADY_KNOWN_BODIES: [(&str, &str, StatusWord); 3] = [
+    (
+        "already-in-mempool",
+        "already-in-mempool",
+        StatusWord::ExplorerHasIt,
+    ),
+    (
+        "already in the mempool",
+        "already-in-mempool",
+        StatusWord::ExplorerHasIt,
+    ),
+    (
+        "already in block chain",
+        "already-known",
+        StatusWord::ExplorerMined,
+    ),
 ];
 
 /// What `WhatsOnChain` writes ahead of the word its node answered: the node
@@ -560,16 +573,11 @@ impl WhatsOnChain {
                         },
                         posted(None),
                     ));
-                } else if let Some(known) = already_known_word(&body) {
+                } else if let Some((known, held)) = already_known_word(&body) {
                     // The node already holds the transaction (in its
                     // mempool, known to it, or in a block): its own answer
                     // that it has it, a take. Read after the conflict and
                     // missing-inputs words, which stay what they are.
-                    let held = if word.contains("already in block chain") {
-                        StatusWord::ExplorerMined
-                    } else {
-                        StatusWord::ExplorerHasIt
-                    };
                     return Ok((
                         PostTxResultForTxid {
                             txid: txid.clone(),
