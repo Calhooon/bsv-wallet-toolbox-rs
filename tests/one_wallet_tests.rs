@@ -311,6 +311,7 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.update_transaction_status_after_broadcast(txid, outcome),
         s.update_transaction_status_after_post(txid, outcome, word, None),
         s.set_received_take(bsv_wallet_toolbox_rs::ReceivedTake::CheckedProof),
+        s.received_take(),
         s.host_post(&internalize.tx, txids),
         s.report_host_post(txids, &[], word),
         WalletStorageWriter::review_status(s, auth, Utc::now()),

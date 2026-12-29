@@ -2287,6 +2287,12 @@ impl WalletStorageProvider for WalletStorageManager {
         Ok(())
     }
 
+    /// The active store's: the one that takes the next payment.
+    async fn received_take(&self) -> Result<crate::storage::ReceivedTake> {
+        self.run_as_reader(|active| async move { active.received_take().await })
+            .await
+    }
+
     async fn report_host_post(
         &self,
         named: &[String],

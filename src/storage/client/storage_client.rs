@@ -1274,6 +1274,11 @@ impl<W: WalletInterface + Clone + 'static> WalletStorageProvider for StorageClie
         }
     }
 
+    /// The default, the one value a remote store takes; nothing is sent.
+    async fn received_take(&self) -> Result<crate::storage::ReceivedTake> {
+        Ok(crate::storage::ReceivedTake::Node)
+    }
+
     /// Refused, and nothing is sent: the storage wire has no method for it.
     async fn host_post(
         &self,
