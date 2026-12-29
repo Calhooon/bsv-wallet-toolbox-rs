@@ -81,7 +81,8 @@ pub(crate) struct Settled {
 /// Ends `roots` and what is built on them, on the caller's write. `line` holds
 /// them (`spends::built_on`), and says afterwards that they have ended.
 ///
-/// Of a root: its row `failed`, the record that it ended and the mark of each
+/// Of a root: its row `failed`, its request stamped where that reads ended
+/// already, the record that it ended and the mark of each
 /// coin it holds that a proof shows lost. Of each one ended
 /// with it: also its free outputs closed and its request `invalid`, one that
 /// reads `doubleSpend` or `completed` as it is. One that had ended before is
@@ -168,14 +169,16 @@ pub(crate) async fn end_rows_on(
     if all.is_empty() {
         return Ok(ended);
     }
-    sqlx::query(
+    let turned: Vec<Option<String>> = sqlx::query_scalar(
         "UPDATE transactions SET status = 'failed', updated_at = ? \
-         WHERE transaction_id IN (SELECT value FROM json_each(?)) AND status <> 'failed'",
+         WHERE transaction_id IN (SELECT value FROM json_each(?)) AND status <> 'failed' \
+         RETURNING txid",
     )
     .bind(now)
     .bind(serde_json::to_string(&all)?)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
+    stamp_ended_requests_on(conn, &turned, now).await?;
     ended.dead = all.iter().chain(&before).copied().collect();
     let shown = double_spends_of(conn, &before).await?;
     before.retain(|id| !shown.contains(id));
@@ -199,6 +202,34 @@ pub(crate) async fn end_rows_on(
     ended.with_it = named(&ending);
     ended.before = named(&before);
     Ok(ended)
+}
+
+/// The request of each of `turned`, the txids of the rows this write turned
+/// `failed`, that reads ended already is stamped `now`, once no row of its txid
+/// is live: the purge counts its age from the end of the payment
+/// (`maintenance::PURGE_ENDED_REQUESTS`). One that reads another word is
+/// stamped by the write that ends it.
+async fn stamp_ended_requests_on(
+    conn: &mut SqliteConnection,
+    turned: &[Option<String>],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let txids: Vec<&String> = turned.iter().flatten().collect();
+    if txids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE proven_tx_reqs SET updated_at = ? \
+         WHERE txid IN (SELECT value FROM json_each(?)) \
+           AND status IN ('failed', 'invalid', 'doubleSpend') \
+           AND NOT EXISTS (SELECT 1 FROM transactions t \
+             WHERE t.txid = proven_tx_reqs.txid AND t.status NOT IN ('failed', 'completed'))",
+    )
+    .bind(now)
+    .bind(serde_json::to_string(&txids)?)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// The free outputs of `ids` closed and their requests ended, one while no row

@@ -35,6 +35,7 @@ where
     storage: Arc<S>,
     #[allow(dead_code)]
     services: Arc<V>,
+    recheck: bool,
 }
 
 impl<S, V> UnfailTask<S, V>
@@ -44,7 +45,21 @@ where
 {
     /// Create a new UnfailTask.
     pub fn new(storage: Arc<S>, services: Arc<V>) -> Self {
-        Self { storage, services }
+        Self {
+            storage,
+            services,
+            recheck: true,
+        }
+    }
+
+    /// The task without phase 3, the re-check of locked inputs: every other
+    /// part of the pass runs unchanged, and an input a failed transaction
+    /// holds stays as it is. A remote store refuses it
+    /// (`MonitorStorage::un_fail_without_recheck`): each run then answers
+    /// that error and does nothing.
+    pub fn without_recheck(mut self) -> Self {
+        self.recheck = false;
+        self
     }
 }
 
@@ -67,7 +82,12 @@ where
 
         // Delegate to MonitorStorage which handles the full unfail logic:
         // querying unfail reqs, checking merkle paths, updating statuses.
-        match self.storage.un_fail().await {
+        let ran = if self.recheck {
+            self.storage.un_fail().await
+        } else {
+            self.storage.un_fail_without_recheck().await
+        };
+        match ran {
             Ok(()) => {
                 tracing::debug!("Unfail check completed");
             }

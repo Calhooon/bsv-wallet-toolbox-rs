@@ -284,6 +284,12 @@ impl MonitorStorage for Forwarding {
     async fn review_status(&self) -> Result<ReviewStatusResult> {
         MonitorStorage::review_status(&self.inner).await
     }
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        self.inner.review_status_without_give_back().await
+    }
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        self.inner.un_fail_without_recheck().await
+    }
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {
         MonitorStorage::purge_data(&self.inner, params).await
     }
