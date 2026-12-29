@@ -102,8 +102,9 @@ pub enum ReceivedWait {
     /// over; an action that names the coin may spend it
     /// ([`ReceivedStanding::pick_waits`]).
     NotCounted,
-    /// It arrived over a transaction with no proof: it waits for its own
-    /// checked proof, whatever the setting and the label.
+    /// It arrived over a transaction with no proof: for an action that names
+    /// no rule it waits for its own checked proof, whatever the setting. One
+    /// that names the rule spends it once a node holds it.
     OverUnproven,
     /// The store cannot tell how it arrived, and it waits the same way.
     ArrivalNotKnown,

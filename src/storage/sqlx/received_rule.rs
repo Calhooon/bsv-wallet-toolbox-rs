@@ -228,13 +228,15 @@ fn may_be_lost_or_held() -> String {
 
 /// The columns by which [`spends_of`] says who may spend the coin of the
 /// received payment `t`: [`ReceivedRule::offers`] itself, for an action that
-/// spends on a node's word and for one that waits for the proof, the first
-/// asked again as it would answer were a node's word on record.
+/// names no rule and for one that names it where each spends on a node's word,
+/// asked again as it would answer were a node's word on record, and for one
+/// that waits for the proof.
 pub(super) fn spend_columns() -> String {
-    let on_a_nodes_word = ReceivedRule {
-        named: true,
+    let on_a_nodes_word = |named| ReceivedRule {
+        named,
         ..ReceivedRule::default()
     };
+    let (plain, named) = (on_a_nodes_word(false), on_a_nodes_word(true));
     let on_its_proof = ReceivedRule {
         least: ReceivedTake::NodeCounted,
         ..ReceivedRule::default()
@@ -242,12 +244,15 @@ pub(super) fn spend_columns() -> String {
     // A condition that tells nothing (NULL) is a no, as in a WHERE.
     let told = |condition: String| format!("CASE WHEN {condition} THEN 1 ELSE 0 END");
     format!(
-        "{} AS offered, {} AS offered_were_it_held, {} AS offered_on_its_proof, \
-         {} AS no_ground, \
+        "{} AS plain_offered, {} AS plain_were_it_held, \
+         {} AS named_offered, {} AS named_were_it_held, \
+         {} AS offered_on_its_proof, {} AS no_ground, \
          (SELECT a.over_unproven FROM action_records a \
           WHERE a.transaction_id = t.transaction_id) AS over_unproven",
-        told(on_a_nodes_word.offers(&spendable_condition(false))),
-        told(on_a_nodes_word.offers(&spendable_on_a_nodes_word(false))),
+        told(plain.offers(&spendable_condition(false))),
+        told(plain.offers(&spendable_on_a_nodes_word(false))),
+        told(named.offers(&spendable_condition(true))),
+        told(named.offers(&spendable_on_a_nodes_word(true))),
         told(on_its_proof.offers(&spendable_condition(false))),
         told(format!(
             "t.status <> 'completed' AND {} AND {}",
@@ -266,37 +271,34 @@ pub(super) fn spends_of(
     word: ReceivedWord,
 ) -> Result<(ReceivedSpend, ReceivedSpend)> {
     let ended = get::<&str>(row, "status")? == "failed";
+    let beaten: bool = get(row, "beaten")?;
     let no_ground: bool = get(row, "no_ground")?;
     let over_unproven: Option<bool> = get(row, "over_unproven")?;
     let reached = !ended && !no_ground;
-    let were_it_held = reached && get(row, "offered_were_it_held")?;
-    // Why no action is given the coin, the label or not.
-    let of_the_payment = if reached && get(row, "offered")? {
-        None
-    } else if ended {
-        Some(ReceivedWait::Ended)
-    } else if get(row, "beaten")? {
-        Some(ReceivedWait::Beaten)
-    } else if no_ground {
-        Some(ReceivedWait::BuiltOnLost)
-    } else if were_it_held {
-        Some(ReceivedWait::NoNode)
-    } else if over_unproven.is_some() {
-        Some(ReceivedWait::OverUnproven)
-    } else {
-        Some(ReceivedWait::ArrivalNotKnown)
-    };
     let on_its_proof: bool = get(row, "offered_on_its_proof")?;
-    let spend = |named| {
+    let spend = |named, offered: bool, were_it_held: bool| {
         let rule = ReceivedRule {
             least,
             named,
             any_lost_or_held: no_ground,
         };
         let on_a_nodes_word = rule.spends_on_a_nodes_word();
-        let waits = of_the_payment
-            .or_else(|| (!on_a_nodes_word && !on_its_proof).then_some(ReceivedWait::Setting));
-        let from = if on_a_nodes_word && were_it_held {
+        let waits = if ended {
+            Some(ReceivedWait::Ended)
+        } else if reached && offered {
+            (!on_a_nodes_word && !on_its_proof).then_some(ReceivedWait::Setting)
+        } else if beaten {
+            Some(ReceivedWait::Beaten)
+        } else if no_ground {
+            Some(ReceivedWait::BuiltOnLost)
+        } else if were_it_held {
+            Some(ReceivedWait::NoNode)
+        } else if over_unproven.is_some() {
+            Some(ReceivedWait::OverUnproven)
+        } else {
+            Some(ReceivedWait::ArrivalNotKnown)
+        };
+        let from = if on_a_nodes_word && reached && were_it_held {
             ReceivedWord::Node
         } else {
             ReceivedWord::CheckedProof
@@ -312,5 +314,16 @@ pub(super) fn spends_of(
             waits,
         }
     };
-    Ok((spend(false), spend(true)))
+    Ok((
+        spend(
+            false,
+            get(row, "plain_offered")?,
+            get(row, "plain_were_it_held")?,
+        ),
+        spend(
+            true,
+            get(row, "named_offered")?,
+            get(row, "named_were_it_held")?,
+        ),
+    ))
 }

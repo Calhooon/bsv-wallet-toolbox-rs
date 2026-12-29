@@ -36,6 +36,8 @@ enum Scene {
     OverUnprovenHeld,
     /// Over proven parents, with no record of it.
     ArrivalNotKnown,
+    /// The same, the record there and saying nothing.
+    ArrivalNotSaid,
     /// Another transaction's checked proof has beaten it.
     Beaten,
     /// Its proof, checked by nobody, taken away, and no node's word.
@@ -46,7 +48,7 @@ enum Scene {
     MinedUnchecked,
 }
 
-const SCENES: [Scene; 12] = [
+const SCENES: [Scene; 13] = [
     Scene::Proven(Word::Nobody),
     Scene::Proven(Word::Broadcaster),
     Scene::Proven(Word::Node),
@@ -55,6 +57,7 @@ const SCENES: [Scene; 12] = [
     Scene::OverUnproven,
     Scene::OverUnprovenHeld,
     Scene::ArrivalNotKnown,
+    Scene::ArrivalNotSaid,
     Scene::Beaten,
     Scene::HeldAgain,
     Scene::OnAHeldOne,
@@ -78,9 +81,14 @@ impl Scene {
                 }
                 w
             }
-            Self::ArrivalNotKnown => {
+            Self::ArrivalNotKnown | Self::ArrivalNotSaid => {
                 let w = World::standing_on(least, Word::Node, kept).await;
-                w.run("DELETE FROM action_records").await;
+                w.run(if self == Self::ArrivalNotKnown {
+                    "DELETE FROM action_records"
+                } else {
+                    "UPDATE action_records SET over_unproven = NULL"
+                })
+                .await;
                 w
             }
             Self::Beaten => {
@@ -135,13 +143,16 @@ impl Scene {
         }
     }
 
-    /// Why no action is given the coin, whatever the setting and the label.
-    fn waits(self) -> Option<ReceivedWait> {
+    /// Why an action that names the rule, or none, is not given the coin,
+    /// whatever the setting.
+    fn waits(self, named: bool) -> Option<ReceivedWait> {
         match self {
+            Self::OverUnprovenHeld if named => Some(ReceivedWait::NoNode),
+            Self::OverUnproven | Self::ArrivalNotKnown | Self::ArrivalNotSaid if named => None,
             Self::Proven(word) if word < Word::Node => Some(ReceivedWait::NoNode),
             Self::Proven(_) | Self::MinedUnchecked => None,
             Self::OverUnproven | Self::OverUnprovenHeld => Some(ReceivedWait::OverUnproven),
-            Self::ArrivalNotKnown => Some(ReceivedWait::ArrivalNotKnown),
+            Self::ArrivalNotKnown | Self::ArrivalNotSaid => Some(ReceivedWait::ArrivalNotKnown),
             Self::Beaten => Some(ReceivedWait::Beaten),
             Self::HeldAgain => Some(ReceivedWait::NoNode),
             Self::OnAHeldOne => Some(ReceivedWait::BuiltOnLost),
@@ -153,11 +164,20 @@ impl Scene {
     }
 
     /// The least word an action spends the coin from.
-    fn from(self, by_a_nodes_word: bool) -> ReceivedWord {
+    fn from(self, by_a_nodes_word: bool, named: bool) -> ReceivedWord {
         match self {
             // Any coin, on the word it stands on: none was heard.
             Self::MinedUnchecked => ReceivedWord::NoBroadcaster,
             Self::Proven(_) | Self::HeldAgain if by_a_nodes_word => ReceivedWord::Node,
+            // However it arrived, for an action that names the rule alone.
+            Self::OverUnproven
+            | Self::OverUnprovenHeld
+            | Self::ArrivalNotKnown
+            | Self::ArrivalNotSaid
+                if named =>
+            {
+                ReceivedWord::Node
+            }
             _ => ReceivedWord::CheckedProof,
         }
     }
@@ -179,7 +199,7 @@ fn refusal(why: ReceivedWait) -> Did {
     }
 }
 
-/// Every cell of `least`: 12 scenes by 5 roads by the label or none.
+/// Every cell of `least`: 13 scenes by 5 roads by the label or none.
 async fn the_read_beside_the_doors(least: ReceivedTake) {
     let mut differ = Vec::new();
     let mut cells = 0;
@@ -219,7 +239,7 @@ async fn the_read_beside_the_doors(least: ReceivedTake) {
 
                 // Beside the doors: the reason and the word, by the scene.
                 let by_a_nodes_word = named || least == ReceivedTake::Node;
-                let mut why = scene.waits();
+                let mut why = scene.waits(named);
                 if why.is_none() && !scene.is_mined() {
                     if !by_a_nodes_word {
                         why = Some(ReceivedWait::Setting);
@@ -227,7 +247,7 @@ async fn the_read_beside_the_doors(least: ReceivedTake) {
                         why = Some(ReceivedWait::NotCounted);
                     }
                 }
-                let from = scene.from(by_a_nodes_word);
+                let from = scene.from(by_a_nodes_word, named);
                 let by_the_word = standing.word >= spend.from;
                 println!(
                     "CELL {name}: the read {says:?} from {:?}, the door {did:?}",
@@ -247,7 +267,7 @@ async fn the_read_beside_the_doors(least: ReceivedTake) {
         }
     }
     println!("CELLS {least:?}: {cells} compared, {} differ", differ.len());
-    assert_eq!(cells, 120);
+    assert_eq!(cells, 130);
     assert!(differ.is_empty(), "{differ:#?}");
 }
 
