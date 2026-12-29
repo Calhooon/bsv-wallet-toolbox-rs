@@ -126,10 +126,9 @@ impl<'a> Cursor<'a> {
 
 /// The reference's outpoint check (:2786-2789): `^[^\s.:]+[.:]\d+$`, 128 at most.
 fn is_outpoint(s: &str) -> bool {
-    let Some(at) = s.rfind(['.', ':']) else {
+    let Some((txid, index)) = s.rsplit_once(['.', ':']) else {
         return false;
     };
-    let (txid, index) = (&s[..at], &s[at + 1..]);
     s.chars().count() <= 128
         && !txid.is_empty()
         && !txid.contains(|c: char| c.is_whitespace() || c == '.' || c == ':')
@@ -607,7 +606,12 @@ pub(crate) fn encode_key_file(
         default_profile_id: default_id.map(|id| b64().encode(id)),
         profiles: profiles.into_iter().map(Entry::to_record).collect(),
     };
-    let mut out = Zeroizing::new(Vec::with_capacity(1024 + 8192 * file.profiles.len()));
+    let room = file
+        .profiles
+        .len()
+        .saturating_mul(8192)
+        .saturating_add(1024);
+    let mut out = Zeroizing::new(Vec::with_capacity(room));
     serde_json::to_writer_pretty(&mut *out, &file)?;
     Ok(out)
 }

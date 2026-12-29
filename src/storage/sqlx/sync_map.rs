@@ -73,7 +73,11 @@ pub(super) fn stored_after(
             let entity = StoredEntity {
                 entity_name: name.to_string(),
                 id_map: maps.remove(name).unwrap_or_default(),
-                count: if done { 0 } else { before + rows as u64 },
+                count: if done {
+                    0
+                } else {
+                    before.saturating_add(rows as u64)
+                },
             };
             (name.to_string(), entity)
         })

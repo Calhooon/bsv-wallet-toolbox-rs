@@ -1,8 +1,8 @@
 use super::beef_storage::parse_input_txids;
 use crate::error::Result;
+use crate::storage::sqlx::stored_rows::get;
 use bsv_rs::transaction::{Beef, ChainTracker, MerklePath, Txid};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
-use sqlx::Row;
 use std::collections::HashSet;
 
 /// Validate a stored BEEF's merkle proofs against ChainTracker.
@@ -348,8 +348,8 @@ pub(in crate::storage::sqlx) async fn compact_stored_beef(
         let rows = query.fetch_all(&mut *conn).await?;
 
         for row in &rows {
-            let txid: String = row.get("txid");
-            let merkle_path_bytes: Vec<u8> = row.get("merkle_path");
+            let txid: String = get(row, "txid")?;
+            let merkle_path_bytes: Vec<u8> = get(row, "merkle_path")?;
 
             if let Ok(merkle_path) = MerklePath::from_binary(&merkle_path_bytes) {
                 // P0-1: a stored proof that was never checked is checked

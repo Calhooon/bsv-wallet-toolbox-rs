@@ -531,7 +531,7 @@ impl<W: WalletInterface + Clone + 'static> StorageClient<W> {
             .to_peer(
                 &payload,
                 server_key_hex.as_deref(),
-                Some(self.timeout.as_millis() as u64),
+                Some(u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX)),
             )
             .await;
 

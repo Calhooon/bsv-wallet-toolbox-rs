@@ -46,6 +46,7 @@
 //! completes on its own checked proof, as any `failed` row does
 //! (`proof_completion`).
 
+use super::amounts::IS_INDEX;
 use sqlx::SqliteConnection;
 
 use crate::Result;
@@ -65,11 +66,11 @@ pub(crate) async fn word_outpoints_on(
     if !outpoints.is_empty() {
         return Ok(outpoints);
     }
-    let spent: Vec<(String, i64)> = sqlx::query_as(
+    let spent: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT lower(o.txid), o.vout FROM outputs o \
          JOIN transactions t ON t.transaction_id = o.spent_by \
-         WHERE t.txid = ? AND o.txid IS NOT NULL",
-    )
+         WHERE t.txid = ? AND o.txid IS NOT NULL AND {IS_INDEX}",
+    )))
     .bind(txid)
     .fetch_all(&mut *conn)
     .await?;
@@ -261,8 +262,9 @@ pub(crate) async fn rows_a_word_ends_on(
                 .filter(|found| {
                     *found == WordEvidence::Checked || unchecked == BesideUnchecked::Ends
                 });
+            let at = evidence.len();
             evidence.push((txid.clone(), read, Vec::new()));
-            evidence.len() - 1
+            at
         };
         if evidence[at].1.is_some() {
             ended.push(*transaction_id);
