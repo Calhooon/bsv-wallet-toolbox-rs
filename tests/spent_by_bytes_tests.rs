@@ -142,8 +142,8 @@ async fn a_parent_shown_mined_keeps_its_request_when_the_chain_is_retired() {
 /// answer to its own post.
 #[tokio::test]
 async fn a_child_come_back_beside_a_sibling_is_withheld_with_its_parent() {
-    let (store, w, _) = funded(2).await;
-    takes_received_coins_as_any(&store).await;
+    let (store, w, funds) = funded(2).await;
+    each_mined(&store, &funds).await;
     let p = pay(&w, 1100).await;
     seen(&store, &p).await;
     let c = pay(&w, 5000).await;

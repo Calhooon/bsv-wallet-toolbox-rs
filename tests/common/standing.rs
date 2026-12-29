@@ -13,7 +13,7 @@ use bsv_rs::wallet::*;
 use bsv_wallet_toolbox_rs::services::mock::{MockResponse, MockWalletServices};
 use bsv_wallet_toolbox_rs::storage::{RequestSyncChunkArgs, SyncOffset};
 use bsv_wallet_toolbox_rs::{
-    MonitorStorage, ProofIngestOutcome, ReceivedTake, StorageSqlx, Wallet, WalletStorageProvider,
+    MonitorStorage, ProofIngestOutcome, StorageSqlx, Wallet, WalletStorageProvider,
     WalletStorageSync, WalletStorageWriter,
 };
 
@@ -58,15 +58,6 @@ pub async fn open(root: &PrivateKey, key: &str) -> (StorageSqlx, W) {
         .await
         .unwrap();
     (store, w)
-}
-
-/// The host counts a payment on a node's word and spends it on its proof, so
-/// an action under the label takes received coins as any other: the first of
-/// two equal coins, and one more for its change where the action is covered.
-/// At the default they are taken last, and none for change.
-pub async fn takes_received_coins_as_any(store: &StorageSqlx) {
-    let least = ReceivedTake::NodeCounted;
-    store.set_received_take(least).await.unwrap();
 }
 
 /// One received coin of 9500 satoshis.
@@ -154,9 +145,15 @@ pub async fn seen(store: &StorageSqlx, txid: &str) {
 
 /// A proof this store checks.
 pub async fn mined(store: &StorageSqlx, txid: &str) {
-    let path = path_of(txid);
+    mined_at(store, txid, HEIGHT).await;
+}
+
+/// The same in the block at `height`: one block has one root, so coins that
+/// one bundle carries are each proven in a block of their own.
+pub async fn mined_at(store: &StorageSqlx, txid: &str, height: u32) {
+    let path = path_at(txid, height);
     let stored = store
-        .ingest_merkle_proof(txid, &path, HEIGHT, &"cc".repeat(32), None)
+        .ingest_merkle_proof(txid, &path, height, &"cc".repeat(32), None)
         .await
         .unwrap();
     assert!(
@@ -165,9 +162,20 @@ pub async fn mined(store: &StorageSqlx, txid: &str) {
     );
 }
 
+/// The wallet's `coins`, each mined in a block of its own.
+pub async fn each_mined(store: &StorageSqlx, coins: &[String]) {
+    for (height, coin) in (HEIGHT + 1..).zip(coins) {
+        mined_at(store, coin, height).await;
+    }
+}
+
 pub fn path_of(txid: &str) -> Vec<u8> {
+    path_at(txid, HEIGHT)
+}
+
+fn path_at(txid: &str, height: u32) -> Vec<u8> {
     let txid = bsv_rs::Txid::from_hex(txid).unwrap();
-    MerklePath::from_coinbase_txid(txid, HEIGHT)
+    MerklePath::from_coinbase_txid(txid, height)
         .to_binary()
         .unwrap()
 }
