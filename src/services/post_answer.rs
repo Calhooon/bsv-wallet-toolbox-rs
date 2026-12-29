@@ -335,7 +335,7 @@ impl PostAnswers {
 
     /// The answer about `txid`, where the provider gives one.
     pub fn of(&self, txid: &str) -> Option<&TxAnswer> {
-        self.txs.iter().find(|t| t.txid == txid)
+        self.txs.iter().find(|t| t.txid.eq_ignore_ascii_case(txid))
     }
 
     /// Nothing of `txids` left.
@@ -444,7 +444,11 @@ impl Tally {
     /// broadcaster said that it could not read the request at all, so this
     /// try left nothing with it.
     pub(crate) fn hear(&mut self, txid: &str, posted: Posted, unread: bool) {
-        let Some(tx) = self.txs.iter_mut().find(|t| t.txid == txid) else {
+        let Some(tx) = self
+            .txs
+            .iter_mut()
+            .find(|t| t.txid.eq_ignore_ascii_case(txid))
+        else {
             self.txs.push(TxAnswer {
                 txid: txid.to_string(),
                 answer: posted.answer,
@@ -452,12 +456,12 @@ impl Tally {
                 heard: None,
             });
             if unread {
-                self.unread.insert(txid.to_string());
+                self.unread.insert(txid.to_ascii_lowercase());
             }
             return;
         };
         use PostAnswer::{Has, NeverLeft, NotKnown, Refused, Took};
-        let was_unread = self.unread.contains(txid);
+        let was_unread = self.unread.contains(&txid.to_ascii_lowercase());
         let answer = match (tx.answer, posted.answer) {
             (_, Took) => Took,
             (_, Has) | (Has | Took, _) => Has,
@@ -468,7 +472,7 @@ impl Tally {
         };
         // Only bytes the broadcaster could not read keep a try "unread".
         if !(unread || posted.answer == NeverLeft) {
-            self.unread.remove(txid);
+            self.unread.remove(&txid.to_ascii_lowercase());
         }
         tx.answer = answer;
         if let Some(mut said) = posted.said {
@@ -486,7 +490,8 @@ impl Tally {
     pub(crate) fn finish<'a>(self, about: impl IntoIterator<Item = &'a String>) -> PostAnswers {
         let mut txs = self.txs;
         for txid in about {
-            if !txs.iter().any(|t| t.txid == *txid) {
+            // A caller may name in capitals what a try carried.
+            if !txs.iter().any(|t| t.txid.eq_ignore_ascii_case(txid)) {
                 txs.push(TxAnswer {
                     txid: txid.clone(),
                     answer: PostAnswer::NeverLeft,

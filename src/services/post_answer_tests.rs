@@ -840,6 +840,40 @@ async fn the_services_answer_by_the_id_keeps_what_each_source_said() {
     assert_eq!(asked.answer_by_id("WoC", &txid), ByIdAnswer::CannotSay);
 }
 
+/// A transaction named in capitals was sent as any other: its answer never
+/// reads that it did not leave, at any provider, on any road.
+#[tokio::test]
+async fn a_txid_named_in_capitals_is_not_read_as_left_out() {
+    let (beef, txid, _) = one();
+    let b = bundle();
+    for name in BROADCASTERS {
+        let mut server = crate::services::mock_server().await;
+        let _posted = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_status(503)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        for (beef, txids) in [
+            (&beef, vec![txid.to_ascii_uppercase()]),
+            (
+                &b.beef,
+                vec![b.a.to_ascii_uppercase(), b.t.to_ascii_uppercase()],
+            ),
+        ] {
+            let post = provider(name, &server.url());
+            let result = post.post_beef(beef, &txids).await.unwrap();
+            for txid in &txids {
+                let answer = result.answer_to(txid);
+                assert_eq!(answer, PostAnswer::NotKnown, "{name}");
+                let txs = result.answers.txs.iter();
+                let of_it = txs.filter(|t| t.txid.eq_ignore_ascii_case(txid));
+                assert_eq!(of_it.count(), 1, "{name}: one answer a transaction");
+            }
+        }
+    }
+}
+
 /// A provider whose call is an error, whatever it was asked.
 struct Failing;
 

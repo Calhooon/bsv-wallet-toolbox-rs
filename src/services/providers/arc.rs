@@ -986,7 +986,10 @@ impl Arc {
                             .iter()
                             .filter(|btx| !btx.is_txid_only())
                             .map(|btx| btx.txid().to_string())
-                            .filter(|txid| unproven.contains(txid) || txids.contains(txid))
+                            .filter(|txid| {
+                                unproven.contains(txid)
+                                    || txids.iter().any(|t| t.eq_ignore_ascii_case(txid))
+                            })
                             .collect(),
                     );
 
