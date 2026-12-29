@@ -10,12 +10,14 @@
 //! payment's word, whether the action names the rule (the label
 //! `underReceivedRule`), and how the payment arrived:
 //!
-//! - below a node's word, and where the payment arrived over a parent with no
-//!   proof (`arrivals.rs`) until its own proof is checked, no action reaches it
+//! - below a node's word no action reaches it
 //!   ([`super::held_receipts::spendable_condition`]);
-//! - otherwise, from a node's word on, an action that names the rule spends it,
-//!   and so does one that names none where the setting is `Node`; at the other
-//!   two settings that one waits for the proof.
+//! - from a node's word on, an action that names the rule spends it, however
+//!   the payment arrived and whatever the setting;
+//! - so does one that names none where the setting is `Node`, unless the
+//!   payment arrived over a parent with no proof, or its arrival is not known
+//!   (`arrivals.rs`): that one, and every one at the other two settings, waits
+//!   for the payment's own proof.
 //!
 //! WHAT IS BUILT ON A PAYMENT THAT IS LOST OR HELD ([`built_on_no_ground`]):
 //! from the moment another's checked proof has beaten the payment, and while
@@ -131,7 +133,7 @@ impl ReceivedRule {
         if self.spends_on_a_nodes_word() {
             return format!(
                 "AND (NOT {RECEIVED_BELOW_PROOF} OR {}) {}",
-                spendable_condition(),
+                spendable_condition(self.named),
                 if self.any_lost_or_held {
                     format!("AND NOT {}", built_on_no_ground())
                 } else {

@@ -113,11 +113,15 @@ pub(crate) fn reachable_condition(txid_expr: &str) -> String {
 }
 
 /// The SQL condition "an action may spend a coin of the received payment `t`,
-/// a row of `transactions`": its proof is checked, or a node holds it, no proof
-/// in this store has beaten it, and it arrived over proven parents alone. One
-/// over a parent with no proof, or whose arrival is not known (`arrivals.rs`),
-/// waits for its own proof, whatever the action names and the host asks.
-pub(crate) fn spendable_condition() -> String {
+/// a row of `transactions`": its proof is checked, or a node holds it and no
+/// proof in this store has beaten it. Where the action is not `named`, naming
+/// no rule, the payment also arrived over proven parents alone: one over a
+/// parent with no proof, or whose arrival is not known (`arrivals.rs`), waits
+/// for its own proof then, whatever the host asks.
+pub(crate) fn spendable_condition(named: bool) -> String {
+    if named {
+        return reachable_condition("t.txid");
+    }
     format!(
         "({} OR ({} AND EXISTS (SELECT 1 FROM action_records a \
          WHERE a.transaction_id = t.transaction_id AND a.over_unproven = 0)))",
@@ -146,19 +150,21 @@ pub(crate) async fn a_node_holds(conn: &mut SqliteConnection, txid: &str) -> Res
 }
 
 /// Refuses the coin of the received payment `txid`, the row `transaction_id`,
-/// where no action may spend it ([`spendable_condition`]):
-/// [`crate::Error::PaymentHeld`], with the word the payment stands on.
+/// where the action, `named` or not, may not spend it
+/// ([`spendable_condition`]): [`crate::Error::PaymentHeld`], with the word the
+/// payment stands on.
 pub(crate) async fn refuse_unreachable(
     conn: &mut SqliteConnection,
     transaction_id: i64,
     txid: &str,
+    named: bool,
 ) -> Result<()> {
     let sql = format!(
         "SELECT t.transaction_id, {} AS spendable, {} AS node, \
            EXISTS (SELECT 1 FROM broadcast_seen \
                    WHERE txid = t.txid AND status = 'accepted') AS broadcaster \
          FROM transactions t WHERE t.transaction_id = ?",
-        spendable_condition(),
+        spendable_condition(named),
         node_condition("t.txid")
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
