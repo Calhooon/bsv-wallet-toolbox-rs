@@ -146,7 +146,9 @@ pub enum Error {
     /// picked again; the coins offered covered the action only with it, so
     /// this is not `InsufficientFunds`, and the caller passed no bad
     /// `inputBEEF`, so it is not a `ValidationError`. The action wrote
-    /// nothing. The Display begins exactly `Unspendable coin: `, then the
+    /// nothing. Never where the chain tracker's answer is all the coin lacks:
+    /// that is the tracker's fault. The Display begins exactly
+    /// `Unspendable coin: `, then the
     /// coin's outpoint and the ancestors not stored. The boundary carries
     /// `WalletRefusalClass::InvalidOperation`: the wallet's own state
     /// refuses a well-formed request, distinct from a funding shortfall or

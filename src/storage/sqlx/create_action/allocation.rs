@@ -1,4 +1,6 @@
-use super::beef::{assemble_input_beef, change_coin_gap, judge_caller_beef, AssemblyTrackers};
+use super::beef::{
+    assemble_input_beef, change_coin_gap, judge_caller_beef, AssemblyTrackers, CoinGap,
+};
 use super::change::plan_change;
 use super::inputs::validate_and_extend_inputs;
 use super::outputs::validate_and_extend_outputs;
@@ -618,7 +620,7 @@ impl Door<'_> {
         // never stored). Each is skipped and the coins picked again; every
         // round skips at least one more coin, so the loop ends within the
         // number of coins.
-        let mut unspendable: Vec<(AllocatedChangeInput, Vec<String>)> = Vec::new();
+        let mut unspendable: Vec<(AllocatedChangeInput, CoinGap)> = Vec::new();
         loop {
             reserved.release_all();
             let skip: Vec<i64> = unspendable.iter().map(|(c, _)| c.output_id).collect();
@@ -669,13 +671,13 @@ impl Door<'_> {
             let change_result = match planned {
                 Ok((change_result, _)) => change_result,
                 // The coins offered covered the action until a skipped coin
-                // was taken out: that coin is the refusal, not the funds.
+                // was taken out: that coin is the refusal, not the funds. One
+                // skipped for want of the tracker's answer may cover it yet:
+                // the fault, ahead of any refusal (#1091).
                 Err(Error::InsufficientFunds { .. }) if !unspendable.is_empty() => {
-                    let (coin, missing) = unspendable.swap_remove(0);
-                    return Err(Error::UnspendableCoin {
-                        outpoint: format!("{}.{}", coin.txid, coin.vout),
-                        missing,
-                    });
+                    let fault = unspendable.iter().position(|(_, gap)| gap.is_fault());
+                    let (coin, gap) = unspendable.swap_remove(fault.unwrap_or(0));
+                    return Err(gap.into_error(&coin));
                 }
                 Err(e) => return Err(e),
             };
@@ -713,7 +715,7 @@ impl Door<'_> {
             // the refusal is the caller's inputs', and it stands.
             let before = unspendable.len();
             for coin in &change_result.allocated_change_inputs {
-                if let Some(missing) = change_coin_gap(
+                if let Some(gap) = change_coin_gap(
                     &mut conn,
                     Some(self.storage.writer()),
                     caller.or(own),
@@ -723,18 +725,16 @@ impl Door<'_> {
                 {
                     // A named coin is never picked around: it is the refusal.
                     if self.must_spend.contains(&coin.output_id) {
-                        return Err(Error::UnspendableCoin {
-                            outpoint: format!("{}.{}", coin.txid, coin.vout),
-                            missing,
-                        });
+                        return Err(gap.into_error(coin));
                     }
                     tracing::info!(
                         outpoint = %format!("{}.{}", coin.txid, coin.vout),
-                        missing = ?missing,
+                        missing = ?gap.missing(),
+                        header_fault = gap.is_fault(),
                         marker = "create_action_unspendable_coin_skipped",
                         "create_action: a change coin's stored ancestry is incomplete; picking again without it"
                     );
-                    unspendable.push((coin.clone(), missing));
+                    unspendable.push((coin.clone(), gap));
                 }
             }
             if unspendable.len() == before {
