@@ -3,6 +3,9 @@
 use super::test_support::{covenant_input, p2pkh_output, seed_custom_output, synth_tx};
 use super::*;
 use crate::services::mock::MockWalletServices;
+use crate::storage::sqlx::held_receipts::record_take_on;
+use crate::storage::sqlx::proof_root_checks::{forget_root_check_on, record_root_checked_on};
+use crate::storage::sqlx::recovery_records::record_posted_on;
 use crate::storage::WalletStorageWriter;
 use crate::Wallet;
 use bsv_rs::primitives::PrivateKey;
@@ -15,6 +18,9 @@ struct Fixture {
     raw: Vec<u8>,
 }
 
+/// A stored action that spends a stored coin. The root of the coin's own
+/// proof is recorded as checked, so what the review carries turns on the
+/// action alone.
 async fn fixture() -> Fixture {
     let storage = StorageSqlx::in_memory().await.unwrap();
     let key = PrivateKey::random();
@@ -42,14 +48,16 @@ async fn fixture() -> Fixture {
         .execute(storage.writer())
         .await
         .unwrap();
-    Fixture {
+    let fixture = Fixture {
         wallet: Wallet::new(Some(key), storage, MockWalletServices::new())
             .await
             .unwrap(),
         source,
         competitor,
         raw,
-    }
+    };
+    fixture.checked(&fixture.source).await;
+    fixture
 }
 
 impl Fixture {
@@ -128,6 +136,71 @@ impl Fixture {
         .unwrap();
     }
 
+    /// `txid`'s action is written as leaving, as the start of a post writes it.
+    async fn leaving(&self, txid: &str) {
+        let mut conn = self.wallet.storage().writer().acquire().await.unwrap();
+        let id = sqlx::query_scalar("SELECT transaction_id FROM transactions WHERE txid = ?")
+            .bind(txid)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        record_posted_on(&mut conn, &[(id, txid.to_string())])
+            .await
+            .unwrap();
+    }
+
+    /// The root of `txid`'s stored proof is recorded as checked.
+    async fn checked(&self, txid: &str) {
+        let mut conn = self.wallet.storage().writer().acquire().await.unwrap();
+        let (height, root): (u32, String) =
+            sqlx::query_as("SELECT height, merkle_root FROM proven_txs WHERE txid = ?")
+                .bind(txid)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        record_root_checked_on(&mut conn, txid, height, &root)
+            .await
+            .unwrap();
+    }
+
+    /// No check of the root of `txid`'s proof is on record, as of a proof a
+    /// sync brought.
+    async fn unchecked(&self, txid: &str) {
+        let mut conn = self.wallet.storage().writer().acquire().await.unwrap();
+        forget_root_check_on(&mut conn, txid).await.unwrap();
+    }
+
+    /// A node's word of `txid` is on record.
+    async fn seen(&self, txid: &str) {
+        let mut conn = self.wallet.storage().writer().acquire().await.unwrap();
+        record_take_on(&mut conn, txid, "arcade", "seen")
+            .await
+            .unwrap();
+    }
+
+    /// The competitor's action reads `status`.
+    async fn action(&self, status: &str) {
+        sqlx::query("UPDATE transactions SET status = ? WHERE txid = ?")
+            .bind(status)
+            .bind(&self.competitor)
+            .execute(self.wallet.storage().writer())
+            .await
+            .unwrap();
+    }
+
+    /// The review carries the competitor's bytes and a bundle that is whole.
+    async fn whole_beef(&self) -> Beef {
+        let mut beef = self.beef().await;
+        assert_eq!(
+            beef.find_txid(crate::tid(&self.competitor))
+                .unwrap()
+                .raw_tx(),
+            Some(self.raw.as_slice())
+        );
+        assert!(beef.verify_valid(false).valid);
+        beef
+    }
+
     /// The review carries a BEEF of the competing txid alone.
     async fn txid_only_beef(&self) {
         let beef = self.beef().await;
@@ -161,6 +234,7 @@ async fn create_review_carries_competing_beef_with_stored_proof() {
         &synth_bump(100_002, &f.competitor).to_binary().unwrap(),
     )
     .await;
+    f.checked(&f.competitor).await;
     let mut beef = f.beef().await;
     assert_eq!(
         beef.find_txid(crate::tid(&f.competitor)).unwrap().raw_tx(),
@@ -175,6 +249,7 @@ async fn create_review_carries_competing_beef_with_stored_proof() {
 async fn create_review_carries_competing_beef_with_stored_ancestry() {
     let f = fixture().await;
     f.request("unsent", None).await;
+    f.leaving(&f.competitor).await;
     let mut beef = f.beef().await;
     assert_eq!(
         beef.find_txid(crate::tid(&f.competitor)).unwrap().raw_tx(),
@@ -203,6 +278,7 @@ async fn create_review_carries_competing_beef_from_request_input_beef() {
         .unwrap();
     f.request("unmined", Some(ancestry.to_binary().unwrap()))
         .await;
+    f.leaving(&f.competitor).await;
     let beef = f.beef().await;
     assert_eq!(
         beef.find_txid(crate::tid(&f.competitor)).unwrap().raw_tx(),
@@ -222,6 +298,7 @@ async fn create_review_carries_txid_only_beef_when_raw_tx_is_missing() {
         .execute(f.wallet.storage().writer())
         .await
         .unwrap();
+    f.leaving(&f.competitor).await;
     f.txid_only_beef().await;
 }
 
@@ -233,6 +310,7 @@ async fn create_review_carries_txid_only_beef_when_raw_tx_is_missing() {
 async fn create_review_reads_no_transaction_row_beside_a_double_spend_request() {
     let f = fixture().await;
     f.request("doubleSpend", None).await;
+    f.leaving(&f.competitor).await;
     f.txid_only_beef().await;
 }
 
@@ -241,6 +319,7 @@ async fn create_review_reads_no_transaction_row_beside_a_double_spend_request() 
 #[tokio::test]
 async fn create_review_reads_no_transaction_row_without_a_request() {
     let f = fixture().await;
+    f.leaving(&f.competitor).await;
     f.txid_only_beef().await;
 }
 
@@ -295,6 +374,10 @@ impl Fixture {
                 .execute(storage.writer())
                 .await
                 .unwrap();
+                let mut conn = storage.writer().acquire().await.unwrap();
+                record_posted_on(&mut conn, &[(spender, txid.clone())])
+                    .await
+                    .unwrap();
                 stored.lock().unwrap().push(txid);
             })
         }));
@@ -360,21 +443,33 @@ async fn create_review_answers_busy_when_the_competitor_moves_twice() {
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn create_review_crosses_the_storage_wire_as_the_review() {
-    let f = fixture().await;
-    f.request("unsent", None).await;
-    let review = f.refuse().await;
-    let mut wire = serde_json::to_value(&review).unwrap();
-    assert_eq!(wire["txid"], "", "the key library writes no txid as ''");
-    wire["competingBeef"] = serde_json::json!(review.competing_beef);
-    let message = "Undelayed createAction or signAction results require review.";
-    let err = crate::storage::client::refusal_class_tests::refused_with(serde_json::json!({
-        "isError": true, "name": "WERR_REVIEW_ACTIONS", "message": message, "code": 5,
-        "reviewActionResults": [wire], "sendWithResults": []
-    }))
-    .await;
-    match err {
-        crate::Error::ReviewActions(read) => assert_eq!(read.review_action_results, vec![review]),
-        other => panic!("expected ReviewActions, got {other:?}"),
+    // With the competitor's bytes, and with its txid alone.
+    for left in [true, false] {
+        let f = fixture().await;
+        f.request("unsent", None).await;
+        if left {
+            f.leaving(&f.competitor).await;
+        }
+        let review = f.refuse().await;
+        let beef = Beef::from_binary(review.competing_beef.as_deref().unwrap()).unwrap();
+        let entry = beef.find_txid(crate::tid(&f.competitor)).unwrap();
+        assert_eq!(entry.raw_tx(), left.then_some(f.raw.as_slice()));
+        assert_eq!(beef.txs().len(), if left { 2 } else { 1 });
+        let mut wire = serde_json::to_value(&review).unwrap();
+        assert_eq!(wire["txid"], "", "the key library writes no txid as ''");
+        wire["competingBeef"] = serde_json::json!(review.competing_beef);
+        let message = "Undelayed createAction or signAction results require review.";
+        let err = crate::storage::client::refusal_class_tests::refused_with(serde_json::json!({
+            "isError": true, "name": "WERR_REVIEW_ACTIONS", "message": message, "code": 5,
+            "reviewActionResults": [wire], "sendWithResults": []
+        }))
+        .await;
+        match err {
+            crate::Error::ReviewActions(read) => {
+                assert_eq!(read.review_action_results, vec![review]);
+            }
+            other => panic!("expected ReviewActions, got {other:?}"),
+        }
     }
 }
 
@@ -406,6 +501,12 @@ async fn create_review_names_no_path_for_a_64_byte_competitor() {
         .await;
         f.competitor = txid.clone();
         f.raw = raw;
+        // A proof row of 64 bytes is no checked proof: that one has the mark.
+        if proven {
+            f.checked(&txid).await;
+        } else {
+            f.leaving(&txid).await;
+        }
         let mut beef = f.beef().await;
         let named = beef
             .find_txid(crate::tid(&txid))
@@ -421,4 +522,222 @@ async fn create_review_names_no_path_for_a_64_byte_competitor() {
         );
         assert!(beef.verify_valid(false).valid);
     }
+}
+
+/// Bytes kept and not sent: the review names the competitor by its txid
+/// alone, whatever its action and its request read.
+#[tokio::test]
+async fn create_review_names_a_competitor_kept_nosend_by_its_txid_alone() {
+    let f = fixture().await;
+    f.action("nosend").await;
+    f.request("nosend", None).await;
+    f.txid_only_beef().await;
+}
+
+#[tokio::test]
+async fn create_review_names_a_queued_competitor_by_its_txid_alone() {
+    let f = fixture().await;
+    f.action("sending").await;
+    f.request("unsent", None).await;
+    f.txid_only_beef().await;
+}
+
+#[tokio::test]
+async fn create_review_reads_no_leaving_from_unproven_and_unmined() {
+    let f = fixture().await;
+    f.request("unmined", None).await;
+    f.txid_only_beef().await;
+}
+
+/// Each form of the record of a post is a yes by itself: the action's own,
+/// and the two a request's history carries.
+#[tokio::test]
+async fn create_review_carries_the_bytes_of_a_competitor_written_as_leaving() {
+    let histories = [
+        None,
+        Some(r#"{"notes":[{"what":"submissionStarted"}]}"#),
+        Some(r#"{"posts":{"dirty":false,"words":{}}}"#),
+    ];
+    for history in histories {
+        let f = fixture().await;
+        f.action("sending").await;
+        f.request("unsent", None).await;
+        f.txid_only_beef().await;
+        match history {
+            None => f.leaving(&f.competitor).await,
+            Some(history) => {
+                sqlx::query("UPDATE proven_tx_reqs SET history = ? WHERE txid = ?")
+                    .bind(history)
+                    .bind(&f.competitor)
+                    .execute(f.wallet.storage().writer())
+                    .await
+                    .unwrap();
+            }
+        }
+        f.whole_beef().await;
+    }
+}
+
+/// A node's word is a yes with no record of a post beside it; a broadcaster's
+/// receipt of the bytes is no node's word.
+#[tokio::test]
+async fn create_review_carries_the_bytes_of_a_competitor_a_node_holds() {
+    for (word, carried) in [("seen", true), ("mined", true), ("accepted", false)] {
+        let f = fixture().await;
+        f.request("unmined", None).await;
+        let mut conn = f.wallet.storage().writer().acquire().await.unwrap();
+        record_take_on(&mut conn, &f.competitor, "arcade", word)
+            .await
+            .unwrap();
+        drop(conn);
+        if carried {
+            f.whole_beef().await;
+        } else {
+            f.txid_only_beef().await;
+        }
+    }
+}
+
+/// `completed` on a checked proof: the bytes. The same with a proof nobody
+/// checked: the txid.
+#[tokio::test]
+async fn create_review_carries_the_bytes_of_a_completed_competitor() {
+    for checked in [true, false] {
+        let f = fixture().await;
+        f.action("completed").await;
+        f.request("completed", None).await;
+        let path = synth_bump(100_002, &f.competitor).to_binary().unwrap();
+        seed_proven_tx(f.wallet.storage(), &f.competitor, &f.raw, &path).await;
+        if checked {
+            f.checked(&f.competitor).await;
+            f.whole_beef().await;
+        } else {
+            f.txid_only_beef().await;
+        }
+    }
+}
+
+impl Fixture {
+    /// The competitor spends a second coin, of a transaction with no proof
+    /// that its request's bundle carries whole. Answers that one's txid and
+    /// bytes.
+    async fn with_unproven_ancestor(&mut self) -> (String, Vec<u8>) {
+        let grandparent = seed_raw_tx();
+        let grandparent_txid = super::test_support::txid_of(&grandparent);
+        let (parent_raw, parent) = synth_tx(&grandparent_txid, 0, 4_000);
+        let mut ancestry = Beef::new();
+        let bump = ancestry.merge_bump(synth_bump(100_005, &grandparent_txid));
+        ancestry.merge_raw_tx(grandparent, Some(bump)).unwrap();
+        ancestry.merge_raw_tx(parent_raw.clone(), None).unwrap();
+
+        // The one input of `synth_tx` is 41 bytes behind version and count.
+        let (second, _) = synth_tx(&parent, 0, 0);
+        let mut raw = self.raw.clone();
+        raw[4] = 2;
+        raw.splice(46..46, second[5..46].iter().copied());
+        let txid = super::test_support::txid_of(&raw);
+        sqlx::query("UPDATE transactions SET txid = ?, raw_tx = ? WHERE txid = ?")
+            .bind(&txid)
+            .bind(&raw)
+            .bind(&self.competitor)
+            .execute(self.wallet.storage().writer())
+            .await
+            .unwrap();
+        (self.raw, self.competitor) = (raw, txid);
+        self.request("unsent", Some(ancestry.to_binary().unwrap()))
+            .await;
+        self.leaving(&self.competitor).await;
+        (parent, parent_raw)
+    }
+
+    /// The transaction `with_unproven_ancestor`'s bundle carries with a path,
+    /// of which the store holds no row, gets a stored proof whose root is
+    /// recorded as checked. Answers its txid.
+    async fn grandparent_checked(&self) -> String {
+        let raw = seed_raw_tx();
+        let txid = super::test_support::txid_of(&raw);
+        let path = synth_bump(100_005, &txid).to_binary().unwrap();
+        seed_proven_tx(self.wallet.storage(), &txid, &raw, &path).await;
+        self.checked(&txid).await;
+        txid
+    }
+
+    /// The wallet's own action of `raw`, kept `nosend`.
+    async fn kept(&self, txid: &str, raw: &[u8]) {
+        sqlx::query(
+            "INSERT INTO transactions
+             (user_id, status, reference, is_outgoing, satoshis, description, txid, raw_tx)
+             SELECT user_id, 'nosend', 'kept-ancestor', 1, 0, 'Kept ancestor', ?, ?
+             FROM transactions WHERE txid = ?",
+        )
+        .bind(txid)
+        .bind(raw)
+        .bind(&self.competitor)
+        .execute(self.wallet.storage().writer())
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO proven_tx_reqs (txid, status, raw_tx) VALUES (?, 'nosend', ?)")
+            .bind(txid)
+            .bind(raw)
+            .execute(self.wallet.storage().writer())
+            .await
+            .unwrap();
+    }
+}
+
+/// The question is asked of every transaction the bundle carries whole: one
+/// the store has no record of having left leaves the txid alone.
+#[tokio::test]
+async fn create_review_carries_no_ancestry_that_has_not_left() {
+    // The ancestor is an action of the wallet's own, kept.
+    let mut f = fixture().await;
+    let (ancestor, raw) = f.with_unproven_ancestor().await;
+    f.grandparent_checked().await;
+    f.kept(&ancestor, &raw).await;
+    f.txid_only_beef().await;
+    f.leaving(&ancestor).await;
+    let beef = f.whole_beef().await;
+    let carried = beef.find_txid(crate::tid(&ancestor)).unwrap();
+    assert_eq!(carried.raw_tx(), Some(raw.as_slice()));
+
+    // The store holds no row of the ancestor: the stored bundle alone has it.
+    let mut f = fixture().await;
+    let (ancestor, raw) = f.with_unproven_ancestor().await;
+    f.grandparent_checked().await;
+    f.txid_only_beef().await;
+    f.seen(&ancestor).await;
+    let beef = f.whole_beef().await;
+    let carried = beef.find_txid(crate::tid(&ancestor)).unwrap();
+    assert_eq!(carried.raw_tx(), Some(raw.as_slice()));
+}
+
+/// An ancestor's stored proof with no check of its root on record is no
+/// record that the ancestor has left: the review carries the txid alone.
+#[tokio::test]
+async fn create_review_carries_no_ancestor_whose_stored_proof_is_unchecked() {
+    let f = fixture().await;
+    f.request("unsent", None).await;
+    f.leaving(&f.competitor).await;
+    f.unchecked(&f.source).await;
+    f.txid_only_beef().await;
+
+    f.checked(&f.source).await;
+    let beef = f.whole_beef().await;
+    let carried = beef.find_txid(crate::tid(&f.source)).unwrap();
+    assert!(carried.raw_tx().is_some());
+}
+
+/// The same of an ancestor whose path only the bundle of the competitor's
+/// request holds.
+#[tokio::test]
+async fn create_review_carries_no_ancestor_whose_path_is_the_request_bundles() {
+    let mut f = fixture().await;
+    let (ancestor, _) = f.with_unproven_ancestor().await;
+    f.seen(&ancestor).await;
+    f.txid_only_beef().await;
+
+    let grandparent = f.grandparent_checked().await;
+    let beef = f.whole_beef().await;
+    let carried = beef.find_txid(crate::tid(&grandparent)).unwrap();
+    assert!(carried.raw_tx().is_some());
 }
