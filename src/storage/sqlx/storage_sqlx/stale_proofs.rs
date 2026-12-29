@@ -17,6 +17,62 @@ macro_rules! may_be_taken {
 }
 pub(super) use may_be_taken;
 
+/// A stored proof about to go.
+struct ProofRow {
+    proven_tx_id: i64,
+    raw_tx: Vec<u8>,
+    height: Option<i64>,
+    merkle_root: Option<String>,
+}
+
+impl ProofRow {
+    async fn read_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<Option<Self>> {
+        // A height or a root that is none is no reason to keep the proof.
+        let row: Option<(i64, Vec<u8>, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT proven_tx_id, raw_tx, iif(typeof(height) = 'integer', height, NULL), \
+               iif(typeof(merkle_root) = 'text', lower(merkle_root), NULL) \
+             FROM proven_txs WHERE txid = ?",
+        )
+        .bind(txid)
+        .fetch_optional(conn)
+        .await?;
+        Ok(row.map(|(proven_tx_id, raw_tx, height, merkle_root)| Self {
+            proven_tx_id,
+            raw_tx,
+            height,
+            merkle_root,
+        }))
+    }
+
+    /// The proof row has gone: where it held the store's last copy of the
+    /// transaction, a rival's, the copy is kept in `spenders`, with where the
+    /// proof stood. A person whose payment lost to it goes back on it. A proof
+    /// of it checked again takes the row's place
+    /// (`proof_root_checks::record_root_checked_on`).
+    async fn keep_last_copy_on(&self, conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<()> {
+        let last = crate::proof_leaf::hashes_to(&self.raw_tx, txid)
+            && super::proven_txs::hashing_copy_on(&mut *conn, txid, None)
+                .await?
+                .is_none();
+        if last {
+            sqlx::query(
+                "INSERT INTO spenders (txid, raw_tx, status, proven, height, merkle_root) \
+                 VALUES (lower(?), ?, 'refuted', 0, ?, ?) \
+                 ON CONFLICT(txid) DO UPDATE SET raw_tx = excluded.raw_tx, \
+                   prior_status = status, status = excluded.status, proven = 0, \
+                   height = excluded.height, merkle_root = excluded.merkle_root",
+            )
+            .bind(txid)
+            .bind(&self.raw_tx)
+            .bind(self.height)
+            .bind(&self.merkle_root)
+            .execute(conn)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Demote one stored proof on an open connection: REVERT TO THE PRE-PROOF
 /// STATE with the bytes preserved, inside the caller's transaction, in this
 /// order (steps 1 and 2 clear the foreign keys the delete in step 4 needs
@@ -56,6 +112,9 @@ pub(super) use may_be_taken;
 ///    made the request, the unfail task is not asked and the only rows that
 ///    are not `failed` were never broadcast, the request goes again: the
 ///    txid held none, and those rows have none to hold.
+/// 6. where nothing else the store holds has the transaction's bytes (a
+///    rival's, known by its proof alone), they are kept in `spenders`
+///    ([`ProofRow::keep_last_copy_on`]).
 ///
 /// Returns whether a proof row existed. The BEEF walk calls this only for a
 /// row that was never checked (no `proof_root_checks` record) and that the
@@ -69,16 +128,17 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     txid: &str,
 ) -> Result<bool> {
     let now = chrono::Utc::now();
-    let existing: Option<(i64, Vec<u8>)> =
-        sqlx::query_as("SELECT proven_tx_id, raw_tx FROM proven_txs WHERE txid = ?")
-            .bind(txid)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some((proven_tx_id, raw_tx)) = existing else {
+    let Some(proof) = ProofRow::read_on(&mut *conn, txid).await? else {
         return Ok(false);
     };
+    let ProofRow {
+        proven_tx_id,
+        raw_tx,
+        ..
+    } = &proof;
+    let proven_tx_id = *proven_tx_id;
     // 1. the request: back to unmined with its bytes.
-    let updated = ask_again_on(&mut *conn, txid, &raw_tx, now).await?;
+    let updated = ask_again_on(&mut *conn, txid, raw_tx, now).await?;
     // A request is made only for a txid the store holds a transaction row
     // of: a competitor's proof row alone (the competitor ask's) is no
     // transaction of this store's to ask after.
@@ -91,7 +151,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
     .await?;
     let mut created = updated == 0 && rows > 0;
     if created {
-        make_request_on(&mut *conn, txid, &raw_tx, now).await?;
+        make_request_on(&mut *conn, txid, raw_tx, now).await?;
     }
     // 2. the transactions: back to unproven, bytes restored.
     sqlx::query(concat!(
@@ -101,7 +161,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
         " AND NOT (status = 'sending' AND is_outgoing = 0)) \
             OR (txid = ? AND status = 'completed' AND proven_tx_id IS NULL)",
     ))
-    .bind(&raw_tx)
+    .bind(raw_tx)
     .bind(now)
     .bind(proven_tx_id)
     .bind(txid)
@@ -129,6 +189,7 @@ pub(in crate::storage::sqlx) async fn demote_stale_proof_on(
         remove_request_on(&mut *conn, txid).await?;
         created = false;
     }
+    proof.keep_last_copy_on(&mut *conn, txid).await?;
     tracing::warn!(
         txid = %txid,
         proven_tx_id,
@@ -270,14 +331,15 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
     txid: &str,
 ) -> Result<bool> {
     let now = chrono::Utc::now();
-    let existing: Option<(i64, Vec<u8>)> =
-        sqlx::query_as("SELECT proven_tx_id, raw_tx FROM proven_txs WHERE txid = ?")
-            .bind(txid)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some((proven_tx_id, raw_tx)) = existing else {
+    let Some(proof) = ProofRow::read_on(&mut *conn, txid).await? else {
         return Ok(false);
     };
+    let ProofRow {
+        proven_tx_id,
+        raw_tx,
+        ..
+    } = &proof;
+    let proven_tx_id = *proven_tx_id;
     let word: Option<String> =
         sqlx::query_scalar("SELECT status FROM proven_tx_reqs WHERE txid = ?")
             .bind(txid)
@@ -297,7 +359,7 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
            status = CASE status WHEN 'completed' THEN 'unproven' ELSE status END \
          WHERE proven_tx_id = ? OR (txid = ? AND status = 'completed' AND proven_tx_id IS NULL)",
     )
-    .bind(&raw_tx)
+    .bind(raw_tx)
     .bind(now)
     .bind(proven_tx_id)
     .bind(txid)
@@ -310,10 +372,10 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
         .is_none_or(|w| gives_way_to_unfail(request_words::read(w)));
     if word.is_none() {
         // Made ahead of the question, which is written on it.
-        make_request_on(&mut *conn, txid, &raw_tx, now).await?;
+        make_request_on(&mut *conn, txid, raw_tx, now).await?;
     } else if gives_way && live {
         // The live row's: only a request that asks can complete it.
-        ask_again_on(&mut *conn, txid, &raw_tx, now).await?;
+        ask_again_on(&mut *conn, txid, raw_tx, now).await?;
     }
     let asked = gives_way
         && crate::storage::sqlx::refuted_recovery::ask_beside_refuted_proof_on(
@@ -324,6 +386,7 @@ pub(in crate::storage::sqlx) async fn demote_linked_proof_on(
         // No live row, and the unfail task not asked: nothing asks.
         remove_request_on(&mut *conn, txid).await?;
     }
+    proof.keep_last_copy_on(&mut *conn, txid).await?;
     tracing::warn!(
         txid = %txid,
         proven_tx_id,
@@ -515,5 +578,36 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert_eq!(after(None).await, "unfail", "a request made for the row");
+    }
+
+    /// A rival held by its proof alone: refuted, its bytes are kept; checked
+    /// again, the proof row holds them and nothing else does.
+    #[tokio::test]
+    async fn the_kept_bytes_go_once_a_checked_proof_holds_them() {
+        let raw = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut id = bsv_rs::primitives::sha256d(&raw);
+        id.reverse();
+        let txid = hex::encode(id);
+        let store = StorageSqlx::in_memory().await.unwrap();
+        store.migrate("rival", &"0".repeat(64)).await.unwrap();
+        let mut tx = store.write_tx().await.unwrap();
+        for _ in 0..2 {
+            let proof = "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, \
+                         merkle_path, raw_tx) VALUES (?, 7, 0, '', 'AB', X'00', ?)";
+            let proof = sqlx::query(proof).bind(&txid).bind(&raw);
+            proof.execute(&mut *tx).await.unwrap();
+            let kept = "SELECT raw_tx, proven, height, merkle_root FROM spenders";
+            crate::storage::sqlx::proof_root_checks::record_root_checked_on(
+                &mut tx, &txid, 7, "ab",
+            )
+            .await
+            .unwrap();
+            type Kept = (Vec<u8>, i64, i64, String);
+            let held: Option<Kept> = sqlx::query_as(kept).fetch_optional(&mut *tx).await.unwrap();
+            assert_eq!(held, None);
+            assert!(demote_stale_proof_on(&mut tx, &txid).await.unwrap());
+            let held: Option<Kept> = sqlx::query_as(kept).fetch_optional(&mut *tx).await.unwrap();
+            assert_eq!(held, Some((raw.clone(), 0, 7, "ab".into())));
+        }
     }
 }

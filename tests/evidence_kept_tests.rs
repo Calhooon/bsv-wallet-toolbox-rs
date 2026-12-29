@@ -618,3 +618,60 @@ async fn the_record_of_a_hand_over_decides_nothing() {
     }
     assert_eq!(answers[0], answers[1]);
 }
+
+// ---- a rival's bytes outlive its proof
+
+/// A payment, received or the wallet's own, lost to a rival's proof, and the
+/// block then leaves: the proof row goes, and the rival's signed bytes, which
+/// no other table holds, stay with where its proof stood, through both purges.
+#[tokio::test]
+async fn a_rivals_bytes_outlive_its_proof() {
+    for received in [true, false] {
+        let (store, rival) = if received {
+            let (store, _, funds) = funded(1).await;
+            let rival = lose(&store, &funds[0]).await;
+            (store, rival)
+        } else {
+            let mut line = line("sending", "unsent").await;
+            line.ready(Road::Beaten).await;
+            line.take(Road::Beaten).await.unwrap();
+            let rival = competitor(&line.funds[0]).id();
+            (line.store, rival)
+        };
+        assert!(has_a_copy(&store, &rival).await);
+        assert!(store.demote_stale_proof(&rival).await.unwrap());
+        assert!(!has_a_copy(&store, &rival).await, "of the wallet's tables");
+        pass(&store, YEAR).await;
+        purges(&store, First::Monitors, 0).await;
+        let kept: Option<(Vec<u8>, i64, i64, String)> = sqlx::query_as(
+            "SELECT raw_tx, proven, height, merkle_root FROM spenders WHERE txid = ?",
+        )
+        .bind(&rival)
+        .fetch_optional(store.pool())
+        .await
+        .unwrap();
+        let (raw, proven, height, root) = kept.expect("the rival's bytes");
+        assert_eq!(Transaction::from_binary(&raw).unwrap().id(), rival);
+        assert_eq!((proven, height), (0, i64::from(HEIGHT)));
+        assert_eq!(root.len(), 64);
+    }
+}
+
+/// A demotion of a proof of the wallet's own payment, whose rows hold its
+/// bytes already, keeps no second copy.
+#[tokio::test]
+async fn a_payment_the_store_holds_is_not_kept_twice() {
+    let (store, w, _) = funded(1).await;
+    let p = pay(&w, 1000).await;
+    seen(&store, &p).await;
+    mined(&store, &p).await;
+    pass(&store, YEAR).await;
+    purges(&store, First::Users, 30).await;
+    assert!(store.demote_stale_proof(&p).await.unwrap());
+    assert!(has_a_copy(&store, &p).await);
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spenders")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+}
