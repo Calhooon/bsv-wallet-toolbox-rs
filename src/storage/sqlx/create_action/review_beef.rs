@@ -124,14 +124,16 @@ async fn build_competing_beef(
     if !beef.verify_valid(false).valid {
         return txid_only(root);
     }
-    // An ancestor may itself be an action whose bytes have not left.
-    let unproven: Vec<String> = beef
+    // An ancestor's bytes may not have left either, and a proof's mark in the
+    // bundle is no word that they have. The root was asked above.
+    let ancestors: Vec<String> = beef
         .txs()
         .iter()
-        .filter(|tx| !tx.is_txid_only() && tx.bump_index().is_none())
+        .filter(|tx| !tx.is_txid_only())
         .map(|tx| tx.txid().to_string())
+        .filter(|txid| !txid.eq_ignore_ascii_case(root))
         .collect();
-    for txid in unproven {
+    for txid in ancestors {
         if !has_left(storage, conn, &txid).await? {
             return txid_only(root);
         }
