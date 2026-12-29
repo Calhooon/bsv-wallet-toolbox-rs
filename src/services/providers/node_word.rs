@@ -41,16 +41,17 @@ const HAS_IT: [&str; 5] = [
 const REFUSAL_CODES: [&str; 5] = ["16", "64", "65", "66", "258"];
 
 /// The texts with which the node says a transaction's inputs are not there.
-const MISSING_INPUTS: [&str; 2] = ["Missing inputs", "missing-inputs"];
+pub(crate) const MISSING_INPUTS: [&str; 2] = ["Missing inputs", "missing-inputs"];
 
 /// The reason of a conflict with a transaction in the node's pool, as a
 /// service relays it with no code ahead of it: these texts, whole. A
 /// sentence that only starts with the reason is no refusal.
-const CONFLICTS: [&str; 2] = ["txn-mempool-conflict", "txn-mempool-conflict: double spend"];
+pub(crate) const CONFLICTS: [&str; 2] =
+    ["txn-mempool-conflict", "txn-mempool-conflict: double spend"];
 
 /// The reject code at the head of `text`, where a reason follows it
 /// (`16: mandatory-script-verify-flag-failed`).
-pub(super) fn reject_code(text: &str) -> Option<&str> {
+pub(crate) fn reject_code(text: &str) -> Option<&str> {
     let (code, reason) = text.split_once(": ")?;
     let is_code = !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit());
     (is_code && !reason.trim().is_empty()).then_some(code)

@@ -35,15 +35,15 @@ pub(super) fn spending(parent: &str, satoshis: u64) -> Transaction {
 }
 
 /// A proven parent, an unproven A spending it, an unproven T spending A.
-pub(super) struct Bundle {
-    pub(super) beef: Vec<u8>,
-    pub(super) a: String,
-    pub(super) t: String,
+pub(crate) struct Bundle {
+    pub(crate) beef: Vec<u8>,
+    pub(crate) a: String,
+    pub(crate) t: String,
     pub(super) a_hex: String,
     pub(super) t_hex: String,
 }
 
-pub(super) fn bundle() -> Bundle {
+pub(crate) fn bundle() -> Bundle {
     let parent = spending(&"11".repeat(32), 5_000);
     let a = spending(&parent.id(), 4_500);
     let t = spending(&a.id(), 4_000);
