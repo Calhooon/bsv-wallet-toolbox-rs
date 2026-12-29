@@ -8,14 +8,14 @@ use crate::storage::sqlx::request_words;
 
 /// A row a broadcaster may have taken: the one definition, as the SQL
 /// condition on `transactions` that [`live_rows_on`] counts, the demotion
-/// turns `unproven`, the status review's check 1 fails beside an `invalid`
-/// request and `word_scope` stamps the request of a standing payment beside.
+/// turns `unproven` and the status review's check 1 fails beside an
+/// `invalid` request.
 macro_rules! may_be_taken {
     () => {
         "status IN ('unproven', 'sending', 'completed')"
     };
 }
-pub(in crate::storage::sqlx) use may_be_taken;
+pub(super) use may_be_taken;
 
 /// Demote one stored proof on an open connection: REVERT TO THE PRE-PROOF
 /// STATE with the bytes preserved, inside the caller's transaction, in this
