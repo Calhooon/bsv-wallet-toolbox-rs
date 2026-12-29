@@ -106,11 +106,19 @@ impl MonitorStorage for StorageSqlx {
     }
 
     async fn un_fail(&self) -> Result<()> {
-        self.un_fail_impl().await
+        self.un_fail_impl(true).await
+    }
+
+    async fn un_fail_without_recheck(&self) -> Result<()> {
+        self.un_fail_impl(false).await
     }
 
     async fn review_status(&self) -> Result<ReviewStatusResult> {
-        self.review_status_impl().await
+        self.review_status_impl(true).await
+    }
+
+    async fn review_status_without_give_back(&self) -> Result<ReviewStatusResult> {
+        self.review_status_impl(false).await
     }
 
     async fn purge_data(&self, params: PurgeParams) -> Result<PurgeResults> {

@@ -178,10 +178,9 @@ async fn synced_r(c: &Cell) {
 }
 
 /// A proof row this store has not checked (Z's R, its path's root on no
-/// header) beside a word: the word asks the tracker of its root. Refuted,
+/// header) beside a word: the review asks the tracker of its root. Refuted,
 /// it is no evidence and the received row keeps its word; with a tracker
-/// that errs it counts, and the row ends, recorded as beside a proof this
-/// store had not checked. A take beside it asks the tracker too: with a
+/// that errs the row stands too, and the next review asks again. A take beside it asks the tracker too: with a
 /// tracker that cannot answer it waits; with one that refutes the root it
 /// is applied.
 #[tokio::test]
@@ -198,8 +197,8 @@ async fn a_stored_proof_no_check_saw_is_no_evidence() {
         if erring {
             assert_eq!(
                 (got.y_row.as_str(), got.y_out_spendable),
-                ("failed", false),
-                "no tracker answered: the row ends: {got:?}"
+                ("sending", true),
+                "no tracker answered: the row stands: {got:?}"
             );
             assert!(!checked(&c, &txid_of(&r_raw())).await);
             continue;
