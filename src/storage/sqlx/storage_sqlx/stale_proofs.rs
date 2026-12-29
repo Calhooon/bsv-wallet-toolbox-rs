@@ -27,8 +27,9 @@ struct ProofRow {
 
 impl ProofRow {
     async fn read_on(conn: &mut sqlx::SqliteConnection, txid: &str) -> Result<Option<Self>> {
+        type Columns = (i64, Vec<u8>, Option<i64>, Option<String>);
         // A height or a root that is none is no reason to keep the proof.
-        let row: Option<(i64, Vec<u8>, Option<i64>, Option<String>)> = sqlx::query_as(
+        let row: Option<Columns> = sqlx::query_as(
             "SELECT proven_tx_id, raw_tx, iif(typeof(height) = 'integer', height, NULL), \
                iif(typeof(merkle_root) = 'text', lower(merkle_root), NULL) \
              FROM proven_txs WHERE txid = ?",

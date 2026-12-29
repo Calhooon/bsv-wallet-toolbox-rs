@@ -28,7 +28,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use sqlx::SqliteConnection;
 
-use super::amounts::IS_INDEX;
+use super::amounts::{IS_INDEX, IS_PROOF};
 use super::spends::Line;
 use crate::error::Result;
 
@@ -127,13 +127,17 @@ impl Why<'_> {
 /// A row this write turned `failed`: its id and its txid.
 pub(crate) type Turned = (i64, Option<String>);
 
+/// The transaction whose proof beat a payment, and the proof's height, where
+/// its row holds one.
+type Rival = (String, Option<u32>);
+
 /// What one end is recorded with.
 struct End<'a> {
     id: i64,
     txid: Option<&'a str>,
     from: Option<&'a str>,
     cause: EndCause,
-    rival: Option<(String, u32)>,
+    rival: Option<Rival>,
     detail: Map<String, Value>,
 }
 
@@ -155,7 +159,7 @@ pub(super) async fn record_ends_on(
     }
     // The story of each payment of the line that ended: the first cause, and
     // the rival. One built on others takes the story of one of them.
-    let mut stories: HashMap<i64, (EndCause, Option<(String, u32)>)> = HashMap::new();
+    let mut stories: HashMap<i64, (EndCause, Option<Rival>)> = HashMap::new();
     let mut ends = Vec::with_capacity(turned.len());
     let by_id: HashMap<i64, Option<&str>> =
         turned.iter().map(|(id, t)| (*id, t.as_deref())).collect();
@@ -164,7 +168,7 @@ pub(super) async fn record_ends_on(
         let story = match turned_now {
             Some(_) => {
                 let rival = match (why.rival, lost.get(root)) {
-                    (Some((txid, height)), _) => Some((txid.to_string(), height)),
+                    (Some((txid, height)), _) => Some((txid.to_string(), Some(height))),
                     (None, Some(coin)) => rival_at(conn, *coin, *root).await?,
                     (None, None) => None,
                 };
@@ -207,7 +211,7 @@ pub(super) async fn record_ends_on(
             let over = over.copied().find(|maker| stories.contains_key(maker));
             let story = match over {
                 Some(over) => stories[&over].clone(),
-                None => (why.cause, why.rival.map(|(t, h)| (t.to_string(), h))),
+                None => (why.cause, why.rival.map(|(t, h)| (t.to_string(), Some(h)))),
             };
             if let Some(txid) = by_id.get(&id) {
                 let named = over.and_then(|over| line.members.get(&over)?.txid.as_deref());
@@ -236,26 +240,19 @@ fn from_of(line: &Line, id: i64) -> Option<&str> {
 }
 
 /// The first cause and the rival of a payment that ended before.
-async fn story_of(
-    conn: &mut SqliteConnection,
-    id: i64,
-) -> Result<(EndCause, Option<(String, u32)>)> {
+async fn story_of(conn: &mut SqliteConnection, id: i64) -> Result<(EndCause, Option<Rival>)> {
     let Some(end) = super::recovery_reads::end_of(conn, id).await? else {
         return Ok((EndCause::NotKnown, None));
     };
     let first = end.because.unwrap_or(end.cause);
-    Ok((first, end.rival.map(|(t, h)| (t, h.unwrap_or_default()))))
+    Ok((first, end.rival))
 }
 
 /// The transaction whose checked proof spends the coin `output_id`, and the
 /// proof's height, but the one of the row `not`.
-async fn rival_at(
-    conn: &mut SqliteConnection,
-    output_id: i64,
-    not: i64,
-) -> Result<Option<(String, u32)>> {
+async fn rival_at(conn: &mut SqliteConnection, output_id: i64, not: i64) -> Result<Option<Rival>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT p.txid, p.height FROM outputs o \
+        "SELECT p.txid, iif({IS_PROOF}, p.height, NULL) FROM outputs o \
          CROSS JOIN transactions m ON m.transaction_id = o.transaction_id \
          CROSS JOIN tx_inputs i ON i.source_txid = lower(COALESCE(NULLIF(o.txid, ''), m.txid)) \
            AND i.source_vout = o.vout AND i.vin IS NOT NULL \
@@ -280,7 +277,7 @@ async fn write_on(conn: &mut SqliteConnection, ends: &[End<'_>], now: DateTime<U
     let rows: Vec<Value> = ends
         .iter()
         .map(|end| {
-            let (rival, height) = end.rival.as_ref().map(|(t, h)| (t, h)).unzip();
+            let (rival, height) = end.rival.as_ref().map(|(t, h)| (t, *h)).unzip();
             let rival = rival.map(|txid| txid.to_ascii_lowercase());
             let txid = end.txid.filter(|txid| !txid.is_empty());
             json!([
@@ -314,7 +311,8 @@ const WRITE_SQL: &str = "\
       end_detail, ended_by_txid, ended_height, ended_at) \
     SELECT id, lower(txid), 1, was, cause, \
       NULLIF(iif(words = '[]', detail, json_set(detail, '$.words', json(words))), '{}'), \
-      rival, COALESCE(height, (SELECT p.height FROM proven_txs p WHERE p.txid = rival)), ?2 \
+      rival, COALESCE(height, (SELECT p.height FROM proven_txs p WHERE p.txid = rival \
+        AND typeof(p.height) = 'integer' AND p.height BETWEEN 0 AND 4294967295)), ?2 \
     FROM ends WHERE true \
     ON CONFLICT(transaction_id) DO UPDATE SET txid = COALESCE(excluded.txid, txid), \
       ended = 1, ended_from = excluded.ended_from, end_cause = excluded.end_cause, \

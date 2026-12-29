@@ -274,7 +274,7 @@ async fn the_aborts_mark_moves_the_stamp_of_the_request() {
             assert_eq!(marked.1, request, "{case}");
             serve(&store, absent(&txid));
             MonitorStorage::un_fail(&store).await.unwrap();
-            purges(&store, &w.identity_key()).await;
+            purges(&store, w.identity_key()).await;
             assert_eq!(of(store.clone(), txid.clone()).await, marked, "{case}");
         }
     }

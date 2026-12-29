@@ -120,7 +120,8 @@ async fn ended(how: Ended) -> (StorageSqlx, String) {
 type Held = (String, Vec<u8>, Option<Vec<u8>>, serde_json::Value);
 
 async fn held(store: &StorageSqlx, txid: &str) -> Option<Held> {
-    let row: Option<(String, Vec<u8>, Option<Vec<u8>>, String)> = sqlx::query_as(
+    type Row = (String, Vec<u8>, Option<Vec<u8>>, String);
+    let row: Option<Row> = sqlx::query_as(
         "SELECT status, raw_tx, input_beef, history FROM proven_tx_reqs WHERE txid = ?",
     )
     .bind(txid)
@@ -643,7 +644,8 @@ async fn a_rivals_bytes_outlive_its_proof() {
         assert!(!has_a_copy(&store, &rival).await, "of the wallet's tables");
         pass(&store, YEAR).await;
         purges(&store, First::Monitors, 0).await;
-        let kept: Option<(Vec<u8>, i64, i64, String)> = sqlx::query_as(
+        type Kept = (Vec<u8>, i64, i64, String);
+        let kept: Option<Kept> = sqlx::query_as(
             "SELECT raw_tx, proven, height, merkle_root FROM spenders WHERE txid = ?",
         )
         .bind(&rival)
