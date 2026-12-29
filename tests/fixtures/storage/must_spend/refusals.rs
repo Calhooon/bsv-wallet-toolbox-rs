@@ -93,10 +93,14 @@ async fn a_named_coin_whose_beef_cannot_be_built_is_the_refusal() -> Result<()> 
         .source_txid
         .map(|t| t.to_string())
         .unwrap_or_default();
-    sqlx::query("UPDATE transactions SET status = 'unproven', proven_tx_id = NULL WHERE txid = ?")
-        .bind(&txid)
-        .execute(replay.storage.writer())
-        .await?;
+    // The wallet's own change, as a received coin with no word is held.
+    sqlx::query(
+        "UPDATE transactions SET status = 'unproven', proven_tx_id = NULL, is_outgoing = 1 \
+         WHERE txid = ?",
+    )
+    .bind(&txid)
+    .execute(replay.storage.writer())
+    .await?;
     sqlx::query("DELETE FROM proven_txs WHERE txid = ?")
         .bind(&txid)
         .execute(replay.storage.writer())

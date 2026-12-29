@@ -61,17 +61,22 @@ fn built_on(which: &str) -> String {
     )
 }
 
-/// The SQL condition "`t` is built on a received payment that another's
-/// checked proof has beaten, or that is held with no node's word".
-fn built_on_no_ground() -> String {
-    let lost_or_held = format!(
+/// The SQL condition "another's checked proof has beaten the received payment
+/// `r`, or it is held with no node's word".
+fn lost_or_held() -> String {
+    format!(
         "(r.status = 'sending' OR {}) AND NOT {}",
         beaten_condition("r.txid"),
         reachable_condition("r.txid")
-    );
+    )
+}
+
+/// The SQL condition "`t` is built on a received payment that is
+/// [`lost_or_held`]".
+fn built_on_no_ground() -> String {
     format!(
         "(t.status NOT IN ('completed', 'failed') AND lower(t.txid) IN ({}))",
-        built_on(&lost_or_held)
+        built_on(&lost_or_held())
     )
 }
 
@@ -86,13 +91,28 @@ pub(super) struct ReceivedRule {
     pub(super) least: ReceivedTake,
     /// The action names the rule.
     pub(super) named: bool,
+    /// A received payment is [`lost_or_held`], so what is built on one is
+    /// asked of each coin: nearly every wallet holds none and pays nothing.
+    pub(super) any_lost_or_held: bool,
 }
 
 impl ReceivedRule {
     /// The rule of an action that names it or not, at the store's setting now.
     pub(super) async fn read_on(conn: &mut SqliteConnection, named: bool) -> Result<Self> {
         let least = received_take(conn).await?;
-        Ok(Self { least, named })
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM transactions r WHERE r.is_outgoing = 0 \
+             AND r.status IN ('unproven', 'sending') AND {})",
+            lost_or_held()
+        );
+        let any_lost_or_held = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(Self {
+            least,
+            named,
+            any_lost_or_held,
+        })
     }
 
     pub(super) fn is_default(self) -> bool {
@@ -110,9 +130,13 @@ impl ReceivedRule {
     pub(super) fn offered_clause(self) -> String {
         if self.spends_on_a_nodes_word() {
             return format!(
-                "AND (NOT {RECEIVED_BELOW_PROOF} OR {}) AND NOT {}",
+                "AND (NOT {RECEIVED_BELOW_PROOF} OR {}) {}",
                 spendable_condition(),
-                built_on_no_ground()
+                if self.any_lost_or_held {
+                    format!("AND NOT {}", built_on_no_ground())
+                } else {
+                    String::new()
+                }
             );
         }
         format!(
@@ -151,9 +175,13 @@ impl ReceivedRule {
     ) -> Result<std::result::Result<(), String>> {
         let sql = format!(
             "SELECT t.transaction_id, t.status, COALESCE({}, 0) AS no_ground, \
-             {RECEIVED_BELOW_PROOF} AS received \
+             t.is_outgoing = 0 AND t.status IN ('unproven', 'sending') AS waits \
              FROM transactions t WHERE t.transaction_id = ?",
-            built_on_no_ground()
+            if self.any_lost_or_held {
+                built_on_no_ground()
+            } else {
+                "0".to_string()
+            }
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(transaction_id)
@@ -162,7 +190,7 @@ impl ReceivedRule {
         if get(&row, "no_ground")? {
             return Ok(Err(BUILT_ON_NO_GROUND.to_string()));
         }
-        if !get::<bool>(&row, "received")? || self.spends_on_a_nodes_word() {
+        if !get::<bool>(&row, "waits")? || self.spends_on_a_nodes_word() {
             return Ok(Ok(()));
         }
         let status: String = get(&row, "status")?;

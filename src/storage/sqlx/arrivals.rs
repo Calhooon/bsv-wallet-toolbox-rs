@@ -22,12 +22,17 @@ use crate::storage::beef_verification::over_unproven;
 use crate::Result;
 
 /// The received rows that wait for a proof, hold their bundle and have no
-/// record of how they arrived. The status index is the seek.
+/// record of how they arrived. A row with a record is told by the status index
+/// and the record alone, its own page not read: every opening asks this.
 const UNREAD: &str = "\
-    SELECT t.transaction_id FROM transactions t \
-    LEFT JOIN action_records a ON a.transaction_id = t.transaction_id \
-    WHERE t.status IN ('unproven', 'sending') AND t.is_outgoing = 0 \
-      AND a.over_unproven IS NULL AND length(t.input_beef) > 0";
+    SELECT t.transaction_id FROM ( \
+        SELECT w.transaction_id FROM transactions w \
+        WHERE w.status IN ('unproven', 'sending') \
+          AND NOT EXISTS (SELECT 1 FROM action_records a \
+                          WHERE a.transaction_id = w.transaction_id \
+                            AND a.over_unproven IS NOT NULL) \
+    ) waits CROSS JOIN transactions t ON t.transaction_id = waits.transaction_id \
+    WHERE t.is_outgoing = 0 AND length(t.input_beef) > 0";
 
 /// Did `txid` arrive in the bundle `beef` over a parent with no proof
 /// ([`over_unproven`])? `None` where the bundle cannot be read, or does not
