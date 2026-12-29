@@ -196,6 +196,7 @@ fn courier(name: &str, txid: &str, status: &str, orphan: bool) -> PostBeefResult
 
 fn status_source(txid: &str, status: &str) -> MockResponse<GetStatusForTxidsResult> {
     MockResponse::Success(GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "ArcadeV2".to_string(),
         status: "success".to_string(),
         error: None,
@@ -378,6 +379,7 @@ fn arcade_status(txid: &str, word: &str) -> MockResponse<GetStatusForTxidsResult
     let info: ArcadeTxInfo =
         serde_json::from_value(serde_json::json!({ "txid": txid, "txStatus": word })).unwrap();
     MockResponse::Success(GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "ArcadeV2".to_string(),
         status: "success".to_string(),
         error: None,

@@ -182,6 +182,7 @@ fn holding(txid: &str, word: &str) -> MockWalletServices {
 
 fn status_of(txid: &str, word: &str) -> GetStatusForTxidsResult {
     GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "status".into(),
         status: "success".into(),
         error: None,

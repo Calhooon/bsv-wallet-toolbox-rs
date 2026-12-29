@@ -430,6 +430,7 @@ impl Default for MockWalletServicesBuilder {
                 error: None,
             }),
             get_status_for_txids_response: MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -1386,6 +1387,7 @@ mod tests {
         let mock = MockWalletServices::builder()
             .post_beef_success()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,

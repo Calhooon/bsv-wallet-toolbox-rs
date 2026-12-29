@@ -200,6 +200,7 @@ fn absent(txid: &str) -> MockWalletServices {
     MockWalletServices::builder()
         .is_utxo_response(MockResponse::Success(false))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".into(),
             status: "success".into(),
             error: None,
@@ -488,6 +489,7 @@ async fn a_root_a_source_holds_is_raised_as_every_take_is() {
     let known = |txid: &str| {
         MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "status".into(),
                 status: "success".into(),
                 error: None,
@@ -524,6 +526,7 @@ async fn an_explorers_unspent_word_gives_back_no_coin_a_proof_shows_lost() {
     let services = MockWalletServices::builder()
         .is_utxo_response(MockResponse::Success(true))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".into(),
             status: "success".into(),
             error: None,
@@ -546,6 +549,7 @@ fn says(txid: &str, status: &str, unspent: bool) -> MockWalletServices {
     MockWalletServices::builder()
         .is_utxo_response(MockResponse::Success(unspent))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".into(),
             status: "success".into(),
             error: None,

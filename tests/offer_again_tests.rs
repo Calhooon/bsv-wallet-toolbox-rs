@@ -122,6 +122,7 @@ fn status_answer(status: Status, txids: &[String]) -> MockResponse<GetStatusForT
         _ => "unknown",
     };
     MockResponse::Success(GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "mock".to_string(),
         status: if status == Status::Gap {
             "error"

@@ -502,6 +502,46 @@ impl Tally {
     }
 }
 
+/// What an instance answered to a question about a transaction by its id.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ByIdAnswer {
+    /// It cannot say now: a fault, a 429, a 5xx, a timeout, an answer that
+    /// does not parse, that is about another transaction, or whose word is
+    /// none (`UNKNOWN`, or one it does not define).
+    #[default]
+    CannotSay,
+    /// It says that it does not have it.
+    DoesNotHaveIt,
+    /// It has a word about it, a refusal among them.
+    Says(Said),
+}
+
+impl ByIdAnswer {
+    /// A status document's answer.
+    pub(crate) fn of_said(said: Said) -> Self {
+        match said.word {
+            None | Some(StatusWord::Unknown | StatusWord::Undefined(_)) => Self::CannotSay,
+            Some(_) => Self::Says(said),
+        }
+    }
+
+    /// An explorer's word.
+    pub(crate) fn of_explorer(word: StatusWord) -> Self {
+        Self::Says(Said::of_explorer(Some(word), None, None))
+    }
+}
+
+/// One instance's answer to a question by a transaction's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heard {
+    /// The transaction asked about.
+    pub txid: String,
+    /// The instance, as `PostBeefResult::name` names it.
+    pub instance: String,
+    /// Its answer.
+    pub answer: ByIdAnswer,
+}
+
 /// What kind of broadcaster an instance is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

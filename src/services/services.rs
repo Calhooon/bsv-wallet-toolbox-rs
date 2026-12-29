@@ -3005,6 +3005,7 @@ impl WalletServices for Services {
         let mut last_error = None;
         let mut answered_first: Option<String> = None;
         let mut words = StatusWords::default();
+        let mut heard = Vec::new();
 
         for (_service_name, provider_name, service) in all_services {
             // The first provider is asked about everything, every later one
@@ -3051,6 +3052,7 @@ impl WalletServices for Services {
                         last_error = result.error;
                     }
                     answered_first.get_or_insert(result.name);
+                    heard.extend(result.heard);
                     words.hear(result.results);
                 }
                 Ok(result) => {
@@ -3058,6 +3060,7 @@ impl WalletServices for Services {
                     lock_write(&self.get_status_for_txids_services)?
                         .add_call_failure(&provider_name, call);
                     last_error = result.error.clone();
+                    heard.extend(result.heard);
                 }
                 Err(e) => {
                     call.mark_error(&e.to_string(), call_error_code(&e));
@@ -3070,6 +3073,7 @@ impl WalletServices for Services {
 
         let Some(name) = answered_first else {
             return Ok(GetStatusForTxidsResult {
+                heard,
                 name: "Services".to_string(),
                 status: "error".to_string(),
                 error: last_error,
@@ -3096,6 +3100,7 @@ impl WalletServices for Services {
             "success"
         };
         Ok(GetStatusForTxidsResult {
+            heard,
             name,
             status: status.to_string(),
             error,
@@ -3916,6 +3921,7 @@ mod tests {
                 ));
             }
             Ok(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "mock".to_string(),
                 status: "success".to_string(),
                 error: None,

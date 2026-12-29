@@ -302,6 +302,7 @@ mod monitor_integration {
         // otherwise synchronize_transaction_statuses skips the proof fetch.
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -407,6 +408,7 @@ mod monitor_integration {
 
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -799,6 +801,7 @@ mod monitor_integration {
             .expect("compute_root");
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -958,6 +961,7 @@ mod monitor_integration {
         let txid = super::sixty_four::txid_of(&raw);
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -1458,6 +1462,7 @@ mod monitor_integration {
                 "every broadcaster down".to_string(),
             ))
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,

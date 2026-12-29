@@ -117,6 +117,7 @@ impl WalletServices for Posts {
             ..Default::default()
         };
         Ok(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "mock".to_string(),
             status: "success".to_string(),
             error: None,

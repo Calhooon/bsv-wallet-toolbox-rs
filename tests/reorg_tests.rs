@@ -241,6 +241,7 @@ mod reorg {
             _use_next: bool,
         ) -> bsv_wallet_toolbox_rs::Result<GetStatusForTxidsResult> {
             Ok(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 results: vec![],
                 name: "mock".to_string(),
                 status: "success".to_string(),

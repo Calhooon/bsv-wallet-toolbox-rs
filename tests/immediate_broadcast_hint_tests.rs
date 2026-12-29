@@ -201,6 +201,7 @@ fn holding(txid: &str, result: PostBeefResult) -> MockWalletServices {
     MockWalletServices::builder()
         .post_beef_response(MockResponse::Success(vec![result]))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "mock".to_string(),
             status: "success".to_string(),
             error: None,

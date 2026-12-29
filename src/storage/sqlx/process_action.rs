@@ -3375,6 +3375,7 @@ mod tests {
         // get_status_for_txids returns no results (reconcile won't override)
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3477,6 +3478,7 @@ mod tests {
     async fn test_reconciliation_double_spend_found_in_mempool() {
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3495,6 +3497,7 @@ mod tests {
         // (We need to re-set services because we now know the txid)
         let mock2 = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3559,6 +3562,7 @@ mod tests {
 
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3613,6 +3617,7 @@ mod tests {
 
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3688,6 +3693,7 @@ mod tests {
         // Set up mock that would return "known" if called — but it should NOT be called
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,
@@ -3833,6 +3839,7 @@ mod tests {
         // This simulates: input 1 is still a UTXO, input 2 was consumed by competitor.
         let mock = MockWalletServices::builder()
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "MockProvider".to_string(),
                 status: "success".to_string(),
                 error: None,

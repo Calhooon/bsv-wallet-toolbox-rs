@@ -182,8 +182,8 @@ pub use traits::{
 };
 
 pub use post_answer::{
-    PostAnswer, PostAnswers, PostInstance, PostInstanceKind, Said, StatusWord, TxAnswer,
-    SAID_TEXT_MAX_BYTES,
+    ByIdAnswer, Heard, PostAnswer, PostAnswers, PostInstance, PostInstanceKind, Said, StatusWord,
+    TxAnswer, SAID_TEXT_MAX_BYTES,
 };
 
 pub use collection::{

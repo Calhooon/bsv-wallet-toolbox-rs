@@ -406,6 +406,7 @@ fn chain_knows_nothing_of(n: u8) -> MockWalletServices {
         .post_beef_service_unavailable()
         .is_utxo_response(MockResponse::Success(false))
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "status".to_string(),
             status: "success".to_string(),
             error: None,

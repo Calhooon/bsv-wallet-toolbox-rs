@@ -201,6 +201,7 @@ impl WalletServices for Bundle {
             "unknown"
         };
         Ok(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "chain".to_string(),
             status: "success".to_string(),
             error: None,

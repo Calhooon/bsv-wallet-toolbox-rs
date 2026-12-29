@@ -25,7 +25,9 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 use crate::lock_utils::{lock_read, lock_write};
-use crate::services::post_answer::{PostAnswer, PostAnswers, Posted, StatusWord, Tally};
+use crate::services::post_answer::{
+    ByIdAnswer, Heard, PostAnswer, PostAnswers, Posted, StatusWord, Tally,
+};
 use crate::services::providers::node_word;
 #[cfg(test)]
 use crate::services::providers::pace::Clock;
@@ -955,24 +957,41 @@ impl WhatsOnChain {
             }
         }
 
+        let mut heard = Vec::new();
         let results: Vec<TxStatusDetail> = txids[..answered]
             .iter()
             .filter_map(|txid| {
                 let entry = all_data.iter().find(|d| d.txid == *txid)?;
-                let (status, depth) = match (entry.error_word(), entry.confirmations) {
-                    (Some(word), None) if says_not_held(word) => ("unknown", None),
+                let (status, depth, answer) = match (entry.error_word(), entry.confirmations) {
+                    (Some(word), None) if says_not_held(word) => {
+                        ("unknown", None, ByIdAnswer::DoesNotHaveIt)
+                    }
                     // An entry with an error word is no word that the
                     // transaction is held or mined, whatever else it
                     // carries, as at the reference.
                     (Some(_), _) => return None,
-                    (None, None) => ("known", Some(0)),
-                    (None, confirmations) => ("mined", confirmations),
+                    (None, None) => (
+                        "known",
+                        Some(0),
+                        ByIdAnswer::of_explorer(StatusWord::ExplorerHasIt),
+                    ),
+                    (None, confirmations) => (
+                        "mined",
+                        confirmations,
+                        ByIdAnswer::of_explorer(StatusWord::ExplorerMined),
+                    ),
                 };
+                heard.push(Heard {
+                    txid: txid.clone(),
+                    instance: "WoC".to_string(),
+                    answer,
+                });
                 Some(TxStatusDetail::new(txid.clone(), status, depth))
             })
             .collect();
 
         Ok(GetStatusForTxidsResult {
+            heard,
             name: "WoC".to_string(),
             status: "success".to_string(),
             error: fault,

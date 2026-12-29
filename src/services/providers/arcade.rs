@@ -42,7 +42,7 @@
 
 use crate::services::broadcast_memory::HeldAncestors;
 use crate::services::post_answer::{
-    txids_or_none, PostAnswer, PostAnswers, Posted, Said, StatusWord, Tally,
+    txids_or_none, ByIdAnswer, Heard, PostAnswer, PostAnswers, Posted, Said, StatusWord, Tally,
 };
 use crate::services::providers::arc::taken_by_word;
 use crate::services::providers::http_client::{self, AnswerRead, Client};
@@ -1203,11 +1203,23 @@ impl Arcade {
         let mut fault = None;
         let mut undecided = HashSet::new();
         let mut results = Vec::with_capacity(txids.len());
+        let mut heard = Vec::with_capacity(txids.len());
+        let mut hear = |txid: &str, answer: ByIdAnswer| {
+            heard.push(Heard {
+                txid: txid.to_string(),
+                instance: self.name.clone(),
+                answer,
+            });
+        };
 
         for txid in txids {
             match answers.get(txid) {
-                Some(Ok(None)) => results.push(TxStatusDetail::new(txid, "unknown", None)),
+                Some(Ok(None)) => {
+                    hear(txid, ByIdAnswer::DoesNotHaveIt);
+                    results.push(TxStatusDetail::new(txid, "unknown", None));
+                }
                 Some(Ok(Some(info))) if info.txid.eq_ignore_ascii_case(txid) => {
+                    hear(txid, ByIdAnswer::of_said(info.said()));
                     results.push(status_detail(txid, info));
                     if matches!(
                         arcade_verdict(&info.tx_status),
@@ -1234,6 +1246,7 @@ impl Arcade {
 
         let nothing_answered = unreachable > 0 && unreachable == txids.len();
         let result = GetStatusForTxidsResult {
+            heard,
             name: self.name.clone(),
             status: if nothing_answered { "error" } else { "success" }.to_string(),
             error: fault.map(|e| {

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::services::post_answer::{PostAnswer, Posted, Said, Tally};
+use crate::services::post_answer::{ByIdAnswer, PostAnswer, Posted, Said, Tally};
 use crate::services::providers::arcade::{
     arc_code_or_none, beef_to_ef_batch_skipping, missing_parent_hint, EfBatchEntry,
 };
@@ -1461,6 +1461,19 @@ impl Arc {
     pub async fn get_tx_data(&self, txid: &str) -> Result<Option<ArcTxInfo>> {
         let document = self.status_document(txid).await?;
         Ok(document.filter(|d| d.txid.eq_ignore_ascii_case(txid)))
+    }
+
+    /// What ARC answers now to a question about `txid` by its id. Its 404 is
+    /// its word that it does not have it; a document about another
+    /// transaction is no word about this one.
+    pub async fn ask_by_id(&self, txid: &str) -> ByIdAnswer {
+        match self.status_document(txid).await {
+            Ok(None) => ByIdAnswer::DoesNotHaveIt,
+            Ok(Some(info)) if info.txid.eq_ignore_ascii_case(txid) => {
+                ByIdAnswer::of_said(info.said())
+            }
+            Ok(Some(_)) | Err(_) => ByIdAnswer::CannotSay,
+        }
     }
 
     /// The document ARC answers for `txid`, whichever transaction it names;

@@ -1,4 +1,5 @@
-//! What each provider hands on of a post (`post_answer`): every real provider client against a local server in the
+//! What each provider hands on of a post and of a question by the id
+//! (`post_answer`): every real provider client against a local server in the
 //! place of its broadcaster.
 
 use std::collections::BTreeSet;
@@ -11,7 +12,7 @@ use super::*;
 use crate::services::already_known_tests::one;
 use crate::services::mock::MockWalletServices;
 use crate::services::post_answer::{
-    PostAnswer, PostInstance, PostInstanceKind, Said, StatusWord, SAID_TEXT_MAX_BYTES,
+    ByIdAnswer, PostAnswer, PostInstance, PostInstanceKind, Said, StatusWord, SAID_TEXT_MAX_BYTES,
 };
 use crate::services::provider_entry_tests::bundle;
 use crate::services::providers::http_client;
@@ -365,6 +366,11 @@ async fn a_refusal_that_names_a_competitor_is_kept_as_named_provider() {
     let document = arcade.get_tx_status(&txid).await.unwrap().unwrap();
     let competitors = Some(vec![COMPETITOR.to_string()]);
     assert_eq!(document.competing_txs, competitors);
+    let asked = arcade.get_status_for_txids(named).await.unwrap();
+    let ByIdAnswer::Says(heard) = asked.answer_by_id("ArcadeV2", &txid) else {
+        panic!("{:?}", asked.heard);
+    };
+    assert_eq!(heard.competing_txs, [COMPETITOR]);
 
     // A field that is no list of texts costs the document nothing.
     let odd = format!(r#"{{"txid":"{txid}","txStatus":"RECEIVED","competingTxs":7}}"#);
@@ -474,7 +480,7 @@ async fn an_orphan_word_is_kept_as_held_and_not_as_taken_provider() {
 }
 
 /// Word, text and code are three values, each as the instance gave it, of a
-/// refused post. An old refusal's code beside a
+/// refused post and of a question by the id. An old refusal's code beside a
 /// newer accepting word changes nothing of that word.
 #[tokio::test]
 async fn a_refusal_hands_on_its_word_its_text_and_its_code_provider() {
@@ -485,8 +491,8 @@ async fn a_refusal_hands_on_its_word_its_text_and_its_code_provider() {
     };
     let refused = document("REJECTED", 467);
     let stale = document("SEEN_ON_NETWORK", 467);
-    let arcade = answering("POST", "/tx", 400, &refused).await;
-    let arc = answering("POST", "/v1/tx", 467, &refused).await;
+    let mut arcade = answering("POST", "/tx", 400, &refused).await;
+    let mut arc = answering("POST", "/v1/tx", 467, &refused).await;
     let by_id = |word: &Said, expected: StatusWord| {
         assert_eq!(word.word, Some(expected));
         assert_eq!(word.text.as_deref(), Some("a reason"));
@@ -497,6 +503,30 @@ async fn a_refusal_hands_on_its_word_its_text_and_its_code_provider() {
         let result = post.post_beef(&beef, named).await.unwrap();
         assert_eq!(result.answer_to(&txid), PostAnswer::Refused, "{name}");
         by_id(said(&result, &txid), StatusWord::Rejected);
+    }
+
+    let path = format!("/tx/{txid}");
+    let v1_path = format!("/v1/tx/{txid}");
+    for (body, word) in [
+        (&refused, StatusWord::Rejected),
+        (&stale, StatusWord::SeenOnNetwork),
+    ] {
+        let a = and_answering(&mut arcade, "GET", &path, 200, body).await;
+        let c = and_answering(&mut arc, "GET", &v1_path, 200, body).await;
+        let asked = Arcade::new(arcade.url(), None, None).unwrap();
+        let asked = asked.get_status_for_txids(named).await.unwrap();
+        let classic = Arc::new(arc.url(), None, None).unwrap();
+        for answer in [
+            asked.answer_by_id("ArcadeV2", &txid),
+            classic.ask_by_id(&txid).await,
+        ] {
+            let ByIdAnswer::Says(answer) = answer else {
+                panic!("{answer:?}");
+            };
+            by_id(&answer, word.clone());
+        }
+        a.remove_async().await;
+        c.remove_async().await;
     }
 
     // At a post: the accepting word is a take, the old code beside it.
@@ -643,6 +673,171 @@ async fn a_receipt_and_a_nodes_take_are_two_words_provider() {
         assert_eq!(word.says_a_node_holds_it(), Some(true));
         assert_eq!(result.taken_by(&txid), Some(Node), "{name}");
     }
+}
+
+/// What `name` answers now to a question about `txid` by its id.
+async fn ask(name: &str, url: &str, txid: &str) -> ByIdAnswer {
+    let named = [txid.to_string()];
+    let base = format!("{url}/");
+    let asked = match name {
+        "ARC" => return Arc::new(url, None, None).unwrap().ask_by_id(txid).await,
+        "ArcadeV2" => {
+            let arcade = Arcade::new(url, None, None).unwrap();
+            arcade.get_status_for_txids(&named).await
+        }
+        "WoC" => {
+            let woc = WhatsOnChain::with_base_url(Chain::Main, url);
+            woc.get_status_for_txids(&named).await
+        }
+        "Bitails" => {
+            let bitails = Bitails::with_base_url(Chain::Main, &base);
+            bitails.get_status_for_txids(&named).await
+        }
+        _ => {
+            let bananablocks = BananaBlocks::with_base_unshared(url);
+            bananablocks.get_status_for_txids(&named).await
+        }
+    };
+    asked.map_or(ByIdAnswer::CannotSay, |a| a.answer_by_id(name, txid))
+}
+
+/// "I do not have it" is a value of its own at each provider, apart from
+/// "I cannot say now" and apart from a word, a refusal among them.
+#[tokio::test]
+async fn not_having_it_is_not_an_error_provider() {
+    let txid = "ab".repeat(32);
+    let other = "cd".repeat(32);
+    let doc = |id: &str, word: &str| format!(r#"{{"txid":"{id}","txStatus":"{word}"}}"#);
+    let woc = |rest: &str| format!(r#"[{{"txid":"{txid}"{rest}}}]"#);
+    let bitails = |id: &str| format!(r#"{{"txid":"{id}","blockHeight":7}}"#);
+    let family = |path: String| {
+        (
+            path,
+            vec![(404, String::new())],
+            vec![
+                (
+                    200,
+                    doc(&txid, "SEEN_ON_NETWORK"),
+                    Some(StatusWord::SeenOnNetwork),
+                ),
+                (200, doc(&txid, "RECEIVED"), Some(StatusWord::Received)),
+                (200, doc(&txid, "REJECTED"), Some(StatusWord::Rejected)),
+            ],
+            vec![
+                (200, doc(&txid, "UNKNOWN")),
+                (200, doc(&txid, "NEVER_HEARD_OF")),
+                (200, doc(&other, "SEEN_ON_NETWORK")),
+            ],
+        )
+    };
+    // (the provider, its path, does not have it, says, cannot say)
+    let index_doc = format!(r#"{{"txid":"{txid}","block_hash":null}}"#);
+    let index_block = format!(
+        r#"{{"txid":"{txid}","block_hash":"{}","block_height":7}}"#,
+        "0f".repeat(32)
+    );
+    let providers = [
+        ("ArcadeV2", "GET", family(format!("/tx/{txid}"))),
+        ("ARC", "GET", family(format!("/v1/tx/{txid}"))),
+        (
+            "WoC",
+            "POST",
+            (
+                "/txs/status".to_string(),
+                vec![(200, woc(r#","error":"unknown""#))],
+                vec![
+                    (200, woc(""), Some(StatusWord::ExplorerHasIt)),
+                    (
+                        200,
+                        woc(r#","confirmations":3"#),
+                        Some(StatusWord::ExplorerMined),
+                    ),
+                ],
+                vec![
+                    (200, woc(r#","error":"timed out""#)),
+                    (200, "[]".into()),
+                    (404, String::new()),
+                ],
+            ),
+        ),
+        (
+            "Bitails",
+            "GET",
+            (
+                format!("/tx/{txid}"),
+                vec![(404, String::new())],
+                vec![
+                    (
+                        200,
+                        format!(r#"{{"txid":"{txid}"}}"#),
+                        Some(StatusWord::ExplorerHasIt),
+                    ),
+                    (200, bitails(&txid), Some(StatusWord::ExplorerMined)),
+                ],
+                vec![(200, bitails(&other))],
+            ),
+        ),
+        (
+            "BananaBlocks",
+            "GET",
+            (
+                format!("/tx/{txid}"),
+                vec![(404, String::new())],
+                vec![
+                    (200, index_doc, Some(StatusWord::ExplorerHasIt)),
+                    (200, index_block, Some(StatusWord::ExplorerMined)),
+                ],
+                vec![],
+            ),
+        ),
+    ];
+    for (name, method, (path, absent, says, mut cannot)) in providers {
+        // Alike at each: a fault, a rate limit, no document.
+        cannot.extend([(500, String::new()), (429, String::new())]);
+        cannot.push((200, "no document".to_string()));
+        for (http, body) in absent {
+            let server = answering(method, &path, http, &body).await;
+            let answer = ask(name, &server.url(), &txid).await;
+            assert_eq!(answer, ByIdAnswer::DoesNotHaveIt, "{name} {http} {body}");
+        }
+        for (http, body, word) in says {
+            let server = answering(method, &path, http, &body).await;
+            let answer = ask(name, &server.url(), &txid).await;
+            let ByIdAnswer::Says(said) = answer else {
+                panic!("{name} {body}: {answer:?}");
+            };
+            assert_eq!(said.word, word, "{name} {body}");
+        }
+        for (http, body) in cannot {
+            let server = answering(method, &path, http, &body).await;
+            let answer = ask(name, &server.url(), &txid).await;
+            assert_eq!(answer, ByIdAnswer::CannotSay, "{name} {http} {body}");
+        }
+        let answer = ask(name, &closed_port().await, &txid).await;
+        assert_eq!(answer, ByIdAnswer::CannotSay, "{name}, nobody there");
+    }
+}
+
+/// The services hand on every source's answer, of a transaction their one
+/// answer leaves out too.
+#[tokio::test]
+async fn the_services_answer_by_the_id_keeps_what_each_source_said() {
+    let txid = "ab".repeat(32);
+    let body = format!(r#"{{"txid":"{txid}","status":0,"txStatus":"RECEIVED"}}"#);
+    let server = answering("GET", &format!("/tx/{txid}"), 200, &body).await;
+    let options = arcade_test_options().with_arcade(server.url(), None);
+    let services = Services::with_options(Chain::Main, options).unwrap();
+    // The explorers' own addresses are refused before any connection here.
+    let asked = services
+        .get_status_for_txids(std::slice::from_ref(&txid), false)
+        .await
+        .unwrap();
+    assert!(asked.results.is_empty(), "{:?}", asked.results);
+    let ByIdAnswer::Says(said) = asked.answer_by_id("ArcadeV2", &txid) else {
+        panic!("{:?}", asked.heard);
+    };
+    assert_eq!(said.word, Some(StatusWord::Received));
+    assert_eq!(asked.answer_by_id("WoC", &txid), ByIdAnswer::CannotSay);
 }
 
 /// A provider whose call is an error, whatever it was asked.

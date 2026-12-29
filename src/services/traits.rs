@@ -13,7 +13,7 @@ use bsv_rs::primitives::{sha256, sha256d};
 use bsv_rs::transaction::{ChainTracker, Transaction};
 
 use super::collection::ServiceCallHistory;
-use super::post_answer::{PostAnswer, PostAnswers, PostInstance};
+use super::post_answer::{ByIdAnswer, Heard, PostAnswer, PostAnswers, PostInstance};
 
 // =============================================================================
 // nLockTime Input Types
@@ -1411,6 +1411,26 @@ pub struct GetStatusForTxidsResult {
     /// Status for each requested txid.
     #[serde(default)]
     pub results: Vec<TxStatusDetail>,
+
+    /// What each instance asked answered of each txid, in the order asked:
+    /// a provider's own from a provider, every one heard from the services,
+    /// a txid that `results` leaves out included. An instance that could not
+    /// say may be left out; read it through [`Self::answer_by_id`]. Not
+    /// serialized.
+    #[serde(skip)]
+    pub heard: Vec<Heard>,
+}
+
+impl GetStatusForTxidsResult {
+    /// What `instance` (the name of `WalletServices::post_instances`, or a
+    /// status source's own) answered of `txid`. One that is not on record
+    /// could not say.
+    pub fn answer_by_id(&self, instance: &str, txid: &str) -> ByIdAnswer {
+        self.heard
+            .iter()
+            .find(|h| h.instance == instance && h.txid == txid)
+            .map_or(ByIdAnswer::CannotSay, |h| h.answer.clone())
+    }
 }
 
 /// The status of a transaction a node holds as an orphan, its parent

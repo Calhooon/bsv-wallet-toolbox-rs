@@ -80,6 +80,7 @@ fn path_at(txid: &str, height: u32) -> (Vec<u8>, String) {
 
 fn statuses(txid: &str, word: &str) -> MockResponse<GetStatusForTxidsResult> {
     MockResponse::Success(GetStatusForTxidsResult {
+        heard: Vec::new(),
         name: "status".to_string(),
         status: "success".to_string(),
         error: None,

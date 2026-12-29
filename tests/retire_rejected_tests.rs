@@ -170,6 +170,7 @@ async fn output_state(storage: &StorageSqlx, output_id: i64) -> (i64, Option<i64
 fn alive_oracle() -> MockWalletServices {
     MockWalletServices::builder()
         .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "MockProvider".to_string(),
             status: "success".to_string(),
             error: None,

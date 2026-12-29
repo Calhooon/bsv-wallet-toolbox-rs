@@ -769,6 +769,7 @@ impl WalletServices for Net {
             })
             .collect();
         Ok(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "WhatsOnChain".into(),
             status: "success".into(),
             error: None,

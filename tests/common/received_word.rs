@@ -91,6 +91,7 @@ pub fn services(paid: &Payment, posts: &[Post], statuses: &[&str]) -> MockWallet
         .collect();
     let status = |status: &&str| {
         MockResponse::Success(GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "a source".to_string(),
             status: "success".to_string(),
             error: None,

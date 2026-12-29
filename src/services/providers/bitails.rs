@@ -25,7 +25,9 @@ use crate::services::providers::node_word;
 use crate::services::providers::pace::Clock;
 use crate::services::providers::pace::RateGate;
 
-use crate::services::post_answer::{PostAnswer, PostAnswers, Posted, StatusWord, Tally};
+use crate::services::post_answer::{
+    ByIdAnswer, Heard, PostAnswer, PostAnswers, Posted, StatusWord, Tally,
+};
 #[cfg(feature = "break-glass-script-history")]
 use crate::services::traits::{
     validate_script_hash, GetScriptHashHistoryResult, ScriptHistoryItem,
@@ -1035,24 +1037,39 @@ impl Bitails {
     /// the fault.
     pub async fn get_status_for_txids(&self, txids: &[String]) -> Result<GetStatusForTxidsResult> {
         let mut results = Vec::new();
+        let mut heard = Vec::new();
         let mut fault: Option<Error> = None;
 
         for (looked_at, txid) in txids.iter().enumerate() {
-            let (status, depth) = match self.get_tx_info(txid).await {
-                Ok(None) => ("unknown", None),
+            let (status, depth, answer) = match self.get_tx_info(txid).await {
+                Ok(None) => ("unknown", None, ByIdAnswer::DoesNotHaveIt),
                 Ok(Some(info)) if !info.txid.eq_ignore_ascii_case(txid) => continue,
-                Ok(Some(info)) if info.block_height.is_some() => ("mined", Some(1)),
-                Ok(Some(_)) => ("known", Some(0)),
+                Ok(Some(info)) if info.block_height.is_some() => (
+                    "mined",
+                    Some(1),
+                    ByIdAnswer::of_explorer(StatusWord::ExplorerMined),
+                ),
+                Ok(Some(_)) => (
+                    "known",
+                    Some(0),
+                    ByIdAnswer::of_explorer(StatusWord::ExplorerHasIt),
+                ),
                 Err(e) if looked_at == 0 => return Err(e),
                 Err(e) => {
                     fault = Some(e);
                     break;
                 }
             };
+            heard.push(Heard {
+                txid: txid.clone(),
+                instance: "Bitails".to_string(),
+                answer,
+            });
             results.push(TxStatusDetail::new(txid.clone(), status, depth));
         }
 
         Ok(GetStatusForTxidsResult {
+            heard,
             name: "Bitails".to_string(),
             status: "success".to_string(),
             error: fault.map(|e| format!("stopped early: {}", e)),

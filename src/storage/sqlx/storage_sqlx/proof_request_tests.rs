@@ -101,6 +101,7 @@ mod tests {
         use crate::services::traits::{GetStatusForTxidsResult, TxStatusDetail};
 
         let status_result = GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "WoC".to_string(),
             status: "success".to_string(),
             error: None,
@@ -187,6 +188,7 @@ mod tests {
         use crate::services::traits::GetStatusForTxidsResult;
 
         let status_result = GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "WoC".to_string(),
             status: "error".to_string(),
             error: Some("HTTP 503".to_string()),
@@ -250,6 +252,7 @@ mod tests {
         use crate::services::traits::{GetStatusForTxidsResult, TxStatusDetail};
 
         let status_result = GetStatusForTxidsResult {
+            heard: Vec::new(),
             name: "WoC".to_string(),
             status: "success".to_string(),
             error: None,

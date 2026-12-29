@@ -180,6 +180,7 @@ fn services(raw: &[u8], proof_of: &str) -> Arc<dyn WalletServices> {
     Arc::new(
         serving(raw, Some(single_leaf_bump(HEIGHT, proof_of)))
             .get_status_for_txids_response(MockResponse::Success(GetStatusForTxidsResult {
+                heard: Vec::new(),
                 name: "status".to_string(),
                 status: "success".to_string(),
                 error: None,
