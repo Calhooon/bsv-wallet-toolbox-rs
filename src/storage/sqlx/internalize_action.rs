@@ -119,6 +119,7 @@ pub async fn internalize_action_internal(
         .map(|i| (display_hex(&i.prev), i.vout))
         .collect();
     let raw_tx = body.raw;
+    let over_unproven = incoming.over_unproven;
     let carried_whole: Vec<_> = incoming.whole.iter().map(display_hex).collect();
     // The spend verifier already checked this root. Only obtain the optional
     // block-hash metadata for storage; never ask the root question again.
@@ -534,7 +535,11 @@ pub async fn internalize_action_internal(
         .execute(&mut *tx)
         .await?;
 
-        result.last_insert_rowid()
+        let id = result.last_insert_rowid();
+        if !proof_stored {
+            super::arrivals::record_on(&mut tx, id, &txid, over_unproven).await?;
+        }
+        id
     };
 
     // Step 8: Add labels

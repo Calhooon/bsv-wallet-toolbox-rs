@@ -195,7 +195,8 @@ pub(crate) async fn settle_received_on(conn: &mut SqliteConnection, txid: &str) 
     // A proof that came while this payment's own stood met no row to hold.
     super::beaten::withhold_held_on(conn, txid).await?;
     write_by_definition_on(conn, &rows).await?;
-    Ok(())
+    // A row written with its proof has no record of how it arrived.
+    super::arrivals::read_unread_on(conn).await
 }
 
 /// THE ONE WRITE THAT HOLDS A RECEIVED ROW THAT WAS COUNTED. Each of `rows`

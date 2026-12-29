@@ -9,6 +9,7 @@ use crate::services::WalletServices;
 use crate::{Error, Result, SpendVerifier};
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32, TxBody};
 use bsv_rs::transaction::{BeefStream, ChainTracker, MerklePath};
+use std::collections::HashSet;
 
 /// Reads `bytes` and refuses them unless they are an AtomicBEEF whose
 /// structure, roots and scripts pass and which carries every transaction
@@ -75,6 +76,8 @@ pub(crate) struct IncomingPayment {
     pub(crate) whole: Vec<Hash32>,
     /// The first entry carried by txid alone.
     pub(crate) by_txid_alone: Option<Hash32>,
+    /// The subject has no BUMP, and nor has a transaction it spends from.
+    pub(crate) over_unproven: bool,
     pub(crate) bump_claim: Option<BumpClaim>,
 }
 
@@ -88,6 +91,7 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
     let mut body = None;
     let mut subject_bump = None;
     let mut whole = Vec::new();
+    let mut proven = HashSet::new();
     let mut alone = None;
     while let Some(element) = stream.next_element().map_err(stream_error)? {
         match element {
@@ -102,6 +106,9 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
                 ..
             } => {
                 whole.push(txid);
+                if bump_index.is_some() {
+                    proven.insert(txid);
+                }
                 if Some(txid) == stream.subject() {
                     body = Some(tx);
                     subject_bump = bump_index;
@@ -111,10 +118,22 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
         }
     }
     let subject = stream.subject();
+    let over = body
+        .as_ref()
+        .is_some_and(|body| over_unproven(subject_bump, body, &proven));
     let mut incoming = incoming_payment(bytes, subject, &bumps, roots, body, subject_bump)?;
     incoming.whole = whole;
     incoming.by_txid_alone = alone;
+    incoming.over_unproven = over;
     Ok(incoming)
+}
+
+/// Does a transaction arrive over a parent with no proof: it has no BUMP of
+/// its own, and spends from a transaction that is not among the `proven`? In a
+/// bundle that passes the check an unproven ancestor at any depth has an
+/// unproven child down to the subject, so the parents tell it all.
+pub(crate) fn over_unproven(bump: Option<u64>, body: &TxBody, proven: &HashSet<Hash32>) -> bool {
+    bump.is_none() && body.inputs.iter().any(|i| !proven.contains(&i.prev))
 }
 
 /// The receive door's refusal of a subject that serializes to exactly 64
@@ -148,6 +167,7 @@ fn incoming_payment(
         roots,
         whole: Vec::new(),
         by_txid_alone: None,
+        over_unproven: false,
         bump_claim,
     })
 }
@@ -179,6 +199,18 @@ pub(crate) fn read_incoming_once(
         _ => None,
     });
     incoming.whole = whole.collect();
+    let proven = read.elements.iter().filter_map(|element| match element {
+        Element::Tx {
+            txid,
+            bump_index: Some(_),
+            ..
+        } => Some(*txid),
+        _ => None,
+    });
+    let subject = subject_at.map(|index| &read.elements[index]);
+    if let Some(Element::Tx { body, .. }) = subject {
+        incoming.over_unproven = over_unproven(subject_bump, body, &proven.collect());
+    }
     incoming.by_txid_alone = read.elements.iter().find_map(|element| match element {
         Element::TxidOnly { txid, .. } => Some(*txid),
         _ => None,
