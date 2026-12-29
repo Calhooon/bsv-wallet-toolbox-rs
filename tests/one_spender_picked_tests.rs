@@ -31,18 +31,33 @@ const NODE: Post = Post::Takes(TakenBy::Node);
 /// The check's own words where the call itself names both.
 const ONE_COIN: &str = "the parent has no unspent output at vout 0";
 
-/// A payment to `root` of one output for each of `worth`, over output 0 of
-/// the parent that `World::paid` spends whole: the two spend one coin.
+/// A payment to `root` of one output for each of `worth`, over the coins that
+/// `World::paid` spends: the two spend one coin.
 fn rival(root: &PrivateKey, worth: &[u64], kept: bool) -> (InternalizeActionArgs, String) {
+    rival_over(
+        root,
+        worth,
+        kept,
+        &beef_paying_parts(common::other_lock()).beef,
+    )
+}
+
+/// [`rival`], over the coins the payment in `of` spends.
+fn rival_over(
+    root: &PrivateKey,
+    worth: &[u64],
+    kept: bool,
+    of: &[u8],
+) -> (InternalizeActionArgs, String) {
     let sender = PrivateKey::random().public_key();
     let suffixes = ["c3VmZml4", "c3VmZml5"];
     let locks = suffixes.map(|suffix| {
         let key = derived_key(root, &sender, "cHJlZml4", suffix);
         LockingScript::from_binary(&p2pkh_bytes(&key)).unwrap()
     });
-    let of = beef_paying_parts(locks[0].clone());
-    let parent = bsv_rs::Txid::from_hex(&of.parent_txid).unwrap();
-    let whole = Beef::from_binary(&of.beef).unwrap();
+    let whole = Beef::from_binary(of).unwrap();
+    let parent = whole.txs().iter().find(|tx| tx.bump_index().is_some());
+    let parent = parent.unwrap().txid();
     let mut tx = Transaction::new();
     tx.set_version(1);
     // Every coin of the parent, as the other payment takes them.
@@ -224,6 +239,33 @@ async fn a_wallet_that_holds_two_payments_of_one_coin_pays_on_and_on() {
             println!("PAID round {round}, {satoshis}: {spends:?}, the pair {pair:?}");
             assert!(of_the_pair(&spends.unwrap(), pair) <= 1);
         }
+    }
+}
+
+/// What a store of ours holds: 15 received payments over one coin and 9 over
+/// another, beside one good coin. All a payment can spend together is one of
+/// each group and the good coin.
+#[tokio::test]
+async fn two_groups_of_payments_each_over_one_coin_are_worth_one_payment_each() {
+    let w = World::new(&[NODE], &["unknown"]).await;
+    let mut groups = [HashSet::new(), HashSet::new()];
+    let apart = spend_beef_apart(5, common::other_lock()).0;
+    let first = beef_paying_parts(common::other_lock()).beef;
+    for (group, (of, count)) in groups.iter_mut().zip([(first, 15), (apart, 9)]) {
+        for _ in 0..count {
+            let payment = rival_over(&w.root, &[WORTH], false, &of);
+            group.insert(w.receives(payment).await);
+        }
+        assert_eq!(group.len(), count);
+    }
+    w.receives(good(&w.root, 5)).await;
+    assert_eq!(w.wallet.balance().await.unwrap().total, 25 * WORTH);
+    let short = w.makes(paying_out(13_490, &[])).await.unwrap_err();
+    assert!(short.contains("have 13500"), "{short}");
+    let spends = w.makes(paying_out(13_000, &[])).await.unwrap();
+    assert_eq!(spends.len(), 3);
+    for group in &groups {
+        assert_eq!(spends.iter().filter(|s| group.contains(*s)).count(), 1);
     }
 }
 
