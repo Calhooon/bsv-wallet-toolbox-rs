@@ -88,8 +88,7 @@ pub(crate) struct CompetitorCheck {
     read: Vec<String>,
     /// The competitor whose checked proof stands, if any.
     pub(crate) standing: Option<StandingCompetitor>,
-    /// A stored checked competitor whose root no tracker answered for, or a
-    /// stored one whose proof row holds no height to ask one of.
+    /// A stored checked competitor whose root no tracker answered for.
     pub(crate) undecided: Option<String>,
     /// The lookup ran on the write and asked no tracker
     /// ([`recorded_check_on`]): `undecided` is a stored proof with no
@@ -256,17 +255,6 @@ fn spending_of(found: Vec<(StoredCompetitor, (String, u32))>) -> Vec<SpendingCom
         .collect()
 }
 
-/// Of `found`, one whose own bytes spend the outpoint it is found at and whose
-/// proof row holds no height: what it proves cannot be asked, so a take beside
-/// it waits.
-fn of_no_height(found: &[(StoredCompetitor, (String, u32))]) -> Option<String> {
-    let mut unread = found
-        .iter()
-        .filter(|((_, height, ..), _)| u32::try_from(*height).is_err());
-    let spending = unread.find(|((txid, _, _, raw, _), at)| spends(txid, raw, at));
-    spending.map(|((txid, ..), _)| txid.clone())
-}
-
 /// The 36 bytes an input spending `outpoint` carries: the source txid in
 /// its wire order (reversed hex) and the vout, little-endian.
 pub(super) fn outpoint_bytes((source, vout): &(String, u32)) -> Option<Vec<u8>> {
@@ -339,7 +327,6 @@ pub(crate) async fn recorded_check_on(
         txid: txid.to_string(),
         outpoints,
         read,
-        undecided: of_no_height(&found),
         unasked: true,
         ..Default::default()
     };
@@ -385,14 +372,13 @@ impl StorageSqlx {
         let found = stored_competitors(&mut conn, txid, &outpoints).await?;
         drop(conn);
         let read = found.iter().map(|((t, ..), _)| t.clone()).collect();
-        let undecided = of_no_height(&found);
         let found = spending_of(found);
         let mut check = CompetitorCheck {
             txid: txid.to_string(),
             outpoints,
             read,
             standing: None,
-            undecided,
+            undecided: None,
             unasked: false,
         };
         for (competitor, height, path, recorded) in found {

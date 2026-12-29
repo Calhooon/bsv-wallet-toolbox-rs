@@ -18,10 +18,11 @@ use super::held_receipt_scope_tests::{
     p_raw, r_raw, read, seed, user, write_word, z_spends_c, Cell, Writer, HEIGHT, PAYMENT, P_HEIGHT,
 };
 use super::reorg_tests::{single_leaf_bump, storage, txid_of};
+use super::storage_sqlx::RetireOutcome;
 use super::sync::{entity_names, get_sync_chunk_internal, process_sync_chunk_internal};
 use super::void_lineage_tests::serving;
 use crate::services::WalletServices;
-use crate::storage::traits::{RequestSyncChunkArgs, SyncOffset};
+use crate::storage::traits::{RequestSyncChunkArgs, SyncOffset, WalletStorageReader};
 use crate::storage::MonitorStorage;
 
 /// A tracker that cannot answer.
@@ -261,32 +262,50 @@ async fn a_take_asks_the_tracker_of_a_proof_row_with_no_record() {
     }
 }
 
-/// A stored competitor's proof whose row holds no height, checked or not: no
-/// tracker can be asked of it, so a take of P waits, and is refused once the
-/// row is put right.
+/// A proof row that holds no height is no evidence, checked or not: a take
+/// beside it is applied, and a payment the status source has is ended by no
+/// retire.
 #[tokio::test]
-async fn a_take_beside_a_competitors_proof_of_no_height_waits() {
+async fn a_competitors_proof_of_no_height_holds_up_no_take_and_ends_no_payment() {
     for recorded in [false, true] {
         for held in ["0.5", "'x'", "-1"] {
-            let c = seed("sending").await;
-            assert!(write_word(&c, Writer::Retire).await);
-            let r = match recorded {
-                true => r_checked(&c).await,
-                false => z_r_proven_unrecorded(&c, HEIGHT).await,
+            let beside = || async {
+                let c = seed("sending").await;
+                let r = match recorded {
+                    true => r_checked(&c).await,
+                    false => z_r_proven_unrecorded(&c, HEIGHT).await,
+                };
+                let sql = format!("UPDATE proven_txs SET height = {held} WHERE txid = '{r}'");
+                super::stored_index_tests::write(&c.s, &sql).await;
+                c
             };
-            let hold = |height: String| {
-                let sql = format!("UPDATE proven_txs SET height = {height} WHERE txid = '{r}'");
-                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(c.s.writer())
-            };
-            hold(held.to_string()).await.unwrap();
-            assert_eq!(take(&c).await, TakeApplied::Withheld, "{held}");
-            assert_eq!(read(&c).await.y_row, "sending", "{held}");
-            hold(HEIGHT.to_string()).await.unwrap();
-            let applied = take(&c).await;
-            assert!(
-                matches!(applied, TakeApplied::Refused { .. }),
-                "{held}: {applied:?}"
-            );
+            let c = beside().await;
+            assert_eq!(take(&c).await, TakeApplied::Applied, "{held}");
+            assert_eq!(read(&c).await.y_row, "unproven", "{held}");
+
+            for word in ["known", "mined"] {
+                let c = beside().await;
+                super::proof_attempt_backstop_tests::word_of(&c.s, &c.p, word);
+                let services = c.s.get_services().unwrap();
+                let said =
+                    c.s.retire_undeliverable_txid(services.as_ref(), &c.p, "invalid")
+                        .await
+                        .unwrap();
+                assert_eq!(said, Some(RetireOutcome::Alive), "{held}, {word}");
+                let got = read(&c).await;
+                assert_eq!(
+                    (got.x_row.as_str(), got.y_row.as_str(), got.y_balance),
+                    ("unproven", "unproven", PAYMENT),
+                    "{held}, {word}"
+                );
+                let change: bool =
+                    sqlx::query_scalar("SELECT spendable FROM outputs WHERE transaction_id = ?")
+                        .bind(c.x_row)
+                        .fetch_one(c.s.pool())
+                        .await
+                        .unwrap();
+                assert!(change, "{held}, {word}: its change stays open");
+            }
         }
     }
 }

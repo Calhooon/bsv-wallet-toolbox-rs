@@ -213,33 +213,28 @@ async fn a_competitors_proof_that_cannot_be_read_holds_up_no_other() {
     }
 }
 
-/// The proof pass writes a proof kept as JSON anew, at the height its row
-/// holds or, where that is 0, its block's: a row that holds no number there is
-/// left as it is.
+/// The proof pass writes a proof kept as JSON anew, with the height, hash and
+/// root of the header its target names where its row holds no height.
 #[tokio::test]
-async fn a_proof_kept_as_json_beside_no_height_is_left_as_it_is() {
-    let (heard, _guard) = Warnings::heard();
-    let s = storage().await;
-    let owed = seed_broadcast(&s, "c1", 0).await.txid;
-    word_of(&s, &owed, "mined");
-    for txid in ["c3".repeat(32), "c5".repeat(32)] {
+async fn a_proof_kept_as_json_beside_no_height_takes_its_targets() {
+    for held in ["0.5", "'x'", "-1"] {
+        let s = storage().await;
+        let owed = seed_broadcast(&s, "c1", 0).await.txid;
+        word_of(&s, &owed, "mined");
+        let txid = "c3".repeat(32);
         let path = serde_json::json!({"index": 0, "txOrId": txid, "target": "d4".repeat(32), "nodes": ["e6".repeat(32)]});
-        let path = path.to_string();
-        insert_proven(&s, &txid, 0, "", &[1], path.as_bytes()).await;
+        insert_proven(&s, &txid, 0, "", &[1], path.to_string().as_bytes()).await;
+        write(&s, &format!("UPDATE proven_txs SET height = {held}")).await;
+        s.synchronize_transaction_statuses().await.unwrap();
+        let services = s.get_services().unwrap();
+        let header = services.hash_to_header(&"d4".repeat(32)).await.unwrap();
+        let anew = format!(
+            "proven_txs WHERE proven_tx_id = 1 AND height = {} AND block_hash = '{}' \
+             AND merkle_root = '{}' AND substr(hex(merkle_path), 1, 2) <> '7B'",
+            header.height, header.hash, header.merkle_root
+        );
+        assert_eq!(count(&s, &anew).await, 1, "{held}");
     }
-    write(
-        &s,
-        "UPDATE proven_txs SET height = 0.5 WHERE proven_tx_id = 1",
-    )
-    .await;
-    s.synchronize_transaction_statuses().await.unwrap();
-    named(&heard, "provenTx 1", "a proof kept as JSON");
-    let as_it_was = "proven_txs WHERE proven_tx_id = 1 AND height = 0.5 AND block_hash = '' \
-                     AND substr(hex(merkle_path), 1, 2) = '7B'";
-    assert_eq!(count(&s, as_it_was).await, 1);
-    let anew = "proven_txs WHERE proven_tx_id = 2 AND height > 0 AND block_hash <> '' \
-                AND substr(hex(merkle_path), 1, 2) <> '7B'";
-    assert_eq!(count(&s, anew).await, 1);
 }
 
 /// The passes over requests: the one that sends, the one that asks for proofs
