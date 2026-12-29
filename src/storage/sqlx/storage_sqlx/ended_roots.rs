@@ -9,9 +9,20 @@
 //! change of a payment built on an ended one, over which no action can be
 //! posted. So the opening writes what is missing ahead of the first call.
 
+use std::time::Duration;
+
+use sqlx::Connection;
+
+use super::super::super::one_wallet::{refusal_on, Asks};
 use super::super::super::stored_rows::{get, Unreadable};
 use super::super::super::{abort_action, contested_change, held, spends};
 use super::{commit, Result, StorageSqlx};
+use crate::error::{Error, StoreBusyReason};
+
+/// How long an opening waits for the writer, and again for the write lock, to
+/// write what it owes: long enough for a write of another process to end, and
+/// half a second at the most for both.
+const LOCK_WAIT: Duration = Duration::from_millis(250);
 
 /// Whether `c`, a transaction that spends a coin of `p`, stands on an ended
 /// payment: `p` failed, and `c` neither `failed` nor `completed` (one not
@@ -125,13 +136,16 @@ impl StorageSqlx {
     /// stands on an ended payment, whose change is withheld from here on. No
     /// payment ends, no coin moves and no service is asked: the review does
     /// the rest. The records themselves say what was written, so the next
-    /// opening finds none missing and writes nothing. A store opened read-only
-    /// is left as it is.
+    /// opening finds none missing and writes nothing.
     ///
-    /// AN ENDED PAYMENT THAT CANNOT BE JUDGED IS LEFT, named in one warning,
-    /// and the others go on: a row on the way to it does not read. The next
-    /// opening meets it again.
-    pub(in crate::storage::sqlx) async fn record_what_stands_on_the_ended(&self) -> Result<()> {
+    /// A HELP, NEVER A CONDITION OF OPENING: it answers no error, whatever it
+    /// meets. An ended payment on whose way a row does not read is left, named
+    /// in one warning, and the others go on. Where the records cannot be
+    /// written (another process holds the write lock past [`LOCK_WAIT`], the
+    /// store was opened read-only, a fault of the file, which the next call
+    /// meets itself) another warning says so. The next opening, or the status
+    /// review, meets again what was left.
+    pub(in crate::storage::sqlx) async fn record_what_stands_on_the_ended(&self) {
         let mut left = Unreadable::default();
         let recorded = self.record_what_is_owed(&mut left).await;
         if let Some((payments, why)) = left.told() {
@@ -142,14 +156,28 @@ impl StorageSqlx {
                 "what stands on an ended payment is not recorded where a row does not read"
             );
         }
-        recorded
+        if let Err(why) = recorded {
+            tracing::warn!(
+                error = %why,
+                marker = "ended_parent_records_not_written",
+                "what stands on the ended payments is not recorded at this opening: the next one, or the status review, does it"
+            );
+        }
     }
 
+    /// The lock is asked for only where there is a record to write.
     async fn record_what_is_owed(&self, left: &mut Unreadable) -> Result<()> {
-        let roots = sqlx::query(NOT_RECORDED).fetch_all(self.pool()).await?;
-        if roots.is_empty() || self.is_read_only().await? {
+        let owed = self.owed(left).await?;
+        if owed.is_empty() {
             return Ok(());
         }
+        self.record_over(owed).await
+    }
+
+    /// The ended payments with a record missing that are over, each with what
+    /// is built on it. One that cannot be judged goes to `left`.
+    async fn owed(&self, left: &mut Unreadable) -> Result<Vec<(i64, spends::Line)>> {
+        let roots = sqlx::query(NOT_RECORDED).fetch_all(self.pool()).await?;
         let mut owed = Vec::new();
         for row in &roots {
             let id: i64 = get(row, "transaction_id")?;
@@ -158,11 +186,27 @@ impl StorageSqlx {
                 Err(why) => left.leave(format!("the ended payment {id} is left: {why}")),
             }
         }
-        if owed.is_empty() {
-            return Ok(());
+        Ok(owed)
+    }
+
+    /// The write, on the store's one writer, which waits for the lock no
+    /// longer than [`LOCK_WAIT`] here. Its connection is not used again: the
+    /// next write opens one that waits as every write does.
+    async fn record_over(&self, owed: Vec<(i64, spends::Line)>) -> Result<()> {
+        let writer = tokio::time::timeout(LOCK_WAIT, self.writer_conn()).await;
+        let mut writer = writer.map_err(|_| Error::StoreBusy {
+            reason: StoreBusyReason::WriterNotAcquired,
+        })??;
+        writer.close_on_drop();
+        let wait = format!("PRAGMA busy_timeout = {}", LOCK_WAIT.as_millis());
+        sqlx::query(sqlx::AssertSqlSafe(wait))
+            .execute(&mut *writer)
+            .await?;
+        let mut write = writer.begin_with("BEGIN IMMEDIATE").await?;
+        if !matches!(self.one_wallet.ask(&mut write, None).await?, Asks::Open) {
+            return Err(refusal_on(&mut write, None).await?);
         }
         let now = chrono::Utc::now();
-        let mut write = self.write_tx().await?;
         for (root, _) in owed {
             let line = spends::built_on(&mut write, &[root]).await?;
             // Another process may have raised it since it was read.

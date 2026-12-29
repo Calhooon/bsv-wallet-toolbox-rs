@@ -12,14 +12,24 @@ mod common;
 mod ended_parent;
 #[path = "common/standing.rs"]
 mod standing;
+#[path = "common/warnings.rs"]
+mod warnings;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bsv_rs::primitives::PrivateKey;
 use bsv_wallet_toolbox_rs::{MonitorStorage, StorageSqlx, Wallet, WalletStorageWriter};
 use ended_parent::*;
 use sqlx::Connection;
 use standing::*;
+
+/// The marker of the warning that says an opening wrote no record.
+const NOT_WRITTEN: &str = "ended_parent_records_not_written";
+
+/// More than an opening takes beside a writer, and less than the five seconds
+/// a call waits for one.
+const AT_ONCE: Duration = Duration::from_secs(2);
 
 /// After the opening alone an action at once takes the good coin that covers
 /// it.
@@ -89,9 +99,10 @@ async fn a_payment_called_mined_is_given_no_record() {
     close(store).await;
 }
 
-/// A store opened read-only is left as it is, and opens.
+/// A store opened read-only is left as it is, opens, and says what it left.
 #[tokio::test]
 async fn a_store_opened_read_only_is_given_no_record() {
+    let (heard, _guard) = warnings::Warnings::heard();
     let file = File::left_as(PROVEN).await;
     let store = file.opened().await;
     let delete = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
@@ -100,7 +111,9 @@ async fn a_store_opened_read_only_is_given_no_record() {
     close(store).await;
     let url = format!("sqlite:{}?mode=ro", file.path);
     let store = StorageSqlx::new(&url).await.unwrap();
+    heard.with("");
     make_available_asking_nobody(&store).await;
+    assert_eq!(heard.with(NOT_WRITTEN).len(), 1);
     assert_eq!(rows(&store).await, before);
     close(store).await;
 }
@@ -145,5 +158,118 @@ async fn a_store_of_this_version_is_given_nothing() {
     for from in pays_from(&store).await {
         assert!([&fund, &g].contains(&&from), "{from}");
     }
+    close(store).await;
+}
+
+/// A store that owes its records: this version opened it once, and none is
+/// there, as an opening by a version that wrote none left it.
+async fn owing() -> File {
+    let file = File::left_as(PROVEN).await;
+    let store = file.opened().await;
+    let delete = "DELETE FROM monitor_events WHERE event = 'inputHeldByAnother'";
+    sqlx::query(delete).execute(store.writer()).await.unwrap();
+    close(store).await;
+    file
+}
+
+/// Where a broadcaster calls C mined nothing is owed: the store opens beside
+/// a process that holds the write lock, at once and saying nothing.
+#[tokio::test]
+async fn an_opening_that_owes_nothing_asks_for_no_lock() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    let file = owing().await;
+    let mut raw = file.raw().await;
+    let mined = "UPDATE broadcast_seen SET status = 'mined' \
+                 WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = 3)";
+    sqlx::query(mined).execute(&mut raw).await.unwrap();
+    raw.close().await.unwrap();
+    heard.with("");
+    let began = Instant::now();
+    let store = file.opened_beside_a_writer().await;
+    println!("opened in {:?}", began.elapsed());
+    assert!(began.elapsed() < AT_ONCE, "{:?}", began.elapsed());
+    assert!(heard.with(NOT_WRITTEN).is_empty());
+    assert!(records(&store).await.is_empty());
+    close(store).await;
+}
+
+/// Beside a process that holds the write lock the store that owes its records
+/// opens without them and says so; a call after the lock is let go writes, and
+/// the next opening records them.
+#[tokio::test]
+async fn an_opening_beside_a_writer_leaves_its_records_to_the_next() {
+    let (heard, _guard) = warnings::Warnings::heard();
+    let file = owing().await;
+    heard.with("");
+    let began = Instant::now();
+    let store = file.opened_beside_a_writer().await;
+    println!("opened in {:?}", began.elapsed());
+    assert!(began.elapsed() < AT_ONCE, "{:?}", began.elapsed());
+    let said = heard.with(NOT_WRITTEN);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(records(&store).await.is_empty());
+    // A later write of this store waits for the lock as long as any does.
+    let wait: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+        .fetch_one(store.writer())
+        .await
+        .unwrap();
+    assert_eq!(wait, 5_000);
+    close(store).await;
+
+    let store = file.opened().await;
+    assert_eq!(records(&store).await.len(), 2);
+    assert!(heard.with(NOT_WRITTEN).is_empty());
+    close(store).await;
+}
+
+/// The file and the time (milliseconds of the epoch) a second process opens at.
+const FILE: &str = "ENDED_PARENT_FILE";
+const AT: &str = "ENDED_PARENT_AT";
+
+/// Two processes open the store that owes its records at one moment: both
+/// open, and each record is there once.
+#[tokio::test]
+async fn two_processes_opening_at_once_record_it_once() {
+    for _ in 0..5 {
+        let file = owing().await;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let at = (now + Duration::from_millis(400)).as_millis().to_string();
+        let open = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["the_process_that_opens", "--exact", "--nocapture"])
+                .env(FILE, &file.path)
+                .env(AT, &at)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let both = [open(), open()];
+        for one in both {
+            let done = one.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            let errors = String::from_utf8_lossy(&done.stderr);
+            assert!(done.status.success(), "{said}\n{errors}");
+            assert!(said.contains("OPENED"), "{said}");
+        }
+        let store = StorageSqlx::open(&file.path).await.unwrap();
+        assert_eq!(records(&store).await.len(), 2);
+        close(store).await;
+    }
+}
+
+/// One process's part; nothing where no test started it.
+#[tokio::test]
+async fn the_process_that_opens() {
+    let (Ok(path), Ok(at)) = (std::env::var(FILE), std::env::var(AT)) else {
+        return;
+    };
+    let at = UNIX_EPOCH + Duration::from_millis(at.parse().unwrap());
+    if let Ok(wait) = at.duration_since(SystemTime::now()) {
+        std::thread::sleep(wait);
+    }
+    let store = StorageSqlx::open(&path).await.unwrap();
+    store.make_available().await.unwrap();
+    println!("OPENED");
     close(store).await;
 }
