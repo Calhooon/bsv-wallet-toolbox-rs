@@ -32,7 +32,7 @@ const UNREAD: &str = "\
 /// Did `txid` arrive in the bundle `beef` over a parent with no proof
 /// ([`over_unproven`])? `None` where the bundle cannot be read, or does not
 /// carry `txid` whole.
-fn read_bundle(beef: &[u8], txid: &str) -> Option<bool> {
+pub(crate) fn read_bundle(beef: &[u8], txid: &str) -> Option<bool> {
     let mut subject: Hash32 = hex::decode(txid).ok()?.try_into().ok()?;
     subject.reverse();
     let mut proven = HashSet::new();

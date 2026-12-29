@@ -269,3 +269,60 @@ pub(crate) fn extract_bump_claim(bump: Option<&MerklePath>, txid: &str) -> Optio
         merkle_path: bump.to_binary().ok()?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{read_incoming_once, read_incoming_payment};
+    use bsv_rs::script::{LockingScript, UnlockingScript};
+    use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
+    use bsv_rs::Txid;
+
+    /// Spends `of`.0 into one output of a script of `script` bytes: four make
+    /// it 64.
+    fn spends(of: &str, script: usize) -> Transaction {
+        let mut tx = Transaction::new();
+        let mut input = TransactionInput::new(Txid::from_hex(of).unwrap(), 0);
+        input.unlocking_script = Some(UnlockingScript::from_binary(&[]).unwrap());
+        tx.inputs_mut().push(input);
+        tx.outputs_mut().push(TransactionOutput {
+            satoshis: Some(1_000),
+            locking_script: LockingScript::from_binary(&vec![0x51; script]).unwrap(),
+            change: false,
+        });
+        tx
+    }
+
+    /// A parent of exactly 64 bytes that the bundle carries with a path counts
+    /// as one with no proof, by each reader: the library answers such an entry
+    /// as one with no path. One of 65 bytes counts as proven.
+    #[test]
+    fn a_parent_of_64_bytes_with_a_path_is_no_proven_parent() {
+        for (script, over) in [(4, true), (5, false)] {
+            let parent = spends(&"33".repeat(32), script);
+            let raw = parent.to_binary();
+            assert_eq!(raw.len(), 60 + script);
+            let child = spends(&parent.id(), 5);
+            let mut beef = Beef::new();
+            let id = Txid::from_hex(&parent.id()).unwrap();
+            let bump = beef.merge_bump(MerklePath::from_coinbase_txid(id, 700_000));
+            beef.merge_raw_tx(raw, Some(bump)).unwrap();
+            beef.merge_raw_tx(child.to_binary(), None).unwrap();
+            let named = beef.find_txid(id).unwrap().bump_index_as_written();
+            assert_eq!(named, Some(bump), "the bundle's bytes carry the path");
+            let mut subject = hex::decode(child.id()).unwrap();
+            subject.reverse();
+            let bytes = [&[1; 4][..], &subject, &beef.to_binary().unwrap()].concat();
+
+            let read = read_incoming_payment(&bytes).unwrap();
+            assert_eq!(read.over_unproven, over, "{script}: at the door");
+            let (read, ..) = read_incoming_once(&bytes).unwrap();
+            assert_eq!(read.over_unproven, over, "{script}: read once");
+            #[cfg(feature = "sqlite")]
+            assert_eq!(
+                crate::storage::sqlx::read_bundle(&bytes, &child.id()),
+                Some(over),
+                "{script}: from the store"
+            );
+        }
+    }
+}

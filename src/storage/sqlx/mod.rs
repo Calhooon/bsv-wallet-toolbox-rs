@@ -39,6 +39,8 @@ mod amounts;
 #[cfg(test)]
 mod amounts_tests;
 mod arrivals;
+#[cfg(test)]
+pub(crate) use arrivals::read_bundle;
 mod beaten;
 mod broadcast_seen;
 #[cfg(test)]
