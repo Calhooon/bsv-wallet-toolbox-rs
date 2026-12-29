@@ -6,6 +6,7 @@ use super::super::held::HeldWord;
 use super::super::spends::built_on;
 use super::super::word_scope::BesideUnchecked;
 use super::stale_proofs::may_be_taken;
+use super::unfail::asked_about_by_unfail;
 use super::WriteOne;
 use super::{
     commit, AuthId, PurgeParams, PurgeResults, Result, ReviewStatusResult, StorageSqlx,
@@ -36,13 +37,19 @@ async fn invalid_word_rows_on(
 /// payment that still stands is left, however old: one with a row that is
 /// live, neither `failed` nor `completed`, whoever's (the condition
 /// `held_receipts::only_held_receipts` counts live rows by). The proof or the
-/// word that ends the payment later is judged beside it.
-const PURGE_ENDED_REQUESTS: &str = "\
-    DELETE FROM proven_tx_reqs \
+/// word that ends the payment later is judged beside it. Left too, however
+/// old, is every request the unfail pass asks about
+/// (`unfail::asked_about_by_unfail`): it alone finds a failed payment that was
+/// mined after all.
+const PURGE_ENDED_REQUESTS: &str = concat!(
+    "DELETE FROM proven_tx_reqs AS r \
     WHERE status IN ('failed', 'invalid', 'doubleSpend') \
       AND updated_at < ? \
       AND NOT EXISTS (SELECT 1 FROM transactions t \
-        WHERE t.txid = proven_tx_reqs.txid AND t.status NOT IN ('failed', 'completed'))";
+        WHERE t.txid = r.txid AND t.status NOT IN ('failed', 'completed')) \
+      AND NOT ",
+    asked_about_by_unfail!(),
+);
 
 /// Check 1's candidates: every row a broadcaster may have taken
 /// (`stale_proofs::may_be_taken`) of a txid whose request reads `invalid`
@@ -372,7 +379,7 @@ impl StorageSqlx {
             }
         }
 
-        // 2. Delete old ended proven_tx_reqs, but of what stands
+        // 2. Delete old ended proven_tx_reqs, but of what stands or is asked about
         if params.purge_failed {
             let result = sqlx::query(PURGE_ENDED_REQUESTS)
                 .bind(cutoff)
@@ -627,7 +634,7 @@ impl StorageSqlx {
         let cutoff = super::before(now, chrono::Duration::days(i64::from(params.max_age_days)));
 
         if params.purge_failed {
-            // Delete old failed/invalid proven_tx_reqs, but of what stands
+            // Delete old ended proven_tx_reqs, but of what stands or is asked about
             let result = sqlx::query(PURGE_ENDED_REQUESTS)
                 .bind(cutoff)
                 .write_on(self)
