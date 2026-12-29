@@ -74,6 +74,15 @@ impl WalletStorageReader for StorageSqlx {
         super::super::received_standing::standing_on(&mut conn, user_id, txid).await
     }
 
+    async fn received_payments(
+        &self,
+        auth: &AuthId,
+    ) -> Result<Vec<crate::storage::ReceivedPayment>> {
+        let user_id = self.user_id_of(auth).await?;
+        let mut conn = self.pool().acquire().await?;
+        super::super::received_standing::payments_on(&mut conn, user_id).await
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,

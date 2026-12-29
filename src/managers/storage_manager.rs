@@ -1849,6 +1849,17 @@ impl WalletStorageReader for WalletStorageManager {
         .await
     }
 
+    async fn received_payments(
+        &self,
+        auth: &AuthId,
+    ) -> Result<Vec<crate::storage::ReceivedPayment>> {
+        self.run_as_reader(|active| async move {
+            let on_active = self.auth_on(&active, auth).await?;
+            active.received_payments(&on_active).await
+        })
+        .await
+    }
+
     async fn find_proven_tx_reqs(
         &self,
         args: FindProvenTxReqsArgs,

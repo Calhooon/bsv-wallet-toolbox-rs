@@ -82,7 +82,8 @@ pub use in_flight::PostInFlight;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use in_flight::{Own, PostsInFlight};
 pub use received::{
-    ReceivedSpend, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWait, ReceivedWord,
+    ReceivedPayment, ReceivedSpend, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWait,
+    ReceivedWord,
 };
 pub use traits::*;
 

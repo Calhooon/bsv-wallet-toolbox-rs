@@ -118,6 +118,22 @@ pub enum ReceivedWait {
     Ended,
 }
 
+/// A received payment that stands
+/// (`WalletStorageReader::received_payments`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ReceivedPayment {
+    /// Its transaction.
+    pub txid: String,
+    /// The amount of its coins the wallet holds, in every basket: those not
+    /// spent, as a listing counts them once the payment is taken. 0 where all
+    /// are spent.
+    pub satoshis: u64,
+    /// Where it stands.
+    pub standing: ReceivedStanding,
+}
+
 impl ReceivedStanding {
     /// Why the wallet's own pick does not offer the coin to an action, one
     /// that names the rule or one that names none; `None`: it is offered. The

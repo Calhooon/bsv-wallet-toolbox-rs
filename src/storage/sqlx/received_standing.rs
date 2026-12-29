@@ -1,5 +1,6 @@
-//! THE READ OF WHERE A RECEIVED PAYMENT STANDS, for a host. Which action may spend its coin, and why not, is
-//! `received_rule.rs`' answer, asked in the same statement. It reads only.
+//! THE READS OF WHERE A RECEIVED PAYMENT STANDS, for a host: one by its txid,
+//! and every one that stands. Which action may spend its coin, and why not, is
+//! `received_rule.rs`' answer, asked in the same statement. They read only.
 //!
 //! The bound values are written `+?`: SQLite plans `= ?` by the value bound
 //! and compiles the statement again at every call, which here costs more than
@@ -7,11 +8,15 @@
 
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
+use super::amounts::IS_COIN;
 use super::beaten::beaten_condition;
+use super::contested_change::{leaving_out, withheld_change_on};
 use super::held_receipts::{checked_proof_condition, node_condition, take_of, RECEIVED_TAKE_KEY};
 use super::received_rule::{spend_columns, spends_of};
-use super::stored_rows::get;
-use crate::storage::{ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord};
+use super::stored_rows::{fits, get, Unreadable};
+use crate::storage::{
+    ReceivedPayment, ReceivedStanding, ReceivedState, ReceivedTake, ReceivedWord,
+};
 use crate::Result;
 
 /// What [`standing_of`] reads of a received row `t`.
@@ -79,4 +84,40 @@ pub(super) async fn standing_on(
         .fetch_optional(&mut *conn)
         .await?;
     row.as_ref().map(standing_of).transpose()
+}
+
+/// The user's received payments that have not ended, the oldest first. The
+/// amount is of the coins a listing counts: free, and not withheld
+/// (`contested_change.rs`).
+pub(super) async fn payments_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<Vec<ReceivedPayment>> {
+    let not_withheld = leaving_out(&withheld_change_on(conn, user_id).await?);
+    let sql = format!(
+        "SELECT t.txid, \
+           (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
+            WHERE o.transaction_id = t.transaction_id AND +o.spendable = 1 \
+              AND {IS_COIN} {not_withheld}) AS satoshis, {} \
+         FROM transactions t \
+         WHERE t.user_id = +? AND t.is_outgoing = 0 AND t.status <> 'failed' \
+           AND t.txid IS NOT NULL \
+         ORDER BY t.transaction_id",
+        columns()
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut left = Unreadable::default();
+    let payments = left.each(&rows, |row| {
+        let txid: String = get(row, "txid")?;
+        Ok(ReceivedPayment {
+            satoshis: fits(&txid, "satoshis", get(row, "satoshis")?)?,
+            standing: standing_of(row)?,
+            txid,
+        })
+    })?;
+    left.warn();
+    Ok(payments)
 }
