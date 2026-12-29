@@ -640,10 +640,10 @@ async fn left_at_29_and_31_days(word: &str, rows: &[&str]) -> [bool; 2] {
 }
 
 #[tokio::test]
-async fn the_purge_deletes_at_its_age_a_request_reading_failed() {
+async fn the_purge_deletes_at_its_age_a_request_reading_failed_beside_no_failed_row() {
     for rows in ROWS {
         let left = left_at_29_and_31_days("failed", rows).await;
-        assert_eq!(left, [true, false], "{rows:?}");
+        assert_eq!(left, [true, rows.contains(&"failed")], "{rows:?}");
     }
 }
 
@@ -661,9 +661,10 @@ async fn the_purge_deletes_at_its_age_an_invalid_request_of_no_transaction() {
 }
 
 /// Of ended requests past the age, each word beside each set of rows, the
-/// purge leaves those the pass asks about and no other.
+/// purge leaves those the pass asks about, those beside a failed payment and
+/// no other.
 #[tokio::test]
-async fn the_purge_leaves_what_the_pass_asks_about_and_nothing_else() {
+async fn the_purge_leaves_what_the_pass_asks_about_and_what_a_failed_payment_has() {
     let mut of = Vec::new();
     for word in ["failed", "invalid", "doubleSpend"] {
         of.extend(ROWS.map(|rows| (word, rows)));
@@ -677,7 +678,8 @@ async fn the_purge_leaves_what_the_pass_asks_about_and_nothing_else() {
     purge(&store).await;
     for (txid, of) in txids.iter().zip(&of) {
         let left = request(&store, txid).await.is_some();
-        assert_eq!(left, asked.contains(txid), "{of:?}");
+        let kept = asked.contains(txid) || of.1.contains(&"failed");
+        assert_eq!(left, kept, "{of:?}");
     }
     assert_eq!(asked.len(), 6, "{asked:?}");
 }

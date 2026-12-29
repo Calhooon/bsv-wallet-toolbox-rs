@@ -32,16 +32,14 @@ async fn invalid_word_rows_on(
     super::super::word_scope::rows_a_word_ends_on(conn, &candidates, ask, unchecked, now).await
 }
 
-/// Both purges' delete of ended requests, by their age, which runs from the end
-/// of the payment (`ended_line` stamps the request). The request of a
-/// payment that still stands is left, however old: one with a row that is
-/// live, neither `failed` nor `completed`, whoever's (the condition
-/// `held_receipts::only_held_receipts` counts live rows by). The proof or the
-/// word that ends the payment later is judged beside it. Left too, however
-/// old, is every request the unfail pass asks about
-/// (`unfail::asked_about_by_unfail`): it alone finds a failed payment that was
-/// mined after all. That is asked first: the rows it keeps are read again by
-/// every purge.
+/// Both purges' delete of ended requests, by their age. Left, however old, is
+/// one with a row of its transaction that is not `completed`: of a payment
+/// that stands, whose proof or end is judged beside it later, and of one that
+/// ended, whose bundle and whose every word it holds. Left too is every
+/// request the unfail pass asks about (`unfail::asked_about_by_unfail`), a
+/// `doubleSpend` one beside any row or none: it alone finds a failed payment
+/// that was mined after all. That is asked first: the rows it keeps are read
+/// again by every purge.
 const PURGE_ENDED_REQUESTS: &str = concat!(
     "DELETE FROM proven_tx_reqs AS r \
     WHERE status IN ('failed', 'invalid', 'doubleSpend') \
@@ -49,7 +47,7 @@ const PURGE_ENDED_REQUESTS: &str = concat!(
       AND NOT ",
     asked_about_by_unfail!(),
     " AND NOT EXISTS (SELECT 1 FROM transactions t \
-        WHERE t.txid = r.txid AND t.status NOT IN ('failed', 'completed'))",
+        WHERE t.txid = r.txid AND t.status <> 'completed')",
 );
 
 /// Check 1's candidates: every row a broadcaster may have taken
@@ -655,10 +653,12 @@ impl StorageSqlx {
             // TS uses DELETE (not UPDATE SET NULL) because raw_tx is NOT NULL.
             let result = sqlx::query(
                 r#"
-                DELETE FROM proven_tx_reqs
+                DELETE FROM proven_tx_reqs AS r
                 WHERE status = 'completed'
                   AND proven_tx_id IS NOT NULL
                   AND updated_at < ?
+                  AND NOT EXISTS (SELECT 1 FROM transactions t
+                                  WHERE t.txid = r.txid AND t.status = 'failed')
                 "#,
             )
             .bind(cutoff)
