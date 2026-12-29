@@ -104,6 +104,11 @@ nothing" by every broadcaster it reached.
 | Bitails | an entry with the node's error code `-25` or `-26` AND a text that is a refusal the crate knows: `missing-inputs`, a conflict's reason (`txn-mempool-conflict`, alone or as `txn-mempool-conflict: double spend`), or a reject code of 16, 64, 65, 66 or 258 with its reason | holds: a take, `-27`, a text that says the node has it. Not known: `-25` or `-26` with no text or any other text, any other code (`ECONNREFUSED`, `ECONNRESET`), a status other than 200 or 201, a body that does not read |
 | any | | not known: a timeout, a failed call, an answer that does not name the transaction |
 
+`holding` is what the abort reads. Beside it each result says what the
+broadcaster answered to that very post (`PostBeefResult::answers`,
+`src/services/post_answer.rs`): never left, refused, has, took, or not known.
+No rule of the store reads it yet.
+
 A host reads the state with `WalletStorageReader::post_record`: `in_flight`, a
 post is out in this process now and its words will come; `unanswered` without
 it, only the next post settles the payment; `answers`, each broadcaster's word,

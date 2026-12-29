@@ -67,7 +67,7 @@ refusals and a loopback handshake, and run in the integration target with
 
 ## Outward bounds
 
-Every door's client is `providers/http_client.rs`'s `Client` in every build (production wraps reqwest; test and bench builds add #182's check and the loopback table). A door's builder sets `connect_timeout(CONNECT_TIMEOUT)` (10 s), its total time (`timeout`) and `answer_limit(<door's bound>)`; `Response::bytes`, `text` and `json` read chunk by chunk and stop past the bound with `RequestError::TooLarge` (a declared length past it stops before any read), which converts to `Error::NetworkError` (transient in the ladders, as a timeout). A door's own read closure is applied through `AnswerRead::or_door`, which keeps the door's mapping for every other fault and hands an answer past the bound on as that network fault, never a parse or "invalid" error. The bounds (`http_client.rs` constants): `TX_ANSWER_MAX_BYTES` 64 MiB (WhatsOnChain, Bitails, BananaBlocks: one 32 MiB transaction as hex), `STATUS_ANSWER_MAX_BYTES` 8 MiB (ARC, Arcade REST), `HEADER_ANSWER_MAX_BYTES` 4 MiB (BHS, Chaintracks, the explorer header fallback), `RATES_ANSWER_MAX_BYTES` 256 KiB (fiat rates), `STORAGE_ANSWER_MAX_BYTES` 16 MiB (the storage client's unauthenticated door). The Arcade event stream has a connect time and no total time; `SseFrameParser` caps a line and a frame's data at `SSE_LINE_MAX_BYTES` (1 MiB), after which `stream_once` ends that connection with `NetworkError` and `arcade_events`' loop reconnects. A client built with no `answer_limit` reads whole (the lookups, which have their own bounds). Witnesses: `outward_bounds_tests.rs` (a raw loopback listener that stalls, streams without end and counts what it wrote, or answers at the bound).
+Every door's client is `providers/http_client.rs`'s `Client` in every build (production wraps reqwest; test and bench builds add #182's check and the loopback table). A door's builder sets `connect_timeout(CONNECT_TIMEOUT)` (10 s), its total time (`timeout`) and `answer_limit(<door's bound>)`; `Response::bytes`, `text` and `json` read chunk by chunk and stop past the bound with `RequestError::TooLarge` (a declared length past it stops before any read), which converts to `Error::NetworkError` (transient in the ladders, as a timeout). A door's own read closure is applied through `AnswerRead::or_door`, which keeps the door's mapping for every other fault and hands an answer past the bound on as that network fault, never a parse or "invalid" error. The bounds (`http_client.rs` constants): `TX_ANSWER_MAX_BYTES` 64 MiB (WhatsOnChain, Bitails, BananaBlocks: one 32 MiB transaction as hex), `STATUS_ANSWER_MAX_BYTES` 8 MiB (ARC, Arcade REST), `HEADER_ANSWER_MAX_BYTES` 4 MiB (BHS, Chaintracks, the explorer header fallback), `RATES_ANSWER_MAX_BYTES` 256 KiB (fiat rates), `STORAGE_ANSWER_MAX_BYTES` 16 MiB (the storage client's unauthenticated door). The Arcade event stream has a connect time and no total time; `SseFrameParser` caps a line and a frame's data at `SSE_LINE_MAX_BYTES` (1 MiB), after which `stream_once` ends that connection with `NetworkError` and `arcade_events`' loop reconnects. A provider posts with `posting_client`: the same bounds, no redirect followed and no second try by reqwest itself, so a call is one request. A client built with no `answer_limit` reads whole (the lookups, which have their own bounds). Witnesses: `outward_bounds_tests.rs` (a raw loopback listener that stalls, streams without end and counts what it wrote, or answers at the bound).
 
 ## Architecture
 
@@ -94,6 +94,7 @@ Every door's client is `providers/http_client.rs`'s `Client` in every build (pro
 | File | Lines | Purpose |
 |------|-------|---------|
 | `mod.rs` | 183 | Module root with re-exports, `ServicesOptions` config, `Chain` re-export |
+| `post_answer.rs` | - | What a broadcaster answered to a post and to a question by the id, as typed values |
 | `traits.rs` | 884 | `WalletServices` trait, `NLockTimeInput`, all result types, helper functions |
 | `services.rs` | 1210 | `Services` struct implementing `WalletServices` with multi-provider orchestration |
 | `collection.rs` | 762 | `ServiceCollection<S>` failover container with call history and adaptive timeouts |
@@ -728,6 +729,45 @@ Bitails with `-26` is recorded. The node's "I have it" is read twice: loosely
 for `Holds` (`has_it`, the words anywhere), strictly for a take (`takes`, below).
 Witnesses: `holding_tests.rs`.
 
+## What a broadcaster answered to a post, and to a question by the id
+
+`post_answer.rs`: facts as typed values, beside the entries, which decide the
+outcome and are read as before. A provider that does not say leaves
+"not known"; nothing here says what follows from an answer.
+
+`PostBeefResult::answers`, read by `answer_to(txid)`, has one `TxAnswer` for
+each transaction the post named and each unproven one of its bundle:
+
+| `PostAnswer` | When |
+|---|---|
+| `NeverLeft` | the request was never built or no connection was made (`RequestError::NotSent`, set where the error is made, by a `posting_client` alone); the provider gave up ahead of its request (a bundle that does not convert or parse, a rung closed by an earlier 429); every transaction proven; the transaction left out of what was sent (an explorer is sent the named ones alone, Arcade's and ARC's reduced sends leave out what they have seen) |
+| `Refused` | the post itself refused and nothing kept: Arcade's 400 to `/tx`, ARC's 460 to 469 (but a check that timed out), an explorer's node's refusal, a conflict and missing inputs included |
+| `Has` | an orphan or a double-spend word, `UNKNOWN`, a refusing word inside a 2xx, a member of an accepted batch |
+| `Took` | every other word the broadcaster defines; an explorer's success, already known included |
+| `NotKnown` | everything else: a 5xx, a 429, a timeout, a refused batch, an answer that does not parse or is about another transaction |
+
+`said` is the answer's word (`StatusWord`), reason text and code, three values,
+none made from another, and the competitors it named; read the word first.
+`heard` is what a question right after the post answered (a batch member's
+status read), and is no answer to the post. Over several tries of one post
+(`Tally`), a later one closes nothing an earlier one left open.
+`answers.not_called` names the instances after one that ended the post.
+`StatusWord::says_a_node_holds_it` and `TakenBy` are two questions: an orphan
+word and `ACCEPTED_BY_NETWORK` say that a node holds it, and are no node's take.
+
+`GetStatusForTxidsResult::heard`, read by `answer_by_id(instance, txid)`, keeps
+each source's `ByIdAnswer`: `DoesNotHaveIt` (a 404; at WhatsOnChain the entry's
+error `unknown` or `not found`), `Says` its word, or `CannotSay`. The services
+keep it for a txid their one answer leaves out too. ARC is no status source:
+`Arc::ask_by_id`.
+
+`WalletServices::post_instances` lists the instances a post goes to, once each,
+by the name their results carry (`ArcadeV2`, `arcTaal`, `arcGorillaPool`,
+`Bitails`, `WoC`), with their kind; `None` is "not known" and closes nothing.
+The memory's rows and the call history keep the collection's names
+(`WhatsOnChain`, `TaalArcBeef`, `GorillaPoolArcBeef`). Witnesses:
+`post_answer_tests.rs`.
+
 ## Whose word a success is
 
 `PostTxResultForTxid::taken_by` (`TakenBy`) says beside a success whose word it
@@ -835,4 +875,6 @@ when one is attached (`WalletServices::set_broadcast_memory`; the `Wallet`, the 
   its answer names `accepted` and the package's other transactions `handed`. Witnesses:
   `tests/memory_word_tests.rs`, `tests/broadcast_memory_tests.rs`. SSE/webhook seen reports record `seen` for
   the reporting plane; proofs record `mined` for `network` (counts for every provider).
+- A double-spend word is `doubleSpend` in the memory, neither `rejected` nor a take: the
+  broadcaster keeps both transactions. The ancestor goes back into the package beside it.
 - No memory attached = full package, static order: nothing changes for existing callers.
