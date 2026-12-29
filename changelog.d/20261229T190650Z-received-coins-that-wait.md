@@ -1,0 +1,8 @@
+### Changed, breaking
+
+- A host can say, before it asks, whether a spend will be offered a received coin, and why not. No rule moved: what is counted, offered, held or refused, and every refusal's text, is as it was, and the read asks the rule itself.
+  - `ReceivedStanding` (`WalletStorageReader::received_standing`) has two new fields, `plain` for an action that names no rule and `named` for one that names `underReceivedRule`. Each is a `ReceivedSpend`: `from`, the least word its coin is spent from, and `waits`, why such an action is refused the coin now, `None` where it may spend it.
+  - `ReceivedWait` is the list of reasons, each with a sentence for a person (`said()`): `Setting` (the host's setting asks for the checked proof), `OverUnproven` (it arrived over a transaction with no proof), `ArrivalNotKnown`, `Beaten` (another transaction's checked proof), `NoNode` (held, or held again), `BuiltOnLost` (built on another received payment that is beaten or that no node holds), `NotCounted` and `Ended`.
+  - `ReceivedStanding::pick_waits(names_the_rule)` answers the same for a coin the action does not name: the wallet's own pick takes only what is counted, so a payment still held answers `NotCounted` there.
+  - `WalletStorageReader::received_payments(auth)` is new: every received payment that has not ended, each a `ReceivedPayment` of its txid, the amount of its coins the wallet holds and its standing. `StorageSqlx` answers, `WalletStorageManager` for its active store, and a remote store refuses it as it refuses `received_standing`. It reads only and asks no service.
+  - Hosts: `ReceivedStanding` is `#[non_exhaustive]`: a host that builds one, or takes one apart without `..`, no longer compiles.
