@@ -6,9 +6,9 @@
 //! The receive door writes it with a row that waits for its proof. One an
 //! earlier version or a sync wrote, or whose proof was taken away, has none:
 //! it is read once from the bundle the row keeps (`transactions.input_beef`),
-//! at the opening of the store, in the sync's write or in the write that takes
-//! the proof. A bundle that cannot be read is recorded as over a parent with no
-//! proof.
+//! at the opening of a store that can be written, in the sync's write or in the
+//! write that takes the proof. A bundle that cannot be read is recorded as over
+//! a parent with no proof.
 
 use std::collections::HashSet;
 
@@ -116,14 +116,19 @@ pub(super) async fn read_unread_on(conn: &mut SqliteConnection) -> Result<()> {
 
 impl StorageSqlx {
     /// At an opening: the rows an earlier version left. Where there is none
-    /// nothing is written, nor to a store opened read-only. Answers how many
-    /// bundles were read.
+    /// nothing is written. A store opened read-only could not record what a
+    /// bundle tells, so none is read there, and the arrival stays not known.
+    /// Answers how many bundles were read.
     pub(super) async fn read_arrivals(&self) -> Result<usize> {
+        let sql = format!("SELECT EXISTS ({UNREAD})");
+        let waits: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(self.pool())
+            .await?;
+        if !waits || self.is_read_only().await? {
+            return Ok(0);
+        }
         let read = unread_on(&mut *self.pool().acquire().await?).await?;
         let bundles = read.len();
-        if read.is_empty() || self.is_read_only().await? {
-            return Ok(bundles);
-        }
         let mut tx = self.write_tx().await?;
         for (id, txid, over) in read {
             record_on(&mut tx, id, txid.as_deref(), over).await?;
