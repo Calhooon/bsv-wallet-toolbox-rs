@@ -10,7 +10,8 @@ use crate::{Error, Result};
 use bsv_rs::transaction::beef_stream::{Element, Hash32, SpendRefusal};
 use std::collections::{HashMap, HashSet};
 
-type Coin = (Hash32, u32);
+/// A coin: its maker's txid and the output's number.
+pub(crate) type Coin = (Hash32, u32);
 
 /// An input of an unproven transaction.
 struct CoinSpend {
@@ -73,7 +74,7 @@ impl CoinSpends {
 
     /// Refuses the first unproven transaction that spends a coin another one
     /// has.
-    pub(super) fn refuse_a_second_spender(&self) -> Result<()> {
+    pub(crate) fn refuse_a_second_spender(&self) -> Result<()> {
         let mut has: HashMap<Coin, Hash32> = self.proven.iter().copied().collect();
         // An entry with no proof of a transaction another entry proves.
         let proven: HashSet<Hash32> = self.proven.iter().map(|(_, by)| *by).collect();
@@ -89,17 +90,86 @@ impl CoinSpends {
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 mod of_a_store {
     use super::*;
-    use bsv_rs::transaction::BeefStream;
+    use bsv_rs::primitives::encoding::Reader;
+    use bsv_rs::transaction::{Beef, BeefStream, Transaction};
+
+    impl CoinSpends {
+        /// What a bundle's transactions spend, from its bytes.
+        pub(crate) fn add_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+            // An entry names a BUMP by its place in its own bundle.
+            self.paths.clear();
+            for element in BeefStream::new(bytes) {
+                self.read(&element.map_err(super::super::stream_error)?);
+            }
+            Ok(())
+        }
+
+        /// The same of a bundle in hand, its bytes not written nor read
+        /// again: a refusal's offset is not known here.
+        pub(crate) fn add_held(&mut self, beef: &Beef) -> Result<()> {
+            for entry in beef.txs() {
+                let coins = match (entry.tx(), entry.raw_tx()) {
+                    (Some(tx), _) => inputs_of(tx)?,
+                    (None, Some(raw)) => inputs_in(raw)?,
+                    (None, None) => continue,
+                };
+                let by = entry.txid();
+                let path = entry.bump_index().and_then(|at| beef.bumps().get(at));
+                let by_wire = *by.as_wire_bytes();
+                if path.is_some_and(|path| path.contains(by)) {
+                    let spends = coins.into_iter().map(|coin| (coin, by_wire));
+                    self.proven.extend(spends);
+                    continue;
+                }
+                let spends = coins.into_iter().enumerate();
+                self.unproven.extend(spends.map(|(vin, coin)| CoinSpend {
+                    by: by_wire,
+                    vin,
+                    at: 0,
+                    coin,
+                }));
+            }
+            Ok(())
+        }
+
+        pub(crate) fn proven(&self) -> impl Iterator<Item = (Coin, Hash32)> + '_ {
+            self.proven.iter().copied()
+        }
+
+        pub(crate) fn unproven(&self) -> impl Iterator<Item = (Coin, Hash32)> + '_ {
+            self.unproven.iter().map(|spend| (spend.coin, spend.by))
+        }
+    }
+
+    fn inputs_of(tx: &Transaction) -> Result<Vec<Coin>> {
+        let mut coins = Vec::with_capacity(tx.inputs().len());
+        for input in tx.inputs() {
+            coins.push((input.get_source_txid_bytes()?, input.source_output_index));
+        }
+        Ok(coins)
+    }
+
+    /// The coins the bytes of a transaction spend, its scripts passed over.
+    fn inputs_in(raw: &[u8]) -> Result<Vec<Coin>> {
+        let mut reader = Reader::new(raw);
+        reader.read_u32_le()?;
+        let mut coins = Vec::new();
+        for _ in 0..reader.read_var_int()? {
+            let mut from = [0u8; 32];
+            from.copy_from_slice(reader.read_bytes(32)?);
+            coins.push((from, reader.read_u32_le()?));
+            let script = reader.read_var_int_num()?;
+            reader.read_bytes(script)?;
+            reader.read_u32_le()?;
+        }
+        Ok(coins)
+    }
 
     /// The check over `bundles` as one.
     pub(crate) fn one_coin_once(bundles: &[&[u8]]) -> Result<()> {
         let mut spends = CoinSpends::default();
         for bytes in bundles {
-            // An entry names a BUMP by its place in its own bundle.
-            spends.paths.clear();
-            for element in BeefStream::new(*bytes) {
-                spends.read(&element.map_err(super::super::stream_error)?);
-            }
+            spends.add_bytes(bytes)?;
         }
         spends.refuse_a_second_spender()
     }

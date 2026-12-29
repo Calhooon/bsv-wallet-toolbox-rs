@@ -1,5 +1,7 @@
 //! Two unproven spenders of one coin, where the store holds one of them or
-//! both: the create door refuses the bundle in every order, nothing written;
+//! both: the create door refuses an action that names a coin of each, in every
+//! order of the caller's bundle, nothing written; one that names neither is
+//! made over one of them, or is short of funds;
 //! a post of two such stored actions goes out and each reads what the
 //! broadcaster says of it.
 
@@ -105,8 +107,11 @@ async fn spent_together(
     (created.map(|_| ()), wrote)
 }
 
+/// The call names a coin of each of the two: no pick can go around what it
+/// names, so it is refused, by the caller's bundle in every order and with no
+/// bundle over a store that holds both.
 #[tokio::test]
-async fn an_action_over_two_spenders_of_one_coin_is_refused_whoever_holds_them() {
+async fn an_action_that_names_two_spenders_of_one_coin_is_refused_whoever_holds_them() {
     let caller = [Some([0, 1]), Some([1, 0])];
     let mut taken = Vec::new();
     for read_once in [true, false] {
@@ -133,6 +138,60 @@ async fn an_action_over_two_spenders_of_one_coin_is_refused_whoever_holds_them()
         }
     }
     assert!(taken.is_empty(), "{taken:#?}");
+}
+
+/// The store holds both, each with a coin of the wallet's change, and the call
+/// names neither and brings no bundle: what one of them covers is made over
+/// one, and what only the two would cover is a shortfall of what can be spent
+/// together, nothing written.
+#[tokio::test]
+async fn an_action_that_names_neither_of_two_stored_spenders_is_made_over_one() {
+    for (one_coin, satoshis) in [(true, 1_000), (true, 10_000), (false, 10_000)] {
+        let (storage, user_id) = store().await;
+        let (two, proof, tracker) = rivals(one_coin);
+        for tx in &two {
+            hold(&storage, user_id, tx, &proof).await;
+        }
+        let basket = storage.find_or_create_default_basket(user_id).await;
+        sqlx::query(
+            "UPDATE outputs SET type = 'P2PKH', change = 1, provided_by = 'storage', \
+             purpose = 'receive', derivation_prefix = 'cA==', derivation_suffix = 'cw==', \
+             basket_id = ?",
+        )
+        .bind(basket.unwrap().basket_id)
+        .execute(storage.writer())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT OR REPLACE INTO broadcast_seen (txid, provider, status, seen_at) \
+             SELECT txid, 'a node', 'seen', CURRENT_TIMESTAMP FROM transactions",
+        )
+        .execute(storage.writer())
+        .await
+        .unwrap();
+        let before = rows(&storage).await;
+        let args = json!({
+            "description": "a plain payment",
+            "outputs": [{ "lockingScript": "51", "satoshis": satoshis,
+                "outputDescription": "the recipient" }],
+        });
+        let args = serde_json::from_value(args).unwrap();
+        let made = create_action_internal(&storage, Some(&tracker), user_id, args).await;
+        let wrote = rows(&storage).await - before;
+        let case = format!("one coin {one_coin}, {satoshis}: {wrote} rows");
+        match made {
+            Ok(made) => {
+                assert!(satoshis == 1_000 || !one_coin, "{case}");
+                assert_eq!(made.inputs.len(), if one_coin { 1 } else { 2 }, "{case}");
+                assert_eq!(made.inputs[0].source_txid, two[0].id(), "the older");
+            }
+            Err(Error::InsufficientFunds { available, .. }) => {
+                assert!(one_coin && satoshis == 10_000, "{case}");
+                assert_eq!((available, wrote), (8_000, 0), "{case}");
+            }
+            Err(other) => panic!("{case}: {other:?}"),
+        }
+    }
 }
 
 /// The coin's maker in the caller's BEEF as a proven txid with no bytes: the
