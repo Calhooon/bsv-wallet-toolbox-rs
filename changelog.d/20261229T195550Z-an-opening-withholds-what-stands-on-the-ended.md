@@ -1,0 +1,3 @@
+### Fixed
+
+- A wallet upgraded from an earlier version pays at once from its first call where an old payment of its failed under one built on it. Such a store offered the later payment's change, over which nothing can be posted, so every `createAction` posted at once was refused with `Failed ancestor`, though another coin covered it, until the first status review, and for good on a host that runs none. Opening the store now withholds that change, as the review does, and the action takes the good coin. The opening asks no service, ends no payment and gives back no coin; the next one writes nothing, and a store opened read-only is left as it is.
