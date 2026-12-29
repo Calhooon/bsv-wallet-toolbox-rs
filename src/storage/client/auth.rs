@@ -227,8 +227,7 @@ pub fn create_simple_nonce() -> String {
 pub fn current_timestamp_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Validates a timestamp is within acceptable range.
@@ -238,18 +237,18 @@ pub fn validate_timestamp(timestamp: u64) -> Result<()> {
     let now = current_timestamp_ms();
 
     // Check if timestamp is too old
-    if now > timestamp && now - timestamp > MAX_TIMESTAMP_AGE_MS {
+    let age = now.saturating_sub(timestamp);
+    if age > MAX_TIMESTAMP_AGE_MS {
         return Err(Error::AccessDenied(format!(
-            "Request timestamp too old: {} ms ago",
-            now - timestamp
+            "Request timestamp too old: {age} ms ago"
         )));
     }
 
     // Check if timestamp is too far in the future (allow 1 minute for clock skew)
-    if timestamp > now && timestamp - now > 60_000 {
+    let ahead = timestamp.saturating_sub(now);
+    if ahead > 60_000 {
         return Err(Error::AccessDenied(format!(
-            "Request timestamp in future: {} ms ahead",
-            timestamp - now
+            "Request timestamp in future: {ahead} ms ahead"
         )));
     }
 

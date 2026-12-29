@@ -85,7 +85,7 @@ impl Stored {
             .storage
             .find_outputs(&self.auth, FindOutputsArgs::default())
             .await;
-        reads.push(found.map(|outputs| outputs[0].sequence_number));
+        reads.push(found.map(|found| found.first().and_then(|output| output.sequence_number)));
         let by_outpoint = self
             .storage
             .find_output_by_outpoint(self.auth.user_id.unwrap(), &self.txid, 0)
@@ -170,18 +170,22 @@ async fn every_reader_returns_a_legacy_negative_as_its_u32() {
     }
 }
 
-/// A value outside both the u32 and the i32 range is a decode error, not a
-/// panic; the allocator reads it leniently, as it reads every optional column.
+/// A value outside both the u32 and the i32 range: the read of that one row is
+/// an error; the listing leaves the row out, a copy sends it with none, and the
+/// allocator reads it as none.
 #[tokio::test]
-async fn every_reader_refuses_an_out_of_range_sequence_number() {
+async fn an_out_of_range_sequence_number_is_an_error_of_its_own_row_alone() {
     let s = stored(0).await;
     for stored in [i64::from(u32::MAX) + 1, i64::from(i32::MIN) - 1] {
         s.set(stored).await;
         let reads = s.read_all().await;
-        let (strict, lenient) = reads.split_at(reads.len() - 1);
-        for (reader, read) in strict.iter().enumerate() {
-            assert!(read.is_err(), "reader {reader}, stored {stored}: {read:?}");
-        }
-        assert!(matches!(lenient, [Ok(None)]), "allocator: {lenient:?}");
+        let [Ok(None), Err(own), Ok(None), Ok(None)] = &reads[..] else {
+            panic!("stored {stored}: {reads:?}");
+        };
+        assert!(
+            own.to_string()
+                .contains("the row of output 1 cannot be read"),
+            "{own}"
+        );
     }
 }

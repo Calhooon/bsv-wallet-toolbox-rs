@@ -85,7 +85,7 @@ impl PostsInFlight {
     /// A guard over `txids`, for one post.
     pub(crate) fn guard(self: &Arc<Self>, txids: &[String]) -> PostInFlight {
         let mut guards = self.guards();
-        guards.next += 1;
+        guards.next = guards.next.saturating_add(1);
         let id = guards.next;
         guards.live.insert(id, Guard::default());
         guards.cover(id, txids);

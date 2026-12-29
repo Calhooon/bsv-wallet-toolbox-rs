@@ -676,7 +676,7 @@ impl WalletPermissionsManager {
             }
             // Check token expiry
             if entry.expiry > 0 {
-                let now = Utc::now().timestamp() as u64;
+                let now = Utc::now().timestamp().unsigned_abs();
                 if entry.expiry < now {
                     cache.remove(key);
                     return false;
@@ -1262,7 +1262,7 @@ impl WalletPermissionsManager {
             ));
         }
         if token.expiry > 0 {
-            let now = Utc::now().timestamp() as u64;
+            let now = Utc::now().timestamp().unsigned_abs();
             if token.expiry < now {
                 return Err(Error::AccessDenied(format!(
                     "Permission token expired at {} (current time: {})",
@@ -1358,7 +1358,7 @@ impl WalletPermissionsManager {
 
     /// Removes expired tokens from the cache.
     pub async fn purge_expired_tokens(&self) {
-        let now = Utc::now().timestamp() as u64;
+        let now = Utc::now().timestamp().unsigned_abs();
         let mut cache = self.permission_cache.write().await;
         cache.retain(|_, entry| {
             if entry.cached_at.elapsed().as_secs() > CACHE_TTL_SECS {
@@ -1630,7 +1630,7 @@ fn token_source(beef: &Beef, output: &WalletOutput, count: usize) -> Option<Push
     let relocked = PushDrop::new(decoded.locking_public_key.clone(), decoded.fields.clone());
     let payload: usize = decoded.fields.iter().map(Vec::len).sum();
     let valid = relocked.lock().to_binary() == script
-        && decoded.fields.len() == count + 1
+        && decoded.fields.len().checked_sub(1) == Some(count)
         && payload <= MAX_PERMISSION_TOKEN_PAYLOAD_BYTES
         && decoded
             .fields
@@ -1946,15 +1946,14 @@ fn label_scheme(label: &str) -> std::result::Result<Option<&str>, String> {
         return Ok(None);
     };
     let invalid = || format!("Invalid P-label format: {label}");
-    let separator = remainder
-        .find(' ')
-        .filter(|&at| at > 0)
+    let (scheme, payload) = remainder
+        .split_once(' ')
+        .filter(|(scheme, _)| !scheme.is_empty())
         .ok_or_else(invalid)?;
-    let payload = &remainder[separator + 1..];
     if payload.is_empty() || payload.starts_with(' ') {
         return Err(invalid());
     }
-    Ok(Some(&remainder[..separator]))
+    Ok(Some(scheme))
 }
 
 /// Whether the module chain reads `label` as `p nosend <payload>`, the

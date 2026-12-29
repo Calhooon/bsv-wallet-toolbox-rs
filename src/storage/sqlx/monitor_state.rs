@@ -20,7 +20,8 @@
 
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::storage::sqlx::stored_rows::{get, readable, shown, whole};
 use crate::storage::traits::HeaderTrackerState;
 
 /// Migration `004_monitor_state` (additive, idempotent).
@@ -63,20 +64,31 @@ pub(crate) async fn ensure_monitor_state_schema(pool: &Pool<Sqlite>) -> Result<(
 /// The proof LAG gate as stored, on an open connection: `0` when the row is
 /// absent (CLOSED).
 pub(crate) async fn read_proof_gate_on(conn: &mut SqliteConnection) -> Result<u32> {
-    let row: Option<(i64,)> = sqlx::query_as("SELECT value FROM monitor_state WHERE key = ?")
-        .bind(MONITOR_STATE_KEY_PROOF_GATE)
-        .fetch_optional(&mut *conn)
-        .await?;
-    Ok(row.map(|(v,)| v.max(0) as u32).unwrap_or(0))
+    read_height_on(conn, MONITOR_STATE_KEY_PROOF_GATE).await
 }
 
 /// The header that last counted a proof attempt: `0` when absent.
 pub(crate) async fn read_proof_attempt_height_on(conn: &mut SqliteConnection) -> Result<u32> {
-    let row: Option<(i64,)> = sqlx::query_as("SELECT value FROM monitor_state WHERE key = ?")
-        .bind(MONITOR_STATE_KEY_PROOF_ATTEMPT_HEIGHT)
+    read_height_on(conn, MONITOR_STATE_KEY_PROOF_ATTEMPT_HEIGHT).await
+}
+
+/// The height the row `key` holds: `0` when absent, an error that names the
+/// row where what it holds is none.
+async fn read_height_on(conn: &mut SqliteConnection, key: &str) -> Result<u32> {
+    let row = sqlx::query("SELECT value FROM monitor_state WHERE key = ?")
+        .bind(key)
         .fetch_optional(&mut *conn)
         .await?;
-    Ok(row.map(|(v,)| v.max(0) as u32).unwrap_or(0))
+    let Some(row) = row else {
+        return Ok(0);
+    };
+    let height = whole(&row, "value")?.and_then(|height| u32::try_from(height).ok());
+    height.ok_or_else(|| {
+        let held = shown(&row, "value");
+        Error::StorageError(format!(
+            "the row of monitor_state {key} cannot be read: it holds {held} as a height"
+        ))
+    })
 }
 
 /// Record the header that counted a proof attempt.
@@ -89,7 +101,7 @@ pub(crate) async fn write_proof_attempt_height_on(
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
     )
     .bind(MONITOR_STATE_KEY_PROOF_ATTEMPT_HEIGHT)
-    .bind(height as i64)
+    .bind(i64::from(height))
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -140,13 +152,14 @@ pub(crate) async fn owed_proof_checks_on(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<(String, i64)>> {
     // `;` is the character after `:`.
-    Ok(sqlx::query_as(
-        "SELECT substr(key, length(?1) + 1), value FROM monitor_state \
+    let rows = sqlx::query(
+        "SELECT substr(key, length(?1) + 1) AS txid, value FROM monitor_state \
          WHERE key > ?1 AND key < 'proof_to_confirm;' ORDER BY key",
     )
     .bind(MONITOR_STATE_PREFIX_PROOF_TO_CONFIRM)
     .fetch_all(&mut *conn)
-    .await?)
+    .await?;
+    readable(&rows, |row| Ok((get(row, "txid")?, get(row, "value")?)))
 }
 
 /// The proof row `proven_tx_id` of `txid` is confirmed, or gone.
@@ -171,7 +184,7 @@ pub(crate) async fn write_proof_gate_on(conn: &mut SqliteConnection, height: u32
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
     )
     .bind(MONITOR_STATE_KEY_PROOF_GATE)
-    .bind(height as i64)
+    .bind(i64::from(height))
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -207,7 +220,7 @@ pub(crate) async fn write_header_tracker_on(
 ) -> Result<()> {
     let text = serde_json::to_string(state)
         .map_err(|e| crate::error::Error::StorageError(format!("header tracker state: {e}")))?;
-    let last_height = state.last.as_ref().map(|(h, _)| *h as i64).unwrap_or(0);
+    let last_height = state.last.as_ref().map(|(h, _)| i64::from(*h)).unwrap_or(0);
     sqlx::query(
         "INSERT INTO monitor_state (key, value, text_value, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, text_value = excluded.text_value, updated_at = CURRENT_TIMESTAMP",
