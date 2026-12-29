@@ -10,7 +10,7 @@ use bsv_rs::transaction::{ChainTracker, ChainTrackerError};
 use chrono::{DateTime, Utc};
 
 use super::checked_evidence_tests::{checked, z_r_proven_unrecorded};
-use super::held_receipt_scope_tests::{r_raw, seed, Cell, HEIGHT};
+use super::held_receipt_scope_tests::{r_raw, seed, Cell, HEIGHT, P_HEIGHT};
 use super::reorg_tests::single_leaf_bump;
 use super::void_lineage_tests::serving;
 use crate::monitor::tasks::{MonitorTask, PurgeTask, ReviewStatusTask, UnfailTask};
@@ -175,6 +175,66 @@ async fn a_payment_beside_a_proof_silent_headers_leave_unchecked_ends_after_fort
 #[tokio::test]
 async fn a_payment_beside_a_proof_the_headers_refuse_ends_once_they_carry_it() {
     forty_days_then_carried(Says::Refuses).await;
+}
+
+/// What the store holds of P where the review asks about it no more.
+#[derive(Clone, Copy, Debug)]
+enum Over {
+    /// Ended beside the checked proof.
+    Ended,
+    /// Completed on its own proof.
+    Completed,
+    /// Standing, with no other transaction at its coin.
+    Alone,
+}
+
+/// Forty days where nothing stands beside a proof: P's request is gone, but
+/// where the payment ended and the unfail pass asks about it. `all` is every
+/// request of the store: that of the coin's source, which holds no proof here,
+/// among them.
+#[tokio::test]
+async fn a_request_the_review_works_on_no_more_is_purged_at_its_age() {
+    for (over, unfail, left, all) in [
+        (Over::Ended, false, false, 1),
+        (Over::Ended, true, true, 2),
+        (Over::Completed, true, false, 1),
+        (Over::Alone, true, false, 1),
+    ] {
+        let (c, headers) = received().await;
+        *headers.0.lock().unwrap() = Says::Carries;
+        let reads = match over {
+            Over::Ended => {
+                z_r_proven_unrecorded(&c, HEIGHT).await;
+                c.s.index_inputs_again().await.unwrap();
+                review(&c).await;
+                "failed"
+            }
+            Over::Completed => {
+                word(&c, "unmined").await;
+                let bump = single_leaf_bump(P_HEIGHT, &c.p);
+                let block = "0".repeat(64);
+                c.s.ingest_merkle_proof(&c.p, &bump, P_HEIGHT, &block, None)
+                    .await
+                    .unwrap();
+                "completed"
+            }
+            Over::Alone => "sending",
+        };
+        assert_eq!(payment(&c).await.0, reads, "{over:?}");
+        for hour in 1..=40 * 24 {
+            an_hour(&c, unfail).await;
+            if hour == 29 * 24 {
+                assert!(request(&c).await.is_some(), "{over:?}: purged early");
+            }
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proven_tx_reqs")
+            .fetch_one(c.s.pool())
+            .await
+            .unwrap();
+        let kept = request(&c).await.is_some();
+        println!("{over:?}, unfail pass {unfail}: kept {kept}, of {count} on day 40");
+        assert_eq!((kept, count), (left, all), "{over:?}, unfail pass {unfail}");
+    }
 }
 
 /// The wallet's own row of the same transaction, ended: its request is the
