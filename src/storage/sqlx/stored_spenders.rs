@@ -63,7 +63,6 @@
 //!
 //! A caller that would free a coin frees none while a counted row is held.
 
-use super::amounts::IS_INDEX;
 use super::storage_sqlx::WriteOne;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -74,7 +73,7 @@ use super::spends::{who_spends, Line, Outpoint};
 use super::storage_sqlx::StorageSqlx;
 use super::word_scope::{word_evidence_on, WordEvidence};
 use crate::error::{Error, Result};
-use crate::storage::sqlx::stored_rows::{fits, get};
+use crate::storage::sqlx::stored_rows::{fits, get, vout, Unreadable};
 
 /// A transaction this store holds that spends the outpoint, read from its
 /// bytes.
@@ -296,7 +295,10 @@ pub(crate) async fn close_inserted_if_spent(
     Ok(())
 }
 
-/// [`close_if_spent_here`]; the records are read where `recorded`.
+/// [`close_if_spent_here`]; the records are read where `recorded`. A coin
+/// whose row cannot say which output it is cannot be asked about: it is closed
+/// and recorded as withheld, so the unfail task opens it once its row is put
+/// right and nothing spends it.
 async fn close_spent_on(
     conn: &mut SqliteConnection,
     outputs: &[i64],
@@ -307,17 +309,42 @@ async fn close_spent_on(
     if outputs.is_empty() {
         return Ok(closed);
     }
-    let open: Vec<(i64, i64, String, u32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let rows = sqlx::query(
         "SELECT o.output_id, o.user_id, \
                 lower(COALESCE(NULLIF(o.txid, ''), t.txid)) AS source, o.vout \
          FROM json_each(?) asked CROSS JOIN outputs o ON o.output_id = asked.value \
          CROSS JOIN transactions t ON t.transaction_id = o.transaction_id \
-         WHERE o.spendable = 1 AND source IS NOT NULL AND {IS_INDEX}",
-    )))
+         WHERE o.spendable = 1 AND source IS NOT NULL",
+    )
     .bind(serde_json::to_string(outputs)?)
     .fetch_all(&mut *conn)
     .await?;
     let now = chrono::Utc::now();
+    let mut open: Vec<(i64, i64, String, u32)> = Vec::with_capacity(rows.len());
+    let (mut left, mut unread) = (Unreadable::default(), Vec::new());
+    for row in &rows {
+        let output: i64 = get(row, "output_id")?;
+        let coin = vout(row).and_then(|vout| {
+            let (user, source) = (get(row, "user_id")?, get(row, "source")?);
+            Ok((output, user, source, vout))
+        });
+        match left.or_left(coin)? {
+            Some(coin) => open.push(coin),
+            None => unread.push(output),
+        }
+    }
+    left.warn();
+    if !unread.is_empty() {
+        sqlx::query(
+            "UPDATE outputs SET spendable = 0 \
+             WHERE output_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&unread)?)
+        .execute(&mut *conn)
+        .await?;
+        record_withheld_on(conn, &unread, now).await?;
+        closed.extend(unread);
+    }
     let users: BTreeSet<i64> = open.iter().map(|(_, user, ..)| *user).collect();
     for user in users {
         let (ids, coins): (Vec<i64>, Vec<Outpoint>) = open
@@ -568,8 +595,8 @@ impl StorageSqlx {
     }
 }
 
-/// The `monitor_events` name of an output the unfail task's recovery left
-/// closed and has still to answer for, tried at each pass until it is. Its
+/// The `monitor_events` name of an output the unfail task's recovery, or a
+/// release that could not read its row, left closed and has still to answer for, tried at each pass until it is. Its
 /// details: `outputId=<id> <txid>.<vout>`.
 pub(crate) const WITHHELD_EVENT: &str = "outputWithheld";
 
@@ -584,18 +611,33 @@ pub(crate) async fn record_withheld_of(
     txid: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    let closed: Vec<i64> = sqlx::query_scalar(
+        "SELECT o.output_id FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
+         WHERE o.txid = ? AND o.spendable = 0 AND o.spent_by IS NULL AND t.status <> 'failed'",
+    )
+    .bind(txid)
+    .fetch_all(&mut *conn)
+    .await?;
+    record_withheld_on(conn, &closed, now).await
+}
+
+/// Records each of `outputs` as withheld, unless a record of it is held.
+async fn record_withheld_on(
+    conn: &mut SqliteConnection,
+    outputs: &[i64],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO monitor_events (event, details, created_at, updated_at) \
-         SELECT ?1, 'outputId=' || o.output_id || ' ' || o.txid || '.' || o.vout, ?2, ?2 \
-         FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id \
-         WHERE o.txid = ?3 AND o.spendable = 0 AND o.spent_by IS NULL AND t.status <> 'failed' \
+         SELECT ?1, 'outputId=' || o.output_id || ' ' || COALESCE(o.txid, '') || '.' || o.vout, ?2, ?2 \
+         FROM outputs o WHERE o.output_id IN (SELECT value FROM json_each(?3)) \
            AND NOT EXISTS (SELECT 1 FROM monitor_events e WHERE e.event = ?1 \
-                           AND e.details = 'outputId=' || o.output_id || ' ' || o.txid || '.' || o.vout) \
+                           AND e.details = 'outputId=' || o.output_id || ' ' || COALESCE(o.txid, '') || '.' || o.vout) \
          ORDER BY o.output_id",
     )
     .bind(WITHHELD_EVENT)
     .bind(now)
-    .bind(txid)
+    .bind(serde_json::to_string(outputs)?)
     .execute(&mut *conn)
     .await?;
     Ok(())

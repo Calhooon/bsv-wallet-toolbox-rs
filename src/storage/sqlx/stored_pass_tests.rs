@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::ended_line::Ended;
+use super::held_receipt_scope_tests::{r_raw, seed, write_word, z_spends_c, Writer};
 use super::proof_attempt_backstop_tests::{attempts_of, nobody_holds, seed_broadcast, word_of};
-use super::reorg_tests::{insert_proven, insert_req, mark_checked, single_leaf_bump, storage};
+use super::reorg_tests::{
+    insert_proven, insert_req, mark_checked, single_leaf_bump, storage, txid_of, COINBASE_TXID,
+};
 use super::spends::tests::spending;
 use super::stored_index_tests::warnings::Warnings;
 use super::stored_index_tests::{free, two_coins, unspent, write};
@@ -234,6 +237,88 @@ async fn a_proof_kept_as_json_beside_no_height_takes_its_targets() {
             header.height, header.hash, header.merkle_root
         );
         assert_eq!(count(&s, &anew).await, 1, "{held}");
+    }
+}
+
+/// An abort beside a coin whose row holds no index: it completes, the coin
+/// stays closed and is named, and once its index is put right it is offered
+/// only after a pass has looked for another that spends it.
+#[tokio::test]
+async fn an_abort_keeps_a_coin_of_no_index_closed_until_its_spenders_are_looked_for() {
+    let (heard, _guard) = Warnings::heard();
+    for held in ["-1", "0.5", "'x'"] {
+        for spent in [true, false] {
+            let c = seed("sending").await;
+            let (user, coin) = (c.x.user_id.unwrap(), 1);
+            if spent {
+                z_spends_c(&c.s, "unproven").await;
+                // One row of the coin: the wallet's own.
+                write(&c.s, "DELETE FROM outputs WHERE output_id = 4").await;
+                write(
+                    &c.s,
+                    &format!(
+                        "INSERT OR IGNORE INTO tx_inputs VALUES ('{COINBASE_TXID}', 0, '{}', 0)",
+                        txid_of(&r_raw())
+                    ),
+                )
+                .await;
+            }
+            // Another coin of the payment's, which its end gives back.
+            write(&c.s, "INSERT INTO outputs (output_id, user_id, transaction_id, basket_id, vout, satoshis, txid, type, spendable, change, \
+                         provided_by, purpose, locking_script, derivation_prefix, derivation_suffix, spent_by) \
+                         SELECT 90, user_id, transaction_id, basket_id, 7, 100, txid, type, spendable, change, \
+                         provided_by, purpose, locking_script, derivation_prefix, derivation_suffix, spent_by FROM outputs WHERE output_id = 1").await;
+            write(
+                &c.s,
+                &format!("UPDATE outputs SET vout = {held} WHERE output_id = {coin}"),
+            )
+            .await;
+            heard.with("");
+            assert!(write_word(&c, Writer::Abort).await, "{held}");
+            let state = |id: i64| format!("outputs WHERE output_id = {id} AND spendable = 1");
+            assert_eq!(count(&c.s, &state(coin)).await, 0, "{held}: closed");
+            assert_eq!(count(&c.s, &state(90)).await, 1, "{held}: given back");
+            named(&heard, "output 1", held);
+
+            write(
+                &c.s,
+                &format!("UPDATE outputs SET vout = 0 WHERE output_id = {coin}"),
+            )
+            .await;
+            assert_eq!(count(&c.s, &state(coin)).await, 0, "{held}: mended");
+            let basket: i64 =
+                sqlx::query_scalar("SELECT basket_id FROM outputs WHERE output_id = 1")
+                    .fetch_one(c.s.pool())
+                    .await
+                    .unwrap();
+            let mut picked = Vec::new();
+            while let Some(taken) =
+                c.s.allocate_change_input(user, basket, 0, false, c.x_row)
+                    .await
+                    .unwrap()
+            {
+                picked.push(taken.output_id);
+            }
+            assert_eq!(picked, [90], "{held}: a pick");
+
+            // The receiver's row of the aborted payment stands beside it.
+            write(
+                &c.s,
+                &format!(
+                    "UPDATE transactions SET status = 'failed' WHERE transaction_id = {}",
+                    c.y_row
+                ),
+            )
+            .await;
+            unspent(&c.s);
+            c.s.un_fail().await.unwrap();
+            let open = count(&c.s, &state(coin)).await;
+            assert_eq!(
+                open,
+                i64::from(!spent),
+                "{held}: after the pass, spent {spent}"
+            );
+        }
     }
 }
 
