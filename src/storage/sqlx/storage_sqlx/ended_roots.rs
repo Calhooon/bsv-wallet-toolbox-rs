@@ -167,11 +167,10 @@ impl StorageSqlx {
 
     /// The lock is asked for only where there is a record to write.
     async fn record_what_is_owed(&self, left: &mut Unreadable) -> Result<()> {
-        let owed = self.owed(left).await?;
-        if owed.is_empty() {
+        if self.owed(left).await?.is_empty() {
             return Ok(());
         }
-        self.record_over(owed).await
+        self.record_over(left).await
     }
 
     /// The ended payments with a record missing that are over, each with what
@@ -189,10 +188,15 @@ impl StorageSqlx {
         Ok(owed)
     }
 
-    /// The write, on the store's one writer, which waits for the lock no
+    /// The write. What is owed is READ AGAIN UNDER ITS LOCK, on a reader,
+    /// which sees all that was committed before it: nobody else writes until
+    /// it ends, so a pair another process settled, or recorded, since the
+    /// first reading is given nothing.
+    ///
+    /// It is on the store's one writer, which waits for the lock no
     /// longer than [`LOCK_WAIT`] here. Its connection is not used again: the
     /// next write opens one that waits as every write does.
-    async fn record_over(&self, owed: Vec<(i64, spends::Line)>) -> Result<()> {
+    async fn record_over(&self, left: &mut Unreadable) -> Result<()> {
         let writer = tokio::time::timeout(LOCK_WAIT, self.writer_conn()).await;
         let mut writer = writer.map_err(|_| Error::StoreBusy {
             reason: StoreBusyReason::WriterNotAcquired,
@@ -206,17 +210,10 @@ impl StorageSqlx {
         if !matches!(self.one_wallet.ask(&mut write, None).await?, Asks::Open) {
             return Err(refusal_on(&mut write, None).await?);
         }
+        *left = Unreadable::default();
         let now = chrono::Utc::now();
-        for (root, _) in owed {
-            let line = spends::built_on(&mut write, &[root]).await?;
-            // Another process may have raised it since it was read.
-            if line
-                .members
-                .get(&root)
-                .is_some_and(|m| m.status == "failed")
-            {
-                contested_change::record_standing_over(&mut write, &line, &[root], now).await?;
-            }
+        for (root, line) in self.owed(left).await? {
+            contested_change::record_standing_over(&mut write, &line, &[root], now).await?;
         }
         commit(write).await
     }
@@ -231,3 +228,7 @@ impl StorageSqlx {
         Ok(Some(spends::built_on(&mut conn, &[id]).await?))
     }
 }
+
+#[cfg(test)]
+#[path = "ended_roots_tests.rs"]
+mod tests;
