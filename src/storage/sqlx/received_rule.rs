@@ -100,7 +100,7 @@ impl ReceivedRule {
     }
 
     /// Does the action spend a received coin from a node's word on?
-    fn from_a_nodes_word(self) -> bool {
+    fn spends_on_a_nodes_word(self) -> bool {
         self.named || self.is_default()
     }
 
@@ -108,7 +108,7 @@ impl ReceivedRule {
     /// that joins the two: every coin of a `completed` transaction, the
     /// wallet's own change, and the received coins the predicate gives.
     pub(super) fn offered_clause(self) -> String {
-        if self.from_a_nodes_word() {
+        if self.spends_on_a_nodes_word() {
             return format!(
                 "AND (NOT {RECEIVED_BELOW_PROOF} OR {}) AND NOT {}",
                 spendable_condition(),
@@ -162,7 +162,7 @@ impl ReceivedRule {
         if get(&row, "no_ground")? {
             return Ok(Err(BUILT_ON_NO_GROUND.to_string()));
         }
-        if !get::<bool>(&row, "received")? || self.from_a_nodes_word() {
+        if !get::<bool>(&row, "received")? || self.spends_on_a_nodes_word() {
             return Ok(Ok(()));
         }
         let status: String = get(&row, "status")?;
