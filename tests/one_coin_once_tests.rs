@@ -312,6 +312,7 @@ impl Tally {
             Ok(kind) => kind,
             Err(text) if text.contains(RULE) => "refused: one coin once",
             Err(text) if text.contains("carried by txid alone") => "refused: a txid alone",
+            Err(text) if text.contains("DuplicateInput") => "refused: one coin twice",
             Err(text) if text.contains("Invalid BEEF") => "refused: the structure",
             Err(text) if text.contains("BEEF structure is invalid") => "refused: the structure",
             Err(text) if text.contains("the parent is a txid-only entry") => {
@@ -690,4 +691,56 @@ async fn two_spenders_no_input_reaches_are_refused_in_every_cell() {
         }
     }
     println!("NO INPUT REACHES {:#?}", tally.0);
+}
+
+/// One transaction that names one coin in two of its inputs, proven or not.
+#[tokio::test]
+async fn a_transaction_that_names_one_coin_twice_is_refused_in_every_cell() {
+    let mut tally = Tally::default();
+    for door in [Store, Wallet, Create] {
+        for maker in MAKERS {
+            for proven in [false, true] {
+                let Coin { ahead, two } = coin(maker, true);
+                let from = &two[0].inputs()[0];
+                let mut twice = two[0].clone();
+                twice.inputs_mut().push(from.clone());
+                let subject = spend(&[(&twice, 0)], 1_000);
+                let spender = [Row(twice.clone(), proven, true)];
+                let mut rows = [&ahead[..], &spender].concat();
+                if door != Create {
+                    rows.push(Row(subject.clone(), false, true));
+                }
+                let parent = if door == Create { &twice } else { &subject };
+                let named: [&[&Transaction]; 2] = [&[], &[parent]];
+                every_order_is_refused(door, &rows, named, &spender, &mut tally).await;
+            }
+        }
+    }
+    println!("ONE COIN TWICE {:#?}", tally.0);
+    // The bytes themselves are refused, whatever else the bundle carries.
+    let of_the_bytes = |(_, kind): &(Door, &str)| *kind == "refused: one coin twice";
+    assert!(tally.0.keys().all(of_the_bytes));
+}
+
+/// The same where the store alone holds it: what an action over it answers.
+#[tokio::test]
+async fn an_action_over_a_stored_transaction_that_names_one_coin_twice_is_refused() {
+    let Coin { ahead, two } = coin(Maker::Proven, true);
+    let from = two[0].inputs()[0].clone();
+    let mut twice = two[0].clone();
+    twice.inputs_mut().push(from);
+    for trust_self in [false, true] {
+        let w = World::new(Create).await;
+        w.holds(&twice, false).await;
+        w.has_coin(&twice).await;
+        let before = w.rows().await;
+        let args = action_over(&[&twice], bundle(&ahead), trust_self);
+        let wallet = w.local.as_ref().unwrap();
+        let answer = wallet.create_action(args, Some("test.local")).await;
+        let answer = answer.map(|_| "made").map_err(|e| e.to_string());
+        println!("CELL stored, known {trust_self}: {answer:?}");
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(w.rows().await - before, 0);
+        assert_eq!(w.reserved().await, 0);
+    }
 }
