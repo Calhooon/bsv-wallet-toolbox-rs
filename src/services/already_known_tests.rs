@@ -12,7 +12,7 @@ use super::{Arc, Bitails, Chain, Holding, WhatsOnChain};
 
 /// A proven parent and an unproven T spending it: the BEEF, T's txid and
 /// T's bytes.
-pub(super) fn one() -> (Vec<u8>, String, Vec<u8>) {
+pub(crate) fn one() -> (Vec<u8>, String, Vec<u8>) {
     let parent = spending(&"11".repeat(32), 5_000);
     let t = spending(&parent.id(), 4_500);
     let mut beef = Beef::new();
