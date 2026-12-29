@@ -212,7 +212,7 @@ async fn sign_action_skips_an_input_without_source_bytes() {
 /// inputBEEF, proven at a post-Genesis height: the only bytes of it the
 /// wallet sees are the ones the caller supplied (the cold review's
 /// `review_supplied_sources` probe).
-async fn supply_source(scene: &NamedInputScene) -> Vec<u8> {
+pub(super) async fn supply_source(scene: &NamedInputScene) -> Vec<u8> {
     let raw: Vec<u8> = sqlx::query_scalar("SELECT raw_tx FROM transactions WHERE txid = ?")
         .bind(&scene.input.source_txid)
         .fetch_one(scene.wallet.storage().pool())
