@@ -1166,7 +1166,9 @@ pub trait WalletStorageProvider: WalletStorageSync {
     }
 
     /// Keep the least word a received payment is taken on, for this store
-    /// and every handle on it, from the next take on. The default storage,
+    /// and every handle on it, from the next take on. A call that changes
+    /// what the store keeps says so in one warning (marker
+    /// `received_take_changed`). The default storage,
     /// and a remote store, whose wire has no method for it, answer the
     /// default ([`ReceivedTake::Node`](crate::storage::ReceivedTake::Node))
     /// and refuse the others by name; nothing is sent.
@@ -1179,6 +1181,17 @@ pub trait WalletStorageProvider: WalletStorageSync {
                     .to_string(),
             )),
         }
+    }
+
+    /// The least word this store takes a received payment on now, for every
+    /// handle and process on it: what
+    /// [`set_received_take`](Self::set_received_take) last kept, by whichever
+    /// host. A store never given one answers the default
+    /// ([`ReceivedTake::Node`](crate::storage::ReceivedTake::Node)), and so
+    /// does a storage that keeps none, a remote store among them; nothing is
+    /// sent.
+    async fn received_take(&self) -> Result<crate::storage::ReceivedTake> {
+        Ok(crate::storage::ReceivedTake::Node)
     }
 
     /// The start of a host's own post (#1020): `beef` is about to be handed

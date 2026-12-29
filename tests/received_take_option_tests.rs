@@ -106,6 +106,13 @@ async fn a_manager_hands_the_word_to_each_of_its_stores() {
     named.await.unwrap();
     assert_eq!(kept().await, Some(2));
     assert_eq!(w.seen().await, taken(Node), "counted as at the default");
+
+    // The manager reads its active store's.
+    let read = || manager.received_take();
+    assert_eq!(read().await.unwrap(), ReceivedTake::NodeCounted);
+    let one = later.set_received_take(ReceivedTake::Node);
+    one.await.unwrap();
+    assert_eq!(read().await.unwrap(), ReceivedTake::NodeCounted);
 }
 
 /// A remote store keeps no word of its own to take a payment on: it serves
@@ -118,6 +125,7 @@ async fn a_remote_store_takes_the_default_alone() {
     let wallet = bsv_rs::wallet::ProtoWallet::new(None);
     let client = StorageClient::new_unauthenticated(wallet, "http://127.0.0.1:9");
     client.set_received_take(ReceivedTake::Node).await.unwrap();
+    assert_eq!(client.received_take().await.unwrap(), ReceivedTake::Node);
     for stricter in [ReceivedTake::NodeCounted, ReceivedTake::CheckedProof] {
         assert_eq!(
             client

@@ -517,7 +517,7 @@ pub struct WalletOptions {
     pub max_fee_extra: u64,                      // Default: 100 satoshis
     pub max_change_outputs: u32,                 // Default: 1000
     pub max_server_fee: Option<u64>,             // Default: None, no server fee is taken
-    pub received_take: ReceivedTake,             // Default: Node, counted and spent once a node holds it
+    pub received_take: Option<ReceivedTake>,     // Default: None, the store's value stands
 }
 ```
 
@@ -540,7 +540,7 @@ Configuration for wallet behavior:
 - `trust_self` - Input BEEF validation behavior ("known" = trust wallet's known TXIDs)
 - `settings_manager` - Shared host trust settings, read on every discovery call; absent means Main defaults or Test defaults for Test and Regtest
 
-- `received_take` - from which word a received payment is counted, and from which any action spends it: `ReceivedTake::Node` (both once a node holds it, the default), `NodeCounted` (counted then, spent by an action that names no rule once its proof is checked) or `CheckedProof` (both on its checked proof); the table is in `src/storage/sqlx/CLAUDE.md`, and a payment that arrived over a parent with no proof is spent on its checked proof at every value. None takes a payment on a broadcaster's receipt of the bytes. Kept in the store; a remote store refuses all but the default
+- `received_take` - from which word a received payment is counted, and from which any action spends it: `ReceivedTake::Node` (both once a node holds it, the default), `NodeCounted` (counted then, spent by an action that names no rule once its proof is checked) or `CheckedProof` (both on its checked proof); the table is in `src/storage/sqlx/CLAUDE.md`, and a payment that arrived over a parent with no proof is spent on its checked proof at every value. No value takes a payment on a broadcaster's receipt of the bytes. The store keeps it and its value is the truth: `None`, the default, writes nothing (a store never given one reads `Node`), `Some` writes it for every wallet, monitor and process on the store (#1101, `tests/received_take_kept_tests.rs`). A remote store refuses all but `Node`, and with `None` is asked nothing
 - `max_fee_rate`, `max_fee_extra`, `max_change_outputs`, `max_server_fee` - The limits on a store's draft (What the wallet checks before it signs)
 
 ### WalletSigner

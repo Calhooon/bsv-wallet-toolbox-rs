@@ -198,6 +198,20 @@ fn name_of(call: &str) -> String {
     name.rsplit("::").next().unwrap().to_string()
 }
 
+/// [`answered`]'s calls of `WalletStorageProvider`, in a frame of their own.
+async fn of_a_provider(at: &At<'_>, tx: &[u8], txids: &[String]) -> Vec<String> {
+    let mut answered = Vec::new();
+    ask!(
+        answered,
+        s = at,
+        s.set_received_take(bsv_wallet_toolbox_rs::ReceivedTake::CheckedProof),
+        s.received_take(),
+        s.host_post(tx, txids),
+        s.report_host_post(txids, &[], &[]),
+    );
+    answered
+}
+
 /// Every read and write of a store, each on the store `at` gives: the names of
 /// those that answered anything but the refusal.
 async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
@@ -310,9 +324,11 @@ async fn answered(at: &At<'_>, f: &Several) -> Vec<String> {
         s.begin_transaction(),
         s.update_transaction_status_after_broadcast(txid, outcome),
         s.update_transaction_status_after_post(txid, outcome, word, None),
-        s.set_received_take(bsv_wallet_toolbox_rs::ReceivedTake::CheckedProof),
-        s.host_post(&internalize.tx, txids),
-        s.report_host_post(txids, &[], word),
+    );
+    answered.extend(of_a_provider(at, &internalize.tx, txids).await);
+    ask!(
+        answered,
+        s = at,
         WalletStorageWriter::review_status(s, auth, Utc::now()),
         WalletStorageWriter::purge_data(s, auth, purge()),
     );
@@ -527,6 +543,7 @@ const ANSWERED_BEFORE: &[&str] = &[
     "rollback_transaction",
     "create_action_offering",
     "begin_transaction",
+    "received_take",
     "review_status",
     "max_acceptable_proof_height",
     "load_header_tracker_state",

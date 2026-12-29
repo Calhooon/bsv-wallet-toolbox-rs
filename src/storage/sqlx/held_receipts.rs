@@ -332,14 +332,20 @@ impl super::storage_sqlx::StorageSqlx {
     /// Keep `least` as the least word a received payment is taken on, for
     /// every handle and process on this store, from the next take on: a
     /// payment taken before stays taken, and one held for its proof alone is
-    /// taken where the word is a node's again. Written only where it differs.
+    /// taken where the word is a node's again. Written only where it differs,
+    /// and then said, once, with what stood before.
     pub(super) async fn keep_received_take(&self, least: ReceivedTake) -> Result<()> {
-        if received_take(&mut *self.pool().acquire().await?).await? == least {
+        if self.kept_received_take().await? == least {
             return Ok(());
         }
         // A row a sync or an earlier version wrote is met before any is taken.
         self.hold_beaten_received().await?;
         let mut tx = self.write_tx().await?;
+        // Read again under the lock: another process may have written it.
+        let before = received_take(&mut tx).await?;
+        if before == least {
+            return Ok(());
+        }
         let kept = match least {
             ReceivedTake::Node => None,
             ReceivedTake::NodeCounted => Some(NODE_COUNTED),
@@ -364,7 +370,19 @@ impl super::storage_sqlx::StorageSqlx {
         .bind(chrono::Utc::now())
         .execute(&mut *tx)
         .await?;
-        super::storage_sqlx::commit(tx).await
+        super::storage_sqlx::commit(tx).await?;
+        tracing::warn!(
+            old = ?before,
+            new = ?least,
+            marker = "received_take_changed",
+            "the least word this store takes a received payment on is changed, for every wallet and process on it"
+        );
+        Ok(())
+    }
+
+    /// What [`Self::keep_received_take`] last kept, by whichever process.
+    pub(super) async fn kept_received_take(&self) -> Result<ReceivedTake> {
+        received_take(&mut *self.pool().acquire().await?).await
     }
 }
 
