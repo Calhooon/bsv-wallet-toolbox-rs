@@ -38,6 +38,9 @@ mod alive_check_tests;
 mod amounts;
 #[cfg(test)]
 mod amounts_tests;
+mod arrivals;
+#[cfg(test)]
+pub(crate) use arrivals::read_bundle;
 mod beaten;
 mod broadcast_seen;
 #[cfg(test)]
@@ -102,6 +105,7 @@ mod proof_pass_root_tests;
 mod proof_root_checks;
 #[cfg(test)]
 mod proof_root_tests;
+mod received_rule;
 mod recovery_reads;
 #[cfg(test)]
 mod recovery_reads_tests;

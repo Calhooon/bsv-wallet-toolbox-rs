@@ -8,7 +8,7 @@ What a fault costs, by place, so a reader knows what to look for:
 
 | where | what a fault there can do |
 |---|---|
-| `src/storage/sqlx/create_action/`, `src/storage/sqlx/storage_sqlx/output_selection.rs`, `src/storage/sqlx/stored_spenders.rs`, `src/storage/sqlx/spends.rs` | give one coin to two payments, or offer a coin that is not there |
+| `src/storage/sqlx/create_action/`, `src/storage/sqlx/storage_sqlx/output_selection.rs`, `src/storage/sqlx/received_rule.rs`, `src/storage/sqlx/arrivals.rs`, `src/storage/sqlx/stored_spenders.rs`, `src/storage/sqlx/spends.rs` | give one coin to two payments, or offer a coin that is not there, a received one no node holds and the change built on one among them |
 | `src/storage/sqlx/internalize_action.rs`, `src/storage/sqlx/held_receipts.rs`, `src/storage/beef_verification/`, `src/proof_leaf.rs`, `src/tsc_proof.rs` | count a payment that was not made, or accept a proof our headers do not hold |
 | `src/storage/sqlx/process_action.rs`, `src/storage/sqlx/post_record.rs`, `src/storage/host_post.rs`, `src/storage/in_flight.rs`, `src/storage/broadcast.rs`, `src/services/` | read a broadcaster's or an explorer's answer as more than it says |
 | `src/storage/sqlx/abort_action.rs`, `src/storage/sqlx/abort_recovery.rs`, `src/storage/sqlx/locked_inputs.rs`, `src/storage/sqlx/poisoned_chain.rs`, `src/storage/sqlx/competitor_proof.rs`, `src/storage/sqlx/storage_sqlx/retirement.rs`, `src/storage/sqlx/storage_sqlx/unfail.rs`, `src/storage/sqlx/storage_sqlx/maintenance.rs`, `src/monitor/` | end a payment the network holds, free a coin it spends, or leave a payment nothing can end |

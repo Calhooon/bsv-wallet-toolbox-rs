@@ -232,10 +232,12 @@ async fn a_payment_a_sync_brings_is_recorded_beside_the_one_held_here() {
 async fn an_unsigned_child_ends_with_the_chain_that_frees_its_coin() {
     let root = PrivateKey::random();
     let (store, w) = open(&root, "1").await;
-    fund(&root, &w, SUFFIXES[0]).await;
+    let first = fund(&root, &w, SUFFIXES[0]).await;
+    mined_at(&store, &first, HEIGHT + 1).await;
     let p = pay(&w, 1000).await;
     seen(&store, &p).await;
     let outside = fund(&root, &w, SUFFIXES[1]).await;
+    mined_at(&store, &outside, HEIGHT + 2).await;
     let u = unsigned(&w, 12_000).await;
     assert!(!coin(&store, &outside).await.0);
     not_yet_answered(&store, &p).await;

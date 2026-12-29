@@ -189,6 +189,7 @@ async fn an_ancestor_that_lost_its_coin_opens_no_coin_of_a_payment_ended_by_a_wo
                 let p = send(1000).await.unwrap().txid.unwrap().to_string();
                 seen(&d1, &p).await;
                 let second = fund(&root, &w1, SUFFIXES[1]).await;
+                mined_at(&d1, &second, HEIGHT + 1).await;
                 let a = send(12000).await.unwrap().txid.unwrap().to_string();
                 let c = pay(&w2, 100).await;
                 mined(&d2, &c).await;

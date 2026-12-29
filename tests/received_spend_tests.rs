@@ -140,13 +140,15 @@ async fn no_action_reaches_the_coin_of_a_payment_no_node_holds() {
 
 /// Once a node holds the payment, an action that names its coin under the
 /// label spends that coin alone, with the payment's bytes; one without the
-/// label waits for the proof, as a plain spend does.
+/// label waits for the proof, as a plain spend does, where the host counts on
+/// a node's word and spends on the proof.
 #[tokio::test]
 async fn an_action_that_names_the_coin_spends_it_from_a_nodes_word_on() {
     // At the door, and by a later word.
     for later in [false, true] {
         for by in [By::Name, By::Pick] {
-            let w = World::new(&[if later { BYTES } else { NODE }], &["unknown"]).await;
+            let post = if later { BYTES } else { NODE };
+            let w = World::asking(&[post], &["unknown"], ReceivedTake::NodeCounted).await;
             w.presented().await;
             if later {
                 assert_eq!(
@@ -225,11 +227,12 @@ async fn an_ended_payment_is_not_given_back() {
 
 /// The change of an action that spent the coin before its proof waits for
 /// that proof as the coin did, and what is built on that change with it; an
-/// action under the label takes it.
+/// action under the label takes it. So at `NodeCounted`; at the default it is
+/// the wallet's own change (`received_table_tests.rs`).
 #[tokio::test]
 async fn change_that_stands_on_an_unproven_receipt_waits_for_its_proof() {
     for deep in [false, true] {
-        let w = World::new(&[NODE], &["unknown"]).await;
+        let w = World::asking(&[NODE], &["unknown"], ReceivedTake::NodeCounted).await;
         assert_eq!(w.presented().await, "accepted");
         assert_eq!(w.act(By::Pick, &[RULE], true).await, w.its_coin());
         if deep {

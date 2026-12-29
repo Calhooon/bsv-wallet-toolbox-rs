@@ -7,8 +7,8 @@ use super::Door;
 use crate::error::{Error, Result, StoreBusyReason};
 use crate::storage::sqlx::amounts::{self, IS_COIN};
 use crate::storage::sqlx::contested_change::{leaving_out, withheld_change_on, ANY_RECORD};
-use crate::storage::sqlx::held_receipts::reachable_condition;
 use crate::storage::sqlx::kept_script::{not_held, KeptScripts};
+use crate::storage::sqlx::received_rule::{ReceivedRule, RECEIVED_BELOW_PROOF};
 use crate::storage::sqlx::stored_rows::{self, fits, get};
 use bsv_rs::transaction::ChainTracker;
 use chrono::Utc;
@@ -28,44 +28,6 @@ pub(in crate::storage::sqlx) const MANAGED_CHANGE_CLAUSE: &str = "AND o.type = '
      AND COALESCE(o.derivation_prefix, '') <> '' \
      AND COALESCE(o.derivation_suffix, '') <> ''";
 
-/// Which received coins (`purpose` `receive`) of a transaction not
-/// `completed`, and which change that stands on one, the action may spend
-/// (R1 (d)). Its one `?` binds whether the action names the
-/// received rule; the public allocator, whose signature names no rule, binds
-/// it off (#304).
-///
-/// Without the rule: no such coin, and no change of the wallet's own that
-/// stands on one, itself or through what it is built on, back to the first
-/// `completed` transaction (`tx_inputs`: what each one spends).
-///
-/// With it: the change, and the coin once a node holds its transaction or
-/// its proof is checked ([`reachable_condition`]). A payment merged into
-/// the wallet's own action is that action's to answer for, and is taken as
-/// the action is.
-pub(in crate::storage::sqlx) fn received_coin_clause() -> String {
-    format!(
-        "AND (t.status = 'completed' OR CASE WHEN ? \
-         THEN COALESCE(o.purpose, '') <> 'receive' OR t.is_outgoing = 1 OR {} \
-         ELSE COALESCE(o.purpose, '') <> 'receive' \
-         AND lower(t.txid) NOT IN ({STANDS_ON_A_RECEIVED_COIN}) END)",
-        reachable_condition("t.txid")
-    )
-}
-
-/// The txids of what is built on a received coin whose transaction is not
-/// `completed`, to any depth and no further than a `completed` one.
-const STANDS_ON_A_RECEIVED_COIN: &str = "\
-    WITH RECURSIVE stands(txid) AS ( \
-        SELECT i.txid FROM transactions r \
-        JOIN outputs c ON c.transaction_id = r.transaction_id AND c.purpose = 'receive' \
-        JOIN tx_inputs i ON i.source_txid = lower(r.txid) AND i.source_vout = c.vout \
-        WHERE r.status IN ('unproven', 'sending') \
-        UNION \
-        SELECT i.txid FROM stands s JOIN tx_inputs i ON i.source_txid = s.txid \
-        WHERE NOT EXISTS (SELECT 1 FROM transactions d \
-                          WHERE d.txid = s.txid AND d.status = 'completed') \
-    ) SELECT txid FROM stands";
-
 /// An allocated change input.
 #[derive(Debug, Clone)]
 pub(in crate::storage::sqlx) struct AllocatedChangeInput {
@@ -78,16 +40,18 @@ pub(in crate::storage::sqlx) struct AllocatedChangeInput {
     pub(super) derivation_prefix: Option<String>,
     pub(super) derivation_suffix: Option<String>,
     pub(super) sender_identity_key: Option<String>,
+    /// A received coin below its proof.
+    pub(super) received: bool,
 }
 
-/// Counts available change inputs with the received rule off.
+/// Counts available change inputs as an action that names no rule meets it, at the default.
 #[cfg(test)]
 pub(super) async fn count_change_inputs(
     conn: &mut SqliteConnection,
     user_id: i64,
     basket_id: i64,
 ) -> Result<usize> {
-    count_change_inputs_under_rule(conn, user_id, basket_id, false).await
+    count_change_inputs_under_rule(conn, user_id, basket_id, ReceivedRule::default()).await
 }
 
 /// Counts change inputs eligible under this action's received rule: only
@@ -97,12 +61,12 @@ pub(super) async fn count_change_inputs_under_rule(
     conn: &mut SqliteConnection,
     user_id: i64,
     basket_id: i64,
-    allow_received: bool,
+    rule: ReceivedRule,
 ) -> Result<usize> {
     // The records of withheld change are asked in the count itself: a wallet
     // with none pays no query of its own for them.
     let mut not_withheld = String::new();
-    let received = received_coin_clause();
+    let received = rule.offered_clause();
     loop {
         let sql = format!(
             r#"
@@ -124,7 +88,6 @@ pub(super) async fn count_change_inputs_under_rule(
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(user_id)
             .bind(basket_id)
-            .bind(allow_received)
             .fetch_one(&mut *conn)
             .await?;
         if not_withheld.is_empty() && get::<bool>(&row, "may_withhold")? {
@@ -158,14 +121,14 @@ pub(in crate::storage::sqlx) enum ChangePick<'a> {
         reserved: &'a mut PickReservation,
         skip: &'a [i64],
         offer: Option<&'a [i64]>,
-        allow_received: bool,
+        rule: ReceivedRule,
         must_spend: &'a [i64],
     },
     /// Under the write lock: allocate, but only from the coins the pre-check
     /// read. A coin taken meanwhile is skipped as any allocated coin is.
     Within {
         allowed: &'a [i64],
-        allow_received: bool,
+        rule: ReceivedRule,
         must_spend: &'a [i64],
     },
 }
@@ -180,13 +143,11 @@ impl<'a> ChangePick<'a> {
         }
     }
 
-    pub(super) fn allows_received(&self) -> bool {
+    pub(super) fn rule(&self) -> ReceivedRule {
         match self {
             #[cfg(any(test, feature = "bench-support"))]
-            Self::Allocate => false,
-            Self::DryRun { allow_received, .. } | Self::Within { allow_received, .. } => {
-                *allow_received
-            }
+            Self::Allocate => ReceivedRule::default(),
+            Self::DryRun { rule, .. } | Self::Within { rule, .. } => *rule,
         }
     }
 }
@@ -335,6 +296,7 @@ pub(in crate::storage::sqlx) async fn allocate_change_input(
         basket_id,
         transaction_id,
         target_satoshis,
+        false,
         &mut ChangePick::Allocate,
         &mut KeptScripts::default(),
     )
@@ -361,6 +323,11 @@ pub(crate) async fn benchmark_allocate_change_input(
 /// broadcast (a coin not spendable with no spender recorded was consumed by
 /// a spend the store could not name).
 ///
+/// Where the store takes a received payment on a node's word and spends it so
+/// (the default), a received coin below its proof comes after every other
+/// coin, and none is picked once the action itself is `covered`, its wish for
+/// more change alone unmet.
+///
 /// The order: a coin covering the target before one that does not, a
 /// `completed` coin before an `unproven` one, the nearest value to the
 /// target, then the lower `output_id`. The pick is a function of the
@@ -378,11 +345,14 @@ pub(super) async fn allocate_change_input_by(
     basket_id: i64,
     transaction_id: i64,
     target_satoshis: u64,
+    covered: bool,
     pick: &mut ChangePick<'_>,
     scripts: &mut KeptScripts,
 ) -> Result<Option<AllocatedChangeInput>> {
     let target = amounts::signed("the amount to pick coins for", target_satoshis)?;
-    let received = received_coin_clause();
+    let rule = pick.rule();
+    let (received, received_last) = (rule.offered_clause(), rule.received_last());
+    let covered = rule.covered_clause(covered);
     // A dry run reserves each coin it picks; a coin another call reserved
     // between the query and the reservation is passed over and the query
     // asked again (each pass over adds the coin to the unavailable set, so
@@ -436,6 +406,7 @@ pub(super) async fn allocate_change_input_by(
             r#"
             SELECT o.output_id, o.satoshis, o.txid, o.vout, o.locking_script,
                    o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
+                   {RECEIVED_BELOW_PROOF} AS received,
                    {ANY_RECORD} AS may_withhold
             FROM outputs o
             JOIN transactions t ON o.transaction_id = t.transaction_id
@@ -448,9 +419,10 @@ pub(super) async fn allocate_change_input_by(
               {MANAGED_CHANGE_CLAUSE}
               AND {IS_COIN}
               {received}
+              {covered}
               {withheld_clause}
               {pick_clause}
-            ORDER BY
+            ORDER BY {received_last}
                 CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
                 CASE WHEN t.status = 'completed' THEN 0 ELSE 1 END,
                 ABS(o.satoshis - ?) ASC,
@@ -461,8 +433,7 @@ pub(super) async fn allocate_change_input_by(
 
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(user_id)
-            .bind(basket_id)
-            .bind(pick.allows_received());
+            .bind(basket_id);
         for id in &pick_ids {
             query = query.bind(*id);
         }
@@ -502,6 +473,7 @@ pub(super) async fn allocate_change_input_by(
         let derivation_prefix: Option<String> = get(&row, "derivation_prefix")?;
         let derivation_suffix: Option<String> = get(&row, "derivation_suffix")?;
         let sender_identity_key: Option<String> = get(&row, "sender_identity_key")?;
+        let received: bool = get(&row, "received")?;
 
         if let ChangePick::DryRun { .. } = pick {
             // Reserved above; a dry run marks nothing, and nothing is signed
@@ -529,6 +501,7 @@ pub(super) async fn allocate_change_input_by(
             derivation_prefix,
             derivation_suffix,
             sender_identity_key,
+            received,
         }))
     } else {
         Ok(None)
@@ -559,12 +532,17 @@ fn placeholders(n: usize) -> String {
 impl Door<'_> {
     /// The pre-check's pick: a dry run within the host's offer, never `skip`,
     /// the named coins ahead of it (#353).
-    fn dry_run<'b>(&'b self, reserved: &'b mut PickReservation, skip: &'b [i64]) -> ChangePick<'b> {
+    fn dry_run<'b>(
+        &'b self,
+        rule: ReceivedRule,
+        reserved: &'b mut PickReservation,
+        skip: &'b [i64],
+    ) -> ChangePick<'b> {
         ChangePick::DryRun {
             reserved,
             skip,
             offer: self.offer,
-            allow_received: self.allows_received(),
+            rule,
             must_spend: self.must_spend,
         }
     }
@@ -587,14 +565,21 @@ impl Door<'_> {
         reserved.release_all();
         let mut conn = self.storage.pool().acquire().await?;
         let extended_outputs = validate_and_extend_outputs(self.args)?;
-        let extended_inputs =
-            validate_and_extend_inputs(self.storage, &mut conn, self.user_id, self.args, scripts)
-                .await?;
+        let rule = self.received_rule(&mut conn).await?;
+        let extended_inputs = validate_and_extend_inputs(
+            self.storage,
+            &mut conn,
+            self.user_id,
+            self.args,
+            rule,
+            scripts,
+        )
+        .await?;
         let available_change_count = count_change_inputs_under_rule(
             &mut conn,
             self.user_id,
             self.change_basket.basket_id,
-            self.allows_received(),
+            rule,
         )
         .await?;
         let caller = chain_tracker.map(|inner| RecordingTracker {
@@ -631,7 +616,7 @@ impl Door<'_> {
                 &extended_inputs,
                 &extended_outputs,
                 available_change_count,
-                &mut self.dry_run(&mut *reserved, &skip),
+                &mut self.dry_run(rule, &mut *reserved, &skip),
                 &self.storage.rng,
                 scripts,
             )
@@ -654,7 +639,7 @@ impl Door<'_> {
                     &extended_inputs,
                     &extended_outputs,
                     available_change_count,
-                    &mut self.dry_run(&mut own_only, &skip),
+                    &mut self.dry_run(rule, &mut own_only, &skip),
                     &self.storage.rng,
                     scripts,
                 )
@@ -755,6 +740,15 @@ mod received_rule_tests {
     use crate::storage::WalletStorageWriter;
     use crate::StorageSqlx;
 
+    /// The rule where the store spends a received coin on its proof.
+    fn strict(named: bool) -> ReceivedRule {
+        ReceivedRule {
+            least: crate::ReceivedTake::NodeCounted,
+            named,
+            any_lost_or_held: false,
+        }
+    }
+
     async fn received_change() -> (StorageSqlx, i64, i64) {
         let storage = StorageSqlx::in_memory().await.unwrap();
         storage
@@ -768,10 +762,14 @@ mod received_rule_tests {
             .await
             .unwrap();
         seed_change_output_with_status(&storage, user.user_id, 10_000, "unproven", "a169").await;
-        sqlx::query("UPDATE outputs SET purpose = 'receive'")
-            .execute(storage.writer())
-            .await
-            .unwrap();
+        for sql in [
+            "UPDATE outputs SET purpose = 'receive'",
+            "UPDATE transactions SET is_outgoing = 0",
+            "INSERT INTO action_records (transaction_id, over_unproven) \
+             SELECT transaction_id, 0 FROM transactions",
+        ] {
+            sqlx::query(sql).execute(storage.writer()).await.unwrap();
+        }
         (storage, user.user_id, basket.basket_id)
     }
 
@@ -779,7 +777,8 @@ mod received_rule_tests {
     async fn received_unproven_change_is_not_offered_without_the_action_rule() {
         let (storage, user_id, basket_id) = received_change().await;
         let mut conn = storage.pool().acquire().await.unwrap();
-        let count = count_change_inputs(&mut conn, user_id, basket_id)
+        let rule = strict(false);
+        let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
             .await
             .unwrap();
         let mut reserved = PickReservation::new(Default::default());
@@ -789,11 +788,12 @@ mod received_rule_tests {
             basket_id,
             0,
             1000,
+            false,
             &mut ChangePick::DryRun {
                 reserved: &mut reserved,
                 skip: &[],
                 offer: None,
-                allow_received: false,
+                rule,
                 must_spend: &[],
             },
             &mut KeptScripts::default(),
@@ -822,8 +822,9 @@ mod received_rule_tests {
             ("nosend", "receive", true, "seen", 0),
             ("failed", "receive", true, "seen", 0),
         ] {
-            sqlx::query("UPDATE transactions SET status = ?")
+            sqlx::query("UPDATE transactions SET status = ?, is_outgoing = ?")
                 .bind(status)
+                .bind(purpose == "change")
                 .execute(storage.writer())
                 .await
                 .unwrap();
@@ -837,10 +838,10 @@ mod received_rule_tests {
                 .await
                 .unwrap();
             let mut conn = storage.pool().acquire().await.unwrap();
-            let count =
-                count_change_inputs_under_rule(&mut conn, user_id, basket_id, allow_received)
-                    .await
-                    .unwrap();
+            let rule = strict(allow_received);
+            let count = count_change_inputs_under_rule(&mut conn, user_id, basket_id, rule)
+                .await
+                .unwrap();
             let mut reserved = PickReservation::new(Default::default());
             let picked = allocate_change_input_by(
                 &mut conn,
@@ -848,11 +849,12 @@ mod received_rule_tests {
                 basket_id,
                 0,
                 1000,
+                false,
                 &mut ChangePick::DryRun {
                     reserved: &mut reserved,
                     skip: &[],
                     offer: Some(&[1]),
-                    allow_received,
+                    rule,
                     must_spend: &[],
                 },
                 &mut KeptScripts::default(),

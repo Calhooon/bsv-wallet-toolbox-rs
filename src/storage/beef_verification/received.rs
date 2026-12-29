@@ -9,6 +9,7 @@ use crate::services::WalletServices;
 use crate::{Error, Result, SpendVerifier};
 use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32, TxBody};
 use bsv_rs::transaction::{BeefStream, ChainTracker, MerklePath};
+use std::collections::HashSet;
 
 /// Reads `bytes` and refuses them unless they are an AtomicBEEF whose
 /// structure, roots and scripts pass and which carries every transaction
@@ -75,6 +76,8 @@ pub(crate) struct IncomingPayment {
     pub(crate) whole: Vec<Hash32>,
     /// The first entry carried by txid alone.
     pub(crate) by_txid_alone: Option<Hash32>,
+    /// The subject has no BUMP, and nor has a transaction it spends from.
+    pub(crate) over_unproven: bool,
     pub(crate) bump_claim: Option<BumpClaim>,
 }
 
@@ -88,6 +91,7 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
     let mut body = None;
     let mut subject_bump = None;
     let mut whole = Vec::new();
+    let mut proven = HashSet::new();
     let mut alone = None;
     while let Some(element) = stream.next_element().map_err(stream_error)? {
         match element {
@@ -102,6 +106,9 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
                 ..
             } => {
                 whole.push(txid);
+                if bump_index.is_some() {
+                    proven.insert(txid);
+                }
                 if Some(txid) == stream.subject() {
                     body = Some(tx);
                     subject_bump = bump_index;
@@ -111,10 +118,22 @@ pub(crate) fn read_incoming_payment(bytes: &[u8]) -> Result<IncomingPayment> {
         }
     }
     let subject = stream.subject();
+    let over = body
+        .as_ref()
+        .is_some_and(|body| over_unproven(subject_bump, body, &proven));
     let mut incoming = incoming_payment(bytes, subject, &bumps, roots, body, subject_bump)?;
     incoming.whole = whole;
     incoming.by_txid_alone = alone;
+    incoming.over_unproven = over;
     Ok(incoming)
+}
+
+/// Does a transaction arrive over a parent with no proof: it has no BUMP of
+/// its own, and spends from a transaction that is not among the `proven`? In a
+/// bundle that passes the check an unproven ancestor at any depth has an
+/// unproven child down to the subject, so the parents tell it all.
+pub(crate) fn over_unproven(bump: Option<u64>, body: &TxBody, proven: &HashSet<Hash32>) -> bool {
+    bump.is_none() && body.inputs.iter().any(|i| !proven.contains(&i.prev))
 }
 
 /// The receive door's refusal of a subject that serializes to exactly 64
@@ -151,6 +170,7 @@ fn incoming_payment(
         roots,
         whole: Vec::new(),
         by_txid_alone: None,
+        over_unproven: false,
         bump_claim,
     })
 }
@@ -182,6 +202,18 @@ pub(crate) fn read_incoming_once(
         _ => None,
     });
     incoming.whole = whole.collect();
+    let proven = read.elements.iter().filter_map(|element| match element {
+        Element::Tx {
+            txid,
+            bump_index: Some(_),
+            ..
+        } => Some(*txid),
+        _ => None,
+    });
+    let subject = subject_at.map(|index| &read.elements[index]);
+    if let Some(Element::Tx { body, .. }) = subject {
+        incoming.over_unproven = over_unproven(subject_bump, body, &proven.collect());
+    }
     incoming.by_txid_alone = read.elements.iter().find_map(|element| match element {
         Element::TxidOnly { txid, .. } => Some(*txid),
         _ => None,
@@ -236,4 +268,61 @@ pub(crate) fn extract_bump_claim(bump: Option<&MerklePath>, txid: &str) -> Optio
         computed_root: computed_root.to_string(),
         merkle_path: bump.to_binary().ok()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_incoming_once, read_incoming_payment};
+    use bsv_rs::script::{LockingScript, UnlockingScript};
+    use bsv_rs::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
+    use bsv_rs::Txid;
+
+    /// Spends `of`.0 into one output of a script of `script` bytes: four make
+    /// it 64.
+    fn spends(of: &str, script: usize) -> Transaction {
+        let mut tx = Transaction::new();
+        let mut input = TransactionInput::new(Txid::from_hex(of).unwrap(), 0);
+        input.unlocking_script = Some(UnlockingScript::from_binary(&[]).unwrap());
+        tx.inputs_mut().push(input);
+        tx.outputs_mut().push(TransactionOutput {
+            satoshis: Some(1_000),
+            locking_script: LockingScript::from_binary(&vec![0x51; script]).unwrap(),
+            change: false,
+        });
+        tx
+    }
+
+    /// A parent of exactly 64 bytes that the bundle carries with a path counts
+    /// as one with no proof, by each reader: the library answers such an entry
+    /// as one with no path. One of 65 bytes counts as proven.
+    #[test]
+    fn a_parent_of_64_bytes_with_a_path_is_no_proven_parent() {
+        for (script, over) in [(4, true), (5, false)] {
+            let parent = spends(&"33".repeat(32), script);
+            let raw = parent.to_binary();
+            assert_eq!(raw.len(), 60 + script);
+            let child = spends(&parent.id(), 5);
+            let mut beef = Beef::new();
+            let id = Txid::from_hex(&parent.id()).unwrap();
+            let bump = beef.merge_bump(MerklePath::from_coinbase_txid(id, 700_000));
+            beef.merge_raw_tx(raw, Some(bump)).unwrap();
+            beef.merge_raw_tx(child.to_binary(), None).unwrap();
+            let named = beef.find_txid(id).unwrap().bump_index_as_written();
+            assert_eq!(named, Some(bump), "the bundle's bytes carry the path");
+            let mut subject = hex::decode(child.id()).unwrap();
+            subject.reverse();
+            let bytes = [&[1; 4][..], &subject, &beef.to_binary().unwrap()].concat();
+
+            let read = read_incoming_payment(&bytes).unwrap();
+            assert_eq!(read.over_unproven, over, "{script}: at the door");
+            let (read, ..) = read_incoming_once(&bytes).unwrap();
+            assert_eq!(read.over_unproven, over, "{script}: read once");
+            #[cfg(feature = "sqlite")]
+            assert_eq!(
+                crate::storage::sqlx::read_bundle(&bytes, &child.id()),
+                Some(over),
+                "{script}: from the store"
+            );
+        }
+    }
 }

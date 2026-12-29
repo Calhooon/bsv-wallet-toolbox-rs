@@ -164,7 +164,7 @@ pub(crate) fn held_sentence(word: Option<ReceivedWord>, least: ReceivedTake) -> 
         _ => "is still being sent and ",
     };
     let until = match least {
-        ReceivedTake::Node => "a node holds it",
+        ReceivedTake::Node | ReceivedTake::NodeCounted => "a node holds it",
         ReceivedTake::CheckedProof => "its proof is checked",
     };
     format!(

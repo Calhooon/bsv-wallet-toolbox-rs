@@ -50,6 +50,7 @@ async fn test_build_input_beef_with_proven_tx() {
     seed_proven_tx(&storage, txid, &raw_tx, &merkle_path).await;
 
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid.to_string(),
         vout: 0,
@@ -117,6 +118,7 @@ async fn test_build_input_beef_with_unproven_tx() {
         .unwrap();
 
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid.to_string(),
         vout: 0,
@@ -184,6 +186,7 @@ async fn test_build_input_beef_deduplicates_txids() {
 
     // Same txid appears in both extended_inputs and change_inputs
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid.to_string(),
         vout: 0,
@@ -194,6 +197,7 @@ async fn test_build_input_beef_deduplicates_txids() {
         output: None,
     }];
     let change_inputs = vec![AllocatedChangeInput {
+        received: false,
         output_id: 1,
         satoshis: 5000000000,
         txid: txid.to_string(),

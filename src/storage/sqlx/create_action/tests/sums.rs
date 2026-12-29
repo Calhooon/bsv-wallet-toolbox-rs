@@ -57,6 +57,7 @@ fn named(amounts: &[u64]) -> Vec<ExtendedInput> {
         locking_script: vec![0x51],
         unlocking_script_length: 107,
         input_description: None,
+        received: false,
         output: None,
     };
     amounts.iter().enumerate().map(input).collect()
@@ -308,7 +309,7 @@ async fn ten_coins(status: &str) -> (StorageSqlx, i64) {
     for coin in 0..10 {
         seed_another(&storage, user_id, 100_000 + coin).await;
     }
-    ::sqlx::query("UPDATE transactions SET status = ?")
+    ::sqlx::query("UPDATE transactions SET status = ?, is_outgoing = 1")
         .bind(status)
         .execute(storage.writer())
         .await

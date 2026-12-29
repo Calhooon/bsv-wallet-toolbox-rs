@@ -23,6 +23,7 @@ async fn test_build_input_beef_with_known_txids() {
     seed_proven_tx(&storage, txid, &raw_tx, &merkle_path).await;
 
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid.to_string(),
         vout: 0,
@@ -87,6 +88,7 @@ async fn test_build_input_beef_with_user_input_beef() {
 
     // Input references the tx from user BEEF (not in storage)
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: user_txid.to_string(),
         vout: 0,
@@ -240,6 +242,7 @@ async fn test_build_input_beef_with_valid_chain_tracker() {
         .unwrap();
 
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid.to_string(),
         vout: 0,
@@ -296,6 +299,7 @@ async fn test_build_input_beef_refuses_unsourced_body_when_proof_is_malformed() 
     seed_proven_tx(&storage, txid, &raw_tx, &merkle_path).await;
 
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid.to_string(),
         vout: 0,
@@ -343,6 +347,7 @@ async fn test_build_input_beef_valid_structure_without_tracker() {
     seed_proven_tx(&storage, txid, &raw_tx, &merkle_path).await;
 
     let extended_inputs = vec![ExtendedInput {
+        received: false,
         vin: 0,
         txid: txid.to_string(),
         vout: 0,
